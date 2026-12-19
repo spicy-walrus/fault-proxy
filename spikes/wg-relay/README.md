@@ -90,3 +90,9 @@ That completes the spike's question for real devices: WireGuard + a userspace st
 connection-level and HTTP-level faults on real iPhones and Android phones, with no Proxyman or mitmproxy in
 the path. Remaining for the real build: per-device peers, the control API instead of files, `doctor` checks
 (firewall, stale Wi-Fi proxy, CA trust via a canary request), and absolute-URI proxy requests.
+
+**Step 4, real Android phone (Android 15):** after installing the relay's CA as a user certificate (Settings →
+Security → Install from device storage → CA certificate; the app's debug build trusts user CAs), the app's API
+traffic was readable and a 503 rule on its system-status call was served. Signed out, this app goes straight to
+its sign-in page whatever that call returns — unlike the iOS build, which showed an error screen for the same
+fault — so seeing the Android error state needs a signed-in session.

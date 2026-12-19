@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.97"
 license = "MIT OR Apache-2.0"
 description = "Programmable HTTPS fault proxy for mobile and web tests, with a control API and MCP server"
-repository = "https://github.com/spicy-walrus/fault-proxy"
+repository = "https://github.com/spicy-walrus/zesty-fault-proxy"
 
 [workspace]
 exclude = ["spikes"]

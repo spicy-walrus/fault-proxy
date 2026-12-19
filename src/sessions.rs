@@ -20,6 +20,8 @@ pub const HEADER: &str = "x-fault-session";
 pub struct Client {
     pub source: IpAddr,
     pub wireguard_peer: Option<String>,
+    /// The proxy port the connection arrived on (None over WireGuard).
+    pub port: Option<u16>,
 }
 
 /// Which clients a session claims. Empty: only reachable by name (the header) or as `default`.
@@ -30,6 +32,9 @@ pub struct ClientMatch {
     pub wireguard_peer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<IpAddr>,
+    /// A proxy port of its own: tells apart devices behind one address (emulators, cloud-farm tunnels).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
 }
 
 pub struct Session {
@@ -37,6 +42,8 @@ pub struct Session {
     pub client: ClientMatch,
     pub engine: Engine,
     pub flows: FlowLog,
+    /// The session's own proxy listener, stopped when the session ends.
+    pub listener: Option<tokio::task::AbortHandle>,
 }
 
 pub struct Sessions {
@@ -56,7 +63,7 @@ impl Sessions {
     pub fn new(default_doc: &Document, seed: u64, now: Instant) -> Result<Self, String> {
         let mut map = BTreeMap::new();
         let engine = Engine::new(default_doc, seed, now)?;
-        map.insert(DEFAULT.into(), Session { name: DEFAULT.into(), client: ClientMatch::default(), engine, flows: FlowLog::default() });
+        map.insert(DEFAULT.into(), Session { name: DEFAULT.into(), client: ClientMatch::default(), engine, flows: FlowLog::default(), listener: None });
         Ok(Self { map, seed })
     }
 
@@ -71,7 +78,7 @@ impl Sessions {
             return Err(format!("session {} already claims that client", other.name));
         }
         let engine = Engine::new(doc, seed.unwrap_or(self.seed), now)?;
-        self.map.insert(name.into(), Session { name: name.into(), client, engine, flows: FlowLog::default() });
+        self.map.insert(name.into(), Session { name: name.into(), client, engine, flows: FlowLog::default(), listener: None });
         Ok(())
     }
 
@@ -80,7 +87,11 @@ impl Sessions {
         if name == DEFAULT {
             return Err("the default session can't be ended; reset it instead".into());
         }
-        self.map.remove(name).ok_or_else(|| format!("no session {name}"))
+        let s = self.map.remove(name).ok_or_else(|| format!("no session {name}"))?;
+        if let Some(l) = &s.listener {
+            l.abort();
+        }
+        Ok(s)
     }
 
     pub fn get(&self, name: &str) -> Option<&Session> {
@@ -98,7 +109,7 @@ impl Sessions {
             .collect()
     }
 
-    /// The session for a connection: by WireGuard peer, then source address, else `default`. A header naming an
+    /// The session for a connection: by its own proxy port, WireGuard peer, then source address, else `default`. A header naming an
     /// existing session wins (for browsers sharing one proxy).
     pub fn pick(&self, client: &Client, header: Option<&str>) -> String {
         if let Some(h) = header
@@ -106,9 +117,10 @@ impl Sessions {
         {
             return h.to_string();
         }
-        let by_peer = client.wireguard_peer.as_deref().and_then(|p| self.map.values().find(|s| s.client.wireguard_peer.as_deref() == Some(p)));
+        let by_port = || client.port.and_then(|p| self.map.values().find(|s| s.client.port == Some(p)));
+        let by_peer = || client.wireguard_peer.as_deref().and_then(|p| self.map.values().find(|s| s.client.wireguard_peer.as_deref() == Some(p)));
         let by_source = || self.map.values().find(|s| s.client.source == Some(client.source));
-        by_peer.or_else(by_source).map_or_else(|| DEFAULT.to_string(), |s| s.name.clone())
+        by_port().or_else(by_peer).or_else(by_source).map_or_else(|| DEFAULT.to_string(), |s| s.name.clone())
     }
 
     /// Decrypt this host? Yes if any session targets it.
@@ -126,7 +138,9 @@ impl Sessions {
 }
 
 fn claims_same(a: &ClientMatch, b: &ClientMatch) -> bool {
-    (a.wireguard_peer.is_some() && a.wireguard_peer == b.wireguard_peer) || (a.source.is_some() && a.source == b.source)
+    (a.wireguard_peer.is_some() && a.wireguard_peer == b.wireguard_peer)
+        || (a.source.is_some() && a.source == b.source)
+        || (a.port.is_some() && a.port == b.port)
 }
 
 #[cfg(test)]
@@ -142,24 +156,28 @@ mod tests {
     fn picks_by_peer_then_source_then_header_else_default() {
         let now = Instant::now();
         let mut s = Sessions::new(&doc(), 1, now).unwrap();
-        s.create("iphone", ClientMatch { wireguard_peer: Some("iphone".into()), source: None }, &doc(), None, now).unwrap();
-        s.create("emu", ClientMatch { wireguard_peer: None, source: Some("10.0.2.15".parse().unwrap()) }, &doc(), None, now).unwrap();
+        s.create("iphone", ClientMatch { wireguard_peer: Some("iphone".into()), ..Default::default() }, &doc(), None, now).unwrap();
+        s.create("emu", ClientMatch { source: Some("10.0.2.15".parse().unwrap()), ..Default::default() }, &doc(), None, now).unwrap();
         s.create("web", ClientMatch::default(), &doc(), None, now).unwrap();
-        let wg = Client { source: "10.66.0.2".parse().unwrap(), wireguard_peer: Some("iphone".into()) };
-        let emu = Client { source: "10.0.2.15".parse().unwrap(), wireguard_peer: None };
-        let other = Client { source: "127.0.0.1".parse().unwrap(), wireguard_peer: None };
+        let wg = Client { source: "10.66.0.2".parse().unwrap(), wireguard_peer: Some("iphone".into()), port: None };
+        let emu = Client { source: "10.0.2.15".parse().unwrap(), wireguard_peer: None, port: None };
+        let other = Client { source: "127.0.0.1".parse().unwrap(), wireguard_peer: None, port: None };
         assert_eq!(s.pick(&wg, None), "iphone");
         assert_eq!(s.pick(&emu, None), "emu");
         assert_eq!(s.pick(&other, None), DEFAULT);
         assert_eq!(s.pick(&other, Some("web")), "web");
         assert_eq!(s.pick(&other, Some("missing")), DEFAULT, "an unknown header name falls through");
+        // Two emulators behind one address, each on its own port; the port beats the shared source address.
+        s.create("emu-a", ClientMatch { port: Some(8901), ..Default::default() }, &doc(), None, now).unwrap();
+        assert_eq!(s.pick(&Client { port: Some(8901), ..emu.clone() }, None), "emu-a");
+        assert_eq!(s.pick(&Client { port: Some(8899), ..emu }, None), "emu");
     }
 
     #[test]
     fn one_claim_per_client_and_default_is_permanent() {
         let now = Instant::now();
         let mut s = Sessions::new(&doc(), 1, now).unwrap();
-        let peer = ClientMatch { wireguard_peer: Some("p".into()), source: None };
+        let peer = ClientMatch { wireguard_peer: Some("p".into()), ..Default::default() };
         s.create("a", peer.clone(), &doc(), None, now).unwrap();
         assert!(s.create("b", peer, &doc(), None, now).unwrap_err().contains("already claims"));
         assert!(s.create("a", ClientMatch::default(), &doc(), None, now).unwrap_err().contains("exists"));

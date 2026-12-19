@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/spicy-walrus/fault-proxy/schema/rules.schema.json",
+  "$id": "https://github.com/spicy-walrus/zesty-fault-proxy/schema/rules.schema.json",
   "title": "fault-proxy rules document",
   "type": "object",
   "required": [

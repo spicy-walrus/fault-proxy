@@ -333,7 +333,7 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
         match stack.accept().await.map_err(|e| anyhow!("{e}"))? {
             IpStackStream::Tcp(tcp) => {
                 let shared = shared.clone();
-                let client = Client { source: tcp.local_addr().ip(), wireguard_peer: core.peer_name(tcp.local_addr().ip()) };
+                let client = Client { source: tcp.local_addr().ip(), wireguard_peer: core.peer_name(tcp.local_addr().ip()), port: None };
                 tokio::spawn(async move {
                     if let Err(e) = tcp_stream(tcp, shared, client).await {
                         eprintln!("wireguard tcp: {e:#}");

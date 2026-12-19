@@ -19,13 +19,13 @@ The MCP server and the CLI are clients of the same engine and expose the same op
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/v1/sessions` | List: name, client, rule count, flow count |
-| POST | `/v1/sessions` | Create `{name, client?: {wireguard_peer?, source?}, seed?, document?}`; 409 if the name or client is taken |
+| POST | `/v1/sessions` | Create `{name, client?: {wireguard_peer?, source?, port?}, seed?, document?}`; `port` opens a proxy listener for the session (0 = any free port, returned), closed when it ends; 409 if the name, client or port is taken |
 | GET | `/v1/sessions/{id}` | Rules, counters, expectation status |
 | DELETE | `/v1/sessions/{id}` | End: returns the session summary, disarms its rules |
 | POST | `/v1/sessions/{id}/reset` | Clear counters and flows, keep rules |
 
-A default session (`default`) always exists for clients that never create one, and can't be ended. Routing: WireGuard
-peer, then source address; an `X-Fault-Session: NAME` request header naming an existing session wins (browsers) and
+A default session (`default`) always exists for clients that never create one, and can't be ended. Routing: own proxy
+port, then WireGuard peer, then source address; an `X-Fault-Session: NAME` request header naming an existing session wins (browsers) and
 is stripped before forwarding. A host is decrypted if any session targets it; a session that doesn't target it
 forwards the request unchanged.
 

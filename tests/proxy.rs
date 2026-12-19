@@ -77,7 +77,7 @@ async fn harness(yaml: &str, allow_private_tunnels: bool) -> Harness {
     let ca = Arc::new(Ca::from_pem(&ca::generate_pem("fault-proxy test CA").unwrap()).unwrap());
     let proxy_ca = ca.cert_der().to_vec();
     let doc = rules::parse(yaml).unwrap();
-    let config = ProxyConfig { rules_dir: "examples".into(), allow_private_tunnels, verify_upstream: false };
+    let config = ProxyConfig { rules_dir: "examples".into(), allow_private_tunnels, verify_upstream: false, ..Default::default() };
     let shared = Arc::new(Shared::new(Sessions::new(&doc, 1, Instant::now()).unwrap(), ca, config, scope.clone_weak()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = listener.local_addr().unwrap();
@@ -91,7 +91,11 @@ async fn harness(yaml: &str, allow_private_tunnels: bool) -> Harness {
 
 /// CONNECT through the proxy, then TLS trusting `root`, then send `request`; returns what came back (or the error).
 async fn https(h: &Harness, root: &[u8], request: &str) -> Result<String, String> {
-    let mut sock = TcpStream::connect(h.proxy).await.unwrap();
+    https_via(h, h.proxy, root, request).await
+}
+
+async fn https_via(h: &Harness, proxy: SocketAddr, root: &[u8], request: &str) -> Result<String, String> {
+    let mut sock = TcpStream::connect(proxy).await.unwrap();
     sock.write_all(format!("CONNECT localhost:{0} HTTP/1.1\r\nHost: localhost:{0}\r\n\r\n", h.upstream_port).as_bytes()).await.unwrap();
     let mut reply = [0u8; 39];
     sock.read_exact(&mut reply).await.map_err(|e| format!("connect reply: {e}"))?;
@@ -415,4 +419,24 @@ async fn sessions_keep_rules_and_flows_apart_and_the_header_never_leaks() {
     assert_eq!(ended["flows"]["total"], 2);
     assert_eq!(h.control.call("GET", "/v1/sessions/b/rules", None).await.unwrap().0, 404);
     assert_eq!(h.control.call("DELETE", "/v1/sessions/default", None).await.unwrap().0, 409);
+}
+
+#[tokio::test]
+async fn a_session_port_separates_clients_on_the_same_address_and_closes_when_it_ends() {
+    // Two "emulators" on 127.0.0.1: one uses the main port (default), one its session's own port.
+    let h = harness("version: 1\n", false).await;
+    let doc = "version: 1\ntargets: [localhost]\nrules:\n  - id: down\n    match: { path: /x }\n    respond: { status: 503 }\n";
+    let created = h.control.ok("POST", "/v1/sessions", Some(&serde_json::json!({"name": "emu-a", "client": {"port": 0}, "document": doc}).to_string())).await.unwrap();
+    let port = created["port"].as_u64().unwrap() as u16;
+    let own: SocketAddr = ([127, 0, 0, 1], port).into();
+
+    assert!(https_via(&h, own, &h.proxy_ca, &get("/x")).await.unwrap().starts_with("HTTP/1.1 503"));
+    assert!(https(&h, &h.proxy_ca, &get("/x")).await.unwrap().starts_with("HTTP/1.1 200"));
+
+    let taken = h.control.call("POST", "/v1/sessions", Some(&serde_json::json!({"name": "emu-b", "client": {"port": port}}).to_string())).await.unwrap();
+    assert_eq!(taken.0, 409, "a port belongs to one session: {:?}", taken.1);
+
+    h.control.ok("DELETE", "/v1/sessions/emu-a", None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(TcpStream::connect(own).await.is_err(), "the session's port closes with it");
 }

@@ -109,6 +109,10 @@ enum SessionAction {
         peer: Option<String>,
         #[arg(long)]
         source: Option<std::net::IpAddr>,
+        /// Give the session a proxy port of its own (0 = any free port): for devices that share an address, like
+        /// emulators on one Mac or cloud-farm tunnels. Point the device's proxy at it.
+        #[arg(long)]
+        port: Option<u16>,
         /// Rules document to start with.
         #[arg(long)]
         rules: Option<PathBuf>,
@@ -187,9 +191,9 @@ async fn main() -> Result<()> {
         Command::Session { action } => {
             let c = Client::from_env(&dir)?;
             match action {
-                SessionAction::New { name, peer, source, rules: file, seed } => {
+                SessionAction::New { name, peer, source, port, rules: file, seed } => {
                     let document = file.map(|f| std::fs::read_to_string(&f).with_context(|| format!("read {}", f.display()))).transpose()?;
-                    let body = json!({"name": name, "client": {"wireguard_peer": peer, "source": source}, "seed": seed, "document": document});
+                    let body = json!({"name": name, "client": {"wireguard_peer": peer, "source": source, "port": port}, "seed": seed, "document": document});
                     print(&c.ok("POST", "/v1/sessions", Some(&body.to_string())).await?);
                 }
                 SessionAction::List => print(&c.ok("GET", "/v1/sessions", None).await?),
@@ -303,7 +307,7 @@ async fn serve(dir: &std::path::Path, bind: &str, port: u16, control_port: u16, 
     };
     let scope = rama::graceful::Scope::new();
     let sessions = Sessions::new(&doc, seed, Instant::now()).map_err(anyhow::Error::msg)?;
-    let shared = Arc::new(Shared::new(sessions, ca.clone(), ProxyConfig { rules_dir, ..Default::default() }, scope.clone_weak()));
+    let shared = Arc::new(Shared::new(sessions, ca.clone(), ProxyConfig { rules_dir, bind: bind.parse().with_context(|| format!("--bind {bind}: not an IP address"))?, ..Default::default() }, scope.clone_weak()));
     let proxy_listener = TcpListener::bind((bind, port)).await.with_context(|| format!("bind proxy {bind}:{port}"))?;
     let proxy_addr: SocketAddr = proxy_listener.local_addr()?;
     // The control API is loopback-only, whatever the proxy binds to.

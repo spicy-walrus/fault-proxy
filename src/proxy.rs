@@ -49,11 +49,13 @@ pub struct ProxyConfig {
     pub allow_private_tunnels: bool,
     /// Verify upstream certificates. Only tests with a self-signed upstream turn this off.
     pub verify_upstream: bool,
+    /// Address session listeners (`client.port`) bind to: the same as the main proxy.
+    pub bind: std::net::IpAddr,
 }
 
 impl Default for ProxyConfig {
     fn default() -> Self {
-        Self { rules_dir: PathBuf::from("."), allow_private_tunnels: false, verify_upstream: true }
+        Self { rules_dir: PathBuf::from("."), allow_private_tunnels: false, verify_upstream: true, bind: std::net::Ipv4Addr::LOCALHOST.into() }
     }
 }
 
@@ -91,8 +93,9 @@ pub async fn serve(listener: TcpListener, shared: Arc<Shared>) -> Result<()> {
     loop {
         let (sock, peer) = listener.accept().await?;
         let shared = shared.clone();
+        let port = sock.local_addr().ok().map(|a| a.port());
         tokio::spawn(async move {
-            let client = Client { source: peer.ip(), wireguard_peer: None };
+            let client = Client { source: peer.ip(), wireguard_peer: None, port };
             if let Err(e) = handle_connection(sock, client, shared).await {
                 eprintln!("connection: {e:#}");
             }

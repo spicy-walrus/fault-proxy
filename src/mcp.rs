@@ -32,6 +32,9 @@ pub struct NewSession {
     pub wireguard_peer: Option<String>,
     /// Claim traffic from this source IP (an emulator or a second machine).
     pub source: Option<String>,
+    /// Give it a proxy port of its own (0 = any free port) for devices that share an address: emulators on one
+    /// machine, cloud-farm tunnels. Point the device's proxy at the returned port.
+    pub port: Option<u16>,
     /// Rules document (YAML or JSON) to start with.
     pub document: Option<String>,
     /// Switch this connection to the new session (default true).
@@ -212,7 +215,7 @@ impl FaultProxyMcp {
 
     #[tool(description = "Start a session that claims one device's traffic (a WireGuard peer or a source IP), so its faults and counts stay separate from other devices. Switches this connection to it unless `use` is false.", annotations(open_world_hint = false))]
     async fn session_create(&self, Parameters(p): Parameters<NewSession>) -> Result<CallToolResult, McpError> {
-        let body = json!({"name": p.name, "client": {"wireguard_peer": p.wireguard_peer, "source": p.source}, "document": p.document});
+        let body = json!({"name": p.name, "client": {"wireguard_peer": p.wireguard_peer, "source": p.source, "port": p.port}, "document": p.document});
         let result = self.api("POST", "/v1/sessions", Some(body.to_string())).await?;
         if result.is_error != Some(true) && p.r#use != Some(false)
             && let Ok(mut s) = self.session.lock()

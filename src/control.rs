@@ -162,10 +162,27 @@ async fn route(req: Request, c: &Control) -> Response {
                 Ok(d) => d.unwrap_or(rules::Document { version: 1, ..Default::default() }),
                 Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e),
             };
-            match sessions!().create(&req.name, req.client.unwrap_or_default(), &doc, req.seed, now) {
-                Ok(()) => reply(StatusCode::CREATED, json!({"name": req.name})),
-                Err(e) => problem(StatusCode::CONFLICT, e),
+            let mut client = req.client.unwrap_or_default();
+            // A port of its own: bind before creating, so a taken port leaves no half-made session. 0 = any free port.
+            let listener = match client.port {
+                Some(p) => match tokio::net::TcpListener::bind((shared.config.bind, p)).await {
+                    Ok(l) => {
+                        client.port = l.local_addr().ok().map(|a| a.port());
+                        Some(l)
+                    }
+                    Err(e) => return problem(StatusCode::CONFLICT, format!("can't listen on {}:{p}: {e}", shared.config.bind)),
+                },
+                None => None,
+            };
+            let port = client.port;
+            let mut g = sessions!();
+            if let Err(e) = g.create(&req.name, client, &doc, req.seed, now) {
+                return problem(StatusCode::CONFLICT, e);
             }
+            if let (Some(l), Some(s)) = (listener, g.get_mut(&req.name)) {
+                s.listener = Some(tokio::spawn(crate::proxy::serve(l, shared.clone())).abort_handle());
+            }
+            reply(StatusCode::CREATED, json!({"name": req.name, "port": port}))
         }
         (&Method::DELETE, ["v1", "sessions", name]) => match sessions!().end(name) {
             Ok(s) => reply(StatusCode::OK, json!({"ended": name, "flows": s.flows.summary(), "rules": s.engine.rules(), "expectations": s.engine.verify()})),

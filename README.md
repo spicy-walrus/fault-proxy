@@ -33,12 +33,15 @@ incoming connections for the binary.
 
 ```sh
 fault-proxy session new iphone --peer my-iphone --rules iphone-faults.yaml   # claims that peer's traffic
-fault-proxy session new emu --source 10.0.2.15                               # or a source address
+fault-proxy session new emu-1 --port 8901                                    # or a proxy port of its own
+fault-proxy session new lab --source 192.168.1.40                            # or a source address
 fault-proxy --session iphone summary                                         # or FAULT_PROXY_SESSION=iphone
 fault-proxy session end iphone                                               # final summary; exit 1 if an expectation failed
 ```
 
 Each session has its own rules, counters, expectations and flows. Traffic nobody claims goes to `default`.
+Devices behind one address (emulators on one Mac, a cloud farm's tunnel) each get a port: point the emulator at it
+(`emulator -http-proxy http://127.0.0.1:8901`, or `adb shell settings put global http_proxy 10.0.2.2:8901`).
 Browsers sharing one proxy pick a session per request with an `X-Fault-Session: NAME` header (never forwarded).
 
 ### For AI agents (MCP)

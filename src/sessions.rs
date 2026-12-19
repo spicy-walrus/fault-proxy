@@ -1,0 +1,171 @@
+//! Sessions: one per device or test, each with its own engine (rules, counters, expectations) and flow log.
+//! A connection is routed by WireGuard peer, then source address; an `X-Fault-Session` header (browsers) picks a
+//! session per request. Everything else lands in `default`, which always exists.
+
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+
+use crate::engine::Engine;
+use crate::flows::{FlowLog, NewFlow};
+use crate::rules::Document;
+
+pub const DEFAULT: &str = "default";
+pub const HEADER: &str = "x-fault-session";
+
+/// Who a connection came from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Client {
+    pub source: IpAddr,
+    pub wireguard_peer: Option<String>,
+}
+
+/// Which clients a session claims. Empty: only reachable by name (the header) or as `default`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientMatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wireguard_peer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<IpAddr>,
+}
+
+pub struct Session {
+    pub name: String,
+    pub client: ClientMatch,
+    pub engine: Engine,
+    pub flows: FlowLog,
+}
+
+pub struct Sessions {
+    map: BTreeMap<String, Session>,
+    seed: u64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct SessionInfo {
+    pub name: String,
+    pub client: ClientMatch,
+    pub rules: usize,
+    pub flows: u64,
+}
+
+impl Sessions {
+    pub fn new(default_doc: &Document, seed: u64, now: Instant) -> Result<Self, String> {
+        let mut map = BTreeMap::new();
+        let engine = Engine::new(default_doc, seed, now)?;
+        map.insert(DEFAULT.into(), Session { name: DEFAULT.into(), client: ClientMatch::default(), engine, flows: FlowLog::default() });
+        Ok(Self { map, seed })
+    }
+
+    pub fn create(&mut self, name: &str, client: ClientMatch, doc: &Document, seed: Option<u64>, now: Instant) -> Result<(), String> {
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return Err("session names use letters, digits, - and _".into());
+        }
+        if self.map.contains_key(name) {
+            return Err(format!("session {name} already exists"));
+        }
+        if let Some(other) = self.map.values().find(|s| claims_same(&s.client, &client)) {
+            return Err(format!("session {} already claims that client", other.name));
+        }
+        let engine = Engine::new(doc, seed.unwrap_or(self.seed), now)?;
+        self.map.insert(name.into(), Session { name: name.into(), client, engine, flows: FlowLog::default() });
+        Ok(())
+    }
+
+    /// End a session (not `default`), returning its final flow summary and expectation results.
+    pub fn end(&mut self, name: &str) -> Result<Session, String> {
+        if name == DEFAULT {
+            return Err("the default session can't be ended; reset it instead".into());
+        }
+        self.map.remove(name).ok_or_else(|| format!("no session {name}"))
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Session> {
+        self.map.get(name)
+    }
+
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut Session> {
+        self.map.get_mut(name)
+    }
+
+    pub fn list(&self) -> Vec<SessionInfo> {
+        self.map
+            .values()
+            .map(|s| SessionInfo { name: s.name.clone(), client: s.client.clone(), rules: s.engine.rules().len(), flows: s.flows.summary().total })
+            .collect()
+    }
+
+    /// The session for a connection: by WireGuard peer, then source address, else `default`. A header naming an
+    /// existing session wins (for browsers sharing one proxy).
+    pub fn pick(&self, client: &Client, header: Option<&str>) -> String {
+        if let Some(h) = header
+            && self.map.contains_key(h)
+        {
+            return h.to_string();
+        }
+        let by_peer = client.wireguard_peer.as_deref().and_then(|p| self.map.values().find(|s| s.client.wireguard_peer.as_deref() == Some(p)));
+        let by_source = || self.map.values().find(|s| s.client.source == Some(client.source));
+        by_peer.or_else(by_source).map_or_else(|| DEFAULT.to_string(), |s| s.name.clone())
+    }
+
+    /// Decrypt this host? Yes if any session targets it.
+    pub fn any_targets(&self, host: &str) -> bool {
+        self.map.values().any(|s| s.engine.is_target(host))
+    }
+
+    pub fn record(&mut self, session: &str, flow: NewFlow, started: Instant) {
+        let s = match self.map.get_mut(session) {
+            Some(s) => s,
+            None => self.map.get_mut(DEFAULT).expect("default session always exists"),
+        };
+        s.flows.record(flow, started);
+    }
+}
+
+fn claims_same(a: &ClientMatch, b: &ClientMatch) -> bool {
+    (a.wireguard_peer.is_some() && a.wireguard_peer == b.wireguard_peer) || (a.source.is_some() && a.source == b.source)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn doc() -> Document {
+        crate::rules::parse("version: 1\n").unwrap()
+    }
+
+    #[test]
+    fn picks_by_peer_then_source_then_header_else_default() {
+        let now = Instant::now();
+        let mut s = Sessions::new(&doc(), 1, now).unwrap();
+        s.create("iphone", ClientMatch { wireguard_peer: Some("iphone".into()), source: None }, &doc(), None, now).unwrap();
+        s.create("emu", ClientMatch { wireguard_peer: None, source: Some("10.0.2.15".parse().unwrap()) }, &doc(), None, now).unwrap();
+        s.create("web", ClientMatch::default(), &doc(), None, now).unwrap();
+        let wg = Client { source: "10.66.0.2".parse().unwrap(), wireguard_peer: Some("iphone".into()) };
+        let emu = Client { source: "10.0.2.15".parse().unwrap(), wireguard_peer: None };
+        let other = Client { source: "127.0.0.1".parse().unwrap(), wireguard_peer: None };
+        assert_eq!(s.pick(&wg, None), "iphone");
+        assert_eq!(s.pick(&emu, None), "emu");
+        assert_eq!(s.pick(&other, None), DEFAULT);
+        assert_eq!(s.pick(&other, Some("web")), "web");
+        assert_eq!(s.pick(&other, Some("missing")), DEFAULT, "an unknown header name falls through");
+    }
+
+    #[test]
+    fn one_claim_per_client_and_default_is_permanent() {
+        let now = Instant::now();
+        let mut s = Sessions::new(&doc(), 1, now).unwrap();
+        let peer = ClientMatch { wireguard_peer: Some("p".into()), source: None };
+        s.create("a", peer.clone(), &doc(), None, now).unwrap();
+        assert!(s.create("b", peer, &doc(), None, now).unwrap_err().contains("already claims"));
+        assert!(s.create("a", ClientMatch::default(), &doc(), None, now).unwrap_err().contains("exists"));
+        assert!(s.create("bad name", ClientMatch::default(), &doc(), None, now).is_err());
+        assert!(s.end(DEFAULT).is_err());
+        s.end("a").unwrap();
+        assert_eq!(s.list().len(), 1);
+    }
+}

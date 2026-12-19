@@ -98,3 +98,5 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 4. Throttling, random faults with seeds, HTTP/2 and HTTP/3 specifics, HAR record/replay.
 5. Adapters: npm package with a Mobilewright/Playwright fixture, Maestro snippets.
 6. iOS Simulator via Proxyman chaining, documented and covered by `doctor`.
+7. **Agent skills**: packaged instructions (Claude Code / Codex `SKILL.md`) that teach an agent the loop: start the
+   daemon, one session per device, arm with `times: 1`, drive the app, `wait_for`, check the UI, `verify`, clean up.

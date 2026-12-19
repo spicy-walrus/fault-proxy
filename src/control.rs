@@ -20,8 +20,9 @@ use tokio::net::TcpListener;
 
 use crate::proxy::{PrefixedIo, Shared};
 use crate::rules::{self, Expectation, Match, Rule};
+use crate::sessions::ClientMatch;
 
-pub const SESSION: &str = "default";
+pub use crate::sessions::DEFAULT as SESSION;
 
 /// Read the control secret, creating it (32 random bytes, hex, mode 0600) on first use.
 pub fn load_or_create_secret(path: &Path) -> Result<String> {
@@ -119,34 +120,67 @@ async fn route(req: Request, c: &Control) -> Response {
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
     let now = Instant::now();
     let shared = &c.shared;
-    let session_ok = |s: &str| s == SESSION;
 
-    macro_rules! engine {
+    macro_rules! sessions {
         () => {
-            match shared.engine.lock() {
-                Ok(e) => e,
-                Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "engine lock poisoned"),
+            match shared.sessions.lock() {
+                Ok(s) => s,
+                Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "sessions lock poisoned"),
+            }
+        };
+    }
+    // The named session, mutably, or a 404.
+    macro_rules! session {
+        ($guard:ident, $name:expr) => {
+            match $guard.get_mut($name) {
+                Some(s) => s,
+                None => return problem(StatusCode::NOT_FOUND, format!("no session {}", $name)),
             }
         };
     }
 
     match (&method, segments.as_slice()) {
-        (&Method::GET, ["v1", "health"]) => reply(
-            StatusCode::OK,
-            json!({"version": env!("CARGO_PKG_VERSION"), "proxy": c.proxy_addr.to_string(), "ca_sha256": fingerprint(shared.ca.cert_der()), "sessions": [SESSION]}),
-        ),
+        (&Method::GET, ["v1", "health"]) => {
+            let names: Vec<String> = sessions!().list().into_iter().map(|s| s.name).collect();
+            reply(
+                StatusCode::OK,
+                json!({"version": env!("CARGO_PKG_VERSION"), "proxy": c.proxy_addr.to_string(), "ca_sha256": fingerprint(shared.ca.cert_der()), "sessions": names}),
+            )
+        }
         (&Method::GET, ["v1", "ca"]) => reply(StatusCode::OK, json!({"sha256": fingerprint(shared.ca.cert_der()), "der_base64": base64_encode(shared.ca.cert_der())})),
         (&Method::POST, ["v1", "lint"]) => match parse_doc(&body) {
             Ok(doc) => reply(StatusCode::OK, json!({"valid": true, "rules": doc.rules.len()})),
             Err(e) => reply(StatusCode::OK, json!({"valid": false, "problems": e.lines().collect::<Vec<_>>()})),
         },
-        (_, ["v1", "sessions", s, ..]) if !session_ok(s) => problem(StatusCode::NOT_FOUND, format!("no session {s}: this version has one session, {SESSION}")),
-        (&Method::GET, ["v1", "sessions", _]) => {
-            let e = engine!();
-            reply(StatusCode::OK, json!({"id": SESSION, "rules": e.rules(), "expectations": e.verify(), "write_block": e.write_block}))
+        (&Method::GET, ["v1", "sessions"]) => reply(StatusCode::OK, json!({"sessions": sessions!().list()})),
+        (&Method::POST, ["v1", "sessions"]) => {
+            let req: CreateSession = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => return problem(StatusCode::BAD_REQUEST, format!("expected {{name, client?, seed?, document?}}: {e}")),
+            };
+            let doc = match req.document.as_deref().map(|d| parse_doc(d.as_bytes())).transpose() {
+                Ok(d) => d.unwrap_or(rules::Document { version: 1, ..Default::default() }),
+                Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e),
+            };
+            match sessions!().create(&req.name, req.client.unwrap_or_default(), &doc, req.seed, now) {
+                Ok(()) => reply(StatusCode::CREATED, json!({"name": req.name})),
+                Err(e) => problem(StatusCode::CONFLICT, e),
+            }
         }
-        (&Method::GET, ["v1", "sessions", _, "rules"]) => reply(StatusCode::OK, json!({"rules": engine!().rules()})),
-        (&Method::POST, ["v1", "sessions", _, "rules"]) => {
+        (&Method::DELETE, ["v1", "sessions", name]) => match sessions!().end(name) {
+            Ok(s) => reply(StatusCode::OK, json!({"ended": name, "flows": s.flows.summary(), "rules": s.engine.rules(), "expectations": s.engine.verify()})),
+            Err(e) => problem(if e.starts_with("no session") { StatusCode::NOT_FOUND } else { StatusCode::CONFLICT }, e),
+        },
+        (&Method::GET, ["v1", "sessions", name]) => {
+            let mut g = sessions!();
+            let s = session!(g, name);
+            reply(StatusCode::OK, json!({"name": s.name, "client": s.client, "rules": s.engine.rules(), "expectations": s.engine.verify(), "write_block": s.engine.write_block}))
+        }
+        (&Method::GET, ["v1", "sessions", name, "rules"]) => {
+            let mut g = sessions!();
+            reply(StatusCode::OK, json!({"rules": session!(g, name).engine.rules()}))
+        }
+        (&Method::POST, ["v1", "sessions", name, "rules"]) => {
             let rule: Rule = match serde_json::from_slice(&body) {
                 Ok(r) => r,
                 Err(e) => return problem(StatusCode::BAD_REQUEST, format!("not a rule: {e}")),
@@ -156,30 +190,34 @@ async fn route(req: Request, c: &Control) -> Response {
                 return problem(StatusCode::UNPROCESSABLE_ENTITY, problems.join("; "));
             }
             let first = !query.contains("position=last");
-            match engine!().arm(rule, first, now) {
+            let mut g = sessions!();
+            match session!(g, name).engine.arm(rule, first, now) {
                 Ok(id) => reply(StatusCode::CREATED, json!({"id": id})),
                 Err(e) => problem(StatusCode::CONFLICT, e),
             }
         }
-        (&Method::DELETE, ["v1", "sessions", _, "rules"]) => {
-            engine!().disarm_all();
+        (&Method::DELETE, ["v1", "sessions", name, "rules"]) => {
+            let mut g = sessions!();
+            session!(g, name).engine.disarm_all();
             reply(StatusCode::OK, json!({"disarmed": "all"}))
         }
-        (&Method::DELETE, ["v1", "sessions", _, "rules", id]) => {
-            if engine!().disarm(id) { reply(StatusCode::OK, json!({"disarmed": id})) } else { problem(StatusCode::NOT_FOUND, format!("no armed rule {id}")) }
+        (&Method::DELETE, ["v1", "sessions", name, "rules", id]) => {
+            let mut g = sessions!();
+            if session!(g, name).engine.disarm(id) { reply(StatusCode::OK, json!({"disarmed": id})) } else { problem(StatusCode::NOT_FOUND, format!("no armed rule {id}")) }
         }
-        (&Method::POST, ["v1", "sessions", _, "scenarios"]) => match parse_doc(&body) {
+        (&Method::POST, ["v1", "sessions", name, "scenarios"]) => match parse_doc(&body) {
             Ok(doc) => {
-                let mut e = engine!();
+                let mut g = sessions!();
+                let s = session!(g, name);
                 let mut ids = Vec::new();
                 for rule in doc.rules {
-                    match e.arm(rule, false, now) {
+                    match s.engine.arm(rule, false, now) {
                         Ok(id) => ids.push(id),
                         Err(err) => return problem(StatusCode::CONFLICT, err),
                     }
                 }
                 for exp in doc.expect {
-                    if let Err(err) = e.expect(exp, now) {
+                    if let Err(err) = s.engine.expect(exp, now) {
                         return problem(StatusCode::UNPROCESSABLE_ENTITY, err);
                     }
                 }
@@ -187,33 +225,38 @@ async fn route(req: Request, c: &Control) -> Response {
             }
             Err(e) => problem(StatusCode::UNPROCESSABLE_ENTITY, e),
         },
-        (&Method::POST, ["v1", "sessions", _, "expect"]) => {
+        (&Method::POST, ["v1", "sessions", name, "expect"]) => {
             let list: Vec<Expectation> = match serde_json::from_slice(&body) {
                 Ok(l) => l,
                 Err(e) => return problem(StatusCode::BAD_REQUEST, format!("expected a list of expectations: {e}")),
             };
-            let mut e = engine!();
+            let mut g = sessions!();
+            let s = session!(g, name);
             for exp in list {
-                if let Err(err) = e.expect(exp, now) {
+                if let Err(err) = s.engine.expect(exp, now) {
                     return problem(StatusCode::UNPROCESSABLE_ENTITY, err);
                 }
             }
-            reply(StatusCode::OK, json!({"expectations": e.verify()}))
+            reply(StatusCode::OK, json!({"expectations": s.engine.verify()}))
         }
-        (&Method::POST, ["v1", "sessions", _, "verify"]) => {
-            let results = engine!().verify();
+        (&Method::POST, ["v1", "sessions", name, "verify"]) => {
+            let mut g = sessions!();
+            let results = session!(g, name).engine.verify();
             let passed = results.iter().all(|r| r.passed);
             reply(StatusCode::OK, json!({"passed": passed, "expectations": results}))
         }
-        (&Method::POST, ["v1", "sessions", _, "reset"]) => {
-            engine!().reset(now);
-            if let Ok(mut f) = shared.flows.lock() {
-                f.clear();
-            }
+        (&Method::POST, ["v1", "sessions", name, "reset"]) => {
+            let mut g = sessions!();
+            let s = session!(g, name);
+            s.engine.reset(now);
+            s.flows.clear();
             reply(StatusCode::OK, json!({"reset": true}))
         }
-        (&Method::GET, ["v1", "sessions", _, "flows"]) => {
-            let flows = shared.flows.lock().map(|f| f.list()).unwrap_or_default();
+        (&Method::GET, ["v1", "sessions", name, "flows"]) => {
+            let flows = {
+                let mut g = sessions!();
+                session!(g, name).flows.list()
+            };
             let limit = query_param(&query, "limit").and_then(|v| v.parse().ok()).unwrap_or(100usize).min(1000);
             let host = query_param(&query, "host");
             let outcome = query_param(&query, "outcome");
@@ -226,12 +269,12 @@ async fn route(req: Request, c: &Control) -> Response {
                 .collect();
             reply(StatusCode::OK, json!({"flows": picked}))
         }
-        (&Method::GET, ["v1", "sessions", _, "summary"]) => {
-            let summary = shared.flows.lock().map(|f| f.summary()).unwrap_or_default();
-            let e = engine!();
-            reply(StatusCode::OK, json!({"flows": summary, "rules": e.rules(), "expectations": e.verify()}))
+        (&Method::GET, ["v1", "sessions", name, "summary"]) => {
+            let mut g = sessions!();
+            let s = session!(g, name);
+            reply(StatusCode::OK, json!({"session": name, "flows": s.flows.summary(), "rules": s.engine.rules(), "expectations": s.engine.verify()}))
         }
-        (&Method::POST, ["v1", "sessions", _, "wait"]) => {
+        (&Method::POST, ["v1", "sessions", name, "wait"]) => {
             let w: WaitBody = match serde_json::from_slice(&body) {
                 Ok(w) => w,
                 Err(e) => return problem(StatusCode::BAD_REQUEST, format!("expected {{match, count?, timeout_ms?}}: {e}")),
@@ -240,9 +283,12 @@ async fn route(req: Request, c: &Control) -> Response {
             let since = query_param(&query, "since").and_then(|v| v.parse::<u64>().ok()).map(Duration::from_millis);
             let since = since.map_or(Instant::now() - Duration::from_secs(24 * 3600), |d| now - d);
             loop {
-                let seen = match engine!().count_matching(&w.matcher, since) {
-                    Ok(n) => n,
-                    Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e),
+                let seen = {
+                    let mut g = sessions!();
+                    match session!(g, name).engine.count_matching(&w.matcher, since) {
+                        Ok(n) => n,
+                        Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e),
+                    }
                 };
                 if seen >= w.count {
                     return reply(StatusCode::OK, json!({"matched": seen}));
@@ -255,6 +301,15 @@ async fn route(req: Request, c: &Control) -> Response {
         }
         _ => problem(StatusCode::NOT_FOUND, format!("no route {method} {path}")),
     }
+}
+
+#[derive(Deserialize)]
+struct CreateSession {
+    name: String,
+    client: Option<ClientMatch>,
+    seed: Option<u64>,
+    /// A rules document (YAML or JSON) to start the session with.
+    document: Option<String>,
 }
 
 fn parse_doc(body: &[u8]) -> Result<rules::Document, String> {

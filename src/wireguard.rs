@@ -23,6 +23,7 @@ use tokio::time::timeout;
 
 use crate::flows::NewFlow;
 use crate::proxy::{self, Linger, PrefixedIo, Shared, is_public, parse_connect};
+use crate::sessions::Client;
 use crate::sniff::{dns_nxdomain, dns_qname, tls_sni};
 
 /// The server's own address inside the tunnel: the phones' DNS server, and where they download the CA.
@@ -227,6 +228,11 @@ impl WgCore {
         }
     }
 
+    /// The peer that owns a tunnel address.
+    pub fn peer_name(&self, address: std::net::IpAddr) -> Option<String> {
+        self.peers.iter().find(|p| std::net::IpAddr::V4(p.address) == address).map(|p| p.name.clone())
+    }
+
     /// Keepalives and handshake retries, for every peer.
     pub fn tick(&self) -> Vec<(SocketAddr, Vec<u8>)> {
         let mut out = Vec::new();
@@ -327,8 +333,9 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
         match stack.accept().await.map_err(|e| anyhow!("{e}"))? {
             IpStackStream::Tcp(tcp) => {
                 let shared = shared.clone();
+                let client = Client { source: tcp.local_addr().ip(), wireguard_peer: core.peer_name(tcp.local_addr().ip()) };
                 tokio::spawn(async move {
-                    if let Err(e) = tcp_stream(tcp, shared).await {
+                    if let Err(e) = tcp_stream(tcp, shared, client).await {
                         eprintln!("wireguard tcp: {e:#}");
                     }
                 });
@@ -368,7 +375,7 @@ async fn dns(mut udp: ipstack::IpStackUdpStream) {
     }
 }
 
-async fn tcp_stream(mut phone: ipstack::IpStackTcpStream, shared: Arc<Shared>) -> Result<()> {
+async fn tcp_stream(mut phone: ipstack::IpStackTcpStream, shared: Arc<Shared>, client: Client) -> Result<()> {
     let started = Instant::now();
     let mut dst = phone.peer_addr();
     if dst == SocketAddr::from((SERVER_IP, 80)) {
@@ -408,29 +415,24 @@ async fn tcp_stream(mut phone: ipstack::IpStackTcpStream, shared: Arc<Shared>) -
     if let Some(s) = &sni {
         host = Some(s.clone());
     }
-    let target = host.as_deref().is_some_and(|h| shared.engine.lock().map(|e| e.is_target(h)).unwrap_or(false));
+    let target = host.as_deref().is_some_and(|h| shared.any_targets(h));
     if target && sni.is_some() {
         let host = host.unwrap_or_default();
-        return proxy::intercept(PrefixedIo::new(phone, head), host, dst.port(), shared).await;
+        return proxy::intercept(PrefixedIo::new(phone, head), host, dst.port(), shared, client).await;
     }
     let label = host.unwrap_or_else(|| dst.ip().to_string());
+    let session = shared.pick(&client, None);
     let flow = |outcome: &str| NewFlow { host: label.clone(), outcome: outcome.into(), ..Default::default() };
     if !shared.config.allow_private_tunnels && !is_public(dst.ip()) {
-        if let Ok(mut f) = shared.flows.lock() {
-            f.record(flow("refused"), started);
-        }
+        shared.record(&session, flow("refused"), started);
         return Ok(());
     }
     let Ok(Ok(mut upstream)) = timeout(Duration::from_secs(5), TcpStream::connect(dst)).await else {
-        if let Ok(mut f) = shared.flows.lock() {
-            f.record(flow("upstream-error"), started);
-        }
+        shared.record(&session, flow("upstream-error"), started);
         return Ok(());
     };
     upstream.write_all(&head).await?;
-    if let Ok(mut f) = shared.flows.lock() {
-        f.record(flow("tunnelled"), started);
-    }
+    shared.record(&session, flow("tunnelled"), started);
     let _ = tokio::io::copy_bidirectional(&mut phone, &mut upstream).await;
     Ok(())
 }

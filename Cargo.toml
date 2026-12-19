@@ -15,7 +15,7 @@ anyhow = "1.0.105"
 base64 = "0.23.1"
 boringtun = "0.7.1"
 bytes = "1.12.2"
-clap = { version = "4.6.10", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
 futures-util = "0.3.34"
 hex = "0.4.3"
 ipstack = "1.1.1"

@@ -2,16 +2,15 @@
 //! WireGuard mode, offline: boringtun clients play the phones.
 
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use fault_proxy::ca::{self, Ca};
-use fault_proxy::engine::Engine;
-use fault_proxy::flows::FlowLog;
 use fault_proxy::proxy::{ProxyConfig, Shared};
 use fault_proxy::rules;
+use fault_proxy::sessions::Sessions;
 use fault_proxy::sniff::{dns_nxdomain, dns_qname, tls_sni};
 use fault_proxy::wireguard::{self, PeerFile, SERVER_IP, WgCore};
 
@@ -170,13 +169,9 @@ async fn full_stack_answers_resolver_discovery_over_real_udp() {
     let server_public = PublicKey::from(&server);
     let core = Arc::new(WgCore::new(server, std::slice::from_ref(&phone)).unwrap());
     let scope = rama::graceful::Scope::new();
-    let shared = Arc::new(Shared {
-        engine: Mutex::new(Engine::new(&rules::parse("version: 1\n").unwrap(), 1, Instant::now()).unwrap()),
-        flows: Mutex::new(FlowLog::default()),
-        ca: Arc::new(Ca::from_pem(&ca::generate_pem("wg test CA").unwrap()).unwrap()),
-        config: ProxyConfig::default(),
-        scope: scope.clone_weak(),
-    });
+    let sessions = Sessions::new(&rules::parse("version: 1\n").unwrap(), 1, Instant::now()).unwrap();
+    let ca = Arc::new(Ca::from_pem(&ca::generate_pem("wg test CA").unwrap()).unwrap());
+    let shared = Arc::new(Shared::new(sessions, ca, ProxyConfig::default(), scope.clone_weak()));
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let server_addr = socket.local_addr().unwrap();
     tokio::spawn(wireguard::serve(socket, core, shared));

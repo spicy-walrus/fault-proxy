@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context as _, Result};
@@ -10,16 +10,18 @@ use clap::{Parser, Subcommand};
 use fault_proxy::ca::Ca;
 use fault_proxy::client::{self, Client};
 use fault_proxy::control::{self, Control, SESSION};
-use fault_proxy::engine::Engine;
-use fault_proxy::flows::FlowLog;
 use fault_proxy::proxy::{self, ProxyConfig, Shared};
 use fault_proxy::rules;
+use fault_proxy::sessions::Sessions;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
 #[derive(Parser)]
 #[command(name = "fault-proxy", version, about = "Programmable HTTPS fault proxy for mobile and web tests")]
 struct Cli {
+    /// Session the client commands act on (one per device or test).
+    #[arg(long, global = true, env = "FAULT_PROXY_SESSION", default_value = SESSION)]
+    session: String,
     #[command(subcommand)]
     command: Command,
 }
@@ -45,6 +47,11 @@ enum Command {
         wireguard: bool,
         #[arg(long, default_value_t = 51820)]
         wg_port: u16,
+    },
+    /// Sessions: one per device or test, each with its own rules, counters and flows.
+    Session {
+        #[command(subcommand)]
+        action: SessionAction,
     },
     /// WireGuard peers: one per phone.
     Wg {
@@ -90,6 +97,27 @@ enum Command {
         #[command(subcommand)]
         action: CaAction,
     },
+}
+
+#[derive(Subcommand)]
+enum SessionAction {
+    /// Start a session. It claims traffic from a WireGuard peer or a source IP; with neither, only requests carrying
+    /// `X-Fault-Session: NAME` reach it.
+    New {
+        name: String,
+        #[arg(long)]
+        peer: Option<String>,
+        #[arg(long)]
+        source: Option<std::net::IpAddr>,
+        /// Rules document to start with.
+        #[arg(long)]
+        rules: Option<PathBuf>,
+        #[arg(long)]
+        seed: Option<u64>,
+    },
+    List,
+    /// End a session and print its final summary. Exits 1 if any expectation failed.
+    End { name: String },
 }
 
 #[derive(Subcommand)]
@@ -151,10 +179,29 @@ fn print(v: &Value) {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let dir = client::config_dir();
-    let session = format!("/v1/sessions/{SESSION}");
+    let session = format!("/v1/sessions/{}", cli.session);
     match cli.command {
         Command::Serve { bind, port, control_port, rules: rules_file, seed, wireguard, wg_port } => {
             serve(&dir, &bind, port, control_port, rules_file, seed, wireguard.then_some(wg_port)).await
+        }
+        Command::Session { action } => {
+            let c = Client::from_env(&dir)?;
+            match action {
+                SessionAction::New { name, peer, source, rules: file, seed } => {
+                    let document = file.map(|f| std::fs::read_to_string(&f).with_context(|| format!("read {}", f.display()))).transpose()?;
+                    let body = json!({"name": name, "client": {"wireguard_peer": peer, "source": source}, "seed": seed, "document": document});
+                    print(&c.ok("POST", "/v1/sessions", Some(&body.to_string())).await?);
+                }
+                SessionAction::List => print(&c.ok("GET", "/v1/sessions", None).await?),
+                SessionAction::End { name } => {
+                    let v = c.ok("DELETE", &format!("/v1/sessions/{name}"), None).await?;
+                    print(&v);
+                    if v["expectations"].as_array().is_some_and(|e| e.iter().any(|x| x["passed"] == false)) {
+                        std::process::exit(1);
+                    }
+                }
+            }
+            Ok(())
         }
         Command::Wg { action: WgAction::Peer { action } } => {
             use fault_proxy::wireguard;
@@ -199,7 +246,7 @@ async fn main() -> Result<()> {
         }
         Command::Mcp => {
             use rmcp::ServiceExt as _;
-            let server = fault_proxy::mcp::FaultProxyMcp::new(Client::from_env(&dir)?);
+            let server = fault_proxy::mcp::FaultProxyMcp::new(Client::from_env(&dir)?, &cli.session);
             server.serve(rmcp::transport::stdio()).await?.waiting().await?;
             Ok(())
         }
@@ -255,13 +302,8 @@ async fn serve(dir: &std::path::Path, bind: &str, port: u16, control_port: u16, 
         None => (rules::Document { version: 1, ..Default::default() }, PathBuf::from(".")),
     };
     let scope = rama::graceful::Scope::new();
-    let shared = Arc::new(Shared {
-        engine: Mutex::new(Engine::new(&doc, seed, Instant::now()).map_err(anyhow::Error::msg)?),
-        flows: Mutex::new(FlowLog::default()),
-        ca: ca.clone(),
-        config: ProxyConfig { rules_dir, ..Default::default() },
-        scope: scope.clone_weak(),
-    });
+    let sessions = Sessions::new(&doc, seed, Instant::now()).map_err(anyhow::Error::msg)?;
+    let shared = Arc::new(Shared::new(sessions, ca.clone(), ProxyConfig { rules_dir, ..Default::default() }, scope.clone_weak()));
     let proxy_listener = TcpListener::bind((bind, port)).await.with_context(|| format!("bind proxy {bind}:{port}"))?;
     let proxy_addr: SocketAddr = proxy_listener.local_addr()?;
     // The control API is loopback-only, whatever the proxy binds to.

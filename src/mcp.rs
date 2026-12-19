@@ -9,11 +9,33 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::client::Client;
-use crate::control::SESSION;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
 pub struct FaultProxyMcp {
     client: Client,
+    /// The session every tool acts on (this connection's agent): `session_use` changes it.
+    session: Arc<Mutex<String>>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SessionName {
+    /// Session name: letters, digits, - and _.
+    pub name: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct NewSession {
+    /// Session name: letters, digits, - and _.
+    pub name: String,
+    /// Claim this WireGuard peer's traffic (`fault-proxy wg peer list`).
+    pub wireguard_peer: Option<String>,
+    /// Claim traffic from this source IP (an emulator or a second machine).
+    pub source: Option<String>,
+    /// Rules document (YAML or JSON) to start with.
+    pub document: Option<String>,
+    /// Switch this connection to the new session (default true).
+    pub r#use: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -155,8 +177,13 @@ fn base_rule(t: &Target) -> Map<String, Value> {
 
 #[tool_router]
 impl FaultProxyMcp {
-    pub fn new(client: Client) -> Self {
-        Self { client }
+    pub fn new(client: Client, session: &str) -> Self {
+        Self { client, session: Arc::new(Mutex::new(session.to_string())) }
+    }
+
+    /// `/v1/sessions/<current>`.
+    fn s(&self) -> String {
+        format!("/v1/sessions/{}", self.session.lock().map(|s| s.clone()).unwrap_or_else(|_| crate::sessions::DEFAULT.into()))
     }
 
     async fn api(&self, method: &str, path: &str, body: Option<String>) -> Result<CallToolResult, McpError> {
@@ -170,17 +197,57 @@ impl FaultProxyMcp {
     async fn arm(&self, rule: Map<String, Value>, position: Option<&str>) -> Result<CallToolResult, McpError> {
         let rule = Value::Object(rule);
         let q = if position == Some("last") { "?position=last" } else { "" };
-        match self.client.call("POST", &format!("/v1/sessions/{SESSION}/rules{q}"), Some(&rule.to_string())).await {
+        match self.client.call("POST", &format!("{}/rules{q}", self.s()), Some(&rule.to_string())).await {
             Ok((status, value)) if (200..300).contains(&status) => Ok(CallToolResult::structured(json!({"id": value["id"], "armed": rule}))),
             Ok((_, value)) => Ok(CallToolResult::structured_error(json!({"error": value, "rule": rule}))),
             Err(e) => Err(McpError::internal_error(format!("{e:#}"), None)),
         }
     }
 
+    #[tool(description = "Sessions: one per device or test, each with its own rules, counters and flows. Lists them and which one this connection uses.", annotations(read_only_hint = true, open_world_hint = false))]
+    async fn session_list(&self) -> Result<CallToolResult, McpError> {
+        let list = self.client.ok("GET", "/v1/sessions", None).await.map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
+        Ok(CallToolResult::structured(json!({"current": self.s().trim_start_matches("/v1/sessions/"), "sessions": list["sessions"]})))
+    }
+
+    #[tool(description = "Start a session that claims one device's traffic (a WireGuard peer or a source IP), so its faults and counts stay separate from other devices. Switches this connection to it unless `use` is false.", annotations(open_world_hint = false))]
+    async fn session_create(&self, Parameters(p): Parameters<NewSession>) -> Result<CallToolResult, McpError> {
+        let body = json!({"name": p.name, "client": {"wireguard_peer": p.wireguard_peer, "source": p.source}, "document": p.document});
+        let result = self.api("POST", "/v1/sessions", Some(body.to_string())).await?;
+        if result.is_error != Some(true) && p.r#use != Some(false)
+            && let Ok(mut s) = self.session.lock()
+        {
+            *s = p.name;
+        }
+        Ok(result)
+    }
+
+    #[tool(description = "Make every other tool act on this session (it must exist).", annotations(idempotent_hint = true, open_world_hint = false))]
+    async fn session_use(&self, Parameters(p): Parameters<SessionName>) -> Result<CallToolResult, McpError> {
+        let result = self.api("GET", &format!("/v1/sessions/{}", p.name), None).await?;
+        if result.is_error != Some(true)
+            && let Ok(mut s) = self.session.lock()
+        {
+            *s = p.name.clone();
+        }
+        Ok(result)
+    }
+
+    #[tool(description = "End a session: returns its final summary and expectation results, and frees its device for `default`. This connection falls back to `default` if it was using it.", annotations(destructive_hint = true, open_world_hint = false))]
+    async fn session_end(&self, Parameters(p): Parameters<SessionName>) -> Result<CallToolResult, McpError> {
+        let result = self.api("DELETE", &format!("/v1/sessions/{}", p.name), None).await?;
+        if let Ok(mut s) = self.session.lock()
+            && *s == p.name
+        {
+            *s = crate::sessions::DEFAULT.into();
+        }
+        Ok(result)
+    }
+
     #[tool(description = "Daemon health (version, proxy address, CA fingerprint) and the session summary.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn status(&self) -> Result<CallToolResult, McpError> {
         let health = self.client.ok("GET", "/v1/health", None).await.map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
-        let summary = self.client.ok("GET", &format!("/v1/sessions/{SESSION}/summary"), None).await.map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
+        let summary = self.client.ok("GET", &format!("{}/summary", self.s()), None).await.map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
         Ok(CallToolResult::structured(json!({"health": health, "summary": summary})))
     }
 
@@ -199,32 +266,32 @@ impl FaultProxyMcp {
 
     #[tool(description = "Armed rules with match counts, hits and remaining limits.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn rule_list(&self) -> Result<CallToolResult, McpError> {
-        self.api("GET", &format!("/v1/sessions/{SESSION}/rules"), None).await
+        self.api("GET", &format!("{}/rules", self.s()), None).await
     }
 
     #[tool(description = "Disarm one rule by id.", annotations(idempotent_hint = true, open_world_hint = false))]
     async fn rule_disarm(&self, Parameters(p): Parameters<RuleId>) -> Result<CallToolResult, McpError> {
-        self.api("DELETE", &format!("/v1/sessions/{SESSION}/rules/{}", p.id), None).await
+        self.api("DELETE", &format!("{}/rules/{}", self.s(), p.id), None).await
     }
 
     #[tool(description = "Disarm every rule in the session.", annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     async fn rule_disarm_all(&self) -> Result<CallToolResult, McpError> {
-        self.api("DELETE", &format!("/v1/sessions/{SESSION}/rules"), None).await
+        self.api("DELETE", &format!("{}/rules", self.s()), None).await
     }
 
     #[tool(description = "Arm every rule and expectation in a rules document (YAML or JSON).", annotations(open_world_hint = false))]
     async fn scenario_arm(&self, Parameters(p): Parameters<Document>) -> Result<CallToolResult, McpError> {
-        self.api("POST", &format!("/v1/sessions/{SESSION}/scenarios"), Some(p.document)).await
+        self.api("POST", &format!("{}/scenarios", self.s()), Some(p.document)).await
     }
 
     #[tool(description = "Counts per outcome and rule, rule hits, and expectation results.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn session_summary(&self) -> Result<CallToolResult, McpError> {
-        self.api("GET", &format!("/v1/sessions/{SESSION}/summary"), None).await
+        self.api("GET", &format!("{}/summary", self.s()), None).await
     }
 
     #[tool(description = "Clear recorded flows and counters; keep the rules.", annotations(idempotent_hint = true, open_world_hint = false))]
     async fn session_reset(&self) -> Result<CallToolResult, McpError> {
-        self.api("POST", &format!("/v1/sessions/{SESSION}/reset"), None).await
+        self.api("POST", &format!("{}/reset", self.s()), None).await
     }
 
     #[tool(description = "Recent flows (newest first): host, method, path, status, outcome, rule. Never bodies or header values.", annotations(read_only_hint = true, open_world_hint = false))]
@@ -236,23 +303,23 @@ impl FaultProxyMcp {
         if let Some(o) = p.outcome {
             q.push_str(&format!("&outcome={o}"));
         }
-        self.api("GET", &format!("/v1/sessions/{SESSION}/flows?{q}"), None).await
+        self.api("GET", &format!("{}/flows?{q}", self.s()), None).await
     }
 
     #[tool(description = "Block until `count` requests match (or time out). Use it to sync with the app before checking the UI.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn wait_for(&self, Parameters(p): Parameters<WaitFor>) -> Result<CallToolResult, McpError> {
         let body = json!({"match": p.matcher, "count": p.count.unwrap_or(1), "timeout_ms": p.timeout_ms.unwrap_or(10_000).min(120_000)});
-        self.api("POST", &format!("/v1/sessions/{SESSION}/wait"), Some(body.to_string())).await
+        self.api("POST", &format!("{}/wait", self.s()), Some(body.to_string())).await
     }
 
     #[tool(description = "Add expectations (checked by `verify`). Results report counts and pass/fail only.", annotations(open_world_hint = false))]
     async fn expect_add(&self, Parameters(p): Parameters<Expectations>) -> Result<CallToolResult, McpError> {
-        self.api("POST", &format!("/v1/sessions/{SESSION}/expect"), Some(p.expectations.to_string())).await
+        self.api("POST", &format!("{}/expect", self.s()), Some(p.expectations.to_string())).await
     }
 
     #[tool(description = "Check every expectation now.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn verify(&self) -> Result<CallToolResult, McpError> {
-        self.api("POST", &format!("/v1/sessions/{SESSION}/verify"), None).await
+        self.api("POST", &format!("{}/verify", self.s()), None).await
     }
 
     #[tool(description = "The CA certificate's SHA-256 fingerprint and DER (base64), to check or install trust on a device.", annotations(read_only_hint = true, open_world_hint = false))]
@@ -345,7 +412,9 @@ impl ServerHandler for FaultProxyMcp {
             "fault-proxy makes chosen HTTPS requests fail, slow down or return fixtures, for testing an app's error states. \
              Typical loop: arm a fault (fault_status, fault_connection, mock_response…) with `times: 1`, drive the app, \
              `wait_for` the request, check the UI, then `rule_disarm` or `verify`. `flows_list` shows what happened. \
-             Writes to target hosts are blocked unless a rule answers them.",
+             Writes to target hosts are blocked unless a rule answers them. \
+             With several devices, `session_create` one session per device (by WireGuard peer or source IP) so faults \
+             and counts stay apart; tools act on this connection's current session (`session_list`).",
         )
     }
 }

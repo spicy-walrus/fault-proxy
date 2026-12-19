@@ -32,7 +32,8 @@ Client config example (Claude Code / Codex):
 - **Redaction**: outputs never contain the control secret, the CA private key, `Authorization`/`Cookie`
   values, or keys on the redaction list. Bodies only appear when the session captures bodies and the call
   passes `include_body: true`.
-- **Session argument**: optional everywhere; defaults to the session named by `FAULT_PROXY_SESSION` or `default`.
+- **Current session**: each MCP connection (one agent) has one; every tool acts on it. It starts as `--session`,
+  `FAULT_PROXY_SESSION` or `default`; `session_create` and `session_use` change it.
 
 ## Tools
 
@@ -50,8 +51,9 @@ Client config example (Claude Code / Codex):
 
 | Tool | Hints | Purpose |
 |---|---|---|
-| `session_create` | — | `{name, client?, seed?, capture_bodies?}` → session id |
-| `session_list` | read-only | Sessions with rule counts and hit totals |
+| `session_create` | — | `{name, wireguard_peer?, source?, document?, use?: true}`; switches to it unless `use: false` |
+| `session_use` | idempotent | Make every other tool act on this session |
+| `session_list` | read-only | Sessions with rule and flow counts, and which one this connection uses |
 | `session_summary` | read-only | Counts per rule and outcome, expectation results, blocked writes |
 | `session_reset` | idempotent | Clear counters and flows, keep rules |
 | `session_end` | destructive | Disarm everything in it and return the final summary |

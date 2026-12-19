@@ -5,16 +5,15 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fault_proxy::ca::{self, Ca};
 use fault_proxy::client::Client;
 use fault_proxy::control::{self, Control};
-use fault_proxy::engine::Engine;
-use fault_proxy::flows::FlowLog;
 use fault_proxy::proxy::{PrefixedIo, ProxyConfig, Shared};
 use fault_proxy::rules;
+use fault_proxy::sessions::Sessions;
 use rama::Layer;
 use rama::Service;
 use rama::http::body::util::BodyExt as _;
@@ -60,7 +59,8 @@ async fn upstream(scope: &rama::graceful::Scope) -> (u16, Arc<AtomicUsize>, Vec<
                     let counter = counter.clone();
                     async move {
                         counter.fetch_add(1, Ordering::SeqCst);
-                        let body = serde_json::json!({"path": req.uri().request_target(), "method": req.method().as_str(), "items": [1, 2, 3]});
+                        let leaked = req.headers().contains_key("x-fault-session");
+                        let body = serde_json::json!({"path": req.uri().request_target(), "method": req.method().as_str(), "items": [1, 2, 3], "leaked": leaked});
                         Ok::<_, Infallible>(Response::new(Body::from(body.to_string())))
                     }
                 });
@@ -77,13 +77,8 @@ async fn harness(yaml: &str, allow_private_tunnels: bool) -> Harness {
     let ca = Arc::new(Ca::from_pem(&ca::generate_pem("fault-proxy test CA").unwrap()).unwrap());
     let proxy_ca = ca.cert_der().to_vec();
     let doc = rules::parse(yaml).unwrap();
-    let shared = Arc::new(Shared {
-        engine: Mutex::new(Engine::new(&doc, 1, Instant::now()).unwrap()),
-        flows: Mutex::new(FlowLog::default()),
-        ca,
-        config: ProxyConfig { rules_dir: "examples".into(), allow_private_tunnels, verify_upstream: false },
-        scope: scope.clone_weak(),
-    });
+    let config = ProxyConfig { rules_dir: "examples".into(), allow_private_tunnels, verify_upstream: false };
+    let shared = Arc::new(Shared::new(Sessions::new(&doc, 1, Instant::now()).unwrap(), ca, config, scope.clone_weak()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = listener.local_addr().unwrap();
     tokio::spawn(fault_proxy::proxy::serve(listener, shared.clone()));
@@ -124,6 +119,10 @@ async fn https(h: &Harness, root: &[u8], request: &str) -> Result<String, String
     }
 }
 
+fn default_summary(h: &Harness) -> fault_proxy::flows::Summary {
+    h.shared.sessions.lock().unwrap().get(fault_proxy::sessions::DEFAULT).unwrap().flows.summary()
+}
+
 fn get(path: &str) -> String {
     format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
 }
@@ -138,7 +137,7 @@ async fn target_is_decrypted_with_a_leaf_from_our_ca_and_rules_answer_locally() 
     assert!(resp.starts_with("HTTP/1.1 503"), "{resp}");
     assert!(resp.contains(r#"{"error":"maintenance"}"#), "{resp}");
     assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0);
-    let summary = h.shared.flows.lock().unwrap().summary();
+    let summary = default_summary(&h);
     assert_eq!(summary.by_rule.get("down"), Some(&1));
     assert_eq!(summary.by_outcome.get("served"), Some(&1));
 }
@@ -213,7 +212,7 @@ async fn non_targets_tunnel_unread_but_never_to_private_addresses_by_default() {
     // [3] by default, localhost resolves to loopback and the tunnel is refused.
     let h = harness("version: 1\ntargets: [api.example.com]\n", false).await;
     assert!(https(&h, &h.upstream_ca, &get("/hello")).await.is_err());
-    assert_eq!(h.shared.flows.lock().unwrap().summary().by_outcome.get("refused"), Some(&1));
+    assert_eq!(default_summary(&h).by_outcome.get("refused"), Some(&1));
 }
 
 #[tokio::test]
@@ -374,4 +373,46 @@ async fn mcp_lists_annotated_tools_and_a_shortcut_arms_exactly_what_it_returns()
     send(serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"rule_arm","arguments":{"rule":{"match":{"path":"/a/**/b"},"respond":{"status":503}}}}})).await;
     let bad = reply(&mut lines, 5).await;
     assert_eq!(bad["result"]["isError"], true, "a bad rule comes back as a tool error with the reason: {bad}");
+
+    // session_create switches this connection: the next shortcut arms in the new session, not `default`.
+    send(serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"session_create","arguments":{"name":"agent-1"}}})).await;
+    assert_ne!(reply(&mut lines, 6).await["result"]["isError"], true);
+    send(serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"fault_status","arguments":{"path":"/only-here","status":500}}})).await;
+    reply(&mut lines, 7).await;
+    let rules_in = |s: &'static str| {
+        let c = h.control.clone();
+        async move { c.ok("GET", &format!("/v1/sessions/{s}/rules"), None).await.unwrap()["rules"].as_array().unwrap().len() }
+    };
+    assert_eq!(rules_in("agent-1").await, 1);
+    assert_eq!(rules_in("default").await, 1, "default keeps only the earlier /v1/bills rule");
+    send(serde_json::json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"session_list","arguments":{}}})).await;
+    assert_eq!(reply(&mut lines, 8).await["result"]["structuredContent"]["current"], "agent-1");
+}
+
+#[tokio::test]
+async fn sessions_keep_rules_and_flows_apart_and_the_header_never_leaks() {
+    // Session "b" targets localhost with a 503; `default` targets nothing. The host is decrypted for everyone because
+    // one session targets it, but only requests routed to "b" see its rule.
+    let h = harness("version: 1\n", false).await;
+    let doc = "version: 1\ntargets: [localhost]\nrules:\n  - id: down\n    match: { path: /x }\n    respond: { status: 503 }\n";
+    let (status, _) = h.control.call("POST", "/v1/sessions", Some(&serde_json::json!({"name": "b", "document": doc}).to_string())).await.unwrap();
+    assert_eq!(status, 201);
+
+    let plain = https(&h, &h.proxy_ca, &get("/x")).await.unwrap();
+    assert!(plain.starts_with("HTTP/1.1 200"), "{plain}");
+    let routed = https(&h, &h.proxy_ca, "GET /x HTTP/1.1\r\nHost: localhost\r\nX-Fault-Session: b\r\nConnection: close\r\n\r\n").await.unwrap();
+    assert!(routed.starts_with("HTTP/1.1 503"), "{routed}");
+    let forwarded = https(&h, &h.proxy_ca, "GET /y HTTP/1.1\r\nHost: localhost\r\nX-Fault-Session: b\r\nConnection: close\r\n\r\n").await.unwrap();
+    assert!(forwarded.contains(r#""leaked":false"#), "the session header reached the backend: {forwarded}");
+
+    assert_eq!(default_summary(&h).by_outcome.get("forwarded"), Some(&1));
+    let b = h.control.ok("GET", "/v1/sessions/b/summary", None).await.unwrap();
+    assert_eq!(b["flows"]["by_rule"]["down"], 1);
+    assert_eq!(b["flows"]["by_outcome"]["forwarded"], 1);
+
+    // Ending returns the final summary; the name is then free and `default` can't be ended.
+    let ended = h.control.ok("DELETE", "/v1/sessions/b", None).await.unwrap();
+    assert_eq!(ended["flows"]["total"], 2);
+    assert_eq!(h.control.call("GET", "/v1/sessions/b/rules", None).await.unwrap().0, 404);
+    assert_eq!(h.control.call("DELETE", "/v1/sessions/default", None).await.unwrap().0, 409);
 }

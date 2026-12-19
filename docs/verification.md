@@ -20,3 +20,11 @@ Setup: `fault-proxy wg peer add` for each phone (one key and tunnel address per 
 
 Earlier spike runs (connection resets, HTTP rules, apps that ignore the Wi-Fi proxy): see
 [`spikes/wg-relay`](../spikes/wg-relay/).
+
+## 20 Dec 2026 — sessions per device, two phones at once
+
+`fault-proxy session new iphone --peer iphone --rules <503 once on the status endpoint>`; `default` had no rules. Both
+tunnels on, the app cold-started on both phones together:
+- the iPhone's request landed in session `iphone`: 503 served, the app showed its error screen;
+- the Android phone's identical request landed in `default` and was forwarded (200);
+- `session end iphone` returned the final summary (`status-down: 1`).

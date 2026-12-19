@@ -5,7 +5,7 @@ simulator or browser at it, then tell it — from a test, a Maestro flow, the co
 which requests should fail, slow down, hang, reset or come back with a fixture.
 
 > **Status: early.** Explicit-proxy and WireGuard modes, TLS interception, the rule engine, the control API, the
-> CLI and the MCP server work (one session). Next: sessions per device, `doctor`, the npm/Maestro adapters.
+> CLI, the MCP server and sessions per device work. Next: `doctor`, the npm/Maestro adapters, agent skills.
 > The spec lives in [`docs/spec/`](docs/spec/).
 
 ## Quick start
@@ -29,6 +29,18 @@ On the phone: WireGuard app → add tunnel from the QR code → switch it on. In
 `http://10.66.0.1/ca.crt` (through the tunnel) and trust it. One peer per device. macOS asks once to allow
 incoming connections for the binary.
 
+### Several devices at once (sessions)
+
+```sh
+fault-proxy session new iphone --peer my-iphone --rules iphone-faults.yaml   # claims that peer's traffic
+fault-proxy session new emu --source 10.0.2.15                               # or a source address
+fault-proxy --session iphone summary                                         # or FAULT_PROXY_SESSION=iphone
+fault-proxy session end iphone                                               # final summary; exit 1 if an expectation failed
+```
+
+Each session has its own rules, counters, expectations and flows. Traffic nobody claims goes to `default`.
+Browsers sharing one proxy pick a session per request with an `X-Fault-Session: NAME` header (never forwarded).
+
 ### For AI agents (MCP)
 
 With `fault-proxy serve` running, add the MCP server to your agent:
@@ -37,9 +49,10 @@ With `fault-proxy serve` running, add the MCP server to your agent:
 { "mcpServers": { "fault-proxy": { "command": "fault-proxy", "args": ["mcp"] } } }
 ```
 
-20 tools so far: status, lint, arm/list/disarm rules, scenarios, flows, `wait_for`, expectations and `verify`,
-CA info, and shortcuts (`fault_status`, `fault_delay`, `fault_connection`, `fault_flaky`, `mock_response`,
-`rewrite_response`) that return exactly the rule they armed. The full set is in [03 MCP](docs/spec/03-mcp.md).
+24 tools so far: status, lint, sessions (`session_create`/`use`/`list`/`end`), arm/list/disarm rules,
+scenarios, flows, `wait_for`, expectations and `verify`, CA info, and shortcuts (`fault_status`, `fault_delay`, `fault_connection`, `fault_flaky`, `mock_response`,
+`rewrite_response`) that return exactly the rule they armed. Tools act on the connection's current session:
+`fault-proxy mcp --session NAME` starts there, `session_create` switches to the new one. The full set is in [03 MCP](docs/spec/03-mcp.md).
 
 The CA and the control secret live in `~/.config/fault-proxy/` (mode 0600; override with `FAULT_PROXY_HOME`).
 Building needs `cmake` (for the aws-lc crypto backend).

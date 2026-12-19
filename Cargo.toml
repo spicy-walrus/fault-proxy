@@ -12,11 +12,20 @@ exclude = ["spikes"]
 
 [dependencies]
 anyhow = "1.0.105"
+bytes = "1.12.2"
+futures-util = "0.3.34"
+rama = { version = "0.5.0", features = ["http-full", "rustls", "aws-lc"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 regex = "1.13.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde-saphyr = "3.1.0"
 serde_json = "1.0.157"
 thiserror = "2.0.21"
+time = "0.3.55"
+tokio = { version = "1.54.2", features = ["full"] }
 
 [lints.clippy]
 unwrap_used = "warn"
+
+[dev-dependencies]
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }

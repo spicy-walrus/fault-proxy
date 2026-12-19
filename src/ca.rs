@@ -1,0 +1,117 @@
+//! The certificate authority: one per machine, kept in a 0600 file. Issues and caches a leaf per host for TLS
+//! interception (decision 0005: rcgen behind a rustls certificate resolver).
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context as _, Result, anyhow};
+use rama::tls::rustls::dep::rustls::crypto::aws_lc_rs;
+use rama::tls::rustls::dep::rustls::pki_types::pem::PemObject as _;
+use rama::tls::rustls::dep::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rama::tls::rustls::dep::rustls::server::{ClientHello, ResolvesServerCert};
+use rama::tls::rustls::dep::rustls::sign::CertifiedKey;
+use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+
+pub struct Ca {
+    issuer: Issuer<'static, KeyPair>,
+    der: CertificateDer<'static>,
+    cache: Mutex<HashMap<String, Arc<CertifiedKey>>>,
+}
+
+impl fmt::Debug for Ca {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Ca")
+    }
+}
+
+/// A new CA: private key and certificate in one PEM (the same layout as mitmproxy's `mitmproxy-ca.pem`).
+pub fn generate_pem(common_name: &str) -> Result<String> {
+    let key = KeyPair::generate()?;
+    let mut params = CertificateParams::new(Vec::<String>::new())?;
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.distinguished_name.push(DnType::CommonName, common_name);
+    params.distinguished_name.push(DnType::OrganizationName, "fault-proxy");
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign, KeyUsagePurpose::DigitalSignature];
+    let now = time::OffsetDateTime::now_utc();
+    params.not_before = now - time::Duration::days(1);
+    params.not_after = now + time::Duration::days(365);
+    Ok(format!("{}{}", key.serialize_pem(), params.self_signed(&key)?.pem()))
+}
+
+fn pem_blocks(pem: &str) -> Vec<String> {
+    pem.split("-----BEGIN ")
+        .skip(1)
+        .filter_map(|rest| {
+            let end = rest.find("-----END ")?;
+            let body = &rest[..end];
+            let label = body.split("-----").next()?;
+            Some(format!("-----BEGIN {body}-----END {label}-----\n"))
+        })
+        .collect()
+}
+
+impl Ca {
+    pub fn from_pem(pem: &str) -> Result<Self> {
+        let blocks = pem_blocks(pem);
+        let cert = blocks.iter().find(|b| b.starts_with("-----BEGIN CERTIFICATE")).context("no certificate in the CA file")?;
+        let key = blocks.iter().find(|b| b.contains("PRIVATE KEY")).context("no private key in the CA file")?;
+        let key = if key.contains("RSA PRIVATE KEY") {
+            KeyPair::from_pem_and_sign_algo(key, &rcgen::PKCS_RSA_SHA256)?
+        } else {
+            KeyPair::from_pem(key)?
+        };
+        let der = CertificateDer::from_pem_slice(cert.as_bytes()).map_err(|e| anyhow!("parse CA certificate: {e}"))?;
+        Ok(Self { issuer: Issuer::from_ca_cert_pem(cert, key)?, der, cache: Mutex::default() })
+    }
+
+    /// Load the CA at `path`, creating it (mode 0600) if it doesn't exist.
+    pub fn load_or_create(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+            f.write_all(generate_pem("fault-proxy CA (test only)")?.as_bytes())?;
+        }
+        Self::from_pem(&std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?)
+    }
+
+    /// The CA certificate (DER), for devices to trust.
+    pub fn cert_der(&self) -> &[u8] {
+        self.der.as_ref()
+    }
+
+    /// A leaf certificate for `host`, signed by this CA. Cached per host.
+    pub fn leaf(&self, host: &str) -> Result<Arc<CertifiedKey>> {
+        let host = host.to_ascii_lowercase();
+        if let Some(hit) = self.cache.lock().map_err(|_| anyhow!("CA cache poisoned"))?.get(&host) {
+            return Ok(hit.clone());
+        }
+        let key = KeyPair::generate()?; // ECDSA P-256
+        let mut params = CertificateParams::new(vec![host.clone()])?;
+        params.distinguished_name.push(DnType::CommonName, &host);
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let now = time::OffsetDateTime::now_utc();
+        params.not_before = now - time::Duration::days(1);
+        params.not_after = now + time::Duration::days(30); // Apple rejects server certificates valid for over 825 days
+        let cert = params.signed_by(&key, &self.issuer)?;
+        let signing_key = aws_lc_rs::default_provider()
+            .key_provider
+            .load_private_key(PrivateKeyDer::Pkcs8(key.serialize_der().into()))
+            .map_err(|e| anyhow!("load leaf key: {e}"))?;
+        let leaf = Arc::new(CertifiedKey::new(vec![cert.der().clone(), self.der.clone()], signing_key));
+        self.cache.lock().map_err(|_| anyhow!("CA cache poisoned"))?.insert(host, leaf.clone());
+        Ok(leaf)
+    }
+}
+
+impl ResolvesServerCert for Ca {
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let host = hello.server_name()?;
+        self.leaf(host).map_err(|e| eprintln!("issue certificate for {host}: {e:#}")).ok()
+    }
+}

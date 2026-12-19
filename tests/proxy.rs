@@ -1,0 +1,242 @@
+#![allow(clippy::unwrap_used)] // tests panic on purpose
+//! Contract cases for explicit-proxy mode (docs/spec/06, numbers in brackets), end to end on loopback:
+//! client → CONNECT → fault-proxy → (local HTTPS upstream).
+
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use fault_proxy::ca::{self, Ca};
+use fault_proxy::engine::Engine;
+use fault_proxy::flows::FlowLog;
+use fault_proxy::proxy::{PrefixedIo, ProxyConfig, Shared};
+use fault_proxy::rules;
+use rama::Layer;
+use rama::Service;
+use rama::http::body::util::BodyExt as _;
+use rama::http::server::HttpServer;
+use rama::http::{Body, Request, Response};
+use rama::service::service_fn;
+use rama::tls::rustls::server::{RustlsServerConfigExt, TlsAcceptorLayer};
+use rama::tls::server::TlsServerConfig;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::rustls::{self, pki_types::ServerName};
+
+struct Harness {
+    proxy: SocketAddr,
+    upstream_port: u16,
+    upstream_hits: Arc<AtomicUsize>,
+    proxy_ca: Vec<u8>,
+    upstream_ca: Vec<u8>,
+    shared: Arc<Shared>,
+    _scope: rama::graceful::Scope,
+}
+
+/// An HTTPS echo server on localhost with a certificate from its own CA: `{"path": ..., "method": ...}`.
+async fn upstream(scope: &rama::graceful::Scope) -> (u16, Arc<AtomicUsize>, Vec<u8>) {
+    let ca = Arc::new(Ca::from_pem(&ca::generate_pem("upstream test CA").unwrap()).unwrap());
+    let der = ca.cert_der().to_vec();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let weak = scope.clone_weak();
+    let counter = hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (ca, weak, counter) = (ca.clone(), weak.clone(), counter.clone());
+            tokio::spawn(async move {
+                let tls = TlsServerConfig::new().with_alpn_http_auto().with_modify_rustls_config(move |mut c| {
+                    c.cert_resolver = ca.clone();
+                    Ok(c)
+                });
+                let echo = service_fn(move |req: Request| {
+                    let counter = counter.clone();
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        let body = serde_json::json!({"path": req.uri().request_target(), "method": req.method().as_str(), "items": [1, 2, 3]});
+                        Ok::<_, Infallible>(Response::new(Body::from(body.to_string())))
+                    }
+                });
+                let _ = TlsAcceptorLayer::new(tls).into_layer(HttpServer::auto(weak).service(echo)).serve(PrefixedIo::new(sock, Vec::new())).await;
+            });
+        }
+    });
+    (port, hits, der)
+}
+
+async fn harness(yaml: &str, allow_private_tunnels: bool) -> Harness {
+    let scope = rama::graceful::Scope::new();
+    let (upstream_port, upstream_hits, upstream_ca) = upstream(&scope).await;
+    let ca = Arc::new(Ca::from_pem(&ca::generate_pem("fault-proxy test CA").unwrap()).unwrap());
+    let proxy_ca = ca.cert_der().to_vec();
+    let doc = rules::parse(yaml).unwrap();
+    let shared = Arc::new(Shared {
+        engine: Mutex::new(Engine::new(&doc, 1, Instant::now()).unwrap()),
+        flows: Mutex::new(FlowLog::default()),
+        ca,
+        config: ProxyConfig { rules_dir: "examples".into(), allow_private_tunnels, verify_upstream: false },
+        scope: scope.clone_weak(),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap();
+    tokio::spawn(fault_proxy::proxy::serve(listener, shared.clone()));
+    Harness { proxy, upstream_port, upstream_hits, proxy_ca, upstream_ca, shared, _scope: scope }
+}
+
+/// CONNECT through the proxy, then TLS trusting `root`, then send `request`; returns what came back (or the error).
+async fn https(h: &Harness, root: &[u8], request: &str) -> Result<String, String> {
+    let mut sock = TcpStream::connect(h.proxy).await.unwrap();
+    sock.write_all(format!("CONNECT localhost:{0} HTTP/1.1\r\nHost: localhost:{0}\r\n\r\n", h.upstream_port).as_bytes()).await.unwrap();
+    let mut reply = [0u8; 39];
+    sock.read_exact(&mut reply).await.map_err(|e| format!("connect reply: {e}"))?;
+    assert!(reply.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&reply));
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(root.to_vec().into()).unwrap();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("localhost").unwrap(), sock)
+        .await
+        .map_err(|e| format!("handshake: {e}"))?;
+    tls.write_all(request.as_bytes()).await.map_err(|e| format!("write: {e}"))?;
+    let mut out = Vec::new();
+    let res = tls.read_to_end(&mut out).await;
+    let text = String::from_utf8_lossy(&out).into_owned();
+    match res {
+        Ok(_) if !text.is_empty() => Ok(text),
+        Ok(_) => Err("connection closed without a response".into()),
+        Err(e) if text.is_empty() => Err(format!("read: {e}")),
+        Err(e) => Err(format!("partial response then {e}: {text}")),
+    }
+}
+
+fn get(path: &str) -> String {
+    format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+}
+
+const TARGET: &str = "version: 1\ntargets: [localhost]\n";
+
+#[tokio::test]
+async fn target_is_decrypted_with_a_leaf_from_our_ca_and_rules_answer_locally() {
+    // [1] the handshake only succeeds if the leaf chains to the proxy's CA; [6] the rule answers, upstream untouched.
+    let h = harness(&format!("{TARGET}rules:\n  - id: down\n    match: {{ path: /v1/status }}\n    respond: {{ status: 503, body: {{ error: maintenance }} }}\n"), false).await;
+    let resp = https(&h, &h.proxy_ca, &get("/v1/status")).await.unwrap();
+    assert!(resp.starts_with("HTTP/1.1 503"), "{resp}");
+    assert!(resp.contains(r#"{"error":"maintenance"}"#), "{resp}");
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0);
+    let summary = h.shared.flows.lock().unwrap().summary();
+    assert_eq!(summary.by_rule.get("down"), Some(&1));
+    assert_eq!(summary.by_outcome.get("served"), Some(&1));
+}
+
+#[tokio::test]
+async fn unmatched_requests_are_forwarded_upstream() {
+    let h = harness(TARGET, false).await;
+    let resp = https(&h, &h.proxy_ca, &get("/v1/bills?page=2")).await.unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    assert!(resp.contains(r#""path":"/v1/bills?page=2""#), "{resp}");
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn writes_to_targets_are_blocked_by_default() {
+    // [14]
+    let h = harness(TARGET, false).await;
+    let resp = https(&h, &h.proxy_ca, "POST /v1/payments HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
+    assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+    assert!(resp.contains("blocked-by-fault-proxy"));
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn connection_faults() {
+    // [12]
+    let h = harness(
+        &format!(
+            "{TARGET}rules:\n  - id: drop\n    match: {{ path: /reset }}\n    fail: {{ kind: reset }}\n  - id: cut\n    match: {{ path: /cut }}\n    fail: {{ kind: truncate, after_bytes: 10 }}\n  - id: junk\n    match: {{ path: /junk }}\n    fail: {{ kind: malformed }}\n  - id: drip\n    match: {{ path: /drip }}\n    fail: {{ kind: slow_body, bytes_per_sec: 200 }}\n"
+        ),
+        false,
+    )
+    .await;
+    let reset = https(&h, &h.proxy_ca, &get("/reset")).await;
+    assert!(reset.is_err(), "reset must not deliver a response: {reset:?}");
+
+    let cut = https(&h, &h.proxy_ca, &get("/cut")).await;
+    let text = match &cut {
+        Ok(t) => t.clone(),
+        Err(e) => e.clone(),
+    };
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or_default();
+    assert!(body.len() <= 10, "truncate sends at most after_bytes of the body, got {body:?} ({cut:?})");
+    assert!(text.contains("content-length: ") && !text.contains(r#""items":[1,2,3]}"#), "promised more than it sent: {text}");
+
+    let junk = https(&h, &h.proxy_ca, &get("/junk")).await.unwrap();
+    let junk_body = junk.split("\r\n\r\n").nth(1).unwrap();
+    assert!(serde_json::from_str::<serde_json::Value>(junk_body).is_err(), "malformed must not parse: {junk_body}");
+
+    let t = Instant::now();
+    let drip = https(&h, &h.proxy_ca, &get("/drip")).await.unwrap();
+    assert!(drip.contains(r#""items":[1,2,3]"#), "slow_body still delivers everything: {drip}");
+    assert!(t.elapsed() >= Duration::from_millis(250), "a ~60-byte body at 200 B/s takes a few hundred ms, took {:?}", t.elapsed());
+}
+
+#[tokio::test]
+async fn rewrite_merges_into_the_real_response() {
+    let h = harness(&format!("{TARGET}rules:\n  - id: empty\n    match: {{ path: /v1/items }}\n    forward:\n      rewrite:\n        merge: {{ items: [], extra: true }}\n"), false).await;
+    let resp = https(&h, &h.proxy_ca, &get("/v1/items")).await.unwrap();
+    let body: serde_json::Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(body["items"], serde_json::json!([]));
+    assert_eq!(body["extra"], serde_json::json!(true));
+    assert_eq!(body["path"], serde_json::json!("/v1/items"), "untouched fields stay");
+}
+
+#[tokio::test]
+async fn non_targets_tunnel_unread_but_never_to_private_addresses_by_default() {
+    // [2] with private tunnels allowed (test only), the client sees the upstream's own certificate.
+    let h = harness("version: 1\ntargets: [api.example.com]\n", true).await;
+    let resp = https(&h, &h.upstream_ca, &get("/hello")).await.unwrap();
+    assert!(resp.contains(r#""path":"/hello""#), "{resp}");
+    // [3] by default, localhost resolves to loopback and the tunnel is refused.
+    let h = harness("version: 1\ntargets: [api.example.com]\n", false).await;
+    assert!(https(&h, &h.upstream_ca, &get("/hello")).await.is_err());
+    assert_eq!(h.shared.flows.lock().unwrap().summary().by_outcome.get("refused"), Some(&1));
+}
+
+#[tokio::test]
+async fn plain_http_that_is_not_connect_gets_400() {
+    // [4]
+    let h = harness(TARGET, false).await;
+    let mut sock = TcpStream::connect(h.proxy).await.unwrap();
+    sock.write_all(b"GET http://localhost/ HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+    let mut out = String::new();
+    sock.read_to_string(&mut out).await.unwrap();
+    assert!(out.starts_with("HTTP/1.1 400"), "{out}");
+}
+
+#[test]
+fn public_address_check() {
+    use fault_proxy::proxy::is_public;
+    for private in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.1.1", "100.64.0.1", "::1", "fc00::1", "fe80::1", "::ffff:10.0.0.1"] {
+        assert!(!is_public(private.parse().unwrap()), "{private}");
+    }
+    for public in ["1.1.1.1", "104.18.8.84", "2606:4700::1111"] {
+        assert!(is_public(public.parse().unwrap()), "{public}");
+    }
+}
+
+#[tokio::test]
+async fn body_is_collected_for_matching() {
+    let h = harness(&format!("{TARGET}rules:\n  - id: big\n    match: {{ method: POST, path: /r, body: [{{ pointer: /reading, exists: true }}] }}\n    respond: {{ status: 422 }}\n"), false).await;
+    let body = r#"{"reading": 5}"#;
+    let resp = https(&h, &h.proxy_ca, &format!("POST /r HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())).await.unwrap();
+    assert!(resp.starts_with("HTTP/1.1 422"), "{resp}");
+    // Keep BodyExt in use for the echo server's body (compile-time check that the import path is right).
+    let _ = Body::from("x").collect().await.unwrap();
+}

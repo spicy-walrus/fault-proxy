@@ -1,0 +1,550 @@
+//! Explicit-proxy mode: an HTTP CONNECT listener. Target hosts are decrypted (TLS terminated with a leaf from
+//! the CA) and every request goes through the engine; other hosts are tunnelled unread, to public addresses only.
+
+use std::convert::Infallible;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, anyhow};
+use bytes::Bytes;
+use futures_util::stream;
+use rama::Layer;
+use rama::Service;
+use rama::error::BoxError;
+use rama::extensions::{Extensions, ExtensionsRef};
+use rama::graceful::WeakScope;
+use rama::http::body::util::BodyExt as _;
+use rama::http::client::EasyHttpWebClient;
+use rama::http::layer::map_response_body::MapResponseBodyLayer;
+use rama::http::layer::remove_header::{RemoveRequestHeaderLayer, RemoveResponseHeaderLayer};
+use rama::http::server::HttpServer;
+use rama::http::{Body, HeaderName, HeaderValue, Request, Response, StatusCode, Version, header};
+use rama::service::service_fn;
+use rama::tls::client::{ServerVerifyMode, TlsClientConfig};
+use rama::tls::rustls::server::{RustlsServerConfigExt, TlsAcceptorLayer};
+use rama::tls::server::TlsServerConfig;
+use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::ca::Ca;
+use crate::engine::{self, Decision, Engine};
+use crate::flows::{FlowLog, NewFlow};
+use crate::rules::{Action, Answer, Fail, FailKind, Forward, OnError, Rewrite};
+
+const MAX_HEAD: usize = 16 * 1024;
+const MAX_BODY: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct ProxyConfig {
+    /// Folder that `body_file` paths are relative to.
+    pub rules_dir: PathBuf,
+    /// Let tunnels reach loopback and private addresses. Off by default (DNS rebinding guard); tests turn it on.
+    pub allow_private_tunnels: bool,
+    /// Verify upstream certificates. Only tests with a self-signed upstream turn this off.
+    pub verify_upstream: bool,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self { rules_dir: PathBuf::from("."), allow_private_tunnels: false, verify_upstream: true }
+    }
+}
+
+/// Everything the proxy and the control API share.
+pub struct Shared {
+    pub engine: Mutex<Engine>,
+    pub flows: Mutex<FlowLog>,
+    pub ca: Arc<Ca>,
+    pub config: ProxyConfig,
+    pub scope: WeakScope,
+}
+
+impl Shared {
+    fn record(&self, flow: NewFlow, started: Instant) {
+        if let Ok(mut log) = self.flows.lock() {
+            log.record(flow, started);
+        }
+    }
+}
+
+/// Accept connections until the listener fails.
+pub async fn serve(listener: TcpListener, shared: Arc<Shared>) -> Result<()> {
+    loop {
+        let (sock, _) = listener.accept().await?;
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            if let Err(e) = handle_connection(sock, shared).await {
+                eprintln!("connection: {e:#}");
+            }
+        });
+    }
+}
+
+/// `CONNECT host:port …` → the target and how many bytes the request took.
+pub fn parse_connect(head: &[u8]) -> Option<(String, u16, usize)> {
+    if !head.starts_with(b"CONNECT ") {
+        return None;
+    }
+    let end = head.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+    let line = std::str::from_utf8(&head[..end]).ok()?.lines().next()?;
+    let (host, port) = line.split_whitespace().nth(1)?.rsplit_once(':')?;
+    Some((host.trim_matches(['[', ']']).to_ascii_lowercase(), port.parse().ok()?, end))
+}
+
+async fn handle_connection(mut sock: TcpStream, shared: Arc<Shared>) -> Result<()> {
+    let started = Instant::now();
+    let mut head = Vec::with_capacity(1024);
+    let mut buf = [0u8; 2048];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = sock.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        head.extend_from_slice(&buf[..n]);
+        if head.len() > MAX_HEAD {
+            break;
+        }
+    }
+    let Some((host, port, used)) = parse_connect(&head) else {
+        sock.write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\ncontent-length: 39\r\nconnection: close\r\n\r\nfault-proxy accepts only CONNECT here\r\n").await?;
+        return Ok(());
+    };
+    let leftover = head[used..].to_vec();
+    sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
+    let target = shared.engine.lock().map_err(|_| anyhow!("engine lock poisoned"))?.is_target(&host);
+    if target {
+        intercept(PrefixedIo::new(sock, leftover), host, port, shared).await
+    } else {
+        tunnel(sock, leftover, &host, port, &shared, started).await
+    }
+}
+
+/// Addresses a tunnel may reach: public unicast only (no loopback, private, link-local, CGNAT or multicast).
+pub fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || (o[0] == 100 && (64..128).contains(&o[1])))
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            !(v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80)
+                && v6.to_ipv4_mapped().is_none_or(|v4| is_public(IpAddr::V4(v4)))
+        }
+    }
+}
+
+async fn tunnel(mut sock: TcpStream, leftover: Vec<u8>, host: &str, port: u16, shared: &Shared, started: Instant) -> Result<()> {
+    // Resolve once and connect to a checked address, so a rebinding DNS answer can't sneak a private target in.
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await.map(Iterator::collect).unwrap_or_default();
+    let allowed: Vec<SocketAddr> = addrs.into_iter().filter(|a| shared.config.allow_private_tunnels || is_public(a.ip())).collect();
+    let flow = |outcome: &str| NewFlow { host: host.to_string(), outcome: outcome.into(), ..Default::default() };
+    if allowed.is_empty() {
+        shared.record(flow("refused"), started);
+        return Ok(()); // dropping the socket closes the tunnel
+    }
+    let mut upstream = None;
+    for addr in &allowed {
+        if let Ok(Ok(s)) = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await {
+            upstream = Some(s);
+            break;
+        }
+    }
+    let Some(mut upstream) = upstream else {
+        shared.record(flow("upstream-error"), started);
+        return Ok(());
+    };
+    upstream.write_all(&leftover).await?;
+    shared.record(flow("tunnelled"), started);
+    let _ = tokio::io::copy_bidirectional(&mut sock, &mut upstream).await;
+    Ok(())
+}
+
+async fn intercept<S>(io: PrefixedIo<S>, host: String, port: u16, shared: Arc<Shared>) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Linger + Unpin + Send + 'static,
+{
+    let abort = io.abort.clone();
+    let resolver = shared.ca.clone();
+    let tls = TlsServerConfig::new().with_alpn_http_auto().with_modify_rustls_config(move |mut config| {
+        config.cert_resolver = resolver.clone();
+        Ok(config)
+    });
+    let handler = {
+        let shared = shared.clone();
+        service_fn(move |req: Request| {
+            let (host, shared, abort) = (host.clone(), shared.clone(), abort.clone());
+            async move {
+                match handle(req, host, port, shared).await {
+                    Ok(resp) => Ok::<_, Infallible>(resp),
+                    Err(e) => {
+                        // Drop the connection: the wrapper refuses the response bytes, so the client gets nothing.
+                        let reset = e.downcast_ref::<DropConnection>().is_some_and(|d| d.reset);
+                        abort.store(if reset { ABORT_RESET } else { ABORT_CLOSE }, Ordering::SeqCst);
+                        if !e.is::<DropConnection>() {
+                            eprintln!("request failed, dropping connection: {e}");
+                        }
+                        Ok(Response::new(Body::empty()))
+                    }
+                }
+            }
+        })
+    };
+    let http = HttpServer::auto(shared.scope.clone())
+        .service((RemoveRequestHeaderLayer::hop_by_hop(), RemoveResponseHeaderLayer::hop_by_hop()).into_layer(handler));
+    TlsAcceptorLayer::new(tls).into_layer(http).serve(io).await.map_err(|e| anyhow!("{e}"))?;
+    Ok(())
+}
+
+fn json_response(status: StatusCode, body: &str) -> Response {
+    let mut resp = Response::new(Body::from(body.to_string()));
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    resp
+}
+
+/// The HTTP handler for decrypted requests. An `Err` closes the connection without a response (`close`, `reset`).
+async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>) -> Result<Response, BoxError> {
+    let started = Instant::now();
+    let method = req.method().as_str().to_owned();
+    let target = req.uri().request_target().into_owned();
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), Some(q.to_string())),
+        None => (target.clone(), None),
+    };
+    let headers: Vec<(String, String)> =
+        req.headers().iter().map(|(k, v)| (k.as_str().to_ascii_lowercase(), v.to_str().unwrap_or_default().to_string())).collect();
+    let (parts, body) = req.into_parts();
+    let bytes = Body::with_limit(body, MAX_BODY).collect().await.map_err(|e| anyhow!("read request body: {e}"))?.to_bytes();
+    let json: Option<Value> = serde_json::from_slice(&bytes).ok();
+
+    let decision = shared.engine.lock().map_err(|_| anyhow!("engine lock poisoned"))?.decide(
+        &engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: json.as_ref() },
+        started,
+    );
+    let flow = |status: Option<u16>, outcome: &str, rule: Option<&str>| NewFlow {
+        host: host.clone(),
+        method: Some(method.clone()),
+        path: Some(path.clone()),
+        status,
+        outcome: outcome.into(),
+        rule: rule.map(str::to_string),
+    };
+    let upstream_req = || -> Result<Request, BoxError> {
+        let mut r = Request::from_parts(parts.clone(), Body::from(bytes.clone()));
+        let authority = if port == 443 { host.clone() } else { format!("{host}:{port}") };
+        *r.uri_mut() = format!("https://{authority}{target}").parse().map_err(|e| anyhow!("upstream uri: {e}"))?;
+        Ok(r)
+    };
+
+    match decision {
+        Decision::Blocked => {
+            shared.record(flow(Some(403), "blocked", None), started);
+            Ok(json_response(StatusCode::FORBIDDEN, r#"{"error":"blocked-by-fault-proxy","reason":"writes to target hosts are blocked unless a rule allows them"}"#))
+        }
+        Decision::Forward | Decision::Rule { action: Action::Pass(_), .. } => {
+            let rule = if let Decision::Rule { rule_id, .. } = &decision { Some(rule_id.clone()) } else { None };
+            let resp = forward(upstream_req()?, &shared).await;
+            match resp {
+                Ok(resp) => {
+                    shared.record(flow(Some(resp.status().as_u16()), "forwarded", rule.as_deref()), started);
+                    Ok(resp)
+                }
+                Err(e) => {
+                    shared.record(flow(Some(502), "upstream-error", rule.as_deref()), started);
+                    eprintln!("upstream {host}{path}: {e}");
+                    Ok(json_response(StatusCode::BAD_GATEWAY, r#"{"error":"upstream-error","by":"fault-proxy"}"#))
+                }
+            }
+        }
+        Decision::Rule { rule_id, action, answer } => match action {
+            Action::Respond(_) => {
+                let answer = answer.unwrap_or_default();
+                let resp = respond(&answer, &shared.config.rules_dir)?;
+                shared.record(flow(Some(resp.status().as_u16()), "served", Some(&rule_id)), started);
+                Ok(resp)
+            }
+            Action::Block(b) => {
+                let status = StatusCode::from_u16(b.status.unwrap_or(403)).unwrap_or(StatusCode::FORBIDDEN);
+                shared.record(flow(Some(status.as_u16()), "blocked", Some(&rule_id)), started);
+                Ok(json_response(status, r#"{"error":"blocked-by-fault-proxy"}"#))
+            }
+            Action::Throttle(t) => {
+                // Explicit mode honours latency; bandwidth and loss shaping arrive with WireGuard mode.
+                tokio::time::sleep(Duration::from_millis(t.latency_ms)).await;
+                let resp = forward(upstream_req()?, &shared).await?;
+                shared.record(flow(Some(resp.status().as_u16()), "throttled", Some(&rule_id)), started);
+                Ok(resp)
+            }
+            Action::Forward(fw) => {
+                let (resp, outcome) = forward_with(upstream_req()?, &fw, &shared).await?;
+                shared.record(flow(Some(resp.status().as_u16()), outcome, Some(&rule_id)), started);
+                Ok(resp)
+            }
+            Action::Fail(f) => {
+                let outcome = format!("failed:{}", fail_name(f.kind));
+                let result = fail(&f, upstream_req()?, &shared).await;
+                let status = result.as_ref().ok().map(|r| r.status().as_u16());
+                shared.record(flow(status, &outcome, Some(&rule_id)), started);
+                result
+            }
+            Action::Pass(_) => unreachable!("handled above"),
+        },
+    }
+}
+
+fn fail_name(kind: FailKind) -> &'static str {
+    match kind {
+        FailKind::Reset => "reset",
+        FailKind::Close => "close",
+        FailKind::Hang => "hang",
+        FailKind::Truncate => "truncate",
+        FailKind::SlowBody => "slow_body",
+        FailKind::Malformed => "malformed",
+        FailKind::TlsAlert => "tls_alert",
+        FailKind::H2RstStream => "h2_rst_stream",
+        FailKind::DnsFail => "dns_fail",
+    }
+}
+
+/// Build a local answer. `body_file` is read from the rules folder and may not leave it.
+pub fn respond(answer: &Answer, rules_dir: &Path) -> Result<Response, BoxError> {
+    let (body, default_type) = if let Some(v) = &answer.body {
+        (Bytes::from(serde_json::to_vec(v)?), "application/json")
+    } else if let Some(t) = &answer.body_text {
+        (Bytes::from(t.clone()), "text/plain; charset=utf-8")
+    } else if let Some(f) = &answer.body_file {
+        let rel = Path::new(f);
+        if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+            return Err(anyhow!("body_file must stay inside the rules folder: {f}").into());
+        }
+        let kind = if f.ends_with(".json") { "application/json" } else { "application/octet-stream" };
+        (Bytes::from(std::fs::read(rules_dir.join(rel)).with_context(|| format!("read fixture {f}"))?), kind)
+    } else {
+        (Bytes::new(), "application/json")
+    };
+    let mut resp = Response::new(Body::from(body));
+    *resp.status_mut() = StatusCode::from_u16(answer.status.unwrap_or(200))?;
+    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(default_type));
+    for (k, v) in &answer.headers {
+        resp.headers_mut().insert(HeaderName::from_bytes(k.as_bytes())?, HeaderValue::from_str(v)?);
+    }
+    Ok(resp)
+}
+
+async fn forward(req: Request, shared: &Shared) -> Result<Response, BoxError> {
+    let verify = if shared.config.verify_upstream { TlsClientConfig::default_http() } else { TlsClientConfig::default_http().with_server_verify(ServerVerifyMode::Disable) };
+    let client = MapResponseBodyLayer::new_boxed_streaming_body().into_layer(
+        EasyHttpWebClient::connector_builder(shared.scope.clone())
+            .with_default_tcp_connector()
+            .with_default_dns_connector()
+            .without_proxy_support()
+            .with_tls_support_using_rustls_and_default_http_version(verify, Version::HTTP_11)
+            .with_default_http_connector()
+            .without_connection_pool()
+            .build_client(),
+    );
+    client.serve(req).await.map_err(|e| anyhow!("{e}").into())
+}
+
+async fn forward_with(req: Request, fw: &Forward, shared: &Shared) -> Result<(Response, &'static str), BoxError> {
+    tokio::time::sleep(Duration::from_millis(fw.delay_ms)).await;
+    let resp = forward(req, shared).await?;
+    tokio::time::sleep(Duration::from_millis(fw.response_delay_ms)).await;
+    let Some(rw) = &fw.rewrite else { return Ok((resp, "forwarded")) };
+    if !rw.only_status.contains(&resp.status().as_u16()) {
+        return Ok((resp, "forwarded"));
+    }
+    let (mut parts, body) = resp.into_parts();
+    let bytes = body.collect().await.map_err(|e| anyhow!("read upstream body: {e}"))?.to_bytes();
+    match rewrite_body(&bytes, rw) {
+        Ok(new_body) => {
+            if let Some(s) = rw.status {
+                parts.status = StatusCode::from_u16(s)?;
+            }
+            for (k, v) in &rw.headers {
+                let name = HeaderName::from_bytes(k.as_bytes())?;
+                match v {
+                    Some(v) => drop(parts.headers.insert(name, HeaderValue::from_str(v)?)),
+                    None => drop(parts.headers.remove(name)),
+                }
+            }
+            parts.headers.remove(header::CONTENT_LENGTH);
+            Ok((Response::from_parts(parts, Body::from(new_body)), "rewritten"))
+        }
+        Err(_) if fw.on_error == OnError::Fail => Ok((json_response(StatusCode::BAD_GATEWAY, r#"{"error":"rewrite-failed","by":"fault-proxy"}"#), "rewrite-failed")),
+        Err(_) => Ok((Response::from_parts(parts, Body::from(bytes)), "rewrite-skipped")),
+    }
+}
+
+/// Apply a JSON merge patch (RFC 7386) and JSON Pointer sets to a JSON body.
+pub fn rewrite_body(body: &[u8], rw: &Rewrite) -> Result<Vec<u8>> {
+    if rw.merge.is_none() && rw.set.is_empty() {
+        return Ok(body.to_vec());
+    }
+    let mut doc: Value = serde_json::from_slice(body).context("upstream body is not JSON")?;
+    if let Some(patch) = &rw.merge {
+        merge_patch(&mut doc, patch);
+    }
+    for s in &rw.set {
+        *doc.pointer_mut(&s.pointer).with_context(|| format!("pointer {} not found", s.pointer))? = s.value.clone();
+    }
+    Ok(serde_json::to_vec(&doc)?)
+}
+
+fn merge_patch(target: &mut Value, patch: &Value) {
+    match patch {
+        Value::Object(p) => {
+            if !target.is_object() {
+                *target = Value::Object(Default::default());
+            }
+            if let Value::Object(t) = target {
+                for (k, v) in p {
+                    if v.is_null() {
+                        t.remove(k);
+                    } else {
+                        merge_patch(t.entry(k.clone()).or_insert(Value::Null), v);
+                    }
+                }
+            }
+        }
+        _ => *target = patch.clone(),
+    }
+}
+
+async fn fail(f: &Fail, upstream: Request, shared: &Shared) -> Result<Response, BoxError> {
+    match f.kind {
+        // No response at all: the server drops the connection.
+        // Explicit mode can't send a TLS alert, an HTTP/2 stream reset or a DNS failure yet: those drop the connection.
+        FailKind::Reset => Err(Box::new(DropConnection { reset: true })),
+        FailKind::Close | FailKind::TlsAlert | FailKind::H2RstStream | FailKind::DnsFail => Err(Box::new(DropConnection { reset: false })),
+        FailKind::Hang => {
+            tokio::time::sleep(Duration::from_millis(f.for_ms.unwrap_or(10 * 60 * 1000))).await;
+            Err(Box::new(DropConnection { reset: false }))
+        }
+        FailKind::Malformed => {
+            let mut resp = Response::new(Body::from(f.body_text.clone().unwrap_or_else(|| r#"{"data": [1, 2, "#.into())));
+            resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            Ok(resp)
+        }
+        FailKind::Truncate | FailKind::SlowBody => {
+            let resp = forward(upstream, shared).await?;
+            let (mut parts, body) = resp.into_parts();
+            let bytes = body.collect().await.map_err(|e| anyhow!("read upstream body: {e}"))?.to_bytes();
+            parts.headers.insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+            let body = if f.kind == FailKind::Truncate {
+                // Promise the full length, send `after_bytes`, then error the stream: the client sees a cut-off body.
+                let cut = bytes.slice(..(f.after_bytes.unwrap_or(0) as usize).min(bytes.len()));
+                Body::from_stream(stream::iter([Ok::<Bytes, BoxError>(cut), Err(anyhow!("fault: truncate").into())]))
+            } else {
+                let rate = f.bytes_per_sec.unwrap_or(1).max(1) as usize;
+                let chunk = rate.div_ceil(10).max(1); // ten writes a second
+                let chunks: Vec<Bytes> = bytes.chunks(chunk).map(Bytes::copy_from_slice).collect();
+                Body::from_stream(stream::unfold(chunks.into_iter(), |mut it| async move {
+                    let next = it.next()?;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Some((Ok::<Bytes, BoxError>(next), it))
+                }))
+            };
+            Ok(Response::from_parts(parts, body))
+        }
+    }
+}
+
+/// A stream with some bytes already read off it (while finding the CONNECT request) replayed first.
+pub struct PrefixedIo<S> {
+    inner: S,
+    prefix: Vec<u8>,
+    pos: usize,
+    extensions: Extensions,
+    /// Set by the HTTP handler to drop the connection (`ABORT_CLOSE` or `ABORT_RESET`).
+    pub abort: Arc<AtomicU8>,
+}
+
+const ABORT_CLOSE: u8 = 1;
+const ABORT_RESET: u8 = 2;
+
+/// A fault that ends the connection without a response.
+#[derive(Debug)]
+pub struct DropConnection {
+    pub reset: bool,
+}
+
+impl std::fmt::Display for DropConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.reset { "fault: reset" } else { "fault: close" })
+    }
+}
+
+impl std::error::Error for DropConnection {}
+
+/// Turn a close into a TCP reset where the transport supports it.
+pub trait Linger {
+    fn zero_linger(&self) {}
+}
+
+impl Linger for TcpStream {
+    fn zero_linger(&self) {
+        let _ = self.set_zero_linger();
+    }
+}
+
+impl Linger for tokio::io::DuplexStream {}
+
+impl<S> PrefixedIo<S> {
+    pub fn new(inner: S, prefix: Vec<u8>) -> Self {
+        Self { inner, prefix, pos: 0, extensions: Extensions::default(), abort: Arc::default() }
+    }
+}
+
+impl<S> ExtensionsRef for PrefixedIo<S> {
+    fn extensions(&self) -> &Extensions {
+        &self.extensions
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedIo<S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let n = (self.prefix.len() - self.pos).min(buf.remaining());
+            let start = self.pos;
+            buf.put_slice(&self.prefix[start..start + n]);
+            self.pos += n;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Linger + Unpin> AsyncWrite for PrefixedIo<S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        match self.abort.load(Ordering::SeqCst) {
+            0 => Pin::new(&mut self.inner).poll_write(cx, buf),
+            mode => {
+                if mode == ABORT_RESET {
+                    self.inner.zero_linger();
+                }
+                Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::ConnectionAborted)))
+            }
+        }
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+

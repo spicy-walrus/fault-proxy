@@ -1,0 +1,40 @@
+# 04 · CLI
+
+One binary, `fault-proxy`. Every command that talks to a running daemon uses the control API.
+
+| Command | Purpose |
+|---|---|
+| `fault-proxy serve [--mode explicit,wireguard] [--port 8899] [--bind 127.0.0.1] [--targets a,b] [--rules file] [--upstream-proxy host:port]` | Run the daemon in the foreground |
+| `fault-proxy mcp` | MCP server on stdio (starts the daemon if needed) |
+| `fault-proxy status` | Health, ports, sessions, counters |
+| `fault-proxy arm <rule.yaml \| --scenario name> [--session s]` | Arm rules |
+| `fault-proxy disarm [rule-id \| --all] [--session s]` | Disarm |
+| `fault-proxy rules lint <file>` | Validate against the schema, warn about overlaps and unreachable rules |
+| `fault-proxy rules explain <file> <METHOD> <url>` | Which rule would match, and why the others don't |
+| `fault-proxy flows [--session s] [--follow]` | Tail flows (redacted) |
+| `fault-proxy summary [--session s] [--json \| --junit file]` | Run summary; JUnit output for CI |
+| `fault-proxy wait <match.yaml> [--count n] [--timeout 30s]` | Block until traffic matches |
+| `fault-proxy record start\|stop` / `fault-proxy fixture from-flow <id>` | Recording and fixtures |
+| `fault-proxy ca show \| export --der \| install --device <id>` | CA fingerprint, public cert, install on emulator or simulator |
+| `fault-proxy device list \| attach <id> --route <r> \| detach <id>` | Device routing (journaled) |
+| `fault-proxy wg peer add <name> [--qr] \| peer rm <name>` | WireGuard peers |
+| `fault-proxy restore` | Undo every journaled device change |
+| `fault-proxy doctor [--device id]` | Pre-flight checks |
+
+## `doctor` checks
+
+Each check prints `ok`, `warn` or `fail`, with a one-line fix.
+
+1. Daemon reachable; ports free or owned by fault-proxy.
+2. CA exists, permissions `0600` on the key, fingerprint printed.
+3. **Mac proxy state**: the Mac's own HTTP/HTTPS proxy is off (or points where expected), so runs stay device-scoped.
+4. **Android emulator**: `settings get global http_proxy` matches what a session expects — and is `:0`/empty when
+   no session is attached (a leftover proxy breaks later runs in confusing ways).
+5. **Android CA**: the fingerprint is in the device's user or system store.
+6. **Real device reachability**: a canary request through the route (`/fault-proxy/canary` on a target host is
+   answered locally) proves the device reaches the proxy *and* trusts the CA.
+7. **Stale Wi-Fi proxy**: when a phone's proxy points at a LAN address, check it is still this Mac's current address.
+8. **iOS Simulator chain**: Proxyman reachable, External Proxy points at fault-proxy, include list holds only the
+   targets, Network Extension state (read through `proxyman-cli` when installed).
+9. **WireGuard**: peers' last handshake times; warn when a peer has not connected.
+10. **Journal**: no unrestored entries from a previous run.

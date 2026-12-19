@@ -1,0 +1,17 @@
+version: 1
+name: bills-error-then-recover
+description: The bills list fails once, then the real response comes back. Checks the app's retry and error UI.
+targets: [api.example.com]
+rules:
+  - id: bills-503-once
+    match: { host: api.example.com, method: GET, path: "/v1/accounts/{id}/bills" }
+    respond:
+      status: 503
+      headers: { content-type: application/json }
+      body: { error: temporarily_unavailable }
+    limits: { times: 1 }
+expect:
+  - name: the app retried the bills call
+    match: { method: GET, path: "/v1/accounts/{id}/bills" }
+    count: { min: 2 }
+    within_ms: 30000

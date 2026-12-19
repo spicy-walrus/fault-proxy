@@ -1,0 +1,101 @@
+# 02 · Control API
+
+A JSON HTTP API on `127.0.0.1:<control-port>` (default `8790`), versioned under `/v1`. Every request needs
+`Authorization: Bearer <secret>`; the secret is generated at first start into
+`~/.config/fault-proxy/control-secret` (mode `0600`). Clients read it from that file or from
+`FAULT_PROXY_SECRET`. Errors use `application/problem+json` (RFC 9457).
+
+The MCP server and the CLI are clients of the same engine and expose the same operations.
+
+## Health and state
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/v1/health` | Version, modes listening, ports, CA fingerprint |
+| GET | `/v1/state` | Targets, sessions, armed rules, counters |
+
+## Sessions
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/v1/sessions` | Create `{name, client?: {wireguard_peer \| source \| header}, seed?, capture_bodies?: false}` |
+| GET | `/v1/sessions/{id}` | Rules, counters, expectation status |
+| DELETE | `/v1/sessions/{id}` | End: returns the session summary, disarms its rules |
+| POST | `/v1/sessions/{id}/reset` | Clear counters and flows, keep rules |
+
+A default session (`default`) always exists for clients that never create one.
+
+## Rules and scenarios
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/v1/sessions/{id}/rules` | Arm one rule (body = a rule from [01](01-rules.md)); `?position=first\|last` |
+| GET | `/v1/sessions/{id}/rules` | List with hit counts and remaining limits |
+| DELETE | `/v1/sessions/{id}/rules/{rule}` | Disarm one |
+| DELETE | `/v1/sessions/{id}/rules` | Disarm all |
+| POST | `/v1/sessions/{id}/scenarios` | Arm a scenario: `{file}` or inline document |
+| POST | `/v1/lint` | Validate a rules document without arming it |
+
+## Flows and evidence
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/v1/sessions/{id}/flows` | Paged list; filters `host, path, method, status, outcome, rule, since` |
+| GET | `/v1/sessions/{id}/flows/{flow}` | One flow; bodies only if captured, always redacted |
+| GET | `/v1/sessions/{id}/har` | HAR 1.2 export (redacted) |
+| GET | `/v1/sessions/{id}/summary` | Counts per rule and outcome, expectation results |
+| GET | `/v1/sessions/{id}/events` | Server-Sent Events: `flow`, `rule-exhausted`, `expectation`, `device` |
+
+## Waiting and asserting
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/v1/sessions/{id}/wait` | Block until a match happens: `{match, count?: 1, timeout_ms}` → the flows, or 408 |
+| POST | `/v1/sessions/{id}/expect` | Add expectations |
+| POST | `/v1/sessions/{id}/verify` | Check expectations now → pass/fail with counts |
+
+`wait` is how a test synchronises with the app ("wait until the app has called /bills, then check the UI").
+
+## Recording
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/v1/sessions/{id}/record` | Start capturing bodies for matching flows to a local folder |
+| DELETE | `/v1/sessions/{id}/record` | Stop; returns the files written |
+| POST | `/v1/fixtures/from-flow` | Turn a captured flow into a `respond` rule + fixture file, with redaction applied |
+| POST | `/v1/fixtures/shape` | Structure-only copy of a captured body (keys and types, no values) |
+
+## Devices and CA
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/v1/ca` | Fingerprint, paths of the public certificate (never the key) |
+| GET | `/v1/devices` | Known devices (adb, simctl, WireGuard peers) and their proxy/CA/tunnel state |
+| POST | `/v1/devices/{id}/attach` | Route a device: `{route: adb-proxy \| adb-reverse \| wireguard \| simctl-ca}` (journaled) |
+| POST | `/v1/devices/{id}/detach` | Undo what attach did, then read back and report |
+| GET | `/v1/wireguard/peers/{name}/config` | Client config and QR (PNG) for one peer |
+| POST | `/v1/restore` | Replay the journal: undo every recorded device change |
+| GET | `/v1/doctor` | Run all checks (see CLI `doctor`) |
+
+## Client snippets
+
+**Maestro** (`runScript`, runs on the host):
+
+```js
+// arm-fault.js — env passed by the flow: RULE (JSON text), SESSION, FAULT_PROXY_SECRET
+const res = http.post(`http://127.0.0.1:8790/v1/sessions/${SESSION}/rules`, {
+  headers: { Authorization: `Bearer ${FAULT_PROXY_SECRET}`, "Content-Type": "application/json" },
+  body: RULE,
+});
+if (!res.ok) throw new Error(`fault-proxy refused the rule: ${res.status} ${res.body}`);
+```
+
+**TypeScript** (npm adapter, stage 5):
+
+```ts
+const fp = await FaultProxy.connect();
+const s = await fp.session("bills-error");
+await s.arm({ match: { path: "/v2/bills" }, respond: { status: 503 }, limits: { times: 1 } });
+await s.wait({ path: "/v2/bills" });
+expect((await s.verify()).passed).toBe(true);
+```

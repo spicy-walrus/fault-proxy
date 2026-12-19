@@ -1,0 +1,9 @@
+version: 1
+rules:
+  - match: { path: "/v1/**/bills" }
+    respond: { status: 503 }
+    fail: { kind: reset }
+  - match: { path: /x }
+    fail: { kind: truncate }
+  - match: { path: /y }
+    respond: { status: 200, body_file: ../../etc/passwd }

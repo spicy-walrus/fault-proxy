@@ -1,0 +1,133 @@
+# 01 · Rules
+
+A rules file is YAML or JSON, validated by [`schema/rules.schema.json`](../../schema/rules.schema.json)
+(JSON Schema 2020-12). `fault-proxy rules lint <file>` validates it and reports overlapping or unreachable rules.
+Examples live in [`examples/`](../../examples/).
+
+## File shape
+
+```yaml
+version: 1
+name: billing-errors            # scenario name, used to arm it as a whole
+targets: [api.example.com]      # hosts to decrypt; everything else is tunnelled unread
+allow_writes: []                # method + path patterns allowed to reach the real backend
+redact: [accountNumber, email]  # extra JSON keys / headers to drop from logs
+rules: [...]
+expect: [...]                   # optional expectations, checked at session end or on demand
+```
+
+## Evaluation
+
+- Rules are evaluated **in file order; the first match wins**. Rules armed later through the API are
+  inserted **before** file rules unless `position` says otherwise, so a test step can override a scenario.
+- A rule with exhausted `limits` no longer matches; evaluation moves on to the next rule.
+- If nothing matches: safe methods are forwarded; non-safe methods hit the write block (see overview).
+
+## Match
+
+All present fields must match (AND). Strings are exact unless marked otherwise.
+
+| Field | Meaning |
+|---|---|
+| `host` | Exact host, or `*.example.com` |
+| `method` | One method or a list. Default: any |
+| `path` | Exact path. `{name}` matches one segment, `**` matches the rest (only at the end) |
+
+In YAML, quote any path that contains `{name}` (`path: "/v1/accounts/{id}/bills"`); unquoted braces start a map.
+| `path_regex` | Alternative to `path`; anchored |
+| `query` | Map of name → exact value, or `{present: true}` / `{absent: true}` |
+| `headers` | Map of lowercase name → exact value or `{regex: ...}` |
+| `body` | List of JSON Pointer checks: `{pointer: /items/0/id, equals: ...}` or `{pointer: ..., exists: true}` |
+| `session` | Only for this session (set automatically when armed through a session) |
+
+## Actions
+
+Exactly one action per rule.
+
+### `respond` — answer locally, never contact the backend
+
+```yaml
+respond:
+  status: 503
+  headers: { content-type: application/json }
+  body: { error: unavailable }   # or body_text, or body_file (path under the rules folder)
+  sequence:                      # optional: successive matches get successive answers; the last repeats
+    - { status: 503 }
+    - { status: 200, body_file: fixtures/bills.json }
+```
+
+### `forward` — send to the backend, optionally changing things
+
+```yaml
+forward:
+  delay_ms: 4000                 # before sending upstream
+  response_delay_ms: 0           # after the response arrives, before returning it
+  rewrite:
+    status: 500                  # replace status
+    merge: { data: { balance: 0 } }      # JSON merge patch (RFC 7386) on the body
+    set: [{ pointer: /data/items, value: [] }]
+    headers: { x-debug: fault-proxy }
+    only_status: [200]           # only rewrite when upstream returned one of these (default: 200)
+```
+
+If a rewrite cannot parse the body, the original is returned and the flow is marked `rewrite-skipped`, and the
+rule's `on_error: fail` option turns that into a 502 instead.
+
+### `fail` — connection-level faults
+
+| `fail.kind` | Effect |
+|---|---|
+| `reset` | TCP RST right after the request arrives (or after `after_bytes` of response) |
+| `close` | Clean close with no response |
+| `hang` | Accept and never answer; `for_ms` bounds it (default: until the client gives up) |
+| `truncate` | Send headers and `after_bytes` of the real or fixture body, then close |
+| `slow_body` | Drip the body at `bytes_per_sec` |
+| `malformed` | Valid headers, body replaced with invalid JSON (or `body_text`) |
+| `tls_alert` | Fail the TLS handshake for this host (`alert: handshake_failure` by default) |
+| `h2_rst_stream` | HTTP/2 only: reset the stream with `error_code` (default `INTERNAL_ERROR`) |
+| `dns_fail` | WireGuard mode only: answer the host's DNS query with `SERVFAIL` or `NXDOMAIN` |
+
+### `throttle`
+
+`throttle: { down_kbps: 256, up_kbps: 64, latency_ms: 300, loss_pct: 0 }` — applies to matching flows.
+`loss_pct` is only honoured in WireGuard mode (packet level).
+
+### `block`
+
+`block: { status: 403 }` — answer locally with a fixed body naming fault-proxy. Used for explicit denies.
+
+### `pass`
+
+Forward unchanged. Useful to carve an exception above a broader rule.
+
+## Limits
+
+```yaml
+limits:
+  times: 2            # stop matching after 2 hits
+  after: 1            # skip the first match, start on the second
+  probability: 0.3    # random faults; reproducible with the session seed
+  window_ms: 60000    # only match within this long after arming
+```
+
+## Expectations
+
+```yaml
+expect:
+  - name: submit sent once with the right shape
+    match: { method: POST, path: /v2/meter-reads }
+    count: 1                       # or { min: 1, max: 3 }
+    body_keys: [reading, date]     # keys must exist; values are never logged
+    within_ms: 10000
+  - name: no retries storm
+    match: { path: /v2/bills/** }
+    count: { max: 5 }
+```
+
+Expectation results report counts and pass/fail only. Values never appear in results or logs.
+
+## Identity and evidence
+
+Each rule may have an `id` (generated if absent). Every flow records the rule `id` that handled it and the
+outcome: `served`, `forwarded`, `rewritten`, `rewrite-skipped`, `failed:<kind>`, `blocked`, `passed`,
+`tunnelled`. The run summary aggregates these per rule and per session.

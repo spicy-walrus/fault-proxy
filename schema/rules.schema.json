@@ -1,0 +1,674 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/spicy-walrus/fault-proxy/schema/rules.schema.json",
+  "title": "fault-proxy rules document",
+  "type": "object",
+  "required": [
+    "version",
+    "rules"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]*$"
+    },
+    "description": {
+      "type": "string"
+    },
+    "targets": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/hostPattern"
+      },
+      "uniqueItems": true
+    },
+    "allow_writes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/writeAllowance"
+      }
+    },
+    "redact": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "rules": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/rule"
+      }
+    },
+    "expect": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/expectation"
+      }
+    }
+  },
+  "$defs": {
+    "hostPattern": {
+      "type": "string",
+      "pattern": "^(\\*\\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$"
+    },
+    "method": {
+      "enum": [
+        "GET",
+        "HEAD",
+        "OPTIONS",
+        "POST",
+        "PUT",
+        "PATCH",
+        "DELETE"
+      ]
+    },
+    "methods": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/method"
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/method"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      ]
+    },
+    "path": {
+      "type": "string",
+      "pattern": "^/([^*]*|.*/\\*\\*)$",
+      "description": "Exact path; {name} matches one segment; ** only at the end"
+    },
+    "pointer": {
+      "type": "string",
+      "pattern": "^(/([^~/]|~[01])*)*$"
+    },
+    "writeAllowance": {
+      "type": "object",
+      "required": [
+        "method",
+        "path"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "$ref": "#/$defs/hostPattern"
+        },
+        "method": {
+          "$ref": "#/$defs/methods"
+        },
+        "path": {
+          "$ref": "#/$defs/path"
+        }
+      }
+    },
+    "match": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "host": {
+          "$ref": "#/$defs/hostPattern"
+        },
+        "method": {
+          "$ref": "#/$defs/methods"
+        },
+        "path": {
+          "$ref": "#/$defs/path"
+        },
+        "path_regex": {
+          "type": "string",
+          "minLength": 1
+        },
+        "query": {
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "present"
+                ],
+                "properties": {
+                  "present": {
+                    "const": true
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "absent"
+                ],
+                "properties": {
+                  "absent": {
+                    "const": true
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "headers": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z0-9-]+$"
+          },
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "regex"
+                ],
+                "properties": {
+                  "regex": {
+                    "type": "string"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "body": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "pointer"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "pointer": {
+                "$ref": "#/$defs/pointer"
+              },
+              "equals": {},
+              "exists": {
+                "type": "boolean"
+              }
+            },
+            "oneOf": [
+              {
+                "required": [
+                  "equals"
+                ]
+              },
+              {
+                "required": [
+                  "exists"
+                ]
+              }
+            ]
+          }
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "not": {
+        "required": [
+          "path",
+          "path_regex"
+        ]
+      }
+    },
+    "answer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 599
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "body": {},
+        "body_text": {
+          "type": "string"
+        },
+        "body_file": {
+          "type": "string",
+          "pattern": "^(?!/)(?!.*\\.\\./).+$"
+        }
+      },
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "body",
+              "body_text"
+            ]
+          },
+          {
+            "required": [
+              "body",
+              "body_file"
+            ]
+          },
+          {
+            "required": [
+              "body_text",
+              "body_file"
+            ]
+          }
+        ]
+      }
+    },
+    "respond": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 599
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "body": {},
+        "body_text": {
+          "type": "string"
+        },
+        "body_file": {
+          "type": "string",
+          "pattern": "^(?!/)(?!.*\\.\\./).+$"
+        },
+        "sequence": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/answer"
+          }
+        }
+      },
+      "anyOf": [
+        {
+          "required": [
+            "status"
+          ]
+        },
+        {
+          "required": [
+            "sequence"
+          ]
+        }
+      ]
+    },
+    "forward": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "delay_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 300000
+        },
+        "response_delay_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 300000
+        },
+        "on_error": {
+          "enum": [
+            "pass",
+            "fail"
+          ],
+          "default": "pass"
+        },
+        "rewrite": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "status": {
+              "type": "integer",
+              "minimum": 100,
+              "maximum": 599
+            },
+            "merge": {
+              "type": "object"
+            },
+            "set": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "pointer",
+                  "value"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "pointer": {
+                    "$ref": "#/$defs/pointer"
+                  },
+                  "value": {}
+                }
+              }
+            },
+            "headers": {
+              "type": "object",
+              "additionalProperties": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "only_status": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 100,
+                "maximum": 599
+              },
+              "default": [
+                200
+              ]
+            }
+          }
+        }
+      }
+    },
+    "fail": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "reset",
+            "close",
+            "hang",
+            "truncate",
+            "slow_body",
+            "malformed",
+            "tls_alert",
+            "h2_rst_stream",
+            "dns_fail"
+          ]
+        },
+        "after_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "for_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600000
+        },
+        "bytes_per_sec": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "body_text": {
+          "type": "string"
+        },
+        "alert": {
+          "enum": [
+            "handshake_failure",
+            "bad_certificate",
+            "unknown_ca",
+            "protocol_version",
+            "internal_error"
+          ]
+        },
+        "error_code": {
+          "enum": [
+            "NO_ERROR",
+            "PROTOCOL_ERROR",
+            "INTERNAL_ERROR",
+            "REFUSED_STREAM",
+            "CANCEL",
+            "ENHANCE_YOUR_CALM"
+          ]
+        },
+        "dns_answer": {
+          "enum": [
+            "SERVFAIL",
+            "NXDOMAIN"
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "truncate"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "after_bytes"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "slow_body"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "bytes_per_sec"
+            ]
+          }
+        }
+      ]
+    },
+    "throttle": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "down_kbps": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "up_kbps": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "latency_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "loss_pct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        }
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "times": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "after": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "probability": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        },
+        "window_ms": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "rule": {
+      "type": "object",
+      "required": [
+        "match"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]+$"
+        },
+        "description": {
+          "type": "string"
+        },
+        "match": {
+          "$ref": "#/$defs/match"
+        },
+        "respond": {
+          "$ref": "#/$defs/respond"
+        },
+        "forward": {
+          "$ref": "#/$defs/forward"
+        },
+        "fail": {
+          "$ref": "#/$defs/fail"
+        },
+        "throttle": {
+          "$ref": "#/$defs/throttle"
+        },
+        "block": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "status": {
+              "type": "integer",
+              "minimum": 400,
+              "maximum": 599
+            }
+          }
+        },
+        "pass": {
+          "const": true
+        },
+        "limits": {
+          "$ref": "#/$defs/limits"
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "respond"
+          ]
+        },
+        {
+          "required": [
+            "forward"
+          ]
+        },
+        {
+          "required": [
+            "fail"
+          ]
+        },
+        {
+          "required": [
+            "throttle"
+          ]
+        },
+        {
+          "required": [
+            "block"
+          ]
+        },
+        {
+          "required": [
+            "pass"
+          ]
+        }
+      ]
+    },
+    "count": {
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "min": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "max": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      ]
+    },
+    "expectation": {
+      "type": "object",
+      "required": [
+        "name",
+        "match",
+        "count"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "match": {
+          "$ref": "#/$defs/match"
+        },
+        "count": {
+          "$ref": "#/$defs/count"
+        },
+        "body_keys": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "within_ms": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    }
+  }
+}

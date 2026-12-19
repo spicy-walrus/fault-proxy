@@ -1,0 +1,29 @@
+# Secrets (the proxy's own CA key lives outside the repo, but never commit one)
+.env
+.env.*
+**/secrets/**
+*.pem
+*.key
+*.crt
+*.cert
+*.der
+*.p12
+*.jks
+*.keystore
+*.gpg
+id_rsa*
+**/*password*
+**/*credentials*
+**/*token*
+wg-*.conf
+
+# Build output
+target
+
+# Captured traffic stays local
+flows/
+*.har
+recordings/
+
+# OS
+.DS_Store

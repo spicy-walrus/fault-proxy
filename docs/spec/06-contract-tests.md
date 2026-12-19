@@ -1,0 +1,53 @@
+# 06 · Contract tests
+
+Behaviour every build must keep. Each case runs the real binary against a local fake upstream (an HTTPS
+server with a test CA) and a client that trusts fault-proxy's CA. Device lanes are separate and optional.
+
+The cases are written fresh for this project. They describe generic behaviour, not any one app.
+
+## Routing and TLS
+
+1. CONNECT to a target host is decrypted; the client sees a leaf certificate for that host signed by the CA.
+2. CONNECT to a non-target host is tunnelled without decryption (the client sees the upstream certificate).
+3. CONNECT to loopback, link-local or private addresses is refused unless allowed; a hostname that resolves to
+   one is refused too (DNS rebinding).
+4. A plain-HTTP request to the proxy port that is not CONNECT gets 400.
+5. HTTP/2 is negotiated with clients that offer it; HTTP/1.1 clients still work.
+
+## Rules
+
+6. First match wins; an API-armed rule placed `first` overrides a file rule.
+7. `{id}` matches exactly one segment; `**` only at the end; query ignored unless matched.
+8. `limits.times: 1` serves once, then the next rule (or forward) applies.
+9. `sequence` answers in order and repeats the last entry.
+10. `probability` with the same seed gives the same hit pattern.
+11. `rewrite` with an unparseable body passes the original through and marks `rewrite-skipped`;
+    with `on_error: fail` it returns 502.
+
+## Faults
+
+12. `reset`, `close`, `hang` (bounded by `for_ms`), `truncate`, `slow_body`, `malformed`, `tls_alert`,
+    `h2_rst_stream` each produce the documented client-side error.
+13. `delay_ms` delays without changing the response.
+
+## Safety
+
+14. Non-safe methods to target hosts get the write block unless a rule answers them or `allow_writes` matches.
+15. `allow_write` through MCP is refused when the agent policy says `never`.
+16. Logs and summaries never contain `Authorization`, `Cookie`, `Set-Cookie` values or redacted JSON keys.
+17. The control API refuses requests without the secret and is not reachable on non-loopback addresses.
+18. Every device change is journaled before it happens; `restore` undoes it and reads back the result
+    (tested with a fake `adb`).
+
+## Evidence
+
+19. The session summary counts every outcome per rule; the counts match the flows list.
+20. Expectations report counts and pass/fail only; values never appear.
+21. `wait` returns as soon as the match happens and times out with 408 otherwise.
+22. HAR export is valid HAR 1.2 and redacted.
+
+## MCP
+
+23. Every tool in [03](03-mcp.md) is listed with the documented annotations.
+24. Shortcut tools arm exactly the rule they return.
+25. Outputs over the size cap are truncated with `truncated: true`.

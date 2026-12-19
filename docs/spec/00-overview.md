@@ -1,0 +1,95 @@
+# 00 · Overview
+
+## Goals
+
+1. Fault and mock the HTTPS traffic of **real, unmodified app builds** on Android emulators, real Android
+   phones, real iPhones, the iOS Simulator and browsers.
+2. Let tests **arm and disarm faults per step** through a local API, and let AI agents do the same over MCP.
+3. Support **connection-level faults** (reset, hang, truncate, slow drip, TLS failure, HTTP/2 stream reset),
+   not just status codes.
+4. One **declarative rule format** (YAML or JSON) shared by every client, validated by a JSON Schema.
+5. **Evidence**: a machine-readable summary per run (matches, serves, pass-throughs, blocked writes,
+   expectation results), plus optional HAR capture.
+6. **Safe defaults**: block writes to target hosts unless allowed; never decrypt non-target hosts; never
+   change Mac-wide network settings; restore any device setting it changed, even after a crash.
+
+## Non-goals
+
+- A traffic-viewing GUI. Proxyman stays the tool for people; fault-proxy may forward to it (see Modes).
+- Defeating certificate pinning, or making release builds trust user CAs.
+- Its own macOS Network Extension (needs a paid Apple Developer ID; Proxyman covers the Simulator).
+- Load testing.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph Clients
+    T[Test runner<br/>Mobilewright / Playwright] -->|HTTP| API
+    M[Maestro flow<br/>runScript http.post] -->|HTTP| API
+    A[AI agent] -->|MCP stdio / HTTP| MCP
+    C[CLI] -->|HTTP| API
+  end
+  subgraph fault-proxy
+    API[Control API<br/>127.0.0.1] --> E
+    MCP[MCP server] --> E
+    E[Rule engine<br/>sessions · rules · expectations] --> P
+    P[Proxy core - Rama<br/>CONNECT · TLS MITM · h1/h2/h3] --> F[(Flow log<br/>summary · HAR)]
+    WG[WireGuard listener<br/>userspace] --> P
+  end
+  D1[Android emulator / phone] -->|explicit proxy| P
+  D2[iPhone / Android phone] -->|WireGuard tunnel| WG
+  S[iOS Simulator] --> PX[Proxyman NE] -->|External Proxy| P
+  P -->|upstream| U[(Real API)]
+  P -.optional forward.-> PX2[Proxyman for viewing]
+```
+
+## Modes
+
+| Mode | Listener | Who uses it |
+|---|---|---|
+| `explicit` | HTTP CONNECT (and SOCKS5) proxy on a port | Emulators, phones with a proxy setting, browsers, Proxyman External Proxy |
+| `wireguard` | Userspace WireGuard server; generates a client config and QR code | Real phones, including apps that ignore proxy settings |
+| `reverse` | Plain HTTPS listener pretending to be one host | Apps or tests whose API address can be changed |
+
+**Upstream forwarding.** Any mode can forward its outbound traffic to another proxy, such as Proxyman, so a
+person can watch a run in Proxyman's window while fault-proxy does the faulting.
+
+## Core concepts
+
+- **Target hosts**: hosts the proxy decrypts. Everything else is tunnelled without decryption.
+- **Session**: a named scope for one test or device. Holds armed rules, counters and the flow log. Sessions are
+  isolated by client: WireGuard peer, source address, or an explicit `X-Fault-Session` header for browsers.
+- **Rule**: match → action, with limits. See [01 Rules](01-rules.md).
+- **Scenario**: a named, versioned bundle of rules loaded from a file and armed together.
+- **Expectation**: an assertion about traffic ("POST /x happened once with keys a, b"), checked on demand or at
+  session end.
+- **Flow**: one request/response (or connection) record. Bodies are not stored unless capture is turned on.
+
+## Safety model
+
+1. **Write block.** Non-safe methods (POST, PUT, PATCH, DELETE) to target hosts get `403 blocked-by-fault-proxy`
+   unless a rule answers them locally or an `allow_writes` entry permits them. The default can only be turned
+   off per session and is logged.
+2. **No blind decryption.** Only `targets` are decrypted. Tunnels to other hosts go to public addresses only
+   (no loopback, link-local or private ranges unless explicitly allowed), and resolved addresses are re-checked
+   to stop DNS rebinding.
+3. **Loopback-only control.** The control API and MCP HTTP transport bind to `127.0.0.1` and need a bearer
+   secret from a `0600` file. The proxy listener binds to loopback unless a LAN or WireGuard mode is chosen.
+4. **Device changes are journaled.** Anything changed on a device (proxy setting, `adb reverse`, installed CA)
+   is written to a journal before it happens. `fault-proxy restore` replays the journal after a crash.
+5. **Redaction.** Flow logs drop `Authorization`, `Cookie`, `Set-Cookie` and any header or JSON key on the
+   redaction list. Bodies are only stored when capture is turned on for that session.
+6. **One CA per machine**, stored in the user config folder with `0600` permissions, never in a repository.
+   Its SHA-256 fingerprint is shown by `fault-proxy ca show` so trust can be checked on each device.
+
+## Stages
+
+1. **Spec** (this document set).
+2. **MVP**: explicit mode, CA, rules (respond, delay, rewrite, block, connection faults), control API,
+   **MCP server** (it is a thin layer over the same engine, and agents are first-class users), run summary,
+   `adb` helpers, CLI.
+3. **WireGuard mode** (after the [spike](05-wireguard-spike.md)).
+4. Throttling, random faults with seeds, HTTP/2 and HTTP/3 specifics, HAR record/replay.
+5. Adapters: npm package with a Mobilewright/Playwright fixture, Maestro snippets.
+6. iOS Simulator via Proxyman chaining, documented and covered by `doctor`.

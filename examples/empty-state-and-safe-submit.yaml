@@ -1,0 +1,22 @@
+version: 1
+name: empty-state-and-safe-submit
+description: Show the empty state from the real response, and answer a submit locally so nothing reaches the backend.
+targets: [api.example.com]
+redact: [accountNumber, email]
+rules:
+  - id: no-items
+    match: { host: api.example.com, method: GET, path: "/v1/accounts/{id}/items" }
+    forward:
+      rewrite:
+        set: [{ pointer: /data/items, value: [] }]
+  - id: submit-ok-locally
+    match: { host: api.example.com, method: POST, path: /v1/readings, body: [{ pointer: /reading, exists: true }] }
+    respond:
+      sequence:
+        - { status: 500, body: { error: try_again } }
+        - { status: 200, body_file: fixtures/reading-accepted.json }
+expect:
+  - name: one submit with the right keys after the retry
+    match: { method: POST, path: /v1/readings }
+    count: 2
+    body_keys: [reading, date]

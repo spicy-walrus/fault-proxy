@@ -1,0 +1,17 @@
+version: 1
+name: flaky-network
+description: Every GET to the API has a 30% chance of a reset, a hang or a slow body. Re-run with the same seed to reproduce.
+targets: [api.example.com]
+rules:
+  - id: reset-some
+    match: { host: api.example.com, method: GET, path: /v1/** }
+    fail: { kind: reset }
+    limits: { probability: 0.1 }
+  - id: hang-some
+    match: { host: api.example.com, method: GET, path: /v1/** }
+    fail: { kind: hang, for_ms: 20000 }
+    limits: { probability: 0.1 }
+  - id: drip-some
+    match: { host: api.example.com, method: GET, path: /v1/** }
+    fail: { kind: slow_body, bytes_per_sec: 512 }
+    limits: { probability: 0.1 }

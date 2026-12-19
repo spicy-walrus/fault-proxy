@@ -28,3 +28,11 @@ tunnels on, the app cold-started on both phones together:
 - the iPhone's request landed in session `iphone`: 503 served, the app showed its error screen;
 - the Android phone's identical request landed in `default` and was forwarded (200);
 - `session end iphone` returned the final summary (`status-down: 1`).
+
+## 20 Dec 2026 — two Android emulators on one Mac (per-port sessions)
+
+Two Android 15 emulators, both reaching the Mac as the same address. `session new emu-a --port 8901` (503 once on the
+app's status endpoint) and `session new emu-b --port 8902` (same target, no rules); each emulator's global proxy
+pointed at its own port (`10.0.2.2:8901` / `:8902`), the CA in each emulator's user store. App started on both:
+`emu-a` served the 503, `emu-b` forwarded the same request (200), `default` saw nothing. Both sessions decrypted
+the app's traffic and applied the default write block independently.

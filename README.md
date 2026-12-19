@@ -4,8 +4,8 @@ A programmable HTTPS proxy for testing what apps do when the network misbehaves.
 simulator or browser at it, then tell it — from a test, a Maestro flow, the command line or an AI agent —
 which requests should fail, slow down, hang, reset or come back with a fixture.
 
-> **Status: early.** Explicit-proxy mode, TLS interception, the rule engine, the control API, the CLI and the
-> MCP server work (one session). Next: WireGuard mode for real phones (proven in [the spike](spikes/)).
+> **Status: early.** Explicit-proxy and WireGuard modes, TLS interception, the rule engine, the control API, the
+> CLI and the MCP server work (one session). Next: sessions per device, `doctor`, the npm/Maestro adapters.
 > The spec lives in [`docs/spec/`](docs/spec/).
 
 ## Quick start
@@ -17,6 +17,17 @@ cargo build --release
 curl -x http://127.0.0.1:8899 --cacert <(openssl x509 -inform der -in ca.der) https://api.example.com/...
 ./target/release/fault-proxy summary                 # what matched, what was served, what was forwarded
 ```
+
+### Real phones (WireGuard)
+
+```sh
+fault-proxy wg peer add my-iphone --endpoint "$(ipconfig getifaddr en0)"   # prints a QR code for the WireGuard app
+fault-proxy serve --wireguard --rules my-rules.yaml                         # UDP 51820 + the proxy and control API
+```
+
+On the phone: WireGuard app → add tunnel from the QR code → switch it on. Install the CA from
+`http://10.66.0.1/ca.crt` (through the tunnel) and trust it. One peer per device. macOS asks once to allow
+incoming connections for the binary.
 
 ### For AI agents (MCP)
 

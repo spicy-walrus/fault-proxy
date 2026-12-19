@@ -172,7 +172,7 @@ async fn tunnel(mut sock: TcpStream, leftover: Vec<u8>, host: &str, port: u16, s
     Ok(())
 }
 
-async fn intercept<S>(io: PrefixedIo<S>, host: String, port: u16, shared: Arc<Shared>) -> Result<()>
+pub async fn intercept<S>(io: PrefixedIo<S>, host: String, port: u16, shared: Arc<Shared>) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Linger + Unpin + Send + 'static,
 {

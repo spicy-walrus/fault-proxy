@@ -1,0 +1,436 @@
+//! WireGuard mode (decision 0004): phones connect with the official WireGuard app; boringtun decrypts, ipstack
+//! turns packets into TCP/UDP streams, and TCP goes through the same interception and engine as explicit mode.
+//! One peer (key, tunnel address) per device.
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskCx, Poll};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use base64::Engine as _;
+use boringtun::noise::handshake::parse_handshake_anon;
+use boringtun::noise::{Packet, Tunn, TunnResult};
+use boringtun::x25519::{PublicKey, StaticSecret};
+use ipstack::{IpStack, IpStackConfig, IpStackStream};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+use crate::flows::NewFlow;
+use crate::proxy::{self, Linger, PrefixedIo, Shared, is_public, parse_connect};
+use crate::sniff::{dns_nxdomain, dns_qname, tls_sni};
+
+/// The server's own address inside the tunnel: the phones' DNS server, and where they download the CA.
+pub const SERVER_IP: Ipv4Addr = Ipv4Addr::new(10, 66, 0, 1);
+const MTU: u16 = 1420;
+const DNS_UPSTREAM: &str = "1.1.1.1:53";
+
+fn b64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn unb64_key(s: &str) -> Result<[u8; 32]> {
+    let v = base64::engine::general_purpose::STANDARD.decode(s.trim())?;
+    v.try_into().map_err(|_| anyhow!("a WireGuard key is 32 bytes"))
+}
+
+fn random_key() -> Result<StaticSecret> {
+    use std::io::Read as _;
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(StaticSecret::from(bytes))
+}
+
+fn write_private(path: &Path, contents: &str) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+    f.write_all(contents.as_bytes())?;
+    Ok(())
+}
+
+/// One device's tunnel: its keys and address. Stored as `<config>/wireguard/peers/<name>.json` (0600).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PeerFile {
+    pub name: String,
+    pub address: Ipv4Addr,
+    pub private_key: String,
+    pub public_key: String,
+}
+
+fn wg_dir(config: &Path) -> PathBuf {
+    config.join("wireguard")
+}
+
+/// The server key, created (0600) on first use.
+pub fn server_secret(config: &Path) -> Result<StaticSecret> {
+    let path = wg_dir(config).join("server.key");
+    if let Ok(s) = std::fs::read_to_string(&path) {
+        return Ok(StaticSecret::from(unb64_key(&s)?));
+    }
+    let key = random_key()?;
+    write_private(&path, &b64(key.to_bytes().as_ref()))?;
+    Ok(key)
+}
+
+pub fn list_peers(config: &Path) -> Result<Vec<PeerFile>> {
+    let dir = wg_dir(config).join("peers");
+    let mut peers = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries {
+            let path = e?.path();
+            if path.extension().is_some_and(|x| x == "json") {
+                peers.push(serde_json::from_str(&std::fs::read_to_string(&path)?).with_context(|| format!("read {}", path.display()))?);
+            }
+        }
+    }
+    peers.sort_by_key(|p: &PeerFile| p.address);
+    Ok(peers)
+}
+
+/// Add a peer with a fresh key and the next free tunnel address (10.66.0.2 onwards).
+pub fn add_peer(config: &Path, name: &str) -> Result<PeerFile> {
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        bail!("peer names use letters, digits, - and _");
+    }
+    let peers = list_peers(config)?;
+    if peers.iter().any(|p| p.name == name) {
+        bail!("a peer named {name} already exists");
+    }
+    let host = (2..=254u8).find(|h| !peers.iter().any(|p| p.address.octets()[3] == *h)).context("no free tunnel addresses")?;
+    let key = random_key()?;
+    let peer = PeerFile {
+        name: name.to_string(),
+        address: Ipv4Addr::new(10, 66, 0, host),
+        private_key: b64(key.to_bytes().as_ref()),
+        public_key: b64(PublicKey::from(&key).as_bytes()),
+    };
+    write_private(&wg_dir(config).join("peers").join(format!("{name}.json")), &serde_json::to_string_pretty(&peer)?)?;
+    Ok(peer)
+}
+
+pub fn remove_peer(config: &Path, name: &str) -> Result<bool> {
+    let path = wg_dir(config).join("peers").join(format!("{name}.json"));
+    if path.exists() {
+        std::fs::remove_file(path)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// The wg-quick config for a phone (import it, or scan it as a QR code in the WireGuard app).
+pub fn client_config(peer: &PeerFile, server_public: &PublicKey, endpoint: SocketAddr) -> String {
+    format!(
+        "[Interface]\nPrivateKey = {}\nAddress = {}/32\nDNS = {SERVER_IP}\n\n[Peer]\nPublicKey = {}\nAllowedIPs = 0.0.0.0/0\nEndpoint = {endpoint}\nPersistentKeepalive = 25\n",
+        peer.private_key,
+        peer.address,
+        b64(server_public.as_bytes()),
+    )
+}
+
+struct PeerState {
+    name: String,
+    address: Ipv4Addr,
+    public: PublicKey,
+    tunn: Mutex<Tunn>,
+    endpoint: Mutex<Option<SocketAddr>>,
+}
+
+/// The WireGuard side without sockets: route datagrams to peers, decrypt, and encrypt replies by tunnel address.
+pub struct WgCore {
+    secret: StaticSecret,
+    public: PublicKey,
+    peers: Vec<PeerState>,
+}
+
+/// What a datagram produced: datagrams to send back, and decrypted IP packets for the stack.
+#[derive(Debug, Default)]
+pub struct Received {
+    pub replies: Vec<(SocketAddr, Vec<u8>)>,
+    pub packets: Vec<Vec<u8>>,
+    pub peer: Option<String>,
+}
+
+impl WgCore {
+    pub fn new(secret: StaticSecret, peers: &[PeerFile]) -> Result<Self> {
+        let public = PublicKey::from(&secret);
+        let mut states = Vec::new();
+        for (i, p) in peers.iter().enumerate() {
+            let peer_public = PublicKey::from(unb64_key(&p.public_key)?);
+            // Index i+1: boringtun puts it in the top 24 bits of our session indexes, so data packets name their peer.
+            let tunn = Tunn::new(secret.clone(), peer_public, None, None, (i + 1) as u32, None);
+            states.push(PeerState { name: p.name.clone(), address: p.address, public: peer_public, tunn: Mutex::new(tunn), endpoint: Mutex::new(None) });
+        }
+        Ok(Self { secret, public, peers: states })
+    }
+
+    fn peer_for(&self, datagram: &[u8]) -> Option<&PeerState> {
+        match Tunn::parse_incoming_packet(datagram).ok()? {
+            Packet::HandshakeInit(init) => {
+                let half = parse_handshake_anon(&self.secret, &self.public, &init).ok()?;
+                self.peers.iter().find(|p| p.public.as_bytes() == &half.peer_static_public)
+            }
+            Packet::HandshakeResponse(p) => self.peers.get(((p.receiver_idx >> 8) as usize).checked_sub(1)?),
+            Packet::PacketCookieReply(p) => self.peers.get(((p.receiver_idx >> 8) as usize).checked_sub(1)?),
+            Packet::PacketData(p) => self.peers.get(((p.receiver_idx >> 8) as usize).checked_sub(1)?),
+        }
+    }
+
+    pub fn receive(&self, from: SocketAddr, datagram: &[u8]) -> Received {
+        let mut out = Received::default();
+        let Some(peer) = self.peer_for(datagram) else { return out };
+        out.peer = Some(peer.name.clone());
+        let mut buf = vec![0u8; 65_535];
+        let Ok(mut tunn) = peer.tunn.lock() else { return out };
+        let mut input: &[u8] = datagram;
+        loop {
+            match tunn.decapsulate(Some(from.ip()), input, &mut buf) {
+                TunnResult::WriteToNetwork(p) => {
+                    out.replies.push((from, p.to_vec()));
+                    input = &[]; // flush anything queued behind the handshake
+                }
+                TunnResult::WriteToTunnelV4(p, src) => {
+                    // Only accept packets from the peer's own tunnel address.
+                    if src == peer.address {
+                        out.packets.push(p.to_vec());
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        drop(tunn);
+        if let Ok(mut ep) = peer.endpoint.lock() {
+            *ep = Some(from); // roaming: the peer's latest address wins
+        }
+        out
+    }
+
+    /// Encrypt an IP packet for the peer whose tunnel address is its destination.
+    pub fn send(&self, packet: &[u8]) -> Option<(SocketAddr, Vec<u8>)> {
+        let dst = Ipv4Addr::new(*packet.get(16)?, packet[17], packet[18], packet[19]);
+        let peer = self.peers.iter().find(|p| p.address == dst)?;
+        let endpoint = (*peer.endpoint.lock().ok()?)?;
+        let mut buf = vec![0u8; packet.len() + 148];
+        match peer.tunn.lock().ok()?.encapsulate(packet, &mut buf) {
+            TunnResult::WriteToNetwork(d) => Some((endpoint, d.to_vec())),
+            _ => None,
+        }
+    }
+
+    /// Keepalives and handshake retries, for every peer.
+    pub fn tick(&self) -> Vec<(SocketAddr, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; 65_535];
+        for p in &self.peers {
+            let Some(endpoint) = p.endpoint.lock().ok().and_then(|e| *e) else { continue };
+            if let Ok(mut t) = p.tunn.lock()
+                && let TunnResult::WriteToNetwork(d) = t.update_timers(&mut buf)
+            {
+                out.push((endpoint, d.to_vec()));
+            }
+        }
+        out
+    }
+}
+
+/// Feeds decrypted packets to ipstack and collects the packets it sends back.
+struct TunnelDevice {
+    inbound: mpsc::Receiver<Vec<u8>>,
+    outbound: mpsc::UnboundedSender<Vec<u8>>,
+}
+
+impl AsyncRead for TunnelDevice {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut TaskCx<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        match self.inbound.poll_recv(cx) {
+            Poll::Ready(Some(p)) => {
+                buf.put_slice(&p[..p.len().min(buf.remaining())]);
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(None) => Poll::Ready(Ok(())),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl AsyncWrite for TunnelDevice {
+    fn poll_write(self: Pin<&mut Self>, _: &mut TaskCx<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        let _ = self.outbound.send(buf.to_vec()); // one write = one IP packet
+        Poll::Ready(Ok(buf.len()))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut TaskCx<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut TaskCx<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Linger for ipstack::IpStackTcpStream {}
+
+/// Run WireGuard mode on `socket` until it fails.
+pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) -> Result<()> {
+    let socket = Arc::new(socket);
+    let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(1024);
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let mut config = IpStackConfig::default();
+    config.mtu(MTU).map_err(|e| anyhow!("{e}"))?;
+    let mut stack = IpStack::new(config, TunnelDevice { inbound: in_rx, outbound: out_tx });
+
+    {
+        let (core, socket) = (core.clone(), socket.clone());
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65_535];
+            while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+                let r = core.receive(from, &buf[..n]);
+                for (to, d) in r.replies {
+                    let _ = socket.send_to(&d, to).await;
+                }
+                for p in r.packets {
+                    let _ = in_tx.send(p).await;
+                }
+            }
+        });
+    }
+    {
+        let (core, socket) = (core.clone(), socket.clone());
+        tokio::spawn(async move {
+            while let Some(packet) = out_rx.recv().await {
+                if let Some((to, d)) = core.send(&packet) {
+                    let _ = socket.send_to(&d, to).await;
+                }
+            }
+        });
+    }
+    {
+        let (core, socket) = (core.clone(), socket.clone());
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                for (to, d) in core.tick() {
+                    let _ = socket.send_to(&d, to).await;
+                }
+            }
+        });
+    }
+
+    loop {
+        match stack.accept().await.map_err(|e| anyhow!("{e}"))? {
+            IpStackStream::Tcp(tcp) => {
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = tcp_stream(tcp, shared).await {
+                        eprintln!("wireguard tcp: {e:#}");
+                    }
+                });
+            }
+            IpStackStream::Udp(udp) if udp.peer_addr().port() == 53 => {
+                tokio::spawn(dns(udp));
+            }
+            _ => {} // other UDP (QUIC) and ICMP are dropped: apps fall back to TCP
+        }
+    }
+}
+
+async fn dns(mut udp: ipstack::IpStackUdpStream) {
+    let Ok(upstream) = UdpSocket::bind("0.0.0.0:0").await else { return };
+    let mut buf = vec![0u8; 4096];
+    while let Ok(Ok(n)) = timeout(Duration::from_secs(10), udp.read(&mut buf)).await {
+        if n == 0 {
+            break;
+        }
+        let query = &buf[..n];
+        // Answer resolver discovery ourselves so phones don't upgrade to encrypted DNS we can't see.
+        let answer = if dns_qname(query).as_deref() == Some("_dns.resolver.arpa") {
+            dns_nxdomain(query)
+        } else {
+            let mut a = vec![0u8; 4096];
+            match upstream.send_to(query, DNS_UPSTREAM).await {
+                Ok(_) => match timeout(Duration::from_secs(3), upstream.recv(&mut a)).await {
+                    Ok(Ok(m)) => Some(a[..m].to_vec()),
+                    _ => None,
+                },
+                Err(_) => None,
+            }
+        };
+        if let Some(a) = answer {
+            let _ = udp.write_all(&a).await;
+        }
+    }
+}
+
+async fn tcp_stream(mut phone: ipstack::IpStackTcpStream, shared: Arc<Shared>) -> Result<()> {
+    let started = Instant::now();
+    let mut dst = phone.peer_addr();
+    if dst == SocketAddr::from((SERVER_IP, 80)) {
+        // http://10.66.0.1/ca.crt — the CA certificate, so a phone can install it with one visit.
+        let mut req = [0u8; 2048];
+        let _ = timeout(Duration::from_secs(2), phone.read(&mut req)).await;
+        let der = shared.ca.cert_der();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/x-x509-ca-cert\r\nContent-Disposition: attachment; filename=fault-proxy-ca.crt\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            der.len()
+        );
+        phone.write_all(head.as_bytes()).await?;
+        phone.write_all(der).await?;
+        phone.shutdown().await.ok();
+        return Ok(());
+    }
+    if dst.port() == 853 {
+        return Ok(()); // refuse DNS over TLS fast: phones fall back to plain DNS through the tunnel
+    }
+    // Peek: a CONNECT (a Wi-Fi HTTP proxy still set on the phone) and/or a TLS ClientHello.
+    let mut head = vec![0u8; 16 * 1024];
+    let mut n = timeout(Duration::from_millis(3000), phone.read(&mut head)).await.unwrap_or(Ok(0))?;
+    head.truncate(n);
+    let mut host: Option<String> = None;
+    if let Some((target, port, used)) = parse_connect(&head) {
+        phone.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
+        dst = tokio::net::lookup_host((target.as_str(), port)).await?.next().context("CONNECT target did not resolve")?;
+        host = Some(target);
+        head.drain(..used);
+        if head.is_empty() {
+            head.resize(16 * 1024, 0);
+            n = timeout(Duration::from_millis(3000), phone.read(&mut head)).await.unwrap_or(Ok(0))?;
+            head.truncate(n);
+        }
+    }
+    let sni = tls_sni(&head);
+    if let Some(s) = &sni {
+        host = Some(s.clone());
+    }
+    let target = host.as_deref().is_some_and(|h| shared.engine.lock().map(|e| e.is_target(h)).unwrap_or(false));
+    if target && sni.is_some() {
+        let host = host.unwrap_or_default();
+        return proxy::intercept(PrefixedIo::new(phone, head), host, dst.port(), shared).await;
+    }
+    let label = host.unwrap_or_else(|| dst.ip().to_string());
+    let flow = |outcome: &str| NewFlow { host: label.clone(), outcome: outcome.into(), ..Default::default() };
+    if !shared.config.allow_private_tunnels && !is_public(dst.ip()) {
+        if let Ok(mut f) = shared.flows.lock() {
+            f.record(flow("refused"), started);
+        }
+        return Ok(());
+    }
+    let Ok(Ok(mut upstream)) = timeout(Duration::from_secs(5), TcpStream::connect(dst)).await else {
+        if let Ok(mut f) = shared.flows.lock() {
+            f.record(flow("upstream-error"), started);
+        }
+        return Ok(());
+    };
+    upstream.write_all(&head).await?;
+    if let Ok(mut f) = shared.flows.lock() {
+        f.record(flow("tunnelled"), started);
+    }
+    let _ = tokio::io::copy_bidirectional(&mut phone, &mut upstream).await;
+    Ok(())
+}

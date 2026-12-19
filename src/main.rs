@@ -40,6 +40,16 @@ enum Command {
         /// Seed for probability limits (same seed, same pattern).
         #[arg(long, default_value_t = 1)]
         seed: u64,
+        /// Also accept phones over WireGuard (one peer per device: `fault-proxy wg peer add`).
+        #[arg(long)]
+        wireguard: bool,
+        #[arg(long, default_value_t = 51820)]
+        wg_port: u16,
+    },
+    /// WireGuard peers: one per phone.
+    Wg {
+        #[command(subcommand)]
+        action: WgAction,
     },
     /// Daemon health, CA fingerprint and the session summary.
     Status,
@@ -83,6 +93,49 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+enum WgAction {
+    /// Manage peers.
+    Peer {
+        #[command(subcommand)]
+        action: PeerAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum PeerAction {
+    /// Add a peer and print its config and QR code. `endpoint` is this Mac's LAN address (port defaults to 51820).
+    Add { name: String, #[arg(long)] endpoint: String },
+    /// Print a peer's config and QR code again.
+    Config { name: String, #[arg(long)] endpoint: String },
+    List,
+    Rm { name: String },
+}
+
+fn endpoint(s: &str) -> Result<SocketAddr> {
+    if let Ok(a) = s.parse() {
+        return Ok(a);
+    }
+    Ok(SocketAddr::new(s.parse().with_context(|| format!("not an IP address: {s}"))?, 51820))
+}
+
+fn show_peer(dir: &std::path::Path, peer: &fault_proxy::wireguard::PeerFile, endpoint: SocketAddr) -> Result<()> {
+    use fault_proxy::wireguard;
+    let server = boringtun::x25519::PublicKey::from(&wireguard::server_secret(dir)?);
+    let config = wireguard::client_config(peer, &server, endpoint);
+    let qr = qrcode::QrCode::new(config.as_bytes())?.render::<qrcode::render::unicode::Dense1x2>().quiet_zone(true).build();
+    let file = dir.join("wireguard").join(format!("{}.conf", peer.name));
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&file)?.write_all(config.as_bytes())?;
+    }
+    println!("{qr}
+Peer {} ({}): scan in the WireGuard app, or import {}
+The QR code and file hold this phone's private key; don't share them.", peer.name, peer.address, file.display());
+    Ok(())
+}
+
+#[derive(Subcommand)]
 enum CaAction {
     /// Print the CA certificate's SHA-256 fingerprint and file location.
     Show,
@@ -100,7 +153,26 @@ async fn main() -> Result<()> {
     let dir = client::config_dir();
     let session = format!("/v1/sessions/{SESSION}");
     match cli.command {
-        Command::Serve { bind, port, control_port, rules: rules_file, seed } => serve(&dir, &bind, port, control_port, rules_file, seed).await,
+        Command::Serve { bind, port, control_port, rules: rules_file, seed, wireguard, wg_port } => {
+            serve(&dir, &bind, port, control_port, rules_file, seed, wireguard.then_some(wg_port)).await
+        }
+        Command::Wg { action: WgAction::Peer { action } } => {
+            use fault_proxy::wireguard;
+            match action {
+                PeerAction::Add { name, endpoint: e } => show_peer(&dir, &wireguard::add_peer(&dir, &name)?, endpoint(&e)?)?,
+                PeerAction::Config { name, endpoint: e } => {
+                    let peer = wireguard::list_peers(&dir)?.into_iter().find(|p| p.name == name).with_context(|| format!("no peer {name}"))?;
+                    show_peer(&dir, &peer, endpoint(&e)?)?;
+                }
+                PeerAction::List => {
+                    for p in wireguard::list_peers(&dir)? {
+                        println!("{:<20} {}", p.name, p.address);
+                    }
+                }
+                PeerAction::Rm { name } => println!("{}", if wireguard::remove_peer(&dir, &name)? { "removed (restart serve to apply)" } else { "no such peer" }),
+            }
+            Ok(())
+        }
         Command::Lint { file } => {
             let text = std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
             match rules::parse(&text) {
@@ -172,7 +244,7 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn serve(dir: &std::path::Path, bind: &str, port: u16, control_port: u16, rules_file: Option<PathBuf>, seed: u64) -> Result<()> {
+async fn serve(dir: &std::path::Path, bind: &str, port: u16, control_port: u16, rules_file: Option<PathBuf>, seed: u64, wg_port: Option<u16>) -> Result<()> {
     let ca = Arc::new(Ca::load_or_create(&dir.join("ca.pem"))?);
     let secret = control::load_or_create_secret(&dir.join("control-secret"))?;
     let (doc, rules_dir) = match &rules_file {
@@ -204,8 +276,17 @@ async fn serve(dir: &std::path::Path, bind: &str, port: u16, control_port: u16, 
         control::fingerprint(ca.cert_der()),
         rules_file.map(|f| f.display().to_string()).unwrap_or_else(|| "none (arm some with `fault-proxy arm`)".into()),
     );
+    let wireguard = async {
+        let Some(wg_port) = wg_port else { return std::future::pending::<Result<()>>().await };
+        let peers = fault_proxy::wireguard::list_peers(dir)?;
+        let core = Arc::new(fault_proxy::wireguard::WgCore::new(fault_proxy::wireguard::server_secret(dir)?, &peers)?);
+        let socket = tokio::net::UdpSocket::bind(("0.0.0.0", wg_port)).await.with_context(|| format!("bind WireGuard UDP {wg_port}"))?;
+        println!("  wireguard udp {wg_port}, {} peer(s): {}  (CA for phones: http://10.66.0.1/ca.crt)", peers.len(), peers.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", "));
+        fault_proxy::wireguard::serve(socket, core, shared.clone()).await
+    };
     tokio::select! {
-        r = proxy::serve(proxy_listener, shared) => r,
+        r = wireguard => r,
+        r = proxy::serve(proxy_listener, shared.clone()) => r,
         r = control::serve(control_listener, control) => r,
         _ = tokio::signal::ctrl_c() => Ok(()),
     }

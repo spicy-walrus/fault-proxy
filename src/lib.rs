@@ -8,3 +8,5 @@ pub mod flows;
 pub mod mcp;
 pub mod proxy;
 pub mod rules;
+pub mod sniff;
+pub mod wireguard;

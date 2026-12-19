@@ -315,3 +315,63 @@ async fn bad_rules_are_refused_with_the_reason() {
     let (status, _) = h.control.call("GET", "/v1/sessions/other/rules", None).await.unwrap();
     assert_eq!(status, 404);
 }
+
+// ---- MCP server, as an agent sees it [23, 24] ----
+
+#[tokio::test]
+async fn mcp_lists_annotated_tools_and_a_shortcut_arms_exactly_what_it_returns() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let h = harness(TARGET, false).await;
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
+        .arg("mcp")
+        .env("FAULT_PROXY_CONTROL", h.control.addr.to_string())
+        .env("FAULT_PROXY_SECRET", "test-secret")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut send = async |msg: serde_json::Value| {
+        stdin.write_all(format!("{msg}\n").as_bytes()).await.unwrap();
+    };
+    async fn reply(lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>, id: u64) -> serde_json::Value {
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await.unwrap().unwrap().unwrap();
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if v["id"] == id {
+                return v;
+            }
+        }
+    }
+
+    send(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}})).await;
+    let init = reply(&mut lines, 1).await;
+    assert!(init["result"]["instructions"].as_str().unwrap().contains("wait_for"), "{init}");
+    send(serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await;
+
+    send(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    let tools = reply(&mut lines, 2).await["result"]["tools"].as_array().unwrap().clone();
+    let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("no tool {name}")).clone();
+    assert!(tools.len() >= 20, "{} tools", tools.len());
+    assert_eq!(tool("flows_list")["annotations"]["readOnlyHint"], true);
+    assert_eq!(tool("rule_disarm_all")["annotations"]["destructiveHint"], true);
+    assert!(tool("fault_status")["inputSchema"]["properties"]["status"].is_object());
+
+    send(serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fault_status","arguments":{"path":"/v1/bills","status":503,"times":1}}})).await;
+    let armed = reply(&mut lines, 3).await["result"]["structuredContent"].clone();
+    assert_eq!(armed["armed"], serde_json::json!({"match": {"path": "/v1/bills"}, "respond": {"status": 503}, "limits": {"times": 1}}), "{armed}");
+    let id = armed["id"].as_str().unwrap().to_string();
+
+    assert!(https(&h, &h.proxy_ca, &get("/v1/bills")).await.unwrap().starts_with("HTTP/1.1 503"));
+    assert!(https(&h, &h.proxy_ca, &get("/v1/bills")).await.unwrap().starts_with("HTTP/1.1 200"));
+
+    send(serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"session_summary","arguments":{}}})).await;
+    let summary = reply(&mut lines, 4).await["result"]["structuredContent"].clone();
+    assert_eq!(summary["flows"]["by_rule"][&id], 1, "{summary}");
+
+    send(serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"rule_arm","arguments":{"rule":{"match":{"path":"/a/**/b"},"respond":{"status":503}}}}})).await;
+    let bad = reply(&mut lines, 5).await;
+    assert_eq!(bad["result"]["isError"], true, "a bad rule comes back as a tool error with the reason: {bad}");
+}

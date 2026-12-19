@@ -4,8 +4,8 @@ A programmable HTTPS proxy for testing what apps do when the network misbehaves.
 simulator or browser at it, then tell it — from a test, a Maestro flow, the command line or an AI agent —
 which requests should fail, slow down, hang, reset or come back with a fixture.
 
-> **Status: early.** Explicit-proxy mode, TLS interception, the rule engine, the control API and the CLI work
-> (one session). Next: MCP server, then WireGuard mode for real phones (proven in [the spike](spikes/)).
+> **Status: early.** Explicit-proxy mode, TLS interception, the rule engine, the control API, the CLI and the
+> MCP server work (one session). Next: WireGuard mode for real phones (proven in [the spike](spikes/)).
 > The spec lives in [`docs/spec/`](docs/spec/).
 
 ## Quick start
@@ -17,6 +17,18 @@ cargo build --release
 curl -x http://127.0.0.1:8899 --cacert <(openssl x509 -inform der -in ca.der) https://api.example.com/...
 ./target/release/fault-proxy summary                 # what matched, what was served, what was forwarded
 ```
+
+### For AI agents (MCP)
+
+With `fault-proxy serve` running, add the MCP server to your agent:
+
+```json
+{ "mcpServers": { "fault-proxy": { "command": "fault-proxy", "args": ["mcp"] } } }
+```
+
+20 tools so far: status, lint, arm/list/disarm rules, scenarios, flows, `wait_for`, expectations and `verify`,
+CA info, and shortcuts (`fault_status`, `fault_delay`, `fault_connection`, `fault_flaky`, `mock_response`,
+`rewrite_response`) that return exactly the rule they armed. The full set is in [03 MCP](docs/spec/03-mcp.md).
 
 The CA and the control secret live in `~/.config/fault-proxy/` (mode 0600; override with `FAULT_PROXY_HOME`).
 Building needs `cmake` (for the aws-lc crypto backend).

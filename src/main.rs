@@ -73,6 +73,8 @@ enum Command {
         #[arg(long, default_value_t = 30_000)]
         timeout_ms: u64,
     },
+    /// MCP server on stdio for AI agents (needs `fault-proxy serve` running).
+    Mcp,
     /// The CA: fingerprint, or export the certificate for a device.
     Ca {
         #[command(subcommand)]
@@ -121,6 +123,12 @@ async fn main() -> Result<()> {
                     println!("wrote {} (sha256 {})", out.display(), control::fingerprint(ca.cert_der()));
                 }
             }
+            Ok(())
+        }
+        Command::Mcp => {
+            use rmcp::ServiceExt as _;
+            let server = fault_proxy::mcp::FaultProxyMcp::new(Client::from_env(&dir)?);
+            server.serve(rmcp::transport::stdio()).await?.waiting().await?;
             Ok(())
         }
         command => {

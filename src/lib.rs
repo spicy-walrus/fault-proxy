@@ -5,5 +5,6 @@ pub mod client;
 pub mod control;
 pub mod engine;
 pub mod flows;
+pub mod mcp;
 pub mod proxy;
 pub mod rules;

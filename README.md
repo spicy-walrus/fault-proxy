@@ -47,3 +47,13 @@ Check the schema against the examples: `uvx --with jsonschema --with pyyaml pyth
 
 [Rama](https://ramaproxy.org) (proxy, TLS interception, HTTP/1.1, HTTP/2, HTTP/3), [rmcp](https://docs.rs/rmcp)
 (MCP server), and a userspace WireGuard stack (see the spike).
+
+## Security
+
+See [SECURITY.md](SECURITY.md). Never commit a CA key, a control secret or a WireGuard config; the ignore files
+block the usual names.
+
+## Licence
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Contributions are
+accepted under the same terms.

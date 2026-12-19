@@ -1,0 +1,187 @@
+#![allow(clippy::unwrap_used)] // tests panic on purpose
+//! Contract cases from docs/spec/06-contract-tests.md that the engine owns (numbers in brackets).
+
+use std::time::{Duration, Instant};
+
+use fault_proxy::engine::{Decision, Engine, Request};
+use fault_proxy::rules::{self, Action};
+use serde_json::json;
+
+fn engine(yaml: &str) -> (Engine, Instant) {
+    let now = Instant::now();
+    (Engine::new(&rules::parse(yaml).expect("valid rules"), 42, now).expect("engine"), now)
+}
+
+fn get(path: &str) -> Request<'_> {
+    Request { host: "api.example.com", method: "GET", path, ..Default::default() }
+}
+
+fn rule_id(d: &Decision) -> Option<&str> {
+    match d {
+        Decision::Rule { rule_id, .. } => Some(rule_id),
+        _ => None,
+    }
+}
+
+fn status(d: &Decision) -> Option<u16> {
+    match d {
+        Decision::Rule { answer: Some(a), .. } => a.status,
+        _ => None,
+    }
+}
+
+#[test]
+fn every_example_parses_and_the_broken_file_is_rejected() {
+    for entry in std::fs::read_dir("examples").unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "yaml") {
+            let text = std::fs::read_to_string(&path).unwrap();
+            rules::parse(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        }
+    }
+    let broken = std::fs::read_to_string("tests/schema-invalid/two-actions-and-bad-path.yaml").unwrap();
+    assert!(rules::parse(&broken).is_err());
+}
+
+#[test]
+fn validation_names_the_rule_and_the_problem() {
+    let err = rules::parse(
+        "version: 1\nrules:\n  - id: mid-star\n    match: { path: \"/v1/**/x\" }\n    respond: { status: 503 }\n  - id: cut\n    match: { path: /x }\n    fail: { kind: truncate }\n  - id: escape\n    match: { path: /y }\n    respond: { status: 200, body_file: ../../etc/passwd }\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("mid-star: ** is only allowed at the end"), "{err}");
+    assert!(err.contains("cut: fail.kind truncate needs after_bytes"), "{err}");
+    assert!(err.contains("escape: body_file must stay inside the rules folder"), "{err}");
+}
+
+#[test]
+fn first_match_wins_and_an_armed_rule_can_go_first() {
+    // [6]
+    let (mut e, now) = engine(
+        "version: 1\nrules:\n  - id: broad\n    match: { path: /v1/** }\n    respond: { status: 500 }\n  - id: narrow\n    match: { path: /v1/bills }\n    respond: { status: 503 }\n",
+    );
+    assert_eq!(rule_id(&e.decide(&get("/v1/bills"), now)), Some("broad"));
+    let step: rules::Rule = serde_json::from_value(json!({"id": "step", "match": {"path": "/v1/bills"}, "respond": {"status": 429}})).unwrap();
+    e.arm(step, true, now).unwrap();
+    assert_eq!(status(&e.decide(&get("/v1/bills"), now)), Some(429));
+    assert!(e.disarm("step"));
+    assert_eq!(rule_id(&e.decide(&get("/v1/bills"), now)), Some("broad"));
+}
+
+#[test]
+fn path_patterns_and_query() {
+    // [7]
+    let (mut e, now) = engine(
+        "version: 1\nrules:\n  - id: one-segment\n    match: { path: \"/v1/accounts/{id}/bills\" }\n    respond: { status: 503 }\n  - id: rest\n    match: { path: /v2/** }\n    respond: { status: 500 }\n  - id: by-query\n    match: { path: /v3/search, query: { page: \"2\", debug: { absent: true } } }\n    respond: { status: 418 }\n",
+    );
+    assert_eq!(rule_id(&e.decide(&get("/v1/accounts/123/bills"), now)), Some("one-segment"));
+    assert_eq!(e.decide(&get("/v1/accounts/1/2/bills"), now), Decision::Forward, "{{id}} is exactly one segment");
+    assert_eq!(e.decide(&get("/v1/accounts//bills"), now), Decision::Forward, "{{id}} is not empty");
+    assert_eq!(rule_id(&e.decide(&get("/v2"), now)), Some("rest"));
+    assert_eq!(rule_id(&e.decide(&get("/v2/a/b/c"), now)), Some("rest"));
+    let q = |query| Request { query: Some(query), ..get("/v3/search") };
+    assert_eq!(rule_id(&e.decide(&q("page=2&sort=asc"), now)), Some("by-query"), "query is ignored unless matched");
+    assert_eq!(e.decide(&q("page=2&debug=1"), now), Decision::Forward);
+    assert_eq!(e.decide(&q("page=3"), now), Decision::Forward);
+}
+
+#[test]
+fn times_after_and_window() {
+    // [8]
+    let (mut e, now) = engine(
+        "version: 1\nrules:\n  - id: once\n    match: { path: /a }\n    respond: { status: 503 }\n    limits: { times: 1 }\n  - id: second-on\n    match: { path: /b }\n    respond: { status: 503 }\n    limits: { after: 1 }\n  - id: brief\n    match: { path: /c }\n    respond: { status: 503 }\n    limits: { window_ms: 1000 }\n",
+    );
+    assert_eq!(rule_id(&e.decide(&get("/a"), now)), Some("once"));
+    assert_eq!(e.decide(&get("/a"), now), Decision::Forward, "exhausted rules stop matching");
+    assert_eq!(e.decide(&get("/b"), now), Decision::Forward, "after: 1 skips the first match");
+    assert_eq!(rule_id(&e.decide(&get("/b"), now)), Some("second-on"));
+    assert_eq!(rule_id(&e.decide(&get("/c"), now + Duration::from_millis(900))), Some("brief"));
+    assert_eq!(e.decide(&get("/c"), now + Duration::from_millis(1100)), Decision::Forward);
+    let once = e.rules().into_iter().find(|r| r.id == "once").unwrap();
+    assert_eq!((once.hits, once.remaining), (1, Some(0)));
+}
+
+#[test]
+fn sequences_answer_in_order_and_repeat_the_last() {
+    // [9]
+    let (mut e, now) = engine(
+        "version: 1\nrules:\n  - id: flaky\n    match: { path: /a }\n    respond:\n      sequence:\n        - { status: 503 }\n        - { status: 500 }\n        - { status: 200, body: { ok: true } }\n",
+    );
+    let got: Vec<_> = (0..5).map(|_| status(&e.decide(&get("/a"), now)).unwrap()).collect();
+    assert_eq!(got, [503, 500, 200, 200, 200]);
+}
+
+#[test]
+fn probability_is_reproducible_with_the_same_seed() {
+    // [10]
+    let yaml = "version: 1\nrules:\n  - id: chaos\n    match: { path: /a }\n    fail: { kind: reset }\n    limits: { probability: 0.3 }\n";
+    let pattern = |seed| {
+        let now = Instant::now();
+        let mut e = Engine::new(&rules::parse(yaml).unwrap(), seed, now).unwrap();
+        (0..200).map(|_| e.decide(&get("/a"), now) != Decision::Forward).collect::<Vec<_>>()
+    };
+    assert_eq!(pattern(7), pattern(7));
+    assert_ne!(pattern(7), pattern(8));
+    let hits = pattern(7).iter().filter(|h| **h).count();
+    assert!((35..=85).contains(&hits), "about 30% of 200, got {hits}");
+}
+
+#[test]
+fn writes_to_targets_are_blocked_unless_answered_or_allowed() {
+    // [14]
+    let (mut e, now) = engine(
+        "version: 1\ntargets: [api.example.com]\nallow_writes:\n  - { method: POST, path: /v1/feedback }\nrules:\n  - id: local-submit\n    match: { method: POST, path: /v1/readings }\n    respond: { status: 200 }\n",
+    );
+    let post = |host, path| Request { host, method: "POST", path, ..Default::default() };
+    assert_eq!(e.decide(&post("api.example.com", "/v1/payments"), now), Decision::Blocked);
+    assert_eq!(rule_id(&e.decide(&post("api.example.com", "/v1/readings"), now)), Some("local-submit"));
+    assert_eq!(e.decide(&post("api.example.com", "/v1/feedback"), now), Decision::Forward);
+    assert_eq!(e.decide(&post("other.example.com", "/v1/payments"), now), Decision::Forward, "non-targets are not ours");
+    assert_eq!(e.decide(&get("/v1/payments"), now), Decision::Forward, "reads pass");
+    e.write_block = false;
+    assert_eq!(e.decide(&post("api.example.com", "/v1/payments"), now), Decision::Forward);
+}
+
+#[test]
+fn body_and_header_matching() {
+    let (mut e, now) = engine(
+        "version: 1\ntargets: [api.example.com]\nrules:\n  - id: big-reading\n    match: { method: POST, path: /r, body: [{ pointer: /reading, exists: true }, { pointer: /unit, equals: kWh }], headers: { x-app-version: { regex: \"^26\\\\.\" } } }\n    respond: { status: 422 }\n",
+    );
+    let headers = vec![("x-app-version".to_string(), "26.50.0".to_string())];
+    let body = json!({"reading": 123, "unit": "kWh"});
+    let req = Request { host: "api.example.com", method: "POST", path: "/r", headers: &headers, body: Some(&body), query: None };
+    assert_eq!(rule_id(&e.decide(&req, now)), Some("big-reading"));
+    let wrong_unit = json!({"reading": 123, "unit": "MJ"});
+    assert_eq!(e.decide(&Request { body: Some(&wrong_unit), ..req.clone() }, now), Decision::Blocked, "no rule, and writes are blocked by default");
+    let old = vec![("x-app-version".to_string(), "25.1".to_string())];
+    assert_eq!(e.decide(&Request { headers: &old, ..req }, now), Decision::Blocked);
+}
+
+#[test]
+fn expectations_count_matches_and_check_body_keys() {
+    // [20]
+    let (mut e, now) = engine(
+        "version: 1\nrules:\n  - id: ok\n    match: { method: POST, path: /v1/readings }\n    respond: { status: 200 }\nexpect:\n  - name: submitted once with the right shape\n    match: { method: POST, path: /v1/readings }\n    count: 1\n    body_keys: [reading, date]\n  - name: no retry storm\n    match: { path: /v1/** }\n    count: { max: 2 }\n",
+    );
+    let body = json!({"reading": 1, "date": "2026-12-20"});
+    let post = Request { host: "api.example.com", method: "POST", path: "/v1/readings", body: Some(&body), ..Default::default() };
+    e.decide(&post, now);
+    let results = e.verify();
+    assert!(results.iter().all(|r| r.passed), "{results:?}");
+    e.decide(&get("/v1/bills"), now);
+    e.decide(&get("/v1/bills"), now);
+    let storm = e.verify().into_iter().find(|r| r.name == "no retry storm").unwrap();
+    assert_eq!((storm.count, storm.passed), (3, false));
+    e.reset(now);
+    assert!(e.verify().iter().all(|r| r.count == 0));
+}
+
+#[test]
+fn actions_carry_through() {
+    let (mut e, now) = engine("version: 1\nrules:\n  - id: drip\n    match: { path: /a }\n    fail: { kind: slow_body, bytes_per_sec: 512 }\n");
+    match e.decide(&get("/a"), now) {
+        Decision::Rule { action: Action::Fail(f), .. } => assert_eq!(f.bytes_per_sec, Some(512)),
+        other => panic!("{other:?}"),
+    }
+}

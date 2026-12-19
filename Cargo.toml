@@ -1,0 +1,22 @@
+[package]
+name = "fault-proxy"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+description = "Programmable HTTPS fault proxy for mobile and web tests, with a control API and MCP server"
+repository = "https://github.com/spicy-walrus/fault-proxy"
+
+[workspace]
+exclude = ["spikes"]
+
+[dependencies]
+anyhow = "1.0.105"
+regex = "1.13.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde-saphyr = "3.1.0"
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+
+[lints.clippy]
+unwrap_used = "warn"

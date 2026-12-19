@@ -37,7 +37,14 @@ fn main() -> Result<()> {
 
     let endpoint: SocketAddr = format!("{lan_ip}:{port}").parse()?;
     let config = client_config(&peer_secret, &PublicKey::from(&server_secret), endpoint);
-    let qr = QrCode::new(config.as_bytes())?.render::<unicode::Dense1x2>().quiet_zone(true).build();
+    let code = QrCode::new(config.as_bytes())?;
+    // Also on disk (0600), for importing as a file or showing the QR in a viewer.
+    for (name, body) in [("phone.conf", config.clone()), ("phone-qr.svg", code.render::<qrcode::render::svg::Color>().min_dimensions(480, 480).build())] {
+        let path = dir.join(name);
+        fs::write(&path, body)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    }
+    let qr = code.render::<unicode::Dense1x2>().quiet_zone(true).build();
     println!("Scan with the WireGuard app (Add tunnel → Create from QR code):\n{qr}");
     println!("While the tunnel is on, the phone has no internet: this spike only logs what it sends.\n");
 

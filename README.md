@@ -76,6 +76,7 @@ Mocking at the network edge tests the real app build, unchanged. Existing tools 
 | [04 CLI](docs/spec/04-cli.md) | Commands |
 | [05 WireGuard spike](docs/spec/05-wireguard-spike.md) | Plan for the real-device capture spike |
 | [06 Contract tests](docs/spec/06-contract-tests.md) | Behaviour every build must keep |
+| [Verification](docs/verification.md) | What has been checked on real phones |
 
 Decisions are recorded in [`docs/decisions/`](docs/decisions/).
 

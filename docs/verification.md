@@ -1,0 +1,22 @@
+# Verification on real devices
+
+What has been checked on real hardware, beyond the automated tests. Device and app names are generic on purpose.
+
+## 20 Dec 2026 — product binary, WireGuard mode (milestone 3, `0ed07ca`)
+
+Setup: `fault-proxy wg peer add` for each phone (one key and tunnel address per device), `fault-proxy serve
+--wireguard --rules <targets only>`, the CA already trusted on both phones. macOS asked once to allow the binary.
+
+**Android 15 phone** (official WireGuard app, config imported from the generated `.conf`):
+- Normal traffic relayed (system services, the app's sign-in host untouched); the app's API host decrypted and
+  forwarded.
+- `fault-proxy arm` a `respond: 503` rule with `limits: { times: 1 }` on the app's status endpoint;
+  `fault-proxy wait --path …` returned `matched: 1` when the app called it; the rule served once; `summary`
+  attributed the hit to the rule. (Signed out, this app shows no error for that call on Android.)
+
+**iPhone, iOS 27.3** (tunnel created in the app with the peer's keys):
+- Same rule: the app showed its "couldn't load this information" screen; *Try again* was forwarded (the rule had
+  used its one hit) and the app recovered — "fail once, then recover" with no disarm.
+
+Earlier spike runs (connection resets, HTTP rules, apps that ignore the Wi-Fi proxy): see
+[`spikes/wg-relay`](../spikes/wg-relay/).

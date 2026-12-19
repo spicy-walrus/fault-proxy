@@ -1,4 +1,4 @@
-# Spike steps 2–3 — relay and a first rule
+# Spike steps 2–4 — relay, connection faults and HTTP rules
 
 Throwaway code for [the WireGuard spike](../../docs/spec/05-wireguard-spike.md), building on
 [`wg-hello`](../wg-hello/) (same keys, same phone tunnel config).
@@ -20,6 +20,29 @@ cargo run --release -- "$(ipconfig getifaddr en0)"  # needs keys from wg-hello
 echo api.example.com > ~/.config/fault-proxy/spike-wg/fault-hosts   # fault on
 : > ~/.config/fault-proxy/spike-wg/fault-hosts                      # fault off
 ```
+
+## Step 4 — HTTP rules through TLS interception (Rama)
+
+Hosts named in `~/.config/fault-proxy/spike-wg/http-rules` are decrypted; everything else is still relayed
+untouched. One rule per line, `host METHOD path-prefix status` (`*` for any method or path), first match wins,
+re-read for every request:
+
+```
+api.example.com GET /v2/public/status 503
+```
+
+- TLS is terminated with Rama's rustls acceptor and HTTP server. Rama 0.5's rustls backend has no CA-based
+  issuer (its BoringSSL backend does), so `src/mitm.rs` plugs a `ResolvesServerCert` into the rustls config
+  that issues and caches a leaf per SNI with rcgen (ECDSA P-256, serverAuth, 30-day validity — Apple rejects
+  long-lived server certs).
+- Matching requests get the rule's status with `{"error":"injected-fault","by":"fault-proxy"}`; the rest go
+  upstream through Rama's `EasyHttpWebClient`, which verifies the real server's certificate.
+- The relay creates its own CA on first run (`ca.pem`, key + certificate, mode 0600) and serves the public
+  certificate at `http://10.66.0.1/ca.crt` inside the tunnel, so a phone installs it with one Safari visit.
+  `FP_CA` points at another CA (same one-file layout as mitmproxy's).
+- `tests/mitm.rs` runs the whole path offline: a TLS client that trusts only a throwaway CA connects over an
+  in-memory pipe and receives the rule's 503.
+- Build note: rustls's `aws-lc` backend needs `cmake` to build.
 
 ## Results — 20 Dec 2026
 
@@ -51,3 +74,19 @@ echo api.example.com > ~/.config/fault-proxy/spike-wg/fault-hosts   # fault on
 - Per-device peers (keys) are needed; the replay check rejects a second phone sharing a key.
 - macOS's application firewall must allow the binary; it asks again after each rebuild of an unsigned
   binary. `doctor` should check this, and release builds should be signed.
+
+**Step 4, real iPhone:**
+
+- With an existing third-party CA that the phone did *not* trust, interception engaged but every handshake was
+  dropped and Safari showed "This Connection Is Not Private" — trust is per CA, and a phone that trusts one
+  debugging tool's CA does not trust another's.
+- After installing and trusting the relay's own CA (one Safari download, profile install, Certificate Trust
+  Settings), the app's API traffic was readable: method, path and status of each request.
+- **HTTP rule served:** `GET` on the app's system-status endpoint answered 503 by rule while its other request
+  was forwarded; the app showed its "couldn't load this information" screen. With the rule removed, *Try again*
+  got a 200 from the real server and the app recovered.
+
+That completes the spike's question for real devices: WireGuard + a userspace stack + Rama interception gives
+connection-level and HTTP-level faults on real iPhones and Android phones, with no Proxyman or mitmproxy in
+the path. Remaining for the real build: per-device peers, the control API instead of files, `doctor` checks
+(firewall, stale Wi-Fi proxy, CA trust via a canary request), and absolute-URI proxy requests.

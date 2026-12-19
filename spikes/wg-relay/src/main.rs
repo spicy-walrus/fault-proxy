@@ -18,7 +18,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
-use wg_relay::{dns_nxdomain, dns_qname, host_faulted, http_connect, tls_sni};
+use wg_relay::{dns_nxdomain, dns_qname, host_faulted, http_connect, intercepted, parse_http_rules, tls_sni};
+
+use wg_relay::mitm::{self, Mitm, PhoneIo};
 
 const MTU: u16 = 1420; // WireGuard's default inner MTU
 const DNS_UPSTREAM: &str = "1.1.1.1:53";
@@ -68,6 +70,19 @@ async fn main() -> Result<()> {
     let port: u16 = args.next().map(|p| p.parse()).transpose()?.unwrap_or(51820);
     let dir = PathBuf::from(std::env::var("HOME")?).join(".config/fault-proxy/spike-wg");
     let fault_file = dir.join("fault-hosts");
+    let rules_file = dir.join("http-rules");
+    // HTTP rules need TLS interception: FP_CA names a PEM with the CA certificate and key the phone trusts.
+    let scope = rama::graceful::Scope::new();
+    // FP_CA overrides it; otherwise the spike's own CA, created on first run (0600). Phones fetch the certificate
+    // at http://10.66.0.1/ca.crt through the tunnel.
+    let ca_path = std::env::var("FP_CA").map(PathBuf::from).unwrap_or_else(|_| dir.join("ca.pem"));
+    if !ca_path.exists() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&ca_path)?;
+        std::io::Write::write_all(&mut f, mitm::generate_ca_pem()?.as_bytes())?;
+        println!("created CA {}", ca_path.display());
+    }
+    let mitm = Some(Arc::new(Mitm::load(&std::fs::read_to_string(&ca_path)?, scope.clone_weak(), rules_file.clone())?));
 
     let server = key(&dir, "server.secret")?;
     let peer = PublicKey::from(&key(&dir, "peer.secret")?);
@@ -80,7 +95,7 @@ async fn main() -> Result<()> {
     let mut config = IpStackConfig::default();
     config.mtu(MTU)?;
     let mut stack = IpStack::new(config, TunnelDevice { inbound: in_rx, outbound: out_tx });
-    println!("relaying on udp {port}; fault list: {}", fault_file.display());
+    println!("relaying on udp {port}; fault list: {}; http rules: {}", fault_file.display(), if mitm.is_some() { rules_file.display().to_string() } else { "off (no FP_CA)".into() });
 
     // Network → tunnel: decrypt and hand packets to the stack.
     {
@@ -164,9 +179,9 @@ async fn main() -> Result<()> {
     loop {
         match stack.accept().await? {
             IpStackStream::Tcp(tcp) => {
-                let fault_file = fault_file.clone();
+                let (fault_file, rules_file, mitm) = (fault_file.clone(), rules_file.clone(), mitm.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = relay_tcp(tcp, &fault_file).await {
+                    if let Err(e) = relay_tcp(tcp, &fault_file, &rules_file, mitm).await {
                         eprintln!("tcp: {e:#}");
                     }
                 });
@@ -211,8 +226,24 @@ async fn dns(mut udp: ipstack::IpStackUdpStream) {
     }
 }
 
-async fn relay_tcp(mut phone: ipstack::IpStackTcpStream, fault_file: &Path) -> Result<()> {
+async fn relay_tcp(mut phone: ipstack::IpStackTcpStream, fault_file: &Path, rules_file: &Path, mitm: Option<Arc<Mitm>>) -> Result<()> {
     let mut dst = phone.peer_addr();
+    if dst == SocketAddr::from((wg_relay::TUNNEL_SERVER_IP, 80))
+        && let Some(m) = &mitm
+    {
+        let mut request = vec![0u8; 2048];
+        let _ = timeout(Duration::from_secs(2), phone.read(&mut request)).await;
+        let der = m.ca_der();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/x-x509-ca-cert\r\nContent-Disposition: attachment; filename=fault-proxy-ca.crt\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            der.len()
+        );
+        phone.write_all(head.as_bytes()).await?;
+        phone.write_all(der).await?;
+        phone.shutdown().await.ok();
+        println!("http GET 10.66.0.1/ca.crt  → served the CA certificate");
+        return Ok(());
+    }
     if dst.port() == 853 {
         println!("tcp  {dst}  refused (DNS over TLS: phones fall back to plain DNS)");
         return Ok(()); // dropping the stream closes it
@@ -239,6 +270,16 @@ async fn relay_tcp(mut phone: ipstack::IpStackTcpStream, fault_file: &Path) -> R
     if host.as_deref().is_some_and(|h| host_faulted(h, &list)) {
         println!("tcp  {label}  RESET by fault rule");
         return Ok(()); // closing before any upstream connection: the app sees the connection drop
+    }
+    if let (Some(mitm), Some(h)) = (mitm, host.as_deref()) {
+        let (rules, bad) = parse_http_rules(&std::fs::read_to_string(rules_file).unwrap_or_default());
+        for line in bad {
+            eprintln!("http-rules: ignoring malformed line: {line}");
+        }
+        if intercepted(&rules, h) && tls_sni(&head[..n]).is_some() {
+            println!("tls  {h}  intercepted");
+            return mitm::serve(PhoneIo::new(phone, head[..n].to_vec()), h.to_string(), mitm).await;
+        }
     }
     let mut upstream = match timeout(Duration::from_secs(5), TcpStream::connect(dst)).await {
         Ok(Ok(s)) => s,

@@ -69,3 +69,21 @@ fn fault_list_matches_hosts_and_subdomains_only() {
     assert!(!host_faulted("notapi.example.com", list));
     assert!(!host_faulted("example.com", list));
 }
+
+use wg_relay::{intercepted, match_http_rule, parse_http_rules};
+
+#[test]
+fn http_rules_parse_match_and_report_bad_lines() {
+    let (rules, errors) = parse_http_rules(
+        "# comment\napi.example.com GET /v2/bills 503\napi.example.com * /v2/ 500\nAPI.example.com post * 429\nbroken line\napi.example.com GET /x 999\n",
+    );
+    assert_eq!(rules.len(), 3);
+    assert_eq!(errors, ["broken line", "api.example.com GET /x 999"]);
+    assert_eq!(match_http_rule(&rules, "api.example.com", "GET", "/v2/bills/123"), Some(503), "first match wins");
+    assert_eq!(match_http_rule(&rules, "api.example.com", "PUT", "/v2/usage"), Some(500));
+    assert_eq!(match_http_rule(&rules, "api.example.com", "POST", "/anything"), Some(429), "method is case-insensitive");
+    assert_eq!(match_http_rule(&rules, "api.example.com", "GET", "/v1/other"), None);
+    assert_eq!(match_http_rule(&rules, "other.example.com", "GET", "/v2/bills"), None);
+    assert!(intercepted(&rules, "api.example.com"));
+    assert!(!intercepted(&rules, "other.example.com"));
+}

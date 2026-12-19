@@ -13,13 +13,16 @@ exclude = ["spikes"]
 [dependencies]
 anyhow = "1.0.105"
 bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive"] }
 futures-util = "0.3.34"
+hex = "0.4.3"
 rama = { version = "0.5.0", features = ["http-full", "rustls", "aws-lc"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 regex = "1.13.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde-saphyr = "3.1.0"
 serde_json = "1.0.157"
+sha2 = "0.11.3"
 thiserror = "2.0.21"
 time = "0.3.55"
 tokio = { version = "1.54.2", features = ["full"] }

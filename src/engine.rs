@@ -289,6 +289,20 @@ impl Engine {
             .collect()
     }
 
+    /// How many recorded requests match `m` (for the control API's `wait`).
+    pub fn count_matching(&self, m: &Match, since: Instant) -> Result<u64, String> {
+        let compiled = Compiled::new(m)?;
+        Ok(self
+            .seen
+            .iter()
+            .filter(|s| s.at >= since)
+            .filter(|s| {
+                let req = Request { host: &s.host, method: &s.method, path: &s.path, query: s.query.as_deref(), headers: &s.headers, body: s.body.as_ref() };
+                matches(m, &compiled, &req)
+            })
+            .count() as u64)
+    }
+
     /// Forget recorded requests and counters; keep the rules (control API `reset`).
     pub fn reset(&mut self, now: Instant) {
         self.seen.clear();

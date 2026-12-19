@@ -1,0 +1,204 @@
+//! `fault-proxy` — the CLI (docs/spec/04-cli.md). `serve` runs the daemon; most other commands call its control API.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use anyhow::{Context as _, Result};
+use clap::{Parser, Subcommand};
+use fault_proxy::ca::Ca;
+use fault_proxy::client::{self, Client};
+use fault_proxy::control::{self, Control, SESSION};
+use fault_proxy::engine::Engine;
+use fault_proxy::flows::FlowLog;
+use fault_proxy::proxy::{self, ProxyConfig, Shared};
+use fault_proxy::rules;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+
+#[derive(Parser)]
+#[command(name = "fault-proxy", version, about = "Programmable HTTPS fault proxy for mobile and web tests")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the proxy and the control API in the foreground.
+    Serve {
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: String,
+        #[arg(long, default_value_t = 8899)]
+        port: u16,
+        #[arg(long, default_value_t = 8790)]
+        control_port: u16,
+        /// Rules document to start with (YAML or JSON).
+        #[arg(long)]
+        rules: Option<PathBuf>,
+        /// Seed for probability limits (same seed, same pattern).
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+    },
+    /// Daemon health, CA fingerprint and the session summary.
+    Status,
+    /// Arm a rules document (all its rules and expectations).
+    Arm { file: PathBuf },
+    /// Disarm one rule, or all of them.
+    Disarm {
+        id: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Validate a rules document locally (no daemon needed).
+    Lint { file: PathBuf },
+    /// Recent flows, newest first.
+    Flows {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Counts per outcome and rule, rule hits, expectation results.
+    Summary,
+    /// Check expectations now. Exits 1 if any fail.
+    Verify,
+    /// Block until requests match.
+    Wait {
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        method: Option<String>,
+        #[arg(long, default_value_t = 1)]
+        count: u64,
+        #[arg(long, default_value_t = 30_000)]
+        timeout_ms: u64,
+    },
+    /// The CA: fingerprint, or export the certificate for a device.
+    Ca {
+        #[command(subcommand)]
+        action: CaAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum CaAction {
+    /// Print the CA certificate's SHA-256 fingerprint and file location.
+    Show,
+    /// Write the CA certificate (DER, for phones) to a file.
+    Export { out: PathBuf },
+}
+
+fn print(v: &Value) {
+    println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let dir = client::config_dir();
+    let session = format!("/v1/sessions/{SESSION}");
+    match cli.command {
+        Command::Serve { bind, port, control_port, rules: rules_file, seed } => serve(&dir, &bind, port, control_port, rules_file, seed).await,
+        Command::Lint { file } => {
+            let text = std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
+            match rules::parse(&text) {
+                Ok(doc) => {
+                    println!("{}: valid, {} rules, {} expectations", file.display(), doc.rules.len(), doc.expect.len());
+                    Ok(())
+                }
+                Err(e) => {
+                    eprintln!("{}:\n{e}", file.display());
+                    std::process::exit(1);
+                }
+            }
+        }
+        Command::Ca { action } => {
+            let ca = Ca::load_or_create(&dir.join("ca.pem"))?;
+            match action {
+                CaAction::Show => println!("{}\nsha256 {}", dir.join("ca.pem").display(), control::fingerprint(ca.cert_der())),
+                CaAction::Export { out } => {
+                    std::fs::write(&out, ca.cert_der())?;
+                    println!("wrote {} (sha256 {})", out.display(), control::fingerprint(ca.cert_der()));
+                }
+            }
+            Ok(())
+        }
+        command => {
+            let c = Client::from_env(&dir)?;
+            match command {
+                Command::Status => {
+                    let health = c.ok("GET", "/v1/health", None).await?;
+                    let summary = c.ok("GET", &format!("{session}/summary"), None).await?;
+                    print(&json!({"health": health, "summary": summary}));
+                }
+                Command::Arm { file } => {
+                    let text = std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
+                    print(&c.ok("POST", &format!("{session}/scenarios"), Some(&text)).await?);
+                }
+                Command::Disarm { id, all } => match (id, all) {
+                    (Some(id), false) => print(&c.ok("DELETE", &format!("{session}/rules/{id}"), None).await?),
+                    (None, true) => print(&c.ok("DELETE", &format!("{session}/rules"), None).await?),
+                    _ => anyhow::bail!("give a rule id or --all"),
+                },
+                Command::Flows { limit } => print(&c.ok("GET", &format!("{session}/flows?limit={limit}"), None).await?),
+                Command::Summary => print(&c.ok("GET", &format!("{session}/summary"), None).await?),
+                Command::Verify => {
+                    let v = c.ok("POST", &format!("{session}/verify"), None).await?;
+                    print(&v);
+                    if v.get("passed") != Some(&Value::Bool(true)) {
+                        std::process::exit(1);
+                    }
+                }
+                Command::Wait { path, method, count, timeout_ms } => {
+                    let mut matcher = json!({"path": path});
+                    if let Some(m) = method {
+                        matcher["method"] = json!(m);
+                    }
+                    let body = json!({"match": matcher, "count": count, "timeout_ms": timeout_ms}).to_string();
+                    print(&c.ok("POST", &format!("{session}/wait"), Some(&body)).await?);
+                }
+                _ => unreachable!("handled above"),
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn serve(dir: &std::path::Path, bind: &str, port: u16, control_port: u16, rules_file: Option<PathBuf>, seed: u64) -> Result<()> {
+    let ca = Arc::new(Ca::load_or_create(&dir.join("ca.pem"))?);
+    let secret = control::load_or_create_secret(&dir.join("control-secret"))?;
+    let (doc, rules_dir) = match &rules_file {
+        Some(f) => {
+            let text = std::fs::read_to_string(f).with_context(|| format!("read {}", f.display()))?;
+            (rules::parse(&text).map_err(|e| anyhow::anyhow!("{}:\n{e}", f.display()))?, f.parent().map(PathBuf::from).unwrap_or_default())
+        }
+        None => (rules::Document { version: 1, ..Default::default() }, PathBuf::from(".")),
+    };
+    let scope = rama::graceful::Scope::new();
+    let shared = Arc::new(Shared {
+        engine: Mutex::new(Engine::new(&doc, seed, Instant::now()).map_err(anyhow::Error::msg)?),
+        flows: Mutex::new(FlowLog::default()),
+        ca: ca.clone(),
+        config: ProxyConfig { rules_dir, ..Default::default() },
+        scope: scope.clone_weak(),
+    });
+    let proxy_listener = TcpListener::bind((bind, port)).await.with_context(|| format!("bind proxy {bind}:{port}"))?;
+    let proxy_addr: SocketAddr = proxy_listener.local_addr()?;
+    // The control API is loopback-only, whatever the proxy binds to.
+    let control_listener = TcpListener::bind(("127.0.0.1", control_port)).await.with_context(|| format!("bind control 127.0.0.1:{control_port}"))?;
+    let control = Arc::new(Control { shared: shared.clone(), secret, proxy_addr });
+    println!(
+        "fault-proxy {}\n  proxy    {proxy_addr} (HTTP CONNECT)\n  control  {} (bearer secret in {})\n  CA       {} (sha256 {})\n  rules    {}",
+        env!("CARGO_PKG_VERSION"),
+        control_listener.local_addr()?,
+        dir.join("control-secret").display(),
+        dir.join("ca.pem").display(),
+        control::fingerprint(ca.cert_der()),
+        rules_file.map(|f| f.display().to_string()).unwrap_or_else(|| "none (arm some with `fault-proxy arm`)".into()),
+    );
+    tokio::select! {
+        r = proxy::serve(proxy_listener, shared) => r,
+        r = control::serve(control_listener, control) => r,
+        _ = tokio::signal::ctrl_c() => Ok(()),
+    }
+}

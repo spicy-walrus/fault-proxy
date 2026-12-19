@@ -4,7 +4,22 @@ A programmable HTTPS proxy for testing what apps do when the network misbehaves.
 simulator or browser at it, then tell it — from a test, a Maestro flow, the command line or an AI agent —
 which requests should fail, slow down, hang, reset or come back with a fixture.
 
-> **Status: stage 1 — specification only.** No code yet. The spec lives in [`docs/spec/`](docs/spec/).
+> **Status: early.** Explicit-proxy mode, TLS interception, the rule engine, the control API and the CLI work
+> (one session). Next: MCP server, then WireGuard mode for real phones (proven in [the spike](spikes/)).
+> The spec lives in [`docs/spec/`](docs/spec/).
+
+## Quick start
+
+```sh
+cargo build --release
+./target/release/fault-proxy serve --rules examples/bills-error-then-recover.yaml   # proxy :8899, control :8790
+./target/release/fault-proxy ca export ca.der        # install and trust this on the device or browser
+curl -x http://127.0.0.1:8899 --cacert <(openssl x509 -inform der -in ca.der) https://api.example.com/...
+./target/release/fault-proxy summary                 # what matched, what was served, what was forwarded
+```
+
+The CA and the control secret live in `~/.config/fault-proxy/` (mode 0600; override with `FAULT_PROXY_HOME`).
+Building needs `cmake` (for the aws-lc crypto backend).
 
 ## Why
 

@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fault_proxy::ca::{self, Ca};
+use fault_proxy::client::Client;
+use fault_proxy::control::{self, Control};
 use fault_proxy::engine::Engine;
 use fault_proxy::flows::FlowLog;
 use fault_proxy::proxy::{PrefixedIo, ProxyConfig, Shared};
@@ -27,6 +29,7 @@ use tokio_rustls::rustls::{self, pki_types::ServerName};
 
 struct Harness {
     proxy: SocketAddr,
+    control: Client,
     upstream_port: u16,
     upstream_hits: Arc<AtomicUsize>,
     proxy_ca: Vec<u8>,
@@ -84,7 +87,11 @@ async fn harness(yaml: &str, allow_private_tunnels: bool) -> Harness {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = listener.local_addr().unwrap();
     tokio::spawn(fault_proxy::proxy::serve(listener, shared.clone()));
-    Harness { proxy, upstream_port, upstream_hits, proxy_ca, upstream_ca, shared, _scope: scope }
+    let control_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let control_addr = control_listener.local_addr().unwrap();
+    let secret = "test-secret".to_string();
+    tokio::spawn(control::serve(control_listener, Arc::new(Control { shared: shared.clone(), secret: secret.clone(), proxy_addr: proxy })));
+    Harness { proxy, control: Client::new(control_addr, secret), upstream_port, upstream_hits, proxy_ca, upstream_ca, shared, _scope: scope }
 }
 
 /// CONNECT through the proxy, then TLS trusting `root`, then send `request`; returns what came back (or the error).
@@ -239,4 +246,72 @@ async fn body_is_collected_for_matching() {
     assert!(resp.starts_with("HTTP/1.1 422"), "{resp}");
     // Keep BodyExt in use for the echo server's body (compile-time check that the import path is right).
     let _ = Body::from("x").collect().await.unwrap();
+}
+
+// ---- control API [17, 19–21] ----
+
+#[tokio::test]
+async fn control_api_needs_the_secret() {
+    // [17]
+    let h = harness(TARGET, false).await;
+    let wrong = Client::new(h.control.addr, "nope".into());
+    let (status, body) = wrong.call("GET", "/v1/health", None).await.unwrap();
+    assert_eq!(status, 401, "{body}");
+    let health = h.control.ok("GET", "/v1/health", None).await.unwrap();
+    assert_eq!(health["ca_sha256"].as_str().unwrap().len(), 95, "SHA-256 as AB:CD:… is 32×3−1 chars");
+}
+
+#[tokio::test]
+async fn arm_over_the_api_then_see_it_in_flows_summary_and_wait() {
+    // [19, 21] a test step arms a rule, drives the app, waits for the call and checks the evidence
+    let h = harness(TARGET, false).await;
+    let armed = h.control.ok("POST", "/v1/sessions/default/rules", Some(r#"{"id":"bills-down","match":{"path":"/v1/bills"},"respond":{"status":503},"limits":{"times":1}}"#)).await.unwrap();
+    assert_eq!(armed["id"], "bills-down");
+
+    let waiter = {
+        let c = h.control.clone();
+        tokio::spawn(async move { c.call("POST", "/v1/sessions/default/wait", Some(r#"{"match":{"path":"/v1/bills"},"count":2,"timeout_ms":5000}"#)).await.unwrap() })
+    };
+    assert!(https(&h, &h.proxy_ca, &get("/v1/bills")).await.unwrap().starts_with("HTTP/1.1 503"));
+    assert!(https(&h, &h.proxy_ca, &get("/v1/bills")).await.unwrap().starts_with("HTTP/1.1 200"), "times: 1, then forward");
+    let (status, waited) = waiter.await.unwrap();
+    assert_eq!((status, waited["matched"].as_u64()), (200, Some(2)), "{waited}");
+
+    let summary = h.control.ok("GET", "/v1/sessions/default/summary", None).await.unwrap();
+    assert_eq!(summary["flows"]["by_rule"]["bills-down"], 1);
+    assert_eq!(summary["flows"]["by_outcome"]["served"], 1);
+    assert_eq!(summary["flows"]["by_outcome"]["forwarded"], 1);
+    let flows = h.control.ok("GET", "/v1/sessions/default/flows?limit=1", None).await.unwrap();
+    assert_eq!(flows["flows"].as_array().unwrap().len(), 1);
+    assert_eq!(flows["flows"][0]["outcome"], "forwarded", "newest first");
+
+    let (timeout_status, _) = h.control.call("POST", "/v1/sessions/default/wait", Some(r#"{"match":{"path":"/never"},"timeout_ms":200}"#)).await.unwrap();
+    assert_eq!(timeout_status, 408);
+}
+
+#[tokio::test]
+async fn scenarios_expectations_and_verify() {
+    // [20]
+    let h = harness(TARGET, false).await;
+    let scenario = "version: 1\nrules:\n  - id: ok\n    match: { method: POST, path: /v1/readings }\n    respond: { status: 200 }\nexpect:\n  - name: one submit with the right keys\n    match: { method: POST, path: /v1/readings }\n    count: 1\n    body_keys: [reading]\n";
+    h.control.ok("POST", "/v1/sessions/default/scenarios", Some(scenario)).await.unwrap();
+    let before = h.control.ok("POST", "/v1/sessions/default/verify", None).await.unwrap();
+    assert_eq!(before["passed"], false);
+    let body = r#"{"reading": 7}"#;
+    https(&h, &h.proxy_ca, &format!("POST /v1/readings HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())).await.unwrap();
+    let after = h.control.ok("POST", "/v1/sessions/default/verify", None).await.unwrap();
+    assert_eq!(after["passed"], true, "{after}");
+    assert!(!after.to_string().contains('7'), "results never carry values: {after}");
+}
+
+#[tokio::test]
+async fn bad_rules_are_refused_with_the_reason() {
+    let h = harness(TARGET, false).await;
+    let (status, body) = h.control.call("POST", "/v1/sessions/default/rules", Some(r#"{"match":{"path":"/a/**/b"},"respond":{"status":503}}"#)).await.unwrap();
+    assert_eq!(status, 422, "{body}");
+    assert!(body["detail"].as_str().unwrap().contains("** is only allowed at the end"), "{body}");
+    let lint = h.control.ok("POST", "/v1/lint", Some("version: 1\nrules:\n  - match: { path: /x }\n    fail: { kind: truncate }\n")).await.unwrap();
+    assert_eq!(lint["valid"], false);
+    let (status, _) = h.control.call("GET", "/v1/sessions/other/rules", None).await.unwrap();
+    assert_eq!(status, 404);
 }

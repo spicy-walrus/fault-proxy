@@ -49,11 +49,16 @@ flowchart LR
 | Mode | Listener | Who uses it |
 |---|---|---|
 | `explicit` | HTTP CONNECT (and SOCKS5) proxy on a port | Emulators, phones with a proxy setting, browsers, Proxyman External Proxy |
-| `wireguard` | Userspace WireGuard server; generates a client config and QR code | Real phones, including apps that ignore proxy settings |
+| `wireguard` | Userspace WireGuard server (boringtun + ipstack, [0004](../decisions/0004-wireguard-boringtun-ipstack.md)); one peer per device, client config as file and QR | Real phones, including apps that ignore proxy settings |
 | `reverse` | Plain HTTPS listener pretending to be one host | Apps or tests whose API address can be changed |
 
 **Upstream forwarding.** Any mode can forward its outbound traffic to another proxy, such as Proxyman, so a
 person can watch a run in Proxyman's window while fault-proxy does the faulting.
+
+**Inside the WireGuard tunnel** fault-proxy also answers DNS (forwarding upstream, refusing DNS-over-TLS on
+853 and answering resolver discovery with NXDOMAIN so phones stay on plain DNS), drops QUIC so apps fall back to
+TCP, treats connections to a phone's configured Wi-Fi proxy as explicit-proxy traffic, and serves its CA
+certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 
 ## Core concepts
 

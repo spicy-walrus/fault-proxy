@@ -38,3 +38,7 @@ Each check prints `ok`, `warn` or `fail`, with a one-line fix.
    targets, Network Extension state (read through `proxyman-cli` when installed).
 9. **WireGuard**: peers' last handshake times; warn when a peer has not connected.
 10. **Journal**: no unrestored entries from a previous run.
+11. **macOS application firewall**: the binary is allowed to accept incoming connections (UDP for WireGuard,
+    TCP for the proxy port). Without it, phones send handshakes and get nothing back.
+12. **Phone Wi-Fi proxy inside the tunnel**: a WireGuard peer whose traffic goes to an HTTP proxy address that no
+    longer answers (a stale proxy setting) is reported with the address to remove.

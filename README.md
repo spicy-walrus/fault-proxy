@@ -5,7 +5,7 @@ simulator or browser at it, then tell it — from a test, a Maestro flow, the co
 which requests should fail, slow down, hang, reset or come back with a fixture.
 
 > **Status: early.** Explicit-proxy and WireGuard modes, TLS interception, the rule engine, the control API, the
-> CLI, the MCP server, sessions per device, `doctor` and the npm/Maestro adapters work. Next: agent skills.
+> CLI, the MCP server, sessions per device, `doctor`, the npm/Maestro adapters and an agent skill work.
 > The spec lives in [`docs/spec/`](docs/spec/).
 
 ## Quick start
@@ -61,7 +61,11 @@ await s.wait({ path: "/v2/bills" });
 [`adapters/maestro/fault-proxy.js`](adapters/maestro/fault-proxy.js) is one `runScript` file for flows
 (`ACTION: arm | wait | verify | disarm-all`); see [`example-flow.yaml`](adapters/maestro/example-flow.yaml).
 
-### For AI agents (MCP)
+### For AI agents (MCP and a skill)
+
+[`skills/fault-proxy/SKILL.md`](skills/fault-proxy/SKILL.md) teaches an agent (Claude Code, Codex) the loop:
+`doctor`, one session per device, arm one fault with `times: 1`, drive the app, `wait`, check the UI, `verify`,
+clean up — plus routing per device kind and the safety rules. Copy the folder into your agent's skills directory.
 
 With `fault-proxy serve` running, add the MCP server to your agent:
 

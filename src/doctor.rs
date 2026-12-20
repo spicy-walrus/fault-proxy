@@ -89,13 +89,17 @@ fn files(dir: &Path) -> Vec<Check> {
     {
         let days = (cert.validity().not_after.timestamp() - time::OffsetDateTime::now_utc().unix_timestamp()) / 86_400;
         let fp = crate::control::fingerprint(ca.cert_der());
-        out.push(match days {
-            d if d < 0 => check("ca expiry", Status::Fail, format!("expired ({fp})"), Some("move ca.pem aside; serve makes a new one (devices must trust it again)")),
-            d if d < 30 => check("ca expiry", Status::Warn, format!("expires in {d} days ({fp})"), Some("plan a new CA and re-trust it on devices")),
-            d => check("ca expiry", Status::Ok, format!("{d} days left, sha256 {fp}"), None),
-        });
+        out.push(ca_expiry(days, &fp));
     }
     out
+}
+
+fn ca_expiry(days: i64, fp: &str) -> Check {
+    match days {
+        d if d < 0 => check("ca expiry", Status::Fail, format!("expired ({fp})"), Some("move ca.pem aside; serve makes a new one (devices must trust it again)")),
+        d if d < 30 => check("ca expiry", Status::Warn, format!("expires in {d} days ({fp})"), Some("plan a new CA and re-trust it on devices")),
+        d => check("ca expiry", Status::Ok, format!("{d} days left, sha256 {fp}"), None),
+    }
 }
 
 /// The Mac's own proxy should be off, so runs stay scoped to the devices pointed at fault-proxy.
@@ -259,5 +263,55 @@ mod tests {
     fn mac_proxy_reads_scutil() {
         assert_eq!(mac_proxy("<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 0\n}").status, Status::Ok);
         assert_eq!(mac_proxy("<dictionary> {\n  HTTPSEnable : 1\n  HTTPSPort : 9090\n}").status, Status::Warn);
+    }
+
+    #[test]
+    fn ca_expiry_boundaries() {
+        assert_eq!(ca_expiry(-1, "fp").status, Status::Fail);
+        assert_eq!(ca_expiry(0, "fp").status, Status::Warn);
+        assert_eq!(ca_expiry(29, "fp").status, Status::Warn);
+        assert_eq!(ca_expiry(30, "fp").status, Status::Ok);
+    }
+
+    #[test]
+    fn files_flag_loose_permissions_and_count_ca_days() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("fp-doctor-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(files(&dir).iter().all(|c| c.status == Status::Warn), "missing files warn");
+        std::fs::write(dir.join("ca.pem"), crate::ca::generate_pem("doctor test").unwrap()).unwrap();
+        std::fs::write(dir.join("control-secret"), "s").unwrap();
+        std::fs::set_permissions(dir.join("ca.pem"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(dir.join("control-secret"), std::fs::Permissions::from_mode(0o640)).unwrap();
+        let checks = files(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let by = |n: &str| checks.iter().find(|c| c.name == n).unwrap();
+        assert_eq!(by("ca").status, Status::Ok);
+        assert_eq!(by("control secret").status, Status::Fail, "group-readable secret");
+        // A new CA is valid for 365 days.
+        assert!(by("ca expiry").detail.starts_with("364 days") || by("ca expiry").detail.starts_with("365 days"), "{}", by("ca expiry").detail);
+    }
+
+    #[test]
+    fn wireguard_endpoint_must_be_this_machine() {
+        let dir = std::env::temp_dir().join(format!("fp-doctor-wg-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("wireguard/peers")).unwrap();
+        std::fs::write(dir.join("wireguard/peers/phone.json"), r#"{"name":"phone","address":"10.66.0.2","private_key":"k","public_key":"p"}"#).unwrap();
+        std::fs::write(dir.join("wireguard/phone.conf"), "[Peer]\nEndpoint = 192.168.1.5:51820\n").unwrap();
+        let here = wireguard_endpoints(&dir, "192.168.1.5".parse().ok());
+        let moved = wireguard_endpoints(&dir, "192.168.1.9".parse().ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(here.len(), 1);
+        assert_eq!(here[0].status, Status::Ok);
+        assert_eq!(moved[0].status, Status::Fail);
+    }
+
+    #[test]
+    fn worst_status_wins() {
+        let c = |s| check("x", s, "", None);
+        assert_eq!(worst(&[c(Status::Ok)]), Status::Ok);
+        assert_eq!(worst(&[c(Status::Ok), c(Status::Warn)]), Status::Warn);
+        assert_eq!(worst(&[c(Status::Warn), c(Status::Fail), c(Status::Ok)]), Status::Fail);
+        assert_eq!(as_json(&[c(Status::Warn)])["checks"][0]["name"], "x");
     }
 }

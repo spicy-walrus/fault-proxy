@@ -27,3 +27,4 @@ recordings/
 
 # OS
 .DS_Store
+mutants.out*

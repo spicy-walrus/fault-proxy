@@ -94,3 +94,27 @@ impl FlowLog {
         self.summary = Summary::default();
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_count_up_the_log_keeps_the_newest_and_clear_resets() {
+        let mut log = FlowLog::default();
+        let flow = || NewFlow { host: "h".into(), outcome: "served".into(), rule: Some("r".into()), ..Default::default() };
+        assert_eq!((log.record(flow(), Instant::now()), log.record(flow(), Instant::now())), (1, 2));
+        for _ in 0..KEEP {
+            log.record(flow(), Instant::now());
+        }
+        let list = log.list();
+        assert_eq!(list.len(), KEEP);
+        assert_eq!(list[0].id, 3, "the oldest two dropped");
+        assert_eq!(log.summary().total, KEEP as u64 + 2, "the summary counts everything ever seen");
+        assert_eq!(log.summary().by_rule["r"], KEEP as u64 + 2);
+        log.clear();
+        assert!(log.list().is_empty());
+        assert_eq!(log.summary(), Summary::default());
+    }
+}

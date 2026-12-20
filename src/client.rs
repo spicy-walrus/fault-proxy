@@ -54,15 +54,7 @@ impl Client {
         sock.write_all(req.as_bytes()).await?;
         let mut raw = Vec::new();
         sock.read_to_end(&mut raw).await?;
-        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| anyhow!("malformed response"))?;
-        let head = std::str::from_utf8(&raw[..split])?;
-        let status: u16 = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).ok_or_else(|| anyhow!("no status"))?;
-        let mut payload = raw[split + 4..].to_vec();
-        if head.lines().any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked")) {
-            payload = dechunk(&payload)?;
-        }
-        let value = serde_json::from_slice(&payload).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&payload).into()));
-        Ok((status, value))
+        parse_response(&raw)
     }
 
     /// Like `call`, but a non-2xx status is an error carrying the problem detail.
@@ -73,6 +65,19 @@ impl Client {
         }
         Ok(value)
     }
+}
+
+/// Status and JSON body (or the raw text as a JSON string) of a raw HTTP/1.1 response.
+fn parse_response(raw: &[u8]) -> Result<(u16, Value)> {
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| anyhow!("malformed response"))?;
+    let head = std::str::from_utf8(&raw[..split])?;
+    let status: u16 = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).ok_or_else(|| anyhow!("no status"))?;
+    let mut payload = raw[split + 4..].to_vec();
+    if head.lines().any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked")) {
+        payload = dechunk(&payload)?;
+    }
+    let value = serde_json::from_slice(&payload).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&payload).into()));
+    Ok((status, value))
 }
 
 fn dechunk(mut data: &[u8]) -> Result<Vec<u8>> {
@@ -146,5 +151,16 @@ mod tests {
         std::fs::write(dir.join("bad.yaml"), "version: 1\nrules:\n  - id: x\n    match: { path: /x }\n    respond: { body_file: ../secret }\n").unwrap();
         assert!(read_document(&dir.join("bad.yaml")).unwrap_err().to_string().contains("inside the rules folder"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn responses_parse_plain_and_chunked() {
+        assert_eq!(parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n{\"a\":1}").unwrap(), (200, serde_json::json!({"a": 1})));
+        let chunked = b"HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n3;ext\r\n:12\r\nA\r\n}         \r\n0\r\n\r\n";
+        assert_eq!(parse_response(chunked).unwrap(), (201, serde_json::json!({"a": 12})));
+        // A header that merely mentions "chunked" is not a chunked body.
+        assert_eq!(parse_response(b"HTTP/1.1 200 OK\r\nX-Note: chunked\r\n\r\n1\r\nok").unwrap().1, serde_json::json!("1\r\nok"));
+        assert!(dechunk(b"5\r\nab").is_err(), "short chunk");
+        assert!(dechunk(b"zz\r\n").is_err(), "bad size");
     }
 }

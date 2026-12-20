@@ -377,3 +377,17 @@ impl Count {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::SplitMix64;
+
+    #[test]
+    fn splitmix64_matches_the_reference_sequence() {
+        // Seed 0 yields 0xE220A8397B1DCDAF then 0x6E789E6AA1B965F4 (Vigna's reference); we keep the top 53 bits.
+        let mut r = SplitMix64(0);
+        let f = |x: u64| (x >> 11) as f64 / (1u64 << 53) as f64;
+        assert_eq!(r.next_f64(), f(0xE220_A839_7B1D_CDAF));
+        assert_eq!(r.next_f64(), f(0x6E78_9E6A_A1B9_65F4));
+    }
+}

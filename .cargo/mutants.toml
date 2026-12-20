@@ -1,0 +1,23 @@
+# Mutation testing (cargo-mutants) scoped to the pure logic, where a missed bug means a false green:
+# rule matching and limits, sessions, redaction, and the parsers behind doctor/CLI/device.
+# proxy.rs, wireguard.rs, main.rs and mcp.rs are I/O-heavy: covered by the integration tests, not mutated here.
+examine_globs = [
+  "src/engine.rs",
+  "src/rules.rs",
+  "src/sessions.rs",
+  "src/capture.rs",
+  "src/doctor.rs",
+  "src/client.rs",
+  "src/device.rs",
+  "src/flows.rs",
+]
+# These only shell out (adb, openssl, socketfilterfw, the routing table) or read the environment: a unit test would
+# test a fake. They were proved on real emulators and phones; their pure parts (previous_setting, attach's
+# refusals, ca_expiry, wireguard_endpoints, android_proxy) are mutated.
+exclude_re = [
+  "src/device.rs:\\d+:\\d+: .*\\b(adb|flush|undo|restore|ca_user_store_path|install_ca)\\b",
+  "src/doctor.rs:\\d+:\\d+: .*\\b(run|android|firewall|lan_ip|run_cmd)\\b",
+  "src/client.rs:\\d+:\\d+: replace config_dir ",
+  # attach's phone branch (adb reverse) runs only after a successful adb call.
+  "src/device.rs:\\d+:8: delete ! in attach",
+]

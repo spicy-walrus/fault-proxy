@@ -232,4 +232,23 @@ mod tests {
         assert!(s.expire(later + DEFAULT_TTL * 2).contains(&"busy".to_string()));
         assert!(s.get(DEFAULT).is_some(), "default never expires");
     }
+
+    #[test]
+    fn expiry_is_strictly_after_the_ttl_and_claims_overlap_on_any_key() {
+        assert_eq!(DEFAULT_TTL, Duration::from_secs(1800));
+        let t0 = Instant::now();
+        let mut s = Sessions::new(&doc(), 1, t0).unwrap();
+        s.create("edge", ClientMatch::default(), &doc(), None, t0).unwrap();
+        assert!(s.expire(t0 + DEFAULT_TTL).is_empty(), "idle for exactly the ttl is still alive");
+        let peer = |p: &str| ClientMatch { wireguard_peer: Some(p.into()), ..Default::default() };
+        let src = |a: &str| ClientMatch { source: Some(a.parse().unwrap()), ..Default::default() };
+        assert!(claims_same(&peer("a"), &peer("a")));
+        assert!(!claims_same(&peer("a"), &peer("b")));
+        assert!(claims_same(&src("10.0.2.15"), &src("10.0.2.15")));
+        assert!(!claims_same(&src("10.0.2.15"), &src("10.0.2.16")));
+        let port = |n: u16| ClientMatch { port: Some(n), ..Default::default() };
+        assert!(claims_same(&port(8901), &port(8901)));
+        assert!(!claims_same(&port(8901), &port(8902)));
+        assert!(!claims_same(&ClientMatch::default(), &ClientMatch::default()), "two header-only sessions don't clash");
+    }
 }

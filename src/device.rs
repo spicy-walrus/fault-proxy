@@ -99,8 +99,7 @@ pub fn detach(dir: &Path, serial: &str) -> Result<Entry> {
 }
 
 fn undo(e: &Entry) -> Result<()> {
-    let previous = if e.previous_proxy.is_empty() || e.previous_proxy == "null" { ":0" } else { &e.previous_proxy };
-    adb(&e.serial, &["shell", "settings", "put", "global", "http_proxy", previous])?;
+    adb(&e.serial, &["shell", "settings", "put", "global", "http_proxy", previous_setting(&e.previous_proxy)])?;
     if let Some(p) = e.reverse_port {
         let _ = adb(&e.serial, &["reverse", "--remove", &format!("tcp:{p}")]);
     }
@@ -111,6 +110,11 @@ fn undo(e: &Entry) -> Result<()> {
     }
     flush(&e.serial);
     Ok(())
+}
+
+/// What to put back: an unset proxy reads back as "" or "null", and is cleared with ":0".
+fn previous_setting(previous: &str) -> &str {
+    if previous.is_empty() || previous == "null" { ":0" } else { previous }
 }
 
 /// Emulators write settings and files lazily: an emulator shut down right after a change can come back without it
@@ -197,5 +201,31 @@ mod tests {
         save(&dir, &[]).unwrap();
         assert!(!journal_path(&dir).exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn attach_refuses_before_touching_the_device() {
+        let dir = std::env::temp_dir().join(format!("fp-device-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let e = Entry { serial: "emulator-5554".into(), previous_proxy: ":0".into(), proxy: "10.0.2.2:1".into(), reverse_port: None, ca_file: None };
+        save(&dir, &[e]).unwrap();
+        // Both refusals come before any adb call (this test has no device).
+        let twice = attach(&dir, "emulator-5554", 2, None).unwrap_err().to_string();
+        let ca_on_phone = attach(&dir, "R5CX1", 2, Some("pem")).unwrap_err().to_string();
+        let unknown = detach(&dir, "emulator-5556").unwrap_err().to_string();
+        // A phone without --ca passes the guard and only then fails at adb (no device here).
+        let phone = attach(&dir, "R5CX1", 2, None).unwrap_err().to_string();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(twice.contains("already attached"), "{twice}");
+        assert!(ca_on_phone.contains("only works on emulators"), "{ca_on_phone}");
+        assert!(unknown.contains("has no journaled changes"), "{unknown}");
+        assert!(!phone.contains("only works on emulators"), "{phone}");
+    }
+
+    #[test]
+    fn an_unset_previous_proxy_is_restored_as_cleared() {
+        assert_eq!(previous_setting(""), ":0");
+        assert_eq!(previous_setting("null"), ":0");
+        assert_eq!(previous_setting("10.0.2.2:8899"), "10.0.2.2:8899");
     }
 }

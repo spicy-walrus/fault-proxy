@@ -111,7 +111,11 @@ mod tests {
         for i in 0..(MAX_BODIES as u64 + 5) {
             c.push(Captured { flow: i, host: "h".into(), method: "GET".into(), path: "/".into(), status: 200, body: Value::Null, redacted: vec![] });
         }
-        assert!(c.get(0).is_none());
+        assert!(c.get(4).is_none());
+        assert!(c.get(5).is_some(), "exactly the last MAX_BODIES stay");
         assert!(c.get(MAX_BODIES as u64 + 4).is_some());
+        c.clear();
+        assert!(c.get(MAX_BODIES as u64 + 4).is_none());
+        assert_eq!(MAX_BODY_BYTES, 262_144, "256 KB, as documented");
     }
 }

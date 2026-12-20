@@ -185,3 +185,67 @@ fn actions_carry_through() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn mutation_survivors_engine_edges() {
+    // Unnamed rules get distinct ids; disarm_all leaves nothing armed.
+    let (mut e, now) = engine("version: 1\n");
+    let doc = rules::parse("version: 1\nrules:\n  - match: { path: /x }\n    respond: { status: 503 }\n").unwrap();
+    let a = e.arm(doc.rules[0].clone(), false, now).unwrap();
+    let b = e.arm(doc.rules[0].clone(), false, now).unwrap();
+    assert_ne!(a, b);
+    e.disarm_all();
+    assert!(e.rules().is_empty());
+    assert_eq!(e.decide(&get("/x"), now), Decision::Forward);
+
+    // A window includes its last millisecond; so does an expectation's within_ms.
+    let (mut e, now) = engine(
+        "version: 1\nrules:\n  - id: brief\n    match: { path: /c }\n    respond: { status: 503 }\n    limits: { window_ms: 1000 }\nexpect:\n  - name: soon\n    match: { path: /c }\n    count: 2\n    within_ms: 1000\n",
+    );
+    assert_eq!(rule_id(&e.decide(&get("/c"), now + Duration::from_millis(1000))), Some("brief"));
+    e.decide(&get("/c"), now + Duration::from_millis(1001));
+    e.decide(&get("/c"), now);
+    let soon = e.verify().into_iter().next().unwrap();
+    assert_eq!((soon.count, soon.passed), (2, true), "the 1001 ms request is outside within_ms");
+}
+
+#[test]
+fn mutation_survivors_match_fields() {
+    let (mut e, now) = engine(
+        "version: 1\nrules:\n  - id: host\n    match: { host: api.example.com, path: /h }\n    respond: { status: 503 }\n  - id: re\n    match: { path_regex: \"^/r/[0-9]+$\" }\n    respond: { status: 503 }\n  - id: q\n    match: { path: /q, query: { a: { present: true } } }\n    respond: { status: 503 }\n  - id: hdr\n    match: { path: /k, headers: { x-k: v } }\n    respond: { status: 503 }\n  - id: post\n    match: { method: POST, path: /m }\n    respond: { status: 503 }\n",
+    );
+    assert_eq!(rule_id(&e.decide(&get("/h"), now)), Some("host"));
+    assert_eq!(e.decide(&Request { host: "other.example.com", ..get("/h") }, now), Decision::Forward);
+    assert_eq!(rule_id(&e.decide(&get("/r/12"), now)), Some("re"));
+    assert_eq!(e.decide(&get("/r/ab"), now), Decision::Forward);
+    assert_eq!(rule_id(&e.decide(&Request { query: Some("a=1"), ..get("/q") }, now)), Some("q"));
+    assert_eq!(e.decide(&Request { query: Some("b=1"), ..get("/q") }, now), Decision::Forward);
+    let good = vec![("X-K".to_string(), "v".to_string())];
+    let bad = vec![("x-k".to_string(), "w".to_string())];
+    assert_eq!(rule_id(&e.decide(&Request { headers: &good, ..get("/k") }, now)), Some("hdr"));
+    assert_eq!(e.decide(&Request { headers: &bad, ..get("/k") }, now), Decision::Forward);
+    assert_eq!(e.decide(&get("/m"), now), Decision::Forward, "method must match");
+}
+
+#[test]
+fn mutation_survivors_validation_and_counts() {
+    use fault_proxy::rules::{Count, PathPattern};
+    let err = |y: &str| rules::parse(&format!("version: 1\nrules:\n  - id: x\n    match: {{ path: /x }}\n{y}")).err().map(|e| e.to_string());
+    assert!(err("    pass: false\n").unwrap().contains("pass must be true"));
+    assert!(err("    respond: { status: 503 }\n    limits: { probability: 1.5 }\n").is_some());
+    assert!(err("    respond: { status: 503 }\n    limits: { probability: 0 }\n").is_some());
+    assert!(err("    respond: { status: 503 }\n    limits: { probability: 1 }\n").is_none());
+    assert!(err("    respond: { status: 200, delay_ms: 600000 }\n").is_none());
+    assert!(err("    respond: { status: 200, delay_ms: 600001 }\n").is_some());
+
+    assert!(Count::Range { min: Some(1), max: None }.accepts(1));
+    assert!(!Count::Range { min: Some(1), max: None }.accepts(0));
+    assert_eq!(Count::Exactly(2).describe(), "2");
+    assert_eq!(Count::Range { min: Some(1), max: None }.describe(), "1..");
+
+    // Only a whole {name} segment is a placeholder.
+    assert!(!PathPattern::parse("/a/{}").unwrap().matches("/a/x"));
+    assert!(!PathPattern::parse("/a/{x").unwrap().matches("/a/y"));
+    assert!(PathPattern::parse("/a/{x}").unwrap().matches("/a/y"));
+    assert!(!PathPattern::parse("/a/b/**").unwrap().matches("/a"), "a shorter path never matches");
+}

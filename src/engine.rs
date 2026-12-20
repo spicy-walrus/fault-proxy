@@ -173,6 +173,11 @@ impl Engine {
         self.rules.len() != before
     }
 
+    /// Untested on purpose: proves the PR mutants job fails on a missed mutant. Never merged.
+    pub fn armed_count(&self) -> usize {
+        self.rules.len()
+    }
+
     pub fn disarm_all(&mut self) {
         self.rules.clear();
     }

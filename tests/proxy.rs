@@ -440,3 +440,26 @@ async fn a_session_port_separates_clients_on_the_same_address_and_closes_when_it
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(TcpStream::connect(own).await.is_err(), "the session's port closes with it");
 }
+
+#[tokio::test]
+async fn captured_bodies_are_redacted_copies_and_only_when_asked() {
+    let h = harness("version: 1\n", false).await;
+    let doc = "version: 1\ntargets: [localhost]\n";
+    let body = serde_json::json!({"name": "cap", "client": {"port": 0}, "document": doc, "capture_bodies": true, "redact": ["items"]});
+    let port = h.control.ok("POST", "/v1/sessions", Some(&body.to_string())).await.unwrap()["port"].as_u64().unwrap() as u16;
+    let resp = https_via(&h, ([127, 0, 0, 1], port).into(), &h.proxy_ca, &get("/v2/bills")).await.unwrap();
+    assert!(resp.contains(r#""items":[1,2,3]"#), "the client still gets the real body: {resp}");
+
+    let flows = h.control.ok("GET", "/v1/sessions/cap/flows", None).await.unwrap();
+    let id = flows["flows"][0]["id"].as_u64().unwrap();
+    let cap = h.control.ok("GET", &format!("/v1/sessions/cap/flows/{id}/body"), None).await.unwrap();
+    assert_eq!(cap["path"], "/v2/bills");
+    assert_eq!(cap["status"], 200);
+    assert_eq!(cap["body"]["items"], "[redacted]", "the stored copy is redacted: {cap}");
+    assert_eq!(cap["body"]["method"], "GET");
+    assert_eq!(cap["redacted"], serde_json::json!(["items"]));
+
+    // A session that didn't ask keeps nothing.
+    let (status, _) = h.control.call("GET", &format!("/v1/sessions/default/flows/{id}/body"), None).await.unwrap();
+    assert_eq!(status, 404);
+}

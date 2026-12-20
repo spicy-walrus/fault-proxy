@@ -49,6 +49,9 @@ pub struct Session {
     /// Ended after this long without traffic or API calls; None = never.
     pub ttl: Option<Duration>,
     pub last_active: Instant,
+    /// Opt-in body capture for fixtures (None = off, the default).
+    pub capture: Option<crate::capture::CaptureConfig>,
+    pub captures: crate::capture::Captures,
 }
 
 pub struct Sessions {
@@ -70,7 +73,7 @@ impl Sessions {
     pub fn new(default_doc: &Document, seed: u64, now: Instant) -> Result<Self, String> {
         let mut map = BTreeMap::new();
         let engine = Engine::new(default_doc, seed, now)?;
-        map.insert(DEFAULT.into(), Session { name: DEFAULT.into(), client: ClientMatch::default(), engine, flows: FlowLog::default(), listener: None, ttl: None, last_active: now });
+        map.insert(DEFAULT.into(), Session { name: DEFAULT.into(), client: ClientMatch::default(), engine, flows: FlowLog::default(), listener: None, ttl: None, last_active: now, capture: None, captures: Default::default() });
         Ok(Self { map, seed })
     }
 
@@ -85,7 +88,7 @@ impl Sessions {
             return Err(format!("session {} already claims that client", other.name));
         }
         let engine = Engine::new(doc, seed.unwrap_or(self.seed), now)?;
-        self.map.insert(name.into(), Session { name: name.into(), client, engine, flows: FlowLog::default(), listener: None, ttl: Some(DEFAULT_TTL), last_active: now });
+        self.map.insert(name.into(), Session { name: name.into(), client, engine, flows: FlowLog::default(), listener: None, ttl: Some(DEFAULT_TTL), last_active: now, capture: None, captures: Default::default() });
         Ok(())
     }
 
@@ -135,13 +138,13 @@ impl Sessions {
         self.map.values().any(|s| s.engine.is_target(host))
     }
 
-    pub fn record(&mut self, session: &str, flow: NewFlow, started: Instant) {
+    pub fn record(&mut self, session: &str, flow: NewFlow, started: Instant) -> u64 {
         let s = match self.map.get_mut(session) {
             Some(s) => s,
             None => self.map.get_mut(DEFAULT).expect("default session always exists"),
         };
         s.last_active = started.max(s.last_active);
-        s.flows.record(flow, started);
+        s.flows.record(flow, started)
     }
 
     /// API activity keeps a session alive too.

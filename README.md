@@ -32,6 +32,10 @@ close, hang, truncate, slow body, malformed, TLS alert), `throttle`, `block` or 
 `times: 1`. Only `targets` hosts are decrypted; everything else is tunnelled unread. `fault-proxy lint FILE`
 checks a file; `arm`, `disarm`, `wait`, `flows` and `verify` work on a running daemon.
 
+To mock with real data: `session new S --capture-bodies` keeps *redacted* copies of forwarded JSON responses
+(passwords, tokens, emails, phones and similar keys replaced; 256 KB, last 50), then
+`fault-proxy --session S fixture from-flow ID --out bills.json` writes the fixture and prints a `respond` rule for it.
+
 ## Devices and sessions
 
 Each device or test gets a **session** with its own rules, counters, expectations and flows. Traffic no session
@@ -74,9 +78,9 @@ before forwarding.
 ## For AI agents
 
 - **MCP server**: `{ "mcpServers": { "fault-proxy": { "command": "fault-proxy", "args": ["mcp"] } } }` with the
-  daemon running. 25 tools: `doctor`, status, sessions, rules, scenarios, flows, `wait_for`, expectations and
+  daemon running. 26 tools: `doctor`, status, sessions, rules, scenarios, flows, `wait_for`, expectations and
   `verify`, CA info, and shortcuts (`fault_status`, `fault_delay`, `fault_connection`, `fault_flaky`,
-  `mock_response`, `rewrite_response`) that return exactly the rule they armed. Each connection works in its own
+  `mock_response`, `rewrite_response`) that return exactly the rule they armed, and `fixture_from_flow`. Each connection works in its own
   current session ([details](docs/spec/03-mcp.md)).
 - **Skill**: [`skills/fault-proxy/SKILL.md`](skills/fault-proxy/SKILL.md) teaches the loop — `doctor`, one session
   per device, arm one fault with `times: 1`, drive the app, `wait`, check the UI, `verify`, clean up — and the

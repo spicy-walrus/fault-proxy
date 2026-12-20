@@ -72,10 +72,8 @@ impl Shared {
         Self { sessions: Mutex::new(sessions), ca, config, scope }
     }
 
-    pub fn record(&self, session: &str, flow: NewFlow, started: Instant) {
-        if let Ok(mut s) = self.sessions.lock() {
-            s.record(session, flow, started);
-        }
+    pub fn record(&self, session: &str, flow: NewFlow, started: Instant) -> Option<u64> {
+        self.sessions.lock().ok().map(|mut s| s.record(session, flow, started))
     }
 
     pub fn pick(&self, client: &Client, header: Option<&str>) -> String {
@@ -285,8 +283,25 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             let resp = forward(upstream_req()?, &shared).await;
             match resp {
                 Ok(resp) => {
-                    shared.record(&session, flow(Some(resp.status().as_u16()), "forwarded", rule.as_deref()), started);
-                    Ok(resp)
+                    let status = resp.status().as_u16();
+                    let capture = shared.sessions.lock().ok().and_then(|s| s.get(&session).and_then(|s| s.capture.clone()));
+                    let Some(capture) = capture else {
+                        shared.record(&session, flow(Some(status), "forwarded", rule.as_deref()), started);
+                        return Ok(resp);
+                    };
+                    // Capture on: buffer the body (sent on unchanged) and keep a redacted copy of JSON bodies.
+                    let (parts, body) = resp.into_parts();
+                    let bytes = body.collect().await.map_err(|e| anyhow!("read upstream body: {e}"))?.to_bytes();
+                    let id = shared.record(&session, flow(Some(status), "forwarded", rule.as_deref()), started);
+                    if let Some(id) = id
+                        && bytes.len() <= crate::capture::MAX_BODY_BYTES
+                        && let Some((json, redacted)) = crate::capture::redact_json(&bytes, &capture.redact)
+                        && let Ok(mut s) = shared.sessions.lock()
+                        && let Some(s) = s.get_mut(&session)
+                    {
+                        s.captures.push(crate::capture::Captured { flow: id, host: host.clone(), method: method.clone(), path: path.clone(), status, body: json, redacted });
+                    }
+                    Ok(Response::from_parts(parts, Body::from(bytes)))
                 }
                 Err(e) => {
                     shared.record(&session, flow(Some(502), "upstream-error", rule.as_deref()), started);

@@ -60,6 +60,12 @@ enum Command {
     },
     /// Undo every journaled device change (proxies, adb reverse, emulator CAs).
     Restore,
+    /// Turn a captured (redacted) response into a fixture file and print a `respond` rule for it.
+    /// The session needs `--capture-bodies`; flow ids come from `flows`.
+    Fixture {
+        #[command(subcommand)]
+        action: FixtureAction,
+    },
     /// WireGuard peers: one per phone.
     Wg {
         #[command(subcommand)]
@@ -134,10 +140,23 @@ enum SessionAction {
         /// End it after this many idle seconds (no traffic, no API calls). Default 1800; 0 = never.
         #[arg(long)]
         ttl: Option<u64>,
+        /// Keep redacted JSON response bodies of forwarded requests, for `fixture from-flow`.
+        #[arg(long)]
+        capture_bodies: bool,
     },
     List,
     /// End a session and print its final summary. Exits 1 if any expectation failed.
     End { name: String },
+}
+
+#[derive(Subcommand)]
+enum FixtureAction {
+    FromFlow {
+        id: u64,
+        /// Where to write the JSON body (the printed rule refers to it by this path).
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -278,6 +297,23 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::Fixture { action: FixtureAction::FromFlow { id, out } } => {
+            let c = Client::from_env(&dir)?;
+            let cap = c.ok("GET", &format!("{session}/flows/{id}/body"), None).await?;
+            std::fs::write(&out, serde_json::to_string_pretty(&cap["body"])? + "\n").with_context(|| format!("write {}", out.display()))?;
+            let redacted: Vec<&str> = cap["redacted"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect();
+            println!(
+                "# {} written{}\n- id: fixture-{id}\n  match: {{ host: {}, method: {}, path: \"{}\" }}\n  respond: {{ status: {}, body_file: {} }}",
+                out.display(),
+                if redacted.is_empty() { String::new() } else { format!("; redacted: {}", redacted.join(", ")) },
+                cap["host"].as_str().unwrap_or_default(),
+                cap["method"].as_str().unwrap_or_default(),
+                cap["path"].as_str().unwrap_or_default(),
+                cap["status"],
+                out.display()
+            );
+            Ok(())
+        }
         Command::Restore => {
             let report = fault_proxy::device::restore(&dir);
             let mut failed = false;
@@ -294,9 +330,9 @@ async fn main() -> Result<()> {
         Command::Session { action } => {
             let c = Client::from_env(&dir)?;
             match action {
-                SessionAction::New { name, peer, source, port, rules: file, seed, ttl } => {
+                SessionAction::New { name, peer, source, port, rules: file, seed, ttl, capture_bodies } => {
                     let document = file.map(|f| client::read_document(&f)).transpose()?;
-                    let body = json!({"name": name, "client": {"wireguard_peer": peer, "source": source, "port": port}, "seed": seed, "document": document, "ttl_secs": ttl});
+                    let body = json!({"name": name, "client": {"wireguard_peer": peer, "source": source, "port": port}, "seed": seed, "document": document, "ttl_secs": ttl, "capture_bodies": capture_bodies});
                     print(&c.ok("POST", "/v1/sessions", Some(&body.to_string())).await?);
                 }
                 SessionAction::List => print(&c.ok("GET", "/v1/sessions", None).await?),

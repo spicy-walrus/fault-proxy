@@ -60,6 +60,9 @@ Actions (exactly one per rule): `respond` (status, body / body_text / body_file,
 close | hang | truncate | slow_body | malformed | tls_alert | dns_fail`), `throttle`, `block`, `pass`. Limits:
 `times`, `after`, `probability` (seeded, reproducible), `window_ms`. Always `fault-proxy lint FILE` before arming.
 
+To mock with real data, create the session with `capture_bodies` (redacted JSON copies only), drive the app once,
+then `fixture_from_flow` (MCP) or `fault-proxy fixture from-flow ID --out f.json` gives a ready `respond` rule.
+
 MCP shortcuts arm one rule and return exactly what they armed: `fault_status`, `fault_delay`, `fault_connection`,
 `fault_flaky`, `mock_response`, `rewrite_response`. Each returns an `id` for `rule_disarm`.
 

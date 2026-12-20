@@ -186,6 +186,13 @@ async fn route(req: Request, c: &Control) -> Response {
                 return problem(StatusCode::CONFLICT, e);
             }
             if let Some(s) = g.get_mut(&req.name) {
+                if req.capture_bodies == Some(true) {
+                    let mut c = crate::capture::CaptureConfig::default();
+                    if let Some(keys) = req.redact {
+                        c.redact = keys;
+                    }
+                    s.capture = Some(c);
+                }
                 if let Some(ttl) = req.ttl_secs {
                     s.ttl = (ttl > 0).then(|| Duration::from_secs(ttl));
                 }
@@ -278,6 +285,7 @@ async fn route(req: Request, c: &Control) -> Response {
             let s = session!(g, name);
             s.engine.reset(now);
             s.flows.clear();
+            s.captures.clear();
             reply(StatusCode::OK, json!({"reset": true}))
         }
         (&Method::GET, ["v1", "sessions", name, "flows"]) => {
@@ -296,6 +304,15 @@ async fn route(req: Request, c: &Control) -> Response {
                 .take(limit)
                 .collect();
             reply(StatusCode::OK, json!({"flows": picked}))
+        }
+        (&Method::GET, ["v1", "sessions", name, "flows", id, "body"]) => {
+            let mut g = sessions!();
+            let s = session!(g, name);
+            match id.parse::<u64>().ok().and_then(|id| s.captures.get(id)) {
+                Some(c) => reply(StatusCode::OK, serde_json::to_value(c).unwrap_or_default()),
+                None if s.capture.is_none() => problem(StatusCode::NOT_FOUND, format!("session {name} doesn't capture bodies: create it with capture_bodies")),
+                None => problem(StatusCode::NOT_FOUND, format!("no captured body for flow {id}: only forwarded JSON responses up to 256 KB, last 50 kept")),
+            }
         }
         (&Method::GET, ["v1", "sessions", name, "summary"]) => {
             let mut g = sessions!();
@@ -340,6 +357,10 @@ struct CreateSession {
     document: Option<String>,
     /// End the session after this long idle (no traffic, no API calls). Default 1800; 0 = never.
     ttl_secs: Option<u64>,
+    /// Keep redacted JSON response bodies of forwarded requests, for `fixture from-flow`. Off by default.
+    capture_bodies: Option<bool>,
+    /// Keys to redact in captured bodies (replaces the default list).
+    redact: Option<Vec<String>>,
 }
 
 fn parse_doc(body: &[u8]) -> Result<rules::Document, String> {

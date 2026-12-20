@@ -19,6 +19,12 @@ pub struct FaultProxyMcp {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct FlowId {
+    /// A flow id from flows_list.
+    pub flow: u64,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct SessionName {
     /// Session name: letters, digits, - and _.
     pub name: String,
@@ -41,6 +47,8 @@ pub struct NewSession {
     pub r#use: Option<bool>,
     /// End it after this many idle seconds (no traffic, no API calls). Default 1800; 0 = never.
     pub ttl_secs: Option<u64>,
+    /// Keep redacted JSON response bodies of forwarded requests, for fixture_from_flow.
+    pub capture_bodies: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -217,7 +225,7 @@ impl FaultProxyMcp {
 
     #[tool(description = "Start a session that claims one device's traffic (a WireGuard peer or a source IP), so its faults and counts stay separate from other devices. Switches this connection to it unless `use` is false.", annotations(open_world_hint = false))]
     async fn session_create(&self, Parameters(p): Parameters<NewSession>) -> Result<CallToolResult, McpError> {
-        let body = json!({"name": p.name, "client": {"wireguard_peer": p.wireguard_peer, "source": p.source, "port": p.port}, "document": p.document, "ttl_secs": p.ttl_secs});
+        let body = json!({"name": p.name, "client": {"wireguard_peer": p.wireguard_peer, "source": p.source, "port": p.port}, "document": p.document, "ttl_secs": p.ttl_secs, "capture_bodies": p.capture_bodies});
         let result = self.api("POST", "/v1/sessions", Some(body.to_string())).await?;
         if result.is_error != Some(true) && p.r#use != Some(false)
             && let Ok(mut s) = self.session.lock()
@@ -254,6 +262,18 @@ impl FaultProxyMcp {
         let binary = std::env::current_exe().unwrap_or_default();
         let checks = crate::doctor::run(&crate::client::config_dir(), Some(&self.client), &binary).await;
         Ok(CallToolResult::structured(crate::doctor::as_json(&checks)))
+    }
+
+    #[tool(description = "Turn a captured response (session created with capture_bodies) into a ready respond rule with the body inline (sensitive keys already redacted). Arm it with rule_arm to replay that response.", annotations(read_only_hint = true, open_world_hint = false))]
+    async fn fixture_from_flow(&self, Parameters(p): Parameters<FlowId>) -> Result<CallToolResult, McpError> {
+        match self.client.call("GET", &format!("{}/flows/{}/body", self.s(), p.flow), None).await {
+            Ok((200, c)) => Ok(CallToolResult::structured(json!({
+                "rule": {"match": {"host": c["host"], "method": c["method"], "path": c["path"]}, "respond": {"status": c["status"], "body": c["body"]}},
+                "redacted": c["redacted"],
+            }))),
+            Ok((_, v)) => Ok(CallToolResult::structured_error(v)),
+            Err(e) => Err(McpError::internal_error(format!("{e:#}"), None)),
+        }
     }
 
     #[tool(description = "Daemon health (version, proxy address, CA fingerprint) and the session summary.", annotations(read_only_hint = true, open_world_hint = false))]

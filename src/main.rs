@@ -53,6 +53,13 @@ enum Command {
         #[command(subcommand)]
         action: SessionAction,
     },
+    /// Android devices over adb: point one at a session's port, and undo it. Every change is journaled.
+    Device {
+        #[command(subcommand)]
+        action: DeviceAction,
+    },
+    /// Undo every journaled device change (proxies, adb reverse, emulator CAs).
+    Restore,
     /// WireGuard peers: one per phone.
     Wg {
         #[command(subcommand)]
@@ -131,6 +138,24 @@ enum SessionAction {
     List,
     /// End a session and print its final summary. Exits 1 if any expectation failed.
     End { name: String },
+}
+
+#[derive(Subcommand)]
+enum DeviceAction {
+    /// Set the device's global proxy to a session's port (emulators via 10.0.2.2, USB phones via adb reverse).
+    Attach {
+        serial: String,
+        /// Session whose own port to use (create it with --port 0). Without it: the main proxy port.
+        #[arg(long)]
+        session: Option<String>,
+        /// Also add the CA to an emulator's user store (needs root; emulators only).
+        #[arg(long)]
+        ca: bool,
+    },
+    /// Put the device back as it was.
+    Detach { serial: String },
+    /// Journaled changes not yet undone.
+    List,
 }
 
 #[derive(Subcommand)]
@@ -218,6 +243,52 @@ async fn main() -> Result<()> {
             if fault_proxy::doctor::worst(&checks) == fault_proxy::doctor::Status::Fail {
                 std::process::exit(1);
             }
+            Ok(())
+        }
+        Command::Device { action } => {
+            use fault_proxy::device;
+            match action {
+                DeviceAction::Attach { serial, session: name, ca } => {
+                    let c = Client::from_env(&dir)?;
+                    let port = match &name {
+                        Some(s) => c.ok("GET", "/v1/sessions", None).await?["sessions"]
+                            .as_array()
+                            .and_then(|l| l.iter().find(|x| x["name"] == s.as_str()))
+                            .ok_or_else(|| anyhow::anyhow!("no session {s}"))?["client"]["port"]
+                            .as_u64()
+                            .ok_or_else(|| anyhow::anyhow!("session {s} has no port of its own: fault-proxy session new {s} --port 0"))?
+                            as u16,
+                        None => c.ok("GET", "/v1/health", None).await?["proxy"]
+                            .as_str()
+                            .and_then(|p| p.rsplit(':').next())
+                            .and_then(|p| p.parse().ok())
+                            .ok_or_else(|| anyhow::anyhow!("couldn't read the proxy port"))?,
+                    };
+                    let pem = if ca { Some(std::fs::read_to_string(dir.join("ca.pem")).context("read the CA")?) } else { None };
+                    let e = device::attach(&dir, &serial, port, pem.as_deref())?;
+                    println!("{serial}: proxy {} (was {:?}){}{}  — undo: fault-proxy device detach {serial}", e.proxy, e.previous_proxy,
+                        e.reverse_port.map_or(String::new(), |p| format!(", adb reverse tcp:{p}")),
+                        if e.ca_file.is_some() { ", CA in the user store" } else { "" });
+                }
+                DeviceAction::Detach { serial } => {
+                    let e = device::detach(&dir, &serial)?;
+                    println!("{serial}: proxy back to {:?}", if e.previous_proxy.is_empty() { ":0" } else { &e.previous_proxy });
+                }
+                DeviceAction::List => print(&serde_json::to_value(device::journal(&dir))?),
+            }
+            Ok(())
+        }
+        Command::Restore => {
+            let report = fault_proxy::device::restore(&dir);
+            let mut failed = false;
+            for (serial, r) in &report {
+                match r {
+                    Ok(()) => println!("{serial}: restored"),
+                    Err(e) => { failed = true; println!("{serial}: NOT restored ({e}); still in the journal") }
+                }
+            }
+            if report.is_empty() { println!("nothing to restore"); }
+            if failed { std::process::exit(1); }
             Ok(())
         }
         Command::Session { action } => {

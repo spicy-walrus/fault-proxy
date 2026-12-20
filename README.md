@@ -37,7 +37,7 @@ claims goes to `default`.
 | Device | Route | Session |
 |---|---|---|
 | Real phone, any app | WireGuard: `fault-proxy wg peer add NAME --endpoint <mac-ip>`, import the QR or `.conf`, `serve --wireguard`; CA from `http://10.66.0.1/ca.crt` | `session new S --peer NAME` |
-| Android emulator | `adb shell settings put global http_proxy 10.0.2.2:<port>` | `session new S --port <port>` |
+| Android emulator or USB phone | `fault-proxy device attach SERIAL --session S [--ca]` (emulators via `10.0.2.2`, USB phones via `adb reverse`; journaled, undo with `device detach` or `restore`) | `session new S --port 0` |
 | Browser (Playwright) | the context's proxy set to the session's port | `--port 0` (any free port) |
 | BrowserStack App Automate | one BrowserStack Local per lane with `--force-local --force-proxy` to the session's port; CA via `customCertificates` | `--port <port>` |
 | Machine on the LAN | its proxy set to `<mac-ip>:8899` (`serve --bind 0.0.0.0`) | `--source <ip>` |

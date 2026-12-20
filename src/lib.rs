@@ -3,6 +3,7 @@
 pub mod ca;
 pub mod client;
 pub mod control;
+pub mod device;
 pub mod doctor;
 pub mod engine;
 pub mod flows;

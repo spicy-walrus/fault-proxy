@@ -28,7 +28,11 @@ Each check prints `ok`, `warn` or `fail`, with a one-line fix; `--json` for tool
 **Built (Dec 2026):** 1 (daemon), 2 (CA and secret modes, CA expiry), 3, 4 and 7 together (each adb device's
 *effective* proxy — global or Wi-Fi — must be empty or a live fault-proxy port on this machine; the fix names which
 setting to change), 11, and WireGuard peer configs still pointing at this machine's current address (DHCP drift).
-**Deferred:** 5, 6, 8, 9 (needs live peer status from the daemon), 10 (no journal yet), 12.
+10 (unrestored `device attach` journal entries) is built too. **Deferred:** 5, 6, 8, 9 (needs live peer status from the daemon), 12.
+
+`device attach SERIAL [--session S] [--ca]` sets an Android device's global proxy to a session's port (emulators via
+`10.0.2.2`, USB phones via `adb reverse`), and `--ca` adds the CA to an emulator's user store. Each change is journaled
+in `<config>/device-journal.json` before it is made; `device detach SERIAL` and `restore` put things back and flush.
 
 1. Daemon reachable; ports free or owned by fault-proxy.
 2. CA exists, permissions `0600` on the key, fingerprint printed.

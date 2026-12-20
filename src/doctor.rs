@@ -59,6 +59,11 @@ pub async fn run(dir: &Path, client: Option<&Client>, binary: &Path) -> Vec<Chec
     }
     out.extend(android(lan, &ports).await);
     out.extend(wireguard_endpoints(dir, lan));
+    let journal = crate::device::journal(dir);
+    if !journal.is_empty() {
+        let serials: Vec<&str> = journal.iter().map(|e| e.serial.as_str()).collect();
+        out.push(check("device journal", Status::Warn, format!("changes not undone on {}", serials.join(", ")), Some("fault-proxy restore (or device detach SERIAL)")));
+    }
     out
 }
 
@@ -133,12 +138,13 @@ async fn android(lan: Option<IpAddr>, ports: &[u16]) -> Vec<Check> {
 
 /// `ProxyTracker`'s "Default proxy: [host] port ..." line as `host:port`, or "" when there is none.
 pub fn effective_proxy(dumpsys: &str) -> String {
-    let Some(line) = dumpsys.lines().find_map(|l| l.trim().strip_prefix("Default proxy:")) else { return String::new() };
-    let line = line.trim();
-    match line.strip_prefix('[').and_then(|r| r.split_once(']')) {
-        Some((host, rest)) => rest.split_whitespace().next().map_or(String::new(), |port| format!("{host}:{port}")),
-        None => String::new(), // "null" / "none"
-    }
+    // A global proxy (settings global http_proxy) wins over the network's own; Android lists it first.
+    let read = |key: &str| {
+        let line = dumpsys.lines().find_map(|l| l.trim().strip_prefix(key))?.trim();
+        let (host, rest) = line.strip_prefix('[')?.split_once(']')?; // "none" / "null" has no brackets
+        rest.split_whitespace().next().map(|port| format!("{host}:{port}"))
+    };
+    read("Global proxy:").or_else(|| read("Default proxy:")).unwrap_or_default()
 }
 
 pub fn android_proxy(serial: &str, proxy: &str, global: bool, lan: Option<IpAddr>, ports: &[u16]) -> Check {
@@ -245,6 +251,8 @@ mod tests {
         assert_eq!(effective_proxy("ProxyTracker:\n  Global proxy: none\n  Default proxy: [192.168.68.53] 9090 xl=\n"), "192.168.68.53:9090");
         assert_eq!(effective_proxy("ProxyTracker:\n  Global proxy: none\n  Default proxy: null\n"), "");
         assert_eq!(effective_proxy("nothing here"), "");
+        // Set over adb: the global line wins.
+        assert_eq!(effective_proxy("ProxyTracker:\n  Global proxy: [127.0.0.1] 52062 xl=\n  Default proxy: none\n"), "127.0.0.1:52062");
     }
 
     #[test]

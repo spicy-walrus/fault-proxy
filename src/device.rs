@@ -1,0 +1,201 @@
+//! Android device routing over adb, journaled so every change can be undone (`detach`, `restore`). Stale proxies
+//! left on devices were the most common real failure; this sets and clears them deliberately.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+
+/// One device's changes, with what to put back.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Entry {
+    pub serial: String,
+    /// `settings get global http_proxy` before we touched it.
+    pub previous_proxy: String,
+    pub proxy: String,
+    /// `adb reverse` port we added (USB devices).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverse_port: Option<u16>,
+    /// User-store CA file we added (emulators).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<String>,
+}
+
+fn journal_path(dir: &Path) -> PathBuf {
+    dir.join("device-journal.json")
+}
+
+pub fn journal(dir: &Path) -> Vec<Entry> {
+    std::fs::read_to_string(journal_path(dir)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+fn save(dir: &Path, entries: &[Entry]) -> Result<()> {
+    let path = journal_path(dir);
+    if entries.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return Ok(());
+    }
+    std::fs::write(&path, serde_json::to_string_pretty(entries)?).with_context(|| format!("write {}", path.display()))
+}
+
+fn adb(serial: &str, args: &[&str]) -> Result<String> {
+    let out = Command::new("adb").arg("-s").arg(serial).args(args).output().context("run adb (is it installed?)")?;
+    if !out.status.success() {
+        bail!("adb {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+pub fn is_emulator(serial: &str) -> bool {
+    serial.starts_with("emulator-")
+}
+
+/// The proxy address a device should use for `port` on this machine.
+pub fn proxy_for(serial: &str, port: u16) -> String {
+    if is_emulator(serial) { format!("10.0.2.2:{port}") } else { format!("127.0.0.1:{port}") }
+}
+
+/// Point a device at `port`. Journals first, so a failure halfway can still be restored.
+pub fn attach(dir: &Path, serial: &str, port: u16, ca_pem: Option<&str>) -> Result<Entry> {
+    let mut entries = journal(dir);
+    if entries.iter().any(|e| e.serial == serial) {
+        bail!("{serial} is already attached; detach it first");
+    }
+    if ca_pem.is_some() && !is_emulator(serial) {
+        bail!("--ca only works on emulators (it needs root); on a phone, install the CA from its settings");
+    }
+    let previous = adb(serial, &["shell", "settings", "get", "global", "http_proxy"])?;
+    let mut entry = Entry { serial: serial.into(), previous_proxy: previous, proxy: proxy_for(serial, port), reverse_port: None, ca_file: None };
+    if !is_emulator(serial) {
+        entry.reverse_port = Some(port);
+    }
+    if let Some(pem) = ca_pem {
+        entry.ca_file = Some(ca_user_store_path(pem)?);
+    }
+    entries.push(entry.clone());
+    save(dir, &entries)?;
+
+    if let Some(p) = entry.reverse_port {
+        adb(serial, &["reverse", &format!("tcp:{p}"), &format!("tcp:{p}")])?;
+    }
+    if let (Some(pem), Some(target)) = (ca_pem, &entry.ca_file) {
+        install_ca(serial, pem, target)?;
+    }
+    adb(serial, &["shell", "settings", "put", "global", "http_proxy", &entry.proxy])?;
+    flush(serial);
+    Ok(entry)
+}
+
+/// Undo one device's changes and drop its journal entry.
+pub fn detach(dir: &Path, serial: &str) -> Result<Entry> {
+    let mut entries = journal(dir);
+    let i = entries.iter().position(|e| e.serial == serial).ok_or_else(|| anyhow!("{serial} has no journaled changes"))?;
+    let entry = entries[i].clone();
+    undo(&entry)?;
+    entries.remove(i);
+    save(dir, &entries)?;
+    Ok(entry)
+}
+
+fn undo(e: &Entry) -> Result<()> {
+    let previous = if e.previous_proxy.is_empty() || e.previous_proxy == "null" { ":0" } else { &e.previous_proxy };
+    adb(&e.serial, &["shell", "settings", "put", "global", "http_proxy", previous])?;
+    if let Some(p) = e.reverse_port {
+        let _ = adb(&e.serial, &["reverse", "--remove", &format!("tcp:{p}")]);
+    }
+    if let Some(f) = &e.ca_file {
+        adb(&e.serial, &["root"])?;
+        let _ = adb(&e.serial, &["wait-for-device"]);
+        adb(&e.serial, &["shell", "rm", "-f", f])?;
+    }
+    flush(&e.serial);
+    Ok(())
+}
+
+/// Emulators write settings and files lazily: an emulator shut down right after a change can come back without it
+/// (seen 20 Dec: a cleared proxy and a removed CA both reappeared). Flush to disk after every change.
+fn flush(serial: &str) {
+    let _ = adb(serial, &["shell", "sync"]);
+}
+
+/// Undo every journaled change. Devices that aren't connected stay in the journal.
+pub fn restore(dir: &Path) -> Vec<(String, Result<()>)> {
+    let mut left = Vec::new();
+    let mut report = Vec::new();
+    for e in journal(dir) {
+        let r = undo(&e);
+        if r.is_err() {
+            left.push(e.clone());
+        }
+        report.push((e.serial.clone(), r));
+    }
+    let _ = save(dir, &left);
+    report
+}
+
+/// Android names user CAs by OpenSSL's old subject hash: `/data/misc/user/0/cacerts-added/<hash>.0`.
+fn ca_user_store_path(pem: &str) -> Result<String> {
+    let out = Command::new("openssl")
+        .args(["x509", "-noout", "-subject_hash_old"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write as _;
+            child.stdin.take().map(|mut s| s.write_all(cert_only(pem).as_bytes()));
+            child.wait_with_output()
+        })
+        .context("run openssl")?;
+    let hash = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if hash.len() != 8 {
+        bail!("couldn't hash the CA certificate");
+    }
+    Ok(format!("/data/misc/user/0/cacerts-added/{hash}.0"))
+}
+
+/// The certificate block of a PEM that also holds the private key: only the certificate goes to a device.
+pub fn cert_only(pem: &str) -> String {
+    let start = pem.find("-----BEGIN CERTIFICATE-----").unwrap_or(0);
+    let end = pem.find("-----END CERTIFICATE-----").map_or(pem.len(), |i| i + "-----END CERTIFICATE-----".len());
+    format!("{}\n", &pem[start..end])
+}
+
+fn install_ca(serial: &str, pem: &str, target: &str) -> Result<()> {
+    adb(serial, &["root"])?;
+    let _ = adb(serial, &["wait-for-device"]);
+    let tmp = std::env::temp_dir().join(format!("fault-proxy-ca-{}.0", std::process::id()));
+    std::fs::write(&tmp, cert_only(pem))?;
+    let pushed = adb(serial, &["push", &tmp.to_string_lossy(), target]);
+    let _ = std::fs::remove_file(&tmp);
+    pushed?;
+    adb(serial, &["shell", &format!("chown system:system {target} && chmod 644 {target} && restorecon {target}")])?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes_and_cert_extraction() {
+        assert_eq!(proxy_for("emulator-5554", 8901), "10.0.2.2:8901");
+        assert_eq!(proxy_for("RFCT42N944B", 8901), "127.0.0.1:8901");
+        let pem = "-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----\n-----BEGIN CERTIFICATE-----\nABC\n-----END CERTIFICATE-----\n";
+        let cert = cert_only(pem);
+        assert!(cert.starts_with("-----BEGIN CERTIFICATE-----") && !cert.contains("SECRET"), "{cert}");
+    }
+
+    #[test]
+    fn journal_round_trips_and_disappears_when_empty() {
+        let dir = std::env::temp_dir().join(format!("fp-journal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let e = Entry { serial: "emulator-5554".into(), previous_proxy: ":0".into(), proxy: "10.0.2.2:8901".into(), reverse_port: None, ca_file: None };
+        save(&dir, std::slice::from_ref(&e)).unwrap();
+        assert_eq!(journal(&dir), vec![e]);
+        save(&dir, &[]).unwrap();
+        assert!(!journal_path(&dir).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

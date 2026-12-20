@@ -139,6 +139,12 @@ async fn route(req: Request, c: &Control) -> Response {
         };
     }
 
+    if let ["v1", "sessions", name, ..] = segments.as_slice()
+        && let Ok(mut s) = shared.sessions.lock()
+    {
+        s.touch(name, now);
+    }
+
     match (&method, segments.as_slice()) {
         (&Method::GET, ["v1", "health"]) => {
             let names: Vec<String> = sessions!().list().into_iter().map(|s| s.name).collect();
@@ -179,8 +185,13 @@ async fn route(req: Request, c: &Control) -> Response {
             if let Err(e) = g.create(&req.name, client, &doc, req.seed, now) {
                 return problem(StatusCode::CONFLICT, e);
             }
-            if let (Some(l), Some(s)) = (listener, g.get_mut(&req.name)) {
-                s.listener = Some(tokio::spawn(crate::proxy::serve(l, shared.clone())).abort_handle());
+            if let Some(s) = g.get_mut(&req.name) {
+                if let Some(ttl) = req.ttl_secs {
+                    s.ttl = (ttl > 0).then(|| Duration::from_secs(ttl));
+                }
+                if let Some(l) = listener {
+                    s.listener = Some(tokio::spawn(crate::proxy::serve(l, shared.clone())).abort_handle());
+                }
             }
             reply(StatusCode::CREATED, json!({"name": req.name, "port": port}))
         }
@@ -327,6 +338,8 @@ struct CreateSession {
     seed: Option<u64>,
     /// A rules document (YAML or JSON) to start the session with.
     document: Option<String>,
+    /// End the session after this long idle (no traffic, no API calls). Default 1800; 0 = never.
+    ttl_secs: Option<u64>,
 }
 
 fn parse_doc(body: &[u8]) -> Result<rules::Document, String> {

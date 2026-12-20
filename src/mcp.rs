@@ -39,6 +39,8 @@ pub struct NewSession {
     pub document: Option<String>,
     /// Switch this connection to the new session (default true).
     pub r#use: Option<bool>,
+    /// End it after this many idle seconds (no traffic, no API calls). Default 1800; 0 = never.
+    pub ttl_secs: Option<u64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -215,7 +217,7 @@ impl FaultProxyMcp {
 
     #[tool(description = "Start a session that claims one device's traffic (a WireGuard peer or a source IP), so its faults and counts stay separate from other devices. Switches this connection to it unless `use` is false.", annotations(open_world_hint = false))]
     async fn session_create(&self, Parameters(p): Parameters<NewSession>) -> Result<CallToolResult, McpError> {
-        let body = json!({"name": p.name, "client": {"wireguard_peer": p.wireguard_peer, "source": p.source, "port": p.port}, "document": p.document});
+        let body = json!({"name": p.name, "client": {"wireguard_peer": p.wireguard_peer, "source": p.source, "port": p.port}, "document": p.document, "ttl_secs": p.ttl_secs});
         let result = self.api("POST", "/v1/sessions", Some(body.to_string())).await?;
         if result.is_error != Some(true) && p.r#use != Some(false)
             && let Ok(mut s) = self.session.lock()

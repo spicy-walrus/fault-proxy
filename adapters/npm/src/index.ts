@@ -23,6 +23,8 @@ export interface SessionOptions {
   /** Rules document (YAML or JSON text) to start with. */
   document?: string;
   seed?: number;
+  /** End the session after this many idle seconds (default 1800; 0 = never). */
+  ttlSecs?: number;
 }
 
 export class FaultProxyError extends Error {
@@ -85,6 +87,7 @@ export class FaultProxy {
         client: { port: options.port, wireguard_peer: options.wireguardPeer, source: options.source },
         seed: options.seed,
         document: options.document,
+        ttl_secs: options.ttlSecs,
       },
       `create session ${name}`,
     );

@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +14,8 @@ use crate::rules::Document;
 
 pub const DEFAULT: &str = "default";
 pub const HEADER: &str = "x-fault-session";
+/// A session with no traffic and no API calls for this long is ended (its port closes). `default` never expires.
+pub const DEFAULT_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// Who a connection came from.
 #[derive(Debug, Clone, PartialEq)]
@@ -44,6 +46,9 @@ pub struct Session {
     pub flows: FlowLog,
     /// The session's own proxy listener, stopped when the session ends.
     pub listener: Option<tokio::task::AbortHandle>,
+    /// Ended after this long without traffic or API calls; None = never.
+    pub ttl: Option<Duration>,
+    pub last_active: Instant,
 }
 
 pub struct Sessions {
@@ -57,13 +62,15 @@ pub struct SessionInfo {
     pub client: ClientMatch,
     pub rules: usize,
     pub flows: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
 }
 
 impl Sessions {
     pub fn new(default_doc: &Document, seed: u64, now: Instant) -> Result<Self, String> {
         let mut map = BTreeMap::new();
         let engine = Engine::new(default_doc, seed, now)?;
-        map.insert(DEFAULT.into(), Session { name: DEFAULT.into(), client: ClientMatch::default(), engine, flows: FlowLog::default(), listener: None });
+        map.insert(DEFAULT.into(), Session { name: DEFAULT.into(), client: ClientMatch::default(), engine, flows: FlowLog::default(), listener: None, ttl: None, last_active: now });
         Ok(Self { map, seed })
     }
 
@@ -78,7 +85,7 @@ impl Sessions {
             return Err(format!("session {} already claims that client", other.name));
         }
         let engine = Engine::new(doc, seed.unwrap_or(self.seed), now)?;
-        self.map.insert(name.into(), Session { name: name.into(), client, engine, flows: FlowLog::default(), listener: None });
+        self.map.insert(name.into(), Session { name: name.into(), client, engine, flows: FlowLog::default(), listener: None, ttl: Some(DEFAULT_TTL), last_active: now });
         Ok(())
     }
 
@@ -105,7 +112,7 @@ impl Sessions {
     pub fn list(&self) -> Vec<SessionInfo> {
         self.map
             .values()
-            .map(|s| SessionInfo { name: s.name.clone(), client: s.client.clone(), rules: s.engine.rules().len(), flows: s.flows.summary().total })
+            .map(|s| SessionInfo { name: s.name.clone(), client: s.client.clone(), rules: s.engine.rules().len(), flows: s.flows.summary().total, ttl_secs: s.ttl.map(|t| t.as_secs()) })
             .collect()
     }
 
@@ -133,7 +140,26 @@ impl Sessions {
             Some(s) => s,
             None => self.map.get_mut(DEFAULT).expect("default session always exists"),
         };
+        s.last_active = started.max(s.last_active);
         s.flows.record(flow, started);
+    }
+
+    /// API activity keeps a session alive too.
+    pub fn touch(&mut self, name: &str, now: Instant) {
+        if let Some(s) = self.map.get_mut(name) {
+            s.last_active = now.max(s.last_active);
+        }
+    }
+
+    /// End sessions idle past their ttl (a crashed runner's sessions and ports don't linger). Returns their names.
+    pub fn expire(&mut self, now: Instant) -> Vec<String> {
+        let idle: Vec<String> = self
+            .map
+            .values()
+            .filter(|s| s.ttl.is_some_and(|ttl| now.saturating_duration_since(s.last_active) > ttl))
+            .map(|s| s.name.clone())
+            .collect();
+        idle.into_iter().filter(|n| self.end(n).is_ok()).collect()
     }
 }
 
@@ -185,5 +211,22 @@ mod tests {
         assert!(s.end(DEFAULT).is_err());
         s.end("a").unwrap();
         assert_eq!(s.list().len(), 1);
+    }
+
+    #[test]
+    fn idle_sessions_expire_unless_touched_and_default_never_does() {
+        let t0 = Instant::now();
+        let mut s = Sessions::new(&doc(), 1, t0).unwrap();
+        s.create("idle", ClientMatch::default(), &doc(), None, t0).unwrap();
+        s.create("busy", ClientMatch::default(), &doc(), None, t0).unwrap();
+        s.create("forever", ClientMatch::default(), &doc(), None, t0).unwrap();
+        s.get_mut("forever").unwrap().ttl = None;
+        let later = t0 + DEFAULT_TTL + Duration::from_secs(1);
+        s.touch("busy", t0 + DEFAULT_TTL);
+        assert_eq!(s.expire(later), vec!["idle".to_string()]);
+        let names: Vec<String> = s.list().into_iter().map(|i| i.name).collect();
+        assert_eq!(names, vec!["busy", "default", "forever"]);
+        assert!(s.expire(later + DEFAULT_TTL * 2).contains(&"busy".to_string()));
+        assert!(s.get(DEFAULT).is_some(), "default never expires");
     }
 }

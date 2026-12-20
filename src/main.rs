@@ -124,6 +124,9 @@ enum SessionAction {
         rules: Option<PathBuf>,
         #[arg(long)]
         seed: Option<u64>,
+        /// End it after this many idle seconds (no traffic, no API calls). Default 1800; 0 = never.
+        #[arg(long)]
+        ttl: Option<u64>,
     },
     List,
     /// End a session and print its final summary. Exits 1 if any expectation failed.
@@ -220,9 +223,9 @@ async fn main() -> Result<()> {
         Command::Session { action } => {
             let c = Client::from_env(&dir)?;
             match action {
-                SessionAction::New { name, peer, source, port, rules: file, seed } => {
+                SessionAction::New { name, peer, source, port, rules: file, seed, ttl } => {
                     let document = file.map(|f| client::read_document(&f)).transpose()?;
-                    let body = json!({"name": name, "client": {"wireguard_peer": peer, "source": source, "port": port}, "seed": seed, "document": document});
+                    let body = json!({"name": name, "client": {"wireguard_peer": peer, "source": source, "port": port}, "seed": seed, "document": document, "ttl_secs": ttl});
                     print(&c.ok("POST", "/v1/sessions", Some(&body.to_string())).await?);
                 }
                 SessionAction::List => print(&c.ok("GET", "/v1/sessions", None).await?),
@@ -337,6 +340,20 @@ async fn serve(dir: &std::path::Path, bind: &str, port: u16, control_port: u16, 
     let scope = rama::graceful::Scope::new();
     let sessions = Sessions::new(&doc, seed, Instant::now()).map_err(anyhow::Error::msg)?;
     let shared = Arc::new(Shared::new(sessions, ca.clone(), ProxyConfig { rules_dir, bind: bind.parse().with_context(|| format!("--bind {bind}: not an IP address"))?, ..Default::default() }, scope.clone_weak()));
+    {
+        // End idle sessions so a crashed runner's sessions and ports don't linger.
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                tick.tick().await;
+                let ended = shared.sessions.lock().map(|mut s| s.expire(Instant::now())).unwrap_or_default();
+                for name in ended {
+                    eprintln!("session {name} ended: idle past its ttl");
+                }
+            }
+        });
+    }
     let proxy_listener = TcpListener::bind((bind, port)).await.with_context(|| format!("bind proxy {bind}:{port}"))?;
     let proxy_addr: SocketAddr = proxy_listener.local_addr()?;
     // The control API is loopback-only, whatever the proxy binds to.

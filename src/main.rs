@@ -221,7 +221,7 @@ async fn main() -> Result<()> {
             let c = Client::from_env(&dir)?;
             match action {
                 SessionAction::New { name, peer, source, port, rules: file, seed } => {
-                    let document = file.map(|f| std::fs::read_to_string(&f).with_context(|| format!("read {}", f.display()))).transpose()?;
+                    let document = file.map(|f| client::read_document(&f)).transpose()?;
                     let body = json!({"name": name, "client": {"wireguard_peer": peer, "source": source, "port": port}, "seed": seed, "document": document});
                     print(&c.ok("POST", "/v1/sessions", Some(&body.to_string())).await?);
                 }
@@ -292,7 +292,7 @@ async fn main() -> Result<()> {
                     print(&json!({"health": health, "summary": summary}));
                 }
                 Command::Arm { file } => {
-                    let text = std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
+                    let text = client::read_document(&file)?;
                     print(&c.ok("POST", &format!("{session}/scenarios"), Some(&text)).await?);
                 }
                 Command::Disarm { id, all } => match (id, all) {

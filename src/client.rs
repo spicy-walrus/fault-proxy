@@ -88,3 +88,63 @@ fn dechunk(mut data: &[u8]) -> Result<Vec<u8>> {
         data = data.get(size + 2..).unwrap_or_default();
     }
 }
+
+/// A rules file as the daemon should see it: every `body_file` (relative to the file's own folder, and kept inside
+/// it) is inlined as `body` (JSON fixtures) or `body_text`. The daemon only reads fixtures under its own `--rules`
+/// folder, so documents sent over the API carry their fixtures with them.
+pub fn read_document(path: &Path) -> Result<String> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let mut doc: serde_json::Value = serde_saphyr::from_str(&text).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    let base = path.parent().unwrap_or(Path::new("."));
+    inline_body_files(&mut doc, base)?;
+    Ok(doc.to_string())
+}
+
+fn inline_body_files(v: &mut serde_json::Value, base: &Path) -> Result<()> {
+    match v {
+        serde_json::Value::Object(map) => {
+            if let Some(serde_json::Value::String(rel)) = map.remove("body_file") {
+                if rel.starts_with('/') || rel.split('/').any(|s| s == "..") {
+                    return Err(anyhow!("body_file must stay inside the rules folder: {rel}"));
+                }
+                let bytes = std::fs::read(base.join(&rel)).with_context(|| format!("read fixture {rel}"))?;
+                match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    Ok(json) => map.insert("body".into(), json),
+                    Err(_) => map.insert(
+                        "body_text".into(),
+                        serde_json::Value::String(String::from_utf8(bytes).map_err(|_| anyhow!("fixture {rel} is binary: serve it from the daemon's --rules folder"))?),
+                    ),
+                };
+            }
+            map.values_mut().try_for_each(|x| inline_body_files(x, base))
+        }
+        serde_json::Value::Array(items) => items.iter_mut().try_for_each(|x| inline_body_files(x, base)),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn body_files_are_inlined_relative_to_the_rules_file_and_kept_inside_it() {
+        let dir = std::env::temp_dir().join(format!("fp-doc-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("fixtures")).unwrap();
+        std::fs::write(dir.join("fixtures/bills.json"), r#"{"items":[]}"#).unwrap();
+        std::fs::write(dir.join("fixtures/note.txt"), "plain").unwrap();
+        let rules = "version: 1\nrules:\n  - id: a\n    match: { path: /a }\n    respond: { status: 200, body_file: fixtures/bills.json }\n  - id: b\n    match: { path: /b }\n    respond:\n      sequence:\n        - { status: 200, body_file: fixtures/note.txt }\n";
+        std::fs::write(dir.join("r.yaml"), rules).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&read_document(&dir.join("r.yaml")).unwrap()).unwrap();
+        assert_eq!(doc["rules"][0]["respond"]["body"], serde_json::json!({"items": []}));
+        assert_eq!(doc["rules"][1]["respond"]["sequence"][0]["body_text"], "plain");
+        assert!(!doc.to_string().contains("body_file"));
+        // The parsed document is still a valid rules document.
+        crate::rules::parse(&doc.to_string()).unwrap();
+
+        std::fs::write(dir.join("bad.yaml"), "version: 1\nrules:\n  - id: x\n    match: { path: /x }\n    respond: { body_file: ../secret }\n").unwrap();
+        assert!(read_document(&dir.join("bad.yaml")).unwrap_err().to_string().contains("inside the rules folder"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

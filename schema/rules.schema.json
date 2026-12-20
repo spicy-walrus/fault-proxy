@@ -253,6 +253,11 @@
         "body_file": {
           "type": "string",
           "pattern": "^(?!/)(?!.*\\.\\./).+$"
+        },
+        "delay_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 600000
         }
       },
       "not": {
@@ -300,6 +305,11 @@
         "body_file": {
           "type": "string",
           "pattern": "^(?!/)(?!.*\\.\\./).+$"
+        },
+        "delay_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 600000
         },
         "sequence": {
           "type": "array",

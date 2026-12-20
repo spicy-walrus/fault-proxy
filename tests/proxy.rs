@@ -463,3 +463,13 @@ async fn captured_bodies_are_redacted_copies_and_only_when_asked() {
     let (status, _) = h.control.call("GET", &format!("/v1/sessions/default/flows/{id}/body"), None).await.unwrap();
     assert_eq!(status, 404);
 }
+
+#[tokio::test]
+async fn respond_can_wait_before_answering() {
+    let h = harness(&format!("{TARGET}rules:\n  - id: slow\n    match: {{ path: /slow }}\n    respond: {{ status: 200, body: {{ ok: true }}, delay_ms: 300 }}\n"), false).await;
+    let t = Instant::now();
+    let resp = https(&h, &h.proxy_ca, &get("/slow")).await.unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    assert!(t.elapsed() >= Duration::from_millis(300), "answered after {:?}", t.elapsed());
+    assert!(rules::parse("version: 1\nrules:\n  - id: x\n    match: { path: /x }\n    respond: { delay_ms: 600001 }\n").is_err(), "capped at 10 minutes");
+}

@@ -137,6 +137,9 @@ pub struct Answer {
     pub body_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_file: Option<String>,
+    /// Wait this long before answering (a slow backend that still answers from the fixture).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -366,6 +369,9 @@ fn check_answer(a: &Answer) -> Vec<String> {
     let mut out = Vec::new();
     if [a.body.is_some(), a.body_text.is_some(), a.body_file.is_some()].iter().filter(|x| **x).count() > 1 {
         out.push("use one of body, body_text, body_file".into());
+    }
+    if a.delay_ms.is_some_and(|ms| ms > 600_000) {
+        out.push("delay_ms is at most 600000 (10 minutes)".into());
     }
     if let Some(f) = &a.body_file
         && (f.starts_with('/') || f.split('/').any(|seg| seg == ".."))

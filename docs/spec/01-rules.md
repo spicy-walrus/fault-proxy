@@ -51,6 +51,7 @@ respond:
   status: 503
   headers: { content-type: application/json }
   body: { error: unavailable }   # or body_text, or body_file (path under the rules folder)
+  delay_ms: 4000                 # optional: answer late (a slow backend), up to 600000
   sequence:                      # optional: successive matches get successive answers; the last repeats
     - { status: 503 }
     - { status: 200, body_file: fixtures/bills.json }

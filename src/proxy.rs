@@ -313,6 +313,9 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         Decision::Rule { rule_id, action, answer } => match action {
             Action::Respond(_) => {
                 let answer = answer.unwrap_or_default();
+                if let Some(ms) = answer.delay_ms {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
                 let resp = respond(&answer, &shared.config.rules_dir)?;
                 shared.record(&session, flow(Some(resp.status().as_u16()), "served", Some(&rule_id)), started);
                 Ok(resp)

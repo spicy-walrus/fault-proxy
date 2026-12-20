@@ -305,7 +305,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 }
                 Err(e) => {
                     shared.record(&session, flow(Some(502), "upstream-error", rule.as_deref()), started);
-                    eprintln!("upstream {host}{path}: {e}");
+                    eprintln!("upstream {method} {host}: {e}"); // never the path: it can carry account ids
                     Ok(json_response(StatusCode::BAD_GATEWAY, r#"{"error":"upstream-error","by":"fault-proxy"}"#))
                 }
             }

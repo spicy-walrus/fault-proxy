@@ -5,7 +5,7 @@ simulator or browser at it, then tell it — from a test, a Maestro flow, the co
 which requests should fail, slow down, hang, reset or come back with a fixture.
 
 > **Status: early.** Explicit-proxy and WireGuard modes, TLS interception, the rule engine, the control API, the
-> CLI, the MCP server and sessions per device work. Next: `doctor`, the npm/Maestro adapters, agent skills.
+> CLI, the MCP server, sessions per device and `doctor` work. Next: the npm/Maestro adapters, agent skills.
 > The spec lives in [`docs/spec/`](docs/spec/).
 
 ## Quick start
@@ -16,6 +16,7 @@ cargo build --release
 ./target/release/fault-proxy ca export ca.der        # install and trust this on the device or browser
 curl -x http://127.0.0.1:8899 --cacert <(openssl x509 -inform der -in ca.der) https://api.example.com/...
 ./target/release/fault-proxy summary                 # what matched, what was served, what was forwarded
+./target/release/fault-proxy doctor                  # when a device gets nothing: stale proxies, firewall, CA, peers
 ```
 
 ### Real phones (WireGuard)
@@ -52,7 +53,7 @@ With `fault-proxy serve` running, add the MCP server to your agent:
 { "mcpServers": { "fault-proxy": { "command": "fault-proxy", "args": ["mcp"] } } }
 ```
 
-24 tools so far: status, lint, sessions (`session_create`/`use`/`list`/`end`), arm/list/disarm rules,
+25 tools so far: status, `doctor`, lint, sessions (`session_create`/`use`/`list`/`end`), arm/list/disarm rules,
 scenarios, flows, `wait_for`, expectations and `verify`, CA info, and shortcuts (`fault_status`, `fault_delay`, `fault_connection`, `fault_flaky`, `mock_response`,
 `rewrite_response`) that return exactly the rule they armed. Tools act on the connection's current session:
 `fault-proxy mcp --session NAME` starts there, `session_create` switches to the new one. The full set is in [03 MCP](docs/spec/03-mcp.md).

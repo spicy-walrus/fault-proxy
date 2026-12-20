@@ -90,6 +90,12 @@ enum Command {
         #[arg(long, default_value_t = 30_000)]
         timeout_ms: u64,
     },
+    /// Pre-flight checks: daemon, CA, this Mac's proxy and firewall, Android proxies, WireGuard endpoints.
+    /// Exits 1 on any fail. Reads only.
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
     /// MCP server on stdio for AI agents (needs `fault-proxy serve` running).
     Mcp,
     /// The CA: fingerprint, or export the certificate for a device.
@@ -187,6 +193,29 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Serve { bind, port, control_port, rules: rules_file, seed, wireguard, wg_port } => {
             serve(&dir, &bind, port, control_port, rules_file, seed, wireguard.then_some(wg_port)).await
+        }
+        Command::Doctor { json } => {
+            let client = Client::from_env(&dir).ok();
+            let checks = fault_proxy::doctor::run(&dir, client.as_ref(), &std::env::current_exe()?).await;
+            if json {
+                print(&fault_proxy::doctor::as_json(&checks));
+            } else {
+                for c in &checks {
+                    let mark = match c.status {
+                        fault_proxy::doctor::Status::Ok => "ok  ",
+                        fault_proxy::doctor::Status::Warn => "warn",
+                        fault_proxy::doctor::Status::Fail => "FAIL",
+                    };
+                    println!("{mark}  {:<22} {}", c.name, c.detail);
+                    if let Some(fix) = &c.fix {
+                        println!("      {:<22} fix: {fix}", "");
+                    }
+                }
+            }
+            if fault_proxy::doctor::worst(&checks) == fault_proxy::doctor::Status::Fail {
+                std::process::exit(1);
+            }
+            Ok(())
         }
         Command::Session { action } => {
             let c = Client::from_env(&dir)?;

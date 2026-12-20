@@ -23,7 +23,12 @@ One binary, `fault-proxy`. Every command that talks to a running daemon uses the
 
 ## `doctor` checks
 
-Each check prints `ok`, `warn` or `fail`, with a one-line fix.
+Each check prints `ok`, `warn` or `fail`, with a one-line fix; `--json` for tools, exit 1 on any fail. It only reads.
+
+**Built (Dec 2026):** 1 (daemon), 2 (CA and secret modes, CA expiry), 3, 4 and 7 together (each adb device's
+*effective* proxy — global or Wi-Fi — must be empty or a live fault-proxy port on this machine; the fix names which
+setting to change), 11, and WireGuard peer configs still pointing at this machine's current address (DHCP drift).
+**Deferred:** 5, 6, 8, 9 (needs live peer status from the daemon), 10 (no journal yet), 12.
 
 1. Daemon reachable; ports free or owned by fault-proxy.
 2. CA exists, permissions `0600` on the key, fingerprint printed.

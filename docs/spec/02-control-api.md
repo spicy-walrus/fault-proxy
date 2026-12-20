@@ -79,7 +79,6 @@ forwards the request unchanged.
 | POST | `/v1/devices/{id}/detach` | Undo what attach did, then read back and report |
 | GET | `/v1/wireguard/peers/{name}/config` | Client config and QR (PNG) for one peer |
 | POST | `/v1/restore` | Replay the journal: undo every recorded device change |
-| GET | `/v1/doctor` | Run all checks (see CLI `doctor`) |
 
 ## Client snippets
 

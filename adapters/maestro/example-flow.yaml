@@ -1,0 +1,23 @@
+# Fail the next status request once, check the app's error state, then check it recovers.
+# maestro test -e FAULT_PROXY_SECRET="$(cat ~/.config/fault-proxy/control-secret)" example-flow.yaml
+appId: com.example.app
+---
+- runScript:
+    file: fault-proxy.js
+    env:
+      ACTION: arm
+      RULE: '{"match":{"method":"GET","path":"/v1/status"},"respond":{"status":503},"limits":{"times":1}}'
+- launchApp:
+    clearState: true
+- runScript:
+    file: fault-proxy.js
+    env:
+      ACTION: wait
+      MATCH: '{"path":"/v1/status"}'
+- assertVisible: "Try again"
+- tapOn: "Try again"
+- assertNotVisible: "Try again"
+- runScript:
+    file: fault-proxy.js
+    env:
+      ACTION: disarm-all

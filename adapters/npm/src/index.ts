@@ -1,0 +1,195 @@
+// fault-proxy client for TypeScript/JavaScript tests: sessions, rules, waits and verdicts over the control API.
+// Zero dependencies (global fetch). Erasable TypeScript only, so Node runs it as-is.
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+/** A rule as in docs/spec/01-rules.md; passed through to the daemon, which validates it. */
+export type Rule = Record<string, unknown>;
+export type Match = Record<string, unknown>;
+
+export interface ConnectOptions {
+  /** Control API address, default $FAULT_PROXY_CONTROL or 127.0.0.1:8790. */
+  control?: string;
+  /** Bearer secret, default $FAULT_PROXY_SECRET or the control-secret file. */
+  secret?: string;
+}
+
+export interface SessionOptions {
+  /** A proxy port of its own (0 = any free port): isolates a device or browser context behind a shared address. */
+  port?: number;
+  wireguardPeer?: string;
+  source?: string;
+  /** Rules document (YAML or JSON text) to start with. */
+  document?: string;
+  seed?: number;
+}
+
+export class FaultProxyError extends Error {
+  readonly status: number;
+  readonly body: unknown;
+  constructor(status: number, body: unknown, what: string) {
+    const detail = typeof body === "object" && body && "detail" in body ? (body as { detail: unknown }).detail : body;
+    super(`fault-proxy ${what}: ${status} ${typeof detail === "string" ? detail : JSON.stringify(detail)}`);
+    this.status = status;
+    this.body = body;
+  }
+}
+
+function configDir(): string {
+  return process.env.FAULT_PROXY_HOME ?? join(homedir(), ".config", "fault-proxy");
+}
+
+export class FaultProxy {
+  readonly base: string;
+  readonly #secret: string;
+
+  private constructor(base: string, secret: string) {
+    this.base = base;
+    this.#secret = secret;
+  }
+
+  /** Connect to a running daemon (`fault-proxy serve`) and check it answers. */
+  static async connect(options: ConnectOptions = {}): Promise<FaultProxy> {
+    const control = options.control ?? process.env.FAULT_PROXY_CONTROL ?? "127.0.0.1:8790";
+    const secret = options.secret ?? process.env.FAULT_PROXY_SECRET ?? readFileSync(join(configDir(), "control-secret"), "utf8").trim();
+    const fp = new FaultProxy(`http://${control}`, secret);
+    await fp.health();
+    return fp;
+  }
+
+  /** @internal */
+  async call<T = any>(method: string, path: string, body?: unknown, what = `${method} ${path}`): Promise<T> {
+    const res = await fetch(this.base + path, {
+      method,
+      headers: { Authorization: `Bearer ${this.#secret}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+      body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
+    });
+    const text = await res.text();
+    const parsed = text ? JSON.parse(text) : undefined;
+    if (!res.ok) throw new FaultProxyError(res.status, parsed, what);
+    return parsed as T;
+  }
+
+  health(): Promise<{ version: string; proxy: string; ca_sha256: string; sessions: string[] }> {
+    return this.call("GET", "/v1/health");
+  }
+
+  /** Create a session. With `port`, point the device or browser context at `session.proxy`. */
+  async createSession(name: string, options: SessionOptions = {}): Promise<Session> {
+    const created = await this.call<{ name: string; port: number | null }>(
+      "POST",
+      "/v1/sessions",
+      {
+        name,
+        client: { port: options.port, wireguard_peer: options.wireguardPeer, source: options.source },
+        seed: options.seed,
+        document: options.document,
+      },
+      `create session ${name}`,
+    );
+    return new Session(this, name, created.port ?? undefined);
+  }
+
+  /** An existing session (`default`, or one a runner created for this lane). */
+  async session(name: string): Promise<Session> {
+    await this.call("GET", `/v1/sessions/${encodeURIComponent(name)}`, undefined, `session ${name}`);
+    return new Session(this, name, undefined);
+  }
+}
+
+export class Session {
+  readonly name: string;
+  /** This session's own proxy port, when it has one. */
+  readonly port: number | undefined;
+  readonly #fp: FaultProxy;
+
+  /** @internal */
+  constructor(fp: FaultProxy, name: string, port: number | undefined) {
+    this.#fp = fp;
+    this.name = name;
+    this.port = port;
+  }
+
+  /** `http://127.0.0.1:<port>` for a browser context or emulator, when the session has its own port. */
+  get proxy(): string | undefined {
+    return this.port === undefined ? undefined : `http://127.0.0.1:${this.port}`;
+  }
+
+  #path(rest = ""): string {
+    return `/v1/sessions/${encodeURIComponent(this.name)}${rest}`;
+  }
+
+  /** Arm one rule (first by default); returns its id, to disarm. */
+  async arm(rule: Rule, position: "first" | "last" = "first"): Promise<string> {
+    const q = position === "last" ? "?position=last" : "";
+    return (await this.#fp.call<{ id: string }>("POST", this.#path(`/rules${q}`), rule, "arm")).id;
+  }
+
+  /** Arm a whole rules document (YAML or JSON text): its rules and expectations. */
+  async armDocument(document: string): Promise<string[]> {
+    return (await this.#fp.call<{ armed: string[] }>("POST", this.#path("/scenarios"), document, "arm document")).armed;
+  }
+
+  async disarm(id: string): Promise<void> {
+    await this.#fp.call("DELETE", this.#path(`/rules/${encodeURIComponent(id)}`));
+  }
+
+  async disarmAll(): Promise<void> {
+    await this.#fp.call("DELETE", this.#path("/rules"));
+  }
+
+  /** Block until `count` requests match (throws on timeout). Use it to sync with the app before checking the UI. */
+  async wait(match: Match, options: { count?: number; timeoutMs?: number } = {}): Promise<number> {
+    const body = { match, count: options.count ?? 1, timeout_ms: options.timeoutMs ?? 30_000 };
+    return (await this.#fp.call<{ matched: number }>("POST", this.#path("/wait"), body, "wait")).matched;
+  }
+
+  async expect(expectations: Record<string, unknown>[]): Promise<void> {
+    await this.#fp.call("POST", this.#path("/expect"), expectations, "expect");
+  }
+
+  verify(): Promise<{ passed: boolean; expectations: unknown[] }> {
+    return this.#fp.call("POST", this.#path("/verify"), undefined, "verify");
+  }
+
+  summary(): Promise<{ flows: { by_outcome: Record<string, number>; by_rule: Record<string, number>; total: number }; rules: unknown[] }> {
+    return this.#fp.call("GET", this.#path("/summary"));
+  }
+
+  async flows(filter: { limit?: number; host?: string; outcome?: string } = {}): Promise<Record<string, unknown>[]> {
+    const q = new URLSearchParams(Object.entries(filter).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v)]));
+    return (await this.#fp.call<{ flows: Record<string, unknown>[] }>("GET", this.#path(`/flows?${q}`))).flows;
+  }
+
+  async reset(): Promise<void> {
+    await this.#fp.call("POST", this.#path("/reset"));
+  }
+
+  /** End the session; returns its final summary and expectation results. Its port closes. */
+  end(): Promise<{ flows: unknown; rules: unknown[]; expectations: { passed: boolean }[] }> {
+    return this.#fp.call("DELETE", this.#path());
+  }
+}
+
+/**
+ * Fixtures for Playwright-style runners (`test.extend(faultProxyFixtures)`): `faultSession` is the lane's session
+ * when the runner set FAULT_PROXY_SESSION, otherwise a fresh per-test session on its own port, ended after the test.
+ * Point the browser context at `faultSession.proxy` (Playwright `use: { proxy: { server } }`).
+ */
+export const faultProxyFixtures = {
+  faultSession: async ({}: object, use: (s: Session) => Promise<void>, testInfo: { testId: string }) => {
+    const fp = await FaultProxy.connect();
+    const lane = process.env.FAULT_PROXY_SESSION;
+    if (lane) {
+      await use(await fp.session(lane));
+      return;
+    }
+    const session = await fp.createSession(`test-${testInfo.testId}`.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 60), { port: 0 });
+    try {
+      await use(session);
+    } finally {
+      await session.end();
+    }
+  },
+};

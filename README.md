@@ -5,7 +5,7 @@ simulator or browser at it, then tell it — from a test, a Maestro flow, the co
 which requests should fail, slow down, hang, reset or come back with a fixture.
 
 > **Status: early.** Explicit-proxy and WireGuard modes, TLS interception, the rule engine, the control API, the
-> CLI, the MCP server, sessions per device and `doctor` work. Next: the npm/Maestro adapters, agent skills.
+> CLI, the MCP server, sessions per device, `doctor` and the npm/Maestro adapters work. Next: agent skills.
 > The spec lives in [`docs/spec/`](docs/spec/).
 
 ## Quick start
@@ -44,6 +44,22 @@ Each session has its own rules, counters, expectations and flows. Traffic nobody
 Devices behind one address (emulators on one Mac, a cloud farm's tunnel) each get a port: point the emulator at it
 (`emulator -http-proxy http://127.0.0.1:8901`, or `adb shell settings put global http_proxy 10.0.2.2:8901`).
 Browsers sharing one proxy pick a session per request with an `X-Fault-Session: NAME` header (never forwarded).
+
+### From tests (npm, Maestro)
+
+[`adapters/npm`](adapters/npm/) is a zero-dependency TypeScript client and a Playwright-style fixture
+(`test.extend(faultProxyFixtures)`): `faultSession` is the lane's session when the runner set `FAULT_PROXY_SESSION`,
+otherwise a per-test session on its own port (point the browser context's proxy at `faultSession.proxy`). Not on npm
+yet.
+
+```ts
+const s = await (await FaultProxy.connect()).createSession("bills-error", { port: 0 });
+await s.arm({ match: { path: "/v2/bills" }, respond: { status: 503 }, limits: { times: 1 } });
+await s.wait({ path: "/v2/bills" });
+```
+
+[`adapters/maestro/fault-proxy.js`](adapters/maestro/fault-proxy.js) is one `runScript` file for flows
+(`ACTION: arm | wait | verify | disarm-all`); see [`example-flow.yaml`](adapters/maestro/example-flow.yaml).
 
 ### For AI agents (MCP)
 

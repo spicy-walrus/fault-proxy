@@ -1,0 +1,14 @@
+{
+  "name": "@spicy-walrus/fault-proxy",
+  "version": "0.1.0",
+  "description": "Client and test fixture for fault-proxy: make chosen HTTPS requests fail, per device or test",
+  "license": "MIT OR Apache-2.0",
+  "repository": { "type": "git", "url": "git+https://github.com/spicy-walrus/zesty-fault-proxy.git", "directory": "adapters/npm" },
+  "type": "module",
+  "private": true,
+  "exports": { ".": "./src/index.ts" },
+  "engines": { "node": ">=23.6" },
+  "scripts": {
+    "test": "node --test test/"
+  }
+}

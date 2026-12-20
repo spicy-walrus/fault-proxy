@@ -1,0 +1,92 @@
+// End to end against the real daemon: build it first (`cargo build`), or set FAULT_PROXY_BIN.
+import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { connect as netConnect } from "node:net";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { after, before, test } from "node:test";
+import { connect as tlsConnect } from "node:tls";
+import { FaultProxy, FaultProxyError, faultProxyFixtures, type Session } from "../src/index.ts";
+
+const BIN = process.env.FAULT_PROXY_BIN ?? resolve(import.meta.dirname, "../../../target/debug/fault-proxy");
+const HOME = mkdtempSync(join(tmpdir(), "fp-npm-"));
+let daemon: ChildProcess;
+let control = "";
+
+before(async () => {
+  daemon = spawn(BIN, ["serve", "--port", "0", "--control-port", "0"], { env: { ...process.env, FAULT_PROXY_HOME: HOME } });
+  control = await new Promise<string>((ok, fail) => {
+    let out = "";
+    daemon.stdout!.on("data", (b: Buffer) => {
+      out += b;
+      const m = out.match(/control\s+(\S+)/);
+      if (m) ok(m[1]);
+    });
+    daemon.on("exit", (code) => fail(new Error(`daemon exited ${code}: ${out}`)));
+  });
+  process.env.FAULT_PROXY_HOME = HOME;
+  process.env.FAULT_PROXY_CONTROL = control;
+});
+
+after(() => {
+  daemon.kill();
+});
+
+/** GET https://<host><path> through an HTTP CONNECT proxy, trusting the daemon's CA. Returns the status line. */
+function getVia(proxyPort: number, host: string, path: string): Promise<string> {
+  return new Promise((ok, fail) => {
+    const sock = netConnect(proxyPort, "127.0.0.1", () => sock.write(`CONNECT ${host}:443 HTTP/1.1\r\nHost: ${host}:443\r\n\r\n`));
+    sock.once("data", (reply) => {
+      if (!reply.toString().startsWith("HTTP/1.1 200")) return fail(new Error(`CONNECT: ${reply}`));
+      const tls = tlsConnect({ socket: sock, servername: host, ca: readFileSync(join(HOME, "ca.pem"), "utf8"), ALPNProtocols: ["http/1.1"] }, () =>
+        tls.write(`GET ${path} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`),
+      );
+      let text = "";
+      tls.on("data", (b) => (text += b));
+      tls.on("end", () => ok(text.split("\r\n")[0]));
+      tls.on("error", fail);
+    });
+    sock.on("error", fail);
+  });
+}
+
+const DOC = "version: 1\ntargets: [api.example.test]\nrules:\n  - id: down\n    match: { path: /v1/status }\n    respond: { status: 503 }\n    limits: { times: 1 }\n";
+
+test("a session on its own port answers from its rules, counts, and closes its port when it ends", async () => {
+  const fp = await FaultProxy.connect();
+  const s = await fp.createSession("npm-a", { port: 0, document: DOC });
+  assert.match(s.proxy ?? "", /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.equal(await getVia(s.port!, "api.example.test", "/v1/status"), "HTTP/1.1 503 Service Unavailable");
+  assert.equal(await s.wait({ path: "/v1/status" }, { timeoutMs: 2_000 }), 1);
+  assert.equal((await s.summary()).flows.by_rule.down, 1);
+
+  const id = await s.arm({ match: { path: "/v1/other" }, respond: { status: 418 } });
+  assert.equal(await getVia(s.port!, "api.example.test", "/v1/other"), "HTTP/1.1 418 I'm a teapot");
+  await s.disarm(id);
+
+  await s.end();
+  await assert.rejects(getVia(s.port!, "api.example.test", "/v1/status"), "the session's port closes with it");
+});
+
+test("errors carry the daemon's status and reason", async () => {
+  const fp = await FaultProxy.connect();
+  await assert.rejects(fp.session("missing"), (e: unknown) => e instanceof FaultProxyError && e.status === 404);
+  const s = await fp.session("default");
+  await assert.rejects(s.arm({ match: { path: "/a/**/b" }, respond: { status: 503 } }), (e: unknown) => e instanceof FaultProxyError && e.status === 422);
+  await assert.rejects(s.wait({ path: "/never" }, { timeoutMs: 100 }), (e: unknown) => e instanceof FaultProxyError && e.status === 408);
+});
+
+test("the fixture uses the lane's session when the runner set one, otherwise a per-test session it ends", async () => {
+  let seen: Session | undefined;
+  process.env.FAULT_PROXY_SESSION = "default";
+  await faultProxyFixtures.faultSession({}, async (s) => void (seen = s), { testId: "t-1" });
+  assert.equal(seen?.name, "default");
+  delete process.env.FAULT_PROXY_SESSION;
+
+  await faultProxyFixtures.faultSession({}, async (s) => void (seen = s), { testId: "t/2" });
+  assert.equal(seen?.name, "test-t-2");
+  assert.ok(seen?.port, "a per-test session gets its own port");
+  const names = (await (await FaultProxy.connect()).health()).sessions;
+  assert.ok(!names.includes("test-t-2"), "ended after the test");
+});

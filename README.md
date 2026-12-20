@@ -10,6 +10,9 @@ should fail, slow down, hang, reset or come back with a fixture. The binary is `
 
 ## Install
 
+Download a binary for macOS (Apple silicon) or Linux (x86_64) from
+[Releases](https://github.com/spicy-walrus/zesty-fault-proxy/releases) (each with a `.sha256`), or build it:
+
 ```sh
 cargo install --git https://github.com/spicy-walrus/zesty-fault-proxy fault-proxy   # needs cmake (aws-lc)
 ```

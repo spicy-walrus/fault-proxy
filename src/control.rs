@@ -1,5 +1,5 @@
 //! The control API (docs/spec/02-control-api.md): JSON over HTTP on loopback, bearer secret from a 0600 file.
-//! This version has one session, `default`.
+//! Every route but health, CA and lint acts on one session: `/v1/sessions/{name}/…`.
 
 use std::convert::Infallible;
 use std::io::Read as _;
@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use base64::Engine as _;
 use rama::Service as _;
 use rama::http::body::util::BodyExt as _;
 use rama::http::server::HttpServer;
@@ -153,7 +154,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 json!({"version": env!("CARGO_PKG_VERSION"), "proxy": c.proxy_addr.to_string(), "ca_sha256": fingerprint(shared.ca.cert_der()), "sessions": names}),
             )
         }
-        (&Method::GET, ["v1", "ca"]) => reply(StatusCode::OK, json!({"sha256": fingerprint(shared.ca.cert_der()), "der_base64": base64_encode(shared.ca.cert_der())})),
+        (&Method::GET, ["v1", "ca"]) => reply(StatusCode::OK, json!({"sha256": fingerprint(shared.ca.cert_der()), "der_base64": base64::engine::general_purpose::STANDARD.encode(shared.ca.cert_der())})),
         (&Method::POST, ["v1", "lint"]) => match parse_doc(&body) {
             Ok(doc) => reply(StatusCode::OK, json!({"valid": true, "rules": doc.rules.len()})),
             Err(e) => reply(StatusCode::OK, json!({"valid": false, "problems": e.lines().collect::<Vec<_>>()})),
@@ -191,6 +192,7 @@ async fn route(req: Request, c: &Control) -> Response {
                     if let Some(keys) = req.redact {
                         c.redact = keys;
                     }
+                    c.redact.extend(doc.redact.iter().cloned()); // the rules document's own `redact` keys
                     s.capture = Some(c);
                 }
                 if let Some(ttl) = req.ttl_secs {
@@ -243,20 +245,10 @@ async fn route(req: Request, c: &Control) -> Response {
         (&Method::POST, ["v1", "sessions", name, "scenarios"]) => match parse_doc(&body) {
             Ok(doc) => {
                 let mut g = sessions!();
-                let s = session!(g, name);
-                let mut ids = Vec::new();
-                for rule in doc.rules {
-                    match s.engine.arm(rule, false, now) {
-                        Ok(id) => ids.push(id),
-                        Err(err) => return problem(StatusCode::CONFLICT, err),
-                    }
+                match session!(g, name).engine.arm_all(doc.rules, doc.expect, now) {
+                    Ok(ids) => reply(StatusCode::CREATED, json!({"armed": ids})),
+                    Err(err) => problem(StatusCode::CONFLICT, err),
                 }
-                for exp in doc.expect {
-                    if let Err(err) = s.engine.expect(exp, now) {
-                        return problem(StatusCode::UNPROCESSABLE_ENTITY, err);
-                    }
-                }
-                reply(StatusCode::CREATED, json!({"armed": ids}))
             }
             Err(e) => problem(StatusCode::UNPROCESSABLE_ENTITY, e),
         },
@@ -267,12 +259,10 @@ async fn route(req: Request, c: &Control) -> Response {
             };
             let mut g = sessions!();
             let s = session!(g, name);
-            for exp in list {
-                if let Err(err) = s.engine.expect(exp, now) {
-                    return problem(StatusCode::UNPROCESSABLE_ENTITY, err);
-                }
+            match s.engine.arm_all(Vec::new(), list, now) {
+                Ok(_) => reply(StatusCode::OK, json!({"expectations": s.engine.verify()})),
+                Err(err) => problem(StatusCode::UNPROCESSABLE_ENTITY, err),
             }
-            reply(StatusCode::OK, json!({"expectations": s.engine.verify()}))
         }
         (&Method::POST, ["v1", "sessions", name, "verify"]) => {
             let mut g = sessions!();
@@ -325,8 +315,16 @@ async fn route(req: Request, c: &Control) -> Response {
                 Err(e) => return problem(StatusCode::BAD_REQUEST, format!("expected {{match, count?, timeout_ms?}}: {e}")),
             };
             let deadline = now + Duration::from_millis(w.timeout_ms.min(120_000));
-            let since = query_param(&query, "since").and_then(|v| v.parse::<u64>().ok()).map(Duration::from_millis);
-            let since = since.map_or(Instant::now() - Duration::from_secs(24 * 3600), |d| now - d);
+            // Count from the last arm (or reset) unless `?since=<ms>` reaches back: a request the app made before the
+            // test armed its fault must not end the wait.
+            let back = query_param(&query, "since").and_then(|v| v.parse::<u64>().ok()).and_then(|ms| now.checked_sub(Duration::from_millis(ms)));
+            let since = match back {
+                Some(t) => t,
+                None => {
+                    let mut g = sessions!();
+                    session!(g, name).engine.last_armed
+                }
+            };
             loop {
                 let seen = {
                     let mut g = sessions!();
@@ -374,20 +372,4 @@ fn query_param(query: &str, name: &str) -> Option<String> {
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
-fn base64_encode(bytes: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let n = (u32::from(chunk[0]) << 16) | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8) | u32::from(*chunk.get(2).unwrap_or(&0));
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(T[(n >> (18 - 6 * i)) as usize & 63] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
 }

@@ -44,7 +44,7 @@ forwards the request unchanged.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/sessions/{id}/flows` | Paged list; filters `host, path, method, status, outcome, rule, since` |
+| GET | `/v1/sessions/{id}/flows` | Newest first. Built: `limit` (default 100, max 1000), `host`, `outcome`. Planned: `path, method, status, rule, since` |
 | GET | `/v1/sessions/{id}/flows/{flow}/body` | The captured, redacted JSON body of a forwarded flow (sessions created with `capture_bodies: true`, optional `redact` key list) |
 | GET | `/v1/sessions/{id}/har` | HAR 1.2 export (redacted) |
 | GET | `/v1/sessions/{id}/summary` | Counts per rule and outcome, expectation results |
@@ -54,11 +54,12 @@ forwards the request unchanged.
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/v1/sessions/{id}/wait` | Block until a match happens: `{match, count?: 1, timeout_ms}` → the flows, or 408 |
+| POST | `/v1/sessions/{id}/wait` | Block until `count` requests match: `{match, count?: 1, timeout_ms?: 5000}` (max 120000) → `{matched}`, or 408. Counts requests since the session's last arm or reset; `?since=<ms>` reaches that far back instead |
 | POST | `/v1/sessions/{id}/expect` | Add expectations |
 | POST | `/v1/sessions/{id}/verify` | Check expectations now → pass/fail with counts |
 
-`wait` is how a test synchronises with the app ("wait until the app has called /bills, then check the UI").
+`wait` is how a test synchronises with the app ("wait until the app has called /bills, then check the UI"). A call the app
+made before the test armed its fault doesn't count, so arm first, then drive the app, then wait.
 
 ## Recording
 

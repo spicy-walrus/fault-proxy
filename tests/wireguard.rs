@@ -161,6 +161,29 @@ fn two_phones_are_told_apart_and_cannot_spoof_each_other() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+#[test]
+fn a_forged_packet_does_not_move_a_peer() {
+    let dir = temp_config("forged");
+    let a = wireguard::add_peer(&dir, "iphone").unwrap();
+    let server = wireguard::server_secret(&dir).unwrap();
+    let server_public = PublicKey::from(&server);
+    let core = WgCore::new(server, std::slice::from_ref(&a)).unwrap();
+    let phone: SocketAddr = "192.0.2.10:4000".parse().unwrap();
+    connect(&core, &a, server_public, phone, &udp_packet(a.address, SERVER_IP, 53, &dns_query("one.example")));
+
+    // A data packet naming the iphone's session index, but not encrypted with its keys, from somewhere else.
+    let attacker: SocketAddr = "192.0.2.66:5000".parse().unwrap();
+    for low in 0..=255u32 {
+        let mut forged = vec![4u8, 0, 0, 0];
+        forged.extend(((1u32 << 8) | low).to_le_bytes());
+        forged.extend([0u8; 8 + 32]);
+        assert!(core.receive(attacker, &forged).packets.is_empty());
+    }
+    let (to, _) = core.send(&udp_packet(SERVER_IP, a.address, 40000, b"hi")).unwrap();
+    assert_eq!(to, phone, "replies still go to the phone");
+    std::fs::remove_dir_all(dir).ok();
+}
+
 #[tokio::test]
 async fn full_stack_answers_resolver_discovery_over_real_udp() {
     let dir = temp_config("stack");

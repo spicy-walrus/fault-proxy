@@ -235,6 +235,15 @@ fn print(v: &Value) {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    // Every session name the CLI sends ends up in a URL: refuse anything the daemon wouldn't accept, up front.
+    let named = match &cli.command {
+        Command::Session { action: SessionAction::New { name, .. } | SessionAction::End { name } } => Some(name.as_str()),
+        Command::Device { action: DeviceAction::Attach { session, .. } } => session.as_deref(),
+        _ => None,
+    };
+    for name in std::iter::once(cli.session.as_str()).chain(named) {
+        fault_proxy::sessions::check_name(name).map_err(anyhow::Error::msg)?;
+    }
     let dir = client::config_dir();
     let session = format!("/v1/sessions/{}", cli.session);
     match cli.command {
@@ -303,14 +312,15 @@ async fn main() -> Result<()> {
             std::fs::write(&out, serde_json::to_string_pretty(&cap["body"])? + "\n").with_context(|| format!("write {}", out.display()))?;
             let redacted: Vec<&str> = cap["redacted"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect();
             println!(
-                "# {} written{}\n- id: fixture-{id}\n  match: {{ host: {}, method: {}, path: \"{}\" }}\n  respond: {{ status: {}, body_file: {} }}",
+                "# {} written{}\n- id: fixture-{id}\n  match: {{ host: {}, method: {}, path: {} }}\n  respond: {{ status: {}, body_file: {} }}",
                 out.display(),
                 if redacted.is_empty() { String::new() } else { format!("; redacted: {}", redacted.join(", ")) },
-                cap["host"].as_str().unwrap_or_default(),
-                cap["method"].as_str().unwrap_or_default(),
-                cap["path"].as_str().unwrap_or_default(),
+                // JSON strings are valid YAML, quoted and escaped whatever the path holds.
+                cap["host"],
+                cap["method"],
+                cap["path"],
                 cap["status"],
-                out.display()
+                Value::String(out.display().to_string())
             );
             Ok(())
         }

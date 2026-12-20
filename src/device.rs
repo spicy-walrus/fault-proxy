@@ -30,6 +30,15 @@ pub fn journal(dir: &Path) -> Vec<Entry> {
     std::fs::read_to_string(journal_path(dir)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
+/// Hold the journal's lock while `f` reads and rewrites it: two lanes attaching at once must not lose an entry
+/// (an emulator left on a proxy that `restore` doesn't know about). Released when the file closes.
+fn locked<T>(dir: &Path, f: impl FnOnce() -> T) -> Result<T> {
+    std::fs::create_dir_all(dir)?;
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("device-journal.lock"))?;
+    lock.lock().context("lock the device journal")?;
+    Ok(f())
+}
+
 fn save(dir: &Path, entries: &[Entry]) -> Result<()> {
     let path = journal_path(dir);
     if entries.is_empty() {
@@ -58,6 +67,10 @@ pub fn proxy_for(serial: &str, port: u16) -> String {
 
 /// Point a device at `port`. Journals first, so a failure halfway can still be restored.
 pub fn attach(dir: &Path, serial: &str, port: u16, ca_pem: Option<&str>) -> Result<Entry> {
+    locked(dir, || attach_locked(dir, serial, port, ca_pem))?
+}
+
+fn attach_locked(dir: &Path, serial: &str, port: u16, ca_pem: Option<&str>) -> Result<Entry> {
     let mut entries = journal(dir);
     if entries.iter().any(|e| e.serial == serial) {
         bail!("{serial} is already attached; detach it first");
@@ -89,6 +102,10 @@ pub fn attach(dir: &Path, serial: &str, port: u16, ca_pem: Option<&str>) -> Resu
 
 /// Undo one device's changes and drop its journal entry.
 pub fn detach(dir: &Path, serial: &str) -> Result<Entry> {
+    locked(dir, || detach_locked(dir, serial))?
+}
+
+fn detach_locked(dir: &Path, serial: &str) -> Result<Entry> {
     let mut entries = journal(dir);
     let i = entries.iter().position(|e| e.serial == serial).ok_or_else(|| anyhow!("{serial} has no journaled changes"))?;
     let entry = entries[i].clone();
@@ -125,6 +142,10 @@ fn flush(serial: &str) {
 
 /// Undo every journaled change. Devices that aren't connected stay in the journal.
 pub fn restore(dir: &Path) -> Vec<(String, Result<()>)> {
+    locked(dir, || restore_locked(dir)).unwrap_or_else(|e| vec![("journal".into(), Err(e))])
+}
+
+fn restore_locked(dir: &Path) -> Vec<(String, Result<()>)> {
     let mut left = Vec::new();
     let mut report = Vec::new();
     for e in journal(dir) {
@@ -220,6 +241,23 @@ mod tests {
         assert!(ca_on_phone.contains("only works on emulators"), "{ca_on_phone}");
         assert!(unknown.contains("has no journaled changes"), "{unknown}");
         assert!(!phone.contains("only works on emulators"), "{phone}");
+    }
+
+    #[test]
+    fn a_second_journal_writer_waits_for_the_first() {
+        let dir = std::env::temp_dir().join(format!("fp-lock-{}", std::process::id()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        locked(&dir, || {
+            let d = dir.clone();
+            std::thread::spawn(move || {
+                locked(&d, || ()).unwrap();
+                tx.send(()).unwrap();
+            });
+            assert!(rx.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "it waits while the first holds the lock");
+        })
+        .unwrap();
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok(), "then it gets its turn");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

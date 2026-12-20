@@ -2,6 +2,18 @@
 
 What has been checked on real hardware, beyond the automated tests. Device and app names are generic on purpose.
 
+## 20 Dec 2026 — audit fixes on an Android emulator
+
+An Android 15 emulator and its browser, `session new emu --port 0`, `device attach … --session emu --ca`:
+- a page loaded before the test armed anything; after arming a `respond: 503` rule on that path, `wait --path`
+  timed out (408) instead of counting the earlier load, then returned `matched: 1` when the page was loaded again,
+  which showed the rule's body;
+- a `forward: { delay_ms }` rule on a host whose backend refused connections: the browser showed fault-proxy's 502
+  body (it used to get an empty response), the flow was `upstream-error` with the rule's id, and the log line named
+  the method and host only;
+- `--session a/rules` was refused before any request; `device detach` put the proxy back to `:0`, removed our CA
+  from the user store and emptied the journal.
+
 ## 20 Dec 2026 — product binary, WireGuard mode (milestone 3, `0ed07ca`)
 
 Setup: `fault-proxy wg peer add` for each phone (one key and tunnel address per device), `fault-proxy serve

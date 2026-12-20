@@ -78,9 +78,7 @@ impl Sessions {
     }
 
     pub fn create(&mut self, name: &str, client: ClientMatch, doc: &Document, seed: Option<u64>, now: Instant) -> Result<(), String> {
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-            return Err("session names use letters, digits, - and _".into());
-        }
+        check_name(name)?;
         if self.map.contains_key(name) {
             return Err(format!("session {name} already exists"));
         }
@@ -166,6 +164,14 @@ impl Sessions {
     }
 }
 
+/// Session names go into URLs (`/v1/sessions/NAME/…`), so they are letters, digits, - and _ only.
+pub fn check_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err(format!("session names use letters, digits, - and _: {name:?}"));
+    }
+    Ok(())
+}
+
 fn claims_same(a: &ClientMatch, b: &ClientMatch) -> bool {
     (a.wireguard_peer.is_some() && a.wireguard_peer == b.wireguard_peer)
         || (a.source.is_some() && a.source == b.source)
@@ -211,6 +217,10 @@ mod tests {
         assert!(s.create("b", peer, &doc(), None, now).unwrap_err().contains("already claims"));
         assert!(s.create("a", ClientMatch::default(), &doc(), None, now).unwrap_err().contains("exists"));
         assert!(s.create("bad name", ClientMatch::default(), &doc(), None, now).is_err());
+        for bad in ["a/rules", "x\r\nHost: y", "", "a?b"] {
+            assert!(check_name(bad).is_err(), "{bad:?}");
+        }
+        assert!(check_name("emu-a_2").is_ok());
         assert!(s.end(DEFAULT).is_err());
         s.end("a").unwrap();
         assert_eq!(s.list().len(), 1);

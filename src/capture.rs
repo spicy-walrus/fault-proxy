@@ -60,6 +60,15 @@ impl Captures {
     }
 }
 
+/// Buffer this response to capture it? Only what may be JSON (or says nothing about its type) and can fit; anything
+/// else streams through untouched (a large download must not sit in memory or lose its streaming). Chunked bodies
+/// have no length and are buffered.
+pub fn worth_buffering(headers: &rama::http::HeaderMap) -> bool {
+    let json = headers.get(rama::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_none_or(|t| t.to_ascii_lowercase().contains("json"));
+    let length = headers.get(rama::http::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
+    json && length.is_none_or(|n| n <= MAX_BODY_BYTES)
+}
+
 /// Parse and redact a JSON body. None if it isn't JSON (only JSON is captured: free text can't be redacted safely).
 pub fn redact_json(bytes: &[u8], keys: &[String]) -> Option<(Value, Vec<String>)> {
     let mut v: Value = serde_json::from_slice(bytes).ok()?;
@@ -103,6 +112,23 @@ mod tests {
         assert_eq!(v["accounts"][0]["balance"], 12.5, "ordinary values stay");
         assert_eq!(hit, vec!["Email", "accessToken", "mobilePhone"]);
         assert!(redact_json(b"plain text with an email a@b.c", &default_redact()).is_none());
+    }
+
+    #[test]
+    fn only_json_that_can_fit_is_buffered() {
+        let h = |pairs: &[(&'static str, &str)]| {
+            let mut m = rama::http::HeaderMap::new();
+            for (k, v) in pairs {
+                m.insert(*k, v.parse().unwrap());
+            }
+            m
+        };
+        assert!(worth_buffering(&h(&[("content-type", "application/json; charset=utf-8")])), "chunked JSON");
+        assert!(worth_buffering(&h(&[("content-type", "application/vnd.api+JSON"), ("content-length", "262144")])));
+        assert!(!worth_buffering(&h(&[("content-type", "application/json"), ("content-length", "262145")])), "too big to keep");
+        assert!(!worth_buffering(&h(&[("content-type", "video/mp4")])));
+        assert!(worth_buffering(&h(&[])), "no type, no length: try it");
+        assert!(!worth_buffering(&h(&[("content-length", "300000000")])));
     }
 
     #[test]

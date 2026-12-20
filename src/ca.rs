@@ -17,7 +17,15 @@ use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose
 pub struct Ca {
     issuer: Issuer<'static, KeyPair>,
     der: CertificateDer<'static>,
-    cache: Mutex<HashMap<String, Arc<CertifiedKey>>>,
+    /// Leaves by host, with when they were issued.
+    cache: Mutex<HashMap<String, (std::time::SystemTime, Arc<CertifiedKey>)>>,
+}
+
+/// Leaves live 30 days; a daemon that runs longer issues a new one well before the old one expires.
+const LEAF_REFRESH: std::time::Duration = std::time::Duration::from_secs(20 * 24 * 3600);
+
+fn fresh(issued: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    now.duration_since(issued).is_ok_and(|age| age < LEAF_REFRESH)
 }
 
 impl fmt::Debug for Ca {
@@ -88,7 +96,10 @@ impl Ca {
     /// A leaf certificate for `host`, signed by this CA. Cached per host.
     pub fn leaf(&self, host: &str) -> Result<Arc<CertifiedKey>> {
         let host = host.to_ascii_lowercase();
-        if let Some(hit) = self.cache.lock().map_err(|_| anyhow!("CA cache poisoned"))?.get(&host) {
+        let issued_at = std::time::SystemTime::now();
+        if let Some((issued, hit)) = self.cache.lock().map_err(|_| anyhow!("CA cache poisoned"))?.get(&host)
+            && fresh(*issued, issued_at)
+        {
             return Ok(hit.clone());
         }
         let key = KeyPair::generate()?; // ECDSA P-256
@@ -104,7 +115,7 @@ impl Ca {
             .load_private_key(PrivateKeyDer::Pkcs8(key.serialize_der().into()))
             .map_err(|e| anyhow!("load leaf key: {e}"))?;
         let leaf = Arc::new(CertifiedKey::new(vec![cert.der().clone(), self.der.clone()], signing_key));
-        self.cache.lock().map_err(|_| anyhow!("CA cache poisoned"))?.insert(host, leaf.clone());
+        self.cache.lock().map_err(|_| anyhow!("CA cache poisoned"))?.insert(host, (issued_at, leaf.clone()));
         Ok(leaf)
     }
 }
@@ -113,5 +124,19 @@ impl ResolvesServerCert for Ca {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let host = hello.server_name()?;
         self.leaf(host).map_err(|e| eprintln!("issue certificate for {host}: {e:#}")).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn leaves_are_reissued_before_they_expire() {
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        assert!(fresh(t0, t0 + Duration::from_secs(19 * 24 * 3600)));
+        assert!(!fresh(t0, t0 + LEAF_REFRESH), "20 days on: issue a new one (it would expire at 30)");
+        assert!(!fresh(t0, t0 - Duration::from_secs(1)), "a clock that went backwards: reissue");
     }
 }

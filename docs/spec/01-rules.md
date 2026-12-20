@@ -11,7 +11,7 @@ version: 1
 name: billing-errors            # scenario name, used to arm it as a whole
 targets: [api.example.com]      # hosts to decrypt; everything else is tunnelled unread
 allow_writes: []                # method + path patterns allowed to reach the real backend
-redact: [accountNumber, email]  # extra JSON keys / headers to drop from logs
+redact: [accountNumber, email]  # extra JSON keys to redact in captured bodies (sessions with capture_bodies)
 rules: [...]
 expect: [...]                   # optional expectations, checked at session end or on demand
 ```

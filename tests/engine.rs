@@ -196,6 +196,14 @@ fn mutation_survivors_engine_edges() {
     assert_ne!(a, b);
     e.disarm_all();
     assert!(e.rules().is_empty());
+    let c = e.arm(doc.rules[0].clone(), false, now).unwrap();
+    assert!(c != a && c != b, "ids aren't reused after a disarm: {a} {b} {c}");
+    let mut named = doc.rules[0].clone();
+    named.id = Some(format!("r{}", c[1..].parse::<u64>().unwrap() + 1)); // the id the next unnamed rule would get
+    let taken = e.arm(named, false, now).unwrap();
+    let d = e.arm(doc.rules[0].clone(), false, now).unwrap();
+    assert_ne!(d, taken, "an unnamed rule skips an id a user chose");
+    e.disarm_all();
     assert_eq!(e.decide(&get("/x"), now), Decision::Forward);
 
     // A window includes its last millisecond; so does an expectation's within_ms.
@@ -248,4 +256,13 @@ fn mutation_survivors_validation_and_counts() {
     assert!(!PathPattern::parse("/a/{x").unwrap().matches("/a/y"));
     assert!(PathPattern::parse("/a/{x}").unwrap().matches("/a/y"));
     assert!(!PathPattern::parse("/a/b/**").unwrap().matches("/a"), "a shorter path never matches");
+}
+
+#[test]
+fn the_requests_kept_for_expectations_are_capped() {
+    let (mut e, now) = engine("version: 1\ntargets: [api.example.com]\nexpect:\n  - { name: all, match: { path: /x }, count: { min: 0 } }\n");
+    for _ in 0..10_005 {
+        e.decide(&get("/x"), now);
+    }
+    assert_eq!(e.verify()[0].count, 10_000, "only the newest 10,000 requests are kept");
 }

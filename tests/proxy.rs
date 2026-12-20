@@ -95,8 +95,13 @@ async fn https(h: &Harness, root: &[u8], request: &str) -> Result<String, String
 }
 
 async fn https_via(h: &Harness, proxy: SocketAddr, root: &[u8], request: &str) -> Result<String, String> {
+    https_to(proxy, h.upstream_port, root, request).await
+}
+
+/// Like `https_via`, to any port on localhost (a closed one plays a backend that is down).
+async fn https_to(proxy: SocketAddr, port: u16, root: &[u8], request: &str) -> Result<String, String> {
     let mut sock = TcpStream::connect(proxy).await.unwrap();
-    sock.write_all(format!("CONNECT localhost:{0} HTTP/1.1\r\nHost: localhost:{0}\r\n\r\n", h.upstream_port).as_bytes()).await.unwrap();
+    sock.write_all(format!("CONNECT localhost:{port} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n").as_bytes()).await.unwrap();
     let mut reply = [0u8; 39];
     sock.read_exact(&mut reply).await.map_err(|e| format!("connect reply: {e}"))?;
     assert!(reply.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&reply));
@@ -315,6 +320,17 @@ async fn bad_rules_are_refused_with_the_reason() {
     assert!(body["detail"].as_str().unwrap().contains("** is only allowed at the end"), "{body}");
     let lint = h.control.ok("POST", "/v1/lint", Some("version: 1\nrules:\n  - match: { path: /x }\n    fail: { kind: truncate }\n")).await.unwrap();
     assert_eq!(lint["valid"], false);
+    // Whatever the daemon would refuse, lint refuses too.
+    for doc in [
+        "version: 1\nrules:\n  - match: { path_regex: \"(\" }\n    respond: { status: 503 }\n",
+        "version: 1\nrules:\n  - match: { path: /x, headers: { x-a: { regex: \"[\" } } }\n    respond: { status: 503 }\n",
+        "version: 1\nallow_writes:\n  - { method: POST, path: bills }\n",
+        "version: 1\nexpect:\n  - { name: e, match: { path_regex: \"(\" }, count: 1 }\n",
+    ] {
+        let lint = h.control.ok("POST", "/v1/lint", Some(doc)).await.unwrap();
+        assert_eq!(lint["valid"], false, "{doc}");
+        assert!(rules::parse(doc).is_err(), "{doc}");
+    }
     let (status, _) = h.control.call("GET", "/v1/sessions/other/rules", None).await.unwrap();
     assert_eq!(status, 404);
 }
@@ -444,7 +460,7 @@ async fn a_session_port_separates_clients_on_the_same_address_and_closes_when_it
 #[tokio::test]
 async fn captured_bodies_are_redacted_copies_and_only_when_asked() {
     let h = harness("version: 1\n", false).await;
-    let doc = "version: 1\ntargets: [localhost]\n";
+    let doc = "version: 1\ntargets: [localhost]\nredact: [method]\n"; // the document's keys are redacted too
     let body = serde_json::json!({"name": "cap", "client": {"port": 0}, "document": doc, "capture_bodies": true, "redact": ["items"]});
     let port = h.control.ok("POST", "/v1/sessions", Some(&body.to_string())).await.unwrap()["port"].as_u64().unwrap() as u16;
     let resp = https_via(&h, ([127, 0, 0, 1], port).into(), &h.proxy_ca, &get("/v2/bills")).await.unwrap();
@@ -456,8 +472,9 @@ async fn captured_bodies_are_redacted_copies_and_only_when_asked() {
     assert_eq!(cap["path"], "/v2/bills");
     assert_eq!(cap["status"], 200);
     assert_eq!(cap["body"]["items"], "[redacted]", "the stored copy is redacted: {cap}");
-    assert_eq!(cap["body"]["method"], "GET");
-    assert_eq!(cap["redacted"], serde_json::json!(["items"]));
+    assert_eq!(cap["body"]["method"], "[redacted]", "the rules document's redact list applies: {cap}");
+    assert_eq!(cap["body"]["path"], "/v2/bills", "other keys stay");
+    assert_eq!(cap["redacted"], serde_json::json!(["items", "method"]));
 
     // A session that didn't ask keeps nothing.
     let (status, _) = h.control.call("GET", &format!("/v1/sessions/default/flows/{id}/body"), None).await.unwrap();
@@ -472,4 +489,48 @@ async fn respond_can_wait_before_answering() {
     assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
     assert!(t.elapsed() >= Duration::from_millis(300), "answered after {:?}", t.elapsed());
     assert!(rules::parse("version: 1\nrules:\n  - id: x\n    match: { path: /x }\n    respond: { delay_ms: 600001 }\n").is_err(), "capped at 10 minutes");
+}
+
+#[tokio::test]
+async fn wait_counts_only_requests_since_the_last_arm() {
+    let h = harness(TARGET, false).await;
+    // The app's launch call, before the test arms anything.
+    assert!(https(&h, &h.proxy_ca, &get("/v1/bills")).await.unwrap().starts_with("HTTP/1.1 200"));
+    h.control.ok("POST", "/v1/sessions/default/rules", Some(r#"{"match":{"path":"/v1/bills"},"respond":{"status":503}}"#)).await.unwrap();
+    let wait = r#"{"match":{"path":"/v1/bills"},"timeout_ms":300}"#;
+    let (status, body) = h.control.call("POST", "/v1/sessions/default/wait", Some(wait)).await.unwrap();
+    assert_eq!(status, 408, "the call before the arm doesn't count: {body}");
+    assert!(https(&h, &h.proxy_ca, &get("/v1/bills")).await.unwrap().starts_with("HTTP/1.1 503"));
+    assert_eq!(h.control.ok("POST", "/v1/sessions/default/wait", Some(wait)).await.unwrap()["matched"], 1);
+    // ?since= still reaches further back.
+    let all = h.control.ok("POST", "/v1/sessions/default/wait?since=60000", Some(wait)).await.unwrap();
+    assert_eq!(all["matched"], 2);
+}
+
+#[tokio::test]
+async fn a_backend_that_is_down_under_a_rule_is_a_502_and_a_flow() {
+    let h = harness(
+        &format!("{TARGET}rules:\n  - id: slow\n    match: {{ path: /slow }}\n    forward: {{ delay_ms: 1 }}\n  - id: choke\n    match: {{ path: /choke }}\n    throttle: {{ latency_ms: 1 }}\n  - id: cut\n    match: {{ path: /cut }}\n    fail: {{ kind: truncate, after_bytes: 1 }}\n"),
+        false,
+    )
+    .await;
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port(); // dropped: nothing listens
+    for path in ["/slow", "/choke", "/cut"] {
+        let resp = https_to(h.proxy, closed, &h.proxy_ca, &get(path)).await;
+        assert!(resp.as_deref().is_ok_and(|r| r.starts_with("HTTP/1.1 502")), "{path}: {resp:?}");
+    }
+    let s = default_summary(&h);
+    assert_eq!(s.by_outcome.get("upstream-error"), Some(&3), "{s:?}");
+    assert_eq!(s.by_rule.len(), 3, "each flow names its rule: {s:?}");
+}
+
+#[tokio::test]
+async fn a_document_that_conflicts_arms_nothing() {
+    let h = harness(TARGET, false).await;
+    h.control.ok("POST", "/v1/sessions/default/rules", Some(r#"{"id":"a","match":{"path":"/a"},"respond":{"status":503}}"#)).await.unwrap();
+    let doc = "version: 1\nrules:\n  - id: b\n    match: { path: /b }\n    respond: { status: 500 }\n  - id: a\n    match: { path: /a }\n    respond: { status: 500 }\n";
+    let (status, body) = h.control.call("POST", "/v1/sessions/default/scenarios", Some(doc)).await.unwrap();
+    assert_eq!(status, 409, "{body}");
+    let rules = h.control.ok("GET", "/v1/sessions/default/rules", None).await.unwrap();
+    assert_eq!(rules["rules"].as_array().unwrap().len(), 1, "b was not armed: {rules}");
 }

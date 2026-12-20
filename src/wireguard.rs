@@ -29,7 +29,20 @@ use crate::sniff::{dns_nxdomain, dns_qname, tls_sni};
 /// The server's own address inside the tunnel: the phones' DNS server, and where they download the CA.
 pub const SERVER_IP: Ipv4Addr = Ipv4Addr::new(10, 66, 0, 1);
 const MTU: u16 = 1420;
-const DNS_UPSTREAM: &str = "1.1.1.1:53";
+
+thread_local! {
+    /// Decrypt/encrypt scratch space, reused for every datagram on this thread.
+    static SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0u8; 65_535]);
+}
+
+/// Where phones' DNS goes: this machine's own resolver (it may be the only one the network allows), else 1.1.1.1.
+pub fn dns_upstream(resolv_conf: &str) -> SocketAddr {
+    resolv_conf
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("nameserver"))
+        .find_map(|ip| ip.trim().parse::<std::net::IpAddr>().ok())
+        .map_or_else(|| SocketAddr::from(([1, 1, 1, 1], 53)), |ip| SocketAddr::new(ip, 53))
+}
 
 fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
@@ -190,28 +203,38 @@ impl WgCore {
         let mut out = Received::default();
         let Some(peer) = self.peer_for(datagram) else { return out };
         out.peer = Some(peer.name.clone());
-        let mut buf = vec![0u8; 65_535];
         let Ok(mut tunn) = peer.tunn.lock() else { return out };
-        let mut input: &[u8] = datagram;
-        loop {
-            match tunn.decapsulate(Some(from.ip()), input, &mut buf) {
-                TunnResult::WriteToNetwork(p) => {
-                    out.replies.push((from, p.to_vec()));
-                    input = &[]; // flush anything queued behind the handshake
-                }
-                TunnResult::WriteToTunnelV4(p, src) => {
-                    // Only accept packets from the peer's own tunnel address.
-                    if src == peer.address {
-                        out.packets.push(p.to_vec());
+        let mut authentic = false;
+        SCRATCH.with_borrow_mut(|buf| {
+            let mut input: &[u8] = datagram;
+            loop {
+                match tunn.decapsulate(Some(from.ip()), input, buf) {
+                    TunnResult::WriteToNetwork(p) => {
+                        authentic = true;
+                        out.replies.push((from, p.to_vec()));
+                        input = &[]; // flush anything queued behind the handshake
                     }
-                    break;
+                    TunnResult::WriteToTunnelV4(p, src) => {
+                        authentic = true;
+                        // Only accept packets from the peer's own tunnel address.
+                        if src == peer.address {
+                            out.packets.push(p.to_vec());
+                        }
+                        break;
+                    }
+                    TunnResult::Done => {
+                        authentic |= input == datagram; // a keepalive decrypted fine
+                        break;
+                    }
+                    _ => break,
                 }
-                _ => break,
             }
-        }
+        });
         drop(tunn);
-        if let Ok(mut ep) = peer.endpoint.lock() {
-            *ep = Some(from); // roaming: the peer's latest address wins
+        // Roaming: the peer's latest address wins, but only for a packet made with its keys. The session index in a
+        // data packet is guessable, so a forged one must not redirect the phone's replies.
+        if authentic && let Ok(mut ep) = peer.endpoint.lock() {
+            *ep = Some(from);
         }
         out
     }
@@ -236,15 +259,16 @@ impl WgCore {
     /// Keepalives and handshake retries, for every peer.
     pub fn tick(&self) -> Vec<(SocketAddr, Vec<u8>)> {
         let mut out = Vec::new();
-        let mut buf = vec![0u8; 65_535];
-        for p in &self.peers {
-            let Some(endpoint) = p.endpoint.lock().ok().and_then(|e| *e) else { continue };
-            if let Ok(mut t) = p.tunn.lock()
-                && let TunnResult::WriteToNetwork(d) = t.update_timers(&mut buf)
-            {
-                out.push((endpoint, d.to_vec()));
+        SCRATCH.with_borrow_mut(|buf| {
+            for p in &self.peers {
+                let Some(endpoint) = p.endpoint.lock().ok().and_then(|e| *e) else { continue };
+                if let Ok(mut t) = p.tunn.lock()
+                    && let TunnResult::WriteToNetwork(d) = t.update_timers(buf)
+                {
+                    out.push((endpoint, d.to_vec()));
+                }
             }
-        }
+        });
         out
     }
 }
@@ -291,6 +315,8 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
     let mut config = IpStackConfig::default();
     config.mtu(MTU).map_err(|e| anyhow!("{e}"))?;
     let mut stack = IpStack::new(config, TunnelDevice { inbound: in_rx, outbound: out_tx });
+    let resolver = dns_upstream(&std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default());
+    println!("  wireguard dns -> {resolver}");
 
     {
         let (core, socket) = (core.clone(), socket.clone());
@@ -341,15 +367,15 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
                 });
             }
             IpStackStream::Udp(udp) if udp.peer_addr().port() == 53 => {
-                tokio::spawn(dns(udp));
+                tokio::spawn(dns(udp, resolver));
             }
             _ => {} // other UDP (QUIC) and ICMP are dropped: apps fall back to TCP
         }
     }
 }
 
-async fn dns(mut udp: ipstack::IpStackUdpStream) {
-    let Ok(upstream) = UdpSocket::bind("0.0.0.0:0").await else { return };
+async fn dns(mut udp: ipstack::IpStackUdpStream, resolver: SocketAddr) {
+    let Ok(upstream) = UdpSocket::bind(if resolver.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await else { return };
     let mut buf = vec![0u8; 4096];
     while let Ok(Ok(n)) = timeout(Duration::from_secs(10), udp.read(&mut buf)).await {
         if n == 0 {
@@ -361,7 +387,7 @@ async fn dns(mut udp: ipstack::IpStackUdpStream) {
             dns_nxdomain(query)
         } else {
             let mut a = vec![0u8; 4096];
-            match upstream.send_to(query, DNS_UPSTREAM).await {
+            match upstream.send_to(query, resolver).await {
                 Ok(_) => match timeout(Duration::from_secs(3), upstream.recv(&mut a)).await {
                     Ok(Ok(m)) => Some(a[..m].to_vec()),
                     _ => None,
@@ -435,4 +461,18 @@ async fn tcp_stream(mut phone: ipstack::IpStackTcpStream, shared: Arc<Shared>, c
     shared.record(&session, flow("tunnelled"), started);
     let _ = tokio::io::copy_bidirectional(&mut phone, &mut upstream).await;
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dns_goes_to_this_machines_resolver() {
+        let conf = "# macOS\nsearch lan\nnameserver fe80::1%en0\nnameserver 192.168.1.1\nnameserver 8.8.8.8\n";
+        assert_eq!(dns_upstream(conf), "192.168.1.1:53".parse::<SocketAddr>().unwrap(), "the first one that parses (a scoped IPv6 address doesn't)");
+        assert_eq!(dns_upstream("nameserver 2001:db8::53\n"), "[2001:db8::53]:53".parse::<SocketAddr>().unwrap());
+        assert_eq!(dns_upstream(""), "1.1.1.1:53".parse::<SocketAddr>().unwrap(), "no resolv.conf: a public resolver");
+    }
 }

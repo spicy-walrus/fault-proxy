@@ -40,6 +40,7 @@ use crate::rules::{Action, Answer, Fail, FailKind, Forward, OnError, Rewrite};
 
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 8 * 1024 * 1024;
+const UPSTREAM_ERROR: &str = r#"{"error":"upstream-error","by":"fault-proxy"}"#;
 
 #[derive(Debug, Clone)]
 pub struct ProxyConfig {
@@ -266,6 +267,12 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         outcome: outcome.into(),
         rule: rule.map(str::to_string),
     };
+    // The backend couldn't be reached: a 502 and an `upstream-error` flow, whether or not a rule matched.
+    let upstream_error = |e: BoxError, rule: Option<&str>| -> Result<Response, BoxError> {
+        shared.record(&session, flow(Some(502), "upstream-error", rule), started);
+        eprintln!("upstream {method} {host}: {e}"); // never the path: it can carry account ids
+        Ok(json_response(StatusCode::BAD_GATEWAY, UPSTREAM_ERROR))
+    };
     let upstream_req = || -> Result<Request, BoxError> {
         let mut r = Request::from_parts(parts.clone(), Body::from(bytes.clone()));
         let authority = if port == 443 { host.clone() } else { format!("{host}:{port}") };
@@ -285,7 +292,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     let capture = shared.sessions.lock().ok().and_then(|s| s.get(&session).and_then(|s| s.capture.clone()));
-                    let Some(capture) = capture else {
+                    let Some(capture) = capture.filter(|_| crate::capture::worth_buffering(resp.headers())) else {
                         shared.record(&session, flow(Some(status), "forwarded", rule.as_deref()), started);
                         return Ok(resp);
                     };
@@ -303,11 +310,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                     }
                     Ok(Response::from_parts(parts, Body::from(bytes)))
                 }
-                Err(e) => {
-                    shared.record(&session, flow(Some(502), "upstream-error", rule.as_deref()), started);
-                    eprintln!("upstream {method} {host}: {e}"); // never the path: it can carry account ids
-                    Ok(json_response(StatusCode::BAD_GATEWAY, r#"{"error":"upstream-error","by":"fault-proxy"}"#))
-                }
+                Err(e) => upstream_error(e, rule.as_deref()),
             }
         }
         Decision::Rule { rule_id, action, answer } => match action {
@@ -328,18 +331,36 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             Action::Throttle(t) => {
                 // Explicit mode honours latency; bandwidth and loss shaping arrive with WireGuard mode.
                 tokio::time::sleep(Duration::from_millis(t.latency_ms)).await;
-                let resp = forward(upstream_req()?, &shared).await?;
+                let resp = match forward(upstream_req()?, &shared).await {
+                    Ok(r) => r,
+                    Err(e) => return upstream_error(e, Some(&rule_id)),
+                };
                 shared.record(&session, flow(Some(resp.status().as_u16()), "throttled", Some(&rule_id)), started);
                 Ok(resp)
             }
             Action::Forward(fw) => {
-                let (resp, outcome) = forward_with(upstream_req()?, &fw, &shared).await?;
+                tokio::time::sleep(Duration::from_millis(fw.delay_ms)).await;
+                let resp = match forward(upstream_req()?, &shared).await {
+                    Ok(r) => r,
+                    Err(e) => return upstream_error(e, Some(&rule_id)),
+                };
+                tokio::time::sleep(Duration::from_millis(fw.response_delay_ms)).await;
+                let (resp, outcome) = rewrite_response(resp, &fw).await?;
                 shared.record(&session, flow(Some(resp.status().as_u16()), outcome, Some(&rule_id)), started);
                 Ok(resp)
             }
             Action::Fail(f) => {
                 let outcome = format!("failed:{}", fail_name(f.kind));
-                let result = fail(&f, upstream_req()?, &shared).await;
+                // truncate and slow_body spoil a real response: fetch it first.
+                let real = if matches!(f.kind, FailKind::Truncate | FailKind::SlowBody) {
+                    match forward(upstream_req()?, &shared).await {
+                        Ok(r) => Some(r),
+                        Err(e) => return upstream_error(e, Some(&rule_id)),
+                    }
+                } else {
+                    None
+                };
+                let result = fail(&f, real).await;
                 let status = result.as_ref().ok().map(|r| r.status().as_u16());
                 shared.record(&session, flow(status, &outcome, Some(&rule_id)), started);
                 result
@@ -403,10 +424,8 @@ async fn forward(req: Request, shared: &Shared) -> Result<Response, BoxError> {
     client.serve(req).await.map_err(|e| anyhow!("{e}").into())
 }
 
-async fn forward_with(req: Request, fw: &Forward, shared: &Shared) -> Result<(Response, &'static str), BoxError> {
-    tokio::time::sleep(Duration::from_millis(fw.delay_ms)).await;
-    let resp = forward(req, shared).await?;
-    tokio::time::sleep(Duration::from_millis(fw.response_delay_ms)).await;
+/// A `forward` rule's rewrite, applied to the real response.
+async fn rewrite_response(resp: Response, fw: &Forward) -> Result<(Response, &'static str), BoxError> {
     let Some(rw) = &fw.rewrite else { return Ok((resp, "forwarded")) };
     if !rw.only_status.contains(&resp.status().as_u16()) {
         return Ok((resp, "forwarded"));
@@ -468,7 +487,8 @@ fn merge_patch(target: &mut Value, patch: &Value) {
     }
 }
 
-async fn fail(f: &Fail, upstream: Request, shared: &Shared) -> Result<Response, BoxError> {
+/// `real` is the backend's response, for the faults that spoil one (truncate, slow_body).
+async fn fail(f: &Fail, real: Option<Response>) -> Result<Response, BoxError> {
     match f.kind {
         // No response at all: the server drops the connection.
         // Explicit mode can't send a TLS alert, an HTTP/2 stream reset or a DNS failure yet: those drop the connection.
@@ -484,7 +504,7 @@ async fn fail(f: &Fail, upstream: Request, shared: &Shared) -> Result<Response, 
             Ok(resp)
         }
         FailKind::Truncate | FailKind::SlowBody => {
-            let resp = forward(upstream, shared).await?;
+            let resp = real.ok_or_else(|| anyhow!("{} needs the real response", fail_name(f.kind)))?;
             let (mut parts, body) = resp.into_parts();
             let bytes = body.collect().await.map_err(|e| anyhow!("read upstream body: {e}"))?.to_bytes();
             parts.headers.insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));

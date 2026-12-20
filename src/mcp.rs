@@ -199,6 +199,11 @@ impl FaultProxyMcp {
         format!("/v1/sessions/{}", self.session.lock().map(|s| s.clone()).unwrap_or_else(|_| crate::sessions::DEFAULT.into()))
     }
 
+    /// Session names go into URLs: refuse what the daemon wouldn't accept before building one.
+    fn named(name: &str) -> Result<&str, McpError> {
+        crate::sessions::check_name(name).map(|()| name).map_err(|e| McpError::invalid_params(e, None))
+    }
+
     async fn api(&self, method: &str, path: &str, body: Option<String>) -> Result<CallToolResult, McpError> {
         match self.client.call(method, path, body.as_deref()).await {
             Ok((status, value)) if (200..300).contains(&status) => Ok(CallToolResult::structured(value)),
@@ -225,6 +230,7 @@ impl FaultProxyMcp {
 
     #[tool(description = "Start a session that claims one device's traffic (a WireGuard peer or a source IP), so its faults and counts stay separate from other devices. Switches this connection to it unless `use` is false.", annotations(open_world_hint = false))]
     async fn session_create(&self, Parameters(p): Parameters<NewSession>) -> Result<CallToolResult, McpError> {
+        Self::named(&p.name)?;
         let body = json!({"name": p.name, "client": {"wireguard_peer": p.wireguard_peer, "source": p.source, "port": p.port}, "document": p.document, "ttl_secs": p.ttl_secs, "capture_bodies": p.capture_bodies});
         let result = self.api("POST", "/v1/sessions", Some(body.to_string())).await?;
         if result.is_error != Some(true) && p.r#use != Some(false)
@@ -237,7 +243,7 @@ impl FaultProxyMcp {
 
     #[tool(description = "Make every other tool act on this session (it must exist).", annotations(idempotent_hint = true, open_world_hint = false))]
     async fn session_use(&self, Parameters(p): Parameters<SessionName>) -> Result<CallToolResult, McpError> {
-        let result = self.api("GET", &format!("/v1/sessions/{}", p.name), None).await?;
+        let result = self.api("GET", &format!("/v1/sessions/{}", Self::named(&p.name)?), None).await?;
         if result.is_error != Some(true)
             && let Ok(mut s) = self.session.lock()
         {
@@ -248,7 +254,7 @@ impl FaultProxyMcp {
 
     #[tool(description = "End a session: returns its final summary and expectation results, and frees its device for `default`. This connection falls back to `default` if it was using it.", annotations(destructive_hint = true, open_world_hint = false))]
     async fn session_end(&self, Parameters(p): Parameters<SessionName>) -> Result<CallToolResult, McpError> {
-        let result = self.api("DELETE", &format!("/v1/sessions/{}", p.name), None).await?;
+        let result = self.api("DELETE", &format!("/v1/sessions/{}", Self::named(&p.name)?), None).await?;
         if let Ok(mut s) = self.session.lock()
             && *s == p.name
         {
@@ -303,6 +309,9 @@ impl FaultProxyMcp {
 
     #[tool(description = "Disarm one rule by id.", annotations(idempotent_hint = true, open_world_hint = false))]
     async fn rule_disarm(&self, Parameters(p): Parameters<RuleId>) -> Result<CallToolResult, McpError> {
+        if p.id.contains(['/', '?', '#', '%', ' ', '\r', '\n']) {
+            return Err(McpError::invalid_params(format!("no armed rule has the id {:?}", p.id), None));
+        }
         self.api("DELETE", &format!("{}/rules/{}", self.s(), p.id), None).await
     }
 

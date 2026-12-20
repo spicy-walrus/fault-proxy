@@ -1,6 +1,7 @@
 //! The rule engine for one session: which rule (if any) handles a request, limits, sequences, the write block,
 //! and expectations. No I/O: the proxy asks, the engine answers.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
@@ -86,7 +87,8 @@ struct Armed {
     hits: u64,
 }
 
-/// One recorded request, for expectations. Only what matching needs: no header values, no body values.
+/// One recorded request, for expectations and `wait`: what matchers read (headers and the JSON body included).
+/// Kept in memory only, never returned by the API.
 #[derive(Debug, Clone)]
 struct Seen {
     host: String,
@@ -118,11 +120,17 @@ pub struct Engine {
     targets: Vec<String>,
     allow_writes: Vec<(WriteAllowance, PathPattern)>,
     expectations: Vec<(Expectation, Compiled, Instant)>,
-    seen: Vec<Seen>,
+    seen: VecDeque<Seen>,
     rng: SplitMix64,
     pub write_block: bool,
     next_id: u64,
+    /// When a rule was last armed, or the engine reset: `wait` counts requests from here by default.
+    pub last_armed: Instant,
 }
+
+/// Requests kept for expectations and `wait`.
+/// shortcut: counts only see the newest SEEN_KEEP requests; raise it if a test needs more in one session.
+const SEEN_KEEP: usize = 10_000;
 
 const SAFE_METHODS: [&str; 3] = ["GET", "HEAD", "OPTIONS"];
 
@@ -134,37 +142,57 @@ impl Engine {
             targets: doc.targets.clone(),
             allow_writes: Vec::new(),
             expectations: Vec::new(),
-            seen: Vec::new(),
+            seen: VecDeque::new(),
             rng: SplitMix64(seed),
             write_block: true,
             next_id: 1,
+            last_armed: now,
         };
         for a in &doc.allow_writes {
             engine.allow_writes.push((a.clone(), PathPattern::parse(&a.path)?));
         }
-        for rule in &doc.rules {
-            engine.arm(rule.clone(), false, now)?;
-        }
-        for e in &doc.expect {
-            engine.expect(e.clone(), now)?;
-        }
+        engine.arm_all(doc.rules.clone(), doc.expect.clone(), now)?;
         Ok(engine)
     }
 
     /// Arm a rule: `first` puts it ahead of everything (a test step overriding a scenario). Returns its id.
     pub fn arm(&mut self, rule: Rule, first: bool, now: Instant) -> Result<String, String> {
-        let compiled = Compiled::new(&rule.matcher)?;
-        let id = rule.id.clone().unwrap_or_else(|| {
-            let id = format!("r{}", self.next_id);
-            self.next_id += 1;
-            id
-        });
-        if self.rules.iter().any(|r| r.id == id) {
-            return Err(format!("a rule with id {id} is already armed"));
+        let id = self.arm_all(vec![rule], Vec::new(), now)?.remove(0);
+        if first && let Some(armed) = self.rules.pop() {
+            self.rules.insert(0, armed);
         }
-        let armed = Armed { id: id.clone(), rule, compiled, armed_at: now, matches: 0, hits: 0 };
-        if first { self.rules.insert(0, armed) } else { self.rules.push(armed) }
         Ok(id)
+    }
+
+    /// Arm rules (after the ones already armed) and expectations, all or nothing. Returns the rule ids.
+    pub fn arm_all(&mut self, rules: Vec<Rule>, expect: Vec<Expectation>, now: Instant) -> Result<Vec<String>, String> {
+        let mut ids: Vec<String> = self.rules.iter().map(|r| r.id.clone()).collect();
+        let mut next = self.next_id;
+        let mut armed = Vec::new();
+        for rule in rules {
+            let compiled = Compiled::new(&rule.matcher)?;
+            let id = match &rule.id {
+                Some(id) if ids.contains(id) => return Err(format!("a rule with id {id} is already armed")),
+                Some(id) => id.clone(),
+                None => {
+                    // The next free `rN`: numbers are never reused, even after a disarm, and skip ids a user chose. One of
+                    // these ids.len() + 1 candidates is free.
+                    let (n, id) = (next..=next + ids.len() as u64).map(|n| (n, format!("r{n}"))).find(|(_, id)| !ids.contains(id)).ok_or("no free rule id")?;
+                    next = n + 1;
+                    id
+                }
+            };
+            ids.push(id.clone());
+            armed.push(Armed { id, rule, compiled, armed_at: now, matches: 0, hits: 0 });
+        }
+        let expect = expect.into_iter().map(|e| Compiled::new(&e.matcher).map(|c| (e, c, now))).collect::<Result<Vec<_>, _>>()?;
+        // Everything checked: now change the engine.
+        let new_ids = armed.iter().map(|a| a.id.clone()).collect();
+        self.next_id = next;
+        self.rules.extend(armed);
+        self.expectations.extend(expect);
+        self.last_armed = now;
+        Ok(new_ids)
     }
 
     pub fn disarm(&mut self, id: &str) -> bool {
@@ -175,12 +203,6 @@ impl Engine {
 
     pub fn disarm_all(&mut self) {
         self.rules.clear();
-    }
-
-    pub fn expect(&mut self, e: Expectation, now: Instant) -> Result<(), String> {
-        let compiled = Compiled::new(&e.matcher)?;
-        self.expectations.push((e, compiled, now));
-        Ok(())
     }
 
     pub fn rules(&self) -> Vec<RuleStatus> {
@@ -206,7 +228,10 @@ impl Engine {
 
     /// Decide what happens to `req`, and record it for expectations.
     pub fn decide(&mut self, req: &Request<'_>, now: Instant) -> Decision {
-        self.seen.push(Seen {
+        if self.seen.len() == SEEN_KEEP {
+            self.seen.pop_front();
+        }
+        self.seen.push_back(Seen {
             host: req.host.to_ascii_lowercase(),
             method: req.method.to_ascii_uppercase(),
             path: req.path.to_string(),
@@ -306,6 +331,7 @@ impl Engine {
     /// Forget recorded requests and counters; keep the rules (control API `reset`).
     pub fn reset(&mut self, now: Instant) {
         self.seen.clear();
+        self.last_armed = now;
         for r in &mut self.rules {
             r.matches = 0;
             r.hits = 0;

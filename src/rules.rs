@@ -349,6 +349,14 @@ pub fn validate(doc: &Document) -> Vec<String> {
             out.push(format!("{at}: limits.probability must be in (0, 1]"));
         }
     }
+    for (i, a) in doc.allow_writes.iter().enumerate() {
+        if let Err(e) = PathPattern::parse(&a.path) {
+            out.push(format!("allow_writes[{i}]: {e}"));
+        }
+    }
+    for e in &doc.expect {
+        out.extend(check_match(&e.matcher).into_iter().map(|p| format!("expect {}: {p}", e.name)));
+    }
     out
 }
 
@@ -361,6 +369,19 @@ fn check_match(m: &Match) -> Vec<String> {
         && let Err(e) = PathPattern::parse(p)
     {
         out.push(e);
+    }
+    // The engine compiles these when it arms the rule; check them here so lint agrees with it.
+    if let Some(r) = &m.path_regex
+        && let Err(e) = regex::Regex::new(r)
+    {
+        out.push(format!("path_regex: {e}"));
+    }
+    for (name, h) in &m.headers {
+        if let HeaderMatch::Regex { regex } = h
+            && let Err(e) = regex::Regex::new(regex)
+        {
+            out.push(format!("headers.{name}: {e}"));
+        }
     }
     out
 }

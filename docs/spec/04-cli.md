@@ -13,7 +13,7 @@ One binary, `fault-proxy`. Every command that talks to a running daemon uses the
 | `fault-proxy rules explain <file> <METHOD> <url>` | Which rule would match, and why the others don't |
 | `fault-proxy flows [--session s] [--follow]` | Tail flows (redacted) |
 | `fault-proxy summary [--session s] [--json \| --junit file]` | Run summary; JUnit output for CI |
-| `fault-proxy wait <match.yaml> [--count n] [--timeout 30s]` | Block until traffic matches |
+| `fault-proxy wait --path P [--method M] [--count n] [--timeout-ms 30000]` | Block until traffic matches (counted from the last arm) |
 | `fault-proxy record start\|stop` / `fault-proxy fixture from-flow <id>` | Recording and fixtures |
 | `fault-proxy ca show \| export --der \| install --device <id>` | CA fingerprint, public cert, install on emulator or simulator |
 | `fault-proxy device list \| attach <id> --route <r> \| detach <id>` | Device routing (journaled) |

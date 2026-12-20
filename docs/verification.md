@@ -36,3 +36,13 @@ app's status endpoint) and `session new emu-b --port 8902` (same target, no rule
 pointed at its own port (`10.0.2.2:8901` / `:8902`), the CA in each emulator's user store. App started on both:
 `emu-a` served the 503, `emu-b` forwarded the same request (200), `default` saw nothing. Both sessions decrypted
 the app's traffic and applied the default write block independently.
+
+## 20 Dec 2026 — two BrowserStack App Automate lanes in parallel (cloud devices)
+
+Two Android 17 real devices in BrowserStack's cloud, at the same time. Each lane: a session with its own port
+(`--port 8911` / `8912`), its own BrowserStack Local tunnel (`--force-local --force-proxy --local-proxy-host
+127.0.0.1 --local-proxy-port <port>`, key through a 0600 `.yml` config file), the CA uploaded once through
+`upload-media` and installed with `bstack:options.customCertificates`, and a different test account per lane.
+Lane 1's session answered the app's status call with a 503 (3 of 3) while lane 2 forwarded the same call (200,
+3 of 3); both decrypted. Network level only: the app's sign-in failed upstream in both lanes and in a run without
+the proxy, so the UI result was not shown.

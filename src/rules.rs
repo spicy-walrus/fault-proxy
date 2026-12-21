@@ -241,8 +241,8 @@ pub struct Throttle {
     pub up_kbps: Option<u64>,
     #[serde(default)]
     pub latency_ms: u64,
-    #[serde(default)]
-    pub loss_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -341,6 +341,10 @@ pub fn validate(doc: &Document) -> Vec<String> {
                 }
             }
             Action::Pass(false) => out.push(format!("{at}: pass must be true")),
+            // Refused, not ignored: a rule that asks for shaping must not quietly get latency only.
+            Action::Throttle(t) if t.down_kbps.is_some() || t.up_kbps.is_some() || t.loss_pct.is_some() => {
+                out.push(format!("{at}: throttle supports latency_ms only; down_kbps, up_kbps and loss_pct are not implemented"));
+            }
             _ => {}
         }
         if let Some(p) = rule.limits.probability

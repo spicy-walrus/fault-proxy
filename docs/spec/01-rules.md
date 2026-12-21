@@ -90,8 +90,9 @@ rule's `on_error: fail` option turns that into a 502 instead.
 
 ### `throttle`
 
-`throttle: { down_kbps: 256, up_kbps: 64, latency_ms: 300, loss_pct: 0 }` — applies to matching flows.
-`loss_pct` is only honoured in WireGuard mode (packet level).
+`throttle: { latency_ms: 300 }`: waits `latency_ms`, then forwards the request.
+Bandwidth (`down_kbps`, `up_kbps`) and packet loss (`loss_pct`) are not implemented yet, so a rule that sets
+any of them is refused rather than run with latency only.
 
 ### `block`
 

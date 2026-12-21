@@ -329,7 +329,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 Ok(json_response(status, r#"{"error":"blocked-by-fault-proxy"}"#))
             }
             Action::Throttle(t) => {
-                // Explicit mode honours latency; bandwidth and loss shaping arrive with WireGuard mode.
+                // Only latency is implemented; validate() refuses bandwidth and loss fields.
                 tokio::time::sleep(Duration::from_millis(t.latency_ms)).await;
                 let resp = match forward(upstream_req()?, &shared).await {
                     Ok(r) => r,

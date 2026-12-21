@@ -505,22 +505,9 @@
       "additionalProperties": false,
       "minProperties": 1,
       "properties": {
-        "down_kbps": {
-          "type": "integer",
-          "minimum": 1
-        },
-        "up_kbps": {
-          "type": "integer",
-          "minimum": 1
-        },
         "latency_ms": {
           "type": "integer",
           "minimum": 0
-        },
-        "loss_pct": {
-          "type": "number",
-          "minimum": 0,
-          "maximum": 100
         }
       }
     },

@@ -11,13 +11,16 @@
 5. **Evidence**: a machine-readable summary per run (matches, serves, pass-throughs, blocked writes,
    expectation results), plus optional HAR capture.
 6. **Safe defaults**: block writes to target hosts unless allowed; never decrypt non-target hosts; never
-   change Mac-wide network settings; restore any device setting it changed, even after a crash.
+   change Mac-wide network settings (a scoped exception for the Simulator is decided, not built:
+   [0006](../decisions/0006-scoped-pac-for-the-simulator.md)); restore any device setting it changed, even after a
+   crash.
 
 ## Non-goals
 
-- A traffic-viewing GUI. Proxyman stays the tool for people; fault-proxy may forward to it (see Modes).
+- A traffic-viewing GUI, for now. fault-proxy may forward to a viewer such as Proxyman (see Modes).
 - Defeating certificate pinning, or making release builds trust user CAs.
-- Its own macOS Network Extension (needs a paid Apple Developer ID; Proxyman covers the Simulator).
+- Its own macOS Network Extension, for now (needs a paid Apple Developer ID; see
+  [0006](../decisions/0006-scoped-pac-for-the-simulator.md)).
 - Load testing.
 
 ## Architecture

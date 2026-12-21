@@ -1,6 +1,7 @@
 # 0002 · Use Proxyman to capture the iOS Simulator
 
-**Status:** accepted, 20 Dec 2026
+**Status:** accepted, 20 Dec 2026. [0006](0006-scoped-pac-for-the-simulator.md) (22 Dec 2026) adds a second route and
+allows scoped Mac-wide settings.
 
 **Context.** The iOS Simulator shares the Mac's network stack, so it can't be pointed at a proxy without a
 Mac-wide setting (ruled out: it affects everything on the Mac) or a macOS Network Extension. Our own extension

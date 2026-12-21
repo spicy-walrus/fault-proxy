@@ -147,6 +147,15 @@ impl Sessions {
         s.flows.record(flow, started)
     }
 
+    /// A streamed flow finished: its duration now covers the whole body.
+    pub fn finish(&mut self, session: &str, id: u64, started: Instant) {
+        let ms = started.elapsed().as_millis() as u64;
+        let name = if self.map.contains_key(session) { session } else { DEFAULT };
+        if let Some(s) = self.map.get_mut(name) {
+            s.flows.finish(id, ms);
+        }
+    }
+
     /// API activity keeps a session alive too.
     pub fn touch(&mut self, name: &str, now: Instant) {
         if let Some(s) = self.map.get_mut(name) {

@@ -241,8 +241,9 @@ pub struct Throttle {
     pub up_kbps: Option<u64>,
     #[serde(default)]
     pub latency_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub loss_pct: Option<f64>,
+    /// Present at all (even `null`) means asked for; validate() refuses it.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub loss_pct: Option<Option<f64>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -374,7 +375,12 @@ pub fn transfer_ms(len: usize, kbps: u64) -> u64 {
 
 /// `kbps` kilobits a second as bytes a second.
 pub fn kbps_to_bytes_per_sec(kbps: u64) -> u64 {
-    kbps.saturating_mul(1000) / 8
+    kbps.saturating_mul(125) // 1000 bits / 8
+}
+
+/// A field that is present (even as `null`) deserializes to `Some`, so its presence can be refused.
+fn present<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(d: D) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(d).map(Some)
 }
 
 fn check_match(m: &Match) -> Vec<String> {
@@ -482,5 +488,19 @@ pub fn host_matches(pattern: &str, host: &str) -> bool {
     match pattern.strip_prefix("*.") {
         Some(base) => host.ends_with(&format!(".{base}")),
         None => pattern == host,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_present_loss_pct_keeps_its_value_and_null_is_still_present() {
+        let t = |y: &str| serde_saphyr::from_str::<Throttle>(y).unwrap().loss_pct;
+        assert_eq!(t("loss_pct: 5"), Some(Some(5.0)));
+        assert_eq!(t("loss_pct: null"), Some(None));
+        assert_eq!(t("latency_ms: 1"), None);
     }
 }

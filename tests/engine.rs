@@ -128,6 +128,35 @@ fn probability_is_reproducible_with_the_same_seed() {
 }
 
 #[test]
+fn a_rule_that_would_send_a_write_upstream_obeys_the_write_block_and_local_answers_do_not() {
+    let rule = |id: &str, action: &str| format!("  - id: {id}\n    match: {{ path: /{id} }}\n    {action}\n    limits: {{ times: 1 }}\n");
+    let mut yaml = "version: 1\ntargets: [api.example.com]\nallow_writes:\n  - { method: POST, path: /allowed }\nrules:\n".to_string();
+    for (id, action) in [
+        ("respond", "respond: { status: 200 }"),
+        ("block", "block: { status: 418 }"),
+        ("reset", "fail: { kind: reset }"),
+        ("forward", "forward: { delay_ms: 1 }"),
+        ("throttle", "throttle: { latency_ms: 1 }"),
+        ("pass", "pass: true"),
+        ("truncate", "fail: { kind: truncate, after_bytes: 1 }"),
+        ("slow", "fail: { kind: slow_body, bytes_per_sec: 1 }"),
+        ("allowed", "throttle: { latency_ms: 1 }"),
+    ] {
+        yaml.push_str(&rule(id, action));
+    }
+    let (mut e, now) = engine(&yaml);
+    let write = |path| Request { host: "api.example.com", method: "POST", path, ..Default::default() };
+    for local in ["/respond", "/block", "/reset"] {
+        assert!(rule_id(&e.decide(&write(local), now)).is_some(), "{local}: a local answer still applies to a write");
+    }
+    for upstream in ["/forward", "/throttle", "/pass", "/truncate", "/slow"] {
+        assert_eq!(e.decide(&write(upstream), now), Decision::Blocked, "{upstream}: would send the write upstream");
+        assert!(rule_id(&e.decide(&get(upstream), now)).is_some(), "{upstream}: a read still matches, and the blocked write did not use up times: 1");
+    }
+    assert_eq!(rule_id(&e.decide(&write("/allowed"), now)), Some("allowed"), "allow_writes lets the rule forward it");
+}
+
+#[test]
 fn writes_to_targets_are_blocked_unless_answered_or_allowed() {
     // [14]
     let (mut e, now) = engine(
@@ -246,7 +275,7 @@ fn mutation_survivors_validation_and_counts() {
     assert!(err("    respond: { status: 200, delay_ms: 600000 }\n").is_none());
     assert!(err("    respond: { status: 200, delay_ms: 600001 }\n").is_some());
     assert!(err("    throttle: { latency_ms: 300, down_kbps: 256, up_kbps: 64 }\n").is_none());
-    for field in ["loss_pct: 5", "loss_pct: 0"] {
+    for field in ["loss_pct: 5", "loss_pct: 0", "loss_pct: null"] {
         let msg = err(&format!("    throttle: {{ latency_ms: 1, {field} }}\n")).unwrap_or_else(|| panic!("{field} accepted"));
         assert!(msg.contains("loss_pct is not implemented"), "{field}: {msg}");
     }
@@ -259,8 +288,9 @@ fn mutation_survivors_validation_and_counts() {
     assert_eq!(fault_proxy::rules::transfer_ms(0, 64), 0);
     assert_eq!(fault_proxy::rules::transfer_ms(10, 0), 80, "0 kbps is treated as 1, never a divide by zero");
     assert_eq!(fault_proxy::rules::kbps_to_bytes_per_sec(256), 32_000);
-    assert_eq!(fault_proxy::rules::kbps_to_bytes_per_sec(u64::MAX), u64::MAX / 8, "saturates, never overflows");
-    assert_eq!(fault_proxy::rules::transfer_ms(usize::MAX, 1), u64::MAX, "saturates, never overflows");
+    assert_eq!(fault_proxy::rules::kbps_to_bytes_per_sec(20_000_000_000_000_000), 2_500_000_000_000_000_000, "exact when it fits");
+    assert_eq!(fault_proxy::rules::kbps_to_bytes_per_sec(u64::MAX), u64::MAX, "saturates, never overflows");
+    assert_eq!(fault_proxy::rules::transfer_ms(u64::MAX as usize / 4, 1), u64::MAX, "saturates, never overflows");
 
     assert!(Count::Range { min: Some(1), max: None }.accepts(1));
     assert!(!Count::Range { min: Some(1), max: None }.accepts(0));

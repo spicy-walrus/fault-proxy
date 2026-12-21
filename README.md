@@ -67,8 +67,8 @@ HAR file any viewer opens (or `session end S --har run.har` on the way out); `fl
 from `http://fault-proxy.test/`; [making an app testable](docs/testable-apps.md) covers the app side. To stop
 an app's cache hiding requests from the rules, give the session its targets and `--no-cache`
 (`session new S --port 0 --rules faults.yaml --no-cache`), route the app to its port, and start the app with an
-empty cache. `session end S --har` reads the HAR just before ending: a request still in flight then can be in the
-final summary but not in the file.
+empty cache. `session end S --har` gets the HAR in the same step that ends the session, so it holds exactly the
+flows the final summary counts.
 
 ## From tests
 

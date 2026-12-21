@@ -362,20 +362,22 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                     Ok(r) => r,
                     Err(e) => return upstream_error(e, Some(&rule_id)),
                 };
-                // shortcut: the body is buffered before pacing, so a never-ending stream (SSE) never arrives;
-                // pace frames as they come if a streaming endpoint needs throttling.
+                let id = shared.record(&session, flow(Some(resp.status().as_u16()), "throttled", Some(&rule_id)), started);
                 let bodyless = method == "HEAD" || matches!(resp.status().as_u16(), 100..=199 | 204 | 304);
-                let resp = match t.down_kbps {
-                    Some(kbps) if !bodyless => {
-                        let (mut parts, body) = resp.into_parts();
-                        let bytes = body.collect().await.map_err(|e| anyhow!("read upstream body: {e}"))?.to_bytes();
-                        parts.headers.insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
-                        Response::from_parts(parts, paced(&bytes, crate::rules::kbps_to_bytes_per_sec(kbps)))
+                match (t.down_kbps, id) {
+                    (Some(kbps), Some(id)) if !bodyless => {
+                        // Paced as it streams (a never-ending stream still flows); the flow's time ends with the body.
+                        let (parts, body) = resp.into_parts();
+                        let (shared, session) = (shared.clone(), session.clone());
+                        let done = move || {
+                            if let Ok(mut s) = shared.sessions.lock() {
+                                s.finish(&session, id, started);
+                            }
+                        };
+                        Ok(Response::from_parts(parts, throttled(body, kbps, done)))
                     }
-                    _ => resp,
-                };
-                shared.record(&session, flow(Some(resp.status().as_u16()), "throttled", Some(&rule_id)), started);
-                Ok(resp)
+                    _ => Ok(resp),
+                }
             }
             Action::Forward(fw) => {
                 tokio::time::sleep(Duration::from_millis(fw.delay_ms)).await;
@@ -458,7 +460,9 @@ pub fn respond(answer: &Answer, rules_dir: &Path) -> Result<Response, BoxError> 
 }
 
 async fn forward(req: Request, shared: &Shared) -> Result<Response, BoxError> {
-    let verify = match (&shared.config.upstream_ca, shared.config.verify_upstream) {
+    // The upstream's CA is trusted only while an upstream proxy is in front of every forwarded connection.
+    let upstream_ca = shared.config.upstream_ca.as_ref().filter(|_| shared.config.upstream_proxy.is_some());
+    let verify = match (upstream_ca, shared.config.verify_upstream) {
         (_, false) => TlsClientConfig::default_http().with_server_verify(ServerVerifyMode::Disable),
         (Some(ca), true) => TlsClientConfig::default_http().try_with_extra_server_trust_anchors([CertificateDer::from(ca.clone())])?,
         (None, true) => TlsClientConfig::default_http(),
@@ -575,17 +579,46 @@ async fn fail(f: &Fail, real: Option<Response>) -> Result<Response, BoxError> {
     }
 }
 
-/// `bytes` as a body that arrives at about `bytes_per_sec`: a tenth of a second's worth at once, then 100 ms
-/// between chunks, so a body smaller than one chunk is not delayed at all.
+/// `bytes` as a body that drips at about `bytes_per_sec` (slow_body): 100 ms before each tenth of a second's worth.
 fn paced(bytes: &Bytes, bytes_per_sec: u64) -> Body {
     let chunk = (bytes_per_sec.max(1) as usize).div_ceil(10).max(1);
     let chunks: Vec<Bytes> = bytes.chunks(chunk).map(Bytes::copy_from_slice).collect();
-    Body::from_stream(stream::unfold((chunks.into_iter(), true), |(mut it, first)| async move {
+    Body::from_stream(stream::unfold(chunks.into_iter(), |mut it| async move {
         let next = it.next()?;
-        if !first {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Some((Ok::<Bytes, BoxError>(next), it))
+    }))
+}
+
+/// `body` at `kbps`, streamed: frames are read only as fast as they go out, and each slice is sent when the bytes
+/// before it would have taken that long at the rate (so the average is exact and the first slice goes at once).
+/// `done` runs when the body is dropped: sent in full, or abandoned by the client. (The server may stop polling
+/// once it has sent Content-Length bytes, so the end of the stream is not a reliable signal.)
+fn throttled(body: Body, kbps: u64, done: impl FnOnce() + Send + 'static) -> Body {
+    struct OnDrop<F: FnOnce()>(Option<F>);
+    impl<F: FnOnce()> Drop for OnDrop<F> {
+        fn drop(&mut self) {
+            if let Some(f) = self.0.take() {
+                f();
+            }
         }
-        Some((Ok::<Bytes, BoxError>(next), (it, false)))
+    }
+    let slice = (crate::rules::kbps_to_bytes_per_sec(kbps).max(1) as usize).div_ceil(10).max(1);
+    let start = tokio::time::Instant::now();
+    let state = (body.into_data_stream(), Bytes::new(), 0usize, OnDrop(Some(done)));
+    Body::from_stream(stream::unfold(state, move |(mut inner, mut pending, sent, done)| async move {
+        use futures_util::StreamExt as _;
+        while pending.is_empty() {
+            match inner.next().await {
+                Some(Ok(frame)) => pending = frame,
+                Some(Err(e)) => return Some((Err(e), (inner, pending, sent, done))),
+                None => return None,
+            }
+        }
+        let piece = pending.split_to(slice.min(pending.len()));
+        tokio::time::sleep_until(start + Duration::from_millis(crate::rules::transfer_ms(sent, kbps))).await;
+        let sent = sent + piece.len();
+        Some((Ok::<Bytes, BoxError>(piece), (inner, pending, sent, done)))
     }))
 }
 

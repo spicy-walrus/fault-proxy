@@ -18,15 +18,27 @@ pub struct FaultProxyMcp {
     session: Arc<Mutex<String>>,
 }
 
-/// Write `text` to a file that must not exist yet: evidence from an earlier run is never overwritten.
-fn write_new(path: &str, text: &str) -> Result<(), McpError> {
-    use std::io::Write as _;
-    let mut f = std::fs::OpenOptions::new()
+/// Create a file that must not exist yet: evidence from an earlier run is never overwritten.
+fn create_new(path: &str) -> Result<std::fs::File, McpError> {
+    std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
-        .map_err(|e| McpError::invalid_params(format!("{path}: {e} (choose a new file name)"), None))?;
-    f.write_all(format!("{text}\n").as_bytes()).map_err(|e| McpError::internal_error(format!("write {path}: {e}"), None))
+        .map_err(|e| McpError::invalid_params(format!("{path}: {e} (choose a new file name)"), None))
+}
+
+/// Write `text` into the file `create_new` made; on failure remove it, so a half-written file never blocks a retry.
+fn fill(path: &str, mut f: std::fs::File, text: &str) -> Result<(), McpError> {
+    use std::io::Write as _;
+    f.write_all(format!("{text}\n").as_bytes()).map_err(|e| {
+        let _ = std::fs::remove_file(path);
+        McpError::internal_error(format!("write {path}: {e}"), None)
+    })
+}
+
+/// Write `text` to a new file (never overwriting one).
+fn write_new(path: &str, text: &str) -> Result<(), McpError> {
+    fill(path, create_new(path)?, text)
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -289,12 +301,24 @@ impl FaultProxyMcp {
     #[tool(description = "End a session: returns its final summary and expectation results, and frees its device for `default`. This connection falls back to `default` if it was using it.", annotations(destructive_hint = true, open_world_hint = false))]
     async fn session_end(&self, Parameters(p): Parameters<SessionEnd>) -> Result<CallToolResult, McpError> {
         let name = Self::named(&p.name)?;
-        if let Some(path) = &p.har_path {
-            let har = self.client.ok("GET", &format!("/v1/sessions/{name}/har"), None).await.map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
+        // Claim the file before ending, so a bad path fails while the session still exists.
+        let file = p.har_path.as_deref().map(create_new).transpose()?;
+        let query = if file.is_some() { "?har=1" } else { "" };
+        let mut v = match self.client.call("DELETE", &format!("/v1/sessions/{name}{query}"), None).await {
+            Ok((200, v)) => v,
+            Ok((_, v)) => {
+                if let Some(path) = &p.har_path {
+                    let _ = std::fs::remove_file(path); // ours, empty: the session was not ended
+                }
+                return Ok(CallToolResult::structured_error(v));
+            }
+            Err(e) => return Err(McpError::internal_error(format!("{e:#}"), None)),
+        };
+        if let (Some((path, f)), Some(har)) = (p.har_path.as_deref().zip(file), v.as_object_mut().and_then(|o| o.remove("har"))) {
             let text = serde_json::to_string_pretty(&har).map_err(|e| McpError::internal_error(e.to_string(), None))?;
-            write_new(path, &text)?;
+            fill(path, f, &text)?;
         }
-        let result = self.api("DELETE", &format!("/v1/sessions/{name}"), None).await?;
+        let result = CallToolResult::structured(v);
         if let Ok(mut s) = self.session.lock()
             && *s == p.name
         {
@@ -310,7 +334,7 @@ impl FaultProxyMcp {
         Ok(CallToolResult::structured(crate::doctor::as_json(&checks)))
     }
 
-    #[tool(description = "One flow by id, with a cURL command that repeats its method and URL (headers and bodies are never kept, so add what the API needs).", annotations(read_only_hint = true, open_world_hint = false))]
+    #[tool(description = "One flow by id, with a cURL command for its method and path (the query, headers and body are never kept, so add what the API needs).", annotations(read_only_hint = true, open_world_hint = false))]
     async fn flow_get(&self, Parameters(p): Parameters<FlowId>) -> Result<CallToolResult, McpError> {
         self.api("GET", &format!("{}/flows/{}", self.s(), p.flow), None).await
     }

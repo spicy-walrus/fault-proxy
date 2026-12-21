@@ -107,6 +107,13 @@ impl FlowLog {
         self.flows.clear();
         self.summary = Summary::default();
     }
+
+    /// A flow whose body was still streaming when it was recorded has finished: its duration becomes `ms`.
+    pub fn finish(&mut self, id: u64, ms: u64) {
+        if let Some(f) = self.flows.iter_mut().rev().find(|f| f.id == id) {
+            f.duration_ms = ms;
+        }
+    }
 }
 
 impl Flow {
@@ -245,6 +252,18 @@ mod tests {
         assert_eq!(Flow { method: None, ..sample() }.curl(), None);
         assert_eq!(Flow { path: None, ..sample() }.curl(), None);
         assert_eq!(Flow { port: Some(8443), ..sample() }.url().unwrap(), "https://api.example.com:8443/v1/bills/42");
+    }
+
+    #[test]
+    fn finish_updates_only_that_flows_duration() {
+        let mut log = FlowLog::default();
+        let flow = || NewFlow { host: "h".into(), outcome: "throttled".into(), ..Default::default() };
+        let (a, b) = (log.record(flow(), Instant::now()), log.record(flow(), Instant::now()));
+        log.finish(a, 1234);
+        log.finish(999, 5);
+        let list = log.list();
+        assert_eq!((list[0].id, list[0].duration_ms), (a, 1234));
+        assert!(list[1].id == b && list[1].duration_ms < 1234, "the other flow is untouched");
     }
 
     #[test]

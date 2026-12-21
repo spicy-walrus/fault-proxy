@@ -134,6 +134,15 @@ const SEEN_KEEP: usize = 10_000;
 
 const SAFE_METHODS: [&str; 3] = ["GET", "HEAD", "OPTIONS"];
 
+/// Whether an action sends the request to the real backend (and so must pass the write block).
+fn contacts_backend(action: &Action) -> bool {
+    match action {
+        Action::Respond(_) | Action::Block(_) => false,
+        Action::Fail(f) => matches!(f.kind, crate::rules::FailKind::Truncate | crate::rules::FailKind::SlowBody),
+        Action::Forward(_) | Action::Throttle(_) | Action::Pass(_) => true,
+    }
+}
+
 impl Engine {
     /// A session engine from a document. Rules keep file order; ids are generated where missing.
     pub fn new(doc: &Document, seed: u64, now: Instant) -> Result<Self, String> {
@@ -240,9 +249,17 @@ impl Engine {
             body: req.body.cloned(),
             at: now,
         });
+        // The write block comes first: a rule that would send a write to the real backend applies only when
+        // allow_writes lets that write through. Rules that answer locally still apply to writes.
+        let write_blocked = self.write_block
+            && !SAFE_METHODS.iter().any(|m| m.eq_ignore_ascii_case(req.method))
+            && self.is_target(req.host)
+            && !self.allow_writes.iter().any(|(a, pattern)| {
+                a.host.as_deref().is_none_or(|h| host_matches(h, req.host)) && a.method.contains(req.method) && pattern.matches(req.path)
+            });
         for i in 0..self.rules.len() {
             let r = &self.rules[i];
-            if !matches(&r.rule.matcher, &r.compiled, req) {
+            if !matches(&r.rule.matcher, &r.compiled, req) || (write_blocked && contacts_backend(&r.rule.action)) {
                 continue;
             }
             let limits = r.rule.limits.clone();
@@ -273,13 +290,8 @@ impl Engine {
             };
             return Decision::Rule { rule_id: r.id.clone(), action: r.rule.action.clone(), answer };
         }
-        if self.write_block && !SAFE_METHODS.iter().any(|m| m.eq_ignore_ascii_case(req.method)) && self.is_target(req.host) {
-            let allowed = self.allow_writes.iter().any(|(a, pattern)| {
-                a.host.as_deref().is_none_or(|h| host_matches(h, req.host)) && a.method.contains(req.method) && pattern.matches(req.path)
-            });
-            if !allowed {
-                return Decision::Blocked;
-            }
+        if write_blocked {
+            return Decision::Blocked;
         }
         Decision::Forward
     }

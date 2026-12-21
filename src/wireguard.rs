@@ -407,8 +407,8 @@ async fn tcp_stream(mut phone: ipstack::IpStackTcpStream, shared: Arc<Shared>, c
     if dst == SocketAddr::from((SERVER_IP, 80)) {
         // http://10.66.0.1/ca.crt — the CA certificate, so a phone can install it with one visit.
         let mut req = [0u8; 2048];
-        let _ = timeout(Duration::from_secs(2), phone.read(&mut req)).await;
-        phone.write_all(&crate::ca_page::response(shared.ca.cert_der(), false)).await?;
+        let n = timeout(Duration::from_secs(2), phone.read(&mut req)).await.ok().and_then(Result::ok).unwrap_or(0);
+        phone.write_all(&crate::ca_page::response(shared.ca.cert_der(), crate::ca_page::is_head(&req[..n]))).await?;
         phone.shutdown().await.ok();
         return Ok(());
     }

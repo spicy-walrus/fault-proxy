@@ -59,6 +59,20 @@ async fn upstream(scope: &rama::graceful::Scope) -> (u16, Arc<AtomicUsize>, Vec<
                     let counter = counter.clone();
                     async move {
                         counter.fetch_add(1, Ordering::SeqCst);
+                        if req.uri().request_target() == "/stream" {
+                            // A stream that never finishes in time: the first frame now, the second two seconds later.
+                            let frames = futures_util::stream::unfold(0u8, |n| async move {
+                                match n {
+                                    0 => Some((Ok::<_, Infallible>(rama::bytes::Bytes::from_static(b"first-frame\n")), 1)),
+                                    1 => {
+                                        tokio::time::sleep(Duration::from_secs(2)).await;
+                                        Some((Ok(rama::bytes::Bytes::from_static(b"second-frame\n")), 2))
+                                    }
+                                    _ => None,
+                                }
+                            });
+                            return Ok::<_, Infallible>(Response::new(Body::from_stream(frames)));
+                        }
                         let leaked = req.headers().contains_key("x-fault-session");
                         let conditional = req.headers().contains_key("if-none-match");
                         let body = serde_json::json!({"path": req.uri().request_target(), "method": req.method().as_str(), "items": [1, 2, 3], "leaked": leaked, "conditional": conditional, "customerEmail": "someone@example.com"});
@@ -107,6 +121,21 @@ async fn https_via(h: &Harness, proxy: SocketAddr, root: &[u8], request: &str) -
 
 /// Like `https_via`, to any port on localhost (a closed one plays a backend that is down).
 async fn https_to(proxy: SocketAddr, port: u16, root: &[u8], request: &str) -> Result<String, String> {
+    let mut tls = tls_via(proxy, port, root).await?;
+    tls.write_all(request.as_bytes()).await.map_err(|e| format!("write: {e}"))?;
+    let mut out = Vec::new();
+    let res = tls.read_to_end(&mut out).await;
+    let text = String::from_utf8_lossy(&out).into_owned();
+    match res {
+        Ok(_) if !text.is_empty() => Ok(text),
+        Ok(_) => Err("connection closed without a response".into()),
+        Err(e) if text.is_empty() => Err(format!("read: {e}")),
+        Err(e) => Err(format!("partial response then {e}: {text}")),
+    }
+}
+
+/// CONNECT through `proxy` to localhost:`port`, then a TLS session trusting `root`.
+async fn tls_via(proxy: SocketAddr, port: u16, root: &[u8]) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
     let mut sock = TcpStream::connect(proxy).await.unwrap();
     sock.write_all(format!("CONNECT localhost:{port} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n").as_bytes()).await.unwrap();
     let mut reply = [0u8; 39];
@@ -119,20 +148,10 @@ async fn https_to(proxy: SocketAddr, port: u16, root: &[u8], request: &str) -> R
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+    tokio_rustls::TlsConnector::from(Arc::new(config))
         .connect(ServerName::try_from("localhost").unwrap(), sock)
         .await
-        .map_err(|e| format!("handshake: {e}"))?;
-    tls.write_all(request.as_bytes()).await.map_err(|e| format!("write: {e}"))?;
-    let mut out = Vec::new();
-    let res = tls.read_to_end(&mut out).await;
-    let text = String::from_utf8_lossy(&out).into_owned();
-    match res {
-        Ok(_) if !text.is_empty() => Ok(text),
-        Ok(_) => Err("connection closed without a response".into()),
-        Err(e) if text.is_empty() => Err(format!("read: {e}")),
-        Err(e) => Err(format!("partial response then {e}: {text}")),
-    }
+        .map_err(|e| format!("handshake: {e}"))
 }
 
 fn default_summary(h: &Harness) -> fault_proxy::flows::Summary {
@@ -572,6 +591,23 @@ async fn a_no_cache_session_strips_validators_and_makes_every_answer_uncacheable
 }
 
 #[tokio::test]
+async fn ending_a_session_can_return_its_har_in_the_same_step() {
+    let h = harness("version: 1\n", false).await;
+    let doc = "version: 1\ntargets: [localhost]\nrules:\n  - match: { path: /down }\n    respond: { status: 503 }\n";
+    let body = serde_json::json!({"name": "ending", "client": {"port": 0}, "document": doc});
+    let port = h.control.ok("POST", "/v1/sessions", Some(&body.to_string())).await.unwrap()["port"].as_u64().unwrap() as u16;
+    https_via(&h, ([127, 0, 0, 1], port).into(), &h.proxy_ca, &get("/down")).await.unwrap();
+    https_via(&h, ([127, 0, 0, 1], port).into(), &h.proxy_ca, &get("/up")).await.unwrap();
+    let ended = h.control.ok("DELETE", "/v1/sessions/ending?har=1", None).await.unwrap();
+    let entries = ended["har"]["log"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len() as u64, ended["flows"]["total"].as_u64().unwrap(), "the HAR holds exactly the flows the summary counts");
+    assert_eq!(entries.len(), 2);
+    let plain = serde_json::json!({"name": "plain", "client": {"port": 0}, "document": doc});
+    h.control.ok("POST", "/v1/sessions", Some(&plain.to_string())).await.unwrap();
+    assert!(h.control.ok("DELETE", "/v1/sessions/plain", None).await.unwrap().get("har").is_none(), "only when asked");
+}
+
+#[tokio::test]
 async fn captured_bodies_are_redacted_copies_and_only_when_asked() {
     let h = harness("version: 1\n", false).await;
     let doc = "version: 1\ntargets: [localhost]\nredact: [method]\n"; // the document's keys are redacted too
@@ -631,6 +667,29 @@ async fn throttle_down_kbps_slows_the_whole_response_body_in_proportion_to_the_r
     assert!(slow >= Duration::from_millis(800), "1 kbps took {slow:?}");
     assert!(fast < Duration::from_millis(500), "8 kbps took {fast:?}");
     assert_eq!(default_summary(&h).by_outcome.get("throttled"), Some(&2));
+    // The flow's time covers the paced body, not just the headers.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let flows = h.control.ok("GET", "/v1/sessions/default/flows?rule=slow", None).await.unwrap();
+    assert!(flows["flows"][0]["duration_ms"].as_u64().unwrap() >= 700, "{flows}");
+}
+
+#[tokio::test]
+async fn throttle_paces_a_stream_as_it_arrives_instead_of_waiting_for_the_end() {
+    let h = harness(&format!("{TARGET}rules:\n  - match: {{ path: /stream }}\n    throttle: {{ down_kbps: 64 }}\n"), false).await;
+    let mut tls = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap();
+    tls.write_all(get("/stream").as_bytes()).await.unwrap();
+    let mut seen = Vec::new();
+    let first = tokio::time::timeout(Duration::from_millis(1500), async {
+        let mut buf = [0u8; 512];
+        while !String::from_utf8_lossy(&seen).contains("first-frame") {
+            let n = tls.read(&mut buf).await.unwrap();
+            assert!(n > 0, "closed before the first frame");
+            seen.extend_from_slice(&buf[..n]);
+        }
+    })
+    .await;
+    assert!(first.is_ok(), "the first frame arrives before the stream ends: {}", String::from_utf8_lossy(&seen));
+    assert!(!String::from_utf8_lossy(&seen).contains("second-frame"));
 }
 
 #[tokio::test]

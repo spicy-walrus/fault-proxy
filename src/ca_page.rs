@@ -14,7 +14,7 @@ pub fn wants_ca(head: &[u8]) -> bool {
     let Some(rest) = target.strip_prefix("http://") else { return false };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let (host, port) = authority.split_once(':').unwrap_or((authority, "80"));
-    let port_ok = !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    let port_ok = port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok();
     (method == "GET" || method == "HEAD") && port_ok && host.eq_ignore_ascii_case(HOST)
 }
 
@@ -45,7 +45,7 @@ mod tests {
         for yes in ["GET http://fault-proxy.test/ HTTP/1.1", "GET http://Fault-Proxy.TEST/ca.crt HTTP/1.1", "HEAD http://fault-proxy.test HTTP/1.1", "GET http://fault-proxy.test:80/?x HTTP/1.1"] {
             assert!(wants_ca(format!("{yes}\r\nHost: x\r\n\r\n").as_bytes()), "{yes}");
         }
-        for no in ["GET http://fault-proxy.test:abc/ HTTP/1.1", "GET http://fault-proxy.test:/ HTTP/1.1", "GET http://user@fault-proxy.test/ HTTP/1.1", "POST http://fault-proxy.test/ HTTP/1.1", "GET http://example.com/ HTTP/1.1", "GET https://fault-proxy.test/ HTTP/1.1", "GET http://fault-proxy.test.evil.com/ HTTP/1.1", "GET / HTTP/1.1", "CONNECT fault-proxy.test:443 HTTP/1.1", "GET", ""] {
+        for no in ["GET http://fault-proxy.test:65536/ HTTP/1.1", "GET http://fault-proxy.test:+80/ HTTP/1.1", "GET http://fault-proxy.test:abc/ HTTP/1.1", "GET http://fault-proxy.test:/ HTTP/1.1", "GET http://user@fault-proxy.test/ HTTP/1.1", "POST http://fault-proxy.test/ HTTP/1.1", "GET http://example.com/ HTTP/1.1", "GET https://fault-proxy.test/ HTTP/1.1", "GET http://fault-proxy.test.evil.com/ HTTP/1.1", "GET / HTTP/1.1", "CONNECT fault-proxy.test:443 HTTP/1.1", "GET", ""] {
             assert!(!wants_ca(format!("{no}\r\n\r\n").as_bytes()), "{no}");
         }
         assert!(!wants_ca(&[0xff, 0xfe]));

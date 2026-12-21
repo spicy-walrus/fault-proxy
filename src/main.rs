@@ -111,7 +111,7 @@ enum Command {
         #[arg(long)]
         since: Option<u64>,
     },
-    /// One flow by id; `--curl` prints a cURL command for its method and URL (no headers or body are kept).
+    /// One flow by id; `--curl` prints a cURL command for its method and path (no query, headers or body are kept).
     Flow {
         id: u64,
         #[arg(long)]
@@ -402,12 +402,13 @@ async fn main() -> Result<()> {
                 }
                 SessionAction::List => print(&c.ok("GET", "/v1/sessions", None).await?),
                 SessionAction::End { name, har } => {
-                    if let Some(path) = har {
-                        let doc = c.ok("GET", &format!("/v1/sessions/{name}/har"), None).await?;
-                        std::fs::write(&path, serde_json::to_string_pretty(&doc)? + "\n").with_context(|| format!("write {}", path.display()))?;
+                    // The HAR comes back with the end itself, so it holds exactly the flows the summary counts.
+                    let query = if har.is_some() { "?har=1" } else { "" };
+                    let mut v = c.ok("DELETE", &format!("/v1/sessions/{name}{query}"), None).await?;
+                    if let (Some(path), Some(doc)) = (har, v.as_object_mut().and_then(|o| o.remove("har"))) {
+                        std::fs::write(&path, serde_json::to_string_pretty(&doc)? + "\n").with_context(|| format!("write {} (the session has ended)", path.display()))?;
                         eprintln!("{} entries -> {}", doc["log"]["entries"].as_array().map_or(0, Vec::len), path.display());
                     }
-                    let v = c.ok("DELETE", &format!("/v1/sessions/{name}"), None).await?;
                     print(&v);
                     if v["expectations"].as_array().is_some_and(|e| e.iter().any(|x| x["passed"] == false)) {
                         std::process::exit(1);

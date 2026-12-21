@@ -22,6 +22,10 @@ expect: [...]                   # optional expectations, checked at session end 
   inserted **before** file rules unless `position` says otherwise, so a test step can override a scenario.
 - A rule with exhausted `limits` no longer matches; evaluation moves on to the next rule.
 - If nothing matches: safe methods are forwarded; non-safe methods hit the write block (see overview).
+- The write block comes before rules that would reach the real backend: a write to a target host skips any
+  `forward`, `throttle`, `pass`, or `fail` of kind `truncate` / `slow_body` unless an `allow_writes` entry
+  permits it (the rule is not used up). Rules that answer locally (`respond`, `block`, other `fail` kinds)
+  apply to writes as usual.
 
 ## Match
 
@@ -91,8 +95,9 @@ rule's `on_error: fail` option turns that into a 502 instead.
 ### `throttle`
 
 `throttle: { latency_ms: 300, up_kbps: 64, down_kbps: 256 }`: waits `latency_ms`, holds the request for as
-long as its body takes to upload at `up_kbps`, forwards it, then sends the response body at about `down_kbps`
-(kilobits a second; each at least 1, both optional). Packet loss (`loss_pct`) is refused: a proxy sees requests,
+long as its body takes to upload at `up_kbps`, forwards it, then streams the response body at `down_kbps` as it
+arrives (kilobits a second; each at least 1, both optional), so a long-lived stream such as server-sent events
+still flows. HEAD and bodyless responses are not paced. The flow's time runs to the end of the paced body. Packet loss (`loss_pct`) is refused: a proxy sees requests,
 not packets. For a share of failed requests use `fail` with `limits.probability`.
 
 ### `block`

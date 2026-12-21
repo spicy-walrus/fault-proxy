@@ -20,6 +20,9 @@ pub struct Entry {
     /// User-store CA file we added (emulators).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_file: Option<String>,
+    /// The certificate (PEM) we put there: undo removes the file only while it still holds this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert: Option<String>,
 }
 
 fn journal_path(dir: &Path) -> PathBuf {
@@ -79,7 +82,7 @@ fn attach_locked(dir: &Path, serial: &str, port: u16, ca_pem: Option<&str>) -> R
         bail!("--ca only works on emulators (it needs root); on a phone, install the CA from its settings");
     }
     let previous = adb(serial, &["shell", "settings", "get", "global", "http_proxy"])?;
-    let mut entry = Entry { serial: serial.into(), previous_proxy: previous, proxy: proxy_for(serial, port), reverse_port: None, ca_file: None };
+    let mut entry = Entry { serial: serial.into(), previous_proxy: previous, proxy: proxy_for(serial, port), reverse_port: None, ca_file: None, ca_cert: None };
     if !is_emulator(serial) {
         entry.reverse_port = Some(port);
     }
@@ -90,7 +93,10 @@ fn attach_locked(dir: &Path, serial: &str, port: u16, ca_pem: Option<&str>) -> R
         ensure_root(serial)?;
         let read = adb(serial, &["shell", &format!("if [ -e {target} ]; then cat {target}; else echo {ABSENT}; fi")])?;
         match ca_slot(&read, pem) {
-            Slot::Free => entry.ca_file = Some(target),
+            Slot::Free => {
+                entry.ca_file = Some(target);
+                entry.ca_cert = Some(cert_only(pem));
+            }
             Slot::Ours => {}
             Slot::Other => bail!("{target} on {serial} already holds a different CA; remove it or attach without --ca"),
         }
@@ -130,9 +136,13 @@ fn undo(e: &Entry) -> Result<()> {
         let _ = adb(&e.serial, &["reverse", "--remove", &format!("tcp:{p}")]);
     }
     if let Some(f) = &e.ca_file {
-        adb(&e.serial, &["root"])?;
-        let _ = adb(&e.serial, &["wait-for-device"]);
-        adb(&e.serial, &["shell", "rm", "-f", f])?;
+        ensure_root(&e.serial)?;
+        let read = adb(&e.serial, &["shell", &format!("if [ -e {f} ]; then cat {f}; else echo {ABSENT}; fi")])?;
+        if removable(&read, e.ca_cert.as_deref()) {
+            adb(&e.serial, &["shell", "rm", "-f", f])?;
+        } else if read.trim() != ABSENT {
+            eprintln!("{}: {f} no longer holds the CA fault-proxy installed; left in place", e.serial);
+        }
     }
     flush(&e.serial);
     Ok(())
@@ -199,6 +209,15 @@ fn ensure_root(serial: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether undo may delete the CA file it journaled: only while the file still holds the certificate it put there.
+/// A journal entry from before `ca_cert` was recorded keeps the old behaviour (remove).
+fn removable(read: &str, ours: Option<&str>) -> bool {
+    match ours {
+        None => read.trim() != ABSENT,
+        Some(cert) => ca_slot(read, cert) == Slot::Ours,
+    }
+}
+
 /// Whether `id -u` output says the shell runs as root.
 fn root_effective(id_u: &str) -> bool {
     id_u.trim() == "0"
@@ -261,6 +280,17 @@ mod tests {
     }
 
     #[test]
+    fn undo_removes_only_the_certificate_it_installed() {
+        let cert = "-----BEGIN CERTIFICATE-----\nABCDEF\n-----END CERTIFICATE-----\n";
+        assert!(removable(cert, Some(cert)));
+        assert!(removable("-----BEGIN CERTIFICATE-----\r\nABC\r\nDEF\r\n-----END CERTIFICATE-----", Some(cert)), "line endings aside");
+        assert!(!removable("-----BEGIN CERTIFICATE-----\nXYZ\n-----END CERTIFICATE-----", Some(cert)), "replaced since: someone else's");
+        assert!(!removable(ABSENT, Some(cert)), "already gone: nothing to remove");
+        assert!(!removable(ABSENT, None));
+        assert!(removable("anything", None), "an old journal entry keeps the old behaviour");
+    }
+
+    #[test]
     fn root_is_effective_only_for_uid_0() {
         assert!(root_effective("0") && root_effective("0\r\n"));
         assert!(!root_effective("2000") && !root_effective("") && !root_effective("10"));
@@ -292,7 +322,7 @@ mod tests {
     fn journal_round_trips_and_disappears_when_empty() {
         let dir = std::env::temp_dir().join(format!("fp-journal-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let e = Entry { serial: "emulator-5554".into(), previous_proxy: ":0".into(), proxy: "10.0.2.2:8901".into(), reverse_port: None, ca_file: None };
+        let e = Entry { serial: "emulator-5554".into(), previous_proxy: ":0".into(), proxy: "10.0.2.2:8901".into(), reverse_port: None, ca_file: None, ca_cert: None };
         save(&dir, std::slice::from_ref(&e)).unwrap();
         assert_eq!(journal(&dir), vec![e]);
         save(&dir, &[]).unwrap();
@@ -304,7 +334,7 @@ mod tests {
     fn attach_refuses_before_touching_the_device() {
         let dir = std::env::temp_dir().join(format!("fp-device-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let e = Entry { serial: "emulator-5554".into(), previous_proxy: ":0".into(), proxy: "10.0.2.2:1".into(), reverse_port: None, ca_file: None };
+        let e = Entry { serial: "emulator-5554".into(), previous_proxy: ":0".into(), proxy: "10.0.2.2:1".into(), reverse_port: None, ca_file: None, ca_cert: None };
         save(&dir, &[e]).unwrap();
         // Both refusals come before any adb call (this test has no device).
         let twice = attach(&dir, "emulator-5554", 2, None).unwrap_err().to_string();

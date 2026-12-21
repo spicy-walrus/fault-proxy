@@ -190,8 +190,8 @@ async fn route(req: Request, c: &Control) -> Response {
                 if req.capture_bodies == Some(true) {
                     let mut c = crate::capture::CaptureConfig::default();
                     // Added to the defaults, never in place of them: asking for one more key must not unmask emails.
-                    c.redact.extend(req.redact.unwrap_or_default());
-                    c.redact.extend(doc.redact.iter().cloned()); // the rules document's own `redact` keys
+                    crate::capture::add_keys(&mut c.redact, req.redact.unwrap_or_default());
+                    crate::capture::add_keys(&mut c.redact, doc.redact.iter().cloned()); // the document's own keys
                     s.capture = Some(c);
                 }
                 if let Some(ttl) = req.ttl_secs {
@@ -205,7 +205,16 @@ async fn route(req: Request, c: &Control) -> Response {
             reply(StatusCode::CREATED, json!({"name": req.name, "port": port}))
         }
         (&Method::DELETE, ["v1", "sessions", name]) => match sessions!().end(name) {
-            Ok(s) => reply(StatusCode::OK, json!({"ended": name, "flows": s.flows.summary(), "rules": s.engine.rules(), "expectations": s.engine.verify()})),
+            Ok(s) => {
+                let mut out = json!({"ended": name, "flows": s.flows.summary(), "rules": s.engine.rules(), "expectations": s.engine.verify()});
+                // ?har=1: the HAR of exactly the flows in this summary (the session is already out of the map, so
+                // nothing more can be recorded against it).
+                if query_param(&query, "har").as_deref() == Some("1") {
+                    let keys = s.capture.as_ref().map(|c| c.redact.clone()).unwrap_or_default();
+                    out["har"] = crate::har::build(&s.flows.list(), s.flows.started_unix_ms(), &s.captures, &keys);
+                }
+                reply(StatusCode::OK, out)
+            }
             Err(e) => problem(if e.starts_with("no session") { StatusCode::NOT_FOUND } else { StatusCode::CONFLICT }, e),
         },
         (&Method::GET, ["v1", "sessions", name]) => {
@@ -250,7 +259,7 @@ async fn route(req: Request, c: &Control) -> Response {
                     Ok(ids) => {
                         // A scenario's `redact` keys apply to what this session captures from now on.
                         if let Some(c) = &mut s.capture {
-                            c.redact.extend(doc.redact);
+                            crate::capture::add_keys(&mut c.redact, doc.redact);
                         }
                         reply(StatusCode::CREATED, json!({"armed": ids}))
                     }
@@ -309,8 +318,9 @@ async fn route(req: Request, c: &Control) -> Response {
         (&Method::GET, ["v1", "sessions", name, "flows", id, "body"]) => {
             let mut g = sessions!();
             let s = session!(g, name);
+            let keys = s.capture.as_ref().map(|c| c.redact.clone()).unwrap_or_default();
             match id.parse::<u64>().ok().and_then(|id| s.captures.get(id)) {
-                Some(c) => reply(StatusCode::OK, serde_json::to_value(c).unwrap_or_default()),
+                Some(c) => reply(StatusCode::OK, serde_json::to_value(c.redacted_again(&keys)).unwrap_or_default()),
                 None if s.capture.is_none() => problem(StatusCode::NOT_FOUND, format!("session {name} doesn't capture bodies: create it with capture_bodies")),
                 None => problem(StatusCode::NOT_FOUND, format!("no captured body for flow {id}: only forwarded JSON responses up to 256 KB, last 50 kept")),
             }
@@ -318,7 +328,8 @@ async fn route(req: Request, c: &Control) -> Response {
         (&Method::GET, ["v1", "sessions", name, "har"]) => {
             let mut g = sessions!();
             let s = session!(g, name);
-            reply(StatusCode::OK, crate::har::build(&s.flows.list(), s.flows.started_unix_ms(), &s.captures))
+            let keys = s.capture.as_ref().map(|c| c.redact.clone()).unwrap_or_default();
+            reply(StatusCode::OK, crate::har::build(&s.flows.list(), s.flows.started_unix_ms(), &s.captures, &keys))
         }
         (&Method::GET, ["v1", "sessions", name, "summary"]) => {
             let mut g = sessions!();

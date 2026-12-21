@@ -41,19 +41,25 @@ pub async fn dial(upstream: Option<&str>, target: SocketAddr) -> Result<TcpStrea
     };
     let mut s = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(proxy)).await??;
     s.write_all(connect_request(&target.to_string()).as_bytes()).await?;
-    // One byte at a time, so nothing after the head (the tunnel's first bytes) is read off the stream.
-    let mut head = Vec::new();
-    let mut byte = [0u8; 1];
-    while !head.ends_with(b"\r\n\r\n") {
-        if head.len() >= MAX_REPLY {
-            bail!("upstream proxy {proxy}: CONNECT reply head too long");
+    // One byte at a time, so nothing after the head (the tunnel's first bytes) is read off the stream; one
+    // deadline for the whole head, so a proxy dripping bytes can't hold the tunnel open.
+    let read_head = async {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if head.len() >= MAX_REPLY {
+                bail!("upstream proxy {proxy}: CONNECT reply head too long");
+            }
+            if s.read(&mut byte).await? == 0 {
+                bail!("upstream proxy {proxy} closed the connection during CONNECT");
+            }
+            head.push(byte[0]);
         }
-        let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut byte)).await??;
-        if n == 0 {
-            bail!("upstream proxy {proxy} closed the connection during CONNECT");
-        }
-        head.push(byte[0]);
-    }
+        Ok(head)
+    };
+    let head = tokio::time::timeout(Duration::from_secs(5), read_head)
+        .await
+        .map_err(|_| anyhow::anyhow!("upstream proxy {proxy}: no CONNECT reply within 5 s"))??;
     match reply_status(&head) {
         Some(200) => Ok(s),
         Some(code) => bail!("upstream proxy {proxy} refused CONNECT {target}: {code}"),

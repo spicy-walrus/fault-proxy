@@ -1,0 +1,4 @@
+version: 1
+rules:
+  - match: { path: /x }
+    forward: { rewrite: { headers: { Content-Length: "1" } } }

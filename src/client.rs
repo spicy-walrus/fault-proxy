@@ -41,8 +41,19 @@ impl Client {
         Ok(Self { addr, secret })
     }
 
-    /// Call the API. Returns the status and the JSON body (or the raw text as a JSON string).
+    /// Call the API. Returns the status and the JSON body (or the raw text as a JSON string). A daemon that stops
+    /// answering is given up on after a deadline (a `wait` gets its own timeout plus a margin), and a reply is read
+    /// up to MAX_REPLY; a give-up says the outcome is unknown, and nothing is retried.
     pub async fn call(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, Value)> {
+        let limit = deadline_for(path, body);
+        let unknown = || {
+            let what = if method == "DELETE" { " (the session may or may not have ended)" } else { "" };
+            anyhow!("no complete reply from fault-proxy within {}s: the outcome is unknown{what}", limit.as_secs())
+        };
+        tokio::time::timeout(limit, self.exchange(method, path, body)).await.map_err(|_| unknown())?
+    }
+
+    async fn exchange(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, Value)> {
         let mut sock = TcpStream::connect(self.addr).await.with_context(|| format!("fault-proxy is not listening on {}", self.addr))?;
         let body = body.unwrap_or("");
         let req = format!(
@@ -53,7 +64,10 @@ impl Client {
         );
         sock.write_all(req.as_bytes()).await?;
         let mut raw = Vec::new();
-        sock.read_to_end(&mut raw).await?;
+        (&mut sock).take(MAX_REPLY as u64 + 1).read_to_end(&mut raw).await?;
+        if raw.len() > MAX_REPLY {
+            bail!("the daemon's reply is over {} MB; not read", MAX_REPLY / (1024 * 1024));
+        }
         parse_response(&raw)
     }
 
@@ -64,6 +78,23 @@ impl Client {
             bail!("{status}: {}", value.get("detail").and_then(Value::as_str).unwrap_or(&value.to_string()));
         }
         Ok(value)
+    }
+}
+
+/// The most of a control reply read (a HAR of 10,000 flows with captured bodies is well under this).
+const MAX_REPLY: usize = 256 * 1024 * 1024;
+
+/// How long to wait for a reply: a `wait` for its own `timeout_ms` (default 5 s, at most 120 s) plus 10 s, anything
+/// else 60 s (a large HAR takes a moment to build).
+fn deadline_for(path: &str, body: Option<&str>) -> std::time::Duration {
+    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    if route.ends_with("/wait") {
+        let in_query = query.split('&').find_map(|kv| kv.strip_prefix("timeout_ms=")?.parse::<u64>().ok());
+        let in_body = body.and_then(|b| serde_json::from_str::<Value>(b).ok()).and_then(|v| v.get("timeout_ms")?.as_u64());
+        let ms = in_query.or(in_body).unwrap_or(5_000).min(120_000);
+        std::time::Duration::from_millis(ms + 10_000)
+    } else {
+        std::time::Duration::from_secs(60)
     }
 }
 
@@ -116,27 +147,34 @@ pub fn read_document(path: &Path) -> Result<String> {
     Ok(doc.to_string())
 }
 
-fn inline_body_files(v: &mut serde_json::Value, base: &Path) -> Result<()> {
-    match v {
-        serde_json::Value::Object(map) => {
-            if let Some(serde_json::Value::String(rel)) = map.remove("body_file") {
-                if rel.starts_with('/') || rel.split('/').any(|s| s == "..") {
-                    return Err(anyhow!("body_file must stay inside the rules folder: {rel}"));
-                }
-                let bytes = std::fs::read(base.join(&rel)).with_context(|| format!("read fixture {rel}"))?;
-                match serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    Ok(json) => map.insert("body".into(), json),
-                    Err(_) => map.insert(
-                        "body_text".into(),
-                        serde_json::Value::String(String::from_utf8(bytes).map_err(|_| anyhow!("fixture {rel} is binary: serve it from the daemon's --rules folder"))?),
-                    ),
-                };
-            }
-            map.values_mut().try_for_each(|x| inline_body_files(x, base))
+/// Inline `body_file` where the rules format has it, and nowhere else: a rule's `respond`, and each answer in its
+/// `sequence`. A `body_file` key inside a fixture body or a match is the app's data, left as it is.
+fn inline_body_files(doc: &mut serde_json::Value, base: &Path) -> Result<()> {
+    let Some(rules) = doc.get_mut("rules").and_then(serde_json::Value::as_array_mut) else { return Ok(()) };
+    for respond in rules.iter_mut().filter_map(|r| r.get_mut("respond")) {
+        inline_answer(respond, base)?;
+        if let Some(sequence) = respond.get_mut("sequence").and_then(serde_json::Value::as_array_mut) {
+            sequence.iter_mut().try_for_each(|a| inline_answer(a, base))?;
         }
-        serde_json::Value::Array(items) => items.iter_mut().try_for_each(|x| inline_body_files(x, base)),
-        _ => Ok(()),
     }
+    Ok(())
+}
+
+fn inline_answer(answer: &mut serde_json::Value, base: &Path) -> Result<()> {
+    let Some(map) = answer.as_object_mut() else { return Ok(()) };
+    let Some(serde_json::Value::String(rel)) = map.remove("body_file") else { return Ok(()) };
+    if rel.starts_with('/') || rel.split('/').any(|s| s == "..") {
+        return Err(anyhow!("body_file must stay inside the rules folder: {rel}"));
+    }
+    let bytes = std::fs::read(base.join(&rel)).with_context(|| format!("read fixture {rel}"))?;
+    match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(json) => map.insert("body".into(), json),
+        Err(_) => map.insert(
+            "body_text".into(),
+            serde_json::Value::String(String::from_utf8(bytes).map_err(|_| anyhow!("fixture {rel} is binary: serve it from the daemon's --rules folder"))?),
+        ),
+    };
+    Ok(())
 }
 
 /// A query string from `(key, value)` pairs, skipping unset values and percent-encoding the rest.
@@ -334,6 +372,10 @@ mod tests {
         assert_eq!(doc["rules"][0]["respond"]["body"], serde_json::json!({"items": []}));
         assert_eq!(doc["rules"][1]["respond"]["sequence"][0]["body_text"], "plain");
         assert!(!doc.to_string().contains("body_file"));
+        // A body_file key that is the app's own data (inside a fixture body, or a match) is left alone.
+        std::fs::write(dir.join("data.yaml"), "version: 1\nrules:\n  - id: c\n    match: { path: /c }\n    respond: { status: 200, body: { body_file: not-a-fixture } }\n").unwrap();
+        let data: serde_json::Value = serde_json::from_str(&read_document(&dir.join("data.yaml")).unwrap()).unwrap();
+        assert_eq!(data["rules"][0]["respond"]["body"]["body_file"], "not-a-fixture");
         // The parsed document is still a valid rules document.
         crate::rules::parse(&doc.to_string()).unwrap();
 
@@ -426,6 +468,30 @@ mod tests {
         assert!(!target.exists(), "no partial file under the final name");
         assert_eq!(std::fs::metadata(&tmp).unwrap().len(), big as u64, "the complete copy is kept");
         std::fs::remove_file(&tmp).unwrap();
+    }
+
+    #[test]
+    fn a_wait_gets_its_own_timeout_plus_a_margin_and_everything_else_a_minute() {
+        use std::time::Duration;
+        assert_eq!(deadline_for("/v1/sessions/s/wait", Some(r#"{"match":{},"timeout_ms":30000}"#)), Duration::from_secs(40));
+        assert_eq!(deadline_for("/v1/sessions/s/wait?since=500", Some("{}")), Duration::from_secs(15), "the default 5 s");
+        assert_eq!(deadline_for("/v1/sessions/s/wait", Some(r#"{"timeout_ms":999999}"#)), Duration::from_secs(130), "capped like the daemon caps it");
+        assert_eq!(deadline_for("/v1/sessions/s/har", None), Duration::from_secs(60));
+        assert_eq!(deadline_for("/v1/sessions/s/flows/wait?rule=r&timeout_ms=20000", None), Duration::from_secs(30), "a flow wait's timeout is in its query");
+    }
+
+    #[tokio::test]
+    async fn a_daemon_that_never_answers_is_given_up_on() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await; // accepts, never replies
+        });
+        let c = Client::new(addr, "x".into());
+        let t = std::time::Instant::now();
+        let err = c.call("POST", "/v1/sessions/s/wait", Some(r#"{"timeout_ms":0}"#)).await.unwrap_err().to_string();
+        assert!(err.contains("outcome is unknown") && t.elapsed() < std::time::Duration::from_secs(12), "{err} after {:?}", t.elapsed());
     }
 
     #[test]

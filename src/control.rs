@@ -266,13 +266,14 @@ async fn route(req: Request, c: &Control) -> Response {
             Ok(doc) => {
                 let mut g = sessions!();
                 let s = session!(g, name);
+                let warnings = s.engine.arm_warnings(&doc, s.capture.is_some());
                 match s.engine.arm_all(doc.rules, doc.expect, now) {
                     Ok(ids) => {
                         // A scenario's `redact` keys apply to what this session captures from now on.
                         if let Some(c) = &mut s.capture {
                             crate::capture::add_keys(&mut c.redact, doc.redact);
                         }
-                        reply(StatusCode::CREATED, json!({"armed": ids}))
+                        reply(StatusCode::CREATED, json!({"armed": ids, "warnings": warnings}))
                     }
                     Err(err) => problem(StatusCode::CONFLICT, err),
                 }
@@ -358,6 +359,41 @@ async fn route(req: Request, c: &Control) -> Response {
             let s = session!(g, name);
             reply(StatusCode::OK, json!({"session": name, "flows": s.flows.summary(), "rules": s.engine.rules(), "expectations": s.engine.verify()}))
         }
+        (&Method::POST, ["v1", "sessions", name, "flows", "wait"]) => {
+            // Until `count` flows match the filter with a final outcome (a paced one still pending doesn't count):
+            // "the fault was served", not only "the request arrived". From the last arm or reset, or after `since`.
+            let filter = match crate::flows::FlowFilter::from_query(&query) {
+                Ok(f) => f,
+                Err(e) => return problem(StatusCode::BAD_REQUEST, e),
+            };
+            let num = |k: &str, default: u64| query_param(&query, k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(default);
+            let (count, deadline) = (num("count", 1), now + Duration::from_millis(num("timeout_ms", 5_000).min(120_000)));
+            let (instance, from_ms) = {
+                let mut g = sessions!();
+                let s = session!(g, name);
+                (s.instance, s.flows.ms_at(s.engine.last_armed))
+            };
+            loop {
+                let ids: Vec<u64> = {
+                    let mut g = sessions!();
+                    let Some(s) = g.by_instance_mut(instance) else {
+                        return problem(StatusCode::CONFLICT, format!("session {name} ended (or was replaced) while waiting"));
+                    };
+                    s.flows
+                        .iter()
+                        .filter(|f| filter.matches(f) && f.outcome != "throttled-pending" && (filter.since.is_some() || f.at_ms >= from_ms))
+                        .map(|f| f.id)
+                        .collect()
+                };
+                if ids.len() as u64 >= count {
+                    return reply(StatusCode::OK, json!({"matched": ids.len(), "flows": ids}));
+                }
+                if Instant::now() >= deadline {
+                    return problem(StatusCode::REQUEST_TIMEOUT, format!("saw {} of {count} matching flows", ids.len()));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
         (&Method::POST, ["v1", "sessions", name, "wait"]) => {
             let w: WaitBody = match serde_json::from_slice(&body) {
                 Ok(w) => w,
@@ -367,17 +403,20 @@ async fn route(req: Request, c: &Control) -> Response {
             // Count from the last arm (or reset) unless `?since=<ms>` reaches back: a request the app made before the
             // test armed its fault must not end the wait.
             let back = query_param(&query, "since").and_then(|v| v.parse::<u64>().ok()).and_then(|ms| now.checked_sub(Duration::from_millis(ms)));
-            let since = match back {
-                Some(t) => t,
-                None => {
-                    let mut g = sessions!();
-                    session!(g, name).engine.last_armed
-                }
+            // The wait belongs to this session instance: if it ends (or another of the same name replaces it) while
+            // waiting, the wait ends too, and never counts the replacement's requests.
+            let (instance, since) = {
+                let mut g = sessions!();
+                let s = session!(g, name);
+                (s.instance, back.unwrap_or(s.engine.last_armed))
             };
             loop {
                 let seen = {
                     let mut g = sessions!();
-                    match session!(g, name).engine.count_matching(&w.matcher, since) {
+                    let Some(s) = g.by_instance_mut(instance) else {
+                        return problem(StatusCode::CONFLICT, format!("session {name} ended (or was replaced) while waiting"));
+                    };
+                    match s.engine.count_matching(&w.matcher, since) {
                         Ok(n) => n,
                         Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e),
                     }

@@ -1,0 +1,4 @@
+version: 1
+rules:
+  - match: { path: /x, session: lane-a }
+    block: {}

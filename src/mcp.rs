@@ -124,6 +124,22 @@ pub struct WaitFor {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct WaitForFlow {
+    /// The rule that should have handled it (its id).
+    pub rule: Option<String>,
+    pub status: Option<u16>,
+    /// e.g. `served`, `forwarded`, `failed:reset`, `throttled`.
+    pub outcome: Option<String>,
+    /// Rules path syntax: `{name}` one segment, `**` the rest.
+    pub path: Option<String>,
+    pub method: Option<String>,
+    /// How many flows to wait for (default 1).
+    pub count: Option<u64>,
+    /// Give up after this long (default 10000, max 120000).
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct Expectations {
     /// A list of `{"name", "match", "count", "body_keys"?, "within_ms"?}`.
     pub expectations: Value,
@@ -396,7 +412,7 @@ impl FaultProxyMcp {
 
     #[tool(description = "Disarm one rule by id.", annotations(idempotent_hint = true, open_world_hint = false))]
     async fn rule_disarm(&self, Parameters(p): Parameters<RuleId>) -> Result<CallToolResult, McpError> {
-        if p.id.contains(['/', '?', '#', '%', ' ', '\r', '\n']) {
+        if !p.id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) {
             return Err(McpError::invalid_params(format!("no armed rule has the id {:?}", p.id), None));
         }
         self.api("DELETE", &format!("{}/rules/{}", self.s(), p.id), None).await
@@ -441,6 +457,20 @@ impl FaultProxyMcp {
     async fn wait_for(&self, Parameters(p): Parameters<WaitFor>) -> Result<CallToolResult, McpError> {
         let body = json!({"match": p.matcher, "count": p.count.unwrap_or(1), "timeout_ms": p.timeout_ms.unwrap_or(10_000).min(120_000)});
         self.api("POST", &format!("{}/wait", self.s()), Some(body.to_string())).await
+    }
+
+    #[tool(description = "Block until flows with a final outcome match (rule, status, outcome, path, method): proof the fault you armed was served, or that the retry was forwarded. Counts from the last arm or reset. Prefer it to wait_for before claiming the UI shows a fault.", annotations(read_only_hint = true, open_world_hint = false))]
+    async fn wait_for_flow(&self, Parameters(p): Parameters<WaitForFlow>) -> Result<CallToolResult, McpError> {
+        let q = crate::client::query(&[
+            ("rule", p.rule),
+            ("status", p.status.map(|s| s.to_string())),
+            ("outcome", p.outcome),
+            ("path", p.path),
+            ("method", p.method),
+            ("count", Some(p.count.unwrap_or(1).to_string())),
+            ("timeout_ms", Some(p.timeout_ms.unwrap_or(10_000).min(120_000).to_string())),
+        ]);
+        self.api("POST", &format!("{}/flows/wait?{q}", self.s()), None).await
     }
 
     #[tool(description = "Add expectations (checked by `verify`). Results report counts and pass/fail only.", annotations(open_world_hint = false))]

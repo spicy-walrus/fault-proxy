@@ -430,21 +430,16 @@ async fn tcp_stream(mut phone: ipstack::IpStackTcpStream, shared: Arc<Shared>, c
     if dst.port() == 853 {
         return Ok(()); // refuse DNS over TLS fast: phones fall back to plain DNS through the tunnel
     }
-    // Peek: a CONNECT (a Wi-Fi HTTP proxy still set on the phone) and/or a TLS ClientHello.
-    let mut head = vec![0u8; 16 * 1024];
-    let mut n = timeout(Duration::from_millis(3000), phone.read(&mut head)).await.unwrap_or(Ok(0))?;
-    head.truncate(n);
+    // Peek: a CONNECT (a Wi-Fi HTTP proxy still set on the phone) and/or a TLS ClientHello, read until either is
+    // whole (a hello split across packets is still read for its name), within a size and time bound.
+    let mut head = read_head(&mut phone, Vec::new()).await?;
     let mut host: Option<String> = None;
     if let Some((target, port, used)) = parse_connect(&head) {
         phone.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
         dst = tokio::net::lookup_host((target.as_str(), port)).await?.next().context("CONNECT target did not resolve")?;
         host = Some(target);
         head.drain(..used);
-        if head.is_empty() {
-            head.resize(16 * 1024, 0);
-            n = timeout(Duration::from_millis(3000), phone.read(&mut head)).await.unwrap_or(Ok(0))?;
-            head.truncate(n);
-        }
+        head = read_head(&mut phone, head).await?;
     }
     let sni = tls_sni(&head);
     if let Some(s) = &sni {
@@ -472,10 +467,83 @@ async fn tcp_stream(mut phone: ipstack::IpStackTcpStream, shared: Arc<Shared>, c
     Ok(())
 }
 
+/// The most read before deciding how to route a connection, and for how long.
+const HEAD_MAX: usize = 16 * 1024 + 5;
+const HEAD_WAIT: Duration = Duration::from_millis(3000);
+
+/// Whether `head` is an unfinished CONNECT request or an unfinished TLS record: reading more can change the route.
+fn needs_more(head: &[u8]) -> bool {
+    if head.is_empty() {
+        return true;
+    }
+    if b"CONNECT ".starts_with(&head[..head.len().min(8)]) {
+        return !head.windows(4).any(|w| w == b"\r\n\r\n");
+    }
+    if head[0] == 0x16 {
+        // A TLS record: 5 header bytes, then its length.
+        return head.len() < 5 || head.len() < 5 + usize::from(u16::from_be_bytes([head[3], head[4]]));
+    }
+    false
+}
+
+/// Read from `io` onto `head` until it can be routed (`needs_more` says no), the peer stops, HEAD_MAX bytes, or
+/// HEAD_WAIT has passed. All bytes read are kept: they are replayed to wherever the connection goes.
+async fn read_head<R: tokio::io::AsyncRead + Unpin>(io: &mut R, mut head: Vec<u8>) -> std::io::Result<Vec<u8>> {
+    let deadline = tokio::time::Instant::now() + HEAD_WAIT;
+    let mut buf = [0u8; 4096];
+    while needs_more(&head) && head.len() < HEAD_MAX {
+        match tokio::time::timeout_at(deadline, io.read(&mut buf)).await {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => head.extend_from_slice(&buf[..n.min(HEAD_MAX - head.len())]),
+            Ok(Err(e)) => return Err(e),
+        }
+    }
+    Ok(head)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_head_needs_more_only_while_a_connect_or_tls_record_is_unfinished() {
+        assert!(needs_more(b""));
+        assert!(needs_more(b"CONN"));
+        assert!(needs_more(b"CONNECT api.example.com:443 HTTP/1.1\r\n"));
+        assert!(!needs_more(b"CONNECT api.example.com:443 HTTP/1.1\r\n\r\n"));
+        assert!(needs_more(&[0x16, 0x03, 0x01, 0x00, 0x10, 1, 2]), "a TLS record of 16 bytes, 2 in");
+        assert!(!needs_more(&[[0x16, 0x03, 0x01, 0x00, 0x02].as_slice(), &[1, 2]].concat()), "the whole record");
+        assert!(!needs_more(b"GET / HTTP/1.1\r\n"), "plain bytes: route on what is there");
+    }
+
+    /// A minimal TLS ClientHello record naming `host` (enough for `tls_sni`).
+    fn tls_hello(host: &str) -> Vec<u8> {
+        let name = host.as_bytes();
+        let be16 = |n: usize| (n as u16).to_be_bytes();
+        let sni: Vec<u8> = [&be16(name.len() + 3)[..], &[0], &be16(name.len()), name].concat();
+        let ext: Vec<u8> = [&[0u8, 0][..], &be16(sni.len()), &sni].concat();
+        let body: Vec<u8> = [&[3u8, 3][..], &[7u8; 32], &[0], &be16(2), &[0x13, 0x01], &[1, 0], &be16(ext.len()), &ext].concat();
+        let hs: Vec<u8> = [&[1u8][..], &[0, (body.len() >> 8) as u8, body.len() as u8], &body].concat();
+        [&[0x16u8, 3, 1][..], &be16(hs.len()), &hs].concat()
+    }
+
+    #[tokio::test]
+    async fn a_hello_split_across_packets_is_read_whole_and_nothing_is_lost() {
+        let hello = tls_hello("api.example.com");
+        let (mut phone, mut far) = tokio::io::duplex(64 * 1024);
+        let (first, second) = hello.split_at(20);
+        let (first, second) = (first.to_vec(), second.to_vec());
+        tokio::spawn(async move {
+            far.write_all(&first).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            far.write_all(&second).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let head = read_head(&mut phone, Vec::new()).await.unwrap();
+        assert_eq!(head, hello, "every byte, in order");
+        assert_eq!(crate::sniff::tls_sni(&head).as_deref(), Some("api.example.com"), "the name is found");
+    }
 
     #[test]
     fn dns_goes_to_this_machines_resolver() {

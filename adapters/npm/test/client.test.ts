@@ -60,6 +60,7 @@ test("a session on its own port answers from its rules, counts, and closes its p
   assert.match(s.proxy ?? "", /^http:\/\/127\.0\.0\.1:\d+$/);
   assert.equal(await getVia(s.port!, "api.example.test", "/v1/status"), "HTTP/1.1 503 Service Unavailable");
   assert.equal(await s.wait({ path: "/v1/status" }, { timeoutMs: 2_000 }), 1);
+  assert.equal((await s.waitForFlow({ rule: "down", status: 503, outcome: "served" }, { timeoutMs: 2_000 })).length, 1, "the fault was served by that rule");
   assert.equal((await s.summary()).flows.by_rule.down, 1);
 
   const id = await s.arm({ match: { path: "/v1/other" }, respond: { status: 418 } });
@@ -145,4 +146,20 @@ test("the fixture uses the lane's session when the runner set one, otherwise a p
   assert.ok(seen?.port, "a per-test session gets its own port");
   const names = (await (await FaultProxy.connect()).health()).sessions;
   assert.ok(!names.includes("test-t-2"), "ended after the test");
+
+  // A lane with its own port: the fixture hands it over with that port.
+  const fp = await FaultProxy.connect();
+  const lane = await fp.createSession("lane-1", { port: 0 });
+  process.env.FAULT_PROXY_SESSION = "lane-1";
+  await faultProxyFixtures.faultSession({}, async (s) => void (seen = s), { testId: "t-3" });
+  delete process.env.FAULT_PROXY_SESSION;
+  assert.equal(seen?.port, lane.port, "the lane's own port");
+  assert.equal(seen?.proxy, lane.proxy);
+  await lane.end();
+
+  // An expectation the test didn't meet fails it at the end.
+  await assert.rejects(
+    faultProxyFixtures.faultSession({}, async (s) => s.expect([{ name: "bills twice", match: { path: "/v2/bills" }, count: 2 }]), { testId: "t-4" }),
+    /unmet expectations: bills twice \(seen 0\)/,
+  );
 });

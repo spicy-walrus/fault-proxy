@@ -1,0 +1,5 @@
+version: 1
+rules:
+  - id: cut.at-limit_1
+    match: { path: /x }
+    fail: { kind: truncate, after_bytes: 8388608 }

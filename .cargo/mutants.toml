@@ -1,6 +1,7 @@
 # Mutation testing (cargo-mutants) scoped to the pure logic, where a missed bug means a false green:
 # rule matching and limits, sessions, redaction, and the parsers behind doctor/CLI/device.
-# proxy.rs, wireguard.rs, main.rs and mcp.rs are I/O-heavy: covered by the integration tests, not mutated here.
+# proxy.rs, wireguard.rs, main.rs and mcp.rs are I/O-heavy: covered by the integration tests, not mutated here. The
+# body streaming they use (pacing, capture copy, bounded reads) lives in body.rs, tested with paused time, and is.
 examine_globs = [
   "src/engine.rs",
   "src/rules.rs",
@@ -14,6 +15,7 @@ examine_globs = [
   "src/ca_page.rs",
   "src/nocache.rs",
   "src/upstream.rs",
+  "src/body.rs",
 ]
 # These only shell out (adb, openssl, socketfilterfw, the routing table) or read the environment: a unit test would
 # test a fake. They were proved on real emulators and phones; their pure parts (previous_setting, attach's

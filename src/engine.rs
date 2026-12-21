@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::rules::{
     Action, Answer, Count, Document, Expectation, HeaderMatch, Match, PathPattern, QueryMatch, Rule, WriteAllowance, host_matches,
@@ -262,6 +262,33 @@ impl Engine {
             .collect()
     }
 
+    /// What arming `doc` into this running session would not do, in words: the session keeps its own targets and
+    /// write allowances (they are set when it is created), and a rule this session will never see is no fault.
+    pub fn arm_warnings(&self, doc: &crate::rules::Document, capturing: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        let new_targets: Vec<&String> = doc.targets.iter().filter(|t| !self.targets.iter().any(|x| x.eq_ignore_ascii_case(t))).collect();
+        if !new_targets.is_empty() {
+            out.push(format!("targets not applied: {new_targets:?} (a running session keeps its targets; create the session with this document to use them)"));
+        }
+        if !doc.allow_writes.is_empty() {
+            out.push("allow_writes not applied (a running session keeps its write allowances; create the session with this document to use them)".into());
+        }
+        if !doc.redact.is_empty() && !capturing {
+            out.push("redact has no effect: this session doesn't capture bodies".into());
+        }
+        for (i, r) in doc.rules.iter().enumerate() {
+            let at = r.id.clone().unwrap_or_else(|| format!("rules[{i}]"));
+            match &r.matcher.host {
+                None if self.targets.is_empty() => out.push(format!("{at}: names no host and the session has no targets, so it will never see a request (add match.host)")),
+                Some(h) if !self.targets.is_empty() && !self.targets.iter().any(|t| host_matches(t, h) || host_matches(h, t)) => {
+                    out.push(format!("{at}: host {h} isn't one of this session's targets, so it is never decrypted"))
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
     /// Is this host one we decrypt? With no targets listed, any host a rule names counts.
     pub fn is_target(&self, host: &str) -> bool {
         if self.targets.is_empty() {
@@ -356,6 +383,56 @@ impl Engine {
         Decision::Forward
     }
 
+    /// What this engine would do with `req`, and why: whether its host is decrypted, whether the write block
+    /// applies, each rule's verdict (which part of its `match` failed, or which limit makes it skip), and the
+    /// result. For a fresh engine built from a file (`fault-proxy rules explain`): it runs the real decision, so
+    /// counters move; never call it on a live session's engine.
+    pub fn explain(&mut self, req: &Request<'_>, now: Instant) -> Value {
+        let decrypted = self.is_target(req.host);
+        let write_blocked = self.write_block
+            && !SAFE_METHODS.iter().any(|m| m.eq_ignore_ascii_case(req.method))
+            && decrypted
+            && !self.allow_writes.iter().any(|(a, pattern)| {
+                a.host.as_deref().is_none_or(|h| host_matches(h, req.host)) && a.method.contains(req.method) && pattern.matches(req.path)
+            });
+        let rules: Vec<Value> = self
+            .rules
+            .iter()
+            .map(|r| {
+                let failed: Vec<String> = field_mismatches(&r.rule.matcher, req);
+                let verdict = if !failed.is_empty() {
+                    format!("no match: {}", failed.join(", "))
+                } else if write_blocked && contacts_backend(&r.rule.action) {
+                    "matches, but would send a write to the backend that allow_writes doesn't allow: skipped".into()
+                } else {
+                    let l = &r.rule.limits;
+                    let mut notes = Vec::new();
+                    if l.after > 0 {
+                        notes.push(format!("skips its first {} matches", l.after));
+                    }
+                    if let Some(p) = l.probability {
+                        notes.push(format!("fires with probability {p} (seeded)"));
+                    }
+                    if let Some(t) = l.times {
+                        notes.push(format!("at most {t} times"));
+                    }
+                    if notes.is_empty() { "matches".into() } else { format!("matches ({})", notes.join("; ")) }
+                };
+                json!({"id": r.id, "verdict": verdict})
+            })
+            .collect();
+        let result = if !decrypted {
+            "tunnelled unread: the host is not a target, so no rule sees it".to_string()
+        } else {
+            match self.decide(req, now) {
+                Decision::Rule { rule_id, .. } => format!("handled by {rule_id}"),
+                Decision::Blocked => "blocked: a write to a target that no rule answers and allow_writes doesn't allow (403)".into(),
+                Decision::Forward => "forwarded unchanged: no rule handles it".into(),
+            }
+        };
+        json!({"decrypted": decrypted, "write_blocked": write_blocked, "rules": rules, "result": result})
+    }
+
     /// Every expectation's count since it was armed (or the last reset), and whether it passes.
     pub fn verify(&self) -> Vec<ExpectationResult> {
         self.expectations.iter().map(|x| ExpectationResult { name: x.e.name.clone(), count: x.count, passed: x.e.count.accepts(x.count) }).collect()
@@ -395,6 +472,19 @@ impl Engine {
             *since = now;
         }
     }
+}
+
+/// Which parts of `m` don't match `req` (`host`, `path`, ...): each part tested on its own, with the same matcher.
+fn field_mismatches(m: &Match, req: &Request<'_>) -> Vec<String> {
+    let Ok(Value::Object(fields)) = serde_json::to_value(m) else { return Vec::new() };
+    fields
+        .into_iter()
+        .filter(|(key, value)| {
+            let one: Option<Match> = serde_json::from_value(json!({ key.as_str(): value })).ok();
+            one.and_then(|one| Compiled::new(&one).ok().map(|c| !matches(&one, &c, req))).unwrap_or(true)
+        })
+        .map(|(key, _)| key)
+        .collect()
 }
 
 fn matches(m: &Match, c: &Compiled, req: &Request<'_>) -> bool {

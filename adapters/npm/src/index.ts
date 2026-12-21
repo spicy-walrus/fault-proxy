@@ -81,7 +81,12 @@ export class FaultProxy {
 
   /** @internal */
   async call<T = any>(method: string, path: string, body?: unknown, what = `${method} ${path}`): Promise<T> {
+    // A daemon that stops answering is given up on, as the CLI does: a wait for its own timeout plus 10 s, else 60 s.
+    const [route, query = ""] = path.split("?");
+    const fromQuery = new URLSearchParams(query).get("timeout_ms");
+    const waitMs = route.endsWith("/wait") ? Math.min(Number(fromQuery ?? (body as { timeout_ms?: number })?.timeout_ms ?? 5_000), 120_000) : undefined;
     const res = await fetch(this.base + path, {
+      signal: AbortSignal.timeout(waitMs === undefined ? 60_000 : waitMs + 10_000),
       method,
       headers: { Authorization: `Bearer ${this.#secret}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
       body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
@@ -116,10 +121,10 @@ export class FaultProxy {
     return new Session(this, name, created.port ?? undefined);
   }
 
-  /** An existing session (`default`, or one a runner created for this lane). */
+  /** An existing session (`default`, or one a runner created for this lane), with its own port if it has one. */
   async session(name: string): Promise<Session> {
-    await this.call("GET", `/v1/sessions/${encodeURIComponent(name)}`, undefined, `session ${name}`);
-    return new Session(this, name, undefined);
+    const s = await this.call<{ client?: { port?: number | null } }>("GET", `/v1/sessions/${encodeURIComponent(name)}`, undefined, `session ${name}`);
+    return new Session(this, name, s.client?.port ?? undefined);
   }
 }
 
@@ -187,6 +192,17 @@ export class Session {
     return (await this.#fp.call<{ flows: Record<string, unknown>[] }>("GET", this.#path(`/flows?${q}`))).flows;
   }
 
+  /**
+   * Wait until flows with a final outcome match `filter` (rule, status, outcome, path, method): proof the fault was
+   * served by the rule you meant, or that the retry was forwarded. Counts from the last arm or reset. Returns ids.
+   */
+  async waitForFlow(filter: Omit<FlowFilter, "since" | "limit">, options: { count?: number; timeoutMs?: number } = {}): Promise<number[]> {
+    const q = new URLSearchParams(Object.entries(filter).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v)]));
+    q.set("count", String(options.count ?? 1));
+    q.set("timeout_ms", String(options.timeoutMs ?? 30_000));
+    return (await this.#fp.call<{ flows: number[] }>("POST", this.#path(`/flows/wait?${q}`), undefined, "wait for flow")).flows;
+  }
+
   async reset(): Promise<void> {
     await this.#fp.call("POST", this.#path("/reset"));
   }
@@ -232,6 +248,10 @@ export class Session {
  * Fixtures for Playwright-style runners (`test.extend(faultProxyFixtures)`): `faultSession` is the lane's session
  * when the runner set FAULT_PROXY_SESSION, otherwise a fresh per-test session on its own port, ended after the test.
  * Point the browser context at `faultSession.proxy` (Playwright `use: { proxy: { server } }`).
+ *
+ * A fresh session's expectations are checked when it ends: an unmet one fails the test (after the test's own
+ * failure, if it had one). A lane's session is shared by the lane's tests, so it is not ended or verified here:
+ * whoever created the lane verifies it when the lane ends.
  */
 export const faultProxyFixtures = {
   faultSession: async ({}: object, use: (s: Session) => Promise<void>, testInfo: { testId: string }) => {
@@ -242,10 +262,15 @@ export const faultProxyFixtures = {
       return;
     }
     const session = await fp.createSession(`test-${testInfo.testId}`.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 60), { port: 0 });
+    let ended: Awaited<ReturnType<Session["end"]>> | undefined;
     try {
       await use(session);
     } finally {
-      await session.end();
+      ended = await session.end();
+    }
+    const unmet = ended.expectations.filter((e) => !e.passed) as { name?: string; count?: number }[];
+    if (unmet.length) {
+      throw new FaultProxyError(200, `unmet expectations: ${unmet.map((e) => `${e.name} (seen ${e.count})`).join(", ")}`, `session ${session.name}`);
     }
   },
 };

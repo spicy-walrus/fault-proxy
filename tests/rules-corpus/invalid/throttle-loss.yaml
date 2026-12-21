@@ -1,0 +1,4 @@
+version: 1
+rules:
+  - match: { path: /x }
+    throttle: { down_kbps: 64, loss_pct: 5 }

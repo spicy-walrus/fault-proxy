@@ -31,16 +31,22 @@ fn status(d: &Decision) -> Option<u16> {
 }
 
 #[test]
-fn every_example_parses_and_the_broken_file_is_rejected() {
-    for entry in std::fs::read_dir("examples").unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_some_and(|e| e == "yaml") {
-            let text = std::fs::read_to_string(&path).unwrap();
-            rules::parse(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        }
+fn the_parser_agrees_with_the_schema_on_the_shared_corpus() {
+    // The same files scripts/check_schema.py checks against the JSON Schema: examples and valid/ parse,
+    // each file in invalid/ (one problem each, mostly) is refused.
+    let yaml = |dir: &str| -> Vec<std::path::PathBuf> {
+        let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "yaml")).collect();
+        files.sort();
+        files
+    };
+    for path in yaml("examples").into_iter().chain(yaml("tests/rules-corpus/valid")) {
+        rules::parse(&std::fs::read_to_string(&path).unwrap()).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     }
-    let broken = std::fs::read_to_string("tests/schema-invalid/two-actions-and-bad-path.yaml").unwrap();
-    assert!(rules::parse(&broken).is_err());
+    let invalid = yaml("tests/rules-corpus/invalid");
+    assert!(invalid.len() >= 9, "the corpus is there");
+    for path in invalid {
+        assert!(rules::parse(&std::fs::read_to_string(&path).unwrap()).is_err(), "{} should be refused", path.display());
+    }
 }
 
 #[test]
@@ -427,4 +433,41 @@ fn a_dropped_body_never_answers_a_body_check_in_wait() {
     e.decide(&Request { host: "api.example.com", method: "POST", path: "/reading", body: Some(&small), body_len: 12, ..Default::default() }, now);
     let kept = e.count_matching(&serde_json::from_value(json!({"path": "/reading", "body": [{"pointer": "/reading", "equals": 2}]})).unwrap(), now).unwrap();
     assert_eq!(kept, 1, "a kept body still answers");
+}
+
+#[test]
+fn rule_ids_use_one_url_safe_set_of_characters() {
+    assert!(rules::parse("version: 1\nrules:\n  - id: bills-503.v2_a\n    match: { path: /x }\n    block: {}\n").is_ok());
+    for bad in ["\"bills down\"", "\"a/b\"", "\"50%\"", "\"\"", &"a".repeat(65)] {
+        let doc = format!("version: 1\nrules:\n  - id: {bad}\n    match: {{ path: /x }}\n    block: {{}}\n");
+        assert!(rules::parse(&doc).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn arming_into_a_running_session_says_what_it_wont_do() {
+    let (e, _) = engine("version: 1\ntargets: [api.example.com]\n");
+    let doc = rules::parse("version: 1\ntargets: [api.example.com, other.example.com]\nallow_writes:\n  - { method: POST, path: /x }\nredact: [email]\nrules:\n  - id: here\n    match: { host: api.example.com, path: /a }\n    block: {}\n  - id: elsewhere\n    match: { host: cdn.example.net, path: /b }\n    block: {}\n").unwrap();
+    let w = e.arm_warnings(&doc, false).join("\n");
+    assert!(w.contains("other.example.com") && !w.contains("[\"api.example.com\""), "only the new target: {w}");
+    assert!(w.contains("allow_writes not applied") && w.contains("redact has no effect"), "{w}");
+    assert!(w.contains("elsewhere: host cdn.example.net") && !w.lines().any(|l| l.starts_with("here:")), "{w}");
+    let (empty, _) = engine("version: 1\n");
+    let path_only = rules::parse("version: 1\nrules:\n  - id: p\n    match: { path: /a }\n    block: {}\n").unwrap();
+    assert!(empty.arm_warnings(&path_only, false).iter().any(|x| x.contains("never see a request")));
+    let clean = rules::parse("version: 1\nrules:\n  - id: ok\n    match: { host: api.example.com, path: /a }\n    block: {}\n").unwrap();
+    assert!(e.arm_warnings(&clean, true).is_empty(), "nothing to say");
+}
+
+#[test]
+fn explain_names_the_rule_and_why_the_others_dont_match() {
+    let (mut e, now) = engine("version: 1\ntargets: [api.example.com]\nrules:\n  - id: bills\n    match: { method: GET, path: /v2/bills }\n    respond: { status: 503 }\n    limits: { times: 1, after: 0 }\n  - id: post-only\n    match: { method: POST, path: /v2/bills }\n    block: {}\n");
+    let x = e.explain(&get("/v2/bills"), now);
+    assert_eq!(x["result"], "handled by bills");
+    assert_eq!(x["rules"][0]["verdict"], "matches (at most 1 times)");
+    assert_eq!(x["rules"][1]["verdict"], "no match: method");
+    let w = e.explain(&Request { host: "api.example.com", method: "PUT", path: "/v2/bills", ..Default::default() }, now);
+    assert!(w["write_blocked"] == true && w["result"].as_str().unwrap().starts_with("blocked"), "{w}");
+    let t = e.explain(&Request { host: "cdn.example.net", method: "GET", path: "/x", ..Default::default() }, now);
+    assert!(t["result"].as_str().unwrap().starts_with("tunnelled"), "{t}");
 }

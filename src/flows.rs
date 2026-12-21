@@ -144,6 +144,11 @@ impl FlowLog {
         }
     }
 
+    /// Milliseconds from this log's start to `t` (0 if `t` is earlier): the scale of a flow's `at_ms`.
+    pub fn ms_at(&self, t: Instant) -> u64 {
+        t.saturating_duration_since(self.started).as_millis() as u64
+    }
+
     /// The flows, oldest first, without copying them.
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Flow> {
         self.flows.iter()

@@ -911,6 +911,47 @@ async fn rewrites_that_cannot_read_the_body_whole_still_answer() {
 }
 
 #[tokio::test]
+async fn a_wait_ends_when_its_session_ends_and_never_counts_a_replacement() {
+    let h = harness("version: 1\n", false).await;
+    let doc = "version: 1\ntargets: [localhost]\n";
+    let make = || serde_json::json!({"name": "w", "client": {"port": 0}, "document": doc}).to_string();
+    h.control.ok("POST", "/v1/sessions", Some(&make())).await.unwrap();
+    let waiting = {
+        let c = h.control.clone();
+        tokio::spawn(async move { c.call("POST", "/v1/sessions/w/wait", Some(r#"{"match": {"path": "/hello"}, "timeout_ms": 5000}"#)).await.unwrap() })
+    };
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    h.control.ok("DELETE", "/v1/sessions/w", None).await.unwrap();
+    // A new session of the same name, and the request the old wait was waiting for, into the new one.
+    let port = h.control.ok("POST", "/v1/sessions", Some(&make())).await.unwrap()["port"].as_u64().unwrap() as u16;
+    https_via(&h, ([127, 0, 0, 1], port).into(), &h.proxy_ca, &get("/hello")).await.unwrap();
+    let (status, body) = waiting.await.unwrap();
+    assert_eq!(status, 409, "ended with its session, not satisfied by the replacement: {body}");
+}
+
+#[tokio::test]
+async fn wait_for_flow_sees_the_served_fault_and_then_the_forwarded_retry() {
+    let h = harness(&format!("{TARGET}rules:\n  - id: once\n    match: {{ path: /hello }}\n    respond: {{ status: 503 }}\n    limits: {{ times: 1 }}\n"), false).await;
+    let waiting = {
+        let c = h.control.clone();
+        tokio::spawn(async move { c.call("POST", "/v1/sessions/default/flows/wait?rule=once&status=503&outcome=served&timeout_ms=5000", None).await.unwrap() })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    https(&h, &h.proxy_ca, &get("/hello")).await.unwrap();
+    let (status, body) = waiting.await.unwrap();
+    assert_eq!((status, body["matched"].as_u64()), (200, Some(1)), "{body}");
+    https(&h, &h.proxy_ca, &get("/hello")).await.unwrap();
+    let retry = h.control.ok("POST", "/v1/sessions/default/flows/wait?path=/hello&outcome=forwarded&status=200&timeout_ms=2000", None).await.unwrap();
+    assert_eq!(retry["matched"], 1, "the retry was forwarded: {retry}");
+    let (late, _) = h.control.call("POST", "/v1/sessions/default/flows/wait?rule=once&count=2&timeout_ms=200", None).await.unwrap();
+    assert_eq!(late, 408, "only one 503 was served");
+    // After a reset, the earlier flows are not this run's.
+    h.control.ok("POST", "/v1/sessions/default/reset", None).await.unwrap();
+    let (fresh, _) = h.control.call("POST", "/v1/sessions/default/flows/wait?path=/hello&timeout_ms=200", None).await.unwrap();
+    assert_eq!(fresh, 408);
+}
+
+#[tokio::test]
 async fn truncate_cuts_a_stream_without_waiting_for_its_end() {
     let exact = harness(&format!("{TARGET}rules:\n  - match: {{ path: /stream }}\n    fail: {{ kind: truncate, after_bytes: 12 }}\n"), false).await;
     let t = Instant::now();

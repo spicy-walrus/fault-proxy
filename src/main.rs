@@ -89,6 +89,11 @@ enum Command {
     },
     /// Validate a rules document locally (no daemon needed).
     Lint { file: PathBuf },
+    /// Offline rule questions (no daemon, no counters touched).
+    Rules {
+        #[command(subcommand)]
+        action: RulesAction,
+    },
     /// Recent flows, newest first. Every filter given must match.
     Flows {
         #[arg(long, default_value_t = 50)]
@@ -133,6 +138,25 @@ enum Command {
     Wait {
         #[arg(long)]
         path: String,
+        #[arg(long)]
+        method: Option<String>,
+        #[arg(long, default_value_t = 1)]
+        count: u64,
+        #[arg(long, default_value_t = 30_000)]
+        timeout_ms: u64,
+    },
+    /// Wait until flows with a final outcome match: the fault was served by the rule you meant, not only "a request
+    /// arrived" (e.g. `--rule bills-503 --status 503`, then `--outcome forwarded --status 200` for the retry).
+    /// Counts from the last arm or reset. Prints the matching flow ids; exits 1 on timeout.
+    WaitFlow {
+        #[arg(long)]
+        rule: Option<String>,
+        #[arg(long)]
+        status: Option<u16>,
+        #[arg(long)]
+        outcome: Option<String>,
+        #[arg(long)]
+        path: Option<String>,
         #[arg(long)]
         method: Option<String>,
         #[arg(long, default_value_t = 1)]
@@ -266,6 +290,23 @@ fn show_peer(dir: &std::path::Path, peer: &fault_proxy::wireguard::PeerFile, end
 Peer {} ({}): scan in the WireGuard app, or import {}
 The QR code and file hold this phone's private key; don't share them.", peer.name, peer.address, file.display());
     Ok(())
+}
+
+#[derive(Subcommand)]
+enum RulesAction {
+    /// Which rule would handle a request, and why the others don't: target, write policy, each rule's verdict.
+    /// e.g. `fault-proxy rules explain app.yaml GET https://api.example.com/v2/bills/42`
+    Explain {
+        file: PathBuf,
+        method: String,
+        url: String,
+        /// A request header, `Name: value` (repeatable).
+        #[arg(long = "header")]
+        headers: Vec<String>,
+        /// A JSON request body.
+        #[arg(long)]
+        body: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -479,8 +520,27 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::Rules { action: RulesAction::Explain { file, method, url, headers, body } } => {
+            let doc = rules::parse(&client::read_document(&file)?).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+            let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).context("the URL starts with https:// or http://")?;
+            let (authority, path_query) = rest.split_once('/').map_or((rest, "/".to_string()), |(a, p)| (a, format!("/{p}")));
+            let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h).to_ascii_lowercase();
+            let (path, query) = path_query.split_once('?').map_or((path_query.as_str(), None), |(p, q)| (p, Some(q)));
+            let headers: Vec<(String, String)> = headers
+                .iter()
+                .map(|h| h.split_once(':').map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())).with_context(|| format!("--header {h}: expected Name: value")))
+                .collect::<Result<_>>()?;
+            let json = body.as_deref().map(serde_json::from_str::<Value>).transpose().context("--body is not JSON")?;
+            let method = method.to_ascii_uppercase();
+            let req = fault_proxy::engine::Request { host: &host, method: &method, path, query, headers: &headers, body: json.as_ref(), body_len: body.as_ref().map_or(0, String::len) };
+            let now = std::time::Instant::now();
+            let mut engine = fault_proxy::engine::Engine::new(&doc, 1, now).map_err(anyhow::Error::msg)?;
+            print(&engine.explain(&req, now));
+            Ok(())
+        }
         Command::Lint { file } => {
-            let text = std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
+            // The same reading as arm and session new: fixtures included, so a missing one fails here first.
+            let text = client::read_document(&file)?;
             match rules::parse(&text) {
                 Ok(doc) => {
                     println!("{}: valid, {} rules, {} expectations", file.display(), doc.rules.len(), doc.expect.len());
@@ -577,6 +637,18 @@ async fn main() -> Result<()> {
                     }
                     let body = json!({"match": matcher, "count": count, "timeout_ms": timeout_ms}).to_string();
                     print(&c.ok("POST", &format!("{session}/wait"), Some(&body)).await?);
+                }
+                Command::WaitFlow { rule, status, outcome, path, method, count, timeout_ms } => {
+                    let q = client::query(&[
+                        ("rule", rule),
+                        ("status", status.map(|s| s.to_string())),
+                        ("outcome", outcome),
+                        ("path", path),
+                        ("method", method),
+                        ("count", Some(count.to_string())),
+                        ("timeout_ms", Some(timeout_ms.to_string())),
+                    ]);
+                    print(&c.ok("POST", &format!("{session}/flows/wait?{q}"), None).await?);
                 }
                 _ => unreachable!("handled above"),
             }

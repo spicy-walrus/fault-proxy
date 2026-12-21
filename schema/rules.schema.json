@@ -382,6 +382,10 @@
             },
             "headers": {
               "type": "object",
+              "description": "Not Content-Length or Transfer-Encoding: the proxy frames the body.",
+              "propertyNames": {
+                "pattern": "^(?![Cc][Oo][Nn][Tt][Ee][Nn][Tt]-[Ll][Ee][Nn][Gg][Tt][Hh]$|[Tt][Rr][Aa][Nn][Ss][Ff][Ee][Rr]-[Ee][Nn][Cc][Oo][Dd][Ii][Nn][Gg]$)"
+              },
               "additionalProperties": {
                 "type": [
                   "string",
@@ -501,7 +505,12 @@
     "throttle": {
       "type": "object",
       "additionalProperties": false,
-      "minProperties": 1,
+      "description": "At least one of: latency_ms of 1 or more, up_kbps, down_kbps (a throttle that does nothing is refused).",
+      "anyOf": [
+        { "required": ["latency_ms"], "properties": { "latency_ms": { "minimum": 1 } } },
+        { "required": ["up_kbps"], "properties": { "up_kbps": { "type": "integer" } } },
+        { "required": ["down_kbps"], "properties": { "down_kbps": { "type": "integer" } } }
+      ],
       "properties": {
         "down_kbps": {
           "description": "Absent or null: the response is not paced.",
@@ -551,7 +560,7 @@
       "properties": {
         "id": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_.-]+$"
+          "pattern": "^[A-Za-z0-9_.-]{1,64}$"
         },
         "description": {
           "type": "string"

@@ -321,6 +321,12 @@ pub fn validate(doc: &Document) -> Vec<String> {
     }
     for (i, rule) in doc.rules.iter().enumerate() {
         let at = rule.id.clone().unwrap_or_else(|| format!("rules[{i}]"));
+        // Ids go into URLs (disarm, flows ?rule=) as they are: one safe set of characters for every route.
+        if let Some(id) = &rule.id
+            && (id.is_empty() || id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+        {
+            out.push(format!("rules[{i}]: id {id:?} uses letters, digits, '.', '-' and '_' only (1-64)"));
+        }
         out.extend(check_match(&rule.matcher).into_iter().map(|p| format!("{at}: {p}")));
         match &rule.action {
             Action::Respond(r) => {
@@ -353,6 +359,9 @@ pub fn validate(doc: &Document) -> Vec<String> {
             Action::Pass(false) => out.push(format!("{at}: pass must be true")),
             Action::Throttle(t) if t.down_kbps == Some(0) || t.up_kbps == Some(0) => {
                 out.push(format!("{at}: throttle down_kbps and up_kbps must be at least 1"));
+            }
+            Action::Throttle(t) if t.down_kbps.is_none() && t.up_kbps.is_none() && t.latency_ms == 0 => {
+                out.push(format!("{at}: throttle does nothing: set latency_ms (at least 1), up_kbps or down_kbps"));
             }
             _ => {}
         }

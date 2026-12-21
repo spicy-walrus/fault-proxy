@@ -429,7 +429,8 @@
         },
         "after_bytes": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 8388608
         },
         "for_ms": {
           "type": "integer",
@@ -506,11 +507,13 @@
       "minProperties": 1,
       "properties": {
         "down_kbps": {
-          "type": "integer",
+          "description": "Absent or null: the response is not paced.",
+          "type": ["integer", "null"],
           "minimum": 1
         },
         "up_kbps": {
-          "type": "integer",
+          "description": "Absent or null: the upload is not paced.",
+          "type": ["integer", "null"],
           "minimum": 1
         },
         "latency_ms": {

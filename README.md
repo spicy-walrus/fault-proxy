@@ -53,7 +53,7 @@ The cURL command shows the method and URL without the query, headers or body. Us
 ## Test your app
 
 1. Put your API hosts in `targets`. [Rules](docs/spec/01-rules.md) can return fixtures, reset connections or slow a real response with `throttle: { down_kbps: 256 }`. See the [examples](examples/).
-2. Run `fault-proxy session new app --port 0 --rules app.yaml --no-cache`. Point the app at the returned proxy port and start with an empty cache. The port listens on this machine only: an emulator or a USB phone reaches it with `fault-proxy device attach SERIAL --session app`, and a phone on Wi-Fi through [WireGuard mode](docs/testable-apps.md). Traffic without a matching session goes to `default`.
+2. Run `fault-proxy session new app --port 0 --rules app.yaml --no-cache`. Point the app at the returned proxy port and start with an empty cache. The port listens on this machine only: an emulator or a USB phone reaches it with `fault-proxy device attach SERIAL --session app`, and a phone on Wi-Fi through [WireGuard mode](docs/testable-apps.md#wireguard-a-phone-on-wi-fi), with a session bound to its peer (`session new app --peer NAME`) instead of a port. Detach a device before ending its session, or it keeps pointing at a closed port. Traffic without a matching session goes to `default`.
 3. [Set up trust on the test device](docs/testable-apps.md). With the proxy set, open `http://fault-proxy.test/` and check the certificate fingerprint against `fault-proxy ca show`. For apps that ignore proxy settings, use [WireGuard mode](docs/testable-apps.md). Certificate pinning still applies.
 4. Drive the app, inspect `fault-proxy --session app flows` and check the UI. Let requests finish before `fault-proxy session end app`. Failed expectations give exit code 1.
 

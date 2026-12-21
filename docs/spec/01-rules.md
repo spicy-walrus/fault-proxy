@@ -75,8 +75,10 @@ forward:
     only_status: [200]           # only rewrite when upstream returned one of these (default: 200)
 ```
 
-If a rewrite cannot parse the body, the original is returned and the flow is marked `rewrite-skipped`, and the
-rule's `on_error: fail` option turns that into a 502 instead.
+A rewrite of `status` or `headers` only never reads the body: it streams through as it comes, however big or
+long-lived. A `merge` or `set` needs the whole body, up to 8 MB. If it can't be done (the body isn't JSON, a
+pointer is missing, the body is over 8 MB or ends with an error), the original is passed on whole (what was read
+first, then the rest) and the flow is marked `rewrite-skipped`; the rule's `on_error: fail` turns that into a 502.
 
 ### `fail` — connection-level faults
 
@@ -85,7 +87,7 @@ rule's `on_error: fail` option turns that into a 502 instead.
 | `reset` | TCP RST right after the request arrives (or after `after_bytes` of response) |
 | `close` | Clean close with no response |
 | `hang` | Accept and never answer; `for_ms` bounds it (default: until the client gives up) |
-| `truncate` | Send headers and `after_bytes` of the real or fixture body, then close |
+| `truncate` | Send headers and `after_bytes` (at most 8 MB) of the real or fixture body, then close. Reads only up to the cut, so a large or endless body is cut at once; promises the upstream's length, or one byte past the cut |
 | `slow_body` | Drip the body at `bytes_per_sec` |
 | `malformed` | Valid headers, body replaced with invalid JSON (or `body_text`) |
 | `tls_alert` | Close the connection (shortcut: no real TLS alert record is sent yet, so a client sees a closed connection) |
@@ -142,6 +144,6 @@ Expectation results report counts and pass/fail only. Values never appear in res
 ## Identity and evidence
 
 Each rule may have an `id` (generated if absent). Every flow records the rule `id` that handled it and the
-outcome: `served`, `forwarded` (also for `pass`), `rewritten`, `rewrite-skipped`, `rewrite-failed`, `throttled`, `throttled-incomplete`,
+outcome: `served`, `forwarded` (also for `pass`), `rewritten`, `rewrite-skipped`, `rewrite-failed`, `throttled-pending`, `throttled`, `throttled-incomplete`,
 `failed:<kind>`, `blocked`, `tunnelled`, `refused`, `upstream-error`. Flows keep the path, never the query. The
 run summary aggregates these per rule and per session.

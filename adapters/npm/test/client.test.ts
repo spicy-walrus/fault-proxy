@@ -100,9 +100,12 @@ test("a share-safe HAR hides ids, and one from a daemon that ignored share is ne
   await s.end();
   // An older daemon answers the same routes but ignores share: a stand-in that returns an unmarked HAR.
   const full = { log: { entries: [{ request: { url: "https://api.example.test/v1/accounts/123456" } }] } };
+  let features: string[] = []; // an older daemon lists none
+  const deletes: string[] = [];
   const stub = createServer((req, res) => {
     res.setHeader("content-type", "application/json");
-    const body = req.url === "/v1/health" ? {} : req.method === "DELETE" ? { flows: {}, rules: [], expectations: [], har: full } : req.method === "GET" && req.url?.includes("/har") ? full : { name: "old" };
+    if (req.method === "DELETE") deletes.push(req.url ?? "");
+    const body = req.url === "/v1/health" ? { features } : req.method === "DELETE" ? { flows: {}, rules: [], expectations: [], har: full } : req.method === "GET" && req.url?.includes("/har") ? full : { name: "old" };
     res.end(JSON.stringify(body));
   });
   await new Promise<void>((r) => stub.listen(0, "127.0.0.1", r));
@@ -110,6 +113,10 @@ test("a share-safe HAR hides ids, and one from a daemon that ignored share is ne
     const old = await FaultProxy.connect({ control: `127.0.0.1:${(stub.address() as AddressInfo).port}`, secret: "x" });
     const os = await old.session("old");
     await assert.rejects(os.har({ share: true }), /ignored share/);
+    await assert.rejects(os.end({ har: true, share: true }), /share-safe/, "refused before ending");
+    assert.deepEqual(deletes, [], "the session was never ended");
+    // One that claims the feature but still returns an unmarked HAR: ended, but the HAR is not handed over.
+    features = ["har_share"];
     const ended = await os.end({ har: true, share: true });
     assert.equal(ended.har, undefined, "the full HAR is not handed over as a shared one");
     assert.match(ended.harError ?? "", /ignored share/);

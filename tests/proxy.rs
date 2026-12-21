@@ -59,6 +59,14 @@ async fn upstream(scope: &rama::graceful::Scope) -> (u16, Arc<AtomicUsize>, Vec<
                     let counter = counter.clone();
                     async move {
                         counter.fetch_add(1, Ordering::SeqCst);
+                        if req.uri().request_target() == "/huge" {
+                            // About 9 MB of JSON: over the 8 MB a body rewrite reads.
+                            let chunks = std::iter::once(rama::bytes::Bytes::from_static(b"{\"blob\": \""))
+                                .chain(std::iter::repeat_n(rama::bytes::Bytes::from(vec![b'x'; 1024 * 1024]), 9))
+                                .chain(std::iter::once(rama::bytes::Bytes::from_static(b"\"}")))
+                                .map(Ok::<_, Infallible>);
+                            return Ok::<_, Infallible>(Response::new(Body::from_stream(futures_util::stream::iter(chunks))));
+                        }
                         if req.uri().request_target() == "/big" {
                             // About 300 KB of JSON in chunks, with no Content-Length: over the capture cap.
                             let chunks = std::iter::once(rama::bytes::Bytes::from_static(b"{\"blob\": \""))
@@ -876,7 +884,40 @@ async fn a_write_whose_session_ends_while_it_uploads_never_reaches_the_server() 
 }
 
 #[tokio::test]
+async fn rewrites_that_cannot_read_the_body_whole_still_answer() {
+    let h = harness(
+        &format!("{TARGET}rules:\n  - match: {{ path: /stream }}\n    forward: {{ rewrite: {{ status: 203 }} }}\n  - match: {{ path: /huge }}\n    forward: {{ rewrite: {{ merge: {{ x: 1 }} }} }}\n"),
+        false,
+    )
+    .await;
+    // Status only: the stream is not read whole, so its first frame comes before the 2 s second one.
+    let t = Instant::now();
+    let mut tls = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap();
+    tls.write_all(get("/stream").as_bytes()).await.unwrap();
+    let mut buf = vec![0u8; 4096];
+    let mut got = String::new();
+    while !got.contains("first-frame") {
+        let n = tls.read(&mut buf).await.unwrap();
+        assert!(n > 0, "closed early: {got}");
+        got.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+    assert!(got.starts_with("HTTP/1.1 203"), "{got}");
+    assert!(t.elapsed() < Duration::from_millis(1500), "streamed, not read whole: {:?}", t.elapsed());
+    // A body rewrite of more than 8 MB: passed on unchanged and whole, recorded as skipped.
+    let huge = https(&h, &h.proxy_ca, &get("/huge")).await.unwrap();
+    assert!(huge.starts_with("HTTP/1.1 200") && huge.matches('x').count() == 9 * 1024 * 1024, "whole: {} bytes", huge.len());
+    let flows = h.control.ok("GET", "/v1/sessions/default/flows?path=/huge", None).await.unwrap();
+    assert_eq!(flows["flows"][0]["outcome"], "rewrite-skipped", "{flows}");
+}
+
+#[tokio::test]
 async fn truncate_cuts_a_stream_without_waiting_for_its_end() {
+    let exact = harness(&format!("{TARGET}rules:\n  - match: {{ path: /stream }}\n    fail: {{ kind: truncate, after_bytes: 12 }}\n"), false).await;
+    let t = Instant::now();
+    let cut = https(&exact, &exact.proxy_ca, &get("/stream")).await.unwrap_or_else(|e| e);
+    assert!(t.elapsed() < Duration::from_millis(1500), "exactly the cut, then a pause: cut at once, not after it: {:?}", t.elapsed());
+    assert!(cut.ends_with("\r\n\r\nfirst-frame\n"), "{cut:?}");
+    assert!(fault_proxy::rules::parse("version: 1\nrules:\n  - match: { path: /x }\n    fail: { kind: truncate, after_bytes: 9000000 }\n").is_err(), "a cut past 8 MB is refused");
     let h = harness(&format!("{TARGET}rules:\n  - match: {{ path: /stream }}\n    fail: {{ kind: truncate, after_bytes: 5 }}\n"), false).await;
     let t = Instant::now();
     let cut = https(&h, &h.proxy_ca, &get("/stream")).await.unwrap_or_else(|e| e);

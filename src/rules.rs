@@ -332,6 +332,9 @@ pub fn validate(doc: &Document) -> Vec<String> {
                 }
             }
             Action::Fail(f) => {
+                if f.kind == FailKind::Truncate && f.after_bytes.is_some_and(|n| n > MAX_TRUNCATE_AFTER) {
+                    out.push(format!("{at}: fail.after_bytes is at most {MAX_TRUNCATE_AFTER} (8 MB)"));
+                }
                 if f.kind == FailKind::Truncate && f.after_bytes.is_none() {
                     out.push(format!("{at}: fail.kind truncate needs after_bytes"));
                 }
@@ -367,17 +370,22 @@ pub fn validate(doc: &Document) -> Vec<String> {
 pub fn secret_header(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     ["authorization", "cookie", "set-cookie", "proxy-authorization"].contains(&name.as_str())
-        || ["auth", "token", "secret", "password", "passwd", "api-key", "apikey", "session", "signature", "credential"].iter().any(|w| name.contains(w))
+        || ["auth", "token", "secret", "password", "passwd", "key", "session", "signature", "credential"].iter().any(|w| name.contains(w))
 }
 
 /// Why `wait` can't check `m` against the request history: an exact value for a header whose value is not kept
 /// would never match, so it is refused instead of timing out. Rules and expectations match live requests.
 pub fn history_match_problem(m: &Match) -> Option<String> {
     m.headers.iter().find_map(|(name, h)| {
-        (secret_header(name) && matches!(h, HeaderMatch::Equals(_)))
+        // Only "it was sent" can be asked of a value that isn't kept: any other pattern would test the placeholder.
+        let presence = matches!(h, HeaderMatch::Regex { regex } if [".+", ".*", "^.+$", "^.*$"].contains(&regex.as_str()));
+        (secret_header(name) && !presence)
             .then(|| format!("header {name}: its value is not kept for wait; match that it was sent with {{ regex: \".+\" }}"))
     })
 }
+
+/// The most `fail: truncate` can send before cutting (what the proxy reads of a body at most).
+pub const MAX_TRUNCATE_AFTER: u64 = 8 * 1024 * 1024;
 
 /// Milliseconds to move `len` bytes at `kbps` kilobits a second (1 kbps = 1 bit per millisecond).
 pub fn transfer_ms(len: usize, kbps: u64) -> u64 {

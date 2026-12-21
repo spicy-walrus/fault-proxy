@@ -94,7 +94,8 @@ impl Shared {
     /// Whether session `instance` ended (or was replaced) since a request was decided under it: a write held back by
     /// a rule's delay must not reach the backend after its policy is gone. Counted as orphaned when it has.
     pub fn ended_since(&self, instance: u64) -> bool {
-        self.sessions.lock().is_ok_and(|mut s| {
+        // A poisoned lock can't prove the session is still there: fail closed (the write is not sent).
+        self.sessions.lock().map_or(true, |mut s| {
             let gone = s.by_instance_mut(instance).is_none();
             if gone {
                 s.orphaned += 1;
@@ -352,11 +353,15 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                     let store = move |bytes: Bytes| {
                         // Keys read under the lock, redaction done outside it (every proxied request needs that lock).
                         let keys = shared.sessions.lock().ok().and_then(|mut s| s.by_instance_mut(session)?.capture.as_ref().map(|c| c.redact.clone()));
-                        if let Some((json, redacted)) = keys.and_then(|keys| crate::capture::redact_json(&bytes, &keys))
-                            && let Ok(mut s) = shared.sessions.lock()
+                        let Some(keys) = keys else { return };
+                        let Some(first) = crate::capture::redact_json(&bytes, &keys) else { return };
+                        if let Ok(mut s) = shared.sessions.lock()
                             && let Some(s) = s.by_instance_mut(session)
-                            && s.flows.live(id)
+                            && s.flows.get(id).is_some()
                         {
+                            // Keys added while this ran (a scenario armed): redact again with them, rarely, under the lock.
+                            let current = s.capture.as_ref().map(|c| c.redact.clone()).unwrap_or_default();
+                            let (json, redacted) = if current == keys { Some(first) } else { crate::capture::redact_json(&bytes, &current) }.unwrap_or_default();
                             s.captures.push(crate::capture::Captured { flow: id, host, method, path, status, body: json, redacted });
                         }
                     };
@@ -526,31 +531,78 @@ async fn forward(req: Request, shared: &Shared) -> Result<Response, BoxError> {
 
 /// A `forward` rule's rewrite, applied to the real response.
 async fn rewrite_response(resp: Response, fw: &Forward) -> Result<(Response, &'static str), BoxError> {
+    use futures_util::StreamExt as _;
     let Some(rw) = &fw.rewrite else { return Ok((resp, "forwarded")) };
     if !rw.only_status.contains(&resp.status().as_u16()) {
         return Ok((resp, "forwarded"));
     }
     let (mut parts, body) = resp.into_parts();
-    // Capped: a rewrite needs the whole body, and a download or an endless stream must not fill memory or hang.
-    let bytes = Body::with_limit(body, MAX_BODY).collect().await.map_err(|e| anyhow!("read upstream body (rewrite reads at most 8 MB): {e}"))?.to_bytes();
-    match rewrite_body(&bytes, rw) {
-        Ok(new_body) => {
-            if let Some(s) = rw.status {
-                parts.status = StatusCode::from_u16(s)?;
+    let apply_head = |parts: &mut rama::http::response::Parts| -> Result<(), BoxError> {
+        if let Some(s) = rw.status {
+            parts.status = StatusCode::from_u16(s)?;
+        }
+        for (k, v) in &rw.headers {
+            let name = HeaderName::from_bytes(k.as_bytes())?;
+            match v {
+                Some(v) => drop(parts.headers.insert(name, HeaderValue::from_str(v)?)),
+                None => drop(parts.headers.remove(name)),
             }
-            for (k, v) in &rw.headers {
-                let name = HeaderName::from_bytes(k.as_bytes())?;
-                match v {
-                    Some(v) => drop(parts.headers.insert(name, HeaderValue::from_str(v)?)),
-                    None => drop(parts.headers.remove(name)),
-                }
-            }
+        }
+        Ok(())
+    };
+    // Status and headers only: the body streams through untouched, however big or long-lived.
+    if rw.merge.is_none() && rw.set.is_empty() {
+        apply_head(&mut parts)?;
+        return Ok((Response::from_parts(parts, body), "rewritten"));
+    }
+    // A body rewrite needs the whole body: at most MAX_BODY of it. Bigger, or a read error, is a rewrite that can't
+    // be done, handled like any other (`on_error`), with what was read sent on ahead of the rest.
+    let (read, rest) = read_up_to(body, MAX_BODY).await;
+    let whole = match (read, rest) {
+        (Ok(bytes), None) => Ok(bytes),
+        (Ok(prefix), Some(rest)) => Err((prefix, Some(rest))),
+        (Err(prefix), _) => Err((prefix, None)),
+    };
+    let rewritten = whole.as_ref().map_err(|_| ()).and_then(|bytes| rewrite_body(bytes, rw).map_err(|_| ()));
+    match (rewritten, whole) {
+        (Ok(new_body), _) => {
+            apply_head(&mut parts)?;
             parts.headers.remove(header::CONTENT_LENGTH);
             Ok((Response::from_parts(parts, Body::from(new_body)), "rewritten"))
         }
-        Err(_) if fw.on_error == OnError::Fail => Ok((json_response(StatusCode::BAD_GATEWAY, r#"{"error":"rewrite-failed","by":"fault-proxy"}"#), "rewrite-failed")),
-        Err(_) => Ok((Response::from_parts(parts, Body::from(bytes)), "rewrite-skipped")),
+        (Err(()), _) if fw.on_error == OnError::Fail => Ok((json_response(StatusCode::BAD_GATEWAY, r#"{"error":"rewrite-failed","by":"fault-proxy"}"#), "rewrite-failed")),
+        (Err(()), Ok(bytes)) => Ok((Response::from_parts(parts, Body::from(bytes)), "rewrite-skipped")),
+        (Err(()), Err((prefix, rest))) => {
+            // Too big (or cut off): passed on unchanged, the bytes already read first.
+            let head = stream::once(async move { Ok::<_, BoxError>(rama::http::body::Frame::data(prefix)) });
+            let body = match rest {
+                Some(rest) => Body::from_frame_stream(head.chain(rama::http::body::util::BodyStream::new(rest))),
+                None => Body::from_frame_stream(head.chain(stream::once(async { Err::<rama::http::body::Frame<Bytes>, BoxError>("upstream body ended with an error".into()) }))),
+            };
+            Ok((Response::from_parts(parts, body), "rewrite-skipped"))
+        }
     }
+}
+
+/// Read `body` until it ends or holds more than `cap` bytes. Ended: `(Ok(all), None)`. Over the cap: `(Ok(what was
+/// read), Some(the rest))`, nothing lost. A read error: `(Err(what was read), None)`.
+async fn read_up_to(body: Body, cap: usize) -> (Result<Bytes, Bytes>, Option<Body>) {
+    use futures_util::StreamExt as _;
+    let mut frames = rama::http::body::util::BodyStream::new(body);
+    let mut read = Vec::new();
+    while read.len() <= cap {
+        match frames.next().await {
+            Some(Ok(frame)) => {
+                if let Some(d) = frame.data_ref() {
+                    read.extend_from_slice(d);
+                }
+            }
+            Some(Err(_)) => return (Err(Bytes::from(read)), None),
+            None => return (Ok(Bytes::from(read)), None),
+        }
+    }
+    let rest = Body::from_frame_stream(frames);
+    (Ok(Bytes::from(read)), Some(rest))
 }
 
 /// Apply a JSON merge patch (RFC 7386) and JSON Pointer sets to a JSON body.
@@ -618,7 +670,8 @@ async fn fail(f: &Fail, real: Option<Response>) -> Result<Response, BoxError> {
             let mut frames = rama::http::body::util::BodyDataStream::new(body);
             let mut read = Vec::new();
             let mut ended = false;
-            while read.len() <= after {
+            // Up to the cut and no further: a stream that sends exactly that much and pauses is cut at once.
+            while read.len() < after {
                 match futures_util::StreamExt::next(&mut frames).await {
                     Some(chunk) => read.extend_from_slice(&chunk.map_err(|e| anyhow!("read upstream body: {e}"))?),
                     None => {

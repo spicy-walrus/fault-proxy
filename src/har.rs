@@ -71,13 +71,17 @@ fn entry(f: &Flow, started_unix_ms: u64, captures: &Captures, redact: &[String],
     }))
 }
 
-/// A path with segments that look like identifiers replaced by `{id}`: all digits; two or more digits in 6+
-/// characters (UUIDs, tokens, account refs); and anything with `@` or `%` (an email, or something encoded). Words,
-/// with at most a version digit (`bills`, `v2`, `usageDetailsV2`), stay. Review the result: names can remain.
+/// A path with segments that look like identifiers replaced by `{id}`: all digits; a UUID shape (any hex, with or
+/// without digits); 16+ letters, digits, `-` or `_` with a digit in them (tokens, long refs); two or more digits in
+/// 6+ characters (account refs); anything with `@` or `%` (an email, or something encoded). Words with at most a
+/// version digit (`bills`, `v2`, `usageDetailsV2`) stay. Review the result: names can remain.
 pub fn share_path(path: &str) -> String {
     let id_like = |seg: &str| {
         let digits = seg.chars().filter(char::is_ascii_digit).count();
-        seg.contains(['@', '%']) || (digits > 0 && digits == seg.len()) || (digits >= 2 && seg.len() >= 6)
+        let uuid = seg.len() == 36
+            && seg.char_indices().all(|(i, c)| if [8, 13, 18, 23].contains(&i) { c == '-' } else { c.is_ascii_hexdigit() });
+        let token = seg.len() >= 16 && digits > 0 && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        seg.contains(['@', '%']) || (digits > 0 && digits == seg.len()) || uuid || token || (digits >= 2 && seg.len() >= 6)
     };
     path.split('/').map(|seg| if id_like(seg) { "{id}" } else { seg }).collect::<Vec<_>>().join("/")
 }
@@ -166,6 +170,10 @@ mod tests {
         assert_eq!(share_path("/v1/tokens/AbC123dEf456GhI789"), "/v1/tokens/{id}");
         assert_eq!(share_path("/users/alice@example.test/x/%61bc"), "/users/{id}/x/{id}", "an email, something encoded");
         assert_eq!(share_path("/v2/9/acct_42abcd/ab12c/oauth2"), "/v2/{id}/{id}/ab12c/oauth2", "two digits in six characters");
+        assert_eq!(share_path("/objects/aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"), "/objects/{id}", "a UUID with one digit");
+        assert_eq!(share_path("/objects/abcdefab-cdef-abcd-efab-cdefabcdefab"), "/objects/{id}", "a UUID shape with none");
+        assert_eq!(share_path("/accounts/abcdefghijklmnop1"), "/accounts/{id}", "a long ref with one digit");
+        assert_eq!(share_path("/a_b-c/abcdefghijklmnopq"), "/a_b-c/abcdefghijklmnopq", "a long word with no digit stays");
         assert_eq!(share_path("/v2/private/usage/electricity/basic/usageDetailsV2"), "/v2/private/usage/electricity/basic/usageDetailsV2", "words stay");
         assert_eq!(share_path("/"), "/");
         let mut captures = Captures::default();

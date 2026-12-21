@@ -115,8 +115,10 @@ fn write_atomically(path: &Path, text: &str) -> Result<()> {
 fn save(dir: &Path, entries: &[Entry]) -> Result<()> {
     let path = journal_path(dir);
     if entries.is_empty() {
-        let _ = std::fs::remove_file(&path);
-        return Ok(());
+        return match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).with_context(|| format!("remove {}", path.display())),
+            _ => Ok(()),
+        };
     }
     write_atomically(&path, &serde_json::to_string_pretty(entries)?)
 }
@@ -141,6 +143,8 @@ pub fn proxy_for(serial: &str, port: u16) -> String {
 /// Point a device at `port`. Journals first, so a failure halfway can still be restored.
 pub fn attach(dir: &Path, serial: &str, port: u16, ca_pem: Option<&str>) -> Result<Entry> {
     let devices = devices_dir()?;
+    // Absolute: the owner record names this home, and another process may read it from another folder.
+    let dir = &std::path::absolute(dir)?;
     locked(dir, || attach_locked(&devices, dir, serial, port, ca_pem))?
 }
 
@@ -184,7 +188,17 @@ fn attach_locked(devices: &Path, dir: &Path, serial: &str, port: u16, ca_pem: Op
         adb(serial, &["reverse", &format!("tcp:{p}"), &format!("tcp:{p}")])?;
     }
     if let (Some(pem), Some(target)) = (ca_pem, &entry.ca_file) {
-        install_ca(serial, pem, target)?;
+        let (placed, result) = install_ca(serial, pem, target);
+        if let Err(e) = result {
+            if !placed {
+                // Not ours in the slot: no right to delete it later. The rest of the entry stays journaled.
+                if let Some(mine) = entries.iter_mut().find(|x| x.serial == serial) {
+                    (mine.ca_file, mine.ca_cert) = (None, None);
+                }
+                save(dir, &entries)?;
+            }
+            return Err(e);
+        }
     }
     adb(serial, &["shell", "settings", "put", "global", "http_proxy", &entry.proxy])?;
     flush(serial);
@@ -194,6 +208,7 @@ fn attach_locked(devices: &Path, dir: &Path, serial: &str, port: u16, ca_pem: Op
 /// Undo one device's changes and drop its journal entry.
 pub fn detach(dir: &Path, serial: &str) -> Result<Entry> {
     let devices = devices_dir()?;
+    let dir = &std::path::absolute(dir)?;
     locked(dir, || detach_locked(&devices, dir, serial))?
 }
 
@@ -202,9 +217,15 @@ fn detach_locked(devices: &Path, dir: &Path, serial: &str) -> Result<Entry> {
     let mut entries = journal(dir)?;
     let i = entries.iter().position(|e| e.serial == serial).ok_or_else(|| anyhow!("{serial} has no journaled changes"))?;
     let entry = entries[i].clone();
+    // Another home attached it since this entry was written: the entry is stale, and undoing it would undo theirs.
+    if let Some(other) = other_owner(devices, dir, serial)? {
+        entries.remove(i);
+        save(dir, &entries)?;
+        bail!("{serial} is attached from another fault-proxy home ({}) now; this home's stale entry was dropped without touching the device", other.display());
+    }
     undo(&entry)?;
     entries.remove(i);
-    save(dir, &entries)?;
+    save(dir, &entries)?; // a failure here keeps the owner record: the journal still holds the entry
     set_owner(devices, dir, serial, false)?;
     Ok(entry)
 }
@@ -244,7 +265,10 @@ fn flush(serial: &str) {
 
 /// Undo every journaled change. Devices that aren't connected stay in the journal.
 pub fn restore(dir: &Path) -> Vec<(String, Result<()>)> {
-    devices_dir().and_then(|devices| locked(dir, || restore_locked(&devices, dir))).unwrap_or_else(|e| vec![("journal".into(), Err(e))])
+    devices_dir()
+        .and_then(|devices| Ok((devices, std::path::absolute(dir)?)))
+        .and_then(|(devices, dir)| locked(&dir, || restore_locked(&devices, &dir)))
+        .unwrap_or_else(|e| vec![("journal".into(), Err(e))])
 }
 
 fn restore_locked(devices: &Path, dir: &Path) -> Vec<(String, Result<()>)> {
@@ -255,14 +279,24 @@ fn restore_locked(devices: &Path, dir: &Path) -> Vec<(String, Result<()>)> {
     let mut left = Vec::new();
     let mut report = Vec::new();
     for e in entries {
-        let r = device_lock(devices, &e.serial).and_then(|_held| undo(&e));
-        if r.is_err() {
+        let mut stale = false;
+        let r = device_lock(devices, &e.serial).and_then(|_held| match other_owner(devices, dir, &e.serial)? {
+            // Stale: another home has it now. Dropped from this journal, the device left alone.
+            Some(other) => {
+                stale = true;
+                Err(anyhow!("attached from another fault-proxy home ({}) now; stale entry dropped, device untouched", other.display()))
+            }
+            None => undo(&e),
+        });
+        if r.is_err() && !stale {
             left.push(e.clone());
         }
         report.push((e.serial.clone(), r));
     }
+    // Owner records go only once the journal no longer holds the entries; if it can't be saved, they stay.
     if let Err(e) = save(dir, &left) {
         report.push(("journal".into(), Err(e)));
+        return report;
     }
     for (serial, r) in &mut report {
         if r.is_ok() && serial.as_str() != "journal" {
@@ -298,11 +332,13 @@ fn ca_user_store_path(pem: &str) -> Result<String> {
 /// successful listing of the folder (or, when the folder is missing, of its parent), so a lookup that failed is
 /// never taken for a free slot (`exit 3` is an adb error). Nothing is created here: the folder belongs to Android.
 fn read_slot(serial: &str, file: &str) -> Result<String> {
-    let dir = file.rsplit_once('/').map_or("/", |(d, _)| d);
+    let (dir, name) = file.rsplit_once('/').unwrap_or(("/", file));
     let parent = dir.rsplit_once('/').map_or("/", |(p, _)| if p.is_empty() { "/" } else { p });
+    // Present or absent as the folder's own listing says (not a separate lookup that could fail on its own); a
+    // listed file that can't be read is an error, never absent.
     adb(
         serial,
-        &["shell", &format!("if ls {dir} >/dev/null 2>&1; then if [ -e {file} ]; then echo {PRESENT}; base64 {file}; else echo {ABSENT}; fi; elif ls {parent} >/dev/null 2>&1 && [ ! -e {dir} ]; then echo {ABSENT}; else exit 3; fi")],
+        &["shell", &format!("if L=$(ls -a {dir} 2>/dev/null); then if printf '%s\\n' \"$L\" | grep -qxF {name}; then echo {PRESENT}; base64 {file} || exit 3; else echo {ABSENT}; fi; elif ls -a {parent} 2>/dev/null | grep -qxF {dn} ; then exit 3; elif ls {parent} >/dev/null 2>&1; then echo {ABSENT}; else exit 3; fi", dn = dir.rsplit('/').next().unwrap_or(dir))],
     )
 }
 
@@ -352,8 +388,8 @@ fn ca_slot(read: &str, pem: &str) -> Slot {
             let on_device = match std::str::from_utf8(&file) {
                 // PEM: exactly one certificate, nothing else that could be in use.
                 Ok(text) if text.matches("-----BEGIN").count() == 1 => crate::ca::pem_certificate_der(text).ok(),
-                Ok(text) if text.contains("-----BEGIN") => None,
-                _ => Some(file), // binary DER, as Android writes it: the whole file is the certificate
+                // Binary DER, as Android writes it: the whole file is the certificate (a PEM bundle never equals it).
+                _ => Some(file),
             };
             match (on_device, crate::ca::pem_certificate_der(pem)) {
                 (Some(d), Ok(ours)) if d == ours => Slot::Ours,
@@ -369,19 +405,29 @@ pub fn cert_only(pem: &str) -> Result<String> {
     crate::ca::pem_certificate(pem).context("the CA file has no certificate")
 }
 
-/// Called after `ensure_root` (attach checks the slot first), so root is already in effect. Pushed beside the slot,
-/// then hard-linked into it: the link fails if anything took the slot since it was checked, so nothing is replaced.
-fn install_ca(serial: &str, pem: &str, target: &str) -> Result<()> {
-    let local = std::env::temp_dir().join(format!("fault-proxy-ca-{}.0", std::process::id()));
-    std::fs::write(&local, cert_only(pem)?)?;
-    let staged = format!("{target}.fault-proxy-new");
-    let pushed = adb(serial, &["push", &local.to_string_lossy(), &staged]);
-    let _ = std::fs::remove_file(&local);
-    pushed?;
-    let placed = adb(serial, &["shell", &format!("ln {staged} {target}; r=$?; rm -f {staged}; exit $r")]);
-    placed.with_context(|| format!("{target} was taken since it was checked; nothing replaced"))?;
-    adb(serial, &["shell", &format!("chown system:system {target} && chmod 644 {target} && restorecon {target}")])?;
-    Ok(())
+/// Called after `ensure_root` (attach checks the slot first), so root is already in effect. Pushed beside the slot
+/// under a name of its own, then hard-linked into it: the link fails if anything took the slot since it was
+/// checked, so nothing is replaced. Says whether our file was placed, with the outcome.
+fn install_ca(serial: &str, pem: &str, target: &str) -> (bool, Result<()>) {
+    let unique = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+    let staged = format!("{target}.fault-proxy-new-{unique}");
+    let pushed = (|| {
+        let cert = cert_only(pem)?;
+        let local = std::env::temp_dir().join(format!("fault-proxy-ca-{unique}.0"));
+        std::fs::write(&local, cert)?;
+        let r = adb(serial, &["push", &local.to_string_lossy(), &staged]);
+        let _ = std::fs::remove_file(&local);
+        r.map(|_| ())
+    })();
+    if let Err(e) = pushed {
+        let _ = adb(serial, &["shell", "rm", "-f", &staged]);
+        return (false, Err(e));
+    }
+    let linked = adb(serial, &["shell", &format!("ln {staged} {target}; r=$?; rm -f {staged}; exit $r")]);
+    if let Err(e) = linked {
+        return (false, Err(e).with_context(|| format!("{target} was taken since it was checked; nothing replaced")));
+    }
+    (true, adb(serial, &["shell", &format!("chown system:system {target} && chmod 644 {target} && restorecon {target}")]).map(|_| ()))
 }
 
 #[cfg(test)]
@@ -503,7 +549,19 @@ mod tests {
         save(&a, &[entry("emulator-5554")]).unwrap();
         std::fs::write(journal_path(&a), "{not json").unwrap();
         assert!(journal(&a).is_err());
+        let as_folder = root.join("folder-journal");
+        std::fs::create_dir_all(journal_path(&as_folder)).unwrap();
+        assert!(journal(&as_folder).is_err(), "a journal that can't be read (here a folder) is an error, not empty");
+        std::fs::create_dir_all(owner_path(&devices, "emulator-5560")).unwrap();
+        assert!(other_owner(&devices, &b, "emulator-5560").is_err(), "an owner record that can't be read is an error, not free");
         assert_eq!(other_owner(&devices, &b, "emulator-5554").unwrap(), Some(a.clone()));
+        // A stale entry in B's journal while A holds the device: B's detach drops it and never touches the device.
+        save(&a, &[entry("emulator-5554")]).unwrap();
+        save(&b, &[entry("emulator-5554")]).unwrap();
+        let stale = detach_locked(&devices, &b, "emulator-5554").unwrap_err().to_string();
+        assert!(stale.contains("stale entry was dropped"), "{stale}");
+        assert!(journal(&b).unwrap().is_empty(), "dropped from B's journal");
+        assert_eq!(other_owner(&devices, &b, "emulator-5554").unwrap(), Some(a.clone()), "A still owns it");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -543,14 +601,12 @@ mod tests {
         let twice = attach_locked(&devices, &dir, "emulator-5554", 2, None).unwrap_err().to_string();
         let ca_on_phone = attach_locked(&devices, &dir, "R5CX1", 2, Some("pem")).unwrap_err().to_string();
         let unknown = detach_locked(&devices, &dir, "emulator-5556").unwrap_err().to_string();
-        // A phone without --ca passes the guard and only then fails at adb (no device here).
-        let phone = attach_locked(&devices, &dir, "R5CX1", 2, None).unwrap_err().to_string();
+        // (A phone without --ca would pass these guards and call adb: not run here, so no device is ever touched.)
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&devices).unwrap();
         assert!(twice.contains("already attached"), "{twice}");
         assert!(ca_on_phone.contains("only works on emulators"), "{ca_on_phone}");
         assert!(unknown.contains("has no journaled changes"), "{unknown}");
-        assert!(!phone.contains("only works on emulators"), "{phone}");
     }
 
     #[test]

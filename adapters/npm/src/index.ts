@@ -211,6 +211,11 @@ export class Session {
    * from the result, with `harError` saying why (the session has ended either way).
    */
   async end(options: { har?: boolean; share?: boolean } = {}): Promise<{ flows: unknown; rules: unknown[]; expectations: { passed: boolean }[]; har?: { log: { entries: unknown[] } }; harError?: string }> {
+    if (options.har && options.share) {
+      // Checked before ending: an older daemon would end the session and hand back a full HAR.
+      const health = await this.#fp.call<{ features?: string[] }>("GET", "/v1/health");
+      if (!health.features?.includes("har_share")) throw new FaultProxyError(200, "this daemon can't make a share-safe HAR (it is older than this client); the session was not ended", "end");
+    }
     const result = await this.#fp.call<{ flows: unknown; rules: unknown[]; expectations: { passed: boolean }[]; har?: { log: { entries: unknown[]; _shared?: boolean } }; harError?: string }>(
       "DELETE",
       this.#path(options.har ? (options.share ? "?har=1&share=1" : "?har=1") : ""),

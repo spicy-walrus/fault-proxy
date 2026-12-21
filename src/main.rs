@@ -416,6 +416,9 @@ async fn main() -> Result<()> {
                     // The HAR comes back with the end itself, from the same flow log as the summary. It is staged first
                     // (a bad path fails while the session still exists) and only a complete file replaces one at the path.
                     let staged = har.as_ref().map(|p| client::Staged::stage(p, true).with_context(|| format!("{} (the session was not ended)", p.display()))).transpose()?;
+                    if share && !client::supports(&c, "har_share").await? {
+                        anyhow::bail!("this daemon can't make a share-safe HAR (it is older than this CLI); the session was not ended");
+                    }
                     let query = match (staged.is_some(), share) {
                         (false, _) => "",
                         (true, false) => "?har=1",
@@ -427,7 +430,7 @@ async fn main() -> Result<()> {
                         // Not echoed: a malformed reply can hold evidence (a partial HAR).
                         anyhow::bail!("the daemon's reply is not the summary of session {name}, so the outcome is unknown (the session may have ended)");
                     }
-                    print(&v);
+                    print(&client::summary_fields(&v));
                     let mut failed = v["expectations"].as_array().is_some_and(|e| e.iter().any(|x| x["passed"] == false));
                     if let (Some(path), Some(staged)) = (har, staged) {
                         match doc.ok_or("the daemon returned no HAR (is it older than this CLI?)").and_then(|d| client::har_problem(&d, share).map_or(Ok(d), Err)) {

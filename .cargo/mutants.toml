@@ -23,6 +23,9 @@ exclude_re = [
   "src/upstream.rs:\\d+:\\d+: .*\\bdial\\b",
   "src/doctor.rs:\\d+:\\d+: .*\\b(run|android|firewall|lan_ip|run_cmd)\\b",
   "src/client.rs:\\d+:\\d+: replace config_dir ",
+  # The no-hard-link fallback in Staged::publish needs a filesystem without hard links (exFAT/FAT): errno checked
+  # on real exFAT and FAT images (21 Dec); not reproducible in a unit test.
+  "src/client.rs:\\d+:\\d+: replace match guard matches!\\(e.kind\\(\\), std::io::ErrorKind::Unsupported",
   # attach's phone branch (adb reverse) runs only after a successful adb call.
   "src/device.rs:\\d+:8: delete ! in attach",
 ]

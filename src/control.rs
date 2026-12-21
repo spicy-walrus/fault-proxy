@@ -154,7 +154,8 @@ async fn route(req: Request, c: &Control) -> Response {
             };
             reply(
                 StatusCode::OK,
-                json!({"version": env!("CARGO_PKG_VERSION"), "proxy": c.proxy_addr.to_string(), "ca_sha256": fingerprint(shared.ca.cert_der()), "sessions": names, "orphaned_flows": orphaned}),
+                // `features`: what a client may need to check before a step it can't undo (ending a session).
+                json!({"version": env!("CARGO_PKG_VERSION"), "proxy": c.proxy_addr.to_string(), "ca_sha256": fingerprint(shared.ca.cert_der()), "sessions": names, "orphaned_flows": orphaned, "features": ["har_share"]}),
             )
         }
         (&Method::GET, ["v1", "ca"]) => reply(StatusCode::OK, json!({"sha256": fingerprint(shared.ca.cert_der()), "der_base64": base64::engine::general_purpose::STANDARD.encode(shared.ca.cert_der())})),

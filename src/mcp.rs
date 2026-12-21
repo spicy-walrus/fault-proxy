@@ -289,6 +289,9 @@ impl FaultProxyMcp {
         let name = Self::named(&p.name)?;
         // Staged before ending, so a bad path fails while the session still exists; dropped (removed) on any failure.
         let staged = p.har_path.as_deref().map(stage_new).transpose()?;
+        if p.har_share == Some(true) && !crate::client::supports(&self.client, "har_share").await.map_err(|e| McpError::internal_error(format!("{e:#}"), None))? {
+            return Ok(CallToolResult::structured_error(json!({"error": "this daemon can't make a share-safe HAR (it is older than this client); the session was not ended"})));
+        }
         let query = match (staged.is_some(), p.har_share == Some(true)) {
             (false, _) => "",
             (true, false) => "?har=1",
@@ -318,11 +321,12 @@ impl FaultProxyMcp {
             };
             if let Err(e) = written {
                 // The summary is kept; only the file is missing.
-                v["har_error"] = json!(format!("{path}: {e}"));
-                return Ok(CallToolResult::structured_error(v));
+                let mut out = crate::client::summary_fields(&v);
+                out["har_error"] = json!(format!("{path}: {e}"));
+                return Ok(CallToolResult::structured_error(out));
             }
         }
-        Ok(CallToolResult::structured(v))
+        Ok(CallToolResult::structured(crate::client::summary_fields(&v)))
     }
 
     #[tool(description = "Pre-flight checks on this machine (daemon, CA, the Mac's proxy and firewall, Android devices' proxy settings, WireGuard peer endpoints), each ok/warn/fail with a one-line fix. Run it first when a device gets no traffic or every request fails.", annotations(read_only_hint = true, open_world_hint = false))]

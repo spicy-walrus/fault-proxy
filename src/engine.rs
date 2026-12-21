@@ -106,6 +106,8 @@ struct Seen {
     query: Option<String>,
     headers: Vec<(String, String)>,
     body: Option<Value>,
+    /// The body was too big to keep: a body check (for or against) can't be answered from this row.
+    body_dropped: bool,
     at: Instant,
     /// Approximate bytes held, for the budget.
     size: usize,
@@ -272,7 +274,10 @@ impl Engine {
     /// Decide what happens to `req`, and record it for expectations.
     pub fn decide(&mut self, req: &Request<'_>, now: Instant) -> Decision {
         for x in &mut self.expectations {
-            let in_window = x.e.within_ms.is_none_or(|w| now.saturating_duration_since(x.since) <= Duration::from_millis(w));
+            // A request that started before the expectation was armed (or last reset) is not its to count, even if
+            // its upload finished after: the same lower bound `wait` uses.
+            let Some(after) = now.checked_duration_since(x.since) else { continue };
+            let in_window = x.e.within_ms.is_none_or(|w| after <= Duration::from_millis(w));
             let has_keys = x.e.body_keys.is_empty() || req.body.and_then(Value::as_object).is_some_and(|o| x.e.body_keys.iter().all(|k| o.contains_key(k)));
             if in_window && has_keys && matches(&x.e.matcher, &x.compiled, req) {
                 x.count += 1;
@@ -301,6 +306,7 @@ impl Engine {
             query: req.query.map(str::to_string),
             headers,
             body: body.cloned(),
+            body_dropped: req.body.is_some() && body.is_none(),
             at: now,
         });
         // The write block comes first: a rule that would send a write to the real backend applies only when
@@ -365,6 +371,7 @@ impl Engine {
             .seen
             .iter()
             .filter(|s| s.at >= since)
+            .filter(|s| !(s.body_dropped && !m.body.is_empty()))
             .filter(|s| {
                 let req = Request { host: &s.host, method: &s.method, path: &s.path, query: s.query.as_deref(), headers: &s.headers, body: s.body.as_ref(), body_len: 0 };
                 matches(m, &compiled, &req)

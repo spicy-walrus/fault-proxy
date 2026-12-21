@@ -76,10 +76,11 @@ fn parse_response(raw: &[u8]) -> Result<(u16, Value)> {
     let header = |name: &str| head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_ascii_lowercase()));
     if header("transfer-encoding").is_some_and(|v| v.contains("chunked")) {
         payload = dechunk(&payload)?;
-    } else if let Some(len) = header("content-length").and_then(|v| v.parse::<usize>().ok())
-        && payload.len() != len
-    {
-        bail!("the daemon's reply was cut off ({} of {len} bytes)", payload.len());
+    } else if let Some(len) = header("content-length") {
+        let len: usize = len.parse().map_err(|_| anyhow!("the daemon's reply has a bad Content-Length"))?;
+        if payload.len() != len {
+            bail!("the daemon's reply was cut off ({} of {len} bytes)", payload.len());
+        }
     }
     let value = serde_json::from_slice(&payload).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&payload).into()));
     Ok((status, value))
@@ -92,7 +93,8 @@ fn dechunk(mut data: &[u8]) -> Result<Vec<u8>> {
         let size = usize::from_str_radix(std::str::from_utf8(&data[..line_end])?.split(';').next().unwrap_or("0").trim(), 16)?;
         data = &data[line_end + 2..];
         if size == 0 {
-            return Ok(out);
+            // The last chunk, then the blank line that ends the message (no trailers are sent): anything else is cut off.
+            return if data.starts_with(b"\r\n") { Ok(out) } else { Err(anyhow!("the daemon's reply was cut off (no end of message)")) };
         }
         out.extend_from_slice(data.get(..size).ok_or_else(|| anyhow!("short chunk"))?);
         data = data.get(size + 2..).unwrap_or_default();
@@ -208,7 +210,14 @@ impl Staged {
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied) => {
                     use std::os::unix::fs::OpenOptionsExt as _;
                     let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&self.path)?;
-                    std::io::Write::write_all(&mut out, text.as_bytes())?;
+                    let made = file_id(&out.metadata()?);
+                    if let Err(e) = std::io::Write::write_all(&mut out, text.as_bytes()).and_then(|()| out.sync_all()) {
+                        // Never leave a partial file under the final name: remove the one made here (and only it).
+                        if std::fs::symlink_metadata(&self.path).is_ok_and(|m| file_id(&m) == made) {
+                            let _ = std::fs::remove_file(&self.path);
+                        }
+                        return Err(e);
+                    }
                 }
                 other => other?,
             }
@@ -228,6 +237,24 @@ impl Drop for Staged {
     }
 }
 
+/// Whether the daemon says it supports `feature` (in `/v1/health`): asked before a step that can't be undone, such
+/// as ending a session with a share-safe HAR, so an older daemon is caught before anything is lost.
+pub async fn supports(c: &Client, feature: &str) -> Result<bool> {
+    let health = c.ok("GET", "/v1/health", None).await?;
+    Ok(health.get("features").and_then(Value::as_array).is_some_and(|f| f.iter().any(|x| x == feature)))
+}
+
+/// Only the fields of an end summary that are meant to be shown: anything else in the reply is not echoed.
+pub fn summary_fields(v: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for k in ["ended", "flows", "rules", "expectations"] {
+        if let Some(x) = v.get(k) {
+            out.insert(k.into(), x.clone());
+        }
+    }
+    Value::Object(out)
+}
+
 /// A session-end reply that is really the summary of session `name`: `ended` names it, `flows.total` is a count,
 /// and `expectations` is a list of results. Anything else (a truncated or foreign body) leaves the outcome unknown
 /// and must not read as a pass.
@@ -242,7 +269,7 @@ pub fn is_end_summary(v: &Value, name: &str) -> bool {
 /// HAR, with literal paths and captured bodies).
 pub fn har_problem(v: &Value, share: bool) -> Option<&'static str> {
     match v.pointer("/log/entries").and_then(Value::as_array) {
-        Some(entries) if entries.iter().all(Value::is_object) => {
+        Some(entries) if entries.iter().all(|e| e.get("request").is_some_and(Value::is_object) && e.get("response").is_some_and(Value::is_object)) => {
             (share && v.pointer("/log/_shared") != Some(&Value::Bool(true))).then_some("the daemon ignored share (is it older than this client?), so it may hold full paths and bodies")
         }
         _ => Some("the daemon's reply is not a HAR"),
@@ -283,6 +310,10 @@ mod tests {
         assert_eq!(parse_response(b"HTTP/1.1 200 OK\r\nX-Note: chunked\r\n\r\n1\r\nok").unwrap().1, serde_json::json!("1\r\nok"));
         assert!(dechunk(b"5\r\nab").is_err(), "short chunk");
         assert!(dechunk(b"zz\r\n").is_err(), "bad size");
+        assert!(parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{\"a\":1}").is_err(), "short of Content-Length");
+        assert!(parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n{}").is_err(), "a Content-Length that isn't a number");
+        assert!(parse_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n").is_err(), "the last chunk without the end of the message");
+        assert!(parse_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n").is_err(), "no last chunk");
     }
 
     #[test]
@@ -342,7 +373,9 @@ mod tests {
         for bad in [json!("{\"flows\": {"), json!({"ended": "s", "expectations": []}), json!({"ended": "s", "flows": {}, "expectations": []}), json!({"ended": "s", "flows": {"total": 1}, "expectations": [{"passed": "yes"}]}), json!({"ended": "s", "flows": {"total": 1}, "expectations": {}})] {
             assert!(!is_end_summary(&bad, "s"), "{bad}");
         }
-        assert_eq!(har_problem(&json!({"log": {"entries": [{}]}}), false), None);
+        let entry = json!({"request": {}, "response": {}});
+        assert_eq!(har_problem(&json!({"log": {"entries": [entry]}}), false), None);
+        assert!(har_problem(&json!({"log": {"entries": [{}]}}), false).is_some(), "an entry needs a request and a response");
         assert_eq!(har_problem(&json!({"log": {"_shared": true, "entries": []}}), true), None);
         assert!(har_problem(&json!({"log": {"entries": []}}), true).is_some_and(|p| p.contains("ignored share")), "an old daemon's full HAR");
         assert!(har_problem(&json!({"log": {"_shared": false, "entries": []}}), true).is_some());

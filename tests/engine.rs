@@ -331,7 +331,7 @@ fn the_request_history_keeps_no_credentials_and_stays_within_its_byte_budget() {
     assert!(refused(json!({"path": "/me", "headers": {"authorization": "Bearer secret-1"}})).contains("regex"));
     assert!(refused(json!({"path": "/me", "headers": {"Cookie": "sid=abc"}})).contains("not kept"), "any case");
     assert_eq!(count(&e, json!({"path": "/me", "headers": {"authorization": {"regex": ".+"}}})), 1, "that it was sent still counts");
-    assert_eq!(count(&e, json!({"path": "/me", "headers": {"authorization": {"regex": "secret"}}})), 0, "the token itself is not there to match");
+    assert!(refused(json!({"path": "/me", "headers": {"authorization": {"regex": "secret"}}})).contains("not kept"), "a pattern would test the placeholder, so it is refused too");
     let token = rules::parse("version: 1\ntargets: [api.example.com]\nexpect:\n  - name: e\n    match: { headers: { authorization: Bearer secret-1 } }\n    count: 1\n").unwrap();
     let (mut live, _) = engine("version: 1\ntargets: [api.example.com]\n");
     live.arm_all(vec![], token.expect, now).unwrap();
@@ -353,6 +353,7 @@ fn the_request_history_keeps_no_credentials_and_stays_within_its_byte_budget() {
         let n = |m| e.count_matching(&serde_json::from_value(m).unwrap(), now).unwrap();
         (n(json!({"path": "/upload/**"})), n(json!({"path": "/upload/11"})), n(json!({"path": "/upload/00"})))
     };
+    assert_eq!(fault_proxy::engine::SEEN_BUDGET, 8 * 1024 * 1024, "the documented 8 MB");
     let exact = fault_proxy::engine::SEEN_BUDGET / 8 - meta;
     assert_eq!(kept_of(exact), (8, 1, 0), "eight fill it exactly; the newest kept, the oldest gone");
     assert_eq!(kept_of(exact + 1), (7, 1, 0), "one byte over each: seven");
@@ -396,7 +397,30 @@ fn custom_credential_headers_are_kept_as_presence_only() {
     e.decide(&Request { headers: &headers, ..get("/me") }, now);
     let n = |m| e.count_matching(&serde_json::from_value(m).unwrap(), now);
     assert!(n(json!({"headers": {"x-api-key": "k-123"}})).is_err(), "a value match on it is refused");
-    assert_eq!(n(json!({"headers": {"x-api-key": {"regex": "k-"}}})).unwrap(), 0, "its value is not there");
+    assert!(n(json!({"headers": {"x-api-key": {"regex": "k-"}}})).is_err(), "nor a pattern on it");
+    assert!(n(json!({"headers": {"x-access-key": "a"}})).is_err(), "any *key* header");
     assert_eq!(n(json!({"headers": {"x-api-key": {"regex": ".+"}}})).unwrap(), 1, "that it was sent is");
     assert_eq!(n(json!({"headers": {"x-request-id": "r-1"}})).unwrap(), 1, "an ordinary header keeps its value");
+}
+
+#[test]
+fn a_request_that_started_before_the_arm_does_not_count_even_if_decided_after() {
+    let (mut e, start) = engine("version: 1\ntargets: [api.example.com]\n");
+    let armed = start + std::time::Duration::from_millis(50);
+    let doc = rules::parse("version: 1\nexpect:\n  - name: one-put\n    match: { method: PUT }\n    count: 1\n    within_ms: 10\n").unwrap();
+    e.arm_all(vec![], doc.expect, armed).unwrap();
+    // A slow upload that began before the arm reaches the engine now, carrying its start time.
+    e.decide(&Request { host: "api.example.com", method: "PUT", path: "/x", ..Default::default() }, start);
+    assert_eq!(e.verify()[0].count, 0, "not this expectation's request");
+}
+
+#[test]
+fn a_dropped_body_never_answers_a_body_check_in_wait() {
+    let (mut e, now) = engine("version: 1\ntargets: [api.example.com]\nallow_writes:\n  - { method: POST, path: /reading }\n");
+    let body = json!({"reading": 1});
+    e.decide(&Request { host: "api.example.com", method: "POST", path: "/reading", body: Some(&body), body_len: 2 * 1024 * 1024, ..Default::default() }, now);
+    let n = |m| e.count_matching(&serde_json::from_value(m).unwrap(), now).unwrap();
+    assert_eq!(n(json!({"path": "/reading"})), 1, "the request is in the history");
+    assert_eq!(n(json!({"path": "/reading", "body": [{"pointer": "/reading", "exists": false}]})), 0, "its body is unknown, not absent");
+    assert_eq!(n(json!({"path": "/reading", "body": [{"pointer": "/reading", "exists": true}]})), 0, "nor present");
 }

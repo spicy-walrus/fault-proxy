@@ -3,7 +3,10 @@
 Behaviour every build must keep. Each case runs the real binary against a local fake upstream (an HTTPS
 server with a test CA) and a client that trusts fault-proxy's CA. Device lanes are separate and optional.
 
-The cases are written fresh for this project. They describe generic behaviour, not any one app.
+The cases are written fresh for this project. They describe generic behaviour, not any one app. Where they
+live: tests/proxy.rs (the binary's proxy against a local upstream), tests/engine.rs (rules and decisions; case
+numbers in brackets), tests/cli.rs (the CLI against the real binary or a stand-in daemon), the unit tests in
+src/, and adapters/npm/test. A case marked **planned** describes something not built yet.
 
 ## Routing and TLS
 
@@ -33,11 +36,13 @@ The cases are written fresh for this project. They describe generic behaviour, n
 ## Safety
 
 14. Non-safe methods to target hosts get the write block unless a rule answers them or `allow_writes` matches.
-15. `allow_write` through MCP is refused when the agent policy says `never`.
+15. **Planned** (no `allow_write` tool or agent policy yet): `allow_write` through MCP is refused when the agent
+    policy says `never`.
 16. Logs and summaries never contain `Authorization`, `Cookie`, `Set-Cookie` values or redacted JSON keys.
 17. The control API refuses requests without the secret and is not reachable on non-loopback addresses.
-18. Every device change is journaled before it happens; `restore` undoes it and reads back the result
-    (tested with a fake `adb`).
+18. Every device change is journaled before it happens; `restore` undoes it and reads back the result. Tested
+    without a device where it can be (journal, owner records, slot decisions, the slot shell against real folders);
+    the adb steps on an emulator, by hand ([verification](../verification.md)). A fake `adb` is planned.
 
 ## Evidence
 
@@ -48,6 +53,6 @@ The cases are written fresh for this project. They describe generic behaviour, n
 
 ## MCP
 
-23. Every tool in [03](03-mcp.md) is listed with the documented annotations.
+23. Every tool in [03](03-mcp.md)'s tables (not its planned list) is listed with the documented annotations.
 24. Shortcut tools arm exactly the rule they return.
-25. Outputs over the size cap are truncated with `truncated: true`.
+25. **Planned**: outputs over the size cap are truncated with `truncated: true`.

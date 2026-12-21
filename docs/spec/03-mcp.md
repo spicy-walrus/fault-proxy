@@ -11,7 +11,6 @@ Built with [rmcp](https://docs.rs/rmcp) (`#[tool_router]`, `#[tool]` with annota
 | Transport | Command | Notes |
 |---|---|---|
 | stdio | `fault-proxy mcp` | Connects to the running daemon (start it first: `fault-proxy serve`). Reads the control secret itself |
-| Streamable HTTP | `http://127.0.0.1:8790/mcp` | Same port as the control API, same bearer secret |
 
 Client config example (Claude Code / Codex):
 
@@ -27,8 +26,7 @@ Client config example (Claude Code / Codex):
   writes, or undo state; `idempotent_hint` where repeating is harmless; `open_world_hint: false` throughout
   (the server only touches the local machine and attached devices).
 - **Undo**: every mutating tool returns what undoes it (`rule_id`, `journal_id`, `peer`).
-- **Paging and size caps**: list tools take `limit` (default 50, max 500) and `cursor`. Text fields are
-  truncated at 4 KB with a `truncated: true` flag.
+- **Paging**: `flows_list` takes `limit` (default 100, max 1000) and `since` (a flow id) to page.
 - **Redaction**: outputs never contain the control secret, the CA private key, `Authorization`/`Cookie`
   values, or keys on the redaction list. Response bodies only appear when the session captures bodies, through
   `fixture_from_flow` and `har_export` (planned: `include_body` on `flow_get`).
@@ -43,8 +41,6 @@ Client config example (Claude Code / Codex):
 |---|---|---|
 | `status` | read-only | Version, listening modes and ports, targets, CA fingerprint, sessions with counters |
 | `doctor` | read-only | Every check from `fault-proxy doctor`, each with `ok`, `detail` and a `fix` hint |
-| `listen` | — | Start or stop a mode: `{mode: explicit\|wireguard\|reverse, port?, bind?, upstream_proxy?}` |
-| `targets_set` | idempotent | Replace the decrypted host list. Hosts on the policy deny list are refused |
 | `targets_add` / `targets_remove` | idempotent | Edit the list |
 
 ### Sessions
@@ -66,10 +62,9 @@ Client config example (Claude Code / Codex):
 | `rule_list` | read-only | Armed rules with hits and remaining limits |
 | `rule_disarm` | idempotent | By `rule_id` |
 | `rule_disarm_all` | destructive, idempotent | Every rule in the session |
-| `scenario_list` | read-only | Scenarios found in the configured folders, with descriptions |
 | `scenario_arm` | — | Arm a scenario by name or path |
 | `rules_lint` | read-only | Validate a rules document; returns schema errors and overlap warnings |
-| `rules_explain` | read-only | For a sample request `{method, url, headers?}`, say which rule would match and why the others did not |
+| `rules_explain` | read-only | Offline, for `{document, method, url, headers?, body?}`: which rule would handle it, and why the others don't (the failing part of each match, the write policy, whether the host is decrypted). |
 
 ### Fault shortcuts
 
@@ -81,12 +76,9 @@ All take `match` (at least `path` or `path_regex`) and optional `limits`.
 | `fault_status` | Answer with a status code and optional body: `{status, body?}` |
 | `fault_delay` | Hold the request or response: `{ms, phase: request\|response}` |
 | `fault_connection` | `{kind: reset\|close\|hang\|truncate\|slow_body\|malformed\|tls_alert\|h2_rst_stream, ...}` |
-| `fault_offline` | Every request to the targets (or given hosts) resets — the app sees no network |
 | `fault_flaky` | Random failures with a seed: `{probability, kind\|status, seed?}` |
-| `throttle` | Network profile: `{profile: 3g\|edge\|slow_wifi\|lossy\|custom, ...}` |
 | `mock_response` | Local answer from JSON or a fixture file, optionally a `sequence` |
 | `rewrite_response` | Forward, then merge-patch or set JSON Pointer values in the real response |
-| `allow_write` | destructive — let one method+path reach the real backend for this session (refused if the policy forbids) |
 
 ### Traffic
 
@@ -94,18 +86,16 @@ All take `match` (at least `path` or `path_regex`) and optional `limits`.
 |---|---|---|
 | `flows_list` | read-only | Filter by host, path, method, status, outcome, rule, since; with `since`, the oldest page after it |
 | `flow_get` | read-only | One flow and a cURL command for its method and URL (no headers, body or query are kept). Planned: `include_body` |
-| `traffic_summary` | read-only | Top endpoints, status mix, errors, slowest calls, for a time window |
-| `endpoints_discover` | read-only | Distinct `method + path template` seen (ids collapsed to `{id}`), with counts, statuses and a structure-only body shape — the starting point for writing rules |
 | `har_export` | writes a new file | Write a redacted HAR to a new local file (an existing one is refused); `share: true` for a share-safe one (refused if the daemon ignored it); returns the path and entry count. Shared or not, review a HAR before it leaves the machine: names and hosts remain |
 
 ### Synchronising and asserting
 
 | Tool | Hints | Purpose |
 |---|---|---|
+| `wait_for_flow` | read-only | Block until flows with a final outcome match `{rule?, status?, outcome?, path?, method?, count?, timeout_ms?}`: the fault was served by that rule, or the retry forwarded. Counts from the last arm or reset. Prefer it to `wait_for` before describing the UI |
 | `wait_for` | read-only | Block until `count` requests match, or time out (max 120 s). Sends MCP progress notifications |
 | `expect_add` | — | Add expectations ([01 Rules](01-rules.md#expectations)) |
 | `verify` | read-only | Check expectations now; counts and pass/fail only |
-| `assert_no_unexpected_errors` | read-only | Fail if any forwarded call returned 5xx or failed, other than flows served by fault rules |
 
 ### Recording and fixtures
 
@@ -113,22 +103,12 @@ All take `match` (at least `path` or `path_regex`) and optional `limits`.
 |---|---|---|
 | `record_start` / `record_stop` | — | Capture bodies of matching flows to a local folder |
 | `fixture_from_flow` | — | Make a `respond` rule and fixture file from a captured flow, redaction applied |
-| `fixture_shape` | read-only | Keys and types of a captured body, no values |
-| `har_replay` | — | Arm `respond` rules from a HAR file (each entry once, or as sequences) |
 
 ### Devices and certificates
 
 | Tool | Hints | Purpose |
 |---|---|---|
-| `devices_list` | read-only | adb devices, booted simulators, WireGuard peers; proxy, CA and tunnel state for each |
-| `device_attach` | destructive | Route a device (`adb-proxy`, `adb-reverse`, `wireguard`, `simctl-ca`); journaled; refused for real devices unless policy allows |
-| `device_detach` | destructive | Undo, read back, report anything left behind |
-| `restore` | destructive | Replay the whole journal (after a crash or an interrupted run) |
 | `ca_info` | read-only | Fingerprint and public certificate path |
-| `ca_install` | destructive | Emulator (`adb root`) or simulator (`simctl keychain`) only; for real devices returns the manual steps |
-| `wireguard_peer_create` | — | Client config text plus a QR code as image content |
-| `wireguard_peer_revoke` | destructive | Remove a peer |
-| `proxyman_chain_settings` | read-only | The exact External Proxy values (host, port, include hosts) for the iOS Simulator lane. fault-proxy never changes Proxyman itself; an agent with the Proxyman MCP applies them |
 
 ## Resources
 
@@ -146,11 +126,6 @@ All take `match` (at least `path` or `path_regex`) and optional `limits`.
 
 | Prompt | Arguments | Guides the agent to |
 |---|---|---|
-| `test_error_state` | `endpoint, failure, expected_ui` | Arm one fault with `times: 1`, drive the app, `wait_for` the call, check the UI, `verify`, disarm |
-| `explore_app_traffic` | `duration_s` | Capture while the app is driven, then `endpoints_discover` and propose a scenario file |
-| `chaos_run` | `seed, probability, duration_s` | `fault_flaky` on all GET endpoints, drive the app, report crashes and stuck screens with the seed to reproduce |
-| `triage_red_run` | `session` | Read the summary; decide whether the proxy, the rules, the device route or the app caused the failure |
-| `make_fixture` | `endpoint` | Record one real response, make a fixture with redaction, arm it, confirm it is served |
 
 ## Agent policy
 
@@ -170,3 +145,33 @@ supports it, and refuses otherwise.
 
 Every MCP tool call is appended to `~/.local/state/fault-proxy/audit.jsonl` (tool, arguments with values
 redacted, result status, time).
+
+## Planned (not built yet)
+
+Listed so the shape stays in view; none of these exist yet, and none is promised. Also planned: the
+Streamable HTTP transport (`http://127.0.0.1:8790/mcp`) and truncating long text fields with `truncated: true`.
+
+- `listen`: reverse, port?, bind?, upstream_proxy?}`
+- `targets_set`: Replace the decrypted host list. Hosts on the policy deny list are refused
+- `scenario_list`: Scenarios found in the configured folders, with descriptions
+- `fault_offline`: Every request to the targets (or given hosts) resets — the app sees no network
+- `throttle`: custom, ...}`
+- `allow_write`: destructive — let one method+path reach the real backend for this session (refused if the policy forbids)
+- `traffic_summary`: Top endpoints, status mix, errors, slowest calls, for a time window
+- `endpoints_discover`: Distinct `method + path template` seen (ids collapsed to `{id}`), with counts, statuses and a structure-only body shape — the starting point for writing rules
+- `assert_no_unexpected_errors`: Fail if any forwarded call returned 5xx or failed, other than flows served by fault rules
+- `fixture_shape`: Keys and types of a captured body, no values
+- `har_replay`: Arm `respond` rules from a HAR file (each entry once, or as sequences)
+- `devices_list`: adb devices, booted simulators, WireGuard peers; proxy, CA and tunnel state for each
+- `device_attach`: Route a device (`adb-proxy`, `adb-reverse`, `wireguard`, `simctl-ca`); journaled; refused for real devices unless policy allows
+- `device_detach`: Undo, read back, report anything left behind
+- `restore`: Replay the whole journal (after a crash or an interrupted run)
+- `ca_install`: Emulator (`adb root`) or simulator (`simctl keychain`) only; for real devices returns the manual steps
+- `wireguard_peer_create`: Client config text plus a QR code as image content
+- `wireguard_peer_revoke`: Remove a peer
+- `proxyman_chain_settings`: The exact External Proxy values (host, port, include hosts) for the iOS Simulator lane. fault-proxy never changes Proxyman itself; an agent with the Proxyman MCP applies them
+- `test_error_state`: Arm one fault with `times: 1`, drive the app, `wait_for` the call, check the UI, `verify`, disarm
+- `explore_app_traffic`: Capture while the app is driven, then `endpoints_discover` and propose a scenario file
+- `chaos_run`: `fault_flaky` on all GET endpoints, drive the app, report crashes and stuck screens with the seed to reproduce
+- `triage_red_run`: Read the summary; decide whether the proxy, the rules, the device route or the app caused the failure
+- `make_fixture`: Record one real response, make a fixture with redaction, arm it, confirm it is served

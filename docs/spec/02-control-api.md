@@ -12,7 +12,6 @@ The MCP server and the CLI are clients of the same engine and expose the same op
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/v1/health` | Version, modes listening, ports, CA fingerprint, `orphaned_flows` (requests and stream completions whose session had ended; recorded nowhere), `features` (e.g. `har_share`: clients check it before ending a session with a share-safe HAR) |
-| GET | `/v1/state` | Targets, sessions, armed rules, counters |
 
 ## Sessions
 
@@ -37,7 +36,7 @@ forwards the request unchanged.
 | GET | `/v1/sessions/{id}/rules` | List with hit counts and remaining limits |
 | DELETE | `/v1/sessions/{id}/rules/{rule}` | Disarm one |
 | DELETE | `/v1/sessions/{id}/rules` | Disarm all |
-| POST | `/v1/sessions/{id}/scenarios` | Arm a scenario: `{file}` or inline document |
+| POST | `/v1/sessions/{id}/scenarios` | Arm a rules document (its rules, expectations and redact keys) → `{armed: [ids], warnings: [...]}`: what it won't do in a running session (its targets and allow_writes stay as the session was created; a rule that will never see a request) |
 | POST | `/v1/lint` | Validate a rules document without arming it |
 
 ## Flows and evidence
@@ -50,12 +49,12 @@ forwards the request unchanged.
 | — | `http://fault-proxy.test/` through the proxy | The CA certificate as a download, for a device whose proxy is set to fault-proxy (`.test` never resolves elsewhere). Over WireGuard, `http://<gateway>/` or `/ca.crt` (GET or HEAD; anything else there is a 404) |
 | GET | `/v1/sessions/{id}/har` | HAR 1.2 export: method, URL (path only, never the query), status, timing (a throttled flow's time runs to the end of its paced body), `_outcome` and `_rule` per request (connection-only flows left out); response content only for captured bodies (already redacted); no header values or request bodies. `?share=1`: id-like path segments (all digits, a UUID, or 16+ letters-and-digits with a digit) become `{id}` and no bodies are included |
 | GET | `/v1/sessions/{id}/summary` | Counts per rule and outcome, expectation results |
-| GET | `/v1/sessions/{id}/events` | Server-Sent Events: `flow`, `rule-exhausted`, `expectation`, `device` |
 
 ## Waiting and asserting
 
 | Method | Path | Purpose |
 |---|---|---|
+| POST | `/v1/sessions/{id}/flows/wait` | Block until `count` (default 1) flows with a final outcome match the flow filters (`rule`, `status`, `outcome`, `path`, `method`, `host`, `since`; query string), counted from the last arm or reset → `{matched, flows: [ids]}`, or 408; `timeout_ms` (default 5000, max 120000); 409 if the session ends meanwhile. "The fault was served", where `wait` is "a request arrived" |
 | POST | `/v1/sessions/{id}/wait` | Block until `count` requests match: `{match, count?: 1, timeout_ms?: 5000}` (max 120000) → `{matched}`, or 408. Counts requests since the session's last arm or reset; `?since=<ms>` reaches that far back instead |
 | POST | `/v1/sessions/{id}/expect` | Add expectations |
 | POST | `/v1/sessions/{id}/verify` | Check expectations now → pass/fail with counts |
@@ -67,25 +66,11 @@ decided, from when they were armed or last reset (a request that started before 
 the value of a credential header, by value or by pattern, is refused (those values are never kept): ask only that
 it was sent, `{ regex: ".+" }`.
 
-## Recording
-
-| Method | Path | Purpose |
-|---|---|---|
-| POST | `/v1/sessions/{id}/record` | Start capturing bodies for matching flows to a local folder |
-| DELETE | `/v1/sessions/{id}/record` | Stop; returns the files written |
-| POST | `/v1/fixtures/from-flow` | Turn a captured flow into a `respond` rule + fixture file, with redaction applied |
-| POST | `/v1/fixtures/shape` | Structure-only copy of a captured body (keys and types, no values) |
-
-## Devices and CA
+## CA
 
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/v1/ca` | Fingerprint, paths of the public certificate (never the key) |
-| GET | `/v1/devices` | Known devices (adb, simctl, WireGuard peers) and their proxy/CA/tunnel state |
-| POST | `/v1/devices/{id}/attach` | Route a device: `{route: adb-proxy \| adb-reverse \| wireguard \| simctl-ca}` (journaled) |
-| POST | `/v1/devices/{id}/detach` | Undo what attach did, then read back and report |
-| GET | `/v1/wireguard/peers/{name}/config` | Client config and QR (PNG) for one peer |
-| POST | `/v1/restore` | Replay the journal: undo every recorded device change |
 
 ## Client snippets
 
@@ -109,3 +94,19 @@ await s.arm({ match: { path: "/v2/bills" }, respond: { status: 503 }, limits: { 
 await s.wait({ path: "/v2/bills" });
 expect((await s.verify()).passed).toBe(true);
 ```
+
+## Planned (not built yet)
+
+Device routing, fixtures and restore exist in the CLI (`device`, `fixture`, `restore`), not as routes yet.
+
+- `GET /v1/state`: Targets, sessions, armed rules, counters
+- `GET /v1/sessions/{id}/events`: Server-Sent Events: `flow`, `rule-exhausted`, `expectation`, `device`
+- `POST /v1/sessions/{id}/record`: Start capturing bodies for matching flows to a local folder
+- `DELETE /v1/sessions/{id}/record`: Stop; returns the files written
+- `POST /v1/fixtures/from-flow`: Turn a captured flow into a `respond` rule + fixture file, with redaction applied
+- `POST /v1/fixtures/shape`: Structure-only copy of a captured body (keys and types, no values)
+- `GET /v1/devices`: Known devices (adb, simctl, WireGuard peers) and their proxy/CA/tunnel state
+- `POST /v1/devices/{id}/attach`: Route a device: `{route: adb-proxy \
+- `POST /v1/devices/{id}/detach`: Undo what attach did, then read back and report
+- `GET /v1/wireguard/peers/{name}/config`: Client config and QR (PNG) for one peer
+- `POST /v1/restore`: Replay the journal: undo every recorded device change

@@ -1,0 +1,31 @@
+# @spicy-walrus/fault-proxy (TypeScript)
+
+A client for the fault-proxy control API, and a fixture for Playwright-style runners: one session and proxy port
+per test, ended after it, failing the test on unmet expectations.
+
+Not published to npm. Use it from a checkout (Node 23.6 or later runs the TypeScript directly):
+
+```sh
+npm install /path/to/zesty-fault-proxy/adapters/npm
+```
+
+```ts
+import { test as base } from "@playwright/test";
+import { faultProxyFixtures } from "@spicy-walrus/fault-proxy";
+
+const test = base.extend(faultProxyFixtures);
+
+test("bills fail once, then recover", async ({ browser, faultSession }) => {
+  // This test's own session and port; the browser must trust the fault-proxy CA.
+  const context = await browser.newContext({ proxy: { server: faultSession.proxy! } });
+  const page = await context.newPage();
+  await faultSession.arm({ id: "bills-503", match: { host: "api.example.com", path: "/v2/bills" }, respond: { status: 503 }, limits: { times: 1 } });
+  await page.goto("https://app.example.com/bills");
+  await faultSession.waitForFlow({ rule: "bills-503", status: 503 }); // the fault was served
+  // ...check the error state, retry, check recovery
+});
+```
+
+The daemon must be running (`fault-proxy serve`); the client reads its secret from the config folder, or
+`FAULT_PROXY_SECRET`. With `FAULT_PROXY_SESSION` set (a lane a runner created), the fixture uses that session and
+leaves verifying it to whoever ends the lane. Tests: `npm test` (needs `cargo build` at the repo root first).

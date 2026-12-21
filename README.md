@@ -14,7 +14,7 @@ In one terminal, start the proxy. Leave it running.
 fault-proxy serve
 ```
 
-In a second terminal, use an empty directory. This example needs curl, OpenSSL and a free port 8901. Both responses come from the proxy, so you can try it without a backend or a device.
+In a second terminal, use an empty directory. This example needs curl and a free port 8901. Both responses come from the proxy, so you can try it without a backend or a device.
 
 ```sh
 cat > retry.yaml <<'YAML'
@@ -30,8 +30,7 @@ rules:
 YAML
 
 fault-proxy session new demo --port 8901 --rules retry.yaml
-fault-proxy ca export demo-ca.der
-openssl x509 -inform DER -in demo-ca.der -out demo-ca.pem
+fault-proxy ca export --pem demo-ca.pem
 
 for attempt in 1 2
 do
@@ -43,6 +42,7 @@ done
 Expect `503` followed by `200`. Only these curl calls use the exported test certificate. Inspect the failed request, then close the session and save the run.
 
 ```sh
+fault-proxy --session demo wait-flow --rule retry --status 200   # the retry was answered too
 fault-proxy --session demo flows --status 503
 fault-proxy --session demo flow 1 --curl
 fault-proxy session end demo --har retry.har --share
@@ -52,14 +52,36 @@ The cURL command shows the method and URL without the query, headers or body. Us
 
 ## Test your app
 
-1. Put your API hosts in `targets`. [Rules](docs/spec/01-rules.md) can return fixtures, reset connections or slow a real response with `throttle: { down_kbps: 256 }`. See the [examples](examples/).
-2. Run `fault-proxy session new app --port 0 --rules app.yaml --no-cache`. Point the app at the returned proxy port and start with an empty cache. The port listens on this machine only: an emulator or a USB phone reaches it with `fault-proxy device attach SERIAL --session app`, and a phone on Wi-Fi through [WireGuard mode](docs/testable-apps.md#wireguard-a-phone-on-wi-fi), with a session bound to its peer (`session new app --peer NAME`) instead of a port. Detach a device before ending its session, or it keeps pointing at a closed port. Traffic without a matching session goes to `default`.
-3. [Set up trust on the test device](docs/testable-apps.md). With the proxy set, open `http://fault-proxy.test/` and check the certificate fingerprint against `fault-proxy ca show`. For apps that ignore proxy settings, use [WireGuard mode](docs/testable-apps.md). Certificate pinning still applies.
-4. Drive the app, inspect `fault-proxy --session app flows` and check the UI. Let requests finish before `fault-proxy session end app`. Failed expectations give exit code 1.
+Put your API hosts in `targets`, then add [rules](docs/spec/01-rules.md): return fixtures, reset connections,
+or slow a real response with `throttle: { down_kbps: 256 }`. See the [examples](examples/). `fault-proxy lint
+app.yaml` checks a file; `fault-proxy rules explain app.yaml GET https://api.example.com/v2/bills` says which rule
+would handle a request and why the others don't.
 
-For automation, use the [TypeScript client and Playwright fixture](adapters/npm/), [Maestro example](adapters/maestro/example-flow.yaml) or [control API](docs/spec/02-control-api.md). For an agent, run `fault-proxy mcp` over stdio with the daemon running. See the [agent guide](skills/fault-proxy/SKILL.md).
+**An Android emulator or a USB phone**
 
-An [upstream proxy](docs/spec/04-cli.md) is optional. If you add `--upstream-ca`, its CA is trusted for every forwarded TLS connection.
+```sh
+fault-proxy session new app --port 0 --rules app.yaml --no-cache
+fault-proxy device attach SERIAL --session app --ca        # --ca on emulators; on a phone install the CA by hand
+# drive the app, then:
+fault-proxy --session app wait-flow --rule bills-503 --status 503   # the fault was really served
+fault-proxy device detach SERIAL && fault-proxy session end app       # detach first: the device keeps the port
+```
+
+**A phone on Wi-Fi** (any app, even ones that ignore the proxy): WireGuard, with the session bound to the
+phone's peer instead of a port. [Step by step](docs/testable-apps.md#wireguard-a-phone-on-wi-fi).
+
+**A browser**: the [TypeScript client and Playwright fixture](adapters/npm/) give each test its own session and
+port, and fail the test on unmet expectations.
+
+On the device, trust the CA: open `http://fault-proxy.test/` through the proxy and compare the fingerprint with
+`fault-proxy ca show` ([per platform](docs/testable-apps.md)). Certificate pinning still applies. Failed
+expectations make `session end` exit 1. Maestro: [example flow](adapters/maestro/example-flow.yaml). Agents: run
+`fault-proxy mcp` with the daemon running ([agent guide](skills/fault-proxy/SKILL.md)). An
+[upstream proxy](docs/spec/04-cli.md) is optional: chain to Proxyman or Charles for a traffic UI (with
+`--upstream-ca`, its CA is trusted for every forwarded TLS connection).
+
+Not built, on purpose: a traffic-inspection UI, persistent raw recording, and packet loss (a proxy sees requests,
+not packets: use `limits.probability` for a share of failed requests).
 
 ## Before using real traffic
 

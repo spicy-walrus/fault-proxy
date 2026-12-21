@@ -23,7 +23,8 @@ jobs:
         run: |
           name="fault-proxy-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir "$name"
-          cp target/release/fault-proxy README.md LICENSE-MIT LICENSE-APACHE "$name/"
+          # The README links into these: ship them, so its links work from the tarball too.
+          cp -R target/release/fault-proxy README.md LICENSE-MIT LICENSE-APACHE SECURITY.md docs examples schema adapters skills "$name/"
           tar czf "$name.tar.gz" "$name"
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

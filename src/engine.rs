@@ -474,6 +474,24 @@ impl Engine {
     }
 }
 
+/// `Engine::explain` for a request given as text (the CLI's `rules explain` and the MCP tool): a fresh engine from
+/// `doc`, `url` as `https://host[:port]/path[?query]`, headers as `Name: value`, an optional JSON body.
+pub fn explain_request(doc: &crate::rules::Document, method: &str, url: &str, headers: &[String], body: Option<&str>) -> Result<Value, String> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).ok_or("the URL starts with https:// or http://")?;
+    let (authority, path_query) = rest.split_once('/').map_or((rest, "/".to_string()), |(a, p)| (a, format!("/{p}")));
+    let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h).to_ascii_lowercase();
+    let (path, query) = path_query.split_once('?').map_or((path_query.as_str(), None), |(p, q)| (p, Some(q)));
+    let headers: Vec<(String, String)> = headers
+        .iter()
+        .map(|h| h.split_once(':').map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())).ok_or(format!("header {h}: expected Name: value")))
+        .collect::<Result<_, _>>()?;
+    let json = body.map(serde_json::from_str::<Value>).transpose().map_err(|e| format!("the body is not JSON: {e}"))?;
+    let method = method.to_ascii_uppercase();
+    let req = Request { host: &host, method: &method, path, query, headers: &headers, body: json.as_ref(), body_len: body.map_or(0, str::len) };
+    let now = Instant::now();
+    Ok(Engine::new(doc, 1, now)?.explain(&req, now))
+}
+
 /// Which parts of `m` don't match `req` (`host`, `path`, ...): each part tested on its own, with the same matcher.
 fn field_mismatches(m: &Match, req: &Request<'_>) -> Vec<String> {
     let Ok(Value::Object(fields)) = serde_json::to_value(m) else { return Vec::new() };

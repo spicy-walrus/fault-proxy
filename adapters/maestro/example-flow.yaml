@@ -1,23 +1,36 @@
-# Fail the next status request once, check the app's error state, then check it recovers.
-# maestro test -e FAULT_PROXY_SECRET="$(cat ~/.config/fault-proxy/control-secret)" example-flow.yaml
+# Fail the status call once, check the app's error state, then check it recovers.
+# Before (on the host): a session of this flow's own, with the app's API host as a target, and the device on it:
+#   fault-proxy session new maestro --port 0 --rules app.yaml      # app.yaml: version: 1, targets: [api.example.com]
+#   fault-proxy device attach emulator-5554 --session maestro --ca
+#   export MAESTRO_FAULT_PROXY_SECRET="$(cat ~/.config/fault-proxy/control-secret)"   # not on the command line
+#   maestro test example-flow.yaml
+# After: fault-proxy device detach emulator-5554 && fault-proxy session end maestro
 appId: com.example.app
+env:
+  SECRET: ${MAESTRO_FAULT_PROXY_SECRET}
+onFlowComplete:
+  # Runs even when a step failed: removes only the rule this flow armed.
+  - runScript:
+      file: fault-proxy.js
+      env: { ACTION: disarm, RULE_ID: status-503-once, FAULT_PROXY_SECRET: "${SECRET}", SESSION: maestro }
 ---
 - runScript:
     file: fault-proxy.js
     env:
       ACTION: arm
-      RULE: '{"match":{"method":"GET","path":"/v1/status"},"respond":{"status":503},"limits":{"times":1}}'
+      FAULT_PROXY_SECRET: ${SECRET}
+      SESSION: maestro
+      RULE: '{"id":"status-503-once","match":{"host":"api.example.com","method":"GET","path":"/v1/status"},"respond":{"status":503},"limits":{"times":1}}'
 - launchApp:
     clearState: true
+# The fault was really served by this rule, before the UI is checked.
 - runScript:
     file: fault-proxy.js
-    env:
-      ACTION: wait
-      MATCH: '{"path":"/v1/status"}'
+    env: { ACTION: wait-flow, RULE_ID: status-503-once, STATUS: "503", FAULT_PROXY_SECRET: "${SECRET}", SESSION: maestro }
 - assertVisible: "Try again"
 - tapOn: "Try again"
-- assertNotVisible: "Try again"
+# The retry went through to the real API.
 - runScript:
     file: fault-proxy.js
-    env:
-      ACTION: disarm-all
+    env: { ACTION: wait-flow, FLOW_PATH: /v1/status, OUTCOME: forwarded, FAULT_PROXY_SECRET: "${SECRET}", SESSION: maestro }
+- assertNotVisible: "Try again"

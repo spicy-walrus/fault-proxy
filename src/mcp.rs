@@ -124,6 +124,20 @@ pub struct WaitFor {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct RulesExplain {
+    /// A rules document (YAML or JSON text), as a file would hold it.
+    pub document: String,
+    /// e.g. GET.
+    pub method: String,
+    /// e.g. https://api.example.com/v2/bills/42?page=2
+    pub url: String,
+    /// Request headers as `Name: value`.
+    pub headers: Option<Vec<String>>,
+    /// A JSON request body, as text.
+    pub body: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct WaitForFlow {
     /// The rule that should have handled it (its id).
     pub rule: Option<String>,
@@ -471,6 +485,13 @@ impl FaultProxyMcp {
             ("timeout_ms", Some(p.timeout_ms.unwrap_or(10_000).min(120_000).to_string())),
         ]);
         self.api("POST", &format!("{}/flows/wait?{q}", self.s()), None).await
+    }
+
+    #[tool(description = "Offline: which rule in a document would handle a request, and why the others don't (which part of their match failed, the write policy, whether the host is decrypted). Arms nothing, touches no session.", annotations(read_only_hint = true, open_world_hint = false))]
+    async fn rules_explain(&self, Parameters(p): Parameters<RulesExplain>) -> Result<CallToolResult, McpError> {
+        let doc = crate::rules::parse(&p.document).map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+        let out = crate::engine::explain_request(&doc, &p.method, &p.url, &p.headers.unwrap_or_default(), p.body.as_deref()).map_err(|e| McpError::invalid_params(e, None))?;
+        Ok(CallToolResult::structured(out))
     }
 
     #[tool(description = "Add expectations (checked by `verify`). Results report counts and pass/fail only.", annotations(open_world_hint = false))]

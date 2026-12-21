@@ -522,20 +522,7 @@ async fn main() -> Result<()> {
         }
         Command::Rules { action: RulesAction::Explain { file, method, url, headers, body } } => {
             let doc = rules::parse(&client::read_document(&file)?).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
-            let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).context("the URL starts with https:// or http://")?;
-            let (authority, path_query) = rest.split_once('/').map_or((rest, "/".to_string()), |(a, p)| (a, format!("/{p}")));
-            let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h).to_ascii_lowercase();
-            let (path, query) = path_query.split_once('?').map_or((path_query.as_str(), None), |(p, q)| (p, Some(q)));
-            let headers: Vec<(String, String)> = headers
-                .iter()
-                .map(|h| h.split_once(':').map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())).with_context(|| format!("--header {h}: expected Name: value")))
-                .collect::<Result<_>>()?;
-            let json = body.as_deref().map(serde_json::from_str::<Value>).transpose().context("--body is not JSON")?;
-            let method = method.to_ascii_uppercase();
-            let req = fault_proxy::engine::Request { host: &host, method: &method, path, query, headers: &headers, body: json.as_ref(), body_len: body.as_ref().map_or(0, String::len) };
-            let now = std::time::Instant::now();
-            let mut engine = fault_proxy::engine::Engine::new(&doc, 1, now).map_err(anyhow::Error::msg)?;
-            print(&engine.explain(&req, now));
+            print(&fault_proxy::engine::explain_request(&doc, &method, &url, &headers, body.as_deref()).map_err(anyhow::Error::msg)?);
             Ok(())
         }
         Command::Lint { file } => {

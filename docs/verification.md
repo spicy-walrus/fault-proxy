@@ -72,7 +72,12 @@ own certificate already in its file, `attach --ca` was allowed and `detach` remo
 (same day):** attach now confirms `adb root` took effect (`id -u` is 0) and reads the file with an explicit
 "absent" marker, so a failed read is an error rather than an empty slot. A free slot was installed, journaled and
 removed on detach. With this CA already there (saved with CRLF line endings), attach recognised it, journaled no
-CA file and detach left it in place. With another CA there, attach refused before changing anything. On a USB phone, `--ca` was
+CA file and detach left it in place. With another CA there, attach refused before changing anything.
+**Undo, re-checked after the branch audit (same day):** detach and restore now delete a journaled CA file only
+while it still holds the certificate attach recorded. A fresh install was removed on detach. After the file was
+replaced by another CA, detach left it in place and printed the `adb ... rm` command. A journal entry without a
+recorded certificate (as older versions wrote) was left in place by `restore` with the same command, while the
+proxy setting was still put back to `:0`. On a USB phone, `--ca` was
 refused as before, and a plain `attach` / `detach` set and cleared the proxy and its `adb reverse`.
 
 ## 21 Dec 2026 — chained with Proxyman, both ways (Mac, public host)

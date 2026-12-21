@@ -69,6 +69,20 @@ test("a session on its own port answers from its rules, counts, and closes its p
   await assert.rejects(getVia(s.port!, "api.example.test", "/v1/status"), "the session's port closes with it");
 });
 
+test("the new session options, flow filters and end({ har }) reach the daemon", async () => {
+  const fp = await FaultProxy.connect();
+  const s = await fp.createSession("npm-b", { port: 0, document: DOC, noCache: true, captureBodies: true, redact: ["customerRef"] });
+  assert.equal(await getVia(s.port!, "api.example.test", "/v1/status"), "HTTP/1.1 503 Service Unavailable");
+  assert.equal(await getVia(s.port!, "api.example.test", "/v1/status"), "HTTP/1.1 502 Bad Gateway", "times: 1, then forwarded to a host that does not exist");
+  const served = await s.flows({ rule: "down", status: 503, path: "/v1/**" });
+  assert.equal(served.length, 1);
+  assert.equal((await s.flows({ since: served[0].id as number })).length, 1, "only the flow after it");
+  assert.equal((await s.har()).log.entries.length, 2);
+  const ended = await s.end({ har: true });
+  assert.equal(ended.har?.log.entries.length, 2, "the HAR comes back with the end");
+  await assert.rejects(fp.createSession("npm-c", { port: 0, redact: "x" as unknown as string[] }), FaultProxyError, "the daemon checks types");
+});
+
 test("errors carry the daemon's status and reason", async () => {
   const fp = await FaultProxy.connect();
   await assert.rejects(fp.session("missing"), (e: unknown) => e instanceof FaultProxyError && e.status === 404);

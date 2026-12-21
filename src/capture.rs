@@ -42,7 +42,7 @@ pub struct Captured {
 }
 
 /// The last MAX_BODIES captures of a session.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Captures(VecDeque<Captured>);
 
 impl Captures {

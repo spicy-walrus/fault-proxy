@@ -25,6 +25,25 @@ export interface SessionOptions {
   seed?: number;
   /** End the session after this many idle seconds (default 1800; 0 = never). */
   ttlSecs?: number;
+  /** Keep redacted copies of forwarded JSON response bodies (for fixtures and HAR content). */
+  captureBodies?: boolean;
+  /** Extra keys to redact in captured bodies, added to the defaults. */
+  redact?: string[];
+  /** Stop the app caching target responses, so every request reaches the rules. */
+  noCache?: boolean;
+}
+
+/** Flow filters: every one given must match. With `since` (a flow id), the oldest page after it. */
+export interface FlowFilter {
+  limit?: number;
+  host?: string;
+  outcome?: string;
+  /** A path pattern, as in rules: `{name}` for one segment, `**` for the rest. */
+  path?: string;
+  method?: string;
+  status?: number;
+  rule?: string;
+  since?: number;
 }
 
 export class FaultProxyError extends Error {
@@ -88,6 +107,9 @@ export class FaultProxy {
         seed: options.seed,
         document: options.document,
         ttl_secs: options.ttlSecs,
+        capture_bodies: options.captureBodies,
+        redact: options.redact,
+        no_cache: options.noCache,
       },
       `create session ${name}`,
     );
@@ -160,7 +182,7 @@ export class Session {
     return this.#fp.call("GET", this.#path("/summary"));
   }
 
-  async flows(filter: { limit?: number; host?: string; outcome?: string } = {}): Promise<Record<string, unknown>[]> {
+  async flows(filter: FlowFilter = {}): Promise<Record<string, unknown>[]> {
     const q = new URLSearchParams(Object.entries(filter).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v)]));
     return (await this.#fp.call<{ flows: Record<string, unknown>[] }>("GET", this.#path(`/flows?${q}`))).flows;
   }
@@ -169,9 +191,17 @@ export class Session {
     await this.#fp.call("POST", this.#path("/reset"));
   }
 
-  /** End the session; returns its final summary and expectation results. Its port closes. */
-  end(): Promise<{ flows: unknown; rules: unknown[]; expectations: { passed: boolean }[] }> {
-    return this.#fp.call("DELETE", this.#path());
+  /** The session's flows as a HAR 1.2 document (redacted; captured bodies only). */
+  har(): Promise<{ log: { entries: unknown[] } }> {
+    return this.#fp.call("GET", this.#path("/har"));
+  }
+
+  /**
+   * End the session; returns its final summary and expectation results. Its port closes. With `{ har: true }` the
+   * result also holds `har`, built in the same step from exactly the flows the summary counts.
+   */
+  end(options: { har?: boolean } = {}): Promise<{ flows: unknown; rules: unknown[]; expectations: { passed: boolean }[]; har?: { log: { entries: unknown[] } } }> {
+    return this.#fp.call("DELETE", this.#path(options.har ? "?har=1" : ""));
   }
 }
 

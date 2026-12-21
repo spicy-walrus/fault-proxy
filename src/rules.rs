@@ -241,9 +241,7 @@ pub struct Throttle {
     pub up_kbps: Option<u64>,
     #[serde(default)]
     pub latency_ms: u64,
-    /// Present at all (even `null`) means asked for; validate() refuses it.
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    pub loss_pct: Option<Option<f64>>,
+    // No loss_pct: a proxy sees requests, not packets. deny_unknown_fields refuses it, even as null.
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -342,10 +340,6 @@ pub fn validate(doc: &Document) -> Vec<String> {
                 }
             }
             Action::Pass(false) => out.push(format!("{at}: pass must be true")),
-            // Refused, not ignored: a proxy sees requests, not packets, so it can't drop a share of them.
-            Action::Throttle(t) if t.loss_pct.is_some() => {
-                out.push(format!("{at}: throttle.loss_pct is not implemented (packet loss needs packets); use fail with limits.probability"));
-            }
             Action::Throttle(t) if t.down_kbps == Some(0) || t.up_kbps == Some(0) => {
                 out.push(format!("{at}: throttle down_kbps and up_kbps must be at least 1"));
             }
@@ -373,15 +367,16 @@ pub fn transfer_ms(len: usize, kbps: u64) -> u64 {
     (len as u64).saturating_mul(8).div_ceil(kbps.max(1))
 }
 
+/// Milliseconds to send `len` bytes at `bytes_per_sec`, rounded up (0 bytes/s is treated as 1).
+pub fn bytes_ms(len: usize, bytes_per_sec: u64) -> u64 {
+    (len as u64).saturating_mul(1000).div_ceil(bytes_per_sec.max(1))
+}
+
 /// `kbps` kilobits a second as bytes a second.
 pub fn kbps_to_bytes_per_sec(kbps: u64) -> u64 {
     kbps.saturating_mul(125) // 1000 bits / 8
 }
 
-/// A field that is present (even as `null`) deserializes to `Some`, so its presence can be refused.
-fn present<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(d: D) -> Result<Option<Option<T>>, D::Error> {
-    Option::<T>::deserialize(d).map(Some)
-}
 
 fn check_match(m: &Match) -> Vec<String> {
     let mut out = Vec::new();
@@ -488,19 +483,5 @@ pub fn host_matches(pattern: &str, host: &str) -> bool {
     match pattern.strip_prefix("*.") {
         Some(base) => host.ends_with(&format!(".{base}")),
         None => pattern == host,
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_present_loss_pct_keeps_its_value_and_null_is_still_present() {
-        let t = |y: &str| serde_saphyr::from_str::<Throttle>(y).unwrap().loss_pct;
-        assert_eq!(t("loss_pct: 5"), Some(Some(5.0)));
-        assert_eq!(t("loss_pct: null"), Some(None));
-        assert_eq!(t("latency_ms: 1"), None);
     }
 }

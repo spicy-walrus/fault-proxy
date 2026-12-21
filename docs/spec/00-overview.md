@@ -84,8 +84,10 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
    secret from a `0600` file. The proxy listener binds to loopback unless a LAN or WireGuard mode is chosen.
 4. **Device changes are journaled.** Anything changed on a device (proxy setting, `adb reverse`, installed CA)
    is written to a journal before it happens. `fault-proxy restore` replays the journal after a crash.
-5. **Redaction.** Flow logs drop `Authorization`, `Cookie`, `Set-Cookie` and any header or JSON key on the
-   redaction list. Bodies are only stored when capture is turned on for that session.
+5. **Redaction.** Flow logs keep method, host, path (as sent), status and outcome: never the query, header values
+   or request bodies. Response bodies are only stored when capture is turned on for that session, with keys on
+   the redaction list masked (at capture and again when read or exported). For `wait` and `verify`, a targeted
+   session keeps its newest 10,000 decrypted requests in memory; they are never written out.
 6. **One CA per home folder**, stored there with `0600` permissions, never in a repository. Its SHA-256
    fingerprint is shown by `fault-proxy ca show` so trust can be checked on each device. Each new CA gets its own
    name, so on Android it gets its own user-CA file; `device attach --ca` refuses a file that already holds a

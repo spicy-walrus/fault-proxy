@@ -54,11 +54,15 @@ pub struct Session {
     pub captures: crate::capture::Captures,
     /// Strip cache validators from requests to its targets and make their responses uncacheable.
     pub no_cache: bool,
+    /// Unique for the daemon's life: a session made again under the same name is a different instance, so late
+    /// updates meant for the old one are dropped.
+    pub instance: u64,
 }
 
 pub struct Sessions {
     map: BTreeMap<String, Session>,
     seed: u64,
+    next_instance: u64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -75,8 +79,8 @@ impl Sessions {
     pub fn new(default_doc: &Document, seed: u64, now: Instant) -> Result<Self, String> {
         let mut map = BTreeMap::new();
         let engine = Engine::new(default_doc, seed, now)?;
-        map.insert(DEFAULT.into(), Session { name: DEFAULT.into(), client: ClientMatch::default(), engine, flows: FlowLog::default(), listener: None, ttl: None, last_active: now, capture: None, captures: Default::default(), no_cache: false });
-        Ok(Self { map, seed })
+        map.insert(DEFAULT.into(), Session { name: DEFAULT.into(), client: ClientMatch::default(), engine, flows: FlowLog::default(), listener: None, ttl: None, last_active: now, capture: None, captures: Default::default(), no_cache: false, instance: 0 });
+        Ok(Self { map, seed, next_instance: 1 })
     }
 
     pub fn create(&mut self, name: &str, client: ClientMatch, doc: &Document, seed: Option<u64>, now: Instant) -> Result<(), String> {
@@ -88,7 +92,8 @@ impl Sessions {
             return Err(format!("session {} already claims that client", other.name));
         }
         let engine = Engine::new(doc, seed.unwrap_or(self.seed), now)?;
-        self.map.insert(name.into(), Session { name: name.into(), client, engine, flows: FlowLog::default(), listener: None, ttl: Some(DEFAULT_TTL), last_active: now, capture: None, captures: Default::default(), no_cache: false });
+        self.map.insert(name.into(), Session { name: name.into(), client, engine, flows: FlowLog::default(), listener: None, ttl: Some(DEFAULT_TTL), last_active: now, capture: None, captures: Default::default(), no_cache: false, instance: self.next_instance });
+        self.next_instance += 1;
         Ok(())
     }
 
@@ -147,12 +152,19 @@ impl Sessions {
         s.flows.record(flow, started)
     }
 
-    /// A streamed flow finished: its duration now covers the whole body.
-    pub fn finish(&mut self, session: &str, id: u64, started: Instant) {
-        let ms = started.elapsed().as_millis() as u64;
+    /// Like `record`, also returning the instance the flow went into (for a later `finish`).
+    pub fn record_in(&mut self, session: &str, flow: NewFlow, started: Instant) -> (u64, u64) {
         let name = if self.map.contains_key(session) { session } else { DEFAULT };
-        if let Some(s) = self.map.get_mut(name) {
-            s.flows.finish(id, ms);
+        let instance = self.map.get(name).map_or(0, |s| s.instance);
+        (self.record(name, flow, started), instance)
+    }
+
+    /// A streamed flow finished: its duration (and, if it did not complete, its outcome) is updated in the exact
+    /// session instance it was recorded in. Gone (ended, or the name reused) means the update is dropped.
+    pub fn finish(&mut self, instance: u64, id: u64, started: Instant, outcome: Option<&str>) {
+        let ms = started.elapsed().as_millis() as u64;
+        if let Some(s) = self.map.values_mut().find(|s| s.instance == instance) {
+            s.flows.finish(id, ms, outcome);
         }
     }
 
@@ -271,5 +283,29 @@ mod tests {
         assert!(claims_same(&port(8901), &port(8901)));
         assert!(!claims_same(&port(8901), &port(8902)));
         assert!(!claims_same(&ClientMatch::default(), &ClientMatch::default()), "two header-only sessions don't clash");
+    }
+
+    #[test]
+    fn a_late_finish_reaches_only_the_instance_it_was_recorded_in() {
+        let doc = Document { version: 1, ..Default::default() };
+        let now = Instant::now();
+        let mut s = Sessions::new(&doc, 1, now).unwrap();
+        s.create("a", ClientMatch::default(), &doc, None, now).unwrap();
+        let flow = || NewFlow { host: "h".into(), outcome: "throttled".into(), ..Default::default() };
+        let (id, inst) = s.record_in("a", flow(), now);
+        let (default_id, _) = s.record_in(DEFAULT, flow(), now);
+        assert_eq!(id, default_id, "both logs start at 1: ids alone can't tell them apart");
+        s.end("a").unwrap();
+        s.create("a", ClientMatch::default(), &doc, None, now).unwrap();
+        let (new_id, new_inst) = s.record_in("a", flow(), now);
+        assert_eq!(new_id, id);
+        assert_ne!(new_inst, inst, "the same name, a new instance");
+        s.finish(inst, id, now, Some("throttled-incomplete"));
+        assert_eq!(s.get(DEFAULT).unwrap().flows.list()[0].outcome, "throttled", "default untouched");
+        assert_eq!(s.get("a").unwrap().flows.list()[0].outcome, "throttled", "the replacement untouched");
+        s.finish(new_inst, new_id, now, Some("throttled-incomplete"));
+        assert_eq!(s.get("a").unwrap().flows.list()[0].outcome, "throttled-incomplete", "its own instance is updated");
+        let (_, fallback) = s.record_in("gone", flow(), now);
+        assert_eq!(fallback, 0, "a flow for a missing session lands in default (instance 0), as record does");
     }
 }

@@ -277,7 +277,7 @@ fn mutation_survivors_validation_and_counts() {
     assert!(err("    throttle: { latency_ms: 300, down_kbps: 256, up_kbps: 64 }\n").is_none());
     for field in ["loss_pct: 5", "loss_pct: 0", "loss_pct: null"] {
         let msg = err(&format!("    throttle: {{ latency_ms: 1, {field} }}\n")).unwrap_or_else(|| panic!("{field} accepted"));
-        assert!(msg.contains("loss_pct is not implemented"), "{field}: {msg}");
+        assert!(msg.contains("loss_pct"), "{field}: refused by name: {msg}");
     }
     for field in ["down_kbps: 0", "up_kbps: 0"] {
         let msg = err(&format!("    throttle: {{ {field} }}\n")).unwrap_or_else(|| panic!("{field} accepted"));
@@ -288,6 +288,10 @@ fn mutation_survivors_validation_and_counts() {
     assert_eq!(fault_proxy::rules::transfer_ms(0, 64), 0);
     assert_eq!(fault_proxy::rules::transfer_ms(10, 0), 80, "0 kbps is treated as 1, never a divide by zero");
     assert_eq!(fault_proxy::rules::kbps_to_bytes_per_sec(256), 32_000);
+    assert_eq!(fault_proxy::rules::bytes_ms(1, 1), 1000, "1 byte at 1 B/s is a second");
+    assert_eq!(fault_proxy::rules::bytes_ms(13, 125), 104, "13 bytes at 1 kbps");
+    assert_eq!(fault_proxy::rules::bytes_ms(1, 3), 334, "rounds up");
+    assert_eq!(fault_proxy::rules::bytes_ms(5, 0), 5000, "0 B/s is treated as 1");
     assert_eq!(fault_proxy::rules::kbps_to_bytes_per_sec(20_000_000_000_000_000), 2_500_000_000_000_000_000, "exact when it fits");
     assert_eq!(fault_proxy::rules::kbps_to_bytes_per_sec(u64::MAX), u64::MAX, "saturates, never overflows");
     assert_eq!(fault_proxy::rules::transfer_ms(u64::MAX as usize / 4, 1), u64::MAX, "saturates, never overflows");

@@ -93,12 +93,33 @@ async fn harness(yaml: &str, allow_private_tunnels: bool) -> Harness {
 }
 
 async fn harness_via(yaml: &str, allow_private_tunnels: bool, upstream_proxy: Option<String>) -> Harness {
+    harness_full(yaml, allow_private_tunnels, upstream_proxy, Verify::Off).await
+}
+
+/// How fault-proxy checks the test upstream's certificate (signed by its own test CA).
+#[derive(Clone, Copy)]
+enum Verify {
+    Off,
+    /// The system roots only: the test CA is unknown, so the upstream is refused.
+    Roots,
+    /// The system roots plus the test upstream's CA as `upstream_ca` (what --upstream-ca does).
+    UpstreamCa,
+}
+
+async fn harness_full(yaml: &str, allow_private_tunnels: bool, upstream_proxy: Option<String>, verify: Verify) -> Harness {
     let scope = rama::graceful::Scope::new();
     let (upstream_port, upstream_hits, upstream_ca) = upstream(&scope).await;
     let ca = Arc::new(Ca::from_pem(&ca::generate_pem("fault-proxy test CA").unwrap()).unwrap());
     let proxy_ca = ca.cert_der().to_vec();
     let doc = rules::parse(yaml).unwrap();
-    let config = ProxyConfig { rules_dir: "examples".into(), allow_private_tunnels, verify_upstream: false, upstream_proxy, ..Default::default() };
+    let config = ProxyConfig {
+        rules_dir: "examples".into(),
+        allow_private_tunnels,
+        verify_upstream: !matches!(verify, Verify::Off),
+        upstream_ca: matches!(verify, Verify::UpstreamCa).then(|| upstream_ca.clone()),
+        upstream_proxy,
+        ..Default::default()
+    };
     let shared = Arc::new(Shared::new(Sessions::new(&doc, 1, Instant::now()).unwrap(), ca, config, scope.clone_weak()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = listener.local_addr().unwrap();
@@ -304,6 +325,45 @@ async fn an_upstream_proxy_carries_forwarded_requests_and_tunnels() {
     let h = harness_via("version: 1\ntargets: [api.example.com]\n", true, Some("127.0.0.1:1".into())).await;
     assert!(https(&h, &h.upstream_ca, &get("/hello")).await.is_err());
     assert_eq!(default_summary(&h).by_outcome.get("upstream-error"), Some(&1));
+}
+
+#[tokio::test]
+async fn the_upstream_ca_is_what_lets_a_verified_forward_through_and_only_with_an_upstream_proxy() {
+    let (up, log) = connect_proxy().await;
+    // Control: verification on, system roots only. The test upstream's CA is unknown, so forwarding fails.
+    let h = harness_full(TARGET, true, Some(up.to_string()), Verify::Roots).await;
+    let refused = https(&h, &h.proxy_ca, &get("/hello")).await.unwrap();
+    assert!(refused.starts_with("HTTP/1.1 502"), "without the anchor: {refused}");
+    // The same, with --upstream-ca: forwarded through the upstream proxy and verified.
+    let h = harness_full(TARGET, true, Some(up.to_string()), Verify::UpstreamCa).await;
+    let resp = https(&h, &h.proxy_ca, &get("/hello")).await.unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200") && resp.contains(r#""path":"/hello""#), "with the anchor: {resp}");
+    assert!(!log.lock().unwrap().is_empty(), "it went through the upstream proxy");
+    // The anchor is ignored without an upstream proxy in front.
+    let h = harness_full(TARGET, true, None, Verify::UpstreamCa).await;
+    let direct = https(&h, &h.proxy_ca, &get("/hello")).await.unwrap();
+    assert!(direct.starts_with("HTTP/1.1 502"), "no upstream proxy, no extra trust: {direct}");
+}
+
+#[tokio::test]
+async fn a_connect_reply_that_arrives_with_the_tunnels_first_bytes_keeps_them() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && sock.read_exact(&mut b).await.is_ok() {
+            head.push(b[0]);
+        }
+        // The reply and a server greeting in one write, binary included.
+        sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n\x00\xffGREETING").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    });
+    let mut tunnel = fault_proxy::upstream::dial(Some(&proxy), "93.184.216.34:443".parse().unwrap()).await.unwrap();
+    let mut greeting = [0u8; 10];
+    tunnel.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(&greeting, b"\x00\xffGREETING");
 }
 
 #[tokio::test]
@@ -583,6 +643,13 @@ async fn a_no_cache_session_strips_validators_and_makes_every_answer_uncacheable
     assert!(fwd.contains("cache-control: no-store") && !fwd.contains("etag:"), "{fwd}");
     let served = https_via(&h, via, &h.proxy_ca, &get("/down")).await.unwrap().to_ascii_lowercase();
     assert!(served.starts_with("http/1.1 503") && served.contains("cache-control: no-store"), "a rule's answer too: {served}");
+    // A write keeps its precondition even with no_cache: If-None-Match on an allowed PUT reaches the server.
+    let writes = "version: 1\ntargets: [localhost]\nallow_writes:\n  - { method: PUT, path: /put }\n";
+    let put_session = serde_json::json!({"name": "fresh-put", "client": {"port": 0}, "document": writes, "no_cache": true}).to_string();
+    let put_port = h.control.ok("POST", "/v1/sessions", Some(&put_session)).await.unwrap()["port"].as_u64().unwrap() as u16;
+    let put = "PUT /put HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: *\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+    let kept = https_via(&h, ([127, 0, 0, 1], put_port).into(), &h.proxy_ca, put).await.unwrap();
+    assert!(kept.contains(r#""conditional":true"#), "{kept}");
     // Off by default (the option left out): the same request keeps its validator and the server's ETag.
     let plain = serde_json::json!({"name": "plain", "client": {"port": 0}, "document": doc}).to_string();
     let port = h.control.ok("POST", "/v1/sessions", Some(&plain)).await.unwrap()["port"].as_u64().unwrap() as u16;
@@ -671,6 +738,37 @@ async fn throttle_down_kbps_slows_the_whole_response_body_in_proportion_to_the_r
     tokio::time::sleep(Duration::from_millis(50)).await;
     let flows = h.control.ok("GET", "/v1/sessions/default/flows?rule=slow", None).await.unwrap();
     assert!(flows["flows"][0]["duration_ms"].as_u64().unwrap() >= 700, "{flows}");
+}
+
+#[tokio::test]
+async fn a_throttled_stream_the_client_abandons_is_recorded_as_incomplete() {
+    let h = harness(&format!("{TARGET}rules:\n  - match: {{ path: /stream }}\n    throttle: {{ down_kbps: 64 }}\n"), false).await;
+    let mut tls = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap();
+    tls.write_all(get("/stream").as_bytes()).await.unwrap();
+    let mut buf = [0u8; 512];
+    let n = tls.read(&mut buf).await.unwrap();
+    assert!(n > 0);
+    drop(tls); // gone before the second frame
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let flows = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap();
+    assert_eq!(flows["flows"][0]["outcome"], "throttled-incomplete", "{flows}");
+}
+
+#[tokio::test]
+async fn a_write_whose_session_ends_while_it_uploads_never_reaches_the_server() {
+    let h = harness("version: 1\n", false).await;
+    let doc = "version: 1\ntargets: [localhost]\nallow_writes:\n  - { method: PUT, path: /put }\n";
+    let body = serde_json::json!({"name": "brief", "client": {"port": 0}, "document": doc});
+    let port = h.control.ok("POST", "/v1/sessions", Some(&body.to_string())).await.unwrap()["port"].as_u64().unwrap() as u16;
+    let mut tls = tls_via(([127, 0, 0, 1], port).into(), h.upstream_port, &h.proxy_ca).await.unwrap();
+    tls.write_all(b"PUT /put HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\nConnection: close\r\n\r\nhalf").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.control.ok("DELETE", "/v1/sessions/brief", None).await.unwrap();
+    tls.write_all(b"-rest").await.unwrap();
+    let mut out = String::new();
+    let _ = tls.read_to_string(&mut out).await;
+    assert!(out.starts_with("HTTP/1.1 403"), "blocked, not forwarded under no policy: {out}");
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

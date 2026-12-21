@@ -20,11 +20,7 @@ pub struct FaultProxyMcp {
 
 /// Create a file that must not exist yet: evidence from an earlier run is never overwritten.
 fn create_new(path: &str) -> Result<std::fs::File, McpError> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| McpError::invalid_params(format!("{path}: {e} (choose a new file name)"), None))
+    crate::client::evidence_file(std::path::Path::new(path), false).map_err(|e| McpError::invalid_params(format!("{path}: {e} (choose a new file name)"), None))
 }
 
 /// Write `text` into the file `create_new` made; on failure remove it, so a half-written file never blocks a retry.
@@ -304,27 +300,40 @@ impl FaultProxyMcp {
         // Claim the file before ending, so a bad path fails while the session still exists.
         let file = p.har_path.as_deref().map(create_new).transpose()?;
         let query = if file.is_some() { "?har=1" } else { "" };
+        let unclaim = || {
+            if let Some(path) = &p.har_path {
+                let _ = std::fs::remove_file(path); // ours and still empty
+            }
+        };
         let mut v = match self.client.call("DELETE", &format!("/v1/sessions/{name}{query}"), None).await {
             Ok((200, v)) => v,
             Ok((_, v)) => {
-                if let Some(path) = &p.har_path {
-                    let _ = std::fs::remove_file(path); // ours, empty: the session was not ended
-                }
+                unclaim(); // the session was not ended
                 return Ok(CallToolResult::structured_error(v));
             }
-            Err(e) => return Err(McpError::internal_error(format!("{e:#}"), None)),
+            Err(e) => {
+                unclaim();
+                return Err(McpError::internal_error(format!("{e:#}"), None));
+            }
         };
-        if let (Some((path, f)), Some(har)) = (p.har_path.as_deref().zip(file), v.as_object_mut().and_then(|o| o.remove("har"))) {
-            let text = serde_json::to_string_pretty(&har).map_err(|e| McpError::internal_error(e.to_string(), None))?;
-            fill(path, f, &text)?;
-        }
-        let result = CallToolResult::structured(v);
+        // Ended: this connection falls back to default now, whatever happens to the file.
         if let Ok(mut s) = self.session.lock()
             && *s == p.name
         {
             *s = crate::sessions::DEFAULT.into();
         }
-        Ok(result)
+        match (p.har_path.as_deref().zip(file), v.as_object_mut().and_then(|o| o.remove("har"))) {
+            (Some((path, f)), Some(har)) => {
+                let text = serde_json::to_string_pretty(&har).map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                fill(path, f, &text)?;
+            }
+            (Some(_), None) => {
+                unclaim();
+                v["warning"] = json!("the daemon returned no HAR (is it older than this client?); the session has ended");
+            }
+            _ => {}
+        }
+        Ok(CallToolResult::structured(v))
     }
 
     #[tool(description = "Pre-flight checks on this machine (daemon, CA, the Mac's proxy and firewall, Android devices' proxy settings, WireGuard peer endpoints), each ok/warn/fail with a one-line fix. Run it first when a device gets no traffic or every request fails.", annotations(read_only_hint = true, open_world_hint = false))]

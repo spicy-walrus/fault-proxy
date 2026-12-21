@@ -204,7 +204,9 @@ async fn route(req: Request, c: &Control) -> Response {
             }
             reply(StatusCode::CREATED, json!({"name": req.name, "port": port}))
         }
-        (&Method::DELETE, ["v1", "sessions", name]) => match sessions!().end(name) {
+        (&Method::DELETE, ["v1", "sessions", name]) => {
+            let ended = sessions!().end(name); // the lock is released here, before any export below
+            match ended {
             Ok(s) => {
                 let mut out = json!({"ended": name, "flows": s.flows.summary(), "rules": s.engine.rules(), "expectations": s.engine.verify()});
                 // ?har=1: the HAR of exactly the flows in this summary (the session is already out of the map, so
@@ -216,7 +218,8 @@ async fn route(req: Request, c: &Control) -> Response {
                 reply(StatusCode::OK, out)
             }
             Err(e) => problem(if e.starts_with("no session") { StatusCode::NOT_FOUND } else { StatusCode::CONFLICT }, e),
-        },
+            }
+        }
         (&Method::GET, ["v1", "sessions", name]) => {
             let mut g = sessions!();
             let s = session!(g, name);
@@ -307,7 +310,7 @@ async fn route(req: Request, c: &Control) -> Response {
         (&Method::GET, ["v1", "sessions", name, "flows", id]) => {
             let mut g = sessions!();
             let s = session!(g, name);
-            match id.parse::<u64>().ok().and_then(|id| s.flows.list().into_iter().find(|f| f.id == id)) {
+            match id.parse::<u64>().ok().and_then(|id| s.flows.get(id)) {
                 Some(f) => {
                     let curl = f.curl();
                     reply(StatusCode::OK, json!({"flow": f, "curl": curl}))
@@ -326,10 +329,13 @@ async fn route(req: Request, c: &Control) -> Response {
             }
         }
         (&Method::GET, ["v1", "sessions", name, "har"]) => {
-            let mut g = sessions!();
-            let s = session!(g, name);
-            let keys = s.capture.as_ref().map(|c| c.redact.clone()).unwrap_or_default();
-            reply(StatusCode::OK, crate::har::build(&s.flows.list(), s.flows.started_unix_ms(), &s.captures, &keys))
+            // Copied out under the lock, built after it: every proxied request needs this lock.
+            let (flows, started, captures, keys) = {
+                let mut g = sessions!();
+                let s = session!(g, name);
+                (s.flows.list(), s.flows.started_unix_ms(), s.captures.clone(), s.capture.as_ref().map(|c| c.redact.clone()).unwrap_or_default())
+            };
+            reply(StatusCode::OK, crate::har::build(&flows, started, &captures, &keys))
         }
         (&Method::GET, ["v1", "sessions", name, "summary"]) => {
             let mut g = sessions!();

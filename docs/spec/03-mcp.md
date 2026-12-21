@@ -30,8 +30,8 @@ Client config example (Claude Code / Codex):
 - **Paging and size caps**: list tools take `limit` (default 50, max 500) and `cursor`. Text fields are
   truncated at 4 KB with a `truncated: true` flag.
 - **Redaction**: outputs never contain the control secret, the CA private key, `Authorization`/`Cookie`
-  values, or keys on the redaction list. Bodies only appear when the session captures bodies and the call
-  passes `include_body: true`.
+  values, or keys on the redaction list. Response bodies only appear when the session captures bodies, through
+  `fixture_from_flow` and `har_export` (planned: `include_body` on `flow_get`).
 - **Current session**: each MCP connection (one agent) has one; every tool acts on it. It starts as `--session`,
   `FAULT_PROXY_SESSION` or `default`; `session_create` and `session_use` change it.
 

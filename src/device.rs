@@ -91,7 +91,7 @@ fn attach_locked(dir: &Path, serial: &str, port: u16, ca_pem: Option<&str>) -> R
         // Checked before journaling: a journaled path is removed on restore. Only a slot confirmed free is
         // installed into and journaled; one already holding this CA is left as it is (and is not removed later).
         ensure_root(serial)?;
-        let read = adb(serial, &["shell", &format!("if [ -e {target} ]; then cat {target}; else echo {ABSENT}; fi")])?;
+        let read = read_slot(serial, &target)?;
         match ca_slot(&read, pem) {
             Slot::Free => {
                 entry.ca_file = Some(target);
@@ -137,11 +137,12 @@ fn undo(e: &Entry) -> Result<()> {
     }
     if let Some(f) = &e.ca_file {
         ensure_root(&e.serial)?;
-        let read = adb(&e.serial, &["shell", &format!("if [ -e {f} ]; then cat {f}; else echo {ABSENT}; fi")])?;
+        let read = read_slot(&e.serial, f)?;
         if removable(&read, e.ca_cert.as_deref()) {
             adb(&e.serial, &["shell", "rm", "-f", f])?;
         } else if read.trim() != ABSENT {
-            eprintln!("{}: {f} no longer holds the CA fault-proxy installed; left in place", e.serial);
+            // Replaced since, or journaled by an older fault-proxy that did not record the certificate: not ours to delete.
+            eprintln!("{}: {f} left in place (not provably the CA fault-proxy installed); remove it with: adb -s {} shell rm {f}", e.serial, e.serial);
         }
     }
     flush(&e.serial);
@@ -198,7 +199,13 @@ fn ca_user_store_path(pem: &str) -> Result<String> {
     Ok(format!("/data/misc/user/0/cacerts-added/{hash}.0"))
 }
 
-/// Whether the device's CA file holds something other than this CA (an empty read means the slot is free).
+/// The contents of a user-store CA file, or ABSENT when it is confirmed missing: its folder is readable (or not
+/// there at all) and has no such file. Anything else (an unreadable folder) is an error, never "absent".
+fn read_slot(serial: &str, file: &str) -> Result<String> {
+    let dir = file.rsplit_once('/').map_or("/", |(d, _)| d);
+    adb(serial, &["shell", &format!("if [ -e {file} ]; then cat {file}; elif [ ! -e {dir} ] || ls {dir} >/dev/null 2>&1; then echo {ABSENT}; else exit 3; fi")])
+}
+
 /// `adb root`, then a check that it took effect: some images report success and leave adbd unprivileged.
 fn ensure_root(serial: &str) -> Result<()> {
     adb(serial, &["root"])?;
@@ -210,12 +217,9 @@ fn ensure_root(serial: &str) -> Result<()> {
 }
 
 /// Whether undo may delete the CA file it journaled: only while the file still holds the certificate it put there.
-/// A journal entry from before `ca_cert` was recorded keeps the old behaviour (remove).
+/// A journal entry from before `ca_cert` was recorded can't prove that, so it never deletes.
 fn removable(read: &str, ours: Option<&str>) -> bool {
-    match ours {
-        None => read.trim() != ABSENT,
-        Some(cert) => ca_slot(read, cert) == Slot::Ours,
-    }
+    ours.is_some_and(|cert| ca_slot(read, cert) == Slot::Ours)
 }
 
 /// Whether `id -u` output says the shell runs as root.
@@ -246,16 +250,14 @@ fn ca_slot(read: &str, pem: &str) -> Slot {
     }
 }
 
-/// The certificate block of a PEM that also holds the private key: only the certificate goes to a device.
+/// The certificate block of a PEM that also holds the private key: only the certificate goes to a device. A file
+/// without a certificate block is returned as it is (it then never matches a slot, and is refused upstream of here).
 pub fn cert_only(pem: &str) -> String {
-    let start = pem.find("-----BEGIN CERTIFICATE-----").unwrap_or(0);
-    let end = pem.find("-----END CERTIFICATE-----").map_or(pem.len(), |i| i + "-----END CERTIFICATE-----".len());
-    format!("{}\n", &pem[start..end])
+    crate::ca::pem_certificate(pem).unwrap_or_else(|| pem.to_string())
 }
 
+/// Called after `ensure_root` (attach checks the slot first), so root is already in effect.
 fn install_ca(serial: &str, pem: &str, target: &str) -> Result<()> {
-    adb(serial, &["root"])?;
-    let _ = adb(serial, &["wait-for-device"]);
     let tmp = std::env::temp_dir().join(format!("fault-proxy-ca-{}.0", std::process::id()));
     std::fs::write(&tmp, cert_only(pem))?;
     let pushed = adb(serial, &["push", &tmp.to_string_lossy(), target]);
@@ -287,7 +289,7 @@ mod tests {
         assert!(!removable("-----BEGIN CERTIFICATE-----\nXYZ\n-----END CERTIFICATE-----", Some(cert)), "replaced since: someone else's");
         assert!(!removable(ABSENT, Some(cert)), "already gone: nothing to remove");
         assert!(!removable(ABSENT, None));
-        assert!(removable("anything", None), "an old journal entry keeps the old behaviour");
+        assert!(!removable(cert, None), "an old journal entry can't prove ownership, so it never deletes");
     }
 
     #[test]

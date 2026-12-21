@@ -297,6 +297,9 @@ async fn main() -> Result<()> {
                 }
                 None => None,
             };
+            if let Some(up) = &upstream_proxy {
+                fault_proxy::upstream::check_address(up).map_err(anyhow::Error::msg)?;
+            }
             let base = ProxyConfig {
                 bind: bind.parse().with_context(|| format!("--bind {bind}: not an IP address"))?,
                 upstream_proxy,
@@ -402,12 +405,23 @@ async fn main() -> Result<()> {
                 }
                 SessionAction::List => print(&c.ok("GET", "/v1/sessions", None).await?),
                 SessionAction::End { name, har } => {
-                    // The HAR comes back with the end itself, so it holds exactly the flows the summary counts.
-                    let query = if har.is_some() { "?har=1" } else { "" };
+                    // The HAR comes back with the end itself, so it holds exactly the flows the summary counts. The
+                    // file is opened first: a bad path fails while the session still exists, not after it is gone.
+                    let file = har.as_ref().map(|p| client::evidence_file(p, true).with_context(|| format!("open {} (the session was not ended)", p.display()))).transpose()?;
+                    let query = if file.is_some() { "?har=1" } else { "" };
                     let mut v = c.ok("DELETE", &format!("/v1/sessions/{name}{query}"), None).await?;
-                    if let (Some(path), Some(doc)) = (har, v.as_object_mut().and_then(|o| o.remove("har"))) {
-                        std::fs::write(&path, serde_json::to_string_pretty(&doc)? + "\n").with_context(|| format!("write {} (the session has ended)", path.display()))?;
-                        eprintln!("{} entries -> {}", doc["log"]["entries"].as_array().map_or(0, Vec::len), path.display());
+                    match (har, file, v.as_object_mut().and_then(|o| o.remove("har"))) {
+                        (Some(path), Some(mut f), Some(doc)) => {
+                            use std::io::Write as _;
+                            let text = serde_json::to_string_pretty(&doc)? + "\n";
+                            match f.write_all(text.as_bytes()) {
+                                Ok(()) => eprintln!("{} entries -> {}", doc["log"]["entries"].as_array().map_or(0, Vec::len), path.display()),
+                                // Still print the summary below and keep the exit code: only the file is lost.
+                                Err(e) => eprintln!("could not write {}: {e}", path.display()),
+                            }
+                        }
+                        (Some(path), _, None) => eprintln!("the daemon returned no HAR (is it older than this CLI?); {} was left empty", path.display()),
+                        _ => {}
                     }
                     print(&v);
                     if v["expectations"].as_array().is_some_and(|e| e.iter().any(|x| x["passed"] == false)) {
@@ -506,7 +520,10 @@ async fn main() -> Result<()> {
                     let har = c.ok("GET", &format!("{session}/har"), None).await?;
                     match out {
                         Some(path) => {
-                            std::fs::write(&path, serde_json::to_string_pretty(&har)? + "\n").with_context(|| format!("write {}", path.display()))?;
+                            use std::io::Write as _;
+                            client::evidence_file(&path, true)
+                                .and_then(|mut f| f.write_all((serde_json::to_string_pretty(&har)? + "\n").as_bytes()))
+                                .with_context(|| format!("write {}", path.display()))?;
                             println!("{} entries -> {}", har["log"]["entries"].as_array().map_or(0, Vec::len), path.display());
                         }
                         None => print(&har),

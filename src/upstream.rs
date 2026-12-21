@@ -13,6 +13,14 @@ use tokio::net::TcpStream;
 /// Most a CONNECT reply head may be before it's refused.
 const MAX_REPLY: usize = 8192;
 
+/// An upstream proxy address must be `host:port` with a numeric port (`[v6]:port` for IPv6).
+pub fn check_address(addr: &str) -> Result<(), String> {
+    let bad = || format!("--upstream-proxy {addr}: expected host:port, e.g. 127.0.0.1:9090");
+    let (host, port) = addr.rsplit_once(':').ok_or_else(bad)?;
+    let host_ok = !host.is_empty() && !host.contains(['/', '@', ' ']) && (!host.contains(':') || (host.starts_with('[') && host.ends_with(']')));
+    if host_ok && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p > 0) { Ok(()) } else { Err(bad()) }
+}
+
 /// The CONNECT request for `target` (`host:port` or `ip:port`).
 pub fn connect_request(target: &str) -> String {
     format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n")
@@ -70,6 +78,16 @@ pub async fn dial(upstream: Option<&str>, target: SocketAddr) -> Result<TcpStrea
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_upstream_address_needs_a_host_and_a_port() {
+        for ok in ["127.0.0.1:9090", "localhost:8888", "proxy.example.com:3128", "[::1]:9090"] {
+            assert!(check_address(ok).is_ok(), "{ok}");
+        }
+        for bad in ["localhost", "localhost:", ":9090", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:+80", "http://h:1", "u@h:1", "::1:9090", "[::1:9090", "::1]:9090", "h :1"] {
+            assert!(check_address(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn connect_request_names_the_target_twice() {

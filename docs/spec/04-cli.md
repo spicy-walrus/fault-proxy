@@ -10,13 +10,13 @@ One binary, `fault-proxy`. Every command that talks to a running daemon uses the
 | `fault-proxy har [--out run.har]` | The session's flows as HAR 1.2: method, URL, status, timing, outcome and rule; captured (redacted) bodies only; no header values |
 | `fault-proxy arm <rule.yaml \| --scenario name> [--session s]` | Arm rules |
 | `fault-proxy disarm [rule-id \| --all] [--session s]` | Disarm |
-| `fault-proxy rules lint <file>` | Validate against the schema, warn about overlaps and unreachable rules |
-| `fault-proxy rules explain <file> <METHOD> <url>` | Which rule would match, and why the others don't |
+| `fault-proxy lint <file>` | Validate a rules document (planned: overlap and unreachable-rule warnings) |
+| `fault-proxy rules explain <file> <METHOD> <url>` | Planned: which rule would match, and why the others don't |
 | `fault-proxy flows [--session s] [--path P] [--method M] [--status N] [--rule R] [--since ID] [--limit N]` | Flows, newest first (redacted); with `--since`, the oldest page after that id, so polling skips nothing. Planned: `--follow` |
 | `fault-proxy summary [--session s] [--json \| --junit file]` | Run summary; JUnit output for CI |
 | `fault-proxy wait --path P [--method M] [--count n] [--timeout-ms 30000]` | Block until traffic matches (counted from the last arm) |
 | `fault-proxy record start\|stop` / `fault-proxy fixture from-flow <id>` | Recording and fixtures |
-| `fault-proxy ca show \| export --der \| install --device <id>` | CA fingerprint, public cert, install on emulator or simulator |
+| `fault-proxy ca show \| export <file>` | CA fingerprint; the certificate as DER for a device. Emulators: `device attach --ca` |
 | `fault-proxy device list \| attach <id> --route <r> \| detach <id>` | Device routing (journaled) |
 | `fault-proxy wg peer add <name> [--qr] \| peer rm <name>` | WireGuard peers |
 | `fault-proxy restore` | Undo every journaled device change |

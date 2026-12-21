@@ -108,11 +108,20 @@ impl FlowLog {
         self.summary = Summary::default();
     }
 
-    /// A flow whose body was still streaming when it was recorded has finished: its duration becomes `ms`.
-    pub fn finish(&mut self, id: u64, ms: u64) {
+    /// A flow whose body was still streaming when it was recorded has finished: its duration becomes `ms`, and
+    /// `outcome`, if given, replaces its outcome (e.g. a transfer that did not complete).
+    pub fn finish(&mut self, id: u64, ms: u64, outcome: Option<&str>) {
         if let Some(f) = self.flows.iter_mut().rev().find(|f| f.id == id) {
             f.duration_ms = ms;
+            if let Some(o) = outcome {
+                f.outcome = o.to_string();
+            }
         }
+    }
+
+    /// One flow by id, without copying the log.
+    pub fn get(&self, id: u64) -> Option<Flow> {
+        self.flows.iter().rev().find(|f| f.id == id).cloned()
     }
 }
 
@@ -259,11 +268,14 @@ mod tests {
         let mut log = FlowLog::default();
         let flow = || NewFlow { host: "h".into(), outcome: "throttled".into(), ..Default::default() };
         let (a, b) = (log.record(flow(), Instant::now()), log.record(flow(), Instant::now()));
-        log.finish(a, 1234);
-        log.finish(999, 5);
+        log.finish(a, 1234, None);
+        log.finish(b, 5, Some("throttled-incomplete"));
+        log.finish(999, 7, Some("x"));
         let list = log.list();
-        assert_eq!((list[0].id, list[0].duration_ms), (a, 1234));
-        assert!(list[1].id == b && list[1].duration_ms < 1234, "the other flow is untouched");
+        assert_eq!((list[0].id, list[0].duration_ms, list[0].outcome.as_str()), (a, 1234, "throttled"));
+        assert_eq!((list[1].id, list[1].duration_ms, list[1].outcome.as_str()), (b, 5, "throttled-incomplete"));
+        assert_eq!(log.get(b).map(|f| f.id), Some(b));
+        assert_eq!(log.get(999), None);
     }
 
     #[test]

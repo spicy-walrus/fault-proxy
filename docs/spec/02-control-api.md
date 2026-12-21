@@ -21,7 +21,7 @@ The MCP server and the CLI are clients of the same engine and expose the same op
 | GET | `/v1/sessions` | List: name, client, rule count, flow count |
 | POST | `/v1/sessions` | Create `{name, client?: {wireguard_peer?, source?, port?}, seed?, document?}`; `port` opens a proxy listener for the session (0 = any free port, returned), closed when it ends; 409 if the name, client or port is taken |
 | GET | `/v1/sessions/{id}` | Rules, counters, expectation status |
-| DELETE | `/v1/sessions/{id}` | End: returns the session summary, disarms its rules. `?har=1` adds `har`, built in the same step from exactly the flows the summary counts |
+| DELETE | `/v1/sessions/{id}` | End: returns the session summary, disarms its rules. `?har=1` adds `har`, built in the same step from the same flows (minus connection-only ones, which have no request line) |
 | POST | `/v1/sessions/{id}/reset` | Clear counters and flows, keep rules |
 
 A default session (`default`) always exists for clients that never create one, and can't be ended. Routing: own proxy

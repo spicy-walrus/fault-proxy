@@ -147,6 +147,24 @@ fn encode(value: &str) -> String {
         .collect()
 }
 
+/// A file for run evidence (HAR, flows), readable by its owner only (0600). `replace` overwrites an existing file
+/// (and narrows its mode); otherwise an existing file is refused, so earlier evidence is never lost.
+pub fn evidence_file(path: &Path, replace: bool) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).mode(0o600);
+    if replace {
+        options.create(true).truncate(true);
+    } else {
+        options.create_new(true);
+    }
+    let file = options.open(path)?;
+    if replace {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -189,5 +207,23 @@ mod tests {
         assert_eq!(q, "limit=5&path=/v1/%7Bid%7D%20a%26b");
         let f = crate::flows::FlowFilter::from_query(&query(&[("path", Some("/v1/{id}".into()))])).unwrap();
         assert!(f.path.is_some(), "the flow filter decodes what the client encodes");
+    }
+
+    #[test]
+    fn evidence_files_are_owner_only_and_new_unless_replacing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = std::env::temp_dir().join(format!("fp-evidence-{}.har", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(evidence_file(&path, false).is_err(), "an existing file is refused");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+        evidence_file(&path, true).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600, "replacing narrows the mode");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "", "and truncates");
+        std::fs::remove_file(&path).unwrap();
+        evidence_file(&path, false).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600, "a new file is owner-only");
+        std::fs::remove_file(&path).unwrap();
     }
 }

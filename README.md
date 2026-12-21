@@ -67,8 +67,9 @@ HAR file any viewer opens (or `session end S --har run.har` on the way out); `fl
 from `http://fault-proxy.test/`; [making an app testable](docs/testable-apps.md) covers the app side. To stop
 an app's cache hiding requests from the rules, give the session its targets and `--no-cache`
 (`session new S --port 0 --rules faults.yaml --no-cache`), route the app to its port, and start the app with an
-empty cache. `session end S --har` gets the HAR in the same step that ends the session, so it holds exactly the
-flows the final summary counts.
+empty cache. `session end S --har` gets the HAR in the same step that ends the session, from the same flows as the
+final summary (the HAR leaves out tunnelled and refused connections, which have no request to show, and keeps
+the newest 10,000).
 
 ## From tests
 
@@ -99,14 +100,22 @@ flows the final summary counts.
 
 ## Safety
 
-- Writes (anything but GET, HEAD, OPTIONS) to target hosts are **blocked** unless a rule answers them, so a fault
-  test can't change real data on a shared test account.
+- Writes (anything but GET, HEAD, OPTIONS) to target hosts are **blocked** unless a rule answers them locally or
+  `allow_writes` lets them through, so a fault test can't change real data on a shared test account. A rule that
+  would send the write on (`forward`, `throttle`, `pass`) does not override the block.
 - The control API listens on loopback only and needs the bearer secret. The CA key, the secret and WireGuard keys
   live in `~/.config/fault-proxy/` (mode 0600; `FAULT_PROXY_HOME` overrides). Never commit them.
-- Flows record host, method, path, status and outcome — never bodies or header values.
+- Flows record host, method, path (as sent: an id in a path stays), status and outcome; never the query, header
+  values or request bodies. With capture on, a response body keeps everything except keys on the redaction list,
+  so check a HAR before sharing it. Evidence files (`har`, `session end --har`) are written owner-only (0600).
+- For `wait` and `verify`, each targeted session keeps its newest 10,000 decrypted requests in memory (with
+  headers, query and JSON body). They are never written to disk or returned by the API, and go when the session
+  ends.
 - Installing the CA on a device is that device owner's decision. See [SECURITY.md](SECURITY.md).
 
 ## Docs
+
+Formatting is not enforced (no `cargo fmt --check` in CI); `cargo clippy -- -D warnings` is.
 
 [Spec](docs/spec/) (overview, rules, control API, MCP, CLI, contract tests) · [Decisions](docs/decisions/) ·
 [Verification on real devices](docs/verification.md). Built on [Rama](https://ramaproxy.org) (proxy and TLS

@@ -97,7 +97,8 @@ rule's `on_error: fail` option turns that into a 502 instead.
 `throttle: { latency_ms: 300, up_kbps: 64, down_kbps: 256 }`: waits `latency_ms`, holds the request for as
 long as its body takes to upload at `up_kbps`, forwards it, then streams the response body at `down_kbps` as it
 arrives (kilobits a second; each at least 1, both optional), so a long-lived stream such as server-sent events
-still flows. HEAD and bodyless responses are not paced. The flow's time runs to the end of the paced body. Packet loss (`loss_pct`) is refused: a proxy sees requests,
+still flows. HEAD and bodyless responses are not paced. The flow's time runs to the end of the paced body, and a
+transfer the client abandons is recorded as `throttled-incomplete`. HTTP trailers are not passed on. Packet loss (`loss_pct`) is refused: a proxy sees requests,
 not packets. For a share of failed requests use `fail` with `limits.probability`.
 
 ### `block`
@@ -137,6 +138,6 @@ Expectation results report counts and pass/fail only. Values never appear in res
 ## Identity and evidence
 
 Each rule may have an `id` (generated if absent). Every flow records the rule `id` that handled it and the
-outcome: `served`, `forwarded` (also for `pass`), `rewritten`, `rewrite-skipped`, `rewrite-failed`, `throttled`,
+outcome: `served`, `forwarded` (also for `pass`), `rewritten`, `rewrite-skipped`, `rewrite-failed`, `throttled`, `throttled-incomplete`,
 `failed:<kind>`, `blocked`, `tunnelled`, `refused`, `upstream-error`. Flows keep the path, never the query. The
 run summary aggregates these per rule and per session.

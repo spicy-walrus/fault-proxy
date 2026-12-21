@@ -57,9 +57,14 @@ fn unique_common_name() -> Result<String> {
     Ok(format!("fault-proxy CA (test only) {}", hex::encode(bytes)))
 }
 
+/// The first certificate block of a PEM file (one that also holds a private key gives only the certificate).
+pub fn pem_certificate(pem: &str) -> Option<String> {
+    pem_blocks(pem).into_iter().find(|b| b.starts_with("-----BEGIN CERTIFICATE"))
+}
+
 /// The first certificate in a PEM file, as DER (e.g. another proxy's CA, to trust upstream).
 pub fn pem_certificate_der(pem: &str) -> Result<Vec<u8>> {
-    let cert = pem_blocks(pem).into_iter().find(|b| b.starts_with("-----BEGIN CERTIFICATE")).context("no certificate")?;
+    let cert = pem_certificate(pem).context("no certificate")?;
     Ok(CertificateDer::from_pem_slice(cert.as_bytes()).map_err(|e| anyhow!("parse certificate: {e}"))?.to_vec())
 }
 

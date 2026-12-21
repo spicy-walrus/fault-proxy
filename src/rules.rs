@@ -341,9 +341,12 @@ pub fn validate(doc: &Document) -> Vec<String> {
                 }
             }
             Action::Pass(false) => out.push(format!("{at}: pass must be true")),
-            // Refused, not ignored: a rule that asks for shaping must not quietly get latency only.
-            Action::Throttle(t) if t.down_kbps.is_some() || t.up_kbps.is_some() || t.loss_pct.is_some() => {
-                out.push(format!("{at}: throttle supports latency_ms only; down_kbps, up_kbps and loss_pct are not implemented"));
+            // Refused, not ignored: a proxy sees requests, not packets, so it can't drop a share of them.
+            Action::Throttle(t) if t.loss_pct.is_some() => {
+                out.push(format!("{at}: throttle.loss_pct is not implemented (packet loss needs packets); use fail with limits.probability"));
+            }
+            Action::Throttle(t) if t.down_kbps == Some(0) || t.up_kbps == Some(0) => {
+                out.push(format!("{at}: throttle down_kbps and up_kbps must be at least 1"));
             }
             _ => {}
         }
@@ -362,6 +365,16 @@ pub fn validate(doc: &Document) -> Vec<String> {
         out.extend(check_match(&e.matcher).into_iter().map(|p| format!("expect {}: {p}", e.name)));
     }
     out
+}
+
+/// Milliseconds to move `len` bytes at `kbps` kilobits a second (1 kbps = 1 bit per millisecond).
+pub fn transfer_ms(len: usize, kbps: u64) -> u64 {
+    (len as u64 * 8).div_ceil(kbps.max(1))
+}
+
+/// `kbps` kilobits a second as bytes a second.
+pub fn kbps_to_bytes_per_sec(kbps: u64) -> u64 {
+    kbps * 1000 / 8
 }
 
 fn check_match(m: &Match) -> Vec<String> {

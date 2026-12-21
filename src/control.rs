@@ -292,6 +292,17 @@ async fn route(req: Request, c: &Control) -> Response {
                 Err(e) => problem(StatusCode::BAD_REQUEST, e),
             }
         }
+        (&Method::GET, ["v1", "sessions", name, "flows", id]) => {
+            let mut g = sessions!();
+            let s = session!(g, name);
+            match id.parse::<u64>().ok().and_then(|id| s.flows.list().into_iter().find(|f| f.id == id)) {
+                Some(f) => {
+                    let curl = f.curl();
+                    reply(StatusCode::OK, json!({"flow": f, "curl": curl}))
+                }
+                None => problem(StatusCode::NOT_FOUND, format!("no flow {id} in session {name} (the newest 10000 are kept)")),
+            }
+        }
         (&Method::GET, ["v1", "sessions", name, "flows", id, "body"]) => {
             let mut g = sessions!();
             let s = session!(g, name);
@@ -300,6 +311,11 @@ async fn route(req: Request, c: &Control) -> Response {
                 None if s.capture.is_none() => problem(StatusCode::NOT_FOUND, format!("session {name} doesn't capture bodies: create it with capture_bodies")),
                 None => problem(StatusCode::NOT_FOUND, format!("no captured body for flow {id}: only forwarded JSON responses up to 256 KB, last 50 kept")),
             }
+        }
+        (&Method::GET, ["v1", "sessions", name, "har"]) => {
+            let mut g = sessions!();
+            let s = session!(g, name);
+            reply(StatusCode::OK, crate::har::build(&s.flows.list(), s.flows.started_unix_ms(), &s.captures))
         }
         (&Method::GET, ["v1", "sessions", name, "summary"]) => {
             let mut g = sessions!();

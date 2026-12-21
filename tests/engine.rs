@@ -245,11 +245,20 @@ fn mutation_survivors_validation_and_counts() {
     assert!(err("    respond: { status: 503 }\n    limits: { probability: 1 }\n").is_none());
     assert!(err("    respond: { status: 200, delay_ms: 600000 }\n").is_none());
     assert!(err("    respond: { status: 200, delay_ms: 600001 }\n").is_some());
-    assert!(err("    throttle: { latency_ms: 300 }\n").is_none());
-    for field in ["down_kbps: 256", "up_kbps: 64", "loss_pct: 5", "loss_pct: 0"] {
+    assert!(err("    throttle: { latency_ms: 300, down_kbps: 256, up_kbps: 64 }\n").is_none());
+    for field in ["loss_pct: 5", "loss_pct: 0"] {
         let msg = err(&format!("    throttle: {{ latency_ms: 1, {field} }}\n")).unwrap_or_else(|| panic!("{field} accepted"));
-        assert!(msg.contains("supports latency_ms only"), "{field}: {msg}");
+        assert!(msg.contains("loss_pct is not implemented"), "{field}: {msg}");
     }
+    for field in ["down_kbps: 0", "up_kbps: 0"] {
+        let msg = err(&format!("    throttle: {{ {field} }}\n")).unwrap_or_else(|| panic!("{field} accepted"));
+        assert!(msg.contains("at least 1"), "{field}: {msg}");
+    }
+    assert_eq!(fault_proxy::rules::transfer_ms(1000, 8), 1000, "8000 bits at 8 kbps is a second");
+    assert_eq!(fault_proxy::rules::transfer_ms(1, 3), 3, "rounds up: 8 bits at 3 kbps");
+    assert_eq!(fault_proxy::rules::transfer_ms(0, 64), 0);
+    assert_eq!(fault_proxy::rules::transfer_ms(10, 0), 80, "0 kbps is treated as 1, never a divide by zero");
+    assert_eq!(fault_proxy::rules::kbps_to_bytes_per_sec(256), 32_000);
 
     assert!(Count::Range { min: Some(1), max: None }.accepts(1));
     assert!(!Count::Range { min: Some(1), max: None }.accepts(0));

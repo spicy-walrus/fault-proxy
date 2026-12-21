@@ -72,12 +72,16 @@ async fn upstream(scope: &rama::graceful::Scope) -> (u16, Arc<AtomicUsize>, Vec<
 }
 
 async fn harness(yaml: &str, allow_private_tunnels: bool) -> Harness {
+    harness_via(yaml, allow_private_tunnels, None).await
+}
+
+async fn harness_via(yaml: &str, allow_private_tunnels: bool, upstream_proxy: Option<String>) -> Harness {
     let scope = rama::graceful::Scope::new();
     let (upstream_port, upstream_hits, upstream_ca) = upstream(&scope).await;
     let ca = Arc::new(Ca::from_pem(&ca::generate_pem("fault-proxy test CA").unwrap()).unwrap());
     let proxy_ca = ca.cert_der().to_vec();
     let doc = rules::parse(yaml).unwrap();
-    let config = ProxyConfig { rules_dir: "examples".into(), allow_private_tunnels, verify_upstream: false, ..Default::default() };
+    let config = ProxyConfig { rules_dir: "examples".into(), allow_private_tunnels, verify_upstream: false, upstream_proxy, ..Default::default() };
     let shared = Arc::new(Shared::new(Sessions::new(&doc, 1, Instant::now()).unwrap(), ca, config, scope.clone_weak()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = listener.local_addr().unwrap();
@@ -224,6 +228,60 @@ async fn non_targets_tunnel_unread_but_never_to_private_addresses_by_default() {
     assert_eq!(default_summary(&h).by_outcome.get("refused"), Some(&1));
 }
 
+/// A plain CONNECT-only upstream proxy (Proxyman's role): logs each request line, then relays.
+async fn connect_proxy() -> (SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = log.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut b = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && sock.read_exact(&mut b).await.is_ok() {
+                    head.push(b[0]);
+                }
+                let line = String::from_utf8_lossy(&head).lines().next().unwrap_or_default().to_string();
+                seen.lock().unwrap().push(line.clone());
+                let target = line.split(' ').nth(1).unwrap_or_default().to_string();
+                let Ok(mut up) = TcpStream::connect(target).await else { return };
+                sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut sock, &mut up).await;
+            });
+        }
+    });
+    (addr, log)
+}
+
+#[tokio::test]
+async fn an_upstream_proxy_carries_forwarded_requests_and_tunnels() {
+    let (up, log) = connect_proxy().await;
+    // A decrypted target: the faulting still happens here, the forwarded request goes on through the upstream.
+    let h = harness_via("version: 1\ntargets: [localhost]\nrules:\n  - match: { path: /down }\n    respond: { status: 503 }\n", true, Some(up.to_string())).await;
+    assert!(https(&h, &h.proxy_ca, &get("/down")).await.unwrap().starts_with("HTTP/1.1 503"), "rules still answer locally");
+    assert!(log.lock().unwrap().is_empty(), "a served response never reaches the upstream");
+    let resp = https(&h, &h.proxy_ca, &get("/hello")).await.unwrap();
+    assert!(resp.contains(r#""path":"/hello""#), "{resp}");
+    let port = h.upstream_port;
+    assert!(log.lock().unwrap().iter().any(|l| l.starts_with("CONNECT ") && l.contains(&format!(":{port} "))), "{:?}", log.lock().unwrap());
+    // A non-target host is tunnelled through the upstream too, to the address fault-proxy checked.
+    log.lock().unwrap().clear();
+    let h = harness_via("version: 1\ntargets: [api.example.com]\n", true, Some(up.to_string())).await;
+    let resp = https(&h, &h.upstream_ca, &get("/hello")).await.unwrap();
+    assert!(resp.contains(r#""path":"/hello""#), "{resp}");
+    let lines = log.lock().unwrap().clone();
+    // localhost resolves to ::1 and 127.0.0.1; each try names a checked address, never the host name.
+    assert!(!lines.is_empty() && lines.iter().all(|l| !l.contains("localhost") && l.ends_with(&format!(":{} HTTP/1.1", h.upstream_port))), "{lines:?}");
+    assert_eq!(lines.last().unwrap(), &format!("CONNECT 127.0.0.1:{} HTTP/1.1", h.upstream_port));
+    // An upstream that is down is an upstream error, never a silent direct connection.
+    let h = harness_via("version: 1\ntargets: [api.example.com]\n", true, Some("127.0.0.1:1".into())).await;
+    assert!(https(&h, &h.upstream_ca, &get("/hello")).await.is_err());
+    assert_eq!(default_summary(&h).by_outcome.get("upstream-error"), Some(&1));
+}
+
 #[tokio::test]
 async fn plain_http_that_is_not_connect_gets_400() {
     // [4]
@@ -299,6 +357,17 @@ async fn arm_over_the_api_then_see_it_in_flows_summary_and_wait() {
     assert!(newer["flows"].as_array().unwrap().iter().all(|f| f["id"].as_u64().unwrap() > first));
     let (bad, _) = h.control.call("GET", "/v1/sessions/default/flows?status=abc", None).await.unwrap();
     assert_eq!(bad, 400);
+    let har = h.control.ok("GET", "/v1/sessions/default/har", None).await.unwrap();
+    let entries = har["log"]["entries"].as_array().unwrap();
+    let statuses: Vec<_> = entries.iter().map(|e| e["response"]["status"].as_u64().unwrap()).collect();
+    assert_eq!(statuses, [503, 200], "oldest first: the served 503, then the forwarded 200");
+    assert!(entries[0]["request"]["url"].as_str().unwrap().ends_with("/v1/bills"), "{}", entries[0]["request"]["url"]);
+    assert_eq!(entries[0]["_rule"], "bills-down");
+    let one = h.control.ok("GET", &format!("/v1/sessions/default/flows/{first}"), None).await.unwrap();
+    assert_eq!(one["flow"]["id"].as_u64(), Some(first));
+    assert!(one["curl"].as_str().unwrap().starts_with("curl -X GET 'https://localhost:"), "{one}");
+    let (missing, _) = h.control.call("GET", "/v1/sessions/default/flows/999999", None).await.unwrap();
+    assert_eq!(missing, 404);
 
     let (timeout_status, _) = h.control.call("POST", "/v1/sessions/default/wait", Some(r#"{"match":{"path":"/never"},"timeout_ms":200}"#)).await.unwrap();
     assert_eq!(timeout_status, 408);
@@ -496,6 +565,17 @@ async fn respond_can_wait_before_answering() {
     assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
     assert!(t.elapsed() >= Duration::from_millis(300), "answered after {:?}", t.elapsed());
     assert!(rules::parse("version: 1\nrules:\n  - id: x\n    match: { path: /x }\n    respond: { delay_ms: 600001 }\n").is_err(), "capped at 10 minutes");
+}
+
+#[tokio::test]
+async fn throttle_down_kbps_slows_the_whole_response_body() {
+    // The echo body is about 60 bytes; at 1 kbps (125 bytes a second) it takes several 100 ms writes.
+    let h = harness(&format!("{TARGET}rules:\n  - id: choke\n    match: {{ path: /choke }}\n    throttle: {{ down_kbps: 1 }}\n"), false).await;
+    let t = Instant::now();
+    let resp = https(&h, &h.proxy_ca, &get("/choke")).await.unwrap();
+    assert!(resp.contains(r#""items":[1,2,3]"#), "throttled, not cut: {resp}");
+    assert!(t.elapsed() >= Duration::from_millis(300), "arrived after {:?}", t.elapsed());
+    assert_eq!(default_summary(&h).by_outcome.get("throttled"), Some(&1));
 }
 
 #[tokio::test]

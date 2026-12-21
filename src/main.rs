@@ -47,6 +47,12 @@ enum Command {
         wireguard: bool,
         #[arg(long, default_value_t = 51820)]
         wg_port: u16,
+        /// Send everything on through this HTTP proxy (`host:port`), e.g. Proxyman, to watch the run there.
+        #[arg(long)]
+        upstream_proxy: Option<String>,
+        /// PEM file of a CA to trust for upstream TLS: the upstream proxy's own CA, if it decrypts too.
+        #[arg(long, requires = "upstream_proxy")]
+        upstream_ca: Option<PathBuf>,
     },
     /// Sessions: one per device or test, each with its own rules, counters and flows.
     Session {
@@ -104,6 +110,17 @@ enum Command {
         /// Only flows after this flow id.
         #[arg(long)]
         since: Option<u64>,
+    },
+    /// One flow by id; `--curl` prints a cURL command for its method and URL (no headers or body are kept).
+    Flow {
+        id: u64,
+        #[arg(long)]
+        curl: bool,
+    },
+    /// The session's flows as a HAR 1.2 file (redacted; captured bodies only). Prints it, or writes `--out`.
+    Har {
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Counts per outcome and rule, rule hits, expectation results.
     Summary,
@@ -264,8 +281,21 @@ async fn main() -> Result<()> {
     let dir = client::config_dir();
     let session = format!("/v1/sessions/{}", cli.session);
     match cli.command {
-        Command::Serve { bind, port, control_port, rules: rules_file, seed, wireguard, wg_port } => {
-            serve(&dir, &bind, port, control_port, rules_file, seed, wireguard.then_some(wg_port)).await
+        Command::Serve { bind, port, control_port, rules: rules_file, seed, wireguard, wg_port, upstream_proxy, upstream_ca } => {
+            let upstream_ca = match upstream_ca {
+                Some(f) => {
+                    let pem = std::fs::read_to_string(&f).with_context(|| format!("read {}", f.display()))?;
+                    Some(fault_proxy::ca::pem_certificate_der(&pem).with_context(|| format!("{}: no certificate", f.display()))?)
+                }
+                None => None,
+            };
+            let base = ProxyConfig {
+                bind: bind.parse().with_context(|| format!("--bind {bind}: not an IP address"))?,
+                upstream_proxy,
+                upstream_ca,
+                ..Default::default()
+            };
+            serve(&dir, base, port, control_port, rules_file, seed, wireguard.then_some(wg_port)).await
         }
         Command::Doctor { json } => {
             let client = Client::from_env(&dir).ok();
@@ -450,6 +480,24 @@ async fn main() -> Result<()> {
                     ]);
                     print(&c.ok("GET", &format!("{session}/flows?{q}"), None).await?)
                 }
+                Command::Flow { id, curl } => {
+                    let v = c.ok("GET", &format!("{session}/flows/{id}"), None).await?;
+                    match (curl, v["curl"].as_str()) {
+                        (true, Some(cmd)) => println!("{cmd}"),
+                        (true, None) => anyhow::bail!("flow {id} has no request line (a tunnelled or refused connection)"),
+                        (false, _) => print(&v["flow"]),
+                    }
+                }
+                Command::Har { out } => {
+                    let har = c.ok("GET", &format!("{session}/har"), None).await?;
+                    match out {
+                        Some(path) => {
+                            std::fs::write(&path, serde_json::to_string_pretty(&har)? + "\n").with_context(|| format!("write {}", path.display()))?;
+                            println!("{} entries -> {}", har["log"]["entries"].as_array().map_or(0, Vec::len), path.display());
+                        }
+                        None => print(&har),
+                    }
+                }
                 Command::Summary => print(&c.ok("GET", &format!("{session}/summary"), None).await?),
                 Command::Verify => {
                     let v = c.ok("POST", &format!("{session}/verify"), None).await?;
@@ -473,7 +521,8 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn serve(dir: &std::path::Path, bind: &str, port: u16, control_port: u16, rules_file: Option<PathBuf>, seed: u64, wg_port: Option<u16>) -> Result<()> {
+async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port: u16, rules_file: Option<PathBuf>, seed: u64, wg_port: Option<u16>) -> Result<()> {
+    let bind = base.bind;
     let ca = Arc::new(Ca::load_or_create(&dir.join("ca.pem"))?);
     let secret = control::load_or_create_secret(&dir.join("control-secret"))?;
     let (doc, rules_dir) = match &rules_file {
@@ -485,7 +534,7 @@ async fn serve(dir: &std::path::Path, bind: &str, port: u16, control_port: u16, 
     };
     let scope = rama::graceful::Scope::new();
     let sessions = Sessions::new(&doc, seed, Instant::now()).map_err(anyhow::Error::msg)?;
-    let shared = Arc::new(Shared::new(sessions, ca.clone(), ProxyConfig { rules_dir, bind: bind.parse().with_context(|| format!("--bind {bind}: not an IP address"))?, ..Default::default() }, scope.clone_weak()));
+    let shared = Arc::new(Shared::new(sessions, ca.clone(), ProxyConfig { rules_dir, ..base }, scope.clone_weak()));
     {
         // End idle sessions so a crashed runner's sessions and ports don't linger.
         let shared = shared.clone();

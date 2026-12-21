@@ -90,9 +90,10 @@ rule's `on_error: fail` option turns that into a 502 instead.
 
 ### `throttle`
 
-`throttle: { latency_ms: 300 }`: waits `latency_ms`, then forwards the request.
-Bandwidth (`down_kbps`, `up_kbps`) and packet loss (`loss_pct`) are not implemented yet, so a rule that sets
-any of them is refused rather than run with latency only.
+`throttle: { latency_ms: 300, up_kbps: 64, down_kbps: 256 }`: waits `latency_ms`, holds the request for as
+long as its body takes to upload at `up_kbps`, forwards it, then sends the response body at about `down_kbps`
+(kilobits a second; each at least 1, both optional). Packet loss (`loss_pct`) is refused: a proxy sees requests,
+not packets. For a share of failed requests use `fail` with `limits.probability`.
 
 ### `block`
 

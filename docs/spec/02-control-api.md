@@ -45,8 +45,9 @@ forwards the request unchanged.
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/v1/sessions/{id}/flows` | Newest first. `limit` (default 100, max 1000), `host`, `outcome`, `path` (rules path syntax), `method`, `status`, `rule`, `since` (flow id, exclusive). Values are percent-decoded; a bad value is a 400 |
+| GET | `/v1/sessions/{id}/flows/{flow}` | One flow, plus `curl`: a cURL command for its method and URL (null for a connection-only flow) |
 | GET | `/v1/sessions/{id}/flows/{flow}/body` | The captured, redacted JSON body of a forwarded flow (sessions created with `capture_bodies: true`, optional `redact` key list) |
-| GET | `/v1/sessions/{id}/har` | HAR 1.2 export (redacted) |
+| GET | `/v1/sessions/{id}/har` | HAR 1.2 export: method, URL, status, timing, `_outcome` and `_rule` per request (connection-only flows left out); response content only for captured bodies (already redacted); no header values or request bodies |
 | GET | `/v1/sessions/{id}/summary` | Counts per rule and outcome, expectation results |
 | GET | `/v1/sessions/{id}/events` | Server-Sent Events: `flow`, `rule-exhausted`, `expectation`, `device` |
 

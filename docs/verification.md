@@ -70,3 +70,15 @@ certificate placed in the first instance's file, `attach --ca` refused ("already
 changing anything: no journal entry, proxy still `:0`, the placed certificate intact. With the first instance's
 own certificate already in its file, `attach --ca` was allowed and `detach` removed it. On a USB phone, `--ca` was
 refused as before, and a plain `attach` / `detach` set and cleared the proxy and its `adb reverse`.
+
+## 21 Dec 2026 — chained with Proxyman, both ways (Mac, public host)
+
+Proxyman 26.7.0 on its default port 9090; `example.com` as the target; a rule answering `/zesty-fault` with a
+503. **fault-proxy → Proxyman** (`serve --upstream-proxy 127.0.0.1:9090 --upstream-ca <Proxyman's CA PEM>`): the
+rule's 503 was served locally and never reached Proxyman; an unmatched request was forwarded through Proxyman,
+which showed it from client `fault-proxy`. First as a tunnel (`CONNECT example.com:443`), then, with SSL Proxying
+on for the host, decrypted (`GET /?via=...`, HTTP/2), so `--upstream-ca` was what made fault-proxy trust it.
+**Proxyman → fault-proxy** (Proxyman's External Proxy, HTTPS, set to fault-proxy's port, include host
+`example.com`): a client of Proxyman got fault-proxy's 503 (`{"by":"zesty"}`) for `/zesty-fault` and a 200 for
+everything else, with SSL Proxying on in Proxyman. This is the iOS Simulator route; the Simulator itself was not
+run (Proxyman needs its Network Extension or the Mac's system proxy to capture it, and both were left off).

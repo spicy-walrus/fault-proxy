@@ -17,7 +17,7 @@ use boringtun::x25519::{PublicKey, StaticSecret};
 use ipstack::{IpStack, IpStackConfig, IpStackStream};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
@@ -453,7 +453,7 @@ async fn tcp_stream(mut phone: ipstack::IpStackTcpStream, shared: Arc<Shared>, c
         shared.record(&session, flow("refused"), started);
         return Ok(());
     }
-    let Ok(Ok(mut upstream)) = timeout(Duration::from_secs(5), TcpStream::connect(dst)).await else {
+    let Ok(mut upstream) = crate::upstream::dial(shared.config.upstream_proxy.as_deref(), dst).await else {
         shared.record(&session, flow("upstream-error"), started);
         return Ok(());
     };

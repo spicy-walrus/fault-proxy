@@ -14,6 +14,9 @@ pub struct Flow {
     /// Milliseconds since the proxy started.
     pub at_ms: u64,
     pub host: String,
+    /// The port, when it isn't 443.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
     pub method: Option<String>,
     pub path: Option<String>,
     pub status: Option<u16>,
@@ -33,6 +36,8 @@ pub struct Summary {
 #[derive(Debug)]
 pub struct FlowLog {
     started: Instant,
+    /// The same moment as `started`, as milliseconds since the Unix epoch (for HAR timestamps).
+    started_unix_ms: u64,
     next_id: u64,
     flows: VecDeque<Flow>,
     summary: Summary,
@@ -40,7 +45,9 @@ pub struct FlowLog {
 
 impl Default for FlowLog {
     fn default() -> Self {
-        Self { started: Instant::now(), next_id: 1, flows: VecDeque::new(), summary: Summary::default() }
+        let started_unix_ms =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        Self { started: Instant::now(), started_unix_ms, next_id: 1, flows: VecDeque::new(), summary: Summary::default() }
     }
 }
 
@@ -48,6 +55,8 @@ impl Default for FlowLog {
 #[derive(Debug, Clone, Default)]
 pub struct NewFlow {
     pub host: String,
+    /// The port, when it isn't 443.
+    pub port: Option<u16>,
     pub method: Option<String>,
     pub path: Option<String>,
     pub status: Option<u16>,
@@ -68,6 +77,7 @@ impl FlowLog {
             id,
             at_ms: started.duration_since(self.started).as_millis() as u64,
             host: f.host,
+            port: f.port,
             method: f.method,
             path: f.path,
             status: f.status,
@@ -89,9 +99,32 @@ impl FlowLog {
         self.summary.clone()
     }
 
+    pub fn started_unix_ms(&self) -> u64 {
+        self.started_unix_ms
+    }
+
     pub fn clear(&mut self) {
         self.flows.clear();
         self.summary = Summary::default();
+    }
+}
+
+impl Flow {
+    /// A cURL command that repeats this request's method and URL. Headers and bodies are not kept (safety
+    /// model §5), so add any the API needs; None for a connection-only flow.
+    pub fn curl(&self) -> Option<String> {
+        let method = self.method.as_deref()?;
+        let url = self.url()?.replace('\'', "'\\''");
+        Some(format!("curl -X {method} '{url}'"))
+    }
+
+    /// The request's URL (HTTPS, with the port when it isn't 443); None for a connection-only flow.
+    pub fn url(&self) -> Option<String> {
+        let path = self.path.as_deref()?;
+        Some(match self.port {
+            Some(port) => format!("https://{}:{port}{path}", self.host),
+            None => format!("https://{}{path}", self.host),
+        })
     }
 }
 
@@ -142,17 +175,18 @@ impl FlowFilter {
 
 /// Decode `%XX` escapes; `+` stays a plus (paths use it literally).
 fn percent_decode(s: &str) -> Result<String, String> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = s.get(i + 1..i + 3).ok_or_else(|| format!("bad escape in {s}"))?;
-            out.push(u8::from_str_radix(hex, 16).map_err(|_| format!("bad escape in {s}"))?);
-            i += 3;
+    let bad = || format!("bad escape in {s}");
+    let mut out = Vec::with_capacity(s.len());
+    let mut rest = s.as_bytes();
+    while let Some((&b, tail)) = rest.split_first() {
+        if b == b'%' {
+            let (hex, after) = tail.split_at_checked(2).ok_or_else(bad)?;
+            let hex = std::str::from_utf8(hex).map_err(|_| bad())?;
+            out.push(u8::from_str_radix(hex, 16).map_err(|_| bad())?);
+            rest = after;
         } else {
-            out.push(bytes[i]);
-            i += 1;
+            out.push(b);
+            rest = tail;
         }
     }
     String::from_utf8(out).map_err(|_| format!("not UTF-8 after decoding: {s}"))
@@ -181,11 +215,29 @@ mod tests {
         assert_eq!(log.summary(), Summary::default());
     }
 
+    #[test]
+    fn curl_repeats_method_and_url_quoted_and_skips_connection_only_flows() {
+        assert_eq!(sample().curl().unwrap(), "curl -X POST 'https://api.example.com/v1/bills/42'");
+        let quoted = Flow { path: Some("/a'b".into()), ..sample() };
+        assert_eq!(quoted.curl().unwrap(), r"curl -X POST 'https://api.example.com/a'\''b'");
+        assert_eq!(Flow { method: None, ..sample() }.curl(), None);
+        assert_eq!(Flow { path: None, ..sample() }.curl(), None);
+        assert_eq!(Flow { port: Some(8443), ..sample() }.url().unwrap(), "https://api.example.com:8443/v1/bills/42");
+    }
+
+    #[test]
+    fn the_log_remembers_its_wall_clock_start() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let started = FlowLog::default().started_unix_ms();
+        assert!(started.abs_diff(now) < 5_000, "{started} vs {now}");
+    }
+
     fn sample() -> Flow {
         Flow {
             id: 7,
             at_ms: 0,
             host: "api.example.com".into(),
+            port: None,
             method: Some("POST".into()),
             path: Some("/v1/bills/42".into()),
             status: Some(503),

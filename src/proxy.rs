@@ -25,7 +25,9 @@ use rama::http::layer::remove_header::{RemoveRequestHeaderLayer, RemoveResponseH
 use rama::http::server::HttpServer;
 use rama::http::{Body, HeaderName, HeaderValue, Request, Response, StatusCode, Version, header};
 use rama::service::service_fn;
+use rama::net::client::ProxyRoute;
 use rama::tls::client::{ServerVerifyMode, TlsClientConfig};
+use rama::tls::rustls::dep::rustls::pki_types::CertificateDer;
 use rama::tls::rustls::server::{RustlsServerConfigExt, TlsAcceptorLayer};
 use rama::tls::server::TlsServerConfig;
 use serde_json::Value;
@@ -52,11 +54,22 @@ pub struct ProxyConfig {
     pub verify_upstream: bool,
     /// Address session listeners (`client.port`) bind to: the same as the main proxy.
     pub bind: std::net::IpAddr,
+    /// Send forwarded requests and tunnels through this HTTP proxy (`host:port`), e.g. Proxyman.
+    pub upstream_proxy: Option<String>,
+    /// An extra CA (DER) to trust for upstream TLS: the upstream proxy's own CA when it decrypts too.
+    pub upstream_ca: Option<Vec<u8>>,
 }
 
 impl Default for ProxyConfig {
     fn default() -> Self {
-        Self { rules_dir: PathBuf::from("."), allow_private_tunnels: false, verify_upstream: true, bind: std::net::Ipv4Addr::LOCALHOST.into() }
+        Self {
+            rules_dir: PathBuf::from("."),
+            allow_private_tunnels: false,
+            verify_upstream: true,
+            bind: std::net::Ipv4Addr::LOCALHOST.into(),
+            upstream_proxy: None,
+            upstream_ca: None,
+        }
     }
 }
 
@@ -173,7 +186,7 @@ async fn tunnel(mut sock: TcpStream, leftover: Vec<u8>, host: &str, port: u16, s
     }
     let mut upstream = None;
     for addr in &allowed {
-        if let Ok(Ok(s)) = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await {
+        if let Ok(s) = crate::upstream::dial(shared.config.upstream_proxy.as_deref(), *addr).await {
             upstream = Some(s);
             break;
         }
@@ -261,6 +274,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     };
     let flow = |status: Option<u16>, outcome: &str, rule: Option<&str>| NewFlow {
         host: host.clone(),
+        port: (port != 443).then_some(port),
         method: Some(method.clone()),
         path: Some(path.clone()),
         status,
@@ -329,11 +343,22 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 Ok(json_response(status, r#"{"error":"blocked-by-fault-proxy"}"#))
             }
             Action::Throttle(t) => {
-                // Only latency is implemented; validate() refuses bandwidth and loss fields.
-                tokio::time::sleep(Duration::from_millis(t.latency_ms)).await;
+                // Latency first, then the upload at up_kbps; the response body comes down at down_kbps.
+                // Packet loss needs packets: validate() refuses loss_pct.
+                let upload_ms = t.up_kbps.map_or(0, |kbps| crate::rules::transfer_ms(bytes.len(), kbps));
+                tokio::time::sleep(Duration::from_millis(t.latency_ms + upload_ms)).await;
                 let resp = match forward(upstream_req()?, &shared).await {
                     Ok(r) => r,
                     Err(e) => return upstream_error(e, Some(&rule_id)),
+                };
+                let resp = match t.down_kbps {
+                    Some(kbps) => {
+                        let (mut parts, body) = resp.into_parts();
+                        let bytes = body.collect().await.map_err(|e| anyhow!("read upstream body: {e}"))?.to_bytes();
+                        parts.headers.insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+                        Response::from_parts(parts, paced(&bytes, crate::rules::kbps_to_bytes_per_sec(kbps)))
+                    }
+                    None => resp,
                 };
                 shared.record(&session, flow(Some(resp.status().as_u16()), "throttled", Some(&rule_id)), started);
                 Ok(resp)
@@ -410,12 +435,19 @@ pub fn respond(answer: &Answer, rules_dir: &Path) -> Result<Response, BoxError> 
 }
 
 async fn forward(req: Request, shared: &Shared) -> Result<Response, BoxError> {
-    let verify = if shared.config.verify_upstream { TlsClientConfig::default_http() } else { TlsClientConfig::default_http().with_server_verify(ServerVerifyMode::Disable) };
+    let verify = match (&shared.config.upstream_ca, shared.config.verify_upstream) {
+        (_, false) => TlsClientConfig::default_http().with_server_verify(ServerVerifyMode::Disable),
+        (Some(ca), true) => TlsClientConfig::default_http().try_with_extra_server_trust_anchors([CertificateDer::from(ca.clone())])?,
+        (None, true) => TlsClientConfig::default_http(),
+    };
+    if let Some(proxy) = &shared.config.upstream_proxy {
+        req.extensions().insert(ProxyRoute::Proxy(format!("http://{proxy}").parse()?));
+    }
     let client = MapResponseBodyLayer::new_boxed_streaming_body().into_layer(
         EasyHttpWebClient::connector_builder(shared.scope.clone())
             .with_default_tcp_connector()
             .with_default_dns_connector()
-            .without_proxy_support()
+            .with_default_proxy_support::<Body>()
             .with_tls_support_using_rustls_and_default_http_version(verify, Version::HTTP_11)
             .with_default_http_connector()
             .without_connection_pool()
@@ -513,18 +545,22 @@ async fn fail(f: &Fail, real: Option<Response>) -> Result<Response, BoxError> {
                 let cut = bytes.slice(..(f.after_bytes.unwrap_or(0) as usize).min(bytes.len()));
                 Body::from_stream(stream::iter([Ok::<Bytes, BoxError>(cut), Err(anyhow!("fault: truncate").into())]))
             } else {
-                let rate = f.bytes_per_sec.unwrap_or(1).max(1) as usize;
-                let chunk = rate.div_ceil(10).max(1); // ten writes a second
-                let chunks: Vec<Bytes> = bytes.chunks(chunk).map(Bytes::copy_from_slice).collect();
-                Body::from_stream(stream::unfold(chunks.into_iter(), |mut it| async move {
-                    let next = it.next()?;
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    Some((Ok::<Bytes, BoxError>(next), it))
-                }))
+                paced(&bytes, f.bytes_per_sec.unwrap_or(1))
             };
             Ok(Response::from_parts(parts, body))
         }
     }
+}
+
+/// `bytes` as a body that arrives at about `bytes_per_sec`, in ten writes a second.
+fn paced(bytes: &Bytes, bytes_per_sec: u64) -> Body {
+    let chunk = (bytes_per_sec.max(1) as usize).div_ceil(10).max(1);
+    let chunks: Vec<Bytes> = bytes.chunks(chunk).map(Bytes::copy_from_slice).collect();
+    Body::from_stream(stream::unfold(chunks.into_iter(), |mut it| async move {
+        let next = it.next()?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Some((Ok::<Bytes, BoxError>(next), it))
+    }))
 }
 
 /// A stream with some bytes already read off it (while finding the CONNECT request) replayed first.

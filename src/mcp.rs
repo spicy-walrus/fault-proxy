@@ -25,6 +25,12 @@ pub struct FlowId {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct HarExport {
+    /// Local file to write the HAR to, e.g. /tmp/run.har (overwritten if it exists).
+    pub path: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct SessionName {
     /// Session name: letters, digits, - and _.
     pub name: String,
@@ -275,6 +281,19 @@ impl FaultProxyMcp {
         let binary = std::env::current_exe().unwrap_or_default();
         let checks = crate::doctor::run(&crate::client::config_dir(), Some(&self.client), &binary).await;
         Ok(CallToolResult::structured(crate::doctor::as_json(&checks)))
+    }
+
+    #[tool(description = "One flow by id, with a cURL command that repeats its method and URL (headers and bodies are never kept, so add what the API needs).", annotations(read_only_hint = true, open_world_hint = false))]
+    async fn flow_get(&self, Parameters(p): Parameters<FlowId>) -> Result<CallToolResult, McpError> {
+        self.api("GET", &format!("{}/flows/{}", self.s(), p.flow), None).await
+    }
+
+    #[tool(description = "Write this session's flows to a local HAR 1.2 file (method, URL, status, timing, outcome and rule per request; captured bodies only, already redacted; no header values). Returns the path and entry count, not the HAR.", annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false))]
+    async fn har_export(&self, Parameters(p): Parameters<HarExport>) -> Result<CallToolResult, McpError> {
+        let har = self.client.ok("GET", &format!("{}/har", self.s()), None).await.map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
+        let text = serde_json::to_string_pretty(&har).map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        std::fs::write(&p.path, text + "\n").map_err(|e| McpError::invalid_params(format!("write {}: {e}", p.path), None))?;
+        Ok(CallToolResult::structured(json!({"path": p.path, "entries": har["log"]["entries"].as_array().map_or(0, Vec::len)})))
     }
 
     #[tool(description = "Turn a captured response (session created with capture_bodies) into a ready respond rule with the body inline (sensitive keys already redacted). Arm it with rule_arm to replay that response.", annotations(read_only_hint = true, open_world_hint = false))]

@@ -59,6 +59,11 @@ fault-proxy session end iphone                # final summary; exits 1 if an exp
 Browsers sharing one port can also pick a session per request with an `X-Fault-Session: NAME` header, removed
 before forwarding.
 
+To watch a run in another proxy's window (Proxyman, Charles, mitmproxy), start `serve --upstream-proxy
+127.0.0.1:9090 --upstream-ca that-proxys-ca.pem`: fault-proxy still answers its rules locally and sends
+everything else on through it. For evidence, `fault-proxy har --out run.har` writes the session's flows as a
+HAR file any viewer opens; `flows` takes `--path`, `--method`, `--status`, `--rule` and `--since` filters.
+
 ## From tests
 
 - **TypeScript** — [`adapters/npm`](adapters/npm/): a zero-dependency client and a Playwright-style fixture

@@ -10,12 +10,15 @@ examine_globs = [
   "src/client.rs",
   "src/device.rs",
   "src/flows.rs",
+  "src/har.rs",
+  "src/upstream.rs",
 ]
 # These only shell out (adb, openssl, socketfilterfw, the routing table) or read the environment: a unit test would
 # test a fake. They were proved on real emulators and phones; their pure parts (previous_setting, attach's
 # refusals, ca_expiry, wireguard_endpoints, android_proxy) are mutated.
 exclude_re = [
   "src/device.rs:\\d+:\\d+: .*\\b(adb|flush|undo|restore|ca_user_store_path|install_ca)\\b",
+  "src/upstream.rs:\\d+:\\d+: .*\\bdial\\b",
   "src/doctor.rs:\\d+:\\d+: .*\\b(run|android|firewall|lan_ip|run_cmd)\\b",
   "src/client.rs:\\d+:\\d+: replace config_dir ",
   # attach's phone branch (adb reverse) runs only after a successful adb call.

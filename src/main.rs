@@ -177,10 +177,18 @@ enum SessionAction {
         /// Keep redacted JSON response bodies of forwarded requests, for `fixture from-flow`.
         #[arg(long)]
         capture_bodies: bool,
+        /// Stop the app caching target responses (no 304s, nothing kept), so every request reaches the rules.
+        #[arg(long)]
+        no_cache: bool,
     },
     List,
     /// End a session and print its final summary. Exits 1 if any expectation failed.
-    End { name: String },
+    End {
+        name: String,
+        /// Save the session's flows as a HAR file first (ending clears them).
+        #[arg(long)]
+        har: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -271,7 +279,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     // Every session name the CLI sends ends up in a URL: refuse anything the daemon wouldn't accept, up front.
     let named = match &cli.command {
-        Command::Session { action: SessionAction::New { name, .. } | SessionAction::End { name } } => Some(name.as_str()),
+        Command::Session { action: SessionAction::New { name, .. } | SessionAction::End { name, .. } } => Some(name.as_str()),
         Command::Device { action: DeviceAction::Attach { session, .. } } => session.as_deref(),
         _ => None,
     };
@@ -387,13 +395,18 @@ async fn main() -> Result<()> {
         Command::Session { action } => {
             let c = Client::from_env(&dir)?;
             match action {
-                SessionAction::New { name, peer, source, port, rules: file, seed, ttl, capture_bodies } => {
+                SessionAction::New { name, peer, source, port, rules: file, seed, ttl, capture_bodies, no_cache } => {
                     let document = file.map(|f| client::read_document(&f)).transpose()?;
-                    let body = json!({"name": name, "client": {"wireguard_peer": peer, "source": source, "port": port}, "seed": seed, "document": document, "ttl_secs": ttl, "capture_bodies": capture_bodies});
+                    let body = json!({"name": name, "client": {"wireguard_peer": peer, "source": source, "port": port}, "seed": seed, "document": document, "ttl_secs": ttl, "capture_bodies": capture_bodies, "no_cache": no_cache});
                     print(&c.ok("POST", "/v1/sessions", Some(&body.to_string())).await?);
                 }
                 SessionAction::List => print(&c.ok("GET", "/v1/sessions", None).await?),
-                SessionAction::End { name } => {
+                SessionAction::End { name, har } => {
+                    if let Some(path) = har {
+                        let doc = c.ok("GET", &format!("/v1/sessions/{name}/har"), None).await?;
+                        std::fs::write(&path, serde_json::to_string_pretty(&doc)? + "\n").with_context(|| format!("write {}", path.display()))?;
+                        eprintln!("{} entries -> {}", doc["log"]["entries"].as_array().map_or(0, Vec::len), path.display());
+                    }
                     let v = c.ok("DELETE", &format!("/v1/sessions/{name}"), None).await?;
                     print(&v);
                     if v["expectations"].as_array().is_some_and(|e| e.iter().any(|x| x["passed"] == false)) {

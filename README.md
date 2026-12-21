@@ -62,7 +62,10 @@ before forwarding.
 To watch a run in another proxy's window (Proxyman, Charles, mitmproxy), start `serve --upstream-proxy
 127.0.0.1:9090 --upstream-ca that-proxys-ca.pem`: fault-proxy still answers its rules locally and sends
 everything else on through it. For evidence, `fault-proxy har --out run.har` writes the session's flows as a
-HAR file any viewer opens; `flows` takes `--path`, `--method`, `--status`, `--rule` and `--since` filters.
+HAR file any viewer opens (or `session end S --har run.har` on the way out); `flows` takes `--path`,
+`--method`, `--status`, `--rule` and `--since` filters. A device with its proxy set to fault-proxy gets the CA
+from `http://fault-proxy.test/`; [making an app testable](docs/testable-apps.md) covers the app side, and
+`session new S --no-cache` stops an app's cache hiding requests from the rules.
 
 ## From tests
 

@@ -141,6 +141,10 @@ async fn handle_connection(mut sock: TcpStream, client: Client, shared: Arc<Shar
         }
     }
     let Some((host, port, used)) = parse_connect(&head) else {
+        if crate::ca_page::wants_ca(&head) {
+            sock.write_all(&crate::ca_page::response(shared.ca.cert_der())).await?;
+            return Ok(());
+        }
         sock.write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\ncontent-length: 39\r\nconnection: close\r\n\r\nfault-proxy accepts only CONNECT here\r\n").await?;
         return Ok(());
     };
@@ -261,17 +265,23 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     let bytes = Body::with_limit(body, MAX_BODY).collect().await.map_err(|e| anyhow!("read request body: {e}"))?.to_bytes();
     let json: Option<Value> = serde_json::from_slice(&bytes).ok();
 
-    let decision = {
+    let (decision, no_cache) = {
         let mut sessions = shared.sessions.lock().map_err(|_| anyhow!("sessions lock poisoned"))?;
         match sessions.get_mut(&session) {
             // Decrypted because another session targets this host: this session forwards it untouched.
-            Some(s) if s.engine.is_target(&host) => s.engine.decide(
-                &engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: json.as_ref() },
-                started,
+            Some(s) if s.engine.is_target(&host) => (
+                s.engine.decide(
+                    &engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: json.as_ref() },
+                    started,
+                ),
+                s.no_cache,
             ),
-            _ => Decision::Forward,
+            _ => (Decision::Forward, false),
         }
     };
+    if no_cache {
+        crate::nocache::request(&mut parts.headers);
+    }
     let flow = |status: Option<u16>, outcome: &str, rule: Option<&str>| NewFlow {
         host: host.clone(),
         port: (port != 443).then_some(port),
@@ -294,6 +304,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         Ok(r)
     };
 
+    let result: Result<Response, BoxError> = async {
     match decision {
         Decision::Blocked => {
             shared.record(&session, flow(Some(403), "blocked", None), started);
@@ -393,6 +404,15 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             Action::Pass(_) => unreachable!("handled above"),
         },
     }
+    }
+    .await;
+    // Rule answers too: a cached fault would hide the next request from the rules.
+    result.map(|mut resp| {
+        if no_cache {
+            crate::nocache::response(resp.headers_mut());
+        }
+        resp
+    })
 }
 
 fn fail_name(kind: FailKind) -> &'static str {

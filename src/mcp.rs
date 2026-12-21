@@ -25,6 +25,14 @@ pub struct FlowId {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct SessionEnd {
+    /// Session name: letters, digits, - and _.
+    pub name: String,
+    /// Save the session's flows to this local HAR file first (ending clears them).
+    pub har_path: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct HarExport {
     /// Local file to write the HAR to, e.g. /tmp/run.har (overwritten if it exists).
     pub path: String,
@@ -55,6 +63,8 @@ pub struct NewSession {
     pub ttl_secs: Option<u64>,
     /// Keep redacted JSON response bodies of forwarded requests, for fixture_from_flow.
     pub capture_bodies: Option<bool>,
+    /// Stop the app caching target responses (no 304s, nothing kept), so every request reaches the rules.
+    pub no_cache: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -244,7 +254,7 @@ impl FaultProxyMcp {
     #[tool(description = "Start a session that claims one device's traffic (a WireGuard peer or a source IP), so its faults and counts stay separate from other devices. Switches this connection to it unless `use` is false.", annotations(open_world_hint = false))]
     async fn session_create(&self, Parameters(p): Parameters<NewSession>) -> Result<CallToolResult, McpError> {
         Self::named(&p.name)?;
-        let body = json!({"name": p.name, "client": {"wireguard_peer": p.wireguard_peer, "source": p.source, "port": p.port}, "document": p.document, "ttl_secs": p.ttl_secs, "capture_bodies": p.capture_bodies});
+        let body = json!({"name": p.name, "client": {"wireguard_peer": p.wireguard_peer, "source": p.source, "port": p.port}, "document": p.document, "ttl_secs": p.ttl_secs, "capture_bodies": p.capture_bodies, "no_cache": p.no_cache});
         let result = self.api("POST", "/v1/sessions", Some(body.to_string())).await?;
         if result.is_error != Some(true) && p.r#use != Some(false)
             && let Ok(mut s) = self.session.lock()
@@ -266,8 +276,14 @@ impl FaultProxyMcp {
     }
 
     #[tool(description = "End a session: returns its final summary and expectation results, and frees its device for `default`. This connection falls back to `default` if it was using it.", annotations(destructive_hint = true, open_world_hint = false))]
-    async fn session_end(&self, Parameters(p): Parameters<SessionName>) -> Result<CallToolResult, McpError> {
-        let result = self.api("DELETE", &format!("/v1/sessions/{}", Self::named(&p.name)?), None).await?;
+    async fn session_end(&self, Parameters(p): Parameters<SessionEnd>) -> Result<CallToolResult, McpError> {
+        let name = Self::named(&p.name)?;
+        if let Some(path) = &p.har_path {
+            let har = self.client.ok("GET", &format!("/v1/sessions/{name}/har"), None).await.map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
+            let text = serde_json::to_string_pretty(&har).map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            std::fs::write(path, text + "\n").map_err(|e| McpError::invalid_params(format!("write {path}: {e}"), None))?;
+        }
+        let result = self.api("DELETE", &format!("/v1/sessions/{name}"), None).await?;
         if let Ok(mut s) = self.session.lock()
             && *s == p.name
         {

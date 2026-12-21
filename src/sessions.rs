@@ -52,6 +52,8 @@ pub struct Session {
     /// Opt-in body capture for fixtures (None = off, the default).
     pub capture: Option<crate::capture::CaptureConfig>,
     pub captures: crate::capture::Captures,
+    /// Strip cache validators from requests to its targets and make their responses uncacheable.
+    pub no_cache: bool,
 }
 
 pub struct Sessions {
@@ -73,7 +75,7 @@ impl Sessions {
     pub fn new(default_doc: &Document, seed: u64, now: Instant) -> Result<Self, String> {
         let mut map = BTreeMap::new();
         let engine = Engine::new(default_doc, seed, now)?;
-        map.insert(DEFAULT.into(), Session { name: DEFAULT.into(), client: ClientMatch::default(), engine, flows: FlowLog::default(), listener: None, ttl: None, last_active: now, capture: None, captures: Default::default() });
+        map.insert(DEFAULT.into(), Session { name: DEFAULT.into(), client: ClientMatch::default(), engine, flows: FlowLog::default(), listener: None, ttl: None, last_active: now, capture: None, captures: Default::default(), no_cache: false });
         Ok(Self { map, seed })
     }
 
@@ -86,7 +88,7 @@ impl Sessions {
             return Err(format!("session {} already claims that client", other.name));
         }
         let engine = Engine::new(doc, seed.unwrap_or(self.seed), now)?;
-        self.map.insert(name.into(), Session { name: name.into(), client, engine, flows: FlowLog::default(), listener: None, ttl: Some(DEFAULT_TTL), last_active: now, capture: None, captures: Default::default() });
+        self.map.insert(name.into(), Session { name: name.into(), client, engine, flows: FlowLog::default(), listener: None, ttl: Some(DEFAULT_TTL), last_active: now, capture: None, captures: Default::default(), no_cache: false });
         Ok(())
     }
 

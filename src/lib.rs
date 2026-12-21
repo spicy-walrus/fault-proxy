@@ -1,6 +1,7 @@
 //! fault-proxy: rules, engine, CA, flows and the explicit proxy; control API and MCP server to come.
 
 pub mod ca;
+pub mod ca_page;
 pub mod capture;
 pub mod client;
 pub mod control;
@@ -10,6 +11,7 @@ pub mod engine;
 pub mod flows;
 pub mod har;
 pub mod mcp;
+pub mod nocache;
 pub mod proxy;
 pub mod rules;
 pub mod sessions;

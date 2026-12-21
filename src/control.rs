@@ -198,6 +198,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 if let Some(ttl) = req.ttl_secs {
                     s.ttl = (ttl > 0).then(|| Duration::from_secs(ttl));
                 }
+                s.no_cache = req.no_cache == Some(true);
                 if let Some(l) = listener {
                     s.listener = Some(tokio::spawn(crate::proxy::serve(l, shared.clone())).abort_handle());
                 }
@@ -370,6 +371,8 @@ struct CreateSession {
     ttl_secs: Option<u64>,
     /// Keep redacted JSON response bodies of forwarded requests, for `fixture from-flow`. Off by default.
     capture_bodies: Option<bool>,
+    /// Stop the app caching target responses, so every request reaches the rules. Off by default.
+    no_cache: Option<bool>,
     /// Keys to redact in captured bodies (replaces the default list).
     redact: Option<Vec<String>>,
 }

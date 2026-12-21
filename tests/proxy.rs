@@ -60,8 +60,11 @@ async fn upstream(scope: &rama::graceful::Scope) -> (u16, Arc<AtomicUsize>, Vec<
                     async move {
                         counter.fetch_add(1, Ordering::SeqCst);
                         let leaked = req.headers().contains_key("x-fault-session");
-                        let body = serde_json::json!({"path": req.uri().request_target(), "method": req.method().as_str(), "items": [1, 2, 3], "leaked": leaked});
-                        Ok::<_, Infallible>(Response::new(Body::from(body.to_string())))
+                        let conditional = req.headers().contains_key("if-none-match");
+                        let body = serde_json::json!({"path": req.uri().request_target(), "method": req.method().as_str(), "items": [1, 2, 3], "leaked": leaked, "conditional": conditional});
+                        let mut resp = Response::new(Body::from(body.to_string()));
+                        resp.headers_mut().insert("etag", rama::http::HeaderValue::from_static("\"v1\""));
+                        Ok::<_, Infallible>(resp)
                     }
                 });
                 let _ = TlsAcceptorLayer::new(tls).into_layer(HttpServer::auto(weak).service(echo)).serve(PrefixedIo::new(sock, Vec::new())).await;
@@ -291,6 +294,13 @@ async fn plain_http_that_is_not_connect_gets_400() {
     let mut out = String::new();
     sock.read_to_string(&mut out).await.unwrap();
     assert!(out.starts_with("HTTP/1.1 400"), "{out}");
+    // Except the CA page: a device with this proxy set browses to http://fault-proxy.test/ to install the CA.
+    let mut sock = TcpStream::connect(h.proxy).await.unwrap();
+    sock.write_all(b"GET http://fault-proxy.test/ HTTP/1.1\r\nHost: fault-proxy.test\r\n\r\n").await.unwrap();
+    let mut bytes = Vec::new();
+    sock.read_to_end(&mut bytes).await.unwrap();
+    assert!(bytes.starts_with(b"HTTP/1.1 200 OK"), "{}", String::from_utf8_lossy(&bytes));
+    assert!(bytes.ends_with(&h.proxy_ca), "the body is exactly this proxy's CA certificate");
 }
 
 #[test]
@@ -531,6 +541,25 @@ async fn a_session_port_separates_clients_on_the_same_address_and_closes_when_it
     h.control.ok("DELETE", "/v1/sessions/emu-a", None).await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(TcpStream::connect(own).await.is_err(), "the session's port closes with it");
+}
+
+#[tokio::test]
+async fn a_no_cache_session_strips_validators_and_makes_every_answer_uncacheable() {
+    let h = harness("version: 1\n", false).await;
+    let conditional = |path: &str| format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: \"v1\"\r\nConnection: close\r\n\r\n");
+    let doc = "version: 1\ntargets: [localhost]\nrules:\n  - match: { path: /down }\n    respond: { status: 503 }\n";
+    let session = |name: &str, no_cache: bool| serde_json::json!({"name": name, "client": {"port": 0}, "document": doc, "no_cache": no_cache}).to_string();
+    let port = h.control.ok("POST", "/v1/sessions", Some(&session("fresh", true))).await.unwrap()["port"].as_u64().unwrap() as u16;
+    let via: SocketAddr = ([127, 0, 0, 1], port).into();
+    let fwd = https_via(&h, via, &h.proxy_ca, &conditional("/bills")).await.unwrap().to_ascii_lowercase();
+    assert!(fwd.contains(r#""conditional":false"#), "the validator never reaches the server: {fwd}");
+    assert!(fwd.contains("cache-control: no-store") && !fwd.contains("etag:"), "{fwd}");
+    let served = https_via(&h, via, &h.proxy_ca, &get("/down")).await.unwrap().to_ascii_lowercase();
+    assert!(served.starts_with("http/1.1 503") && served.contains("cache-control: no-store"), "a rule's answer too: {served}");
+    // Off by default: the same request keeps its validator and the server's ETag.
+    let port = h.control.ok("POST", "/v1/sessions", Some(&session("plain", false))).await.unwrap()["port"].as_u64().unwrap() as u16;
+    let plain = https_via(&h, ([127, 0, 0, 1], port).into(), &h.proxy_ca, &conditional("/bills")).await.unwrap().to_ascii_lowercase();
+    assert!(plain.contains(r#""conditional":true"#) && plain.contains("etag:"), "{plain}");
 }
 
 #[tokio::test]

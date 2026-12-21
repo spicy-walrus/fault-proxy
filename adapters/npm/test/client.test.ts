@@ -10,6 +10,14 @@ import { after, before, test } from "node:test";
 import { connect as tlsConnect } from "node:tls";
 import { FaultProxy, FaultProxyError, faultProxyFixtures, Session } from "../src/index.ts";
 
+import { Ajv2020 } from "ajv/dist/2020.js";
+import replies from "./replies.json" with { type: "json" };
+import type { FlowsReply, Problem } from "../src/index.ts";
+
+const ajv = new Ajv2020({ validateFormats: false });
+const isPage = ajv.compile<FlowsReply>(replies[0]);
+const isProblem = ajv.compile<Problem>(replies[1]);
+
 const BIN = process.env.FAULT_PROXY_BIN ?? resolve(import.meta.dirname, "../../../target/debug/fault-proxy");
 const HOME = mkdtempSync(join(tmpdir(), "fp-npm-"));
 let daemon: ChildProcess;
@@ -83,7 +91,11 @@ test("the new session options, flow filters and end({ har }) reach the daemon", 
   assert.equal(await getVia(s.port!, "api.example.test", "/v1/status"), "HTTP/1.1 502 Bad Gateway", "times: 1, then forwarded to a host that does not exist");
   const served = await s.flows({ rule: "down", status: 503, path: "/v1/**" });
   assert.equal(served.length, 1);
-  assert.equal((await s.flows({ since: served[0].id as number })).length, 1, "only the flow after it");
+  const page = await fp.call<unknown>("GET", `/v1/sessions/${s.name}/flows?rule=down&status=503`);
+  assert.ok(isPage(page), ajv.errorsText(isPage.errors));
+  assert.deepEqual(page.flows, served);
+  assert.ok(!isPage({ flows: [{ ...served[0], status: "503" }] }));
+  assert.equal((await s.flows({ since: served[0].id })).length, 1, "only the flow after it");
   assert.equal((await s.har()).log.entries.length, 2);
   const shared = (await s.har({ share: true })) as { log: { _shared: boolean; entries: { request: { url: string } }[] } };
   assert.equal(shared.log.entries.length, 2, "the share-safe HAR has the same flows");
@@ -173,7 +185,7 @@ test("errors carry the daemon's status and reason", async () => {
   const fp = await FaultProxy.connect();
   await assert.rejects(fp.session("missing"), (e: unknown) => e instanceof FaultProxyError && e.status === 404);
   const s = await fp.session("default");
-  await assert.rejects(s.arm({ match: { path: "/a/**/b" }, respond: { status: 503 } }), (e: unknown) => e instanceof FaultProxyError && e.status === 422);
+  await assert.rejects(s.arm({ match: { path: "/a/**/b" }, respond: { status: 503 } }), (e: unknown) => e instanceof FaultProxyError && e.status === 422 && isProblem(e.body) && e.body.status === e.status);
   await assert.rejects(s.wait({ path: "/never" }, { timeoutMs: 100 }), (e: unknown) => e instanceof FaultProxyError && e.status === 408);
 });
 

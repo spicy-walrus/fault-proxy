@@ -8,7 +8,7 @@ use serde::Serialize;
 
 const KEEP: usize = 10_000;
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, PartialEq)]
 pub struct Flow {
     pub id: u64,
     /// Milliseconds since the proxy started.
@@ -16,6 +16,7 @@ pub struct Flow {
     pub host: String,
     /// The port, when it isn't 443.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u16")]
     pub port: Option<u16>,
     pub method: Option<String>,
     pub path: Option<String>,
@@ -31,6 +32,7 @@ pub struct Flow {
     pub started: Option<Instant>,
     /// For a streamed body: the milliseconds spent sending it, after the headers (the rest of `duration_ms`).
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u64")]
     pub receive_ms: Option<u64>,
 }
 

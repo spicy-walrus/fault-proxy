@@ -1,0 +1,123 @@
+[
+  {
+    "$defs": {
+      "Flow": {
+        "properties": {
+          "at_ms": {
+            "description": "Milliseconds since the proxy started.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "duration_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "host": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "method": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "description": "`served`, `forwarded`, `rewritten`, `rewrite-skipped`, `failed:<kind>`, `blocked`, `tunnelled`, `refused`,\n`upstream-error`, `throttled`; a paced body reads `throttled-pending` until it ends (re-read it by id).",
+            "type": "string"
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "port": {
+            "description": "The port, when it isn't 443.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "receive_ms": {
+            "description": "For a streamed body: the milliseconds spent sending it, after the headers (the rest of `duration_ms`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rule": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "at_ms",
+          "host",
+          "method",
+          "path",
+          "status",
+          "outcome",
+          "rule",
+          "duration_ms"
+        ],
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "flows": {
+        "items": {
+          "$ref": "#/$defs/Flow"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "flows"
+    ],
+    "title": "FlowsReply",
+    "type": "object"
+  },
+  {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "detail": {
+        "type": "string"
+      },
+      "status": {
+        "format": "uint16",
+        "maximum": 65535,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "title": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "title",
+      "status",
+      "detail"
+    ],
+    "title": "Problem",
+    "type": "object"
+  }
+]

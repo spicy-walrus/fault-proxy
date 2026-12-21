@@ -4,9 +4,8 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-/** A rule as in docs/spec/01-rules.md; passed through to the daemon, which validates it. */
-export type Rule = Record<string, unknown>;
-export type Match = Record<string, unknown>;
+import type { Flow, FlowsReply, Match, Rule } from "./contract.ts";
+export type { Flow, FlowsReply, Match, Problem, Rule } from "./contract.ts";
 
 export interface ConnectOptions {
   /** Control API address, default $FAULT_PROXY_CONTROL or 127.0.0.1:8790. */
@@ -239,9 +238,9 @@ export class Session {
     return this.#fp.call("GET", this.#path("/summary"));
   }
 
-  async flows(filter: FlowFilter = {}): Promise<Record<string, unknown>[]> {
+  async flows(filter: FlowFilter = {}): Promise<Flow[]> {
     const q = new URLSearchParams(Object.entries(filter).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v)]));
-    return (await this.#fp.call<{ flows: Record<string, unknown>[] }>("GET", this.#path(`/flows?${q}`))).flows;
+    return (await this.#fp.call<FlowsReply>("GET", this.#path(`/flows?${q}`))).flows;
   }
 
   /**

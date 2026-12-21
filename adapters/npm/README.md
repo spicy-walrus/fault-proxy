@@ -30,4 +30,13 @@ test("bills fail once, then recover", async ({ browser, faultSession }) => {
 
 The daemon must be running (`fault-proxy serve`); the client reads its secret from the config folder, or
 `FAULT_PROXY_SECRET`. With `FAULT_PROXY_SESSION` set (a lane a runner created), the fixture uses that session and
-leaves verifying it to whoever ends the lane. Tests: `npm test` (needs `cargo build` at the repo root first).
+leaves verifying it to whoever ends the lane.
+
+### Checking the contract
+
+Build the daemon with `cargo build --locked` at the repo root. In `adapters/npm`, run
+`npm ci --ignore-scripts`, `npm run check` and `npm test`. Set `FAULT_PROXY_BIN` if the daemon is outside
+`target/debug`. The check regenerates types and reply schemas in memory and runs strict TypeScript checks.
+After changing the Rust wire types, run `npm run generate` and review both generated files.
+The tests validate real replies with Ajv. The client still trusts successful replies at runtime and
+the daemon checks rule semantics.

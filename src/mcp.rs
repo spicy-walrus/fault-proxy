@@ -703,8 +703,8 @@ mod tests {
         });
         let s = rule_summary(&rule);
         let text = s.to_string();
-        for secret in ["SECRET", "T0K", "4111", "12345678"] {
-            assert!(!text.contains(secret), "{secret} leaked: {text}");
+        for sample in ["SECRET", "T0K", "4111", "12345678"] {
+            assert!(!text.contains(sample), "a sample value is in the summary");
         }
         assert_eq!(s["match"]["headers"], json!(["cookie"]));
         assert_eq!(s["match"]["body"], json!(["/card"]));

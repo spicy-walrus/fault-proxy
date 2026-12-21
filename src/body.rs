@@ -69,7 +69,6 @@ pub fn pace(body: Body, bytes_per_sec: u64, first_delay: Duration, expected: Opt
         tokio::time::sleep_until(at).await;
         // Woken late (a busy runtime, or a reader that stopped asking): pace from now, so the slices after it don't
         // go out together to catch up.
-        // shortcut: only the late-wake reset is tested (paused time wakes exactly); its boundary is untested.
         let woke = tokio::time::Instant::now();
         if woke > at + STALL {
             (anchor, since) = (woke, 0);
@@ -228,6 +227,36 @@ mod tests {
         s.next().await.unwrap().unwrap();
         s.next().await.unwrap().unwrap();
         assert!(t.elapsed() >= Duration::from_millis(100), "the next two bytes are still 100 ms apart, not owed and sent at once: {:?}", t.elapsed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_exactly_one_stall_late_keeps_the_pace_and_one_more_restarts_it() {
+        // 10 B/s, one byte a slice: byte 1 is due at 100 ms. Read it at 200 ms (exactly STALL late), then the rest.
+        let times = |late: Duration| async move {
+            let (_, f) = outcome();
+            let t = tokio::time::Instant::now();
+            let mut s = rama::http::body::util::BodyStream::new(pace(body(vec![Ok(Frame::data(Bytes::from_static(b"abcd")))]), 10, Duration::ZERO, None, f));
+            s.next().await.unwrap().unwrap();
+            tokio::time::sleep(Duration::from_millis(100) + late).await;
+            let mut at = Vec::new();
+            while let Some(f) = s.next().await {
+                f.unwrap();
+                at.push(t.elapsed().as_millis());
+            }
+            at
+        };
+        assert_eq!(times(STALL).await, [200, 200, 300], "not late enough to restart: byte 2 was already due");
+        assert_eq!(times(STALL + Duration::from_millis(1)).await, [201, 301, 401], "later than that: paced from the late read");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_pace_is_kept_from_one_anchor_not_restarted_each_slice() {
+        // 3 B/s: a byte every 333.33 ms. Timers wake on whole milliseconds, so restarting from each wake would drift
+        // (334, 668, 1002); one anchor stays on time.
+        let (_, f) = outcome();
+        let out = drain(pace(body(vec![Ok(Frame::data(Bytes::from_static(b"abcd")))]), 3, Duration::ZERO, None, f)).await;
+        let at: Vec<u128> = out.iter().map(|(t, _)| t.as_millis()).collect();
+        assert_eq!(at, [0, 334, 667, 1000]);
     }
 
     #[tokio::test(start_paused = true)]

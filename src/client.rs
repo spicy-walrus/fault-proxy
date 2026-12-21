@@ -21,11 +21,13 @@ pub fn config_dir() -> PathBuf {
 pub struct Client {
     pub addr: SocketAddr,
     secret: String,
+    /// The most of a reply read: `MAX_REPLY` (a field so a test can check the limit with a small one).
+    max_reply: usize,
 }
 
 impl Client {
     pub fn new(addr: SocketAddr, secret: String) -> Self {
-        Self { addr, secret }
+        Self { addr, secret, max_reply: MAX_REPLY }
     }
 
     /// Address from `$FAULT_PROXY_CONTROL` (default 127.0.0.1:8790); secret from `$FAULT_PROXY_SECRET` or the file.
@@ -38,7 +40,7 @@ impl Client {
                 .trim()
                 .to_string(),
         };
-        Ok(Self { addr, secret })
+        Ok(Self::new(addr, secret))
     }
 
     /// Call the API. Returns the status and the JSON body (or the raw text as a JSON string). A daemon that stops
@@ -64,10 +66,9 @@ impl Client {
         );
         sock.write_all(req.as_bytes()).await?;
         let mut raw = Vec::new();
-        // shortcut: the exact limit is untested (a test reply would be 256 MB); a wrong limit still fails as cut-off JSON.
-        (&mut sock).take(MAX_REPLY as u64 + 1).read_to_end(&mut raw).await?;
-        if raw.len() > MAX_REPLY {
-            bail!("the daemon's reply is over {} MB; not read", MAX_REPLY / (1024 * 1024));
+        (&mut sock).take(self.max_reply as u64 + 1).read_to_end(&mut raw).await?;
+        if raw.len() > self.max_reply {
+            bail!("the daemon's reply is over {} MB; not read", self.max_reply.div_ceil(1024 * 1024));
         }
         parse_response(&raw)
     }
@@ -568,6 +569,27 @@ mod tests {
         });
         let (status, v) = Client::new(addr, "x".into()).call("GET", "/v1/sessions/s/har", None).await.unwrap();
         assert_eq!((status, v["x"].as_str().map(str::len)), (200, Some(3 * 1024 * 1024)));
+    }
+
+    #[tokio::test]
+    async fn a_reply_at_the_limit_is_read_and_one_byte_more_is_refused() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+        for (max_reply, ok) in [(reply.len(), true), (reply.len() - 1, false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = sock.read(&mut [0u8; 4096]).await;
+                let _ = sock.write_all(reply.as_bytes()).await;
+            });
+            let c = Client { max_reply, ..Client::new(addr, "x".into()) };
+            let r = c.call("GET", "/v1/health", None).await;
+            match ok {
+                true => assert_eq!(r.unwrap().0, 200, "exactly the limit is read"),
+                false => assert!(r.unwrap_err().to_string().contains("over 1 MB; not read"), "one byte over is refused"),
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

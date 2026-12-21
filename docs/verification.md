@@ -58,3 +58,15 @@ Two Android 17 real devices in BrowserStack's cloud, at the same time. Each lane
 Lane 1's session answered the app's status call with a 503 (3 of 3) while lane 2 forwarded the same call (200,
 3 of 3); both decrypted. Network level only: the app's sign-in failed upstream in both lanes and in a run without
 the proxy, so the UI result was not shown.
+
+## 21 Dec 2026 — per-CA names and the CA slot check (emulator and a USB phone)
+
+One Android emulator (AVD booted cold, global proxy `:0`) and two fault-proxy instances with separate homes, so
+separate CAs. Their new CAs got different names and so different user-store files (`c1ac1145.0`,
+`b496e40b.0`). `device attach --ca` from both at once installed both; `device detach` on one removed only its own
+file and put the proxy back to the other's port; `restore` on the other removed its file and set the proxy back
+to `:0`. A CA already in the store from another tool was untouched throughout. With the second instance's
+certificate placed in the first instance's file, `attach --ca` refused ("already holds a different CA") before
+changing anything: no journal entry, proxy still `:0`, the placed certificate intact. With the first instance's
+own certificate already in its file, `attach --ca` was allowed and `detach` removed it. On a USB phone, `--ca` was
+refused as before, and a plain `attach` / `detach` set and cleared the proxy and its `adb reverse`.

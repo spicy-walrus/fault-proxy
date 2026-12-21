@@ -349,16 +349,16 @@ fn the_request_history_keeps_no_credentials_and_stays_within_its_byte_budget() {
     assert!(live.verify()[0].passed, "an expectation sees the live request, value and all");
     assert_eq!(count(&e, json!({"path": "/me", "headers": {"x-trace": "t-1"}})), 1, "other headers are kept");
 
-    // The budget counts raw bytes: host 15 + method 4 + path 10 + header 8 + body. Eight such requests fill 8 MiB
-    // exactly; one byte more each and only seven fit. The oldest go first.
-    let meta = 15 + 4 + 10 + 8;
+    // The budget counts raw bytes: host 15 + method 4 + path 10 + query 3 + header 8 + body. Eight such requests fill
+    // 8 MiB exactly; one byte more each and only seven fit. The oldest go first.
+    let meta = 15 + 4 + 10 + 3 + 8;
     let trace = vec![("x-trace".to_string(), "t".to_string())];
     let kept_of = |body_len: usize| {
         let (mut e, now) = engine("version: 1\ntargets: [api.example.com]\n");
         let big = json!({"blob": "x"});
         for i in 0..12 {
             let path = format!("/upload/{i:02}");
-            e.decide(&Request { host: "api.example.com", method: "POST", path: &path, headers: &trace, body: Some(&big), body_len, ..Default::default() }, now);
+            e.decide(&Request { host: "api.example.com", method: "POST", path: &path, query: Some("q=1"), headers: &trace, body: Some(&big), body_len, ..Default::default() }, now);
         }
         let n = |m| e.count_matching(&serde_json::from_value(m).unwrap(), now).unwrap();
         (n(json!({"path": "/upload/**"})), n(json!({"path": "/upload/11"})), n(json!({"path": "/upload/00"})))

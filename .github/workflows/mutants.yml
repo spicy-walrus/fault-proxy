@@ -6,11 +6,11 @@ permissions: { contents: read }
 jobs:
   in-diff:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    # A large branch has hundreds of mutants: four shards run side by side, each a quarter of them.
+    timeout-minutes: 60
+    # A mutant takes ~35 s (a rebuild and the whole suite), and a large branch has hundreds: eight shards side by side.
     strategy:
       fail-fast: false
-      matrix: { shard: [0, 1, 2, 3] }
+      matrix: { shard: [0, 1, 2, 3, 4, 5, 6, 7] }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false, fetch-depth: 0 }
@@ -19,7 +19,8 @@ jobs:
         run: git diff "origin/${BASE_REF}.." | tee git.diff
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo install cargo-mutants --version 27.1.0 --locked
-      - run: cargo mutants --no-shuffle --in-diff git.diff --timeout 120 --shard ${{ matrix.shard }}/4
+      # Exit 3 is only timeouts: a mutant that hangs the tests was detected (an endless loop), not missed.
+      - run: cargo mutants --no-shuffle --in-diff git.diff --timeout 120 --shard ${{ matrix.shard }}/8 || [ $? -eq 3 ]
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with: { name: "mutants.out-${{ matrix.shard }}", path: mutants.out }

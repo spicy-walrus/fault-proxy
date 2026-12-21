@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::rules::{
     Action, Answer, Count, Document, Expectation, HeaderMatch, Match, PathPattern, QueryMatch, Rule, WriteAllowance, host_matches,
@@ -23,6 +23,8 @@ pub struct Request<'a> {
     /// Lower-case header names.
     pub headers: &'a [(String, String)],
     pub body: Option<&'a Value>,
+    /// The raw body's length in bytes (what the history budget counts).
+    pub body_len: usize,
 }
 
 /// The engine's answer.
@@ -80,6 +82,9 @@ impl Compiled {
 #[derive(Debug, Clone)]
 struct Armed {
     id: String,
+    /// This arming, unique in the daemon's life: a rule re-armed under the same id is a different arm, so whoever
+    /// armed the first can't remove the second by its id alone.
+    arm: u64,
     rule: Rule,
     compiled: Compiled,
     armed_at: Instant,
@@ -87,9 +92,16 @@ struct Armed {
     hits: u64,
 }
 
-/// One recorded request, for expectations and `wait`: what matchers read (headers and the JSON body included).
+/// One recorded request, for `wait`: what matchers read (headers and the JSON body included).
 /// Kept in memory only, never returned by the API.
 #[derive(Debug, Clone)]
+struct ArmedExpectation {
+    e: Expectation,
+    compiled: Compiled,
+    since: Instant,
+    count: u64,
+}
+
 struct Seen {
     host: String,
     method: String,
@@ -97,7 +109,11 @@ struct Seen {
     query: Option<String>,
     headers: Vec<(String, String)>,
     body: Option<Value>,
+    /// The body was too big to keep: a body check (for or against) can't be answered from this row.
+    body_dropped: bool,
     at: Instant,
+    /// Approximate bytes held, for the budget.
+    size: usize,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -110,29 +126,80 @@ pub struct ExpectationResult {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct RuleStatus {
     pub id: String,
+    pub arm: u64,
     pub matches: u64,
     pub hits: u64,
     pub remaining: Option<u64>,
+}
+
+/// A new arming token: unique for the daemon's life (across sessions), so it names one arming of one rule.
+fn next_arm() -> u64 {
+    // Seeded from the clock (microseconds), so a restarted daemon doesn't hand an old handle's token out again. Still
+    // far below 2^53, so a JavaScript number holds it exactly.
+    static NEXT: std::sync::LazyLock<std::sync::atomic::AtomicU64> = std::sync::LazyLock::new(|| {
+        let us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros());
+        std::sync::atomic::AtomicU64::new(u64::try_from(us).unwrap_or(0).max(1))
+    });
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 pub struct Engine {
     rules: Vec<Armed>,
     targets: Vec<String>,
     allow_writes: Vec<(WriteAllowance, PathPattern)>,
-    expectations: Vec<(Expectation, Compiled, Instant)>,
+    /// Each expectation with its count, kept as requests are decided (never recounted from the history, which
+    /// drops old requests: a violation must not vanish because newer traffic pushed it out).
+    expectations: Vec<ArmedExpectation>,
     seen: VecDeque<Seen>,
+    /// Bytes held by `seen` (approximate), kept under SEEN_BUDGET.
+    seen_bytes: usize,
     rng: SplitMix64,
     pub write_block: bool,
     next_id: u64,
     /// When a rule was last armed, or the engine reset: `wait` counts requests from here by default.
     pub last_armed: Instant,
+    /// How many times the session was reset: a wait that started before a reset belongs to the run before it.
+    pub resets: u64,
 }
 
-/// Requests kept for expectations and `wait`.
-/// shortcut: counts only see the newest SEEN_KEEP requests; raise it if a test needs more in one session.
+/// Requests kept for `wait`.
+/// shortcut: counts only see the newest SEEN_KEEP requests, within SEEN_BUDGET bytes; raise them if a test needs more.
 const SEEN_KEEP: usize = 10_000;
+/// The request history for wait and verify holds at most this many bytes per session (oldest dropped first).
+pub const SEEN_BUDGET: usize = 8 * 1024 * 1024;
+/// A request body bigger than this is kept in the history without its body (a wait on its fields won't match).
+const SEEN_BODY_MAX: usize = 1024 * 1024;
+/// What a secret header's value reads as in the history.
+const NOT_KEPT: &str = "[not kept]";
 
-const SAFE_METHODS: [&str; 3] = ["GET", "HEAD", "OPTIONS"];
+/// A request's headers as the history keeps them: secret values replaced, names lower-cased.
+fn kept_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(k, v)| {
+            let k = k.to_ascii_lowercase();
+            let v = if crate::rules::secret_header(&k) { NOT_KEPT.to_string() } else { v.clone() };
+            (k, v)
+        })
+        .collect()
+}
+
+/// Methods that only read: everything else is a write, for the write block and the proxy's late-write checks.
+pub const SAFE_METHODS: [&str; 3] = ["GET", "HEAD", "OPTIONS"];
+
+/// Whether `method` writes (anything but GET, HEAD and OPTIONS, in any case).
+pub fn is_write(method: &str) -> bool {
+    !SAFE_METHODS.iter().any(|m| m.eq_ignore_ascii_case(method))
+}
+
+/// Whether an action sends the request to the real backend (and so must pass the write block).
+fn contacts_backend(action: &Action) -> bool {
+    match action {
+        Action::Respond(_) | Action::Block(_) => false,
+        Action::Fail(f) => matches!(f.kind, crate::rules::FailKind::Truncate | crate::rules::FailKind::SlowBody),
+        Action::Forward(_) | Action::Throttle(_) | Action::Pass(_) => true,
+    }
+}
 
 impl Engine {
     /// A session engine from a document. Rules keep file order; ids are generated where missing.
@@ -143,6 +210,8 @@ impl Engine {
             allow_writes: Vec::new(),
             expectations: Vec::new(),
             seen: VecDeque::new(),
+            seen_bytes: 0,
+            resets: 0,
             rng: SplitMix64(seed),
             write_block: true,
             next_id: 1,
@@ -183,9 +252,9 @@ impl Engine {
                 }
             };
             ids.push(id.clone());
-            armed.push(Armed { id, rule, compiled, armed_at: now, matches: 0, hits: 0 });
+            armed.push(Armed { id, arm: next_arm(), rule, compiled, armed_at: now, matches: 0, hits: 0 });
         }
-        let expect = expect.into_iter().map(|e| Compiled::new(&e.matcher).map(|c| (e, c, now))).collect::<Result<Vec<_>, _>>()?;
+        let expect = expect.into_iter().map(|e| Compiled::new(&e.matcher).map(|compiled| ArmedExpectation { e, compiled, since: now, count: 0 })).collect::<Result<Vec<_>, _>>()?;
         // Everything checked: now change the engine.
         let new_ids = armed.iter().map(|a| a.id.clone()).collect();
         self.next_id = next;
@@ -201,6 +270,18 @@ impl Engine {
         self.rules.len() != before
     }
 
+    /// Disarm rule `id` only if it is still the arming `arm` (see `arm_of`): a rule re-armed since is left alone.
+    pub fn disarm_arm(&mut self, id: &str, arm: u64) -> bool {
+        let before = self.rules.len();
+        self.rules.retain(|r| !(r.id == id && r.arm == arm));
+        self.rules.len() != before
+    }
+
+    /// The arming token of armed rule `id`.
+    pub fn arm_of(&self, id: &str) -> Option<u64> {
+        self.rules.iter().find(|r| r.id == id).map(|r| r.arm)
+    }
+
     pub fn disarm_all(&mut self) {
         self.rules.clear();
     }
@@ -210,11 +291,54 @@ impl Engine {
             .iter()
             .map(|r| RuleStatus {
                 id: r.id.clone(),
+                arm: r.arm,
                 matches: r.matches,
                 hits: r.hits,
                 remaining: r.rule.limits.times.map(|t| t.saturating_sub(r.hits)),
             })
             .collect()
+    }
+
+    /// What arming `doc` into this running session would not do, in words: the session keeps its own targets and
+    /// write allowances (they are set when it is created), and a rule this session will never see is no fault.
+    pub fn arm_warnings(&self, doc: &crate::rules::Document, capturing: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        let new_targets: Vec<&String> = doc.targets.iter().filter(|t| !self.targets.iter().any(|x| x.eq_ignore_ascii_case(t))).collect();
+        if !new_targets.is_empty() {
+            out.push(format!("targets not applied: {new_targets:?} (a running session keeps its targets; create the session with this document to use them)"));
+        }
+        if !doc.allow_writes.is_empty() {
+            out.push("allow_writes not applied (a running session keeps its write allowances; create the session with this document to use them)".into());
+        }
+        if !doc.redact.is_empty() && !capturing {
+            out.push("redact has no effect: this session doesn't capture bodies".into());
+        }
+        // With no targets, a host is decrypted when any rule names it: a path-only rule then sees those hosts.
+        let some_host = self.rules.iter().any(|r| r.rule.matcher.host.is_some()) || doc.rules.iter().any(|r| r.matcher.host.is_some());
+        for (i, r) in doc.rules.iter().enumerate() {
+            let at = r.id.clone().unwrap_or_else(|| format!("rules[{i}]"));
+            match &r.matcher.host {
+                None if self.targets.is_empty() && !some_host => {
+                    out.push(format!("{at}: names no host, and neither the session's targets nor any rule does, so it will never see a request (add match.host)"))
+                }
+                Some(h) if !self.targets.is_empty() && !self.targets.iter().any(|t| host_matches(t, h) || host_matches(h, t)) => {
+                    out.push(format!("{at}: host {h} isn't one of this session's targets, so it is never decrypted"))
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Whether the write block stops `req` from reaching the backend: a write to a target host that no
+    /// `allow_writes` entry lets through. The one place this is decided (`decide` and `explain` both ask).
+    fn write_blocked(&self, req: &Request<'_>) -> bool {
+        self.write_block
+            && is_write(req.method)
+            && self.is_target(req.host)
+            && !self.allow_writes.iter().any(|(a, pattern)| {
+                a.host.as_deref().is_none_or(|h| host_matches(h, req.host)) && a.method.contains(req.method) && pattern.matches(req.path)
+            })
     }
 
     /// Is this host one we decrypt? With no targets listed, any host a rule names counts.
@@ -228,21 +352,48 @@ impl Engine {
 
     /// Decide what happens to `req`, and record it for expectations.
     pub fn decide(&mut self, req: &Request<'_>, now: Instant) -> Decision {
-        if self.seen.len() == SEEN_KEEP {
-            self.seen.pop_front();
+        for x in &mut self.expectations {
+            // A request that started before the expectation was armed (or last reset) is not its to count, even if
+            // its upload finished after: the same lower bound `wait` uses.
+            let Some(after) = now.checked_duration_since(x.since) else { continue };
+            let in_window = x.e.within_ms.is_none_or(|w| after <= Duration::from_millis(w));
+            let has_keys = x.e.body_keys.is_empty() || req.body.and_then(Value::as_object).is_some_and(|o| x.e.body_keys.iter().all(|k| o.contains_key(k)));
+            if in_window && has_keys && matches(&x.e.matcher, &x.compiled, req) {
+                x.count += 1;
+            }
         }
+        let headers = kept_headers(req.headers);
+        let body = req.body.filter(|_| req.body_len <= SEEN_BODY_MAX);
+        // Raw bytes (an estimate of the memory held, not an exact measure).
+        let size = req.host.len()
+            + req.method.len()
+            + req.path.len()
+            + req.query.map_or(0, str::len)
+            + headers.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
+            + body.map_or(0, |_| req.body_len);
+        while self.seen.len() >= SEEN_KEEP || (!self.seen.is_empty() && self.seen_bytes + size > SEEN_BUDGET) {
+            if let Some(old) = self.seen.pop_front() {
+                self.seen_bytes -= old.size;
+            }
+        }
+        self.seen_bytes += size;
         self.seen.push_back(Seen {
+            size,
             host: req.host.to_ascii_lowercase(),
             method: req.method.to_ascii_uppercase(),
             path: req.path.to_string(),
             query: req.query.map(str::to_string),
-            headers: req.headers.to_vec(),
-            body: req.body.cloned(),
+            headers,
+            body: body.cloned(),
+            body_dropped: req.body.is_some() && body.is_none(),
             at: now,
         });
+        // The write block comes first: a rule that would send a write to the real backend applies only when
+        // allow_writes lets that write through. Rules that answer locally still apply to writes.
+        let write_blocked = self.write_blocked(req);
         for i in 0..self.rules.len() {
             let r = &self.rules[i];
-            if !matches(&r.rule.matcher, &r.compiled, req) {
+            if !matches(&r.rule.matcher, &r.compiled, req) || (write_blocked && contacts_backend(&r.rule.action)) {
                 continue;
             }
             let limits = r.rule.limits.clone();
@@ -273,56 +424,75 @@ impl Engine {
             };
             return Decision::Rule { rule_id: r.id.clone(), action: r.rule.action.clone(), answer };
         }
-        if self.write_block && !SAFE_METHODS.iter().any(|m| m.eq_ignore_ascii_case(req.method)) && self.is_target(req.host) {
-            let allowed = self.allow_writes.iter().any(|(a, pattern)| {
-                a.host.as_deref().is_none_or(|h| host_matches(h, req.host)) && a.method.contains(req.method) && pattern.matches(req.path)
-            });
-            if !allowed {
-                return Decision::Blocked;
-            }
+        if write_blocked {
+            return Decision::Blocked;
         }
         Decision::Forward
     }
 
-    /// Check every expectation against what has been seen so far. Counts and pass/fail only.
-    pub fn verify(&self) -> Vec<ExpectationResult> {
-        self.expectations
+    /// What this engine would do with `req`, and why: whether its host is decrypted, whether the write block
+    /// applies, each rule's verdict (which part of its `match` failed, or which limit makes it skip), and the
+    /// result. For a fresh engine built from a file (`fault-proxy rules explain`): it runs the real decision, so
+    /// counters move; never call it on a live session's engine.
+    pub fn explain(&mut self, req: &Request<'_>, now: Instant) -> Value {
+        let decrypted = self.is_target(req.host);
+        let write_blocked = self.write_blocked(req);
+        let rules: Vec<Value> = self
+            .rules
             .iter()
-            .map(|(e, compiled, since)| {
-                let count = self
-                    .seen
-                    .iter()
-                    .filter(|s| e.within_ms.is_none_or(|w| s.at.duration_since(*since) <= Duration::from_millis(w)))
-                    .filter(|s| {
-                        let req = Request {
-                            host: &s.host,
-                            method: &s.method,
-                            path: &s.path,
-                            query: s.query.as_deref(),
-                            headers: &s.headers,
-                            body: s.body.as_ref(),
-                        };
-                        matches(&e.matcher, compiled, &req)
-                    })
-                    .filter(|s| {
-                        e.body_keys.is_empty()
-                            || s.body.as_ref().and_then(Value::as_object).is_some_and(|o| e.body_keys.iter().all(|k| o.contains_key(k)))
-                    })
-                    .count() as u64;
-                ExpectationResult { name: e.name.clone(), count, passed: e.count.accepts(count) }
+            .map(|r| {
+                let failed: Vec<String> = field_mismatches(&r.rule.matcher, req);
+                let verdict = if !failed.is_empty() {
+                    format!("no match: {}", failed.join(", "))
+                } else if write_blocked && contacts_backend(&r.rule.action) {
+                    "matches, but would send a write to the backend that allow_writes doesn't allow: skipped".into()
+                } else {
+                    let l = &r.rule.limits;
+                    let mut notes = Vec::new();
+                    if l.after > 0 {
+                        notes.push(format!("skips its first {} matches", l.after));
+                    }
+                    if let Some(p) = l.probability {
+                        notes.push(format!("fires with probability {p} (seeded)"));
+                    }
+                    if let Some(t) = l.times {
+                        notes.push(format!("at most {t} times"));
+                    }
+                    if notes.is_empty() { "matches".into() } else { format!("matches ({})", notes.join("; ")) }
+                };
+                json!({"id": r.id, "verdict": verdict})
             })
-            .collect()
+            .collect();
+        let result = if !decrypted {
+            "tunnelled unread: the host is not a target, so no rule sees it".to_string()
+        } else {
+            match self.decide(req, now) {
+                Decision::Rule { rule_id, .. } => format!("handled by {rule_id}"),
+                Decision::Blocked => "blocked: a write to a target that no rule answers and allow_writes doesn't allow (403)".into(),
+                Decision::Forward => "forwarded unchanged: no rule handles it".into(),
+            }
+        };
+        json!({"decrypted": decrypted, "write_blocked": write_blocked, "rules": rules, "result": result})
+    }
+
+    /// Every expectation's count since it was armed (or the last reset), and whether it passes.
+    pub fn verify(&self) -> Vec<ExpectationResult> {
+        self.expectations.iter().map(|x| ExpectationResult { name: x.e.name.clone(), count: x.count, passed: x.e.count.accepts(x.count) }).collect()
     }
 
     /// How many recorded requests match `m` (for the control API's `wait`).
     pub fn count_matching(&self, m: &Match, since: Instant) -> Result<u64, String> {
+        if let Some(p) = crate::rules::history_match_problem(m) {
+            return Err(p);
+        }
         let compiled = Compiled::new(m)?;
         Ok(self
             .seen
             .iter()
             .filter(|s| s.at >= since)
+            .filter(|s| !(s.body_dropped && !m.body.is_empty()))
             .filter(|s| {
-                let req = Request { host: &s.host, method: &s.method, path: &s.path, query: s.query.as_deref(), headers: &s.headers, body: s.body.as_ref() };
+                let req = Request { host: &s.host, method: &s.method, path: &s.path, query: s.query.as_deref(), headers: &s.headers, body: s.body.as_ref(), body_len: 0 };
                 matches(m, &compiled, &req)
             })
             .count() as u64)
@@ -330,17 +500,72 @@ impl Engine {
 
     /// Forget recorded requests and counters; keep the rules (control API `reset`).
     pub fn reset(&mut self, now: Instant) {
+        self.resets += 1;
         self.seen.clear();
+        self.seen_bytes = 0;
         self.last_armed = now;
         for r in &mut self.rules {
             r.matches = 0;
             r.hits = 0;
             r.armed_at = now;
         }
-        for (_, _, since) in &mut self.expectations {
+        for x in &mut self.expectations {
+            x.count = 0;
+            let since = &mut x.since;
             *since = now;
         }
     }
+}
+
+/// `Engine::explain` for a request given as text (the CLI's `rules explain` and the MCP tool): a fresh engine from
+/// `doc`, `url` as `https://host[:port]/path[?query]`, headers as `Name: value`, an optional JSON body.
+pub fn explain_request(doc: &crate::rules::Document, method: &str, url: &str, headers: &[String], body: Option<&str>) -> Result<Value, String> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).ok_or("the URL starts with https:// or http://")?;
+    let rest = rest.split_once('#').map_or(rest, |(r, _)| r); // a fragment never reaches the server
+    // The authority ends at the first '/', '?' (a query on the root) or the end.
+    let cut = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, target) = rest.split_at(cut);
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a); // never a user:password@ part
+    // host, host:port, [v6] or [v6]:port: exactly one ':' before a port, nothing else after a bracket.
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(v6) => {
+            let (h, after) = v6.split_once(']').ok_or("an IPv6 host needs its closing ]")?;
+            match after {
+                "" => (h, ""),
+                _ => (h, after.strip_prefix(':').ok_or(format!("not a host and port: {authority}"))?),
+            }
+        }
+        None => authority.split_once(':').unwrap_or((authority, "")),
+    };
+    if host.is_empty() || !(port.is_empty() || port.parse::<u16>().is_ok_and(|p| p > 0)) {
+        return Err(format!("not a host and port: {authority}"));
+    }
+    let host = host.to_ascii_lowercase();
+    let target = if target.starts_with('/') { target.to_string() } else { format!("/{target}") };
+    let (path, query) = target.split_once('?').map_or((target.as_str(), None), |(p, q)| (p, Some(q)));
+    let headers: Vec<(String, String)> = headers
+        .iter()
+        .enumerate()
+        .map(|(i, h)| h.split_once(':').map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())).ok_or(format!("header {}: expected Name: value", i + 1)))
+        .collect::<Result<_, _>>()?;
+    let json = body.map(serde_json::from_str::<Value>).transpose().map_err(|e| format!("the body is not JSON: {e}"))?;
+    let method = method.to_ascii_uppercase();
+    let req = Request { host: &host, method: &method, path, query, headers: &headers, body: json.as_ref(), body_len: body.map_or(0, str::len) };
+    let now = Instant::now();
+    Ok(Engine::new(doc, 1, now)?.explain(&req, now))
+}
+
+/// Which parts of `m` don't match `req` (`host`, `path`, ...): each part tested on its own, with the same matcher.
+fn field_mismatches(m: &Match, req: &Request<'_>) -> Vec<String> {
+    let Ok(Value::Object(fields)) = serde_json::to_value(m) else { return Vec::new() };
+    fields
+        .into_iter()
+        .filter(|(key, value)| {
+            let one: Option<Match> = serde_json::from_value(json!({ key.as_str(): value })).ok();
+            one.and_then(|one| Compiled::new(&one).ok().map(|c| !matches(&one, &c, req))).unwrap_or(true)
+        })
+        .map(|(key, _)| key)
+        .collect()
 }
 
 fn matches(m: &Match, c: &Compiled, req: &Request<'_>) -> bool {

@@ -8,4 +8,5 @@ without journaling it.
 Report privately through GitHub: **Security → Report a vulnerability** on this repository. Please don't open
 a public issue for a security problem.
 
-The project is at the specification stage; there is no released code yet.
+Supported: the latest release (binaries on the Releases page, each with a SHA-256 sum) and `main`. Fixes go
+into `main` and the next release; older releases don't get backports while the project is at 0.x.

@@ -17,7 +17,7 @@ use boringtun::x25519::{PublicKey, StaticSecret};
 use ipstack::{IpStack, IpStackConfig, IpStackStream};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
@@ -403,39 +403,52 @@ async fn dns(mut udp: ipstack::IpStackUdpStream, resolver: SocketAddr) {
 
 async fn tcp_stream(mut phone: ipstack::IpStackTcpStream, shared: Arc<Shared>, client: Client) -> Result<()> {
     let started = Instant::now();
-    let mut dst = phone.peer_addr();
+    let dst = phone.peer_addr();
     if dst == SocketAddr::from((SERVER_IP, 80)) {
         // http://10.66.0.1/ca.crt — the CA certificate, so a phone can install it with one visit.
-        let mut req = [0u8; 2048];
-        let _ = timeout(Duration::from_secs(2), phone.read(&mut req)).await;
-        let der = shared.ca.cert_der();
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/x-x509-ca-cert\r\nContent-Disposition: attachment; filename=fault-proxy-ca.crt\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            der.len()
-        );
-        phone.write_all(head.as_bytes()).await?;
-        phone.write_all(der).await?;
+        // Read the whole request line (bounded, 2 s): a fragmented HEAD must not get the body.
+        let mut head = Vec::new();
+        let _ = timeout(Duration::from_secs(2), async {
+            let mut buf = [0u8; 512];
+            while head.len() < 2048 && !head.windows(2).any(|w| w == b"\r\n") {
+                match phone.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&buf[..n]),
+                }
+            }
+        })
+        .await;
+        let reply = if crate::ca_page::wants_ca_at_gateway(&head) {
+            crate::ca_page::response(shared.ca.cert_der(), crate::ca_page::is_head(&head))
+        } else {
+            crate::ca_page::NOT_FOUND.to_vec()
+        };
+        phone.write_all(&reply).await?;
         phone.shutdown().await.ok();
         return Ok(());
     }
     if dst.port() == 853 {
         return Ok(()); // refuse DNS over TLS fast: phones fall back to plain DNS through the tunnel
     }
-    // Peek: a CONNECT (a Wi-Fi HTTP proxy still set on the phone) and/or a TLS ClientHello.
-    let mut head = vec![0u8; 16 * 1024];
-    let mut n = timeout(Duration::from_millis(3000), phone.read(&mut head)).await.unwrap_or(Ok(0))?;
-    head.truncate(n);
+    route_stream(phone, dst, shared, client, started).await
+}
+
+/// Where a phone's TCP connection to `dst` goes: decrypted (a target's TLS, or a CONNECT to one) or tunnelled
+/// unread. Generic over the stream so it can be tested without a tunnel.
+async fn route_stream<S>(mut phone: S, mut dst: SocketAddr, shared: Arc<Shared>, client: Client, started: Instant) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + proxy::Linger + Unpin + Send + 'static,
+{
+    // Peek: a CONNECT (a Wi-Fi HTTP proxy still set on the phone) and/or a TLS ClientHello, read until either is
+    // whole (a hello split across packets is still read for its name), within a size and time bound.
+    let mut head = read_head(&mut phone, Vec::new()).await?;
     let mut host: Option<String> = None;
     if let Some((target, port, used)) = parse_connect(&head) {
         phone.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
         dst = tokio::net::lookup_host((target.as_str(), port)).await?.next().context("CONNECT target did not resolve")?;
         host = Some(target);
         head.drain(..used);
-        if head.is_empty() {
-            head.resize(16 * 1024, 0);
-            n = timeout(Duration::from_millis(3000), phone.read(&mut head)).await.unwrap_or(Ok(0))?;
-            head.truncate(n);
-        }
+        head = read_head(&mut phone, head).await?;
     }
     let sni = tls_sni(&head);
     if let Some(s) = &sni {
@@ -448,25 +461,174 @@ async fn tcp_stream(mut phone: ipstack::IpStackTcpStream, shared: Arc<Shared>, c
     }
     let label = host.unwrap_or_else(|| dst.ip().to_string());
     let session = shared.pick(&client, None);
-    let flow = |outcome: &str| NewFlow { host: label.clone(), outcome: outcome.into(), ..Default::default() };
+    let flow = |outcome: &str| NewFlow { host: label.clone(), port: (dst.port() != 443).then_some(dst.port()), outcome: outcome.into(), ..Default::default() };
     if !shared.config.allow_private_tunnels && !is_public(dst.ip()) {
-        shared.record(&session, flow("refused"), started);
+        shared.record(session, flow("refused"), started);
         return Ok(());
     }
-    let Ok(Ok(mut upstream)) = timeout(Duration::from_secs(5), TcpStream::connect(dst)).await else {
-        shared.record(&session, flow("upstream-error"), started);
+    let Ok(mut upstream) = crate::upstream::dial(shared.config.upstream_proxy.as_deref(), dst).await else {
+        shared.record(session, flow("upstream-error"), started);
         return Ok(());
     };
     upstream.write_all(&head).await?;
-    shared.record(&session, flow("tunnelled"), started);
+    shared.record(session, flow("tunnelled"), started);
     let _ = tokio::io::copy_bidirectional(&mut phone, &mut upstream).await;
     Ok(())
+}
+
+/// The most read before deciding how to route a connection, and for how long.
+const HEAD_MAX: usize = 16 * 1024 + 5;
+const HEAD_WAIT: Duration = Duration::from_millis(3000);
+
+/// Whether `head` is an unfinished CONNECT request or an unfinished TLS record: reading more can change the route.
+fn needs_more(head: &[u8]) -> bool {
+    if head.is_empty() {
+        return true;
+    }
+    if b"CONNECT ".starts_with(&head[..head.len().min(8)]) {
+        return !head.windows(4).any(|w| w == b"\r\n\r\n");
+    }
+    if head[0] == 0x16 {
+        // TLS: until the first handshake message (the ClientHello) is whole, across as many records as it takes.
+        return !crate::sniff::tls_handshake(head).1;
+    }
+    false
+}
+
+/// Read from `io` onto `head` until it can be routed (`needs_more` says no), the peer stops, HEAD_MAX bytes, or
+/// HEAD_WAIT has passed. All bytes read are kept: they are replayed to wherever the connection goes.
+async fn read_head<R: tokio::io::AsyncRead + Unpin>(io: &mut R, mut head: Vec<u8>) -> std::io::Result<Vec<u8>> {
+    let deadline = tokio::time::Instant::now() + HEAD_WAIT;
+    let mut buf = [0u8; 4096];
+    while needs_more(&head) && head.len() < HEAD_MAX {
+        // Never read past the limit: a byte read and not kept would be lost to the connection.
+        let room = (HEAD_MAX - head.len()).min(buf.len());
+        match tokio::time::timeout_at(deadline, io.read(&mut buf[..room])).await {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => head.extend_from_slice(&buf[..n]),
+            Ok(Err(e)) => return Err(e),
+        }
+    }
+    Ok(head)
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_head_needs_more_only_while_a_connect_or_tls_record_is_unfinished() {
+        assert!(needs_more(b""));
+        assert!(needs_more(b"CONN"));
+        assert!(needs_more(b"CONNECT api.example.com:443 HTTP/1.1\r\n"));
+        assert!(!needs_more(b"CONNECT api.example.com:443 HTTP/1.1\r\n\r\n"));
+        let hello = tls_hello("api.example.com");
+        assert!(needs_more(&hello[..20]), "a hello 20 bytes in");
+        assert!(!needs_more(&hello), "the whole hello");
+        let split = split_records(&hello, 40);
+        assert!(needs_more(&split[..split.len() - 3]), "the second record not yet whole");
+        assert!(!needs_more(&split), "both records");
+        assert_eq!(crate::sniff::tls_sni(&split).as_deref(), Some("api.example.com"), "the name, from the second record");
+        assert!(!needs_more(b"GET / HTTP/1.1\r\n"), "plain bytes: route on what is there");
+    }
+
+    /// A minimal TLS ClientHello record naming `host` (enough for `tls_sni`).
+    fn tls_hello(host: &str) -> Vec<u8> {
+        let name = host.as_bytes();
+        let be16 = |n: usize| (n as u16).to_be_bytes();
+        let sni: Vec<u8> = [&be16(name.len() + 3)[..], &[0], &be16(name.len()), name].concat();
+        let ext: Vec<u8> = [&[0u8, 0][..], &be16(sni.len()), &sni].concat();
+        let body: Vec<u8> = [&[3u8, 3][..], &[7u8; 32], &[0], &be16(2), &[0x13, 0x01], &[1, 0], &be16(ext.len()), &ext].concat();
+        let hs: Vec<u8> = [&[1u8][..], &[0, (body.len() >> 8) as u8, body.len() as u8], &body].concat();
+        [&[0x16u8, 3, 1][..], &be16(hs.len()), &hs].concat()
+    }
+
+    /// A real TLS client whose bytes reach the router in 20-byte pieces, 10 ms apart, as a phone's split packets
+    /// would: the handshake completes only if the router read the whole hello, found the name and decrypted.
+    #[tokio::test]
+    async fn a_target_whose_hello_arrives_in_pieces_is_still_decrypted() {
+        use tokio_rustls::rustls::{self, pki_types::ServerName};
+        let doc = crate::rules::parse("version: 1\ntargets: [api.example.com]\n").unwrap();
+        let ca = Arc::new(crate::ca::Ca::from_pem(&crate::ca::generate_pem("wg split test CA").unwrap()).unwrap());
+        let scope = rama::graceful::Scope::new();
+        let shared = Arc::new(Shared::new(crate::sessions::Sessions::new(&doc, 1, Instant::now()).unwrap(), ca.clone(), proxy::ProxyConfig::default(), scope.clone_weak()));
+        let (client_io, mut relay_a) = tokio::io::duplex(64 * 1024);
+        let (mut relay_b, phone_io) = tokio::io::duplex(64 * 1024);
+        // The relay: client -> phone side in small, spaced pieces; the other way straight through.
+        tokio::spawn(async move {
+            let (mut a_read, mut a_write) = tokio::io::split(&mut relay_a);
+            let (mut b_read, mut b_write) = tokio::io::split(&mut relay_b);
+            let up = async {
+                let mut buf = [0u8; 20];
+                loop {
+                    match a_read.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if b_write.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    }
+                }
+            };
+            let down = tokio::io::copy(&mut b_read, &mut a_write);
+            let _ = tokio::join!(up, down);
+        });
+        let dst: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let phone = Client { source: "10.66.0.2".parse().unwrap(), wireguard_peer: Some("pixel".into()), port: None };
+        tokio::spawn(route_stream(phone_io, dst, shared, phone, Instant::now()));
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.cert_der().to_vec().into()).unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let handshake = tokio_rustls::TlsConnector::from(Arc::new(config)).connect(ServerName::try_from("api.example.com").unwrap(), client_io);
+        let tls = tokio::time::timeout(Duration::from_secs(10), handshake).await.expect("in time");
+        assert!(tls.is_ok(), "decrypted with a leaf for api.example.com: {:?}", tls.err());
+    }
+
+    /// The same handshake carried in two TLS records, the first with `first` bytes of it.
+    fn split_records(hello: &[u8], first: usize) -> Vec<u8> {
+        let hs = &hello[5..];
+        let record = |b: &[u8]| [&[0x16u8, 3, 1][..], &(b.len() as u16).to_be_bytes(), b].concat();
+        [record(&hs[..first]), record(&hs[first..])].concat()
+    }
+
+    #[tokio::test]
+    async fn a_head_never_reads_past_its_limit_so_nothing_is_lost() {
+        // A TLS record that claims more than the limit: read up to the limit, and not a byte more.
+        let mut big = vec![0x16, 3, 1, 0xff, 0xff];
+        big.resize(HEAD_MAX + 100, 7);
+        let (mut phone, mut far) = tokio::io::duplex(128 * 1024);
+        far.write_all(&big).await.unwrap();
+        drop(far);
+        let head = read_head(&mut phone, Vec::new()).await.unwrap();
+        assert_eq!(head.len(), HEAD_MAX);
+        let mut rest = Vec::new();
+        phone.read_to_end(&mut rest).await.unwrap();
+        assert_eq!([head, rest].concat(), big, "every byte is either in the head or still on the stream");
+    }
+
+    #[tokio::test]
+    async fn a_hello_split_across_packets_is_read_whole_and_nothing_is_lost() {
+        let hello = tls_hello("api.example.com");
+        let (mut phone, mut far) = tokio::io::duplex(64 * 1024);
+        let (first, second) = hello.split_at(20);
+        let (first, second) = (first.to_vec(), second.to_vec());
+        tokio::spawn(async move {
+            far.write_all(&first).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            far.write_all(&second).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let head = read_head(&mut phone, Vec::new()).await.unwrap();
+        assert_eq!(head, hello, "every byte, in order");
+        assert_eq!(crate::sniff::tls_sni(&head).as_deref(), Some("api.example.com"), "the name is found");
+    }
 
     #[test]
     fn dns_goes_to_this_machines_resolver() {

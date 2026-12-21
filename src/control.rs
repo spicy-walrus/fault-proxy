@@ -118,7 +118,16 @@ async fn route(req: Request, c: &Control) -> Response {
         Ok(b) => b.to_bytes(),
         Err(e) => return problem(StatusCode::BAD_REQUEST, format!("read body: {e}")),
     };
-    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    // Exactly as sent: a trailing slash or an empty segment is no route (".../rules/" must never mean ".../rules").
+    let segments: Vec<&str> = path.strip_prefix('/').unwrap_or(&path).split('/').collect();
+    if segments.iter().any(|s| s.is_empty()) {
+        return problem(StatusCode::NOT_FOUND, format!("no route {method} {path}"));
+    }
+    // Every query key is checked before anything is done: a misspelled `shar=1` must not export full evidence,
+    // nor a misspelled `ha=1` end a session without its HAR.
+    if let Err(e) = check_query(&method, &segments, &query) {
+        return problem(StatusCode::BAD_REQUEST, e);
+    }
     let now = Instant::now();
     let shared = &c.shared;
 
@@ -148,15 +157,19 @@ async fn route(req: Request, c: &Control) -> Response {
 
     match (&method, segments.as_slice()) {
         (&Method::GET, ["v1", "health"]) => {
-            let names: Vec<String> = sessions!().list().into_iter().map(|s| s.name).collect();
+            let (names, orphaned) = {
+                let g = sessions!();
+                (g.list().into_iter().map(|s| s.name).collect::<Vec<String>>(), g.orphaned)
+            };
             reply(
                 StatusCode::OK,
-                json!({"version": env!("CARGO_PKG_VERSION"), "proxy": c.proxy_addr.to_string(), "ca_sha256": fingerprint(shared.ca.cert_der()), "sessions": names}),
+                // `features`: what a client may need to check before a step it can't undo (ending a session).
+                json!({"version": env!("CARGO_PKG_VERSION"), "proxy": c.proxy_addr.to_string(), "ca_sha256": fingerprint(shared.ca.cert_der()), "sessions": names, "orphaned_flows": orphaned, "features": ["har_share"]}),
             )
         }
         (&Method::GET, ["v1", "ca"]) => reply(StatusCode::OK, json!({"sha256": fingerprint(shared.ca.cert_der()), "der_base64": base64::engine::general_purpose::STANDARD.encode(shared.ca.cert_der())})),
         (&Method::POST, ["v1", "lint"]) => match parse_doc(&body) {
-            Ok(doc) => reply(StatusCode::OK, json!({"valid": true, "rules": doc.rules.len()})),
+            Ok(doc) => reply(StatusCode::OK, json!({"valid": true, "rules": doc.rules.len(), "expectations": doc.expect.len()})),
             Err(e) => reply(StatusCode::OK, json!({"valid": false, "problems": e.lines().collect::<Vec<_>>()})),
         },
         (&Method::GET, ["v1", "sessions"]) => reply(StatusCode::OK, json!({"sessions": sessions!().list()})),
@@ -189,36 +202,59 @@ async fn route(req: Request, c: &Control) -> Response {
             if let Some(s) = g.get_mut(&req.name) {
                 if req.capture_bodies == Some(true) {
                     let mut c = crate::capture::CaptureConfig::default();
-                    if let Some(keys) = req.redact {
-                        c.redact = keys;
-                    }
-                    c.redact.extend(doc.redact.iter().cloned()); // the rules document's own `redact` keys
+                    // Added to the defaults, never in place of them: asking for one more key must not unmask emails.
+                    crate::capture::add_keys(&mut c.redact, req.redact.unwrap_or_default());
+                    crate::capture::add_keys(&mut c.redact, doc.redact.iter().cloned()); // the document's own keys
                     s.capture = Some(c);
                 }
                 if let Some(ttl) = req.ttl_secs {
                     s.ttl = (ttl > 0).then(|| Duration::from_secs(ttl));
                 }
+                s.no_cache = req.no_cache == Some(true);
                 if let Some(l) = listener {
                     s.listener = Some(tokio::spawn(crate::proxy::serve(l, shared.clone())).abort_handle());
                 }
             }
             reply(StatusCode::CREATED, json!({"name": req.name, "port": port}))
         }
-        (&Method::DELETE, ["v1", "sessions", name]) => match sessions!().end(name) {
-            Ok(s) => reply(StatusCode::OK, json!({"ended": name, "flows": s.flows.summary(), "rules": s.engine.rules(), "expectations": s.engine.verify()})),
+        (&Method::DELETE, ["v1", "sessions", name]) => {
+            let ended = sessions!().end(name); // the lock is released here, before any export below
+            match ended {
+            Ok(s) => {
+                let mut out = json!({"ended": name, "flows": s.flows.summary(), "rules": s.engine.rules(), "expectations": s.engine.verify()});
+                // ?har=1: the HAR from the same flow log as this summary (the session is already out of the map, so
+                // nothing more can be recorded against it).
+                if query_param(&query, "har").as_deref() == Some("1") {
+                    let keys = s.capture.as_ref().map(|c| c.redact.clone()).unwrap_or_default();
+                    let share = query_param(&query, "share").as_deref() == Some("1");
+                    out["har"] = crate::har::build(&s.flows.list(), s.flows.started_unix_ms(), &s.captures, &keys, share);
+                }
+                reply(StatusCode::OK, out)
+            }
             Err(e) => problem(if e.starts_with("no session") { StatusCode::NOT_FOUND } else { StatusCode::CONFLICT }, e),
-        },
+            }
+        }
         (&Method::GET, ["v1", "sessions", name]) => {
             let mut g = sessions!();
             let s = session!(g, name);
-            reply(StatusCode::OK, json!({"name": s.name, "client": s.client, "rules": s.engine.rules(), "expectations": s.engine.verify(), "write_block": s.engine.write_block}))
+            reply(
+                StatusCode::OK,
+                json!({"name": s.name, "client": s.client, "rules": s.engine.rules(), "expectations": s.engine.verify(), "write_block": s.engine.write_block, "no_cache": s.no_cache, "capture_bodies": s.capture.is_some()}),
+            )
         }
         (&Method::GET, ["v1", "sessions", name, "rules"]) => {
             let mut g = sessions!();
             reply(StatusCode::OK, json!({"rules": session!(g, name).engine.rules()}))
         }
         (&Method::POST, ["v1", "sessions", name, "rules"]) => {
-            let rule: Rule = match serde_json::from_slice(&body) {
+            let raw: Value = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => return problem(StatusCode::BAD_REQUEST, format!("not a rule: {e}")),
+            };
+            if let Some(p) = rules::action_problem(&raw, "the rule") {
+                return problem(StatusCode::UNPROCESSABLE_ENTITY, p);
+            }
+            let rule: Rule = match serde_json::from_value(raw) {
                 Ok(r) => r,
                 Err(e) => return problem(StatusCode::BAD_REQUEST, format!("not a rule: {e}")),
             };
@@ -229,7 +265,10 @@ async fn route(req: Request, c: &Control) -> Response {
             let first = !query.contains("position=last");
             let mut g = sessions!();
             match session!(g, name).engine.arm(rule, first, now) {
-                Ok(id) => reply(StatusCode::CREATED, json!({"id": id})),
+                Ok(id) => {
+                    let arm = session!(g, name).engine.arm_of(&id);
+                    reply(StatusCode::CREATED, json!({"id": id, "arm": arm}))
+                }
                 Err(e) => problem(StatusCode::CONFLICT, e),
             }
         }
@@ -240,13 +279,37 @@ async fn route(req: Request, c: &Control) -> Response {
         }
         (&Method::DELETE, ["v1", "sessions", name, "rules", id]) => {
             let mut g = sessions!();
-            if session!(g, name).engine.disarm(id) { reply(StatusCode::OK, json!({"disarmed": id})) } else { problem(StatusCode::NOT_FOUND, format!("no armed rule {id}")) }
+            // With ?arm=N, only that arming of the rule: one re-armed since (by someone else) is left alone.
+            let arm = match query_param(&query, "arm").map(|v| v.parse::<u64>()) {
+                Some(Ok(a)) => Some(a),
+                Some(Err(_)) => return problem(StatusCode::BAD_REQUEST, "arm must be the number arming returned"),
+                None => None,
+            };
+            let engine = &mut session!(g, name).engine;
+            let gone = match arm {
+                Some(a) => engine.disarm_arm(id, a),
+                None => engine.disarm(id),
+            };
+            if gone {
+                reply(StatusCode::OK, json!({"disarmed": id}))
+            } else {
+                problem(StatusCode::NOT_FOUND, if arm.is_some() { format!("no armed rule {id} from that arming (removed, or re-armed since)") } else { format!("no armed rule {id}") })
+            }
         }
         (&Method::POST, ["v1", "sessions", name, "scenarios"]) => match parse_doc(&body) {
             Ok(doc) => {
                 let mut g = sessions!();
-                match session!(g, name).engine.arm_all(doc.rules, doc.expect, now) {
-                    Ok(ids) => reply(StatusCode::CREATED, json!({"armed": ids})),
+                let s = session!(g, name);
+                let warnings = s.engine.arm_warnings(&doc, s.capture.is_some());
+                match s.engine.arm_all(doc.rules, doc.expect, now) {
+                    Ok(ids) => {
+                        // A scenario's `redact` keys apply to what this session captures from now on.
+                        if let Some(c) = &mut s.capture {
+                            crate::capture::add_keys(&mut c.redact, doc.redact);
+                        }
+                        let arms: Vec<Option<u64>> = ids.iter().map(|id| s.engine.arm_of(id)).collect();
+                        reply(StatusCode::CREATED, json!({"armed": ids, "arms": arms, "warnings": warnings}))
+                    }
                     Err(err) => problem(StatusCode::CONFLICT, err),
                 }
             }
@@ -279,35 +342,109 @@ async fn route(req: Request, c: &Control) -> Response {
             reply(StatusCode::OK, json!({"reset": true}))
         }
         (&Method::GET, ["v1", "sessions", name, "flows"]) => {
-            let flows = {
-                let mut g = sessions!();
-                session!(g, name).flows.list()
-            };
-            let limit = query_param(&query, "limit").and_then(|v| v.parse().ok()).unwrap_or(100usize).min(1000);
-            let host = query_param(&query, "host");
-            let outcome = query_param(&query, "outcome");
-            let picked: Vec<_> = flows
-                .into_iter()
-                .rev()
-                .filter(|f| host.as_deref().is_none_or(|h| f.host == h))
-                .filter(|f| outcome.as_deref().is_none_or(|o| f.outcome == o))
-                .take(limit)
-                .collect();
-            reply(StatusCode::OK, json!({"flows": picked}))
+            match crate::flows::FlowFilter::from_query(&query) {
+                Ok(filter) => {
+                    let page = {
+                        let mut g = sessions!();
+                        filter.pick(session!(g, name).flows.iter())
+                    };
+                    reply(StatusCode::OK, json!({"flows": page}))
+                }
+                Err(e) => problem(StatusCode::BAD_REQUEST, e),
+            }
         }
-        (&Method::GET, ["v1", "sessions", name, "flows", id, "body"]) => {
+        (&Method::GET, ["v1", "sessions", name, "flows", id]) => {
             let mut g = sessions!();
             let s = session!(g, name);
-            match id.parse::<u64>().ok().and_then(|id| s.captures.get(id)) {
-                Some(c) => reply(StatusCode::OK, serde_json::to_value(c).unwrap_or_default()),
-                None if s.capture.is_none() => problem(StatusCode::NOT_FOUND, format!("session {name} doesn't capture bodies: create it with capture_bodies")),
+            match id.parse::<u64>().ok().and_then(|id| s.flows.get(id)) {
+                Some(f) => {
+                    let curl = f.curl();
+                    reply(StatusCode::OK, json!({"flow": f, "curl": curl}))
+                }
+                None => problem(StatusCode::NOT_FOUND, format!("no flow {id} in session {name} (the newest 10000 are kept)")),
+            }
+        }
+        (&Method::GET, ["v1", "sessions", name, "flows", id, "body"]) => {
+            // Copied out under the lock, redacted after it (up to 256 KB of JSON to walk).
+            let (found, capturing, keys) = {
+                let mut g = sessions!();
+                let s = session!(g, name);
+                (id.parse::<u64>().ok().and_then(|id| s.captures.get(id).cloned()), s.capture.is_some(), s.capture.as_ref().map(|c| c.redact.clone()).unwrap_or_default())
+            };
+            match found {
+                Some(c) => reply(StatusCode::OK, serde_json::to_value(c.redacted_again(&keys)).unwrap_or_default()),
+                None if !capturing => problem(StatusCode::NOT_FOUND, format!("session {name} doesn't capture bodies: create it with capture_bodies")),
                 None => problem(StatusCode::NOT_FOUND, format!("no captured body for flow {id}: only forwarded JSON responses up to 256 KB, last 50 kept")),
             }
+        }
+        (&Method::GET, ["v1", "sessions", name, "har"]) => {
+            // Copied out under the lock, built after it: every proxied request needs this lock.
+            let share = query_param(&query, "share").as_deref() == Some("1");
+            let (flows, started, captures, keys) = {
+                let mut g = sessions!();
+                let s = session!(g, name);
+                // A shared HAR has no bodies: don't copy them.
+                let captures = if share { Default::default() } else { s.captures.clone() };
+                (s.flows.list(), s.flows.started_unix_ms(), captures, s.capture.as_ref().map(|c| c.redact.clone()).unwrap_or_default())
+            };
+            reply(StatusCode::OK, crate::har::build(&flows, started, &captures, &keys, share))
         }
         (&Method::GET, ["v1", "sessions", name, "summary"]) => {
             let mut g = sessions!();
             let s = session!(g, name);
             reply(StatusCode::OK, json!({"session": name, "flows": s.flows.summary(), "rules": s.engine.rules(), "expectations": s.engine.verify()}))
+        }
+        (&Method::POST, ["v1", "sessions", name, "mark"]) => {
+            // Take this right before an action; `flows/wait?after=MARK` then counts only requests started after it.
+            let mut g = sessions!();
+            let s = session!(g, name);
+            reply(StatusCode::OK, json!({"mark": s.flows.mark(Instant::now())}))
+        }
+        (&Method::POST, ["v1", "sessions", name, "flows", "wait"]) => {
+            // Until `count` flows match the filter with a final outcome (a paced one still pending doesn't count):
+            // "the fault was served", not only "the request arrived". From the last arm or reset, or after `since`.
+            let filter = match crate::flows::FlowFilter::from_query_with(&query, &["count", "timeout_ms", "after"]) {
+                Ok(f) => f,
+                Err(e) => return problem(StatusCode::BAD_REQUEST, e),
+            };
+            // Whole numbers only; a count of 0 would pass with no traffic at all.
+            let num = |k: &str, default: u64| query_param(&query, k).map_or(Ok(default), |v| v.parse::<u64>().map_err(|_| format!("{k} must be a whole number, got {v}")));
+            let (count, timeout_ms, after) = match (num("count", 1), num("timeout_ms", 5_000), num("after", 0)) {
+                (Ok(0), _, _) => return problem(StatusCode::BAD_REQUEST, "count must be at least 1"),
+                (Ok(c), Ok(t), Ok(a)) => (c, t, a),
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return problem(StatusCode::BAD_REQUEST, e),
+            };
+            let deadline = now + Duration::from_millis(timeout_ms.min(120_000));
+            // This run: this session instance, since its last arm or reset (exact request start times), and with
+            // `since` given, after that flow too. A reset while waiting ends the wait: the next run isn't this one's.
+            let (instance, resets, armed) = {
+                let mut g = sessions!();
+                let s = session!(g, name);
+                (s.instance, s.engine.resets, s.engine.last_armed)
+            };
+            loop {
+                let ids: Vec<u64> = {
+                    let mut g = sessions!();
+                    let Some(s) = g.by_instance_mut(instance) else {
+                        return problem(StatusCode::CONFLICT, format!("session {name} ended (or was replaced) while waiting"));
+                    };
+                    if s.engine.resets != resets {
+                        return problem(StatusCode::CONFLICT, format!("session {name} was reset while waiting"));
+                    }
+                    s.flows
+                        .iter()
+                        .filter(|f| filter.matches(f) && f.outcome != "throttled-pending" && f.started.is_some_and(|t| t >= armed) && s.flows.started_after(f, after))
+                        .map(|f| f.id)
+                        .collect()
+                };
+                if ids.len() as u64 >= count {
+                    return reply(StatusCode::OK, json!({"matched": ids.len(), "flows": ids}));
+                }
+                if Instant::now() >= deadline {
+                    return problem(StatusCode::REQUEST_TIMEOUT, format!("saw {} of {count} matching flows", ids.len()));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
         (&Method::POST, ["v1", "sessions", name, "wait"]) => {
             let w: WaitBody = match serde_json::from_slice(&body) {
@@ -318,17 +455,23 @@ async fn route(req: Request, c: &Control) -> Response {
             // Count from the last arm (or reset) unless `?since=<ms>` reaches back: a request the app made before the
             // test armed its fault must not end the wait.
             let back = query_param(&query, "since").and_then(|v| v.parse::<u64>().ok()).and_then(|ms| now.checked_sub(Duration::from_millis(ms)));
-            let since = match back {
-                Some(t) => t,
-                None => {
-                    let mut g = sessions!();
-                    session!(g, name).engine.last_armed
-                }
+            // The wait belongs to this session instance: if it ends (or another of the same name replaces it) while
+            // waiting, the wait ends too, and never counts the replacement's requests.
+            let (instance, resets, since) = {
+                let mut g = sessions!();
+                let s = session!(g, name);
+                (s.instance, s.engine.resets, back.unwrap_or(s.engine.last_armed))
             };
             loop {
                 let seen = {
                     let mut g = sessions!();
-                    match session!(g, name).engine.count_matching(&w.matcher, since) {
+                    let Some(s) = g.by_instance_mut(instance) else {
+                        return problem(StatusCode::CONFLICT, format!("session {name} ended (or was replaced) while waiting"));
+                    };
+                    if s.engine.resets != resets {
+                        return problem(StatusCode::CONFLICT, format!("session {name} was reset while waiting"));
+                    }
+                    match s.engine.count_matching(&w.matcher, since) {
                         Ok(n) => n,
                         Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e),
                     }
@@ -357,6 +500,8 @@ struct CreateSession {
     ttl_secs: Option<u64>,
     /// Keep redacted JSON response bodies of forwarded requests, for `fixture from-flow`. Off by default.
     capture_bodies: Option<bool>,
+    /// Stop the app caching target responses, so every request reaches the rules. Off by default.
+    no_cache: Option<bool>,
     /// Keys to redact in captured bodies (replaces the default list).
     redact: Option<Vec<String>>,
 }
@@ -364,6 +509,41 @@ struct CreateSession {
 fn parse_doc(body: &[u8]) -> Result<rules::Document, String> {
     let text = std::str::from_utf8(body).map_err(|_| "body is not UTF-8".to_string())?;
     rules::parse(text).map_err(|e| e.to_string())
+}
+
+/// The query keys each route reads; any other key, a key without `=`, or a key given twice is an error.
+fn check_query(method: &Method, segments: &[&str], query: &str) -> Result<(), String> {
+    const FILTERS: [&str; 8] = ["host", "outcome", "path", "method", "status", "rule", "since", "limit"];
+    let allowed: &[&str] = match (method, segments) {
+        (&Method::DELETE, ["v1", "sessions", _]) => &["har", "share"],
+        (&Method::GET, ["v1", "sessions", _, "har"]) => &["share"],
+        (&Method::GET, ["v1", "sessions", _, "flows"]) => &FILTERS,
+        (&Method::POST, ["v1", "sessions", _, "flows", "wait"]) => &["host", "outcome", "path", "method", "status", "rule", "since", "after", "count", "timeout_ms"],
+        (&Method::POST, ["v1", "sessions", _, "wait"]) => &["since"],
+        (&Method::POST, ["v1", "sessions", _, "rules"]) => &["position"],
+        (&Method::DELETE, ["v1", "sessions", _, "rules", _]) => &["arm"],
+        _ => &[],
+    };
+    let mut seen = Vec::new();
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let Some((key, value)) = pair.split_once('=') else { return Err(format!("query key {pair:?} needs a value")) };
+        // Switches take 1 only: `share=true` read as "not 1" would hand over a full HAR, `har=true` end a session
+        // without its export.
+        if matches!(key, "har" | "share") && value != "1" {
+            return Err(format!("{key} is a switch: {key}=1 (got {value:?})"));
+        }
+        if !allowed.contains(&key) {
+            return Err(if allowed.is_empty() { format!("this route takes no query (got {key:?})") } else { format!("unknown query key {key:?} (this route takes: {})", allowed.join(", ")) });
+        }
+        if seen.contains(&key) {
+            return Err(format!("query key {key:?} given twice"));
+        }
+        seen.push(key);
+    }
+    if seen.contains(&"share") && !seen.contains(&"har") && *method == Method::DELETE {
+        return Err("share=1 needs har=1 (it says how the HAR is made)".into());
+    }
+    Ok(())
 }
 
 fn query_param(query: &str, name: &str) -> Option<String> {

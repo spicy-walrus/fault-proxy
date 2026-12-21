@@ -5,14 +5,14 @@ A JSON HTTP API on `127.0.0.1:<control-port>` (default `8790`), versioned under 
 `~/.config/fault-proxy/control-secret` (mode `0600`). Clients read it from that file or from
 `FAULT_PROXY_SECRET`. Errors use `application/problem+json` (RFC 9457).
 
-The MCP server and the CLI are clients of the same engine and expose the same operations.
+The CLI and the MCP server are clients of this API. They cover most of it, with their own names and defaults
+(04 and 03 list theirs), and every unknown or misspelled query parameter is refused with a 400.
 
 ## Health and state
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/health` | Version, modes listening, ports, CA fingerprint |
-| GET | `/v1/state` | Targets, sessions, armed rules, counters |
+| GET | `/v1/health` | `version`, `proxy` (its address), `ca_sha256`, `sessions` (names), `orphaned_flows` (requests and stream completions whose session had ended; recorded nowhere), `features` (e.g. `har_share`: clients check it before ending a session with a share-safe HAR) |
 
 ## Sessions
 
@@ -20,8 +20,8 @@ The MCP server and the CLI are clients of the same engine and expose the same op
 |---|---|---|
 | GET | `/v1/sessions` | List: name, client, rule count, flow count |
 | POST | `/v1/sessions` | Create `{name, client?: {wireguard_peer?, source?, port?}, seed?, document?}`; `port` opens a proxy listener for the session (0 = any free port, returned), closed when it ends; 409 if the name, client or port is taken |
-| GET | `/v1/sessions/{id}` | Rules, counters, expectation status |
-| DELETE | `/v1/sessions/{id}` | End: returns the session summary, disarms its rules |
+| GET | `/v1/sessions/{id}` | Rules, expectation status, `write_block`, `no_cache`, `capture_bodies` |
+| DELETE | `/v1/sessions/{id}` | End: returns the session summary, disarms its rules. `?har=1` adds `har`, built in the same step from the same flow log: the summary counts every flow since the session was created or last reset, the HAR holds the request flows still kept (the newest 10,000; connection-only ones have no request line). `&share=1` makes it share-safe as for `/har`. A paced flow still streaming at the end shows as `throttled-pending` |
 | POST | `/v1/sessions/{id}/reset` | Clear counters and flows, keep rules |
 
 A default session (`default`) always exists for clients that never create one, and can't be ended. Routing: own proxy
@@ -33,53 +33,46 @@ forwards the request unchanged.
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/v1/sessions/{id}/rules` | Arm one rule (body = a rule from [01](01-rules.md)); `?position=first\|last` |
+| POST | `/v1/sessions/{id}/rules` | Arm one rule (body = a rule from [01](01-rules.md)); `?position=first\|last` → `{id, arm}` (`arm`: this arming's token, for `DELETE ...?arm=`) |
 | GET | `/v1/sessions/{id}/rules` | List with hit counts and remaining limits |
-| DELETE | `/v1/sessions/{id}/rules/{rule}` | Disarm one |
+| DELETE | `/v1/sessions/{id}/rules/{rule}` | Disarm one. `?arm=N` (the token arming returned): only that arming, so a rule someone re-armed since under the same id is left alone (404) |
 | DELETE | `/v1/sessions/{id}/rules` | Disarm all |
-| POST | `/v1/sessions/{id}/scenarios` | Arm a scenario: `{file}` or inline document |
+| POST | `/v1/sessions/{id}/scenarios` | Arm a rules document (its rules, expectations and redact keys) → `{armed: [ids], arms: [tokens], warnings: [...]}` (`arms[i]` is `armed[i]`'s token, for `DELETE ...?arm=`): what it won't do in a running session (its targets and allow_writes stay as the session was created; a rule that will never see a request) |
 | POST | `/v1/lint` | Validate a rules document without arming it |
 
 ## Flows and evidence
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/sessions/{id}/flows` | Newest first. Built: `limit` (default 100, max 1000), `host`, `outcome`. Planned: `path, method, status, rule, since` |
-| GET | `/v1/sessions/{id}/flows/{flow}/body` | The captured, redacted JSON body of a forwarded flow (sessions created with `capture_bodies: true`, optional `redact` key list) |
-| GET | `/v1/sessions/{id}/har` | HAR 1.2 export (redacted) |
+| GET | `/v1/sessions/{id}/flows` | Newest first. `limit` (default 100, max 1000), `host`, `outcome`, `path` (rules path syntax), `method`, `status`, `rule`, `since` (flow id, exclusive). With `since`, the page is the oldest `limit` matches after it, so polling with the newest id seen skips nothing among the flows still kept (the newest 10,000 per session). Values are percent-decoded, `+` as a space (send a literal plus as `%2B`); a bad value is a 400. A paced flow changes outcome in place (`throttled-pending` to `throttled` or `throttled-incomplete`): a `since` cursor passes it while pending, so re-read pending ids by id |
+| GET | `/v1/sessions/{id}/flows/{flow}` | One flow, plus `curl`: a cURL command for its method and URL (null for a connection-only flow) |
+| GET | `/v1/sessions/{id}/flows/{flow}/body` | The captured, redacted JSON body of a forwarded flow (sessions created with `capture_bodies: true`, optional `redact` key list). The body streams to the client unchanged while a copy is kept: JSON up to 256 KB, the last 50 per session |
+| — | `http://fault-proxy.test/` through the proxy | The CA certificate as a download, for a device whose proxy is set to fault-proxy (`.test` never resolves elsewhere). Over WireGuard, `http://<gateway>/` or `/ca.crt` (GET or HEAD; anything else there is a 404) |
+| GET | `/v1/sessions/{id}/har` | HAR 1.2 export: method, URL (path only, never the query), status, timing (a throttled flow's time runs to the end of its paced body), `_outcome` and `_rule` per request (connection-only flows left out); response content only for captured bodies (already redacted); no header values or request bodies. `?share=1`: id-like path segments (all digits, a UUID, or 16+ letters-and-digits with a digit) become `{id}` and no bodies are included |
 | GET | `/v1/sessions/{id}/summary` | Counts per rule and outcome, expectation results |
-| GET | `/v1/sessions/{id}/events` | Server-Sent Events: `flow`, `rule-exhausted`, `expectation`, `device` |
 
 ## Waiting and asserting
 
 | Method | Path | Purpose |
 |---|---|---|
+| POST | `/v1/sessions/{id}/mark` | `{mark}`: a point in the session's time. Take it right before an action; `flows/wait?after=MARK` then counts only requests that started after it, so a request already in flight (a background refresh) can't stand in, however late it finishes. It shows a request started after the mark, not that the action sent it. A mark is daemon time, not tied to one session: hold the same session from the mark to the wait (a replacement started in between isn't refused until the wait begins). Arming tokens likewise hold for one daemon's life |
+| POST | `/v1/sessions/{id}/flows/wait` | Block until `count` (default 1, at least 1) flows with a final outcome match the flow filters (`rule`, `status`, `outcome`, `path`, `method`, `host`; query string) → `{matched, flows: [ids]}`, or 408; `timeout_ms` (default 5000, max 120000). Only flows of this run: requests that started at or after the last arm or reset (exact times) and, with `since`, after that flow id too (a log position); with `after`, only requests started after that mark (see `mark`). 409 if the session ends, is replaced or is reset meanwhile. "The fault was served", where `wait` is "a request arrived" |
 | POST | `/v1/sessions/{id}/wait` | Block until `count` requests match: `{match, count?: 1, timeout_ms?: 5000}` (max 120000) → `{matched}`, or 408. Counts requests since the session's last arm or reset; `?since=<ms>` reaches that far back instead |
 | POST | `/v1/sessions/{id}/expect` | Add expectations |
 | POST | `/v1/sessions/{id}/verify` | Check expectations now → pass/fail with counts |
 
 `wait` is how a test synchronises with the app ("wait until the app has called /bills, then check the UI"). A call the app
-made before the test armed its fault doesn't count, so arm first, then drive the app, then wait.
+made before the test armed its fault doesn't count, so arm first, then drive the app, then wait. `wait` reads the
+request history (the newest 10,000 requests, about 8 MB); expectations don't, they count each request as it is
+decided, from when they were armed or last reset (a request that started before then doesn't count). A `wait` on
+the value of a credential header, by value or by pattern, is refused (those values are never kept): ask only that
+it was sent, `{ regex: ".+" }`.
 
-## Recording
-
-| Method | Path | Purpose |
-|---|---|---|
-| POST | `/v1/sessions/{id}/record` | Start capturing bodies for matching flows to a local folder |
-| DELETE | `/v1/sessions/{id}/record` | Stop; returns the files written |
-| POST | `/v1/fixtures/from-flow` | Turn a captured flow into a `respond` rule + fixture file, with redaction applied |
-| POST | `/v1/fixtures/shape` | Structure-only copy of a captured body (keys and types, no values) |
-
-## Devices and CA
+## CA
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/ca` | Fingerprint, paths of the public certificate (never the key) |
-| GET | `/v1/devices` | Known devices (adb, simctl, WireGuard peers) and their proxy/CA/tunnel state |
-| POST | `/v1/devices/{id}/attach` | Route a device: `{route: adb-proxy \| adb-reverse \| wireguard \| simctl-ca}` (journaled) |
-| POST | `/v1/devices/{id}/detach` | Undo what attach did, then read back and report |
-| GET | `/v1/wireguard/peers/{name}/config` | Client config and QR (PNG) for one peer |
-| POST | `/v1/restore` | Replay the journal: undo every recorded device change |
+| GET | `/v1/ca` | `sha256` and `der_base64`: the public certificate (never the key) |
 
 ## Client snippets
 
@@ -94,12 +87,34 @@ const res = http.post(`http://127.0.0.1:8790/v1/sessions/${SESSION}/rules`, {
 if (!res.ok) throw new Error(`fault-proxy refused the rule: ${res.status} ${res.body}`);
 ```
 
-**TypeScript** (npm adapter, stage 5):
+**TypeScript** ([npm adapter](../../adapters/npm/)):
 
 ```ts
 const fp = await FaultProxy.connect();
-const s = await fp.session("bills-error");
-await s.arm({ match: { path: "/v2/bills" }, respond: { status: 503 }, limits: { times: 1 } });
-await s.wait({ path: "/v2/bills" });
-expect((await s.verify()).passed).toBe(true);
+const s = await fp.createSession("bills-error", { port: 0 }); // point the app or browser at s.proxy
+await s.arm({ id: "bills-503", match: { host: "api.example.com", path: "/v2/bills" }, respond: { status: 503 }, limits: { times: 1 } });
+await s.expect([{ name: "bills, then the retry", match: { path: "/v2/bills" }, count: 2 }]);
+// ...drive the app
+await s.waitForFlow({ rule: "bills-503", status: 503 });                  // the fault was served
+const mark = await s.mark();
+// ...tap "Try again"
+await s.waitForFlow({ after: mark, host: "api.example.com", method: "GET", path: "/v2/bills", outcome: "forwarded", status: 200 }); // a retry got through
+const ended = await s.end();
+expect(ended.expectations.every((e) => e.passed)).toBe(true);
 ```
+
+## Planned (not built yet)
+
+Device routing, fixtures and restore exist in the CLI (`device`, `fixture`, `restore`), not as routes yet.
+
+- `GET /v1/state`: Targets, sessions, armed rules, counters
+- `GET /v1/sessions/{id}/events`: Server-Sent Events: `flow`, `rule-exhausted`, `expectation`, `device`
+- `POST /v1/sessions/{id}/record`: Start capturing bodies for matching flows to a local folder
+- `DELETE /v1/sessions/{id}/record`: Stop; returns the files written
+- `POST /v1/fixtures/from-flow`: Turn a captured flow into a `respond` rule + fixture file, with redaction applied
+- `POST /v1/fixtures/shape`: Structure-only copy of a captured body (keys and types, no values)
+- `GET /v1/devices`: Known devices (adb, simctl, WireGuard peers) and their proxy/CA/tunnel state
+- `POST /v1/devices/{id}/attach`: Route a device: `{route: adb-proxy \
+- `POST /v1/devices/{id}/detach`: Undo what attach did, then read back and report
+- `GET /v1/wireguard/peers/{name}/config`: Client config and QR (PNG) for one peer
+- `POST /v1/restore`: Replay the journal: undo every recorded device change

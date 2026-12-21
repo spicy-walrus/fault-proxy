@@ -1,0 +1,5 @@
+# rejects: at most 8388608
+version: 1
+rules:
+  - match: { path: /x }
+    fail: { kind: truncate, after_bytes: 8388609 }

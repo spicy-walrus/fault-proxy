@@ -48,6 +48,34 @@ pub fn generate_pem(common_name: &str) -> Result<String> {
     Ok(format!("{}{}", key.serialize_pem(), params.self_signed(&key)?.pem()))
 }
 
+/// A per-CA name. Android files a user CA under the hash of its subject, so two CAs with one name would
+/// share a file on a device and the second install would replace the first.
+fn unique_common_name() -> Result<String> {
+    use std::io::Read as _;
+    let mut bytes = [0u8; 4];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(format!("fault-proxy CA (test only) {}", hex::encode(bytes)))
+}
+
+/// The first certificate block of a PEM file (one that also holds a private key gives only the certificate).
+pub fn pem_certificate(pem: &str) -> Option<String> {
+    pem_blocks(pem).into_iter().find(|b| b.starts_with("-----BEGIN CERTIFICATE"))
+}
+
+/// A DER certificate as PEM text (64-character lines).
+pub fn der_to_pem(der: &[u8]) -> String {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+    let lines: Vec<&str> = b64.as_bytes().chunks(64).filter_map(|c| std::str::from_utf8(c).ok()).collect();
+    format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", lines.join("\n"))
+}
+
+/// The first certificate in a PEM file, as DER (e.g. another proxy's CA, to trust upstream).
+pub fn pem_certificate_der(pem: &str) -> Result<Vec<u8>> {
+    let cert = pem_certificate(pem).context("no certificate")?;
+    Ok(CertificateDer::from_pem_slice(cert.as_bytes()).map_err(|e| anyhow!("parse certificate: {e}"))?.to_vec())
+}
+
 fn pem_blocks(pem: &str) -> Vec<String> {
     pem.split("-----BEGIN ")
         .skip(1)
@@ -83,7 +111,7 @@ impl Ca {
                 std::fs::create_dir_all(dir)?;
             }
             let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
-            f.write_all(generate_pem("fault-proxy CA (test only)")?.as_bytes())?;
+            f.write_all(generate_pem(&unique_common_name()?)?.as_bytes())?;
         }
         Self::from_pem(&std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?)
     }

@@ -1,0 +1,5 @@
+version: 1
+rules:
+  - id: no-cache
+    match: { path: /x }
+    forward: { rewrite: { status: 203, headers: { cache-control: no-store, x-debug: null } } }

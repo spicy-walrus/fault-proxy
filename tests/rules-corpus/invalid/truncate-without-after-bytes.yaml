@@ -1,0 +1,5 @@
+# rejects: truncate needs after_bytes
+version: 1
+rules:
+  - match: { path: /x }
+    fail: { kind: truncate }

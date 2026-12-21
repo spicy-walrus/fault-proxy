@@ -1,0 +1,5 @@
+version: 1
+rules:
+  - id: lag
+    match: { path: /x }
+    throttle: { latency_ms: 300 }

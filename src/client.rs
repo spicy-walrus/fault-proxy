@@ -21,11 +21,13 @@ pub fn config_dir() -> PathBuf {
 pub struct Client {
     pub addr: SocketAddr,
     secret: String,
+    /// The most of a reply read: `MAX_REPLY` (a field so a test can check the limit with a small one).
+    max_reply: usize,
 }
 
 impl Client {
     pub fn new(addr: SocketAddr, secret: String) -> Self {
-        Self { addr, secret }
+        Self { addr, secret, max_reply: MAX_REPLY }
     }
 
     /// Address from `$FAULT_PROXY_CONTROL` (default 127.0.0.1:8790); secret from `$FAULT_PROXY_SECRET` or the file.
@@ -38,11 +40,22 @@ impl Client {
                 .trim()
                 .to_string(),
         };
-        Ok(Self { addr, secret })
+        Ok(Self::new(addr, secret))
     }
 
-    /// Call the API. Returns the status and the JSON body (or the raw text as a JSON string).
+    /// Call the API. Returns the status and the JSON body (or the raw text as a JSON string). A daemon that stops
+    /// answering is given up on after a deadline (a `wait` gets its own timeout plus a margin), and a reply is read
+    /// up to MAX_REPLY; a give-up says the outcome is unknown, and nothing is retried.
     pub async fn call(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, Value)> {
+        let limit = deadline_for(method, path, body);
+        let unknown = || {
+            let what = if method == "DELETE" { " (the session may or may not have ended)" } else { "" };
+            anyhow!("no complete reply from fault-proxy within {}s: the outcome is unknown{what}", limit.as_secs())
+        };
+        tokio::time::timeout(limit, self.exchange(method, path, body)).await.map_err(|_| unknown())?
+    }
+
+    async fn exchange(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, Value)> {
         let mut sock = TcpStream::connect(self.addr).await.with_context(|| format!("fault-proxy is not listening on {}", self.addr))?;
         let body = body.unwrap_or("");
         let req = format!(
@@ -53,7 +66,10 @@ impl Client {
         );
         sock.write_all(req.as_bytes()).await?;
         let mut raw = Vec::new();
-        sock.read_to_end(&mut raw).await?;
+        (&mut sock).take(self.max_reply as u64 + 1).read_to_end(&mut raw).await?;
+        if raw.len() > self.max_reply {
+            bail!("the daemon's reply is over {} MB; not read", self.max_reply.div_ceil(1024 * 1024));
+        }
         parse_response(&raw)
     }
 
@@ -67,14 +83,41 @@ impl Client {
     }
 }
 
+/// The most of a control reply read (a HAR of 10,000 flows with captured bodies is well under this).
+const MAX_REPLY: usize = 256 * 1024 * 1024;
+
+/// How long to wait for a reply: a `wait` for its own `timeout_ms` (default 5 s, at most 120 s) plus 10 s, anything
+/// else 60 s (a large HAR takes a moment to build).
+fn deadline_for(method: &str, path: &str, body: Option<&str>) -> std::time::Duration {
+    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    // Only the two wait routes (`POST /v1/sessions/NAME/wait` and `.../flows/wait`), not a session or rule that
+    // happens to be named "wait".
+    let segments: Vec<&str> = route.trim_start_matches('/').split('/').collect();
+    let is_wait = method == "POST" && matches!(segments.as_slice(), ["v1", "sessions", _, "wait"] | ["v1", "sessions", _, "flows", "wait"]);
+    if is_wait {
+        let in_query = query.split('&').find_map(|kv| kv.strip_prefix("timeout_ms=")?.parse::<u64>().ok());
+        let in_body = body.and_then(|b| serde_json::from_str::<Value>(b).ok()).and_then(|v| v.get("timeout_ms")?.as_u64());
+        let ms = in_query.or(in_body).unwrap_or(5_000).min(120_000);
+        std::time::Duration::from_millis(ms + 10_000)
+    } else {
+        std::time::Duration::from_secs(60)
+    }
+}
+
 /// Status and JSON body (or the raw text as a JSON string) of a raw HTTP/1.1 response.
 fn parse_response(raw: &[u8]) -> Result<(u16, Value)> {
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| anyhow!("malformed response"))?;
     let head = std::str::from_utf8(&raw[..split])?;
     let status: u16 = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).ok_or_else(|| anyhow!("no status"))?;
     let mut payload = raw[split + 4..].to_vec();
-    if head.lines().any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked")) {
+    let header = |name: &str| head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_ascii_lowercase()));
+    if header("transfer-encoding").is_some_and(|v| v.contains("chunked")) {
         payload = dechunk(&payload)?;
+    } else if let Some(len) = header("content-length") {
+        let len: usize = len.parse().map_err(|_| anyhow!("the daemon's reply has a bad Content-Length"))?;
+        if payload.len() != len {
+            bail!("the daemon's reply was cut off ({} of {len} bytes)", payload.len());
+        }
     }
     let value = serde_json::from_slice(&payload).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&payload).into()));
     Ok((status, value))
@@ -87,10 +130,15 @@ fn dechunk(mut data: &[u8]) -> Result<Vec<u8>> {
         let size = usize::from_str_radix(std::str::from_utf8(&data[..line_end])?.split(';').next().unwrap_or("0").trim(), 16)?;
         data = &data[line_end + 2..];
         if size == 0 {
-            return Ok(out);
+            // The last chunk, then the blank line that ends the message (no trailers are sent): anything else is cut off.
+            return if data.starts_with(b"\r\n") { Ok(out) } else { Err(anyhow!("the daemon's reply was cut off (no end of message)")) };
         }
         out.extend_from_slice(data.get(..size).ok_or_else(|| anyhow!("short chunk"))?);
-        data = data.get(size + 2..).unwrap_or_default();
+        // Each chunk ends with CRLF: anything else is not this framing.
+        if data.get(size..size + 2) != Some(b"\r\n") {
+            bail!("bad chunk end");
+        }
+        data = &data[size + 2..];
     }
 }
 
@@ -105,26 +153,250 @@ pub fn read_document(path: &Path) -> Result<String> {
     Ok(doc.to_string())
 }
 
-fn inline_body_files(v: &mut serde_json::Value, base: &Path) -> Result<()> {
-    match v {
-        serde_json::Value::Object(map) => {
-            if let Some(serde_json::Value::String(rel)) = map.remove("body_file") {
-                if rel.starts_with('/') || rel.split('/').any(|s| s == "..") {
-                    return Err(anyhow!("body_file must stay inside the rules folder: {rel}"));
-                }
-                let bytes = std::fs::read(base.join(&rel)).with_context(|| format!("read fixture {rel}"))?;
-                match serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    Ok(json) => map.insert("body".into(), json),
-                    Err(_) => map.insert(
-                        "body_text".into(),
-                        serde_json::Value::String(String::from_utf8(bytes).map_err(|_| anyhow!("fixture {rel} is binary: serve it from the daemon's --rules folder"))?),
-                    ),
-                };
-            }
-            map.values_mut().try_for_each(|x| inline_body_files(x, base))
+/// The path of fixture `rel` under `base`, if it really is inside: no absolute path or `..`, and, followed
+/// through any symlinks, still under `base` (a link in the rules folder must not reach a file outside it).
+pub fn fixture_path(base: &Path, rel: &str) -> Result<PathBuf> {
+    // A rules file named without a folder (`app.yaml`) has an empty parent: that is the current folder.
+    let base = if base.as_os_str().is_empty() { Path::new(".") } else { base };
+    let p = Path::new(rel);
+    if p.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+        bail!("body_file must stay inside the rules folder: {rel}");
+    }
+    let (root, file) = (std::fs::canonicalize(base).with_context(|| format!("rules folder {}", base.display()))?, std::fs::canonicalize(base.join(p)).with_context(|| format!("read fixture {rel}"))?);
+    if !file.starts_with(&root) {
+        bail!("body_file must stay inside the rules folder: {rel} leads outside it");
+    }
+    Ok(file)
+}
+
+/// Inline `body_file` where the rules format has it, and nowhere else: a rule's `respond`, and each answer in its
+/// `sequence`. A `body_file` key inside a fixture body or a match is the app's data, left as it is.
+fn inline_body_files(doc: &mut serde_json::Value, base: &Path) -> Result<()> {
+    let Some(rules) = doc.get_mut("rules").and_then(serde_json::Value::as_array_mut) else { return Ok(()) };
+    for respond in rules.iter_mut().filter_map(|r| r.get_mut("respond")) {
+        inline_answer(respond, base)?;
+        if let Some(sequence) = respond.get_mut("sequence").and_then(serde_json::Value::as_array_mut) {
+            sequence.iter_mut().try_for_each(|a| inline_answer(a, base))?;
         }
-        serde_json::Value::Array(items) => items.iter_mut().try_for_each(|x| inline_body_files(x, base)),
-        _ => Ok(()),
+    }
+    Ok(())
+}
+
+fn inline_answer(answer: &mut serde_json::Value, base: &Path) -> Result<()> {
+    let Some(map) = answer.as_object_mut() else { return Ok(()) };
+    // Checked before anything is replaced, so the rules check still sees what the file said.
+    let rel = match map.get("body_file") {
+        None => return Ok(()),
+        Some(serde_json::Value::String(rel)) => rel.clone(),
+        Some(other) => bail!("body_file must be a path, got {other}"),
+    };
+    if map.contains_key("body") || map.contains_key("body_text") {
+        bail!("use one of body, body_text, body_file (body_file {rel} is given with another)");
+    }
+    map.remove("body_file");
+    let bytes = std::fs::read(fixture_path(base, &rel)?).with_context(|| format!("read fixture {rel}"))?;
+    match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(json) => map.insert("body".into(), json),
+        Err(_) => map.insert(
+            "body_text".into(),
+            serde_json::Value::String(String::from_utf8(bytes).map_err(|_| anyhow!("fixture {rel} is binary: serve it from the daemon's --rules folder"))?),
+        ),
+    };
+    Ok(())
+}
+
+/// A query string from `(key, value)` pairs, skipping unset values and percent-encoding the rest.
+pub fn query(pairs: &[(&str, Option<String>)]) -> String {
+    pairs
+        .iter()
+        .filter_map(|(k, v)| v.as_ref().map(|v| format!("{k}={}", encode(v))))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn encode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// Run evidence (a HAR) written safely: `stage` creates a private (0600) temporary file beside `path` straight away,
+/// so a bad path fails before anything irreversible happens (ending a session); `publish` writes the content there
+/// and only then moves the complete file into place. Until then a file already at `path` is untouched. With
+/// `replace` false, an existing file at `path` is refused, at stage time and again at publish (no-replace link).
+/// Something other than a file at `path` is refused at stage time. Dropping removes the temporary file.
+pub struct Staged {
+    path: PathBuf,
+    tmp: PathBuf,
+    /// Held open from stage to publish: the content goes through this handle, so it stays the private file made
+    /// here even if something removes or replaces the name meanwhile.
+    file: std::fs::File,
+    /// (device, inode) of that file: only a file still matching it is moved into place or cleaned up. None on a
+    /// drive without hard links (exFAT/FAT), whose inode numbers aren't stable either (exFAT's changes when the
+    /// file gets its first data): there the folder is trusted not to change under us, and the name alone is used.
+    id: Option<(u64, u64)>,
+    replace: bool,
+    /// Kept on purpose: the only complete copy, after the final copy failed (its path is in the error).
+    keep: bool,
+}
+
+/// Whether a hard-link error means "this drive has no hard links". Rust has no kind for ENOTSUP on macOS (it
+/// reads as Uncategorized), so the raw codes are checked too: ENOTSUP/EOPNOTSUPP, and EPERM (Linux FAT).
+fn no_hard_links(e: &std::io::Error) -> bool {
+    const NOT_SUPPORTED: &[i32] = if cfg!(target_os = "macos") { &[45, 102] } else { &[95] };
+    matches!(e.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied) || e.raw_os_error().is_some_and(|c| NOT_SUPPORTED.contains(&c))
+}
+
+fn file_id(m: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+    (m.dev(), m.ino())
+}
+
+impl Staged {
+    pub fn stage(path: &Path, replace: bool) -> std::io::Result<Staged> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        match std::fs::symlink_metadata(path) {
+            Ok(_) if !replace => return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a file is already there (choose a new name)")),
+            Ok(m) if !m.is_file() => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "something other than a file is there")),
+            _ => {}
+        }
+        let name = path.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file path"))?;
+        let tmp = path.with_file_name(format!(".{}.partial-{}", name.to_string_lossy(), std::process::id()));
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        let by_handle = file_id(&file.metadata()?);
+        // Does this drive have hard links (and so stable inodes)? A probe link says, and is removed at once.
+        let probe = tmp.with_file_name(format!("{}.probe", tmp.file_name().map_or_else(Default::default, |n| n.to_string_lossy().into_owned())));
+        let id = match std::fs::hard_link(&tmp, &probe) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&probe);
+                Some(by_handle)
+            }
+            Err(e) if no_hard_links(&e) => None,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+        Ok(Staged { path: path.to_path_buf(), tmp, file, id, replace, keep: false })
+    }
+
+    /// After the content is written and synced, any failure to put it in place keeps the complete temporary file
+    /// (it may be the only record of a run whose session has ended) and names it in the error.
+    fn kept(&mut self, e: std::io::Error) -> std::io::Error {
+        self.keep = true;
+        std::io::Error::new(e.kind(), format!("{e}; the complete file is kept at {}", self.tmp.display()))
+    }
+
+    /// Whether the temporary name still holds the file made at stage time.
+    fn still_ours(&self) -> bool {
+        std::fs::symlink_metadata(&self.tmp).is_ok_and(|m| self.id.is_none_or(|id| file_id(&m) == id))
+    }
+
+    pub fn publish(mut self, text: &str) -> std::io::Result<()> {
+        std::io::Write::write_all(&mut self.file, text.as_bytes())?;
+        self.file.sync_all()?;
+        if !self.still_ours() {
+            return Err(std::io::Error::other("the temporary file was moved or replaced; nothing was published"));
+        }
+        if self.replace {
+            if let Err(e) = std::fs::rename(&self.tmp, &self.path) {
+                return Err(self.kept(e));
+            }
+        } else {
+            // A link fails if something appeared at path meanwhile. Drives without hard links
+            // (ENOTSUP on macOS, EPERM on Linux FAT) get the same promise from create_new, at the cost of copying.
+            let linked = if self.id.is_some() { std::fs::hard_link(&self.tmp, &self.path) } else { Err(std::io::ErrorKind::Unsupported.into()) };
+            match linked {
+                Err(e) if no_hard_links(&e) => {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    let mut out = match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&self.path) {
+                        Ok(f) => f,
+                        // No final file at all (no room for it, say): the complete copy stays, and is named.
+                        Err(e) => return Err(self.kept(e)),
+                    };
+                    if let Err(e) = std::io::Write::write_all(&mut out, text.as_bytes()).and_then(|()| out.sync_all()) {
+                        // Never leave a partial file under the final name: remove the one made here (and only it).
+                        // Made here a moment ago with create_new (the folder is trusted on such a drive).
+                        let _ = std::fs::remove_file(&self.path);
+                        // The complete copy stays where it is: it may be the only record of the run.
+                        return Err(self.kept(e));
+                    }
+                }
+                Err(e) => return Err(self.kept(e)),
+                Ok(()) => {}
+            }
+            // Published: the leftover temporary name is tidied up by Drop (a failure there loses nothing).
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        // The temporary name, if it still holds the file made at stage time (unpublished, or a second link to the
+        // published file), unless it was kept on purpose. Assumes nobody else writes to that folder meanwhile:
+        // between the identity check and the removal, a swapped-in file would not be noticed.
+        if !self.keep && self.still_ours() {
+            let _ = std::fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+/// Whether the daemon says it supports `feature` (in `/v1/health`): asked before a step that can't be undone, such
+/// as ending a session with a share-safe HAR, so an older daemon is caught before anything is lost.
+pub async fn supports(c: &Client, feature: &str) -> Result<bool> {
+    let health = c.ok("GET", "/v1/health", None).await?;
+    Ok(health.get("features").and_then(Value::as_array).is_some_and(|f| f.iter().any(|x| x == feature)))
+}
+
+/// Only the fields of an end summary that are meant to be shown, down to each item and only of the type each
+/// should have (a name a string, a count a number, maps of counts): anything else in the reply (a partial HAR, say,
+/// even under a known key) is not echoed.
+pub fn summary_fields(v: &Value) -> Value {
+    let text = |x: &Value| x.as_str().map(|s| Value::String(s.to_string()));
+    let number = |x: &Value| x.as_u64().map(Value::from);
+    let counts = |x: &Value| -> Value { Value::Object(x.as_object().map_or_else(Default::default, |o| o.iter().filter_map(|(k, n)| Some((k.clone(), number(n)?))).collect())) };
+    let items = |x: Option<&Value>, f: &dyn Fn(&Value) -> Option<Value>| -> Value { Value::Array(x.and_then(Value::as_array).map_or_else(Vec::new, |a| a.iter().filter_map(f).collect())) };
+    let flows = &v["flows"];
+    serde_json::json!({
+        "ended": text(&v["ended"]),
+        "flows": {"total": number(&flows["total"]), "by_outcome": counts(&flows["by_outcome"]), "by_rule": counts(&flows["by_rule"])},
+        "rules": items(v.get("rules"), &|r| Some(serde_json::json!({"id": text(&r["id"])?, "matches": number(&r["matches"]), "hits": number(&r["hits"]), "remaining": number(&r["remaining"])}))),
+        // A result whose pass/fail is known is always shown, a failed one above all: a malformed name becomes a
+        // placeholder rather than hiding the row.
+        "expectations": items(v.get("expectations"), &|e| Some(serde_json::json!({"name": text(&e["name"]).unwrap_or_else(|| Value::String("(unnamed)".into())), "count": number(&e["count"]), "passed": e["passed"].as_bool()?}))),
+    })
+}
+
+/// A session-end reply that is really the summary of session `name`: `ended` names it, `flows.total` is a count,
+/// and `expectations` is a list of results. Anything else (a truncated or foreign body) leaves the outcome unknown
+/// and must not read as a pass.
+pub fn is_end_summary(v: &Value, name: &str) -> bool {
+    v.get("ended").and_then(Value::as_str) == Some(name)
+        && v.pointer("/flows/total").is_some_and(Value::is_u64)
+        && v.get("expectations").and_then(Value::as_array).is_some_and(|e| e.iter().all(|x| x.get("passed").is_some_and(Value::is_boolean)))
+}
+
+/// Why `v` must not be written as the HAR that was asked for: not a HAR (`log.entries` a list of objects), or, when
+/// `share` was asked for, not marked share-safe (a daemon older than this client ignores `share` and returns the full
+/// HAR, with literal paths and captured bodies).
+pub fn har_problem(v: &Value, share: bool) -> Option<&'static str> {
+    match v.pointer("/log/entries").and_then(Value::as_array) {
+        // Each entry at least as the daemon writes it: a request with a method and URL, a response with a status.
+        Some(entries)
+            if entries.iter().all(|e| {
+                e.pointer("/request/method").is_some_and(Value::is_string)
+                    && e.pointer("/request/url").is_some_and(Value::is_string)
+                    && e.pointer("/response/status").is_some_and(Value::is_number)
+            }) =>
+        {
+            (share && v.pointer("/log/_shared") != Some(&Value::Bool(true))).then_some("the daemon ignored share (is it older than this client?), so it may hold full paths and bodies")
+        }
+        _ => Some("the daemon's reply is not a HAR"),
     }
 }
 
@@ -145,12 +417,37 @@ mod tests {
         assert_eq!(doc["rules"][0]["respond"]["body"], serde_json::json!({"items": []}));
         assert_eq!(doc["rules"][1]["respond"]["sequence"][0]["body_text"], "plain");
         assert!(!doc.to_string().contains("body_file"));
+        // A body_file key that is the app's own data (inside a fixture body, or a match) is left alone.
+        std::fs::write(dir.join("data.yaml"), "version: 1\nrules:\n  - id: c\n    match: { path: /c }\n    respond: { status: 200, body: { body_file: not-a-fixture } }\n").unwrap();
+        let data: serde_json::Value = serde_json::from_str(&read_document(&dir.join("data.yaml")).unwrap()).unwrap();
+        assert_eq!(data["rules"][0]["respond"]["body"]["body_file"], "not-a-fixture");
         // The parsed document is still a valid rules document.
         crate::rules::parse(&doc.to_string()).unwrap();
 
         std::fs::write(dir.join("bad.yaml"), "version: 1\nrules:\n  - id: x\n    match: { path: /x }\n    respond: { body_file: ../secret }\n").unwrap();
         assert!(read_document(&dir.join("bad.yaml")).unwrap_err().to_string().contains("inside the rules folder"));
+        // A symlink inside the folder that points outside it is refused too.
+        let outside = std::env::temp_dir().join(format!("fp-doc-outside-{}.json", std::process::id()));
+        std::fs::write(&outside, "{\"secret\": true}").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("fixtures/escape.json")).unwrap();
+        std::fs::write(dir.join("link.yaml"), "version: 1\nrules:\n  - id: x\n    match: { path: /x }\n    respond: { status: 200, body_file: fixtures/escape.json }\n").unwrap();
+        assert!(read_document(&dir.join("link.yaml")).unwrap_err().to_string().contains("leads outside"));
+        assert!(fixture_path(&dir, "fixtures/escape.json").is_err() && fixture_path(&dir, "fixtures/bills.json").is_ok(), "the daemon's check is the same");
+        let _ = std::fs::remove_file(&outside);
+        // A body_file that isn't a path, or one given with a body, is an error, not quietly dropped or overridden.
+        std::fs::write(dir.join("num.yaml"), "version: 1\nrules:\n  - id: x\n    match: { path: /x }\n    respond: { status: 200, body_file: 42 }\n").unwrap();
+        assert!(read_document(&dir.join("num.yaml")).unwrap_err().to_string().contains("must be a path"));
+        std::fs::write(dir.join("both.yaml"), "version: 1\nrules:\n  - id: x\n    match: { path: /x }\n    respond: { status: 200, body: {a: 1}, body_file: fixtures/bills.json }\n").unwrap();
+        assert!(read_document(&dir.join("both.yaml")).unwrap_err().to_string().contains("one of body"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn no_hard_links_is_read_from_the_kind_or_the_raw_code() {
+        assert!(no_hard_links(&std::io::Error::from(std::io::ErrorKind::Unsupported)), "a kind alone");
+        let code = if cfg!(target_os = "macos") { 45 } else { 95 };
+        assert!(no_hard_links(&std::io::Error::from_raw_os_error(code)), "a raw code alone");
+        assert!(!no_hard_links(&std::io::Error::from(std::io::ErrorKind::NotFound)));
     }
 
     #[test]
@@ -162,5 +459,195 @@ mod tests {
         assert_eq!(parse_response(b"HTTP/1.1 200 OK\r\nX-Note: chunked\r\n\r\n1\r\nok").unwrap().1, serde_json::json!("1\r\nok"));
         assert!(dechunk(b"5\r\nab").is_err(), "short chunk");
         assert!(dechunk(b"zz\r\n").is_err(), "bad size");
+        assert!(dechunk(b"2\r\n{}XX0\r\n\r\n").is_err(), "a chunk not ended by CRLF");
+        assert!(parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{\"a\":1}").is_err(), "short of Content-Length");
+        assert!(parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n{}").is_err(), "a Content-Length that isn't a number");
+        assert!(parse_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n").is_err(), "the last chunk without the end of the message");
+        assert!(parse_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n").is_err(), "no last chunk");
     }
+
+    #[test]
+    fn query_skips_unset_values_and_encodes_the_rest() {
+        let q = query(&[("limit", Some("5".into())), ("host", None), ("path", Some("/v1/{id} a&b".into()))]);
+        assert_eq!(q, "limit=5&path=/v1/%7Bid%7D%20a%26b");
+        let f = crate::flows::FlowFilter::from_query(&query(&[("path", Some("/v1/{id}".into()))])).unwrap();
+        assert!(f.path.is_some(), "the flow filter decodes what the client encodes");
+    }
+
+    #[test]
+    fn staged_evidence_never_touches_an_existing_file_until_it_is_complete() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("fp-staged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("run.har");
+        std::fs::write(&path, "yesterday").unwrap();
+        // Staged but never published (the end failed): the old file is untouched and nothing is left behind.
+        drop(Staged::stage(&path, true).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "yesterday");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file left");
+        assert!(Staged::stage(&path, false).is_err(), "no-replace refuses an existing file up front");
+        assert!(Staged::stage(&dir.join("missing/run.har"), true).is_err(), "a bad folder fails at stage time");
+        std::fs::create_dir(dir.join("folder.har")).unwrap();
+        assert!(Staged::stage(&dir.join("folder.har"), true).is_err(), "a folder at the path fails at stage time, before anything ends");
+        std::fs::remove_dir(dir.join("folder.har")).unwrap();
+        // The temporary name replaced by someone else's file meanwhile: not published, and their file is not deleted.
+        let staged = Staged::stage(&path, true).unwrap();
+        let tmp = staged.tmp.clone();
+        std::fs::remove_file(&tmp).unwrap();
+        std::fs::write(&tmp, "theirs").unwrap();
+        assert!(staged.publish("mine").is_err());
+        assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "theirs", "left alone");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "yesterday", "the target untouched");
+        std::fs::remove_file(&tmp).unwrap();
+        // Published with replace: complete, owner-only, and only then in place.
+        Staged::stage(&path, true).unwrap().publish("today").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "today");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        // No-replace: a file that appears between stage and publish is not overwritten.
+        let new = dir.join("new.har");
+        let staged = Staged::stage(&new, false).unwrap();
+        let tmp = staged.tmp.clone();
+        std::fs::write(&new, "someone else").unwrap();
+        let err = staged.publish("mine").unwrap_err().to_string();
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "someone else");
+        // Ours is complete and may be the only copy (its session ended): kept beside it, and named.
+        assert!(err.contains("kept at") && err.contains(&tmp.display().to_string()), "{err}");
+        assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "mine");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "run.har, new.har and the kept copy");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Needs a folder on a drive without hard links (exFAT/FAT): FP_NOLINK_DIR, and FP_NOLINK_BYTES a size that fits
+    /// once but not twice. Run by hand: `FP_NOLINK_DIR=/Volumes/x FP_NOLINK_BYTES=... cargo test -- --ignored nolink`.
+    #[test]
+    #[ignore = "needs an exFAT/FAT folder"]
+    fn nolink_publish_writes_whole_files_and_keeps_the_only_copy_when_space_runs_out() {
+        let dir = PathBuf::from(std::env::var("FP_NOLINK_DIR").unwrap());
+        let big: usize = std::env::var("FP_NOLINK_BYTES").unwrap().parse().unwrap();
+        let small = dir.join("small.har");
+        Staged::stage(&small, false).unwrap().publish("{\"log\":{}}").unwrap();
+        assert_eq!(std::fs::read_to_string(&small).unwrap(), "{\"log\":{}}", "published by copy");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".partial-")).count(), 0, "no temporary file left");
+        std::fs::remove_file(&small).unwrap();
+        let target = dir.join("big.har");
+        let staged = Staged::stage(&target, false).unwrap();
+        let tmp = staged.tmp.clone();
+        let err = staged.publish(&"x".repeat(big)).unwrap_err().to_string();
+        assert!(err.contains("kept at"), "{err}");
+        assert!(!target.exists(), "no partial file under the final name");
+        assert_eq!(std::fs::metadata(&tmp).unwrap().len(), big as u64, "the complete copy is kept");
+        std::fs::remove_file(&tmp).unwrap();
+    }
+
+    #[test]
+    fn a_wait_gets_its_own_timeout_plus_a_margin_and_everything_else_a_minute() {
+        use std::time::Duration;
+        assert_eq!(deadline_for("POST", "/v1/sessions/s/wait", Some(r#"{"match":{},"timeout_ms":30000}"#)), Duration::from_secs(40));
+        assert_eq!(deadline_for("POST", "/v1/sessions/s/wait?since=500", Some("{}")), Duration::from_secs(15), "the default 5 s");
+        assert_eq!(deadline_for("POST", "/v1/sessions/s/wait", Some(r#"{"timeout_ms":999999}"#)), Duration::from_secs(130), "capped like the daemon caps it");
+        assert_eq!(deadline_for("GET", "/v1/sessions/s/har", None), Duration::from_secs(60));
+        assert_eq!(deadline_for("POST", "/v1/sessions/s/flows/wait?rule=r&timeout_ms=20000", None), Duration::from_secs(30), "a flow wait's timeout is in its query");
+        assert_eq!(deadline_for("DELETE", "/v1/sessions/wait", None), Duration::from_secs(60), "a session named wait is not a wait");
+        assert_eq!(deadline_for("DELETE", "/v1/sessions/s/rules/wait", None), Duration::from_secs(60), "nor a rule named wait");
+        assert_eq!(deadline_for("POST", "/v1/sessions/s/rules", Some(r#"{"timeout_ms":1000}"#)), Duration::from_secs(60), "only a wait route");
+        assert_eq!(deadline_for("GET", "/v1/sessions/s/wait", None), Duration::from_secs(60), "and only a POST to it");
+    }
+
+    #[tokio::test]
+    async fn a_large_reply_is_read_whole() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let big = format!(r#"{{"x":"{}"}}"#, "a".repeat(3 * 1024 * 1024)); // a HAR of a few MB
+        let len = big.len();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 4096];
+            let _ = sock.read(&mut req).await;
+            let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n{big}").as_bytes()).await;
+        });
+        let (status, v) = Client::new(addr, "x".into()).call("GET", "/v1/sessions/s/har", None).await.unwrap();
+        assert_eq!((status, v["x"].as_str().map(str::len)), (200, Some(3 * 1024 * 1024)));
+    }
+
+    #[tokio::test]
+    async fn a_reply_at_the_limit_is_read_and_one_byte_more_is_refused() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+        for (max_reply, ok) in [(reply.len(), true), (reply.len() - 1, false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = sock.read(&mut [0u8; 4096]).await;
+                let _ = sock.write_all(reply.as_bytes()).await;
+            });
+            let c = Client { max_reply, ..Client::new(addr, "x".into()) };
+            let r = c.call("GET", "/v1/health", None).await;
+            match ok {
+                true => assert_eq!(r.unwrap().0, 200, "exactly the limit is read"),
+                false => assert!(r.unwrap_err().to_string().contains("over 1 MB; not read"), "one byte over is refused"),
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_delete_that_gets_no_answer_says_the_session_may_have_ended() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+        });
+        let err = Client::new(addr, "x".into()).call("DELETE", "/v1/sessions/s", None).await.unwrap_err().to_string();
+        assert!(err.contains("may or may not have ended"), "{err}");
+        let err = Client::new(addr, "x".into()).call("GET", "/v1/sessions/s", None).await.unwrap_err().to_string();
+        assert!(err.contains("outcome is unknown") && !err.contains("may or may not"), "the same timeout, but only a DELETE says it: {err}");
+    }
+
+    #[tokio::test]
+    async fn a_daemon_that_never_answers_is_given_up_on() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await; // accepts, never replies
+        });
+        let c = Client::new(addr, "x".into());
+        let t = std::time::Instant::now();
+        let err = c.call("POST", "/v1/sessions/s/wait", Some(r#"{"timeout_ms":0}"#)).await.unwrap_err().to_string();
+        let took = t.elapsed();
+        assert!(err.contains("outcome is unknown") && took >= std::time::Duration::from_secs(9) && took < std::time::Duration::from_secs(12), "{err} after {took:?}: given up at the deadline, not before");
+    }
+
+    #[test]
+    fn only_a_real_summary_or_har_is_trusted() {
+        use serde_json::json;
+        let ok = json!({"ended": "s", "flows": {"total": 1}, "expectations": [{"passed": true}]});
+        assert!(is_end_summary(&ok, "s"));
+        assert!(!is_end_summary(&ok, "other"), "another session's summary");
+        for bad in [json!("{\"flows\": {"), json!({"ended": "s", "expectations": []}), json!({"ended": "s", "flows": {}, "expectations": []}), json!({"ended": "s", "flows": {"total": 1}, "expectations": [{"passed": "yes"}]}), json!({"ended": "s", "flows": {"total": 1}, "expectations": {}})] {
+            assert!(!is_end_summary(&bad, "s"), "{bad}");
+        }
+        let entry = json!({"request": {"method": "GET", "url": "https://h/x"}, "response": {"status": 200}});
+        assert_eq!(har_problem(&json!({"log": {"entries": [entry]}}), false), None);
+        assert!(har_problem(&json!({"log": {"entries": [{}]}}), false).is_some(), "an entry needs a request and a response");
+        assert!(har_problem(&json!({"log": {"entries": [{"request": {}, "response": {}}]}}), false).is_some(), "with a method, URL and status");
+        assert!(har_problem(&json!({"log": {"entries": [{"request": {"method": "GET"}, "response": {"status": 200}}]}}), false).is_some(), "each of them: no URL");
+        assert!(har_problem(&json!({"log": {"entries": [{"request": {"method": "GET", "url": "u"}, "response": {}}]}}), false).is_some(), "no status");
+        let shown = summary_fields(&json!({"ended": "s", "flows": {"total": 1, "raw": "secret"}, "expectations": [{"name": "e", "count": 1, "passed": true, "evidence": "x"}], "har": {}}));
+        assert_eq!(shown, json!({"ended": "s", "flows": {"total": 1, "by_outcome": {}, "by_rule": {}}, "rules": [], "expectations": [{"name": "e", "count": 1, "passed": true}]}), "known fields only, at every level");
+        let odd = summary_fields(&json!({"ended": "s", "flows": {"total": 1, "by_outcome": {"served": 1, "x": {"raw": "evidence"}}}, "expectations": [{"name": {"raw": "evidence"}, "passed": true}]}));
+        assert!(!odd.to_string().contains("evidence"), "values of the wrong type are dropped: {odd}");
+        let failed = summary_fields(&json!({"ended": "s", "flows": {"total": 0}, "expectations": [{"name": 7, "passed": false}]}));
+        assert_eq!(failed["expectations"], json!([{"name": "(unnamed)", "count": null, "passed": false}]), "a failed row is never hidden");
+        assert_eq!(har_problem(&json!({"log": {"_shared": true, "entries": []}}), true), None);
+        assert!(har_problem(&json!({"log": {"entries": []}}), true).is_some_and(|p| p.contains("ignored share")), "an old daemon's full HAR");
+        assert!(har_problem(&json!({"log": {"_shared": false, "entries": []}}), true).is_some());
+        for bad in [serde_json::Value::Null, json!({"log": {}}), json!({"log": {"entries": [null]}})] {
+            assert_eq!(har_problem(&bad, false), Some("the daemon's reply is not a HAR"), "{bad}");
+        }
+    }
+
 }

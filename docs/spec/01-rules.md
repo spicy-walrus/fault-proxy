@@ -1,7 +1,8 @@
 # 01 · Rules
 
 A rules file is YAML or JSON, validated by [`schema/rules.schema.json`](../../schema/rules.schema.json)
-(JSON Schema 2020-12). `fault-proxy rules lint <file>` validates it and reports overlapping or unreachable rules.
+(JSON Schema 2020-12). `fault-proxy lint <file>` validates it, fixtures included; `fault-proxy rules explain <file>
+<METHOD> <url>` says which rule would handle a request (overlap and unreachable-rule warnings are planned).
 Examples live in [`examples/`](../../examples/).
 
 ## File shape
@@ -22,6 +23,10 @@ expect: [...]                   # optional expectations, checked at session end 
   inserted **before** file rules unless `position` says otherwise, so a test step can override a scenario.
 - A rule with exhausted `limits` no longer matches; evaluation moves on to the next rule.
 - If nothing matches: safe methods are forwarded; non-safe methods hit the write block (see overview).
+- The write block comes before rules that would reach the real backend: a write to a target host skips any
+  `forward`, `throttle`, `pass`, or `fail` of kind `truncate` / `slow_body` unless an `allow_writes` entry
+  permits it (the rule is not used up). Rules that answer locally (`respond`, `block`, other `fail` kinds)
+  apply to writes as usual.
 
 ## Match
 
@@ -38,7 +43,6 @@ In YAML, quote any path that contains `{name}` (`path: "/v1/accounts/{id}/bills"
 | `query` | Map of name → exact value, or `{present: true}` / `{absent: true}` |
 | `headers` | Map of lowercase name → exact value or `{regex: ...}` |
 | `body` | List of JSON Pointer checks: `{pointer: /items/0/id, equals: ...}` or `{pointer: ..., exists: true}` |
-| `session` | Only for this session (set automatically when armed through a session) |
 
 ## Actions
 
@@ -71,8 +75,10 @@ forward:
     only_status: [200]           # only rewrite when upstream returned one of these (default: 200)
 ```
 
-If a rewrite cannot parse the body, the original is returned and the flow is marked `rewrite-skipped`, and the
-rule's `on_error: fail` option turns that into a 502 instead.
+A rewrite of `status` or `headers` only never reads the body: it streams through as it comes, however big or
+long-lived. A `merge` or `set` needs the whole body, up to 8 MB. If it can't be done (the body isn't JSON, a
+pointer is missing, the body is over 8 MB or ends with an error), the original is passed on whole (what was read
+first, then the rest) and the flow is marked `rewrite-skipped`; the rule's `on_error: fail` turns that into a 502.
 
 ### `fail` — connection-level faults
 
@@ -81,17 +87,25 @@ rule's `on_error: fail` option turns that into a 502 instead.
 | `reset` | TCP RST right after the request arrives (or after `after_bytes` of response) |
 | `close` | Clean close with no response |
 | `hang` | Accept and never answer; `for_ms` bounds it (default: until the client gives up) |
-| `truncate` | Send headers and `after_bytes` of the real or fixture body, then close |
+| `truncate` | Send headers and `after_bytes` (at most 8 MB) of the real or fixture body, then close. Reads only up to the cut, so a large or endless body is cut at once; promises the upstream's length, or one byte past the cut |
 | `slow_body` | Drip the body at `bytes_per_sec` |
 | `malformed` | Valid headers, body replaced with invalid JSON (or `body_text`) |
-| `tls_alert` | Fail the TLS handshake for this host (`alert: handshake_failure` by default) |
-| `h2_rst_stream` | HTTP/2 only: reset the stream with `error_code` (default `INTERNAL_ERROR`) |
-| `dns_fail` | WireGuard mode only: answer the host's DNS query with `SERVFAIL` or `NXDOMAIN` |
+| `tls_alert` | Close the connection (shortcut: no real TLS alert record is sent yet, so a client sees a closed connection) |
+| `h2_rst_stream` | Close the connection (shortcut: a real HTTP/2 `RST_STREAM` is not sent yet) |
+| `dns_fail` | Close the connection (shortcut: the planned WireGuard-mode `SERVFAIL`/`NXDOMAIN` answer is not built yet) |
 
 ### `throttle`
 
-`throttle: { down_kbps: 256, up_kbps: 64, latency_ms: 300, loss_pct: 0 }` — applies to matching flows.
-`loss_pct` is only honoured in WireGuard mode (packet level).
+`throttle: { latency_ms: 300, up_kbps: 64, down_kbps: 256 }`: waits `latency_ms`, holds the request for as
+long as its body takes to upload at `up_kbps`, forwards it, then streams the response body at `down_kbps` as it
+arrives (kilobits a second; each at least 1, both optional: absent or `null` leaves that direction unpaced), so a
+long-lived stream such as server-sent events still flows. HEAD and bodyless responses are not paced. A paced flow
+reads `throttled-pending` until its body ends, then `throttled`, or `throttled-incomplete` if it ended early (the
+client left, or the upstream failed mid-body), in the flow and the summary; re-read it by id to see the change.
+Its time runs to the end of the body (`receive_ms` is the part after the headers). shortcut: "complete" means
+every byte was handed to the connection, not that the client acknowledged the last one. HTTP trailers pass through. `fail: slow_body`
+drips the real body as it streams in, never buffering it. Packet loss (`loss_pct`) is refused: a proxy sees requests,
+not packets. For a share of failed requests use `fail` with `limits.probability`.
 
 ### `block`
 
@@ -130,5 +144,6 @@ Expectation results report counts and pass/fail only. Values never appear in res
 ## Identity and evidence
 
 Each rule may have an `id` (generated if absent). Every flow records the rule `id` that handled it and the
-outcome: `served`, `forwarded`, `rewritten`, `rewrite-skipped`, `failed:<kind>`, `blocked`, `passed`,
-`tunnelled`. The run summary aggregates these per rule and per session.
+outcome: `served`, `forwarded` (also for `pass`), `rewritten`, `rewrite-skipped`, `rewrite-failed`, `throttled-pending`, `throttled`, `throttled-incomplete`,
+`failed:<kind>`, `blocked`, `tunnelled`, `refused`, `upstream-error`. Flows keep the path, never the query. The
+run summary aggregates these per rule and per session.

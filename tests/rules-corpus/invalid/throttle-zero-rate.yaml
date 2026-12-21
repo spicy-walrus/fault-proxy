@@ -1,0 +1,5 @@
+# rejects: must be at least 1
+version: 1
+rules:
+  - match: { path: /x }
+    throttle: { down_kbps: 0 }

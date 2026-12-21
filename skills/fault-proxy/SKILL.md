@@ -14,32 +14,40 @@ matching request gets. Everything is scoped to a **session**: one per device or 
 1. **Check first**: `fault-proxy doctor` (MCP: `doctor`). Fix every `FAIL` before driving a device — a stale
    Wi-Fi proxy, a firewall block or a moved Mac IP all look like "the app is broken" otherwise.
 2. **One session per device** (below). Never arm faults in `default` when more than one device is attached.
-3. **Arm the smallest fault**: one rule, `limits: { times: 1 }`, matching one method and path on one host.
+3. **Arm the smallest fault**: one rule with an `id`, `limits: { times: 1 }`, matching one method and path on one
+   host. Not sure it will match? `rules_explain` (CLI `rules explain`) says which rule would handle a request.
 4. **Drive the app** to the screen that makes the call.
-5. **`wait`** for the request (CLI `wait --path`, MCP `wait_for`, npm `session.wait`) before looking at the UI —
-   it proves the fault was actually served, so a passing UI check isn't a coincidence.
-6. **Check the UI**, then the recovery: with `times: 1` the retry is forwarded, so "fails once, then recovers"
-   needs no disarm.
-7. **`verify`** expectations, read `summary` (hits per rule, outcomes), then **clean up**: `session end` (or
-   `disarm --all` / `rule_disarm_all`), and switch device tunnels or proxies back off.
+5. **Prove the fault was served** before looking at the UI: `wait_for_flow` with that rule's `rule` id and the
+   `status` it answers (CLI `wait-flow --rule ID --status 503`, npm `waitForFlow`). A plain `wait_for` only proves
+   a request arrived: it may have been forwarded after the rule ran out, or hit a different rule.
+6. **Check the UI**, then the recovery: with `times: 1` the retry is forwarded. Take a mark right before the retry
+   (`flow_mark`; CLI `mark`; npm `mark()`), then `wait_for_flow` with `after` that mark, the host, method and path,
+   `outcome: forwarded` and `status: 200`: only a request started after the mark counts (a background refresh
+   already in flight can't, however late it finishes). It proves a matching request started after the mark, not
+   that the tap sent it (a refresh starting between mark and tap would count too), so take the mark as close to the
+   tap as you can, and check the app shows its recovered state, not only that the error went away.
+7. **`verify`**, then **clean up**: `session end` (or `rule_disarm` the rule you armed), and switch device tunnels
+   or proxies back off. A `verify` with no expectations proves nothing: add one (`expect_add`) for what the test
+   claims, such as "the bills call was made twice".
 
-A fault that never shows up in `summary`'s `by_rule` did not happen: say so rather than reporting the UI result.
+A fault whose rule id never shows up in a served flow did not happen: say so rather than reporting the UI result.
 
 ## Routing a device into its own session
 
 | Device | How it reaches fault-proxy | Session |
 |---|---|---|
 | Real phone (any app, ignores proxies too) | WireGuard: `fault-proxy wg peer add NAME --endpoint <mac-ip>`, import on the phone, `serve --wireguard` | `session new S --peer NAME` |
-| Android emulator | `adb -s <serial> shell settings put global http_proxy 10.0.2.2:<port>` | `session new S --port <port>` |
+| Android emulator or USB phone | `fault-proxy device attach SERIAL --session S [--ca]` (journaled; `device detach` before ending the session) | `session new S --port 0` |
 | Browser (Playwright) | context `proxy: { server: session.proxy }` | `createSession(S, { port: 0 })` |
 | BrowserStack App Automate | one BrowserStack Local per lane: `--force-local --force-proxy --local-proxy-host 127.0.0.1 --local-proxy-port <port>`, CA via `customCertificates` | `session new S --port <port>` |
-| Machine on the LAN | its proxy set to `<mac-ip>:8899` | `session new S --source <ip>` |
+| Machine on the LAN | its proxy set to `<mac-ip>:8899`, with the daemon started as `serve --bind 0.0.0.0` (it listens on loopback otherwise) | `session new S --source <ip>` |
 | iOS Simulator | shares the Mac's network: one at a time per Mac | `default`, or a port via Proxyman External Proxy |
 
-The device must trust the fault-proxy CA (`fault-proxy ca export ca.der`; over WireGuard, `http://10.66.0.1/ca.crt`).
+The device must trust the fault-proxy CA (through the proxy: `http://fault-proxy.test/`; over WireGuard,
+`http://10.66.0.1/ca.crt`; as a file: `fault-proxy ca export ca.der`, or `--pem` for curl/Node/Python).
 **Installing a root CA on someone's device is their decision** — ask; never do it on a personal phone unprompted.
 
-## Rules (YAML or JSON; first match wins; API-armed rules go first)
+## Rules (YAML or JSON; first match wins; one rule armed alone goes first, a document's rules go after those already armed)
 
 ```yaml
 version: 1
@@ -50,14 +58,15 @@ rules:
     respond: { status: 503, body: { error: maintenance } }            # answer locally
     limits: { times: 1 }
 expect:
-  - name: bills requested once
+  - name: bills requested twice (the fault, then the retry)
     match: { path: /v2/bills }
-    count: 1
+    count: 2
 ```
 
 Actions (exactly one per rule): `respond` (status, body / body_text / body_file, `sequence` of answers),
 `forward` (`delay_ms`, `response_delay_ms`, `rewrite: { status, merge, set, headers }`), `fail` (`kind: reset |
-close | hang | truncate | slow_body | malformed | tls_alert | dns_fail`), `throttle`, `block`, `pass`. Limits:
+close | hang | truncate | slow_body | malformed`; `tls_alert`, `h2_rst_stream` and `dns_fail` close the connection
+for now), `throttle` (`latency_ms`, `up_kbps`, `down_kbps`), `block`, `pass`. Limits:
 `times`, `after`, `probability` (seeded, reproducible), `window_ms`. Always `fault-proxy lint FILE` before arming.
 
 To mock with real data, create the session with `capture_bodies` (redacted JSON copies only), drive the app once,
@@ -68,12 +77,17 @@ MCP shortcuts arm one rule and return exactly what they armed: `fault_status`, `
 
 ## Safety
 
-- **Writes to target hosts are blocked** (403 from fault-proxy) unless a rule answers them. Keep it that way on
-  shared test accounts: a fault test must not change real data. Answer a write with `respond` instead.
+- **Writes to target hosts are blocked** (403 from fault-proxy) unless a rule answers them locally or the
+  session's `allow_writes` lets them through (a `forward` or `throttle` rule doesn't open the block). Keep it that
+  way on shared test accounts: a fault test must not change real data. Answer a write with `respond` instead.
+- Arming a document into a running session doesn't change its `targets` or `allow_writes`: read the `warnings`
+  it returns, and create the session with the document when you need them.
 - Keep `targets` to the hosts under test. Never add identity providers, payment or third-party hosts to make a
   test pass.
 - The control secret (`~/.config/fault-proxy/control-secret`) and the CA key are credentials: never print, commit
-  or pass them on a command line others can see. Flows never hold bodies or header values; keep it that way.
+  or pass them on a command line others can see (Maestro: `export MAESTRO_FAULT_PROXY_SECRET`, not `-e`). Flows
+  never hold bodies or header values; keep it that way. A HAR to share: `har_export` with `share: true`, and look
+  at it first (names and hosts remain).
 - Two parallel lanes must never sign in as the same test account.
 
 ## When nothing arrives

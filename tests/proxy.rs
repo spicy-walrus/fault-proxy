@@ -59,9 +59,73 @@ async fn upstream(scope: &rama::graceful::Scope) -> (u16, Arc<AtomicUsize>, Vec<
                     let counter = counter.clone();
                     async move {
                         counter.fetch_add(1, Ordering::SeqCst);
+                        if req.uri().request_target() == "/huge" {
+                            // About 9 MB of JSON: over the 8 MB a body rewrite reads.
+                            let chunks = std::iter::once(rama::bytes::Bytes::from_static(b"{\"blob\": \""))
+                                .chain(std::iter::repeat_n(rama::bytes::Bytes::from(vec![b'x'; 1024 * 1024]), 9))
+                                .chain(std::iter::once(rama::bytes::Bytes::from_static(b"\"}")))
+                                .map(Ok::<_, Infallible>);
+                            return Ok::<_, Infallible>(Response::new(Body::from_stream(futures_util::stream::iter(chunks))));
+                        }
+                        if req.uri().request_target() == "/big" {
+                            // About 300 KB of JSON in chunks, with no Content-Length: over the capture cap.
+                            let chunks = std::iter::once(rama::bytes::Bytes::from_static(b"{\"blob\": \""))
+                                .chain(std::iter::repeat_n(rama::bytes::Bytes::from(vec![b'x'; 30 * 1024]), 10))
+                                .chain(std::iter::once(rama::bytes::Bytes::from_static(b"\"}")))
+                                .map(Ok::<_, Infallible>);
+                            return Ok::<_, Infallible>(Response::new(Body::from_stream(futures_util::stream::iter(chunks))));
+                        }
+                        if req.uri().request_target() == "/broken" {
+                            // The first frame, then the upstream fails mid-body.
+                            let frames = futures_util::stream::unfold(0u8, |n| async move {
+                                match n {
+                                    0 => Some((Ok(rama::bytes::Bytes::from_static(b"first-frame\n")), 1)),
+                                    1 => {
+                                        tokio::time::sleep(Duration::from_millis(150)).await;
+                                        Some((Err(std::io::Error::other("upstream died")), 2))
+                                    }
+                                    _ => None,
+                                }
+                            });
+                            return Ok::<_, Infallible>(Response::new(Body::from_stream(frames)));
+                        }
+                        if req.uri().request_target() == "/json-stream" {
+                            // Valid JSON split over two frames, the second 600 ms later: room to reset in between.
+                            let frames = futures_util::stream::unfold(0u8, |n| async move {
+                                match n {
+                                    0 => Some((Ok::<_, Infallible>(rama::bytes::Bytes::from_static(b"{\"part\": ")), 1)),
+                                    1 => {
+                                        tokio::time::sleep(Duration::from_millis(600)).await;
+                                        Some((Ok(rama::bytes::Bytes::from_static(b"\"two\"}")), 2))
+                                    }
+                                    _ => None,
+                                }
+                            });
+                            let mut resp = Response::new(Body::from_stream(frames));
+                            resp.headers_mut().insert("content-type", rama::http::HeaderValue::from_static("application/json"));
+                            return Ok::<_, Infallible>(resp);
+                        }
+                        if req.uri().request_target() == "/stream" {
+                            // A stream that never finishes in time: the first frame now, the second two seconds later.
+                            let frames = futures_util::stream::unfold(0u8, |n| async move {
+                                match n {
+                                    0 => Some((Ok::<_, Infallible>(rama::bytes::Bytes::from_static(b"first-frame\n")), 1)),
+                                    1 => {
+                                        tokio::time::sleep(Duration::from_secs(2)).await;
+                                        Some((Ok(rama::bytes::Bytes::from_static(b"second-frame\n")), 2))
+                                    }
+                                    _ => None,
+                                }
+                            });
+                            return Ok::<_, Infallible>(Response::new(Body::from_stream(frames)));
+                        }
                         let leaked = req.headers().contains_key("x-fault-session");
-                        let body = serde_json::json!({"path": req.uri().request_target(), "method": req.method().as_str(), "items": [1, 2, 3], "leaked": leaked});
-                        Ok::<_, Infallible>(Response::new(Body::from(body.to_string())))
+                        let conditional = req.headers().contains_key("if-none-match");
+                        let if_none_match = req.headers().get("if-none-match").and_then(|v| v.to_str().ok()).map(str::to_string);
+                        let body = serde_json::json!({"path": req.uri().request_target(), "method": req.method().as_str(), "items": [1, 2, 3], "leaked": leaked, "conditional": conditional, "if_none_match": if_none_match, "customerEmail": "someone@example.com"});
+                        let mut resp = Response::new(Body::from(body.to_string()));
+                        resp.headers_mut().insert("etag", rama::http::HeaderValue::from_static("\"v1\""));
+                        Ok::<_, Infallible>(resp)
                     }
                 });
                 let _ = TlsAcceptorLayer::new(tls).into_layer(HttpServer::auto(weak).service(echo)).serve(PrefixedIo::new(sock, Vec::new())).await;
@@ -72,12 +136,43 @@ async fn upstream(scope: &rama::graceful::Scope) -> (u16, Arc<AtomicUsize>, Vec<
 }
 
 async fn harness(yaml: &str, allow_private_tunnels: bool) -> Harness {
+    harness_via(yaml, allow_private_tunnels, None).await
+}
+
+async fn harness_via(yaml: &str, allow_private_tunnels: bool, upstream_proxy: Option<String>) -> Harness {
+    harness_full(yaml, allow_private_tunnels, upstream_proxy, Verify::Off).await
+}
+
+/// How fault-proxy checks the test upstream's certificate (signed by its own test CA).
+#[derive(Clone, Copy)]
+enum Verify {
+    Off,
+    /// The system roots only: the test CA is unknown, so the upstream is refused.
+    Roots,
+    /// The system roots plus the test upstream's CA as `upstream_ca` (what --upstream-ca does).
+    UpstreamCa,
+    /// An `upstream_ca` that is some other CA: still refused.
+    WrongCa,
+}
+
+async fn harness_full(yaml: &str, allow_private_tunnels: bool, upstream_proxy: Option<String>, verify: Verify) -> Harness {
     let scope = rama::graceful::Scope::new();
     let (upstream_port, upstream_hits, upstream_ca) = upstream(&scope).await;
     let ca = Arc::new(Ca::from_pem(&ca::generate_pem("fault-proxy test CA").unwrap()).unwrap());
     let proxy_ca = ca.cert_der().to_vec();
     let doc = rules::parse(yaml).unwrap();
-    let config = ProxyConfig { rules_dir: "examples".into(), allow_private_tunnels, verify_upstream: false, ..Default::default() };
+    let config = ProxyConfig {
+        rules_dir: "examples".into(),
+        allow_private_tunnels,
+        verify_upstream: !matches!(verify, Verify::Off),
+        upstream_ca: match verify {
+            Verify::UpstreamCa => Some(upstream_ca.clone()),
+            Verify::WrongCa => Some(Ca::from_pem(&ca::generate_pem("some other CA").unwrap()).unwrap().cert_der().to_vec()),
+            _ => None,
+        },
+        upstream_proxy,
+        ..Default::default()
+    };
     let shared = Arc::new(Shared::new(Sessions::new(&doc, 1, Instant::now()).unwrap(), ca, config, scope.clone_weak()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = listener.local_addr().unwrap();
@@ -100,6 +195,21 @@ async fn https_via(h: &Harness, proxy: SocketAddr, root: &[u8], request: &str) -
 
 /// Like `https_via`, to any port on localhost (a closed one plays a backend that is down).
 async fn https_to(proxy: SocketAddr, port: u16, root: &[u8], request: &str) -> Result<String, String> {
+    let mut tls = tls_via(proxy, port, root).await?;
+    tls.write_all(request.as_bytes()).await.map_err(|e| format!("write: {e}"))?;
+    let mut out = Vec::new();
+    let res = tls.read_to_end(&mut out).await;
+    let text = String::from_utf8_lossy(&out).into_owned();
+    match res {
+        Ok(_) if !text.is_empty() => Ok(text),
+        Ok(_) => Err("connection closed without a response".into()),
+        Err(e) if text.is_empty() => Err(format!("read: {e}")),
+        Err(e) => Err(format!("partial response then {e}: {text}")),
+    }
+}
+
+/// CONNECT through `proxy` to localhost:`port`, then a TLS session trusting `root`.
+async fn tls_via(proxy: SocketAddr, port: u16, root: &[u8]) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
     let mut sock = TcpStream::connect(proxy).await.unwrap();
     sock.write_all(format!("CONNECT localhost:{port} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n").as_bytes()).await.unwrap();
     let mut reply = [0u8; 39];
@@ -112,20 +222,10 @@ async fn https_to(proxy: SocketAddr, port: u16, root: &[u8], request: &str) -> R
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+    tokio_rustls::TlsConnector::from(Arc::new(config))
         .connect(ServerName::try_from("localhost").unwrap(), sock)
         .await
-        .map_err(|e| format!("handshake: {e}"))?;
-    tls.write_all(request.as_bytes()).await.map_err(|e| format!("write: {e}"))?;
-    let mut out = Vec::new();
-    let res = tls.read_to_end(&mut out).await;
-    let text = String::from_utf8_lossy(&out).into_owned();
-    match res {
-        Ok(_) if !text.is_empty() => Ok(text),
-        Ok(_) => Err("connection closed without a response".into()),
-        Err(e) if text.is_empty() => Err(format!("read: {e}")),
-        Err(e) => Err(format!("partial response then {e}: {text}")),
-    }
+        .map_err(|e| format!("handshake: {e}"))
 }
 
 fn default_summary(h: &Harness) -> fault_proxy::flows::Summary {
@@ -218,10 +318,176 @@ async fn non_targets_tunnel_unread_but_never_to_private_addresses_by_default() {
     let h = harness("version: 1\ntargets: [api.example.com]\n", true).await;
     let resp = https(&h, &h.upstream_ca, &get("/hello")).await.unwrap();
     assert!(resp.contains(r#""path":"/hello""#), "{resp}");
+    let flows = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap();
+    assert_eq!(flows["flows"][0]["port"].as_u64(), Some(h.upstream_port as u64), "a tunnel to a non-443 port records it: {flows}");
     // [3] by default, localhost resolves to loopback and the tunnel is refused.
     let h = harness("version: 1\ntargets: [api.example.com]\n", false).await;
     assert!(https(&h, &h.upstream_ca, &get("/hello")).await.is_err());
     assert_eq!(default_summary(&h).by_outcome.get("refused"), Some(&1));
+}
+
+/// A plain CONNECT-only upstream proxy (Proxyman's role): logs each request line, then relays.
+async fn connect_proxy() -> (SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = log.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut b = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && sock.read_exact(&mut b).await.is_ok() {
+                    head.push(b[0]);
+                }
+                let line = String::from_utf8_lossy(&head).lines().next().unwrap_or_default().to_string();
+                seen.lock().unwrap().push(line.clone());
+                let target = line.split(' ').nth(1).unwrap_or_default().to_string();
+                let Ok(mut up) = TcpStream::connect(target).await else { return };
+                sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut sock, &mut up).await;
+            });
+        }
+    });
+    (addr, log)
+}
+
+#[tokio::test]
+async fn an_upstream_proxy_carries_forwarded_requests_and_tunnels() {
+    let (up, log) = connect_proxy().await;
+    // A decrypted target: the faulting still happens here, the forwarded request goes on through the upstream.
+    let h = harness_via("version: 1\ntargets: [localhost]\nrules:\n  - match: { path: /down }\n    respond: { status: 503 }\n", true, Some(up.to_string())).await;
+    assert!(https(&h, &h.proxy_ca, &get("/down")).await.unwrap().starts_with("HTTP/1.1 503"), "rules still answer locally");
+    assert!(log.lock().unwrap().is_empty(), "a served response never reaches the upstream");
+    let resp = https(&h, &h.proxy_ca, &get("/hello")).await.unwrap();
+    assert!(resp.contains(r#""path":"/hello""#), "{resp}");
+    let port = h.upstream_port;
+    assert!(log.lock().unwrap().iter().any(|l| l.starts_with("CONNECT ") && l.contains(&format!(":{port} "))), "{:?}", log.lock().unwrap());
+    // A non-target host is tunnelled through the upstream too, to the address fault-proxy checked.
+    log.lock().unwrap().clear();
+    let h = harness_via("version: 1\ntargets: [api.example.com]\n", true, Some(up.to_string())).await;
+    let resp = https(&h, &h.upstream_ca, &get("/hello")).await.unwrap();
+    assert!(resp.contains(r#""path":"/hello""#), "{resp}");
+    let lines = log.lock().unwrap().clone();
+    // localhost resolves to ::1 and 127.0.0.1; each try names a checked address, never the host name.
+    assert!(!lines.is_empty() && lines.iter().all(|l| !l.contains("localhost") && l.ends_with(&format!(":{} HTTP/1.1", h.upstream_port))), "{lines:?}");
+    assert_eq!(lines.last().unwrap(), &format!("CONNECT 127.0.0.1:{} HTTP/1.1", h.upstream_port));
+    // An upstream that is down is an upstream error, never a silent direct connection.
+    let h = harness_via("version: 1\ntargets: [api.example.com]\n", true, Some("127.0.0.1:1".into())).await;
+    assert!(https(&h, &h.upstream_ca, &get("/hello")).await.is_err());
+    assert_eq!(default_summary(&h).by_outcome.get("upstream-error"), Some(&1));
+}
+
+#[tokio::test]
+async fn the_upstream_ca_is_what_lets_a_verified_forward_through_and_only_with_an_upstream_proxy() {
+    let (up, log) = connect_proxy().await;
+    // Control: verification on, system roots only. The test upstream's CA is unknown, so forwarding fails.
+    let h = harness_full(TARGET, true, Some(up.to_string()), Verify::Roots).await;
+    let refused = https(&h, &h.proxy_ca, &get("/hello")).await.unwrap();
+    assert!(refused.starts_with("HTTP/1.1 502"), "without the anchor: {refused}");
+    // The wrong anchor: an --upstream-ca that did not sign the upstream's certificate is still refused.
+    let h = harness_full(TARGET, true, Some(up.to_string()), Verify::WrongCa).await;
+    let wrong = https(&h, &h.proxy_ca, &get("/hello")).await.unwrap();
+    assert!(wrong.starts_with("HTTP/1.1 502"), "with the wrong anchor: {wrong}");
+    // The same, with --upstream-ca: forwarded through the upstream proxy and verified.
+    log.lock().unwrap().clear();
+    let h = harness_full(TARGET, true, Some(up.to_string()), Verify::UpstreamCa).await;
+    let resp = https(&h, &h.proxy_ca, &get("/hello")).await.unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200") && resp.contains(r#""path":"/hello""#), "with the anchor: {resp}");
+    assert!(!log.lock().unwrap().is_empty(), "this request went through the upstream proxy");
+    // The anchor is ignored without an upstream proxy in front.
+    let h = harness_full(TARGET, true, None, Verify::UpstreamCa).await;
+    let direct = https(&h, &h.proxy_ca, &get("/hello")).await.unwrap();
+    assert!(direct.starts_with("HTTP/1.1 502"), "no upstream proxy, no extra trust: {direct}");
+}
+
+/// An upstream proxy whose CONNECT reply head is exactly `size` bytes, ending the head.
+async fn connect_reply_of(size: usize) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut b = [0u8; 512];
+        let _ = sock.read(&mut b).await;
+        let mut reply = b"HTTP/1.1 200 OK\r\nX: ".to_vec();
+        reply.resize(size - 4, b'a');
+        reply.extend_from_slice(b"\r\n\r\n");
+        let _ = sock.write_all(&reply).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+    proxy
+}
+
+#[tokio::test]
+async fn a_connect_reply_head_of_8192_bytes_is_read_and_8193_is_refused() {
+    let at_limit = fault_proxy::upstream::dial(Some(&connect_reply_of(8192).await), "93.184.216.34:443".parse().unwrap()).await;
+    assert!(at_limit.is_ok(), "8192 bytes fits: {:?}", at_limit.err());
+    let over = fault_proxy::upstream::dial(Some(&connect_reply_of(8193).await), "93.184.216.34:443".parse().unwrap()).await.err().map(|e| format!("{e:#}"));
+    assert!(over.as_deref().is_some_and(|e| e.contains("too long")), "{over:?}");
+}
+
+#[tokio::test]
+async fn an_upstream_proxy_dripping_its_reply_is_cut_off_by_one_overall_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut b = [0u8; 512];
+        let _ = sock.read(&mut b).await;
+        // A byte every 300 ms, never ending the head: each byte is in time, the whole never is.
+        for byte in b"HTTP/1.1 200 OK\r\nX: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".iter().cycle().take(100) {
+            if sock.write_all(&[*byte]).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    });
+    let t = Instant::now();
+    let r = fault_proxy::upstream::dial(Some(&proxy), "93.184.216.34:443".parse().unwrap()).await;
+    assert!(r.is_err(), "refused");
+    let took = t.elapsed();
+    assert!(took >= Duration::from_millis(4500) && took < Duration::from_millis(7000), "one 5 s deadline for the whole head, not per byte: {took:?}");
+}
+
+#[tokio::test]
+async fn an_upstream_proxy_reply_head_over_8_kb_is_refused() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut b = [0u8; 512];
+        let _ = sock.read(&mut b).await;
+        // A status line then header bytes that never end the head: 8193 bytes in all.
+        let mut reply = b"HTTP/1.1 200 OK\r\nX: ".to_vec();
+        reply.resize(8193, b'a');
+        let _ = sock.write_all(&reply).await;
+        tokio::time::sleep(Duration::from_secs(10)).await; // held open: only the size check can end the read early
+    });
+    let refused = fault_proxy::upstream::dial(Some(&proxy), "93.184.216.34:443".parse().unwrap()).await.err().map(|e| format!("{e:#}"));
+    assert!(refused.as_deref().is_some_and(|e| e.contains("too long")), "refused for its size, not a timeout or EOF: {refused:?}");
+}
+
+#[tokio::test]
+async fn a_connect_reply_that_arrives_with_the_tunnels_first_bytes_keeps_them() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && sock.read_exact(&mut b).await.is_ok() {
+            head.push(b[0]);
+        }
+        // The reply and a server greeting in one write, binary included.
+        sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n\x00\xffGREETING").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    });
+    let mut tunnel = fault_proxy::upstream::dial(Some(&proxy), "93.184.216.34:443".parse().unwrap()).await.unwrap();
+    let mut greeting = [0u8; 10];
+    tunnel.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(&greeting, b"\x00\xffGREETING");
 }
 
 #[tokio::test]
@@ -233,6 +499,19 @@ async fn plain_http_that_is_not_connect_gets_400() {
     let mut out = String::new();
     sock.read_to_string(&mut out).await.unwrap();
     assert!(out.starts_with("HTTP/1.1 400"), "{out}");
+    // Except the CA page: a device with this proxy set browses to http://fault-proxy.test/ to install the CA.
+    let mut sock = TcpStream::connect(h.proxy).await.unwrap();
+    sock.write_all(b"GET http://fault-proxy.test/ HTTP/1.1\r\nHost: fault-proxy.test\r\n\r\n").await.unwrap();
+    let mut bytes = Vec::new();
+    sock.read_to_end(&mut bytes).await.unwrap();
+    assert!(bytes.starts_with(b"HTTP/1.1 200 OK"), "{}", String::from_utf8_lossy(&bytes));
+    let split = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    assert_eq!(&bytes[split..], &h.proxy_ca[..], "the body is exactly this proxy's CA certificate");
+    let mut sock = TcpStream::connect(h.proxy).await.unwrap();
+    sock.write_all(b"HEAD http://fault-proxy.test/ HTTP/1.1\r\nHost: fault-proxy.test\r\n\r\n").await.unwrap();
+    let mut bytes = Vec::new();
+    sock.read_to_end(&mut bytes).await.unwrap();
+    assert!(bytes.starts_with(b"HTTP/1.1 200 OK") && bytes.ends_with(b"\r\n\r\n"), "HEAD: headers only");
 }
 
 #[test]
@@ -292,6 +571,27 @@ async fn arm_over_the_api_then_see_it_in_flows_summary_and_wait() {
     let flows = h.control.ok("GET", "/v1/sessions/default/flows?limit=1", None).await.unwrap();
     assert_eq!(flows["flows"].as_array().unwrap().len(), 1);
     assert_eq!(flows["flows"][0]["outcome"], "forwarded", "newest first");
+    let served = h.control.ok("GET", "/v1/sessions/default/flows?rule=bills-down&status=503&method=get&path=%2Fv1%2F**", None).await.unwrap();
+    assert_eq!(served["flows"].as_array().unwrap().len(), 1, "{served}");
+    let first = served["flows"][0]["id"].as_u64().unwrap();
+    let ids = |v: &serde_json::Value| v["flows"].as_array().unwrap().iter().map(|f| f["id"].as_u64().unwrap()).collect::<Vec<_>>();
+    let all = ids(&h.control.ok("GET", "/v1/sessions/default/flows?limit=1000", None).await.unwrap());
+    let newer = ids(&h.control.ok("GET", &format!("/v1/sessions/default/flows?since={first}"), None).await.unwrap());
+    assert!(!newer.is_empty(), "there are flows after it");
+    assert_eq!(newer, all.iter().copied().filter(|id| *id > first).collect::<Vec<_>>(), "exactly the flows after it, newest first");
+    let (bad, _) = h.control.call("GET", "/v1/sessions/default/flows?status=abc", None).await.unwrap();
+    assert_eq!(bad, 400);
+    let har = h.control.ok("GET", "/v1/sessions/default/har", None).await.unwrap();
+    let entries = har["log"]["entries"].as_array().unwrap();
+    let statuses: Vec<_> = entries.iter().map(|e| e["response"]["status"].as_u64().unwrap()).collect();
+    assert_eq!(statuses, [503, 200], "oldest first: the served 503, then the forwarded 200");
+    assert!(entries[0]["request"]["url"].as_str().unwrap().ends_with("/v1/bills"), "{}", entries[0]["request"]["url"]);
+    assert_eq!(entries[0]["_rule"], "bills-down");
+    let one = h.control.ok("GET", &format!("/v1/sessions/default/flows/{first}"), None).await.unwrap();
+    assert_eq!(one["flow"]["id"].as_u64(), Some(first));
+    assert!(one["curl"].as_str().unwrap().starts_with("curl -g -X 'GET' 'https://localhost:"), "{one}");
+    let (missing, _) = h.control.call("GET", "/v1/sessions/default/flows/999999", None).await.unwrap();
+    assert_eq!(missing, 404);
 
     let (timeout_status, _) = h.control.call("POST", "/v1/sessions/default/wait", Some(r#"{"match":{"path":"/never"},"timeout_ms":200}"#)).await.unwrap();
     assert_eq!(timeout_status, 408);
@@ -380,7 +680,7 @@ async fn mcp_lists_annotated_tools_and_a_shortcut_arms_exactly_what_it_returns()
 
     send(serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fault_status","arguments":{"path":"/v1/bills","status":503,"times":1}}})).await;
     let armed = reply(&mut lines, 3).await["result"]["structuredContent"].clone();
-    assert_eq!(armed["armed"], serde_json::json!({"match": {"path": "/v1/bills"}, "respond": {"status": 503}, "limits": {"times": 1}}), "{armed}");
+    assert_eq!(armed["armed"], serde_json::json!({"match": {"path": "/v1/bills"}, "action": "respond", "status": 503, "limits": {"times": 1}}), "what was armed, as a summary: {armed}");
     let id = armed["id"].as_str().unwrap().to_string();
 
     assert!(https(&h, &h.proxy_ca, &get("/v1/bills")).await.unwrap().starts_with("HTTP/1.1 503"));
@@ -458,6 +758,58 @@ async fn a_session_port_separates_clients_on_the_same_address_and_closes_when_it
 }
 
 #[tokio::test]
+async fn a_no_cache_session_strips_validators_and_makes_every_answer_uncacheable() {
+    let h = harness("version: 1\n", false).await;
+    let conditional = |path: &str| format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: \"v1\"\r\nConnection: close\r\n\r\n");
+    let doc = "version: 1\ntargets: [localhost]\nrules:\n  - match: { path: /down }\n    respond: { status: 503 }\n";
+    let fresh = serde_json::json!({"name": "fresh", "client": {"port": 0}, "document": doc, "no_cache": true}).to_string();
+    let port = h.control.ok("POST", "/v1/sessions", Some(&fresh)).await.unwrap()["port"].as_u64().unwrap() as u16;
+    let via: SocketAddr = ([127, 0, 0, 1], port).into();
+    let fwd = https_via(&h, via, &h.proxy_ca, &conditional("/bills")).await.unwrap().to_ascii_lowercase();
+    assert!(fwd.contains(r#""conditional":false"#), "the validator never reaches the server: {fwd}");
+    assert!(fwd.contains("cache-control: no-store") && !fwd.contains("etag:"), "{fwd}");
+    let served = https_via(&h, via, &h.proxy_ca, &get("/down")).await.unwrap().to_ascii_lowercase();
+    assert!(served.starts_with("http/1.1 503") && served.contains("cache-control: no-store"), "a rule's answer too: {served}");
+    // And the proxy's own 502 when the server can't be reached.
+    let closed = { let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); l.local_addr().unwrap().port() };
+    let mut tls = tls_via(via, closed, &h.proxy_ca).await.unwrap();
+    tls.write_all(get("/bills").as_bytes()).await.unwrap();
+    let mut down = String::new();
+    let _ = tls.read_to_string(&mut down).await;
+    let down = down.to_ascii_lowercase();
+    assert!(down.starts_with("http/1.1 502") && down.contains("cache-control: no-store"), "an upstream error too: {down}");
+    // A write keeps its precondition even with no_cache: If-None-Match on an allowed PUT reaches the server.
+    let writes = "version: 1\ntargets: [localhost]\nallow_writes:\n  - { method: PUT, path: /put }\n";
+    let put_session = serde_json::json!({"name": "fresh-put", "client": {"port": 0}, "document": writes, "no_cache": true}).to_string();
+    let put_port = h.control.ok("POST", "/v1/sessions", Some(&put_session)).await.unwrap()["port"].as_u64().unwrap() as u16;
+    let put = "PUT /put HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: *\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+    let kept = https_via(&h, ([127, 0, 0, 1], put_port).into(), &h.proxy_ca, put).await.unwrap();
+    assert!(kept.contains(r#""if_none_match":"*""#), "the exact precondition: {kept}");
+    // Off by default (the option left out): the same request keeps its validator and the server's ETag.
+    let plain = serde_json::json!({"name": "plain", "client": {"port": 0}, "document": doc}).to_string();
+    let port = h.control.ok("POST", "/v1/sessions", Some(&plain)).await.unwrap()["port"].as_u64().unwrap() as u16;
+    let plain = https_via(&h, ([127, 0, 0, 1], port).into(), &h.proxy_ca, &conditional("/bills")).await.unwrap().to_ascii_lowercase();
+    assert!(plain.contains(r#""if_none_match":"\"v1\"""#) && plain.contains("etag:"), "the exact validator: {plain}");
+}
+
+#[tokio::test]
+async fn ending_a_session_can_return_its_har_in_the_same_step() {
+    let h = harness("version: 1\n", false).await;
+    let doc = "version: 1\ntargets: [localhost]\nrules:\n  - match: { path: /down }\n    respond: { status: 503 }\n";
+    let body = serde_json::json!({"name": "ending", "client": {"port": 0}, "document": doc});
+    let port = h.control.ok("POST", "/v1/sessions", Some(&body.to_string())).await.unwrap()["port"].as_u64().unwrap() as u16;
+    https_via(&h, ([127, 0, 0, 1], port).into(), &h.proxy_ca, &get("/down")).await.unwrap();
+    https_via(&h, ([127, 0, 0, 1], port).into(), &h.proxy_ca, &get("/up")).await.unwrap();
+    let ended = h.control.ok("DELETE", "/v1/sessions/ending?har=1", None).await.unwrap();
+    let entries = ended["har"]["log"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len() as u64, ended["flows"]["total"].as_u64().unwrap(), "the HAR holds exactly the flows the summary counts");
+    assert_eq!(entries.len(), 2);
+    let plain = serde_json::json!({"name": "plain", "client": {"port": 0}, "document": doc});
+    h.control.ok("POST", "/v1/sessions", Some(&plain.to_string())).await.unwrap();
+    assert!(h.control.ok("DELETE", "/v1/sessions/plain", None).await.unwrap().get("har").is_none(), "only when asked");
+}
+
+#[tokio::test]
 async fn captured_bodies_are_redacted_copies_and_only_when_asked() {
     let h = harness("version: 1\n", false).await;
     let doc = "version: 1\ntargets: [localhost]\nredact: [method]\n"; // the document's keys are redacted too
@@ -474,7 +826,26 @@ async fn captured_bodies_are_redacted_copies_and_only_when_asked() {
     assert_eq!(cap["body"]["items"], "[redacted]", "the stored copy is redacted: {cap}");
     assert_eq!(cap["body"]["method"], "[redacted]", "the rules document's redact list applies: {cap}");
     assert_eq!(cap["body"]["path"], "/v2/bills", "other keys stay");
-    assert_eq!(cap["redacted"], serde_json::json!(["items", "method"]));
+    assert_eq!(cap["body"]["customerEmail"], "[redacted]", "an API redact list adds to the defaults, never replaces them: {cap}");
+    // A scenario armed later adds its own keys to what the session captures from then on.
+    h.control.ok("POST", "/v1/sessions/cap/scenarios", Some("version: 1\nredact: [conditional]\n")).await.unwrap();
+    https_via(&h, ([127, 0, 0, 1], port).into(), &h.proxy_ca, &get("/v2/later")).await.unwrap();
+    let flows = h.control.ok("GET", "/v1/sessions/cap/flows?limit=1", None).await.unwrap();
+    let later = flows["flows"][0]["id"].as_u64().unwrap();
+    let cap = h.control.ok("GET", &format!("/v1/sessions/cap/flows/{later}/body"), None).await.unwrap();
+    assert_eq!(cap["body"]["conditional"], "[redacted]", "{cap}");
+    assert_eq!(cap["redacted"], serde_json::json!(["conditional", "customerEmail", "items", "method"]));
+    // The older capture, read again now, gets today's keys too: in the body endpoint, the HAR and the end's HAR.
+    let older = h.control.ok("GET", &format!("/v1/sessions/cap/flows/{id}/body"), None).await.unwrap();
+    assert_eq!(older["body"]["conditional"], "[redacted]", "{older}");
+    let in_har = |har: &serde_json::Value| -> String {
+        let e = har["log"]["entries"].as_array().unwrap().iter().find(|e| e["request"]["url"].as_str().unwrap().ends_with("/v2/bills")).unwrap().clone();
+        e["response"]["content"]["text"].as_str().unwrap().to_string()
+    };
+    let har = h.control.ok("GET", "/v1/sessions/cap/har", None).await.unwrap();
+    assert!(in_har(&har).contains(r#""conditional":"[redacted]""#), "{har}");
+    let ended = h.control.ok("DELETE", "/v1/sessions/cap?har=1", None).await.unwrap();
+    assert!(in_har(&ended["har"]).contains(r#""conditional":"[redacted]""#), "{ended}");
 
     // A session that didn't ask keeps nothing.
     let (status, _) = h.control.call("GET", &format!("/v1/sessions/default/flows/{id}/body"), None).await.unwrap();
@@ -489,6 +860,411 @@ async fn respond_can_wait_before_answering() {
     assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
     assert!(t.elapsed() >= Duration::from_millis(300), "answered after {:?}", t.elapsed());
     assert!(rules::parse("version: 1\nrules:\n  - id: x\n    match: { path: /x }\n    respond: { delay_ms: 600001 }\n").is_err(), "capped at 10 minutes");
+}
+
+#[tokio::test]
+async fn throttle_down_kbps_slows_the_whole_response_body_in_proportion_to_the_rate() {
+    // The echo body is about 140 bytes. At 1 kbps (125 bytes a second, 13-byte chunks 100 ms apart) it takes about a
+    // second; at 8 kbps (100-byte chunks) one gap. A fixed delay or a rate that is ignored fails one of the two.
+    let h = harness(&format!("{TARGET}rules:\n  - id: slow\n    match: {{ path: /slow }}\n    throttle: {{ down_kbps: 1 }}\n  - id: fast\n    match: {{ path: /fast }}\n    throttle: {{ down_kbps: 8 }}\n"), false).await;
+    let time = |path: &'static str| {
+        let h = &h;
+        async move {
+            let t = Instant::now();
+            let resp = https(h, &h.proxy_ca, &get(path)).await.unwrap();
+            assert!(resp.contains(r#""items":[1,2,3]"#) && resp.trim_end().ends_with('}'), "throttled, not cut: {resp}");
+            t.elapsed()
+        }
+    };
+    let (slow, fast) = (time("/slow").await, time("/fast").await);
+    assert!(slow >= Duration::from_millis(800), "1 kbps took {slow:?}");
+    assert!(fast < Duration::from_millis(500), "8 kbps took {fast:?}");
+    assert_eq!(default_summary(&h).by_outcome.get("throttled"), Some(&2));
+    // The flow's time covers the paced body, not just the headers.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let flows = h.control.ok("GET", "/v1/sessions/default/flows?rule=slow", None).await.unwrap();
+    assert!(flows["flows"][0]["duration_ms"].as_u64().unwrap() >= 700, "{flows}");
+}
+
+#[tokio::test]
+async fn a_throttled_stream_the_client_abandons_is_recorded_as_incomplete() {
+    let h = harness(&format!("{TARGET}rules:\n  - match: {{ path: /stream }}\n    throttle: {{ down_kbps: 64 }}\n"), false).await;
+    let mut tls = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap();
+    tls.write_all(get("/stream").as_bytes()).await.unwrap();
+    let mut buf = [0u8; 512];
+    let n = tls.read(&mut buf).await.unwrap();
+    assert!(n > 0);
+    drop(tls); // gone before the second frame
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let flows = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap();
+    assert_eq!(flows["flows"][0]["outcome"], "throttled-incomplete", "{flows}");
+}
+
+#[tokio::test]
+async fn a_write_whose_session_ends_while_it_uploads_never_reaches_the_server() {
+    let h = harness("version: 1\n", false).await;
+    let doc = "version: 1\ntargets: [localhost]\nallow_writes:\n  - { method: PUT, path: /put }\n";
+    let body = serde_json::json!({"name": "brief", "client": {"port": 0}, "document": doc});
+    let port = h.control.ok("POST", "/v1/sessions", Some(&body.to_string())).await.unwrap()["port"].as_u64().unwrap() as u16;
+    let mut tls = tls_via(([127, 0, 0, 1], port).into(), h.upstream_port, &h.proxy_ca).await.unwrap();
+    tls.write_all(b"PUT /put HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\nConnection: close\r\n\r\nhalf").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.control.ok("DELETE", "/v1/sessions/brief", None).await.unwrap();
+    // The name comes back with no targets: its rules must not judge the old request either.
+    h.control.ok("POST", "/v1/sessions", Some(&serde_json::json!({"name": "brief", "document": "version: 1\n"}).to_string())).await.unwrap();
+    tls.write_all(b"-rest").await.unwrap();
+    let mut out = String::new();
+    let _ = tls.read_to_string(&mut out).await;
+    assert!(out.starts_with("HTTP/1.1 403"), "blocked, not forwarded under no policy or another session's: {out}");
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0);
+    let health = h.control.ok("GET", "/v1/health", None).await.unwrap();
+    assert_eq!(health["orphaned_flows"], 1, "recorded nowhere, only counted: {health}");
+    assert!(h.control.ok("GET", "/v1/sessions/brief/flows", None).await.unwrap()["flows"].as_array().unwrap().is_empty(), "not in the new session");
+}
+
+#[tokio::test]
+async fn rewrites_that_cannot_read_the_body_whole_still_answer() {
+    let h = harness(
+        &format!("{TARGET}rules:\n  - match: {{ path: /stream }}\n    forward: {{ rewrite: {{ status: 203 }} }}\n  - match: {{ path: /huge }}\n    forward: {{ rewrite: {{ merge: {{ x: 1 }} }} }}\n"),
+        false,
+    )
+    .await;
+    // Status only: the stream is not read whole, so its first frame comes before the 2 s second one.
+    let t = Instant::now();
+    let mut tls = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap();
+    tls.write_all(get("/stream").as_bytes()).await.unwrap();
+    let mut buf = vec![0u8; 4096];
+    let mut got = String::new();
+    while !got.contains("first-frame") {
+        let n = tls.read(&mut buf).await.unwrap();
+        assert!(n > 0, "closed early: {got}");
+        got.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+    assert!(got.starts_with("HTTP/1.1 203"), "{got}");
+    assert!(t.elapsed() < Duration::from_millis(1500), "streamed, not read whole: {:?}", t.elapsed());
+    // A body rewrite of more than 8 MB: passed on unchanged and whole, recorded as skipped.
+    let huge = https(&h, &h.proxy_ca, &get("/huge")).await.unwrap();
+    assert!(huge.starts_with("HTTP/1.1 200") && huge.matches('x').count() == 9 * 1024 * 1024, "whole: {} bytes", huge.len());
+    let flows = h.control.ok("GET", "/v1/sessions/default/flows?path=/huge", None).await.unwrap();
+    assert_eq!(flows["flows"][0]["outcome"], "rewrite-skipped", "{flows}");
+}
+
+#[tokio::test]
+async fn a_wait_ends_when_its_session_ends_and_never_counts_a_replacement() {
+    let h = harness("version: 1\n", false).await;
+    let doc = "version: 1\ntargets: [localhost]\n";
+    let make = || serde_json::json!({"name": "w", "client": {"port": 0}, "document": doc}).to_string();
+    h.control.ok("POST", "/v1/sessions", Some(&make())).await.unwrap();
+    let waiting = {
+        let c = h.control.clone();
+        tokio::spawn(async move { c.call("POST", "/v1/sessions/w/wait", Some(r#"{"match": {"path": "/hello"}, "timeout_ms": 5000}"#)).await.unwrap() })
+    };
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    h.control.ok("DELETE", "/v1/sessions/w", None).await.unwrap();
+    // A new session of the same name, and the request the old wait was waiting for, into the new one.
+    let port = h.control.ok("POST", "/v1/sessions", Some(&make())).await.unwrap()["port"].as_u64().unwrap() as u16;
+    https_via(&h, ([127, 0, 0, 1], port).into(), &h.proxy_ca, &get("/hello")).await.unwrap();
+    let (status, body) = waiting.await.unwrap();
+    assert_eq!(status, 409, "ended with its session, not satisfied by the replacement: {body}");
+}
+
+#[tokio::test]
+async fn wait_for_flow_sees_the_served_fault_and_then_the_forwarded_retry() {
+    let h = harness(&format!("{TARGET}rules:\n  - id: once\n    match: {{ path: /hello }}\n    respond: {{ status: 503 }}\n    limits: {{ times: 1 }}\n"), false).await;
+    let waiting = {
+        let c = h.control.clone();
+        tokio::spawn(async move { c.call("POST", "/v1/sessions/default/flows/wait?rule=once&status=503&outcome=served&timeout_ms=5000", None).await.unwrap() })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    https(&h, &h.proxy_ca, &get("/hello")).await.unwrap();
+    let (status, body) = waiting.await.unwrap();
+    assert_eq!((status, body["matched"].as_u64()), (200, Some(1)), "{body}");
+    https(&h, &h.proxy_ca, &get("/hello")).await.unwrap();
+    let retry = h.control.ok("POST", "/v1/sessions/default/flows/wait?path=/hello&outcome=forwarded&status=200&timeout_ms=2000", None).await.unwrap();
+    assert_eq!(retry["matched"], 1, "the retry was forwarded: {retry}");
+    // A baseline (the newest id) right before a "retry" that never comes: the earlier success doesn't stand in.
+    let mark = h.control.ok("GET", "/v1/sessions/default/flows?limit=1", None).await.unwrap()["flows"][0]["id"].as_u64().unwrap();
+    let (no_retry, _) = h.control.call("POST", &format!("/v1/sessions/default/flows/wait?since={mark}&path=/hello&outcome=forwarded&status=200&timeout_ms=200"), None).await.unwrap();
+    assert_eq!(no_retry, 408, "nothing after the mark");
+    https(&h, &h.proxy_ca, &get("/hello")).await.unwrap();
+    let retry = h.control.ok("POST", &format!("/v1/sessions/default/flows/wait?since={mark}&path=/hello&outcome=forwarded&status=200&timeout_ms=2000"), None).await.unwrap();
+    assert_eq!(retry["flows"][0].as_u64(), Some(mark + 1), "the retry after the mark: {retry}");
+    let (late, _) = h.control.call("POST", "/v1/sessions/default/flows/wait?rule=once&count=2&timeout_ms=200", None).await.unwrap();
+    assert_eq!(late, 408, "only one 503 was served");
+    // After a reset, the earlier flows are not this run's.
+    h.control.ok("POST", "/v1/sessions/default/reset", None).await.unwrap();
+    let (fresh, _) = h.control.call("POST", "/v1/sessions/default/flows/wait?path=/hello&timeout_ms=200", None).await.unwrap();
+    assert_eq!(fresh, 408);
+    // Bad input is refused, not read as "match anything" or "pass at once".
+    for q in ["rul=once", "count=0", "count=two", "timeout_ms=-1", "rule=once&bogus"] {
+        let (status, body) = h.control.call("POST", &format!("/v1/sessions/default/flows/wait?{q}&timeout_ms=100"), None).await.unwrap();
+        assert_eq!(status, 400, "{q}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_request_in_flight_at_the_mark_is_not_the_actions_however_late_it_finishes() {
+    let h = harness(&format!("{TARGET}rules:\n  - id: slow\n    match: {{ path: /hello }}\n    forward: {{ delay_ms: 400 }}\n"), false).await;
+    // A background request starts, and is held by the rule...
+    let background = {
+        let (ca, proxy) = (h.proxy_ca.clone(), h.proxy);
+        let up = h.upstream_port;
+        tokio::spawn(async move {
+            let mut tls = tls_via(proxy, up, &ca).await.unwrap();
+            tls.write_all(get("/hello").as_bytes()).await.unwrap();
+            let mut out = String::new();
+            let _ = tls.read_to_string(&mut out).await;
+            out
+        })
+    };
+    // In flight for sure: the rule has fired, and nothing is recorded yet (it is held in the rule's delay).
+    let mut held = false;
+    for _ in 0..30 {
+        let hits = h.control.ok("GET", "/v1/sessions/default/rules", None).await.unwrap()["rules"][0]["hits"].as_u64();
+        let flows = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap()["flows"].as_array().unwrap().len();
+        if hits == Some(1) && flows == 0 {
+            held = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(held, "the request is held in flight before the mark (else this proves nothing)");
+    // ...the mark is taken while it is in flight, then it finishes (recorded after the mark, with a later id).
+    let mark = h.control.ok("POST", "/v1/sessions/default/mark", None).await.unwrap()["mark"].as_u64().unwrap();
+    let recorded = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap()["flows"].as_array().unwrap().len();
+    assert_eq!(recorded, 0, "still in flight after the mark (else this proves nothing)");
+    assert!(background.await.unwrap().starts_with("HTTP/1.1 200"));
+    let (status, _) = h.control.call("POST", &format!("/v1/sessions/default/flows/wait?after={mark}&path=/hello&status=200&timeout_ms=200"), None).await.unwrap();
+    assert_eq!(status, 408, "started before the mark: not the action's");
+    https(&h, &h.proxy_ca, &get("/hello")).await.unwrap();
+    let after = h.control.ok("POST", &format!("/v1/sessions/default/flows/wait?after={mark}&path=/hello&status=200&timeout_ms=2000"), None).await.unwrap();
+    assert_eq!(after["matched"], 1, "a request started after the mark counts: {after}");
+}
+
+#[tokio::test]
+async fn a_flow_wait_counts_only_this_run() {
+    let doc = format!("{TARGET}rules:\n  - id: r\n    match: {{ path: /hello }}\n    respond: {{ status: 503 }}\n");
+    let h = harness(&doc, false).await;
+    https(&h, &h.proxy_ca, &get("/hello")).await.unwrap();
+    // Rearmed straight away (likely within the same millisecond): the earlier flow is not the new run's.
+    h.control.ok("DELETE", "/v1/sessions/default/rules/r", None).await.unwrap();
+    h.control.ok("POST", "/v1/sessions/default/rules", Some(r#"{"id": "r", "match": {"path": "/hello"}, "respond": {"status": 503}}"#)).await.unwrap();
+    let (status, _) = h.control.call("POST", "/v1/sessions/default/flows/wait?rule=r&timeout_ms=150", None).await.unwrap();
+    assert_eq!(status, 408, "the flow before the rearm doesn't count");
+    https(&h, &h.proxy_ca, &get("/hello")).await.unwrap();
+    let ok = h.control.ok("POST", "/v1/sessions/default/flows/wait?rule=r&timeout_ms=1000", None).await.unwrap();
+    let all = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap();
+    assert_eq!(ok["flows"], serde_json::json!([all["flows"][0]["id"]]), "exactly the new flow: {ok}");
+    // A reset while a wait is pending ends it: the next run's traffic is not its answer.
+    for route in ["/v1/sessions/default/flows/wait?rule=r&count=5&timeout_ms=3000", "/v1/sessions/default/wait"] {
+        let waiting = {
+            let c = h.control.clone();
+            let route = route.to_string();
+            tokio::spawn(async move { c.call("POST", &route, Some(r#"{"match": {"path": "/nothing"}, "timeout_ms": 3000}"#)).await.unwrap() })
+        };
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        h.control.ok("POST", "/v1/sessions/default/reset", None).await.unwrap();
+        let (status, body) = waiting.await.unwrap();
+        assert_eq!(status, 409, "{route}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn every_route_refuses_a_query_key_it_does_not_read_before_doing_anything() {
+    let h = harness(TARGET, false).await;
+    h.control.ok("POST", "/v1/sessions", Some(r#"{"name": "q"}"#)).await.unwrap();
+    for (method, path) in [
+        ("GET", "/v1/sessions/q/har?shar=1"),
+        ("DELETE", "/v1/sessions/q?ha=1"),
+        ("GET", "/v1/sessions/q/flows?rul=x"),
+        ("POST", "/v1/sessions/q/flows/wait?count"),
+        ("POST", "/v1/sessions/q/flows/wait?count=2&count=3"),
+        ("GET", "/v1/sessions/q/summary?verbose=1"),
+        ("GET", "/v1/sessions/q/har?share=true"),
+        ("DELETE", "/v1/sessions/q?har=true"),
+        ("DELETE", "/v1/sessions/q?share=1"),
+    ] {
+        let (status, body) = h.control.call(method, path, if method == "POST" { Some("{}") } else { None }).await.unwrap();
+        assert_eq!(status, 400, "{method} {path}: {body}");
+    }
+    assert!(h.control.ok("GET", "/v1/sessions", None).await.unwrap().to_string().contains("\"q\""), "the misspelled DELETE ended nothing");
+}
+
+#[tokio::test]
+async fn disarming_by_arming_token_leaves_a_rule_re_armed_since() {
+    let h = harness(TARGET, false).await;
+    let rule = r#"{"id": "r", "match": {"path": "/x"}, "block": {}}"#;
+    let first = h.control.ok("POST", "/v1/sessions/default/rules", Some(rule)).await.unwrap()["arm"].as_u64().unwrap();
+    h.control.ok("DELETE", "/v1/sessions/default/rules/r", None).await.unwrap();
+    let second = h.control.ok("POST", "/v1/sessions/default/rules", Some(rule)).await.unwrap()["arm"].as_u64().unwrap();
+    assert_ne!(first, second, "a new arming, a new token");
+    let (stale, _) = h.control.call("DELETE", &format!("/v1/sessions/default/rules/r?arm={first}"), None).await.unwrap();
+    assert_eq!(stale, 404, "the first arming is gone");
+    assert_eq!(h.control.ok("GET", "/v1/sessions/default/rules", None).await.unwrap()["rules"][0]["arm"], second, "the re-armed rule stays");
+    h.control.ok("DELETE", &format!("/v1/sessions/default/rules/r?arm={second}"), None).await.unwrap();
+    // A document's rules come with their tokens, in the same order.
+    let doc = "version: 1\nrules:\n  - id: a\n    match: { path: /a }\n    block: {}\n  - id: b\n    match: { path: /b }\n    block: {}\n";
+    let armed = h.control.ok("POST", "/v1/sessions/default/scenarios", Some(doc)).await.unwrap();
+    assert_eq!(armed["armed"], serde_json::json!(["a", "b"]));
+    let b_arm = armed["arms"][1].as_u64().unwrap();
+    h.control.ok("DELETE", &format!("/v1/sessions/default/rules/b?arm={b_arm}"), None).await.unwrap();
+    let left = h.control.ok("GET", "/v1/sessions/default/rules", None).await.unwrap();
+    assert_eq!(left["rules"].as_array().unwrap().iter().map(|r| r["id"].clone()).collect::<Vec<_>>(), [serde_json::json!("a")]);
+}
+
+#[tokio::test]
+async fn a_rule_with_two_actions_is_refused_not_half_armed() {
+    let h = harness(TARGET, false).await;
+    let (status, body) = h.control.call("POST", "/v1/sessions/default/rules", Some(r#"{"match": {"path": "/x"}, "respond": {"status": 503}, "fail": {"kind": "reset"}}"#)).await.unwrap();
+    assert_eq!(status, 422, "{body}");
+    assert!(h.control.ok("GET", "/v1/sessions/default/rules", None).await.unwrap()["rules"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_rule_path_with_an_empty_id_never_reaches_the_list_or_the_session() {
+    let h = harness(&format!("{TARGET}rules:\n  - id: a\n    match: {{ path: /a }}\n    block: {{}}\n  - id: b\n    match: {{ path: /b }}\n    block: {{}}\n"), false).await;
+    for path in ["/v1/sessions/default/rules/", "/v1/sessions/default//rules", "/v1/sessions/default/"] {
+        let (status, _) = h.control.call("DELETE", path, None).await.unwrap();
+        assert_eq!(status, 404, "{path}");
+    }
+    let rules = h.control.ok("GET", "/v1/sessions/default/rules", None).await.unwrap();
+    assert_eq!(rules["rules"].as_array().unwrap().len(), 2, "both rules still armed: {rules}");
+}
+
+#[tokio::test]
+async fn truncate_cuts_a_stream_without_waiting_for_its_end() {
+    let exact = harness(&format!("{TARGET}rules:\n  - match: {{ path: /stream }}\n    fail: {{ kind: truncate, after_bytes: 12 }}\n"), false).await;
+    let t = Instant::now();
+    let cut = https(&exact, &exact.proxy_ca, &get("/stream")).await.unwrap_or_else(|e| e);
+    assert!(t.elapsed() < Duration::from_millis(1500), "exactly the cut, then a pause: cut at once, not after it: {:?}", t.elapsed());
+    assert!(cut.ends_with("\r\n\r\nfirst-frame\n"), "{cut:?}");
+    assert!(fault_proxy::rules::parse("version: 1\nrules:\n  - match: { path: /x }\n    fail: { kind: truncate, after_bytes: 8388609 }\n").is_err(), "a cut past 8 MB is refused");
+    assert!(fault_proxy::rules::parse("version: 1\nrules:\n  - match: { path: /x }\n    fail: { kind: truncate, after_bytes: 8388608 }\n").is_ok(), "8 MB exactly is fine");
+    assert_eq!(fault_proxy::rules::MAX_TRUNCATE_AFTER, 8 * 1024 * 1024);
+    let h = harness(&format!("{TARGET}rules:\n  - match: {{ path: /stream }}\n    fail: {{ kind: truncate, after_bytes: 5 }}\n"), false).await;
+    let t = Instant::now();
+    let cut = https(&h, &h.proxy_ca, &get("/stream")).await.unwrap_or_else(|e| e);
+    assert!(t.elapsed() < Duration::from_millis(1500), "answered from the first frame, not after the 2 s second one: {:?}", t.elapsed());
+    assert!(cut.contains("content-length: 6") || cut.contains("Content-Length: 6"), "promises one byte past the cut: {cut}");
+    assert!(cut.ends_with("\r\n\r\nfirst"), "sends the first 5 bytes: {cut:?}");
+}
+
+#[tokio::test]
+async fn a_write_held_by_a_rules_delay_is_not_sent_once_its_session_ends() {
+    for action in ["forward: { delay_ms: 400 }", "throttle: { latency_ms: 400 }"] {
+        let h = harness("version: 1\n", false).await;
+        let doc = format!("version: 1\ntargets: [localhost]\nallow_writes:\n  - {{ method: PUT, path: /put }}\nrules:\n  - id: slow\n    match: {{ method: PUT, path: /put }}\n    {action}\n");
+        let body = serde_json::json!({"name": "held", "client": {"port": 0}, "document": doc});
+        let port = h.control.ok("POST", "/v1/sessions", Some(&body.to_string())).await.unwrap()["port"].as_u64().unwrap() as u16;
+        let put = "PUT /put HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        let (h_ca, via) = (h.proxy_ca.clone(), SocketAddr::from(([127, 0, 0, 1], port)));
+        let sent = tokio::spawn({
+            let up = h.upstream_port;
+            async move {
+                let mut tls = tls_via(via, up, &h_ca).await.unwrap();
+                tls.write_all(put.as_bytes()).await.unwrap();
+                let mut out = String::new();
+                let _ = tls.read_to_string(&mut out).await;
+                out
+            }
+        });
+        // The rule has been used (the request is in its delay), then the session ends.
+        let mut hit = false;
+        for _ in 0..50 {
+            let rules = h.control.ok("GET", "/v1/sessions/held/rules", None).await.unwrap();
+            if rules["rules"][0]["hits"] == 1 {
+                hit = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(hit, "{action}: the rule was used before the session ended (else this proves nothing)");
+        h.control.ok("DELETE", "/v1/sessions/held", None).await.unwrap();
+        let out = sent.await.unwrap();
+        assert!(out.starts_with("HTTP/1.1 403") && out.contains("session ended"), "{action}: {out}");
+        assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0, "{action}: never reached the server");
+        assert_eq!(h.control.ok("GET", "/v1/health", None).await.unwrap()["orphaned_flows"], 1, "{action}");
+    }
+}
+
+#[tokio::test]
+async fn a_throttled_body_the_upstream_breaks_is_recorded_as_incomplete_in_the_row_and_the_summary() {
+    let h = harness(&format!("{TARGET}rules:\n  - match: {{ path: /broken }}\n    throttle: {{ down_kbps: 64 }}\n"), false).await;
+    let _ = https(&h, &h.proxy_ca, &get("/broken")).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let flows = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap();
+    assert_eq!(flows["flows"][0]["outcome"], "throttled-incomplete", "{flows}");
+    let s = default_summary(&h);
+    assert_eq!((s.by_outcome.get("throttled-incomplete"), s.by_outcome.get("throttled")), (Some(&1), None), "{s:?}");
+}
+
+#[tokio::test]
+async fn a_capture_whose_session_is_reset_mid_body_is_not_stored() {
+    let h = harness("version: 1\n", false).await;
+    let body = serde_json::json!({"name": "cap-reset", "client": {"port": 0}, "document": "version: 1\ntargets: [localhost]\n", "capture_bodies": true});
+    let port = h.control.ok("POST", "/v1/sessions", Some(&body.to_string())).await.unwrap()["port"].as_u64().unwrap() as u16;
+    let run = |reset: bool| {
+        let (ca, control, up) = (h.proxy_ca.clone(), h.control.clone(), h.upstream_port);
+        async move {
+            let mut tls = tls_via(([127, 0, 0, 1], port).into(), up, &ca).await.unwrap();
+            tls.write_all(get("/json-stream").as_bytes()).await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let mut got = String::new();
+            let t = Instant::now();
+            while !got.contains("{\"part\": ") {
+                let n = tls.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                got.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+            assert!(t.elapsed() < Duration::from_millis(500), "the first frame streams through before the body ends");
+            let id = control.ok("GET", "/v1/sessions/cap-reset/flows?limit=1", None).await.unwrap()["flows"][0]["id"].as_u64().unwrap();
+            if reset {
+                control.ok("POST", "/v1/sessions/cap-reset/reset", None).await.unwrap();
+            }
+            let mut rest = String::new();
+            let _ = tls.read_to_string(&mut rest).await;
+            assert!(rest.contains("\"two\"}"), "the client gets the whole body");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            control.call("GET", &format!("/v1/sessions/cap-reset/flows/{id}/body"), None).await.unwrap()
+        }
+    };
+    let (kept, body) = run(false).await;
+    assert_eq!(kept, 200, "without a reset the JSON body is kept (the control): {body}");
+    assert_eq!(body["body"]["part"], "two");
+    let (dropped, _) = run(true).await;
+    assert_eq!(dropped, 404, "a reset mid-body: the old run's body is not kept for the next one");
+}
+
+#[tokio::test]
+async fn a_capture_too_big_to_keep_still_streams_whole_and_stores_nothing() {
+    let h = harness("version: 1\n", false).await;
+    let body = serde_json::json!({"name": "cap-big", "client": {"port": 0}, "document": "version: 1\ntargets: [localhost]\n", "capture_bodies": true});
+    let port = h.control.ok("POST", "/v1/sessions", Some(&body.to_string())).await.unwrap()["port"].as_u64().unwrap() as u16;
+    let resp = https_via(&h, ([127, 0, 0, 1], port).into(), &h.proxy_ca, &get("/big")).await.unwrap();
+    assert!(resp.matches('x').count() == 300 * 1024 && resp.contains("\"}"), "the client gets all of it ({} bytes)", resp.len());
+    let flows = h.control.ok("GET", "/v1/sessions/cap-big/flows", None).await.unwrap();
+    let id = flows["flows"][0]["id"].as_u64().unwrap();
+    let (status, _) = h.control.call("GET", &format!("/v1/sessions/cap-big/flows/{id}/body"), None).await.unwrap();
+    assert_eq!(status, 404, "over 256 KB: not kept");
+}
+
+#[tokio::test]
+async fn throttle_paces_a_stream_as_it_arrives_instead_of_waiting_for_the_end() {
+    let h = harness(&format!("{TARGET}rules:\n  - match: {{ path: /stream }}\n    throttle: {{ down_kbps: 64 }}\n"), false).await;
+    let mut tls = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap();
+    tls.write_all(get("/stream").as_bytes()).await.unwrap();
+    let mut seen = Vec::new();
+    let first = tokio::time::timeout(Duration::from_millis(1500), async {
+        let mut buf = [0u8; 512];
+        while !String::from_utf8_lossy(&seen).contains("first-frame") {
+            let n = tls.read(&mut buf).await.unwrap();
+            assert!(n > 0, "closed before the first frame");
+            seen.extend_from_slice(&buf[..n]);
+        }
+    })
+    .await;
+    assert!(first.is_ok(), "the first frame arrives before the stream ends: {}", String::from_utf8_lossy(&seen));
+    assert!(!String::from_utf8_lossy(&seen).contains("second-frame"));
 }
 
 #[tokio::test]

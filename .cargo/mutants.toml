@@ -1,6 +1,7 @@
 # Mutation testing (cargo-mutants) scoped to the pure logic, where a missed bug means a false green:
 # rule matching and limits, sessions, redaction, and the parsers behind doctor/CLI/device.
-# proxy.rs, wireguard.rs, main.rs and mcp.rs are I/O-heavy: covered by the integration tests, not mutated here.
+# proxy.rs, wireguard.rs, main.rs and mcp.rs are I/O-heavy: covered by the integration tests, not mutated here. The
+# body streaming they use (pacing, capture copy, bounded reads) lives in body.rs, tested with paused time, and is.
 examine_globs = [
   "src/engine.rs",
   "src/rules.rs",
@@ -10,14 +11,26 @@ examine_globs = [
   "src/client.rs",
   "src/device.rs",
   "src/flows.rs",
+  "src/har.rs",
+  "src/ca_page.rs",
+  "src/nocache.rs",
+  "src/upstream.rs",
+  "src/body.rs",
 ]
 # These only shell out (adb, openssl, socketfilterfw, the routing table) or read the environment: a unit test would
 # test a fake. They were proved on real emulators and phones; their pure parts (previous_setting, attach's
 # refusals, ca_expiry, wireguard_endpoints, android_proxy) are mutated.
 exclude_re = [
-  "src/device.rs:\\d+:\\d+: .*\\b(adb|flush|undo|restore|ca_user_store_path|install_ca)\\b",
+  "src/device.rs:\\d+:\\d+: .*\\b(adb|flush|undo|restore|restore_locked|devices_dir|ca_user_store_path|install_ca|ensure_root|read_slot)\\b",
+  "src/upstream.rs:\\d+:\\d+: .*\\bdial\\b",
   "src/doctor.rs:\\d+:\\d+: .*\\b(run|android|firewall|lan_ip|run_cmd)\\b",
   "src/client.rs:\\d+:\\d+: replace config_dir ",
+  # The no-hard-link path in Staged needs a drive without hard links: the ignored test
+  # nolink_publish_writes_whole_files_and_keeps_the_only_copy_when_space_runs_out passed on exFAT and FAT32 images
+  # (21 Dec; how to run it is in its doc comment). A plain unit test can't make a drive like that.
+  "src/client.rs:\\d+:\\d+: replace (no_hard_links -> bool|match guard no_hard_links)",
   # attach's phone branch (adb reverse) runs only after a successful adb call.
   "src/device.rs:\\d+:8: delete ! in attach",
+  # After a failed CA link, attach reads the slot again over adb to decide what to keep (checked on an emulator).
+  "src/device.rs:\\d+:\\d+: (delete ! in attach_locked|replace == with != in attach_locked)",
 ]

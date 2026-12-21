@@ -83,8 +83,8 @@ pub struct Match {
     pub headers: BTreeMap<String, HeaderMatch>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub body: Vec<BodyCheck>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session: Option<String>,
+    // No `session` field: a rule applies to the session it is armed in. One that named another session was
+    // accepted and ignored before, so a document scoped "to lane A" also matched lane B; it is refused now.
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -241,8 +241,7 @@ pub struct Throttle {
     pub up_kbps: Option<u64>,
     #[serde(default)]
     pub latency_ms: u64,
-    #[serde(default)]
-    pub loss_pct: f64,
+    // No loss_pct: a proxy sees requests, not packets. deny_unknown_fields refuses it, even as null.
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -307,10 +306,26 @@ pub enum RulesError {
     Invalid(Vec<String>),
 }
 
+/// The action keys; a rule has exactly one.
+const ACTIONS: [&str; 6] = ["respond", "forward", "fail", "throttle", "block", "pass"];
+
+/// A rule (as sent, before typing) with more than one action: the typed form keeps one, so a second would be
+/// dropped without a word. `at` names it when it has no id.
+pub fn action_problem(rule: &serde_json::Value, at: &str) -> Option<String> {
+    let actions: Vec<&str> = ACTIONS.iter().copied().filter(|a| rule.get(*a).is_some()).collect();
+    let at = rule.get("id").and_then(serde_json::Value::as_str).unwrap_or(at);
+    (actions.len() > 1).then(|| format!("{at}: one action per rule, found {}", actions.join(" and ")))
+}
+
 /// Parse a rules document (YAML, which includes JSON) and check what the types can't.
 pub fn parse(text: &str) -> Result<Document, RulesError> {
     let doc: Document = serde_saphyr::from_str(text).map_err(|e| RulesError::Parse(e.to_string()))?;
-    let problems = validate(&doc);
+    let mut problems = validate(&doc);
+    // Exactly one action per rule: the typed form keeps one action, so a second would be dropped without a word.
+    let raw: serde_json::Value = serde_saphyr::from_str(text).map_err(|e| RulesError::Parse(e.to_string()))?;
+    for (i, r) in raw.get("rules").and_then(serde_json::Value::as_array).into_iter().flatten().enumerate() {
+        problems.extend(action_problem(r, &format!("rules[{i}]")));
+    }
     if problems.is_empty() { Ok(doc) } else { Err(RulesError::Invalid(problems)) }
 }
 
@@ -322,6 +337,11 @@ pub fn validate(doc: &Document) -> Vec<String> {
     }
     for (i, rule) in doc.rules.iter().enumerate() {
         let at = rule.id.clone().unwrap_or_else(|| format!("rules[{i}]"));
+        if let Some(id) = &rule.id
+            && !valid_id(id)
+        {
+            out.push(format!("rules[{i}]: id {id:?}: 1-64 letters, digits, '.', '-' and '_', starting with a letter or digit"));
+        }
         out.extend(check_match(&rule.matcher).into_iter().map(|p| format!("{at}: {p}")));
         match &rule.action {
             Action::Respond(r) => {
@@ -333,6 +353,9 @@ pub fn validate(doc: &Document) -> Vec<String> {
                 }
             }
             Action::Fail(f) => {
+                if f.kind == FailKind::Truncate && f.after_bytes.is_some_and(|n| n > MAX_TRUNCATE_AFTER) {
+                    out.push(format!("{at}: fail.after_bytes is at most {MAX_TRUNCATE_AFTER} (8 MB)"));
+                }
                 if f.kind == FailKind::Truncate && f.after_bytes.is_none() {
                     out.push(format!("{at}: fail.kind truncate needs after_bytes"));
                 }
@@ -340,7 +363,21 @@ pub fn validate(doc: &Document) -> Vec<String> {
                     out.push(format!("{at}: fail.kind slow_body needs bytes_per_sec > 0"));
                 }
             }
+            Action::Forward(fw) => {
+                // Framing belongs to the proxy: a rewritten length or encoding would no longer match the body sent.
+                for h in fw.rewrite.iter().flat_map(|rw| rw.headers.keys()) {
+                    if ["content-length", "transfer-encoding"].contains(&h.to_ascii_lowercase().as_str()) {
+                        out.push(format!("{at}: rewrite.headers can't set {h} (the proxy frames the body)"));
+                    }
+                }
+            }
             Action::Pass(false) => out.push(format!("{at}: pass must be true")),
+            Action::Throttle(t) if t.down_kbps == Some(0) || t.up_kbps == Some(0) => {
+                out.push(format!("{at}: throttle down_kbps and up_kbps must be at least 1"));
+            }
+            Action::Throttle(t) if t.down_kbps.is_none() && t.up_kbps.is_none() && t.latency_ms == 0 => {
+                out.push(format!("{at}: throttle does nothing: set latency_ms (at least 1), up_kbps or down_kbps"));
+            }
             _ => {}
         }
         if let Some(p) = rule.limits.probability
@@ -359,6 +396,52 @@ pub fn validate(doc: &Document) -> Vec<String> {
     }
     out
 }
+
+/// Whether the request history keeps only that this header was sent, never its value: the credential headers, and
+/// any whose name says it carries one (`X-API-Key`, `X-Auth-Token`, `X-Session-Id`, ...).
+pub fn secret_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["authorization", "cookie", "set-cookie", "proxy-authorization"].contains(&name.as_str())
+        || ["auth", "token", "secret", "password", "passwd", "key", "session", "signature", "credential"].iter().any(|w| name.contains(w))
+}
+
+/// A rule id: 1-64 letters, digits, `.`, `-` and `_`, starting with a letter or digit. Ids go into URLs as they are
+/// (`DELETE .../rules/ID`), where `.`, `..` or an empty id would be read as the rules list or the session itself.
+pub fn valid_id(id: &str) -> bool {
+    id.len() <= 64
+        && id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// Why `wait` can't check `m` against the request history: an exact value for a header whose value is not kept
+/// would never match, so it is refused instead of timing out. Rules and expectations match live requests.
+pub fn history_match_problem(m: &Match) -> Option<String> {
+    m.headers.iter().find_map(|(name, h)| {
+        // Only "it was sent" can be asked of a value that isn't kept: any other pattern would test the placeholder.
+        let presence = matches!(h, HeaderMatch::Regex { regex } if [".+", ".*", "^.+$", "^.*$"].contains(&regex.as_str()));
+        (secret_header(name) && !presence)
+            .then(|| format!("header {name}: its value is not kept for wait; match that it was sent with {{ regex: \".+\" }}"))
+    })
+}
+
+/// The most `fail: truncate` can send before cutting (what the proxy reads of a body at most).
+pub const MAX_TRUNCATE_AFTER: u64 = 8 * 1024 * 1024;
+
+/// Milliseconds to move `len` bytes at `kbps` kilobits a second (1 kbps = 1 bit per millisecond).
+pub fn transfer_ms(len: usize, kbps: u64) -> u64 {
+    (len as u64).saturating_mul(8).div_ceil(kbps.max(1))
+}
+
+/// Microseconds to send `len` bytes at `bytes_per_sec`, rounded up (0 bytes/s is treated as 1).
+pub fn bytes_us(len: u64, bytes_per_sec: u64) -> u64 {
+    len.saturating_mul(1_000_000).div_ceil(bytes_per_sec.max(1))
+}
+
+/// `kbps` kilobits a second as bytes a second.
+pub fn kbps_to_bytes_per_sec(kbps: u64) -> u64 {
+    kbps.saturating_mul(125) // 1000 bits / 8
+}
+
 
 fn check_match(m: &Match) -> Vec<String> {
     let mut out = Vec::new();

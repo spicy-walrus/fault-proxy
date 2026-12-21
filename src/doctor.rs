@@ -59,10 +59,13 @@ pub async fn run(dir: &Path, client: Option<&Client>, binary: &Path) -> Vec<Chec
     }
     out.extend(android(lan, &ports).await);
     out.extend(wireguard_endpoints(dir, lan));
-    let journal = crate::device::journal(dir);
-    if !journal.is_empty() {
-        let serials: Vec<&str> = journal.iter().map(|e| e.serial.as_str()).collect();
-        out.push(check("device journal", Status::Warn, format!("changes not undone on {}", serials.join(", ")), Some("fault-proxy restore (or device detach SERIAL)")));
+    match crate::device::journal(dir) {
+        Ok(journal) if !journal.is_empty() => {
+            let serials: Vec<&str> = journal.iter().map(|e| e.serial.as_str()).collect();
+            out.push(check("device journal", Status::Warn, format!("changes not undone on {}", serials.join(", ")), Some("fault-proxy restore (or device detach SERIAL)")));
+        }
+        Ok(_) => {}
+        Err(e) => out.push(check("device journal", Status::Fail, format!("{e:#}"), Some("undo its devices by hand, then move the file aside"))),
     }
     out
 }

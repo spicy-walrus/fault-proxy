@@ -3,7 +3,7 @@
 
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,13 +25,16 @@ use rama::http::layer::remove_header::{RemoveRequestHeaderLayer, RemoveResponseH
 use rama::http::server::HttpServer;
 use rama::http::{Body, HeaderName, HeaderValue, Request, Response, StatusCode, Version, header};
 use rama::service::service_fn;
+use rama::net::client::ProxyRoute;
 use rama::tls::client::{ServerVerifyMode, TlsClientConfig};
+use rama::tls::rustls::dep::rustls::pki_types::CertificateDer;
 use rama::tls::rustls::server::{RustlsServerConfigExt, TlsAcceptorLayer};
 use rama::tls::server::TlsServerConfig;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::body::{Read, REWRITE_READ_LIMIT, pace, read_up_to, tee};
 use crate::ca::Ca;
 use crate::engine::{self, Decision};
 use crate::flows::NewFlow;
@@ -52,11 +55,22 @@ pub struct ProxyConfig {
     pub verify_upstream: bool,
     /// Address session listeners (`client.port`) bind to: the same as the main proxy.
     pub bind: std::net::IpAddr,
+    /// Send forwarded requests and tunnels through this HTTP proxy (`host:port`), e.g. Proxyman.
+    pub upstream_proxy: Option<String>,
+    /// An extra CA (DER) to trust for upstream TLS: the upstream proxy's own CA when it decrypts too.
+    pub upstream_ca: Option<Vec<u8>>,
 }
 
 impl Default for ProxyConfig {
     fn default() -> Self {
-        Self { rules_dir: PathBuf::from("."), allow_private_tunnels: false, verify_upstream: true, bind: std::net::Ipv4Addr::LOCALHOST.into() }
+        Self {
+            rules_dir: PathBuf::from("."),
+            allow_private_tunnels: false,
+            verify_upstream: true,
+            bind: std::net::Ipv4Addr::LOCALHOST.into(),
+            upstream_proxy: None,
+            upstream_ca: None,
+        }
     }
 }
 
@@ -73,12 +87,27 @@ impl Shared {
         Self { sessions: Mutex::new(sessions), ca, config, scope }
     }
 
-    pub fn record(&self, session: &str, flow: NewFlow, started: Instant) -> Option<u64> {
-        self.sessions.lock().ok().map(|mut s| s.record(session, flow, started))
+    /// Record a flow in the session instance it arrived under (None if that instance has gone).
+    pub fn record(&self, instance: u64, flow: NewFlow, started: Instant) -> Option<u64> {
+        self.sessions.lock().ok().and_then(|mut s| s.record(instance, flow, started))
     }
 
-    pub fn pick(&self, client: &Client, header: Option<&str>) -> String {
-        self.sessions.lock().map(|s| s.pick(client, header)).unwrap_or_else(|_| crate::sessions::DEFAULT.into())
+    /// Whether session `instance` ended (or was replaced) since a request was decided under it: a write held back by
+    /// a rule's delay must not reach the backend after its policy is gone. Counted as orphaned when it has.
+    pub fn ended_since(&self, instance: u64) -> bool {
+        // A poisoned lock can't prove the session is still there: fail closed (the write is not sent).
+        self.sessions.lock().map_or(true, |mut s| {
+            let gone = s.by_instance_mut(instance).is_none();
+            if gone {
+                s.orphaned += 1;
+            }
+            gone
+        })
+    }
+
+    /// The session instance a client's request belongs to, fixed when it arrives (0 = default).
+    pub fn pick(&self, client: &Client, header: Option<&str>) -> u64 {
+        self.sessions.lock().map(|s| s.pick_instance(client, header)).unwrap_or(0)
     }
 
     /// Decrypt this host? Yes if any session targets it.
@@ -128,6 +157,10 @@ async fn handle_connection(mut sock: TcpStream, client: Client, shared: Arc<Shar
         }
     }
     let Some((host, port, used)) = parse_connect(&head) else {
+        if crate::ca_page::wants_ca(&head) {
+            sock.write_all(&crate::ca_page::response(shared.ca.cert_der(), crate::ca_page::is_head(&head))).await?;
+            return Ok(());
+        }
         sock.write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\ncontent-length: 39\r\nconnection: close\r\n\r\nfault-proxy accepts only CONNECT here\r\n").await?;
         return Ok(());
     };
@@ -166,24 +199,24 @@ async fn tunnel(mut sock: TcpStream, leftover: Vec<u8>, host: &str, port: u16, s
     // Resolve once and connect to a checked address, so a rebinding DNS answer can't sneak a private target in.
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await.map(Iterator::collect).unwrap_or_default();
     let allowed: Vec<SocketAddr> = addrs.into_iter().filter(|a| shared.config.allow_private_tunnels || is_public(a.ip())).collect();
-    let flow = |outcome: &str| NewFlow { host: host.to_string(), outcome: outcome.into(), ..Default::default() };
+    let flow = |outcome: &str| NewFlow { host: host.to_string(), port: (port != 443).then_some(port), outcome: outcome.into(), ..Default::default() };
     if allowed.is_empty() {
-        shared.record(&session, flow("refused"), started);
+        shared.record(session, flow("refused"), started);
         return Ok(()); // dropping the socket closes the tunnel
     }
     let mut upstream = None;
     for addr in &allowed {
-        if let Ok(Ok(s)) = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await {
+        if let Ok(s) = crate::upstream::dial(shared.config.upstream_proxy.as_deref(), *addr).await {
             upstream = Some(s);
             break;
         }
     }
     let Some(mut upstream) = upstream else {
-        shared.record(&session, flow("upstream-error"), started);
+        shared.record(session, flow("upstream-error"), started);
         return Ok(());
     };
     upstream.write_all(&leftover).await?;
-    shared.record(&session, flow("tunnelled"), started);
+    shared.record(session, flow("tunnelled"), started);
     let _ = tokio::io::copy_bidirectional(&mut sock, &mut upstream).await;
     Ok(())
 }
@@ -247,20 +280,34 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     let session = shared.pick(&client, header.as_deref());
     let bytes = Body::with_limit(body, MAX_BODY).collect().await.map_err(|e| anyhow!("read request body: {e}"))?.to_bytes();
     let json: Option<Value> = serde_json::from_slice(&bytes).ok();
+    let write = engine::is_write(&method);
+    // Refused when a delayed write's session ended before it went out (recorded nowhere: the session is gone).
+    let ended_reply = || json_response(StatusCode::FORBIDDEN, r#"{"error":"blocked-by-fault-proxy","reason":"the session ended before this write was sent"}"#);
 
-    let decision = {
+    let (decision, no_cache) = {
         let mut sessions = shared.sessions.lock().map_err(|_| anyhow!("sessions lock poisoned"))?;
-        match sessions.get_mut(&session) {
+        match sessions.by_instance_mut(session) {
             // Decrypted because another session targets this host: this session forwards it untouched.
-            Some(s) if s.engine.is_target(&host) => s.engine.decide(
-                &engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: json.as_ref() },
-                started,
+            Some(s) if s.engine.is_target(&host) => (
+                s.engine.decide(
+                    &engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: json.as_ref(), body_len: bytes.len() },
+                    started,
+                ),
+                s.no_cache,
             ),
-            _ => Decision::Forward,
+            Some(_) => (Decision::Forward, false),
+            // The session ended (or was replaced) while this request was arriving: never send a write on without the
+            // policy it came in under, and never judge it by another session's rules.
+            None if write => (Decision::Blocked, false),
+            None => (Decision::Forward, false),
         }
     };
+    if no_cache {
+        crate::nocache::request(&method, &mut parts.headers);
+    }
     let flow = |status: Option<u16>, outcome: &str, rule: Option<&str>| NewFlow {
         host: host.clone(),
+        port: (port != 443).then_some(port),
         method: Some(method.clone()),
         path: Some(path.clone()),
         status,
@@ -269,7 +316,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     };
     // The backend couldn't be reached: a 502 and an `upstream-error` flow, whether or not a rule matched.
     let upstream_error = |e: BoxError, rule: Option<&str>| -> Result<Response, BoxError> {
-        shared.record(&session, flow(Some(502), "upstream-error", rule), started);
+        shared.record(session, flow(Some(502), "upstream-error", rule), started);
         eprintln!("upstream {method} {host}: {e}"); // never the path: it can carry account ids
         Ok(json_response(StatusCode::BAD_GATEWAY, UPSTREAM_ERROR))
     };
@@ -280,9 +327,10 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         Ok(r)
     };
 
+    let result: Result<Response, BoxError> = async {
     match decision {
         Decision::Blocked => {
-            shared.record(&session, flow(Some(403), "blocked", None), started);
+            shared.record(session, flow(Some(403), "blocked", None), started);
             Ok(json_response(StatusCode::FORBIDDEN, r#"{"error":"blocked-by-fault-proxy","reason":"writes to target hosts are blocked unless a rule allows them"}"#))
         }
         Decision::Forward | Decision::Rule { action: Action::Pass(_), .. } => {
@@ -291,24 +339,35 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             match resp {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
-                    let capture = shared.sessions.lock().ok().and_then(|s| s.get(&session).and_then(|s| s.capture.clone()));
-                    let Some(capture) = capture.filter(|_| crate::capture::worth_buffering(resp.headers())) else {
-                        shared.record(&session, flow(Some(status), "forwarded", rule.as_deref()), started);
+                    let capture = shared.sessions.lock().ok().and_then(|mut s| s.by_instance_mut(session).and_then(|s| s.capture.clone()));
+                    if capture.is_none() || !crate::capture::worth_buffering(resp.headers()) {
+                        shared.record(session, flow(Some(status), "forwarded", rule.as_deref()), started);
                         return Ok(resp);
-                    };
-                    // Capture on: buffer the body (sent on unchanged) and keep a redacted copy of JSON bodies.
-                    let (parts, body) = resp.into_parts();
-                    let bytes = body.collect().await.map_err(|e| anyhow!("read upstream body: {e}"))?.to_bytes();
-                    let id = shared.record(&session, flow(Some(status), "forwarded", rule.as_deref()), started);
-                    if let Some(id) = id
-                        && bytes.len() <= crate::capture::MAX_BODY_BYTES
-                        && let Some((json, redacted)) = crate::capture::redact_json(&bytes, &capture.redact)
-                        && let Ok(mut s) = shared.sessions.lock()
-                        && let Some(s) = s.get_mut(&session)
-                    {
-                        s.captures.push(crate::capture::Captured { flow: id, host: host.clone(), method: method.clone(), path: path.clone(), status, body: json, redacted });
                     }
-                    Ok(Response::from_parts(parts, Body::from(bytes)))
+                    // Capture on: the body streams on unchanged while a copy of at most MAX_BODY_BYTES is kept; a
+                    // complete JSON copy is redacted (with the keys current then) and stored in this flow's instance.
+                    let (parts, body) = resp.into_parts();
+                    let Some(id) = shared.record(session, flow(Some(status), "forwarded", rule.as_deref()), started) else {
+                        return Ok(Response::from_parts(parts, body));
+                    };
+                    let (shared, host, method, path) = (shared.clone(), host.clone(), method.clone(), path.clone());
+                    let store = move |bytes: Bytes| {
+                        // Keys read under the lock, redaction done outside it (every proxied request needs that lock).
+                        let keys = shared.sessions.lock().ok().and_then(|mut s| s.by_instance_mut(session)?.capture.as_ref().map(|c| c.redact.clone()));
+                        let Some(keys) = keys else { return };
+                        let Some(first) = crate::capture::redact_json(&bytes, &keys) else { return };
+                        if let Ok(mut s) = shared.sessions.lock()
+                            && let Some(s) = s.by_instance_mut(session)
+                            && s.flows.get(id).is_some()
+                        {
+                            // Keys added while this ran (a scenario armed): redact again with them, rarely, under the lock.
+                            let current = s.capture.as_ref().map(|c| c.redact.clone()).unwrap_or_default();
+                            let (json, redacted) = if current == keys { Some(first) } else { crate::capture::redact_json(&bytes, &current) }.unwrap_or_default();
+                            s.captures.push(crate::capture::Captured { flow: id, host, method, path, status, body: json, redacted });
+                        }
+                    };
+                    let expected = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse().ok());
+                    Ok(Response::from_parts(parts, tee(body, crate::capture::MAX_BODY_BYTES, expected, store)))
                 }
                 Err(e) => upstream_error(e, rule.as_deref()),
             }
@@ -320,33 +379,62 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                     tokio::time::sleep(Duration::from_millis(ms)).await;
                 }
                 let resp = respond(&answer, &shared.config.rules_dir)?;
-                shared.record(&session, flow(Some(resp.status().as_u16()), "served", Some(&rule_id)), started);
+                shared.record(session, flow(Some(resp.status().as_u16()), "served", Some(&rule_id)), started);
                 Ok(resp)
             }
             Action::Block(b) => {
                 let status = StatusCode::from_u16(b.status.unwrap_or(403)).unwrap_or(StatusCode::FORBIDDEN);
-                shared.record(&session, flow(Some(status.as_u16()), "blocked", Some(&rule_id)), started);
+                shared.record(session, flow(Some(status.as_u16()), "blocked", Some(&rule_id)), started);
                 Ok(json_response(status, r#"{"error":"blocked-by-fault-proxy"}"#))
             }
             Action::Throttle(t) => {
-                // Explicit mode honours latency; bandwidth and loss shaping arrive with WireGuard mode.
-                tokio::time::sleep(Duration::from_millis(t.latency_ms)).await;
+                // Latency first, then the upload at up_kbps; the response body comes down at down_kbps.
+                // Packet loss needs packets: a rule with loss_pct fails to deserialize (unknown field), so none gets here.
+                let upload_ms = t.up_kbps.map_or(0, |kbps| crate::rules::transfer_ms(bytes.len(), kbps));
+                tokio::time::sleep(Duration::from_millis(t.latency_ms.saturating_add(upload_ms))).await;
+                if write && shared.ended_since(session) {
+                    return Ok(ended_reply());
+                }
                 let resp = match forward(upstream_req()?, &shared).await {
                     Ok(r) => r,
                     Err(e) => return upstream_error(e, Some(&rule_id)),
                 };
-                shared.record(&session, flow(Some(resp.status().as_u16()), "throttled", Some(&rule_id)), started);
-                Ok(resp)
+                let bodyless = method == "HEAD" || matches!(resp.status().as_u16(), 100..=199 | 204 | 304);
+                let instance = session;
+                let paced = t.down_kbps.is_some() && !bodyless;
+                // A paced body is `throttled-pending` until it ends: `throttled` when complete, else `throttled-incomplete`.
+                let outcome = if paced { "throttled-pending" } else { "throttled" };
+                let recorded = shared.record(session, flow(Some(resp.status().as_u16()), outcome, Some(&rule_id)), started);
+                match (t.down_kbps, recorded) {
+                    (Some(kbps), Some(id)) if paced => {
+                        // Paced as it streams (a never-ending stream still flows); the flow's time ends with the body,
+                        // and a transfer that did not complete says so.
+                        let (parts, body) = resp.into_parts();
+                        let expected = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse().ok());
+                        let shared = shared.clone();
+                        let done = move |complete: bool| {
+                            if let Ok(mut s) = shared.sessions.lock() {
+                                s.finish(instance, id, started, "throttled-pending", if complete { "throttled" } else { "throttled-incomplete" });
+                            }
+                        };
+                        let rate = crate::rules::kbps_to_bytes_per_sec(kbps);
+                        Ok(Response::from_parts(parts, pace(body, rate, Duration::ZERO, expected, done)))
+                    }
+                    _ => Ok(resp),
+                }
             }
             Action::Forward(fw) => {
                 tokio::time::sleep(Duration::from_millis(fw.delay_ms)).await;
+                if write && shared.ended_since(session) {
+                    return Ok(ended_reply());
+                }
                 let resp = match forward(upstream_req()?, &shared).await {
                     Ok(r) => r,
                     Err(e) => return upstream_error(e, Some(&rule_id)),
                 };
                 tokio::time::sleep(Duration::from_millis(fw.response_delay_ms)).await;
                 let (resp, outcome) = rewrite_response(resp, &fw).await?;
-                shared.record(&session, flow(Some(resp.status().as_u16()), outcome, Some(&rule_id)), started);
+                shared.record(session, flow(Some(resp.status().as_u16()), outcome, Some(&rule_id)), started);
                 Ok(resp)
             }
             Action::Fail(f) => {
@@ -362,12 +450,21 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 };
                 let result = fail(&f, real).await;
                 let status = result.as_ref().ok().map(|r| r.status().as_u16());
-                shared.record(&session, flow(status, &outcome, Some(&rule_id)), started);
+                shared.record(session, flow(status, &outcome, Some(&rule_id)), started);
                 result
             }
             Action::Pass(_) => unreachable!("handled above"),
         },
     }
+    }
+    .await;
+    // Rule answers too: a cached fault would hide the next request from the rules.
+    result.map(|mut resp| {
+        if no_cache {
+            crate::nocache::response(resp.headers_mut());
+        }
+        resp
+    })
 }
 
 fn fail_name(kind: FailKind) -> &'static str {
@@ -391,12 +488,8 @@ pub fn respond(answer: &Answer, rules_dir: &Path) -> Result<Response, BoxError> 
     } else if let Some(t) = &answer.body_text {
         (Bytes::from(t.clone()), "text/plain; charset=utf-8")
     } else if let Some(f) = &answer.body_file {
-        let rel = Path::new(f);
-        if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
-            return Err(anyhow!("body_file must stay inside the rules folder: {f}").into());
-        }
         let kind = if f.ends_with(".json") { "application/json" } else { "application/octet-stream" };
-        (Bytes::from(std::fs::read(rules_dir.join(rel)).with_context(|| format!("read fixture {f}"))?), kind)
+        (Bytes::from(std::fs::read(crate::client::fixture_path(rules_dir, f)?).with_context(|| format!("read fixture {f}"))?), kind)
     } else {
         (Bytes::new(), "application/json")
     };
@@ -410,12 +503,21 @@ pub fn respond(answer: &Answer, rules_dir: &Path) -> Result<Response, BoxError> 
 }
 
 async fn forward(req: Request, shared: &Shared) -> Result<Response, BoxError> {
-    let verify = if shared.config.verify_upstream { TlsClientConfig::default_http() } else { TlsClientConfig::default_http().with_server_verify(ServerVerifyMode::Disable) };
+    // The upstream's CA is trusted only while an upstream proxy is in front of every forwarded connection.
+    let upstream_ca = shared.config.upstream_ca.as_ref().filter(|_| shared.config.upstream_proxy.is_some());
+    let verify = match (upstream_ca, shared.config.verify_upstream) {
+        (_, false) => TlsClientConfig::default_http().with_server_verify(ServerVerifyMode::Disable),
+        (Some(ca), true) => TlsClientConfig::default_http().try_with_extra_server_trust_anchors([CertificateDer::from(ca.clone())])?,
+        (None, true) => TlsClientConfig::default_http(),
+    };
+    if let Some(proxy) = &shared.config.upstream_proxy {
+        req.extensions().insert(ProxyRoute::Proxy(format!("http://{proxy}").parse()?));
+    }
     let client = MapResponseBodyLayer::new_boxed_streaming_body().into_layer(
         EasyHttpWebClient::connector_builder(shared.scope.clone())
             .with_default_tcp_connector()
             .with_default_dns_connector()
-            .without_proxy_support()
+            .with_default_proxy_support::<Body>()
             .with_tls_support_using_rustls_and_default_http_version(verify, Version::HTTP_11)
             .with_default_http_connector()
             .without_connection_pool()
@@ -431,26 +533,42 @@ async fn rewrite_response(resp: Response, fw: &Forward) -> Result<(Response, &'s
         return Ok((resp, "forwarded"));
     }
     let (mut parts, body) = resp.into_parts();
-    let bytes = body.collect().await.map_err(|e| anyhow!("read upstream body: {e}"))?.to_bytes();
-    match rewrite_body(&bytes, rw) {
-        Ok(new_body) => {
-            if let Some(s) = rw.status {
-                parts.status = StatusCode::from_u16(s)?;
+    let apply_head = |parts: &mut rama::http::response::Parts| -> Result<(), BoxError> {
+        if let Some(s) = rw.status {
+            parts.status = StatusCode::from_u16(s)?;
+        }
+        for (k, v) in &rw.headers {
+            let name = HeaderName::from_bytes(k.as_bytes())?;
+            match v {
+                Some(v) => drop(parts.headers.insert(name, HeaderValue::from_str(v)?)),
+                None => drop(parts.headers.remove(name)),
             }
-            for (k, v) in &rw.headers {
-                let name = HeaderName::from_bytes(k.as_bytes())?;
-                match v {
-                    Some(v) => drop(parts.headers.insert(name, HeaderValue::from_str(v)?)),
-                    None => drop(parts.headers.remove(name)),
-                }
-            }
+        }
+        Ok(())
+    };
+    // Status and headers only: the body streams through untouched, however big or long-lived.
+    if rw.merge.is_none() && rw.set.is_empty() {
+        apply_head(&mut parts)?;
+        return Ok((Response::from_parts(parts, body), "rewritten"));
+    }
+    // A body rewrite needs the whole body: at most MAX_BODY of it, within REWRITE_READ_LIMIT. Too big (declared or
+    // read), too slow, or an error: a rewrite that can't be done, handled like any other (`on_error`), with the body
+    // passed on unchanged: what was read first, then the rest, then its trailers.
+    let declared = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
+    let read = if declared.is_some_and(|n| n > MAX_BODY) { Read { data: Bytes::new(), trailers: None, rest: Some(body), whole: false } } else { read_up_to(body, MAX_BODY, REWRITE_READ_LIMIT).await };
+    let rewritten = if read.whole { rewrite_body(&read.data, rw).ok() } else { None };
+    match rewritten {
+        Some(new_body) => {
+            apply_head(&mut parts)?;
             parts.headers.remove(header::CONTENT_LENGTH);
+            // Trailers describe the original body (a checksum, say): not sent with a rewritten one.
             Ok((Response::from_parts(parts, Body::from(new_body)), "rewritten"))
         }
-        Err(_) if fw.on_error == OnError::Fail => Ok((json_response(StatusCode::BAD_GATEWAY, r#"{"error":"rewrite-failed","by":"fault-proxy"}"#), "rewrite-failed")),
-        Err(_) => Ok((Response::from_parts(parts, Body::from(bytes)), "rewrite-skipped")),
+        None if fw.on_error == OnError::Fail => Ok((json_response(StatusCode::BAD_GATEWAY, r#"{"error":"rewrite-failed","by":"fault-proxy"}"#), "rewrite-failed")),
+        None => Ok((Response::from_parts(parts, read.into_body()), "rewrite-skipped")),
     }
 }
+
 
 /// Apply a JSON merge patch (RFC 7386) and JSON Pointer sets to a JSON body.
 pub fn rewrite_body(body: &[u8], rw: &Rewrite) -> Result<Vec<u8>> {
@@ -503,29 +621,45 @@ async fn fail(f: &Fail, real: Option<Response>) -> Result<Response, BoxError> {
             resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
             Ok(resp)
         }
-        FailKind::Truncate | FailKind::SlowBody => {
-            let resp = real.ok_or_else(|| anyhow!("{} needs the real response", fail_name(f.kind)))?;
+        FailKind::SlowBody => {
+            // A drip, streamed: 100 ms before the first slice, then the rate (even below 10 bytes a second).
+            let resp = real.ok_or_else(|| anyhow!("slow_body needs the real response"))?;
+            let (parts, body) = resp.into_parts();
+            Ok(Response::from_parts(parts, pace(body, f.bytes_per_sec.unwrap_or(1), Duration::from_millis(100), None, |_| {})))
+        }
+        FailKind::Truncate => {
+            let resp = real.ok_or_else(|| anyhow!("truncate needs the real response"))?;
             let (mut parts, body) = resp.into_parts();
-            let bytes = body.collect().await.map_err(|e| anyhow!("read upstream body: {e}"))?.to_bytes();
-            parts.headers.insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
-            let body = if f.kind == FailKind::Truncate {
-                // Promise the full length, send `after_bytes`, then error the stream: the client sees a cut-off body.
-                let cut = bytes.slice(..(f.after_bytes.unwrap_or(0) as usize).min(bytes.len()));
-                Body::from_stream(stream::iter([Ok::<Bytes, BoxError>(cut), Err(anyhow!("fault: truncate").into())]))
-            } else {
-                let rate = f.bytes_per_sec.unwrap_or(1).max(1) as usize;
-                let chunk = rate.div_ceil(10).max(1); // ten writes a second
-                let chunks: Vec<Bytes> = bytes.chunks(chunk).map(Bytes::copy_from_slice).collect();
-                Body::from_stream(stream::unfold(chunks.into_iter(), |mut it| async move {
-                    let next = it.next()?;
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    Some((Ok::<Bytes, BoxError>(next), it))
-                }))
-            };
-            Ok(Response::from_parts(parts, body))
+            // Read only past the cut, so a large download or an endless stream is cut too, not waited for.
+            let after = (f.after_bytes.unwrap_or(0) as usize).min(MAX_BODY);
+            let mut frames = rama::http::body::util::BodyDataStream::new(body);
+            let mut read = Vec::new();
+            let mut ended = false;
+            // Up to the cut and no further: a stream that sends exactly that much and pauses is cut at once.
+            while read.len() < after {
+                match futures_util::StreamExt::next(&mut frames).await {
+                    // Only up to the cut: the rest of a large frame is never copied.
+                    Some(chunk) => {
+                        let chunk = chunk.map_err(|e| anyhow!("read upstream body: {e}"))?;
+                        read.extend_from_slice(&chunk[..chunk.len().min(after - read.len())]);
+                    }
+                    None => {
+                        ended = true;
+                        break;
+                    }
+                }
+            }
+            // Promise more than is sent, send `after_bytes`, then error the stream: the client sees a cut-off body.
+            // The promise: the whole body when it ended, else the upstream's length, else one byte past the cut.
+            let declared = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
+            let promised = if ended { read.len() } else { declared.filter(|n| *n > after).unwrap_or(after + 1) };
+            parts.headers.insert(header::CONTENT_LENGTH, HeaderValue::from(promised));
+            let cut = Bytes::from(read).slice(..after.min(promised));
+            Ok(Response::from_parts(parts, Body::from_stream(stream::iter([Ok::<Bytes, BoxError>(cut), Err(anyhow!("fault: truncate").into())]))))
         }
     }
 }
+
 
 /// A stream with some bytes already read off it (while finding the CONNECT request) replayed first.
 pub struct PrefixedIo<S> {
@@ -611,4 +745,3 @@ impl<S: AsyncWrite + Linger + Unpin> AsyncWrite for PrefixedIo<S> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
-

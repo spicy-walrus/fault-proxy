@@ -219,9 +219,6 @@
               }
             ]
           }
-        },
-        "session": {
-          "type": "string"
         }
       },
       "not": {
@@ -385,6 +382,10 @@
             },
             "headers": {
               "type": "object",
+              "description": "Not Content-Length or Transfer-Encoding: the proxy frames the body.",
+              "propertyNames": {
+                "pattern": "^(?![Cc][Oo][Nn][Tt][Ee][Nn][Tt]-[Ll][Ee][Nn][Gg][Tt][Hh]$|[Tt][Rr][Aa][Nn][Ss][Ff][Ee][Rr]-[Ee][Nn][Cc][Oo][Dd][Ii][Nn][Gg]$)"
+              },
               "additionalProperties": {
                 "type": [
                   "string",
@@ -429,7 +430,8 @@
         },
         "after_bytes": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 8388608
         },
         "for_ms": {
           "type": "integer",
@@ -503,24 +505,26 @@
     "throttle": {
       "type": "object",
       "additionalProperties": false,
-      "minProperties": 1,
+      "description": "At least one of: latency_ms of 1 or more, up_kbps, down_kbps (a throttle that does nothing is refused).",
+      "anyOf": [
+        { "required": ["latency_ms"], "properties": { "latency_ms": { "minimum": 1 } } },
+        { "required": ["up_kbps"], "properties": { "up_kbps": { "type": "integer" } } },
+        { "required": ["down_kbps"], "properties": { "down_kbps": { "type": "integer" } } }
+      ],
       "properties": {
         "down_kbps": {
-          "type": "integer",
+          "description": "Absent or null: the response is not paced.",
+          "type": ["integer", "null"],
           "minimum": 1
         },
         "up_kbps": {
-          "type": "integer",
+          "description": "Absent or null: the upload is not paced.",
+          "type": ["integer", "null"],
           "minimum": 1
         },
         "latency_ms": {
           "type": "integer",
           "minimum": 0
-        },
-        "loss_pct": {
-          "type": "number",
-          "minimum": 0,
-          "maximum": 100
         }
       }
     },
@@ -556,7 +560,7 @@
       "properties": {
         "id": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_.-]+$"
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
         },
         "description": {
           "type": "string"

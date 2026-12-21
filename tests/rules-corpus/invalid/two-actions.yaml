@@ -1,0 +1,6 @@
+# rejects: one action per rule, found respond and fail
+version: 1
+rules:
+  - match: { path: /x }
+    respond: { status: 503 }
+    fail: { kind: reset }

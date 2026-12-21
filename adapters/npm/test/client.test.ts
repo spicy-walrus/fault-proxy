@@ -2,12 +2,13 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, readFileSync } from "node:fs";
-import { connect as netConnect } from "node:net";
+import { createServer } from "node:http";
+import { connect as netConnect, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { connect as tlsConnect } from "node:tls";
-import { FaultProxy, FaultProxyError, faultProxyFixtures, type Session } from "../src/index.ts";
+import { FaultProxy, FaultProxyError, faultProxyFixtures, Session } from "../src/index.ts";
 
 const BIN = process.env.FAULT_PROXY_BIN ?? resolve(import.meta.dirname, "../../../target/debug/fault-proxy");
 const HOME = mkdtempSync(join(tmpdir(), "fp-npm-"));
@@ -59,6 +60,10 @@ test("a session on its own port answers from its rules, counts, and closes its p
   assert.match(s.proxy ?? "", /^http:\/\/127\.0\.0\.1:\d+$/);
   assert.equal(await getVia(s.port!, "api.example.test", "/v1/status"), "HTTP/1.1 503 Service Unavailable");
   assert.equal(await s.wait({ path: "/v1/status" }, { timeoutMs: 2_000 }), 1);
+  assert.equal((await s.waitForFlow({ rule: "down", status: 503, outcome: "served" }, { timeoutMs: 2_000 })).length, 1, "the fault was served by that rule");
+  const mark = await s.mark();
+  assert.ok(Number.isInteger(mark) && mark > 0, "a point in the session's time");
+  await assert.rejects(s.waitForFlow({ after: mark, status: 503 }, { timeoutMs: 200 }), (e: unknown) => e instanceof FaultProxyError && e.status === 408, "nothing after the mark");
   assert.equal((await s.summary()).flows.by_rule.down, 1);
 
   const id = await s.arm({ match: { path: "/v1/other" }, respond: { status: 418 } });
@@ -67,6 +72,101 @@ test("a session on its own port answers from its rules, counts, and closes its p
 
   await s.end();
   await assert.rejects(getVia(s.port!, "api.example.test", "/v1/status"), "the session's port closes with it");
+});
+
+test("the new session options, flow filters and end({ har }) reach the daemon", async () => {
+  const fp = await FaultProxy.connect();
+  const s = await fp.createSession("npm-b", { port: 0, document: DOC, noCache: true, captureBodies: true, redact: ["customerRef"] });
+  const info = await fp.call<{ no_cache: boolean; capture_bodies: boolean }>("GET", "/v1/sessions/npm-b");
+  assert.deepEqual([info.no_cache, info.capture_bodies], [true, true], "the options reached the session");
+  assert.equal(await getVia(s.port!, "api.example.test", "/v1/status"), "HTTP/1.1 503 Service Unavailable");
+  assert.equal(await getVia(s.port!, "api.example.test", "/v1/status"), "HTTP/1.1 502 Bad Gateway", "times: 1, then forwarded to a host that does not exist");
+  const served = await s.flows({ rule: "down", status: 503, path: "/v1/**" });
+  assert.equal(served.length, 1);
+  assert.equal((await s.flows({ since: served[0].id as number })).length, 1, "only the flow after it");
+  assert.equal((await s.har()).log.entries.length, 2);
+  const shared = (await s.har({ share: true })) as { log: { _shared: boolean; entries: { request: { url: string } }[] } };
+  assert.equal(shared.log.entries.length, 2, "the share-safe HAR has the same flows");
+  assert.equal(shared.log._shared, true);
+  const ended = await s.end({ har: true, share: true });
+  assert.equal(ended.har?.log.entries.length, 2, "the HAR comes back with the end");
+  assert.equal(ended.harError, undefined);
+  await assert.rejects(fp.createSession("npm-c", { port: 0, redact: "x" as unknown as string[] }), FaultProxyError, "the daemon checks types");
+});
+
+test("a share-safe HAR hides ids, and one from a daemon that ignored share is never handed over", async () => {
+  const fp = await FaultProxy.connect();
+  const s = await fp.createSession("npm-share", { port: 0, document: DOC });
+  await getVia(s.port!, "api.example.test", "/v1/accounts/123456");
+  const urls = (h: { log: { entries: unknown[] } }) => (h.log.entries as { request: { url: string } }[]).map((e) => e.request.url);
+  assert.deepEqual(urls(await s.har()), ["https://api.example.test/v1/accounts/123456"]);
+  assert.deepEqual(urls(await s.har({ share: true })), ["https://api.example.test/v1/accounts/{id}"]);
+  await s.end();
+  // An older daemon answers the same routes but ignores share: a stand-in that returns an unmarked HAR.
+  const full = { log: { entries: [{ request: { url: "https://api.example.test/v1/accounts/123456" } }] } };
+  let features: string[] = []; // an older daemon lists none
+  const deletes: string[] = [];
+  const stub = createServer((req, res) => {
+    res.setHeader("content-type", "application/json");
+    if (req.method === "DELETE") deletes.push(req.url ?? "");
+    const body = req.url === "/v1/health" ? { features } : req.method === "DELETE" ? { flows: {}, rules: [], expectations: [], har: full } : req.method === "GET" && req.url?.includes("/har") ? full : req.url?.endsWith("/rules") ? { id: "r" } : { name: "old" };
+    res.end(JSON.stringify(body));
+  });
+  await new Promise<void>((r) => stub.listen(0, "127.0.0.1", r));
+  try {
+    const old = await FaultProxy.connect({ control: `127.0.0.1:${(stub.address() as AddressInfo).port}`, secret: "x" });
+    const os = await old.session("old");
+    await assert.rejects(os.har({ share: true }), /ignored share/);
+    await assert.rejects(os.end({ har: true, share: true }), /share-safe/, "refused before ending");
+    assert.deepEqual(deletes, [], "the session was never ended");
+    // One that claims the feature but still returns an unmarked HAR: ended, but the HAR is not handed over.
+    features = ["har_share"];
+    const ended = await os.end({ har: true, share: true });
+    assert.equal(ended.har, undefined, "the full HAR is not handed over as a shared one");
+    assert.match(ended.harError ?? "", /ignored share/);
+    // A daemon that gives no arming token: cleanup refuses rather than removing by id alone.
+    deletes.length = 0;
+    await os.arm({ id: "r", match: { path: "/x" }, block: {} });
+    await assert.rejects(os.disarmOwned(), /no arming token/);
+    assert.deepEqual(deletes, [], "no unguarded delete");
+  } finally {
+    stub.close();
+  }
+});
+
+test("arming a document says what it won't do, a test's own failure outlives a failed end, and a silent daemon is given up on", async () => {
+  const fp = await FaultProxy.connect();
+  const s = await fp.createSession("npm-warn", { port: 0, document: DOC });
+  const r = await s.armDocument("version: 1\ntargets: [other.example.test]\nrules:\n  - id: w\n    match: { host: other.example.test, path: /x }\n    block: {}\n");
+  assert.deepEqual(r.armed, ["w"]);
+  for (const bad of [".", "..", "", "a/b"]) await assert.rejects(s.disarm(bad), /not a rule id/, JSON.stringify(bad));
+  assert.equal((await fp.call<{ rules: unknown[] }>("GET", "/v1/sessions/npm-warn/rules")).rules.length, 2, "nothing removed");
+  assert.ok(r.warnings.some((w) => w.includes("other.example.test")), JSON.stringify(r.warnings));
+  await s.end();
+
+  // The test ends its own session, then fails: its error is what the runner sees, not the fixture's failed end.
+  await assert.rejects(
+    faultProxyFixtures.faultSession({}, async (t) => { await t.end(); throw new Error("the test's own failure"); }, { testId: "t-own" }),
+    (e: unknown) => e instanceof AggregateError && (e.errors[0] as Error).message === "the test's own failure" && e.errors[1] instanceof FaultProxyError,
+    "both kept, the test's own first",
+  );
+
+  // A daemon that answers health, then never answers a wait: given up on, the outcome reported as unknown.
+  const stub = createServer((req, res) => {
+    if (req.url === "/v1/health") return void res.end("{}");
+    // never answers
+  });
+  await new Promise<void>((r2) => stub.listen(0, "127.0.0.1", r2));
+  try {
+    const silent = await FaultProxy.connect({ control: `127.0.0.1:${(stub.address() as AddressInfo).port}`, secret: "x" });
+    const t = Date.now();
+    await assert.rejects(new Session(silent, "x", undefined).wait({ path: "/x" }, { timeoutMs: 0 }), /outcome is unknown/);
+    const took = Date.now() - t;
+    assert.ok(took >= 9_000 && took < 12_000, `given up at the wait's own limit plus 10 s, not before: ${took} ms`);
+  } finally {
+    stub.closeAllConnections();
+    stub.close();
+  }
 });
 
 test("errors carry the daemon's status and reason", async () => {
@@ -89,4 +189,44 @@ test("the fixture uses the lane's session when the runner set one, otherwise a p
   assert.ok(seen?.port, "a per-test session gets its own port");
   const names = (await (await FaultProxy.connect()).health()).sessions;
   assert.ok(!names.includes("test-t-2"), "ended after the test");
+
+  // A lane with its own port: the fixture hands it over with that port, and removes only the test's own rules.
+  const fp = await FaultProxy.connect();
+  const lane = await fp.createSession("lane-1", { port: 0 });
+  await lane.arm({ id: "lane-rule", match: { path: "/keep" }, block: {} });
+  process.env.FAULT_PROXY_SESSION = "lane-1";
+  for (const testId of ["t-3", "t-3b"]) {
+    await faultProxyFixtures.faultSession({}, async (s) => { seen = s; await s.arm({ id: "bills-503", match: { path: "/v2/bills" }, respond: { status: 503 } }); }, { testId });
+  }
+  delete process.env.FAULT_PROXY_SESSION;
+  const left = (await fp.call<{ rules: { id: string }[] }>("GET", "/v1/sessions/lane-1/rules")).rules.map((r) => r.id);
+  assert.deepEqual(left, ["lane-rule"], "the same id armed by two tests in a row, each removed after its test; the lane's own rule kept");
+  assert.equal(seen?.port, lane.port, "the lane's own port");
+  // disarmAll leaves nothing owned: a later disarmOwned can't remove the next owner's rule of the same id.
+  const a = await fp.session("lane-1");
+  await a.arm({ id: "shared-id", match: { path: "/a" }, block: {} });
+  await a.disarmAll();
+  const b = await fp.session("lane-1");
+  await b.arm({ id: "shared-id", match: { path: "/b" }, block: {} });
+  await a.disarmOwned();
+  assert.deepEqual((await fp.call<{ rules: { id: string }[] }>("GET", "/v1/sessions/lane-1/rules")).rules.map((r) => r.id), ["shared-id"], "b's rule stays");
+  // The other way round: another handle clears the lane and re-arms the id; the first handle's cleanup must not
+  // remove the replacement (only its own arming).
+  const c = await fp.session("lane-1");
+  await c.arm({ id: "relay", match: { path: "/c" }, block: {} });
+  const d = await fp.session("lane-1");
+  await d.disarmAll();
+  await d.arm({ id: "relay", match: { path: "/d" }, block: {} });
+  await c.disarmOwned();
+  assert.ok((await fp.call<{ rules: { id: string }[] }>("GET", "/v1/sessions/lane-1/rules")).rules.some((r) => r.id === "relay"), "d's re-armed rule stays");
+  // A test that rejects with undefined still fails.
+  await assert.rejects(faultProxyFixtures.faultSession({}, async () => { throw undefined; }, { testId: "t-undef" }), (e: unknown) => e === undefined);
+  assert.equal(seen?.proxy, lane.proxy);
+  await lane.end();
+
+  // An expectation the test didn't meet fails it at the end.
+  await assert.rejects(
+    faultProxyFixtures.faultSession({}, async (s) => s.expect([{ name: "bills twice", match: { path: "/v2/bills" }, count: 2 }]), { testId: "t-4" }),
+    /unmet expectations: bills twice \(seen 0\)/,
+  );
 });

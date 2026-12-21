@@ -41,18 +41,19 @@ pub struct Captured {
     pub redacted: Vec<String>,
 }
 
-/// The last MAX_BODIES captures of a session.
-#[derive(Debug, Default)]
-pub struct Captures(VecDeque<Captured>);
+/// The last MAX_BODIES captures of a session. Shared, not copied: a HAR or a body read takes a snapshot of the
+/// list under the sessions lock (every proxied request needs that lock), which then costs pointers, not bodies.
+#[derive(Debug, Default, Clone)]
+pub struct Captures(VecDeque<std::sync::Arc<Captured>>);
 
 impl Captures {
     pub fn push(&mut self, c: Captured) {
         if self.0.len() == MAX_BODIES {
             self.0.pop_front();
         }
-        self.0.push_back(c);
+        self.0.push_back(std::sync::Arc::new(c));
     }
-    pub fn get(&self, flow: u64) -> Option<&Captured> {
+    pub fn get(&self, flow: u64) -> Option<&std::sync::Arc<Captured>> {
         self.0.iter().find(|c| c.flow == flow)
     }
     pub fn clear(&mut self) {
@@ -71,12 +72,37 @@ pub fn worth_buffering(headers: &rama::http::HeaderMap) -> bool {
 
 /// Parse and redact a JSON body. None if it isn't JSON (only JSON is captured: free text can't be redacted safely).
 pub fn redact_json(bytes: &[u8], keys: &[String]) -> Option<(Value, Vec<String>)> {
-    let mut v: Value = serde_json::from_slice(bytes).ok()?;
+    Some(redact_value(serde_json::from_slice(bytes).ok()?, keys))
+}
+
+/// Redact an already-parsed body: the keys hit, sorted and once each.
+pub fn redact_value(mut v: Value, keys: &[String]) -> (Value, Vec<String>) {
     let mut hit = Vec::new();
     walk(&mut v, &keys.iter().map(|k| k.to_ascii_lowercase()).collect::<Vec<_>>(), &mut hit);
     hit.sort();
     hit.dedup();
-    Some((v, hit))
+    (v, hit)
+}
+
+impl Captured {
+    /// This capture with `keys` applied on top: a key added after it was stored (a later scenario's `redact`)
+    /// still masks it when it is read or exported.
+    pub fn redacted_again(&self, keys: &[String]) -> Captured {
+        let (body, mut hit) = redact_value(self.body.clone(), keys);
+        hit.extend(self.redacted.iter().cloned());
+        hit.sort();
+        hit.dedup();
+        Captured { body, redacted: hit, ..self.clone() }
+    }
+}
+
+/// Add `more` to a redaction list, skipping any key it already has (case-insensitively).
+pub fn add_keys(list: &mut Vec<String>, more: impl IntoIterator<Item = String>) {
+    for k in more {
+        if !list.iter().any(|have| have.eq_ignore_ascii_case(&k)) {
+            list.push(k);
+        }
+    }
 }
 
 fn walk(v: &mut Value, keys: &[String], hit: &mut Vec<String>) {
@@ -143,5 +169,17 @@ mod tests {
         c.clear();
         assert!(c.get(MAX_BODIES as u64 + 4).is_none());
         assert_eq!(MAX_BODY_BYTES, 262_144, "256 KB, as documented");
+    }
+
+    #[test]
+    fn keys_are_added_once_case_insensitively_and_applied_again_on_read() {
+        let mut list = vec!["email".to_string()];
+        add_keys(&mut list, ["Email".to_string(), "customerRef".into(), "customerref".into()]);
+        assert_eq!(list, ["email", "customerRef"]);
+        let c = Captured { flow: 1, host: "h".into(), method: "GET".into(), path: "/".into(), status: 200, body: serde_json::json!({"a": {"customerRef": 1}, "email": "[redacted]"}), redacted: vec!["email".into()] };
+        let again = c.redacted_again(&list);
+        assert_eq!(again.body["a"]["customerRef"], "[redacted]");
+        assert_eq!(again.redacted, ["customerRef", "email"], "old and new hits, sorted, once each");
+        assert_eq!(c.redacted_again(&[]).body, c.body, "no keys: unchanged");
     }
 }

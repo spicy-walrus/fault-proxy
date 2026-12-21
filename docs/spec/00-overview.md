@@ -27,14 +27,14 @@ flowchart LR
   subgraph Clients
     T[Test runner<br/>Mobilewright / Playwright] -->|HTTP| API
     M[Maestro flow<br/>runScript http.post] -->|HTTP| API
-    A[AI agent] -->|MCP stdio / HTTP| MCP
+    A[AI agent] -->|MCP stdio| MCP
     C[CLI] -->|HTTP| API
   end
   subgraph fault-proxy
     API[Control API<br/>127.0.0.1] --> E
     MCP[MCP server] --> E
     E[Rule engine<br/>sessions · rules · expectations] --> P
-    P[Proxy core - Rama<br/>CONNECT · TLS MITM · h1/h2/h3] --> F[(Flow log<br/>summary · HAR)]
+    P[Proxy core - Rama<br/>CONNECT · TLS MITM · h1/h2] --> F[(Flow log<br/>summary · HAR)]
     WG[WireGuard listener<br/>userspace] --> P
   end
   D1[Android emulator / phone] -->|explicit proxy| P
@@ -48,9 +48,11 @@ flowchart LR
 
 | Mode | Listener | Who uses it |
 |---|---|---|
-| `explicit` | HTTP CONNECT (and SOCKS5) proxy on a port | Emulators, phones with a proxy setting, browsers, Proxyman External Proxy |
+| `explicit` | HTTP CONNECT proxy on a port | Emulators, phones with a proxy setting, browsers, Proxyman External Proxy |
 | `wireguard` | Userspace WireGuard server (boringtun + ipstack, [0004](../decisions/0004-wireguard-boringtun-ipstack.md)); one peer per device, client config as file and QR | Real phones, including apps that ignore proxy settings |
-| `reverse` | Plain HTTPS listener pretending to be one host | Apps or tests whose API address can be changed |
+
+Planned, not built: a SOCKS5 listener, a `reverse` mode (a plain HTTPS listener standing in for one host),
+HTTP/3, and the MCP HTTP transport.
 
 **Upstream forwarding.** Any mode can forward its outbound traffic to another proxy, such as Proxyman, so a
 person can watch a run in Proxyman's window while fault-proxy does the faulting.
@@ -80,14 +82,40 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 2. **No blind decryption.** Only `targets` are decrypted. Tunnels to other hosts go to public addresses only
    (no loopback, link-local or private ranges unless explicitly allowed), and resolved addresses are re-checked
    to stop DNS rebinding.
-3. **Loopback-only control.** The control API and MCP HTTP transport bind to `127.0.0.1` and need a bearer
+3. **Loopback-only control.** The control API binds to `127.0.0.1` and needs a bearer
    secret from a `0600` file. The proxy listener binds to loopback unless a LAN or WireGuard mode is chosen.
 4. **Device changes are journaled.** Anything changed on a device (proxy setting, `adb reverse`, installed CA)
    is written to a journal before it happens. `fault-proxy restore` replays the journal after a crash.
-5. **Redaction.** Flow logs drop `Authorization`, `Cookie`, `Set-Cookie` and any header or JSON key on the
-   redaction list. Bodies are only stored when capture is turned on for that session.
-6. **One CA per machine**, stored in the user config folder with `0600` permissions, never in a repository.
-   Its SHA-256 fingerprint is shown by `fault-proxy ca show` so trust can be checked on each device.
+5. **Redaction.** Flow logs keep method, host, path (as sent), status and outcome: never the query, header values
+   or request bodies. Response bodies are only stored when capture is turned on for that session, with keys on
+   the redaction list masked (at capture and again when read or exported). Expectations are counted as each
+   request is decided, so nothing they saw can be lost. For `wait`, a targeted session keeps its newest decrypted
+   requests in memory (at most 10,000 and about 8 MB of raw request bytes, oldest dropped first; a body over 1 MB
+   is kept without its body), and nothing is written out. Credential headers keep only that they were sent, never
+   their value: `Authorization`, `Cookie`, `Set-Cookie`, `Proxy-Authorization`, and any whose name contains `auth`,
+   `token`, `secret`, `password`, `key`, `session`, `signature` or `credential`. A `wait` can only ask that such a
+   header was sent (`{ regex: ".+" }`); any other value or pattern on it is refused. A body check in a `wait`
+   never matches a request whose body was too big to keep. A HAR is full local evidence (file mode `0600`); `har --share` writes
+   one meant to leave the machine: id-like path segments as `{id}`, no bodies, marked `_shared` so clients refuse
+   an older daemon's full HAR. Rule names, hosts and word-like path segments remain: review it before sending.
+   A request belongs to the session it arrived under. If that session ends (or is replaced by one of the same
+   name) before the request is decided, a read is forwarded with no rules and a write is blocked; a write held by
+   a rule's delay is refused when its session ended during the delay. Those are recorded nowhere, only counted as
+   `orphaned_flows` in `/v1/health`. A streamed flow still going when its session ends keeps the row the summary
+   and HAR were built from (`throttled-pending`); its completion, with no session left, is counted there too.
+6. **One CA per home folder**, stored there with `0600` permissions, never in a repository. Its SHA-256
+   fingerprint is shown by `fault-proxy ca show` so trust can be checked on each device. Each new CA gets its own
+   name, so on Android it gets its own user-CA file; `device attach --ca` refuses a file that already holds a
+   different CA (one certificate with the same DER bytes; Android's own binary DER files are read too) instead of
+   replacing it, and installs by hard link so a slot taken meanwhile is never overwritten. Each attached device has
+   an owner record under `~/.local/state/fault-proxy/devices`: a second config home can't attach it until the
+   first detaches, and attach, detach and restore hold a per-device lock there (per user). A journal entry for a
+   device another home has attached since is stale: detach and restore drop it without touching the device. An
+   unreadable journal stops attach, detach and restore instead of reading as "nothing to undo". A CA install is
+   pending until its link into the slot is confirmed: a pending one, or a file that isn't provably ours, is left in
+   place on undo, and `detach`/`restore` say so and exit 1. shortcut: journals written before this (no
+   `ca_placed` field) count as confirmed, as they did then; an install that crashed before its link under such a
+   version can be removed by undo.
 
 ## Stages
 

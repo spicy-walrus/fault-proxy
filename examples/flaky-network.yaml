@@ -1,6 +1,8 @@
 version: 1
 name: flaky-network
-description: Every GET to the API has a 30% chance of a reset, a hang or a slow body. Re-run with the same seed to reproduce.
+description: >-
+  Each GET under /v1 is reset with 10% probability; if not, hung with 10%; if not, dripped with 10% (the rules are
+  tried in order, so about 27% of those GETs fail in all). Re-run with the same seed to reproduce.
 targets: [api.example.com]
 rules:
   - id: reset-some

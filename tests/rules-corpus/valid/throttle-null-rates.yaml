@@ -1,0 +1,5 @@
+version: 1
+rules:
+  - id: slow-up
+    match: { path: /upload }
+    throttle: { up_kbps: 64, down_kbps: null }

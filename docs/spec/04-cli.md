@@ -4,22 +4,30 @@ One binary, `fault-proxy`. Every command that talks to a running daemon uses the
 
 | Command | Purpose |
 |---|---|
-| `fault-proxy serve [--mode explicit,wireguard] [--port 8899] [--bind 127.0.0.1] [--targets a,b] [--rules file] [--upstream-proxy host:port]` | Run the daemon in the foreground |
-| `fault-proxy mcp` | MCP server on stdio (starts the daemon if needed) |
-| `fault-proxy status` | Health, ports, sessions, counters |
-| `fault-proxy arm <rule.yaml \| --scenario name> [--session s]` | Arm rules |
-| `fault-proxy disarm [rule-id \| --all] [--session s]` | Disarm |
-| `fault-proxy rules lint <file>` | Validate against the schema, warn about overlaps and unreachable rules |
-| `fault-proxy rules explain <file> <METHOD> <url>` | Which rule would match, and why the others don't |
-| `fault-proxy flows [--session s] [--follow]` | Tail flows (redacted) |
-| `fault-proxy summary [--session s] [--json \| --junit file]` | Run summary; JUnit output for CI |
-| `fault-proxy wait --path P [--method M] [--count n] [--timeout-ms 30000]` | Block until traffic matches (counted from the last arm) |
-| `fault-proxy record start\|stop` / `fault-proxy fixture from-flow <id>` | Recording and fixtures |
-| `fault-proxy ca show \| export --der \| install --device <id>` | CA fingerprint, public cert, install on emulator or simulator |
-| `fault-proxy device list \| attach <id> --route <r> \| detach <id>` | Device routing (journaled) |
-| `fault-proxy wg peer add <name> [--qr] \| peer rm <name>` | WireGuard peers |
+| `fault-proxy serve [--port 8899] [--bind 127.0.0.1] [--control-port 8790] [--rules file] [--seed N] [--wireguard [--wg-port 51820]] [--upstream-proxy host:port [--upstream-ca ca.pem]]` | Run the daemon in the foreground. `--upstream-proxy` sends forwarded requests and tunnels on through another HTTP proxy (tunnels CONNECT to the address fault-proxy checked); `--upstream-ca` trusts that proxy's CA when it decrypts too: it is added to the trust store for every forwarded TLS connection, since the upstream sits in front of all of them |
+| `fault-proxy mcp` | MCP server on stdio; needs a running daemon |
+| `fault-proxy status` | Health, CA fingerprint and the session summary |
+| `fault-proxy session new NAME [--port 0] [--peer P] [--source IP] [--rules file] [--seed N] [--ttl SECS] [--capture-bodies] [--no-cache] / list / end NAME [--har file [--share]]` | Sessions: one per device or test. `end` saves the HAR from the same step, staged so an existing file is never left half-written; exits 1 if an expectation failed or the HAR could not be written |
+| `fault-proxy arm FILE` / `disarm ID \| --all` | Arm a rules document into the session (warnings say what it won't do in a running session); disarm |
+| `fault-proxy lint FILE` | Validate a rules document, fixtures included (no daemon) |
+| `fault-proxy rules explain FILE METHOD URL [--header 'Name: value']... [--body JSON]` | Which rule would handle that request, and why the others don't (no daemon, no counters) |
+| `fault-proxy flows [--path P] [--method M] [--status N] [--rule R] [--outcome O] [--since ID] [--limit N]` / `flow ID [--curl]` | Flows, newest first (redacted); with `--since`, the oldest page after that id, so polling skips nothing still kept (the newest 10,000 per session; a paced flow changes in place, re-read it by id) |
+| `fault-proxy wait --path P [--method M] [--count n] [--timeout-ms 30000]` | Until requests matching arrive (from the last arm or reset) |
+| `fault-proxy mark` | A mark in the session's time, to take right before an action |
+| `fault-proxy wait-flow [--rule R] [--host H] [--status N] [--outcome O] [--path P] [--method M] [--since ID] [--after MARK] [--count n] [--timeout-ms 30000]` | Until flows with a final outcome match: the fault was served by that rule, the retry forwarded. `--after MARK`: only requests started after the mark |
+| `fault-proxy summary` / `verify` | Counts per outcome and rule, expectation results; `verify` exits 1 if one fails |
+| `fault-proxy har [--out run.har] [--share]` | The session's flows as HAR 1.2: method, URL, status, timing, outcome and rule; captured (redacted) bodies only; no header values. `--share`: id-like path segments as `{id}`, no bodies |
+| `fault-proxy fixture from-flow ID --out f.json` | A captured (redacted) response as a fixture file, and the `respond` rule that serves it |
+| `fault-proxy ca show \| export [--pem] FILE` | CA fingerprint; the certificate as DER (phones) or PEM (curl, Node, Python), never the key |
+| `fault-proxy device attach SERIAL [--session S] [--ca] / detach SERIAL / list` | Android routing over adb, journaled (emulators via `10.0.2.2`, USB phones via `adb reverse`) |
 | `fault-proxy restore` | Undo every journaled device change |
-| `fault-proxy doctor [--device id]` | Pre-flight checks |
+| `fault-proxy wg peer add NAME --endpoint IP / config NAME --endpoint IP / list / rm NAME` | WireGuard peers (the endpoint is checked before anything is written) |
+| `fault-proxy doctor [--json]` | Pre-flight checks |
+
+The global `--session S` (or `FAULT_PROXY_SESSION`) picks the session commands act on; `default` otherwise.
+
+Planned, not built: `summary --junit`, `flows --follow`, `record start|stop`, lint warnings for overlapping or
+unreachable rules, `doctor --device`.
 
 ## `doctor` checks
 
@@ -33,6 +41,9 @@ setting to change), 11, and WireGuard peer configs still pointing at this machin
 `device attach SERIAL [--session S] [--ca]` sets an Android device's global proxy to a session's port (emulators via
 `10.0.2.2`, USB phones via `adb reverse`), and `--ca` adds the CA to an emulator's user store. Each change is journaled
 in `<config>/device-journal.json` before it is made; `device detach SERIAL` and `restore` put things back and flush.
+`session end NAME --har FILE [--share]` saves the HAR from the same step that ends the session. The file is written
+next to its target and moved into place only when complete, so an existing file is never left half-written; the
+command exits 1 if an expectation failed or the HAR could not be written.
 
 1. Daemon reachable; ports free or owned by fault-proxy.
 2. CA exists, permissions `0600` on the key, fingerprint printed.

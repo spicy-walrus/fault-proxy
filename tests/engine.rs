@@ -358,7 +358,7 @@ fn the_request_history_keeps_no_credentials_and_stays_within_its_byte_budget() {
         let big = json!({"blob": "x"});
         for i in 0..12 {
             let path = format!("/upload/{i:02}");
-            e.decide(&Request { host: "api.example.com", method: "POST", path: &path, query: Some("q=1"), headers: &trace, body: Some(&big), body_len, ..Default::default() }, now);
+            e.decide(&Request { host: "api.example.com", method: "POST", path: &path, query: Some("q=1"), headers: &trace, body: Some(&big), body_len }, now);
         }
         let n = |m| e.count_matching(&serde_json::from_value(m).unwrap(), now).unwrap();
         (n(json!({"path": "/upload/**"})), n(json!({"path": "/upload/11"})), n(json!({"path": "/upload/00"})))

@@ -42,6 +42,21 @@ fn locked<T>(dir: &Path, f: impl FnOnce() -> T) -> Result<T> {
     Ok(f())
 }
 
+/// A machine-wide lock for one device, held while its CA slot is checked and changed: two config folders (or users)
+/// must not both find the slot free and write it. Taken after the journal lock, always, so the two never deadlock.
+fn device_lock(serial: &str) -> Result<std::fs::File> {
+    let path = std::env::temp_dir().join(device_lock_name(serial));
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).with_context(|| format!("open {}", path.display()))?;
+    f.lock().context("lock the device")?;
+    Ok(f)
+}
+
+/// A lock file name for a serial (which may hold `:` for a Wi-Fi device): anything but letters, digits, `.`, `-` is `_`.
+fn device_lock_name(serial: &str) -> String {
+    let safe: String = serial.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
+    format!("fault-proxy-device-{safe}.lock")
+}
+
 fn save(dir: &Path, entries: &[Entry]) -> Result<()> {
     let path = journal_path(dir);
     if entries.is_empty() {
@@ -74,6 +89,7 @@ pub fn attach(dir: &Path, serial: &str, port: u16, ca_pem: Option<&str>) -> Resu
 }
 
 fn attach_locked(dir: &Path, serial: &str, port: u16, ca_pem: Option<&str>) -> Result<Entry> {
+    let _device = device_lock(serial)?;
     let mut entries = journal(dir);
     if entries.iter().any(|e| e.serial == serial) {
         bail!("{serial} is already attached; detach it first");
@@ -121,6 +137,7 @@ pub fn detach(dir: &Path, serial: &str) -> Result<Entry> {
 }
 
 fn detach_locked(dir: &Path, serial: &str) -> Result<Entry> {
+    let _device = device_lock(serial)?;
     let mut entries = journal(dir);
     let i = entries.iter().position(|e| e.serial == serial).ok_or_else(|| anyhow!("{serial} has no journaled changes"))?;
     let entry = entries[i].clone();
@@ -140,9 +157,12 @@ fn undo(e: &Entry) -> Result<()> {
         let read = read_slot(&e.serial, f)?;
         if removable(&read, e.ca_cert.as_deref()) {
             adb(&e.serial, &["shell", "rm", "-f", f])?;
-        } else if read.trim() != ABSENT {
+        } else if ca_slot(&read, "") != Slot::Free {
             // Replaced since, or journaled by an older fault-proxy that did not record the certificate: not ours to delete.
-            eprintln!("{}: {f} left in place (not provably the CA fault-proxy installed); remove it with: adb -s {} shell rm {f}", e.serial, e.serial);
+            eprintln!(
+                "{s}: {f} left in place (not provably the CA fault-proxy installed). To see whose it is: adb -s {s} shell cat {f} | openssl x509 -noout -subject -fingerprint -sha256",
+                s = e.serial
+            );
         }
     }
     flush(&e.serial);
@@ -169,7 +189,7 @@ fn restore_locked(dir: &Path) -> Vec<(String, Result<()>)> {
     let mut left = Vec::new();
     let mut report = Vec::new();
     for e in journal(dir) {
-        let r = undo(&e);
+        let r = device_lock(&e.serial).and_then(|_held| undo(&e));
         if r.is_err() {
             left.push(e.clone());
         }
@@ -199,11 +219,12 @@ fn ca_user_store_path(pem: &str) -> Result<String> {
     Ok(format!("/data/misc/user/0/cacerts-added/{hash}.0"))
 }
 
-/// The contents of a user-store CA file, or ABSENT when it is confirmed missing: its folder is readable (or not
-/// there at all) and has no such file. Anything else (an unreadable folder) is an error, never "absent".
+/// The slot of a user-store CA file: a first line PRESENT followed by its contents, or ABSENT when it is confirmed
+/// missing. The folder is listed first, so a file the shell cannot see is never taken for a free slot (`exit 3` is
+/// an adb error). Nothing is created here: the folder belongs to Android, and `adb push` makes it when needed.
 fn read_slot(serial: &str, file: &str) -> Result<String> {
     let dir = file.rsplit_once('/').map_or("/", |(d, _)| d);
-    adb(serial, &["shell", &format!("if [ -e {file} ]; then cat {file}; elif [ ! -e {dir} ] || ls {dir} >/dev/null 2>&1; then echo {ABSENT}; else exit 3; fi")])
+    adb(serial, &["shell", &format!("if [ ! -e {dir} ]; then echo {ABSENT}; elif ls {dir} >/dev/null 2>&1; then if [ -e {file} ]; then echo {PRESENT}; cat {file}; else echo {ABSENT}; fi; else exit 3; fi")])
 }
 
 /// `adb root`, then a check that it took effect: some images report success and leave adbd unprivileged.
@@ -227,26 +248,29 @@ fn root_effective(id_u: &str) -> bool {
     id_u.trim() == "0"
 }
 
-/// Printed by the slot read when the file does not exist (a failed read is an adb error, never this).
+/// The slot read's first line: the file does not exist (a failed read is an adb error, never this), or it does.
 const ABSENT: &str = "FAULT_PROXY_CA_SLOT_ABSENT";
+const PRESENT: &str = "FAULT_PROXY_CA_SLOT_PRESENT";
 
 #[derive(Debug, PartialEq)]
 enum Slot {
     Free,
-    /// Already holds this CA (line endings and wrapping aside).
+    /// Already holds this CA: the same certificate, compared as DER bytes (so line endings and wrapping don't matter).
     Ours,
-    /// Holds something else, or something unreadable as this CA: refused.
+    /// Holds something else, or something unreadable as a certificate: refused.
     Other,
 }
 
 fn ca_slot(read: &str, pem: &str) -> Slot {
-    let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
-    if read.trim() == ABSENT {
-        Slot::Free
-    } else if squash(read) == squash(&cert_only(pem)) {
-        Slot::Ours
-    } else {
-        Slot::Other
+    let read = read.replace("\r\n", "\n");
+    let (first, rest) = read.split_once('\n').unwrap_or((read.as_str(), ""));
+    match first.trim() {
+        ABSENT => Slot::Free,
+        PRESENT => match (crate::ca::pem_certificate_der(rest), crate::ca::pem_certificate_der(pem)) {
+            (Ok(on_device), Ok(ours)) if on_device == ours => Slot::Ours,
+            _ => Slot::Other,
+        },
+        _ => Slot::Other, // not a slot read at all: never treated as free
     }
 }
 
@@ -281,15 +305,23 @@ mod tests {
         assert!(cert.starts_with("-----BEGIN CERTIFICATE-----") && !cert.contains("SECRET"), "{cert}");
     }
 
+    /// A real CA's certificate, and another one's.
+    fn two_certs() -> (String, String) {
+        let a = crate::ca::generate_pem("slot test a").unwrap();
+        let b = crate::ca::generate_pem("slot test b").unwrap();
+        (cert_only(&a), cert_only(&b))
+    }
+
     #[test]
     fn undo_removes_only_the_certificate_it_installed() {
-        let cert = "-----BEGIN CERTIFICATE-----\nABCDEF\n-----END CERTIFICATE-----\n";
-        assert!(removable(cert, Some(cert)));
-        assert!(removable("-----BEGIN CERTIFICATE-----\r\nABC\r\nDEF\r\n-----END CERTIFICATE-----", Some(cert)), "line endings aside");
-        assert!(!removable("-----BEGIN CERTIFICATE-----\nXYZ\n-----END CERTIFICATE-----", Some(cert)), "replaced since: someone else's");
-        assert!(!removable(ABSENT, Some(cert)), "already gone: nothing to remove");
-        assert!(!removable(ABSENT, None));
-        assert!(!removable(cert, None), "an old journal entry can't prove ownership, so it never deletes");
+        let (cert, other) = two_certs();
+        let present = |body: &str| format!("{PRESENT}\n{body}");
+        assert!(removable(&present(&cert), Some(&cert)));
+        assert!(removable(&present(&cert).replace('\n', "\r\n"), Some(&cert)), "line endings aside");
+        assert!(!removable(&present(&other), Some(&cert)), "replaced since: someone else's");
+        assert!(!removable(&format!("{ABSENT}\n"), Some(&cert)), "already gone: nothing to remove");
+        assert!(!removable(&format!("{ABSENT}\n"), None));
+        assert!(!removable(&present(&cert), None), "an old journal entry can't prove ownership, so it never deletes");
     }
 
     #[test]
@@ -300,12 +332,41 @@ mod tests {
 
     #[test]
     fn a_ca_slot_is_free_only_when_confirmed_absent() {
-        let pem = "-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----\n-----BEGIN CERTIFICATE-----\nABCDEF\n-----END CERTIFICATE-----\n";
-        assert_eq!(ca_slot(&format!("{ABSENT}\n"), pem), Slot::Free);
-        assert_eq!(ca_slot(&cert_only(pem), pem), Slot::Ours);
-        assert_eq!(ca_slot("-----BEGIN CERTIFICATE-----\r\nABC\r\nDEF\r\n-----END CERTIFICATE-----", pem), Slot::Ours, "CRLF and wrapping don't matter");
-        assert_eq!(ca_slot("-----BEGIN CERTIFICATE-----\nXYZ\n-----END CERTIFICATE-----", pem), Slot::Other);
-        assert_eq!(ca_slot("", pem), Slot::Other, "an existing empty file is not ours, and not free");
+        let (cert, other) = two_certs();
+        let with_key = format!("-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----\n{cert}");
+        assert_eq!(ca_slot(&format!("{ABSENT}\n"), &with_key), Slot::Free);
+        assert_eq!(ca_slot(&format!("{PRESENT}\n{cert}"), &with_key), Slot::Ours);
+        let rewrapped = cert.lines().collect::<Vec<_>>().join("\r\n");
+        assert_eq!(ca_slot(&format!("{PRESENT}\r\n{rewrapped}"), &with_key), Slot::Ours, "CRLF doesn't matter");
+        assert_eq!(ca_slot(&format!("{PRESENT}\n{other}"), &with_key), Slot::Other);
+        assert_eq!(ca_slot(&format!("{PRESENT}\n"), &with_key), Slot::Other, "an existing empty file is not ours, and not free");
+        assert_eq!(ca_slot(&format!("{PRESENT}\n{ABSENT}\n"), &with_key), Slot::Other, "a file that holds the marker is still a file");
+        assert_eq!(ca_slot("", &with_key), Slot::Other, "no marker: never free");
+        assert_eq!(ca_slot(&cert, &with_key), Slot::Other, "no marker: never ours either");
+    }
+
+    #[test]
+    fn a_second_user_of_a_device_waits_for_the_first() {
+        let serial = format!("fp-test-{}", std::process::id());
+        let held = device_lock(&serial).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = serial.clone();
+        let t = std::thread::spawn(move || {
+            let _second = device_lock(&s).unwrap();
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "it waits while the first holds the device");
+        drop(held);
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        t.join().unwrap();
+        let _ = std::fs::remove_file(std::env::temp_dir().join(device_lock_name(&serial)));
+    }
+
+    #[test]
+    fn a_device_lock_name_is_a_plain_file_name() {
+        assert_eq!(device_lock_name("emulator-5554"), "fault-proxy-device-emulator-5554.lock");
+        assert_eq!(device_lock_name("192.168.1.20:5555"), "fault-proxy-device-192.168.1.20_5555.lock");
+        assert_eq!(device_lock_name("../x/y"), "fault-proxy-device-.._x_y.lock");
     }
 
     #[test]

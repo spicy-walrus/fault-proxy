@@ -406,9 +406,24 @@ async fn tcp_stream(mut phone: ipstack::IpStackTcpStream, shared: Arc<Shared>, c
     let mut dst = phone.peer_addr();
     if dst == SocketAddr::from((SERVER_IP, 80)) {
         // http://10.66.0.1/ca.crt — the CA certificate, so a phone can install it with one visit.
-        let mut req = [0u8; 2048];
-        let n = timeout(Duration::from_secs(2), phone.read(&mut req)).await.ok().and_then(Result::ok).unwrap_or(0);
-        phone.write_all(&crate::ca_page::response(shared.ca.cert_der(), crate::ca_page::is_head(&req[..n]))).await?;
+        // Read the whole request line (bounded, 2 s): a fragmented HEAD must not get the body.
+        let mut head = Vec::new();
+        let _ = timeout(Duration::from_secs(2), async {
+            let mut buf = [0u8; 512];
+            while head.len() < 2048 && !head.windows(2).any(|w| w == b"\r\n") {
+                match phone.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&buf[..n]),
+                }
+            }
+        })
+        .await;
+        let reply = if crate::ca_page::wants_ca_at_gateway(&head) {
+            crate::ca_page::response(shared.ca.cert_der(), crate::ca_page::is_head(&head))
+        } else {
+            crate::ca_page::NOT_FOUND.to_vec()
+        };
+        phone.write_all(&reply).await?;
         phone.shutdown().await.ok();
         return Ok(());
     }

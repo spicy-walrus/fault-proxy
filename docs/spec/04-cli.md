@@ -7,7 +7,7 @@ One binary, `fault-proxy`. Every command that talks to a running daemon uses the
 | `fault-proxy serve [--port 8899] [--bind 127.0.0.1] [--rules file] [--wireguard [--wg-port 51820]] [--upstream-proxy host:port [--upstream-ca ca.pem]]` | Run the daemon in the foreground (targets come from the rules document; planned: `--mode`, `--targets`). `--upstream-proxy` sends forwarded requests and tunnels on through another HTTP proxy (tunnels CONNECT to the address fault-proxy checked); `--upstream-ca` trusts that proxy's CA when it decrypts too: it is added to the trust store for every forwarded TLS connection, since the upstream sits in front of all of them |
 | `fault-proxy mcp` | MCP server on stdio (starts the daemon if needed) |
 | `fault-proxy status` | Health, ports, sessions, counters |
-| `fault-proxy har [--out run.har]` | The session's flows as HAR 1.2: method, URL, status, timing, outcome and rule; captured (redacted) bodies only; no header values |
+| `fault-proxy har [--out run.har] [--share]` | The session's flows as HAR 1.2: method, URL, status, timing, outcome and rule; captured (redacted) bodies only; no header values. `--share`: id-like path segments as `{id}`, no bodies |
 | `fault-proxy arm <rule.yaml \| --scenario name> [--session s]` | Arm rules |
 | `fault-proxy disarm [rule-id \| --all] [--session s]` | Disarm |
 | `fault-proxy lint <file>` | Validate a rules document (planned: overlap and unreachable-rule warnings) |
@@ -34,6 +34,9 @@ setting to change), 11, and WireGuard peer configs still pointing at this machin
 `device attach SERIAL [--session S] [--ca]` sets an Android device's global proxy to a session's port (emulators via
 `10.0.2.2`, USB phones via `adb reverse`), and `--ca` adds the CA to an emulator's user store. Each change is journaled
 in `<config>/device-journal.json` before it is made; `device detach SERIAL` and `restore` put things back and flush.
+`session end NAME --har FILE [--share]` saves the HAR from the same step that ends the session. The file is written
+next to its target and moved into place only when complete, so an existing file is never left half-written; the
+command exits 1 if an expectation failed or the HAR could not be written.
 
 1. Daemon reachable; ports free or owned by fault-proxy.
 2. CA exists, permissions `0600` on the key, fingerprint printed.

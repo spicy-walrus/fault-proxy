@@ -59,6 +59,28 @@ async fn upstream(scope: &rama::graceful::Scope) -> (u16, Arc<AtomicUsize>, Vec<
                     let counter = counter.clone();
                     async move {
                         counter.fetch_add(1, Ordering::SeqCst);
+                        if req.uri().request_target() == "/big" {
+                            // About 300 KB of JSON in chunks, with no Content-Length: over the capture cap.
+                            let chunks = std::iter::once(rama::bytes::Bytes::from_static(b"{\"blob\": \""))
+                                .chain(std::iter::repeat_n(rama::bytes::Bytes::from(vec![b'x'; 30 * 1024]), 10))
+                                .chain(std::iter::once(rama::bytes::Bytes::from_static(b"\"}")))
+                                .map(Ok::<_, Infallible>);
+                            return Ok::<_, Infallible>(Response::new(Body::from_stream(futures_util::stream::iter(chunks))));
+                        }
+                        if req.uri().request_target() == "/broken" {
+                            // The first frame, then the upstream fails mid-body.
+                            let frames = futures_util::stream::unfold(0u8, |n| async move {
+                                match n {
+                                    0 => Some((Ok(rama::bytes::Bytes::from_static(b"first-frame\n")), 1)),
+                                    1 => {
+                                        tokio::time::sleep(Duration::from_millis(150)).await;
+                                        Some((Err(std::io::Error::other("upstream died")), 2))
+                                    }
+                                    _ => None,
+                                }
+                            });
+                            return Ok::<_, Infallible>(Response::new(Body::from_stream(frames)));
+                        }
                         if req.uri().request_target() == "/stream" {
                             // A stream that never finishes in time: the first frame now, the second two seconds later.
                             let frames = futures_util::stream::unfold(0u8, |n| async move {
@@ -75,7 +97,8 @@ async fn upstream(scope: &rama::graceful::Scope) -> (u16, Arc<AtomicUsize>, Vec<
                         }
                         let leaked = req.headers().contains_key("x-fault-session");
                         let conditional = req.headers().contains_key("if-none-match");
-                        let body = serde_json::json!({"path": req.uri().request_target(), "method": req.method().as_str(), "items": [1, 2, 3], "leaked": leaked, "conditional": conditional, "customerEmail": "someone@example.com"});
+                        let if_none_match = req.headers().get("if-none-match").and_then(|v| v.to_str().ok()).map(str::to_string);
+                        let body = serde_json::json!({"path": req.uri().request_target(), "method": req.method().as_str(), "items": [1, 2, 3], "leaked": leaked, "conditional": conditional, "if_none_match": if_none_match, "customerEmail": "someone@example.com"});
                         let mut resp = Response::new(Body::from(body.to_string()));
                         resp.headers_mut().insert("etag", rama::http::HeaderValue::from_static("\"v1\""));
                         Ok::<_, Infallible>(resp)
@@ -104,6 +127,8 @@ enum Verify {
     Roots,
     /// The system roots plus the test upstream's CA as `upstream_ca` (what --upstream-ca does).
     UpstreamCa,
+    /// An `upstream_ca` that is some other CA: still refused.
+    WrongCa,
 }
 
 async fn harness_full(yaml: &str, allow_private_tunnels: bool, upstream_proxy: Option<String>, verify: Verify) -> Harness {
@@ -116,7 +141,11 @@ async fn harness_full(yaml: &str, allow_private_tunnels: bool, upstream_proxy: O
         rules_dir: "examples".into(),
         allow_private_tunnels,
         verify_upstream: !matches!(verify, Verify::Off),
-        upstream_ca: matches!(verify, Verify::UpstreamCa).then(|| upstream_ca.clone()),
+        upstream_ca: match verify {
+            Verify::UpstreamCa => Some(upstream_ca.clone()),
+            Verify::WrongCa => Some(Ca::from_pem(&ca::generate_pem("some other CA").unwrap()).unwrap().cert_der().to_vec()),
+            _ => None,
+        },
         upstream_proxy,
         ..Default::default()
     };
@@ -334,15 +363,38 @@ async fn the_upstream_ca_is_what_lets_a_verified_forward_through_and_only_with_a
     let h = harness_full(TARGET, true, Some(up.to_string()), Verify::Roots).await;
     let refused = https(&h, &h.proxy_ca, &get("/hello")).await.unwrap();
     assert!(refused.starts_with("HTTP/1.1 502"), "without the anchor: {refused}");
+    // The wrong anchor: an --upstream-ca that did not sign the upstream's certificate is still refused.
+    let h = harness_full(TARGET, true, Some(up.to_string()), Verify::WrongCa).await;
+    let wrong = https(&h, &h.proxy_ca, &get("/hello")).await.unwrap();
+    assert!(wrong.starts_with("HTTP/1.1 502"), "with the wrong anchor: {wrong}");
     // The same, with --upstream-ca: forwarded through the upstream proxy and verified.
+    log.lock().unwrap().clear();
     let h = harness_full(TARGET, true, Some(up.to_string()), Verify::UpstreamCa).await;
     let resp = https(&h, &h.proxy_ca, &get("/hello")).await.unwrap();
     assert!(resp.starts_with("HTTP/1.1 200") && resp.contains(r#""path":"/hello""#), "with the anchor: {resp}");
-    assert!(!log.lock().unwrap().is_empty(), "it went through the upstream proxy");
+    assert!(!log.lock().unwrap().is_empty(), "this request went through the upstream proxy");
     // The anchor is ignored without an upstream proxy in front.
     let h = harness_full(TARGET, true, None, Verify::UpstreamCa).await;
     let direct = https(&h, &h.proxy_ca, &get("/hello")).await.unwrap();
     assert!(direct.starts_with("HTTP/1.1 502"), "no upstream proxy, no extra trust: {direct}");
+}
+
+#[tokio::test]
+async fn an_upstream_proxy_reply_head_over_8_kb_is_refused() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut b = [0u8; 512];
+        let _ = sock.read(&mut b).await;
+        // A status line then header bytes that never end the head: 8193 bytes in all.
+        let mut reply = b"HTTP/1.1 200 OK\r\nX: ".to_vec();
+        reply.resize(8193, b'a');
+        let _ = sock.write_all(&reply).await;
+        tokio::time::sleep(Duration::from_secs(10)).await; // held open: only the size check can end the read early
+    });
+    let refused = fault_proxy::upstream::dial(Some(&proxy), "93.184.216.34:443".parse().unwrap()).await.err().map(|e| format!("{e:#}"));
+    assert!(refused.as_deref().is_some_and(|e| e.contains("too long")), "refused for its size, not a timeout or EOF: {refused:?}");
 }
 
 #[tokio::test]
@@ -649,12 +701,12 @@ async fn a_no_cache_session_strips_validators_and_makes_every_answer_uncacheable
     let put_port = h.control.ok("POST", "/v1/sessions", Some(&put_session)).await.unwrap()["port"].as_u64().unwrap() as u16;
     let put = "PUT /put HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: *\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
     let kept = https_via(&h, ([127, 0, 0, 1], put_port).into(), &h.proxy_ca, put).await.unwrap();
-    assert!(kept.contains(r#""conditional":true"#), "{kept}");
+    assert!(kept.contains(r#""if_none_match":"*""#), "the exact precondition: {kept}");
     // Off by default (the option left out): the same request keeps its validator and the server's ETag.
     let plain = serde_json::json!({"name": "plain", "client": {"port": 0}, "document": doc}).to_string();
     let port = h.control.ok("POST", "/v1/sessions", Some(&plain)).await.unwrap()["port"].as_u64().unwrap() as u16;
     let plain = https_via(&h, ([127, 0, 0, 1], port).into(), &h.proxy_ca, &conditional("/bills")).await.unwrap().to_ascii_lowercase();
-    assert!(plain.contains(r#""conditional":true"#) && plain.contains("etag:"), "{plain}");
+    assert!(plain.contains(r#""if_none_match":"\"v1\"""#) && plain.contains("etag:"), "the exact validator: {plain}");
 }
 
 #[tokio::test]
@@ -700,6 +752,17 @@ async fn captured_bodies_are_redacted_copies_and_only_when_asked() {
     let cap = h.control.ok("GET", &format!("/v1/sessions/cap/flows/{later}/body"), None).await.unwrap();
     assert_eq!(cap["body"]["conditional"], "[redacted]", "{cap}");
     assert_eq!(cap["redacted"], serde_json::json!(["conditional", "customerEmail", "items", "method"]));
+    // The older capture, read again now, gets today's keys too: in the body endpoint, the HAR and the end's HAR.
+    let older = h.control.ok("GET", &format!("/v1/sessions/cap/flows/{id}/body"), None).await.unwrap();
+    assert_eq!(older["body"]["conditional"], "[redacted]", "{older}");
+    let in_har = |har: &serde_json::Value| -> String {
+        let e = har["log"]["entries"].as_array().unwrap().iter().find(|e| e["request"]["url"].as_str().unwrap().ends_with("/v2/bills")).unwrap().clone();
+        e["response"]["content"]["text"].as_str().unwrap().to_string()
+    };
+    let har = h.control.ok("GET", "/v1/sessions/cap/har", None).await.unwrap();
+    assert!(in_har(&har).contains(r#""conditional":"[redacted]""#), "{har}");
+    let ended = h.control.ok("DELETE", "/v1/sessions/cap?har=1", None).await.unwrap();
+    assert!(in_har(&ended["har"]).contains(r#""conditional":"[redacted]""#), "{ended}");
 
     // A session that didn't ask keeps nothing.
     let (status, _) = h.control.call("GET", &format!("/v1/sessions/default/flows/{id}/body"), None).await.unwrap();
@@ -774,6 +837,30 @@ async fn a_write_whose_session_ends_while_it_uploads_never_reaches_the_server() 
     let health = h.control.ok("GET", "/v1/health", None).await.unwrap();
     assert_eq!(health["orphaned_flows"], 1, "recorded nowhere, only counted: {health}");
     assert!(h.control.ok("GET", "/v1/sessions/brief/flows", None).await.unwrap()["flows"].as_array().unwrap().is_empty(), "not in the new session");
+}
+
+#[tokio::test]
+async fn a_throttled_body_the_upstream_breaks_is_recorded_as_incomplete_in_the_row_and_the_summary() {
+    let h = harness(&format!("{TARGET}rules:\n  - match: {{ path: /broken }}\n    throttle: {{ down_kbps: 64 }}\n"), false).await;
+    let _ = https(&h, &h.proxy_ca, &get("/broken")).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let flows = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap();
+    assert_eq!(flows["flows"][0]["outcome"], "throttled-incomplete", "{flows}");
+    let s = default_summary(&h);
+    assert_eq!((s.by_outcome.get("throttled-incomplete"), s.by_outcome.get("throttled")), (Some(&1), None), "{s:?}");
+}
+
+#[tokio::test]
+async fn a_capture_too_big_to_keep_still_streams_whole_and_stores_nothing() {
+    let h = harness("version: 1\n", false).await;
+    let body = serde_json::json!({"name": "cap-big", "client": {"port": 0}, "document": "version: 1\ntargets: [localhost]\n", "capture_bodies": true});
+    let port = h.control.ok("POST", "/v1/sessions", Some(&body.to_string())).await.unwrap()["port"].as_u64().unwrap() as u16;
+    let resp = https_via(&h, ([127, 0, 0, 1], port).into(), &h.proxy_ca, &get("/big")).await.unwrap();
+    assert!(resp.matches('x').count() == 300 * 1024 && resp.contains("\"}"), "the client gets all of it ({} bytes)", resp.len());
+    let flows = h.control.ok("GET", "/v1/sessions/cap-big/flows", None).await.unwrap();
+    let id = flows["flows"][0]["id"].as_u64().unwrap();
+    let (status, _) = h.control.call("GET", &format!("/v1/sessions/cap-big/flows/{id}/body"), None).await.unwrap();
+    assert_eq!(status, 404, "over 256 KB: not kept");
 }
 
 #[tokio::test]

@@ -18,6 +18,17 @@ pub fn wants_ca(head: &[u8]) -> bool {
     (method == "GET" || method == "HEAD") && port_ok && host.eq_ignore_ascii_case(HOST)
 }
 
+/// Whether a request to WireGuard's gateway address (origin form: `GET /ca.crt HTTP/1.1`) asks for the CA: a GET or
+/// HEAD of `/` or `/ca.crt`, with an HTTP/1.x version. Anything else there gets a 404.
+pub fn wants_ca_at_gateway(head: &[u8]) -> bool {
+    let Some(line) = std::str::from_utf8(head).ok().and_then(|t| t.split("\r\n").next()) else { return false };
+    let parts: Vec<&str> = line.split(' ').collect();
+    matches!(parts.as_slice(), [method, target, version] if (*method == "GET" || *method == "HEAD") && (*target == "/" || *target == "/ca.crt") && version.starts_with("HTTP/1."))
+}
+
+/// A bare 404 for anything else at the gateway address.
+pub const NOT_FOUND: &[u8] = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
 /// Whether the request is a HEAD (headers only, no body).
 pub fn is_head(head: &[u8]) -> bool {
     head.starts_with(b"HEAD ")
@@ -49,6 +60,17 @@ mod tests {
             assert!(!wants_ca(format!("{no}\r\n\r\n").as_bytes()), "{no}");
         }
         assert!(!wants_ca(&[0xff, 0xfe]));
+    }
+
+    #[test]
+    fn the_gateway_serves_the_ca_only_for_get_or_head_of_the_ca_paths() {
+        for yes in ["GET /ca.crt HTTP/1.1", "GET / HTTP/1.1", "HEAD /ca.crt HTTP/1.0"] {
+            assert!(wants_ca_at_gateway(format!("{yes}\r\nHost: 10.66.0.1\r\n\r\n").as_bytes()), "{yes}");
+        }
+        for no in ["POST /ca.crt HTTP/1.1", "GET /admin HTTP/1.1", "GET /ca.crt", "GET /ca.crt HTTP/2", "GET  /ca.crt HTTP/1.1", "GE", ""] {
+            assert!(!wants_ca_at_gateway(format!("{no}\r\n\r\n").as_bytes()), "{no}");
+        }
+        assert!(!wants_ca_at_gateway(&[0xff, 0xfe, b'\r', b'\n']));
     }
 
     #[test]

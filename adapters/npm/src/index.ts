@@ -192,16 +192,18 @@ export class Session {
   }
 
   /** The session's flows as a HAR 1.2 document (redacted; captured bodies only). */
-  har(): Promise<{ log: { entries: unknown[] } }> {
-    return this.#fp.call("GET", this.#path("/har"));
+  har(options: { share?: boolean } = {}): Promise<{ log: { entries: unknown[] } }> {
+    return this.#fp.call("GET", this.#path(options.share ? "/har?share=1" : "/har"));
   }
 
   /**
    * End the session; returns its final summary and expectation results. Its port closes. With `{ har: true }` the
-   * result also holds `har`, built in the same step from exactly the flows the summary counts.
+   * result also holds `har`, built in the same step from the same flow log as the summary (the HAR holds the request
+   * flows still in the log, the newest 10,000; the summary counts every flow and connection); `share: true` makes it
+   * share-safe (id-like path segments as `{id}`, no bodies).
    */
-  end(options: { har?: boolean } = {}): Promise<{ flows: unknown; rules: unknown[]; expectations: { passed: boolean }[]; har?: { log: { entries: unknown[] } } }> {
-    return this.#fp.call("DELETE", this.#path(options.har ? "?har=1" : ""));
+  end(options: { har?: boolean; share?: boolean } = {}): Promise<{ flows: unknown; rules: unknown[]; expectations: { passed: boolean }[]; har?: { log: { entries: unknown[] } } }> {
+    return this.#fp.call("DELETE", this.#path(options.har ? (options.share ? "?har=1&share=1" : "?har=1") : ""));
   }
 }
 

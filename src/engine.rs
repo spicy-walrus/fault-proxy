@@ -98,6 +98,8 @@ struct Seen {
     headers: Vec<(String, String)>,
     body: Option<Value>,
     at: Instant,
+    /// Approximate bytes held, for the budget.
+    size: usize,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -121,6 +123,8 @@ pub struct Engine {
     allow_writes: Vec<(WriteAllowance, PathPattern)>,
     expectations: Vec<(Expectation, Compiled, Instant)>,
     seen: VecDeque<Seen>,
+    /// Bytes held by `seen` (approximate), kept under SEEN_BUDGET.
+    seen_bytes: usize,
     rng: SplitMix64,
     pub write_block: bool,
     next_id: u64,
@@ -129,8 +133,26 @@ pub struct Engine {
 }
 
 /// Requests kept for expectations and `wait`.
-/// shortcut: counts only see the newest SEEN_KEEP requests; raise it if a test needs more in one session.
+/// shortcut: counts only see the newest SEEN_KEEP requests, within SEEN_BUDGET bytes; raise them if a test needs more.
 const SEEN_KEEP: usize = 10_000;
+/// The request history for wait and verify holds at most this many bytes per session (oldest dropped first).
+pub const SEEN_BUDGET: usize = 8 * 1024 * 1024;
+/// Header values never kept in the history (presence only): credentials have no place in a later wait or verify.
+const SECRET_HEADERS: [&str; 4] = ["authorization", "cookie", "set-cookie", "proxy-authorization"];
+/// What a secret header's value reads as in the history.
+pub const NOT_KEPT: &str = "[not kept]";
+
+/// A request's headers as the history keeps them: secret values replaced, names lower-cased.
+fn kept_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(k, v)| {
+            let k = k.to_ascii_lowercase();
+            let v = if SECRET_HEADERS.contains(&k.as_str()) { NOT_KEPT.to_string() } else { v.clone() };
+            (k, v)
+        })
+        .collect()
+}
 
 const SAFE_METHODS: [&str; 3] = ["GET", "HEAD", "OPTIONS"];
 
@@ -152,6 +174,7 @@ impl Engine {
             allow_writes: Vec::new(),
             expectations: Vec::new(),
             seen: VecDeque::new(),
+            seen_bytes: 0,
             rng: SplitMix64(seed),
             write_block: true,
             next_id: 1,
@@ -237,15 +260,26 @@ impl Engine {
 
     /// Decide what happens to `req`, and record it for expectations.
     pub fn decide(&mut self, req: &Request<'_>, now: Instant) -> Decision {
-        if self.seen.len() == SEEN_KEEP {
-            self.seen.pop_front();
+        let headers = kept_headers(req.headers);
+        let size = req.host.len()
+            + req.method.len()
+            + req.path.len()
+            + req.query.map_or(0, str::len)
+            + headers.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
+            + req.body.map_or(0, |b| serde_json::to_vec(b).map_or(0, |v| v.len()));
+        while self.seen.len() >= SEEN_KEEP || (!self.seen.is_empty() && self.seen_bytes + size > SEEN_BUDGET) {
+            if let Some(old) = self.seen.pop_front() {
+                self.seen_bytes -= old.size;
+            }
         }
+        self.seen_bytes += size;
         self.seen.push_back(Seen {
+            size,
             host: req.host.to_ascii_lowercase(),
             method: req.method.to_ascii_uppercase(),
             path: req.path.to_string(),
             query: req.query.map(str::to_string),
-            headers: req.headers.to_vec(),
+            headers,
             body: req.body.cloned(),
             at: now,
         });
@@ -343,6 +377,7 @@ impl Engine {
     /// Forget recorded requests and counters; keep the rules (control API `reset`).
     pub fn reset(&mut self, now: Instant) {
         self.seen.clear();
+        self.seen_bytes = 0;
         self.last_armed = now;
         for r in &mut self.rules {
             r.matches = 0;

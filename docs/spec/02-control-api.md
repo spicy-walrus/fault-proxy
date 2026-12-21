@@ -11,7 +11,7 @@ The MCP server and the CLI are clients of the same engine and expose the same op
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/health` | Version, modes listening, ports, CA fingerprint |
+| GET | `/v1/health` | Version, modes listening, ports, CA fingerprint, `orphaned_flows` (requests whose session ended before they were decided or finished; recorded nowhere) |
 | GET | `/v1/state` | Targets, sessions, armed rules, counters |
 
 ## Sessions
@@ -20,8 +20,8 @@ The MCP server and the CLI are clients of the same engine and expose the same op
 |---|---|---|
 | GET | `/v1/sessions` | List: name, client, rule count, flow count |
 | POST | `/v1/sessions` | Create `{name, client?: {wireguard_peer?, source?, port?}, seed?, document?}`; `port` opens a proxy listener for the session (0 = any free port, returned), closed when it ends; 409 if the name, client or port is taken |
-| GET | `/v1/sessions/{id}` | Rules, counters, expectation status |
-| DELETE | `/v1/sessions/{id}` | End: returns the session summary, disarms its rules. `?har=1` adds `har`, built in the same step from the same flows (minus connection-only ones, which have no request line) |
+| GET | `/v1/sessions/{id}` | Rules, expectation status, `write_block`, `no_cache`, `capture_bodies` |
+| DELETE | `/v1/sessions/{id}` | End: returns the session summary, disarms its rules. `?har=1` adds `har`, built in the same step from the same flow log (minus connection-only ones, which have no request line); `&share=1` makes it share-safe as for `/har` |
 | POST | `/v1/sessions/{id}/reset` | Clear counters and flows, keep rules |
 
 A default session (`default`) always exists for clients that never create one, and can't be ended. Routing: own proxy
@@ -44,11 +44,11 @@ forwards the request unchanged.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/sessions/{id}/flows` | Newest first. `limit` (default 100, max 1000), `host`, `outcome`, `path` (rules path syntax), `method`, `status`, `rule`, `since` (flow id, exclusive). With `since`, the page is the oldest `limit` matches after it, so polling with the newest id seen skips nothing among the flows still kept (the newest 10,000 per session). Values are percent-decoded; a bad value is a 400 |
+| GET | `/v1/sessions/{id}/flows` | Newest first. `limit` (default 100, max 1000), `host`, `outcome`, `path` (rules path syntax), `method`, `status`, `rule`, `since` (flow id, exclusive). With `since`, the page is the oldest `limit` matches after it, so polling with the newest id seen skips nothing among the flows still kept (the newest 10,000 per session). Values are percent-decoded, `+` as a space (send a literal plus as `%2B`); a bad value is a 400 |
 | GET | `/v1/sessions/{id}/flows/{flow}` | One flow, plus `curl`: a cURL command for its method and URL (null for a connection-only flow) |
-| GET | `/v1/sessions/{id}/flows/{flow}/body` | The captured, redacted JSON body of a forwarded flow (sessions created with `capture_bodies: true`, optional `redact` key list) |
-| — | `http://fault-proxy.test/` through the proxy | The CA certificate as a download, for a device whose proxy is set to fault-proxy (`.test` never resolves elsewhere) |
-| GET | `/v1/sessions/{id}/har` | HAR 1.2 export: method, URL (path only, never the query), status, timing (a throttled flow's time runs to the end of its paced body), `_outcome` and `_rule` per request (connection-only flows left out); response content only for captured bodies (already redacted); no header values or request bodies |
+| GET | `/v1/sessions/{id}/flows/{flow}/body` | The captured, redacted JSON body of a forwarded flow (sessions created with `capture_bodies: true`, optional `redact` key list). The body streams to the client unchanged while a copy is kept: JSON up to 256 KB, the last 50 per session |
+| — | `http://fault-proxy.test/` through the proxy | The CA certificate as a download, for a device whose proxy is set to fault-proxy (`.test` never resolves elsewhere). Over WireGuard, `http://<gateway>/` or `/ca.crt` (GET or HEAD; anything else there is a 404) |
+| GET | `/v1/sessions/{id}/har` | HAR 1.2 export: method, URL (path only, never the query), status, timing (a throttled flow's time runs to the end of its paced body), `_outcome` and `_rule` per request (connection-only flows left out); response content only for captured bodies (already redacted); no header values or request bodies. `?share=1`: id-like path segments (all digits, a UUID, or 16+ letters-and-digits with a digit) become `{id}` and no bodies are included |
 | GET | `/v1/sessions/{id}/summary` | Counts per rule and outcome, expectation results |
 | GET | `/v1/sessions/{id}/events` | Server-Sent Events: `flow`, `rule-exhausted`, `expectation`, `device` |
 

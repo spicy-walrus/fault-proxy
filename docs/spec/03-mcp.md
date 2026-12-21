@@ -56,7 +56,7 @@ Client config example (Claude Code / Codex):
 | `session_list` | read-only | Sessions with rule and flow counts, and which one this connection uses |
 | `session_summary` | read-only | Counts per rule and outcome, expectation results, blocked writes |
 | `session_reset` | idempotent | Clear counters and flows, keep rules |
-| `session_end` | destructive | Disarm everything in it and return the final summary |
+| `session_end` | destructive | Disarm everything in it and return the final summary; `har_path` (+ `har_share`) also writes its HAR to a new file, and a failed write keeps the summary with `har_error` |
 
 ### Rules and scenarios
 
@@ -96,7 +96,7 @@ All take `match` (at least `path` or `path_regex`) and optional `limits`.
 | `flow_get` | read-only | One flow and a cURL command for its method and URL (no headers, body or query are kept). Planned: `include_body` |
 | `traffic_summary` | read-only | Top endpoints, status mix, errors, slowest calls, for a time window |
 | `endpoints_discover` | read-only | Distinct `method + path template` seen (ids collapsed to `{id}`), with counts, statuses and a structure-only body shape — the starting point for writing rules |
-| `har_export` | writes a new file | Write a redacted HAR to a new local file (an existing one is refused); returns the path and entry count |
+| `har_export` | writes a new file | Write a redacted HAR to a new local file (an existing one is refused); `share: true` for a share-safe one; returns the path and entry count |
 
 ### Synchronising and asserting
 

@@ -14,10 +14,15 @@ use tokio::net::TcpStream;
 const MAX_REPLY: usize = 8192;
 
 /// An upstream proxy address must be `host:port` with a numeric port (`[v6]:port` for IPv6).
+/// The value is not echoed back: a mistyped one can hold credentials (`user:pass@host:port`).
 pub fn check_address(addr: &str) -> Result<(), String> {
-    let bad = || format!("--upstream-proxy {addr}: expected host:port, e.g. 127.0.0.1:9090");
+    let bad = || "--upstream-proxy: expected host:port, e.g. 127.0.0.1:9090 or [::1]:9090".to_string();
     let (host, port) = addr.rsplit_once(':').ok_or_else(bad)?;
-    let host_ok = !host.is_empty() && !host.contains(['/', '@', ' ']) && (!host.contains(':') || (host.starts_with('[') && host.ends_with(']')));
+    let host_ok = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        Some(v6) => v6.parse::<std::net::Ipv6Addr>().is_ok(),
+        // A DNS name or IPv4 address: labels of letters, digits and hyphens.
+        None => !host.is_empty() && host.split('.').all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')),
+    };
     if host_ok && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p > 0) { Ok(()) } else { Err(bad()) }
 }
 
@@ -84,8 +89,9 @@ mod tests {
         for ok in ["127.0.0.1:9090", "localhost:8888", "proxy.example.com:3128", "[::1]:9090"] {
             assert!(check_address(ok).is_ok(), "{ok}");
         }
-        for bad in ["localhost", "localhost:", ":9090", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:+80", "http://h:1", "u@h:1", "::1:9090", "[::1:9090", "::1]:9090", "h :1"] {
-            assert!(check_address(bad).is_err(), "{bad}");
+        for bad in ["localhost", "localhost:", ":9090", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:+80", "http://h:1", "u@h:1", "::1:9090", "[::1:9090", "::1]:9090", "h :1", "[]:9090", "[not:ipv6]:9090", "host?x:9090", "a..b:1", "user:pw@h:1"] {
+            // One fixed message: the value itself (it may hold credentials) is never echoed.
+            assert_eq!(check_address(bad), Err("--upstream-proxy: expected host:port, e.g. 127.0.0.1:9090 or [::1]:9090".to_string()), "{bad}");
         }
     }
 

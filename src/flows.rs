@@ -109,14 +109,24 @@ impl FlowLog {
     }
 
     /// A flow whose body was still streaming when it was recorded has finished: its duration becomes `ms`, and
-    /// `outcome`, if given, replaces its outcome (e.g. a transfer that did not complete).
+    /// `outcome`, if given, replaces its outcome (e.g. a transfer that did not complete), in the summary too.
     pub fn finish(&mut self, id: u64, ms: u64, outcome: Option<&str>) {
-        if let Some(f) = self.flows.iter_mut().rev().find(|f| f.id == id) {
-            f.duration_ms = ms;
-            if let Some(o) = outcome {
-                f.outcome = o.to_string();
+        let Some(f) = self.flows.iter_mut().rev().find(|f| f.id == id) else { return };
+        f.duration_ms = ms;
+        let Some(new) = outcome.filter(|o| *o != f.outcome) else { return };
+        if let Some(n) = self.summary.by_outcome.get_mut(&f.outcome) {
+            *n -= 1;
+            if *n == 0 {
+                self.summary.by_outcome.remove(&f.outcome);
             }
         }
+        *self.summary.by_outcome.entry(new.to_string()).or_default() += 1;
+        f.outcome = new.to_string();
+    }
+
+    /// The flows, oldest first, without copying them.
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Flow> {
+        self.flows.iter()
     }
 
     /// One flow by id, without copying the log.
@@ -163,17 +173,17 @@ pub struct FlowFilter {
 impl FlowFilter {
     /// The matching flows from `log` (oldest first), newest first. With `since`, the page is the OLDEST `limit`
     /// matches after it, so a caller that polls with the newest id it saw never skips a flow.
-    pub fn pick(&self, log: Vec<Flow>) -> Vec<Flow> {
+    /// `log` is oldest first; only the flows on the page are copied.
+    pub fn pick<'a>(&self, log: impl DoubleEndedIterator<Item = &'a Flow>) -> Vec<Flow> {
         let limit = self.limit.unwrap_or(100).min(1000);
-        let matched = log.into_iter().filter(|f| self.matches(f));
-        let mut page: Vec<Flow> = if self.since.is_some() {
-            matched.take(limit).collect()
+        let mut matched = log.filter(|f| self.matches(f));
+        if self.since.is_some() {
+            let mut page: Vec<Flow> = matched.by_ref().take(limit).cloned().collect();
+            page.reverse();
+            page
         } else {
-            let all: Vec<Flow> = matched.collect();
-            all[all.len().saturating_sub(limit)..].to_vec()
-        };
-        page.reverse();
-        page
+            matched.rev().take(limit).cloned().collect()
+        }
     }
 
     /// From a query string (`host`, `outcome`, `path`, `method`, `status`, `rule`, `since`; values
@@ -208,7 +218,7 @@ impl FlowFilter {
     }
 }
 
-/// Decode `%XX` escapes; `+` stays a plus (paths use it literally).
+/// Decode `%XX` escapes and `+` as a space (form encoding, as URLSearchParams sends); a literal plus is `%2B`.
 fn percent_decode(s: &str) -> Result<String, String> {
     let bad = || format!("bad escape in {s}");
     let mut out = Vec::with_capacity(s.len());
@@ -223,7 +233,7 @@ fn percent_decode(s: &str) -> Result<String, String> {
             out.push(u8::from_str_radix(hex, 16).map_err(|_| bad())?);
             rest = after;
         } else {
-            out.push(b);
+            out.push(if b == b'+' { b' ' } else { b }); // form encoding: a literal plus comes as %2B
             rest = tail;
         }
     }
@@ -274,6 +284,13 @@ mod tests {
         let list = log.list();
         assert_eq!((list[0].id, list[0].duration_ms, list[0].outcome.as_str()), (a, 1234, "throttled"));
         assert_eq!((list[1].id, list[1].duration_ms, list[1].outcome.as_str()), (b, 5, "throttled-incomplete"));
+        assert_eq!(log.summary().by_outcome.get("throttled"), Some(&1), "the summary moves with the row");
+        assert_eq!(log.summary().by_outcome.get("throttled-incomplete"), Some(&1));
+        log.finish(b, 6, Some("throttled-incomplete"));
+        assert_eq!(log.summary().by_outcome.get("throttled-incomplete"), Some(&1), "the same outcome again counts once");
+        log.finish(a, 7, Some("throttled-incomplete"));
+        assert_eq!(log.summary().by_outcome.get("throttled"), None, "an emptied outcome is dropped");
+        assert_eq!(log.summary().total, 2);
         assert_eq!(log.get(b).map(|f| f.id), Some(b));
         assert_eq!(log.get(999), None);
     }
@@ -318,7 +335,7 @@ mod tests {
     #[test]
     fn a_page_after_since_is_the_oldest_matches_so_polling_skips_nothing() {
         let log: Vec<Flow> = (1..=70).map(|id| Flow { id, ..sample() }).collect();
-        let ids = |q: &str| FlowFilter::from_query(q).unwrap().pick(log.clone()).iter().map(|f| f.id).collect::<Vec<_>>();
+        let ids = |q: &str| FlowFilter::from_query(q).unwrap().pick(log.iter()).iter().map(|f| f.id).collect::<Vec<_>>();
         assert_eq!(ids("limit=3"), [70, 69, 68], "no since: the newest, newest first");
         assert_eq!(ids("since=10&limit=3"), [13, 12, 11], "since: the oldest after it, still newest first");
         assert_eq!(ids("since=68&limit=50"), [70, 69]);
@@ -326,12 +343,19 @@ mod tests {
         assert_eq!(ids("").len(), 70, "default limit 100");
         assert_eq!(ids("limit=5000").len(), 70, "capped, never an error for a large limit");
         let long: Vec<Flow> = (1..=1500).map(|id| Flow { id, ..sample() }).collect();
-        assert_eq!(FlowFilter::from_query("limit=5000").unwrap().pick(long).len(), 1000, "at most 1000");
+        assert_eq!(FlowFilter::from_query("limit=5000").unwrap().pick(long.iter()).len(), 1000, "at most 1000");
+        let many: Vec<Flow> = (1..=101).map(|id| Flow { id, ..sample() }).collect();
+        let page = FlowFilter::from_query("").unwrap().pick(many.iter());
+        assert_eq!((page.len(), page[0].id, page[99].id), (100, 101, 2), "default 100, newest first");
+        let odd: Vec<Flow> = (1..=10).map(|id| Flow { id, status: Some(if id % 2 == 0 { 200 } else { 503 }), ..sample() }).collect();
+        let pick = |q: &str| FlowFilter::from_query(q).unwrap().pick(odd.iter()).iter().map(|f| f.id).collect::<Vec<_>>();
+        assert_eq!(pick("status=503&since=2&limit=2"), [5, 3], "the oldest matching after since, newest first");
+        assert_eq!(pick("status=503&since=5&limit=2"), [9, 7], "the next page");
     }
 
     #[test]
     fn filter_values_are_percent_decoded_and_checked() {
-        assert_eq!(percent_decode("a%20b%2Fc+d").unwrap(), "a b/c+d");
+        assert_eq!(percent_decode("a%20b%2Fc+d%2Be").unwrap(), "a b/c d+e");
         for bad in ["status=abc", "since=-1", "path=%zz", "path=%2", "path=%+1", "path=no-slash", "host=%FF", "limit=abc", "limit=-1"] {
             assert!(FlowFilter::from_query(bad).is_err(), "{bad} should be refused");
         }

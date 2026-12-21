@@ -411,7 +411,7 @@ async fn main() -> Result<()> {
                 }
                 SessionAction::List => print(&c.ok("GET", "/v1/sessions", None).await?),
                 SessionAction::End { name, har, share } => {
-                    // The HAR comes back with the end itself, from the same flows as the summary. It is staged first
+                    // The HAR comes back with the end itself, from the same flow log as the summary. It is staged first
                     // (a bad path fails while the session still exists) and only a complete file replaces one at the path.
                     let staged = har.as_ref().map(|p| client::Staged::stage(p, true).with_context(|| format!("{} (the session was not ended)", p.display()))).transpose()?;
                     let query = match (staged.is_some(), share) {

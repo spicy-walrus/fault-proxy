@@ -212,7 +212,7 @@ async fn route(req: Request, c: &Control) -> Response {
             match ended {
             Ok(s) => {
                 let mut out = json!({"ended": name, "flows": s.flows.summary(), "rules": s.engine.rules(), "expectations": s.engine.verify()});
-                // ?har=1: the HAR of exactly the flows in this summary (the session is already out of the map, so
+                // ?har=1: the HAR from the same flow log as this summary (the session is already out of the map, so
                 // nothing more can be recorded against it).
                 if query_param(&query, "har").as_deref() == Some("1") {
                     let keys = s.capture.as_ref().map(|c| c.redact.clone()).unwrap_or_default();
@@ -227,7 +227,10 @@ async fn route(req: Request, c: &Control) -> Response {
         (&Method::GET, ["v1", "sessions", name]) => {
             let mut g = sessions!();
             let s = session!(g, name);
-            reply(StatusCode::OK, json!({"name": s.name, "client": s.client, "rules": s.engine.rules(), "expectations": s.engine.verify(), "write_block": s.engine.write_block}))
+            reply(
+                StatusCode::OK,
+                json!({"name": s.name, "client": s.client, "rules": s.engine.rules(), "expectations": s.engine.verify(), "write_block": s.engine.write_block, "no_cache": s.no_cache, "capture_bodies": s.capture.is_some()}),
+            )
         }
         (&Method::GET, ["v1", "sessions", name, "rules"]) => {
             let mut g = sessions!();
@@ -302,12 +305,14 @@ async fn route(req: Request, c: &Control) -> Response {
             reply(StatusCode::OK, json!({"reset": true}))
         }
         (&Method::GET, ["v1", "sessions", name, "flows"]) => {
-            let flows = {
-                let mut g = sessions!();
-                session!(g, name).flows.list()
-            };
             match crate::flows::FlowFilter::from_query(&query) {
-                Ok(filter) => reply(StatusCode::OK, json!({"flows": filter.pick(flows)})),
+                Ok(filter) => {
+                    let page = {
+                        let mut g = sessions!();
+                        filter.pick(session!(g, name).flows.iter())
+                    };
+                    reply(StatusCode::OK, json!({"flows": page}))
+                }
                 Err(e) => problem(StatusCode::BAD_REQUEST, e),
             }
         }
@@ -323,12 +328,15 @@ async fn route(req: Request, c: &Control) -> Response {
             }
         }
         (&Method::GET, ["v1", "sessions", name, "flows", id, "body"]) => {
-            let mut g = sessions!();
-            let s = session!(g, name);
-            let keys = s.capture.as_ref().map(|c| c.redact.clone()).unwrap_or_default();
-            match id.parse::<u64>().ok().and_then(|id| s.captures.get(id)) {
+            // Copied out under the lock, redacted after it (up to 256 KB of JSON to walk).
+            let (found, capturing, keys) = {
+                let mut g = sessions!();
+                let s = session!(g, name);
+                (id.parse::<u64>().ok().and_then(|id| s.captures.get(id).cloned()), s.capture.is_some(), s.capture.as_ref().map(|c| c.redact.clone()).unwrap_or_default())
+            };
+            match found {
                 Some(c) => reply(StatusCode::OK, serde_json::to_value(c.redacted_again(&keys)).unwrap_or_default()),
-                None if s.capture.is_none() => problem(StatusCode::NOT_FOUND, format!("session {name} doesn't capture bodies: create it with capture_bodies")),
+                None if !capturing => problem(StatusCode::NOT_FOUND, format!("session {name} doesn't capture bodies: create it with capture_bodies")),
                 None => problem(StatusCode::NOT_FOUND, format!("no captured body for flow {id}: only forwarded JSON responses up to 256 KB, last 50 kept")),
             }
         }

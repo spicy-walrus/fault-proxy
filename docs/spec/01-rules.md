@@ -88,7 +88,7 @@ rule's `on_error: fail` option turns that into a 502 instead.
 | `truncate` | Send headers and `after_bytes` of the real or fixture body, then close |
 | `slow_body` | Drip the body at `bytes_per_sec` |
 | `malformed` | Valid headers, body replaced with invalid JSON (or `body_text`) |
-| `tls_alert` | Fail the TLS handshake for this host (`alert: handshake_failure` by default) |
+| `tls_alert` | Close the connection (shortcut: no real TLS alert record is sent yet, so a client sees a closed connection) |
 | `h2_rst_stream` | HTTP/2 only: reset the stream with `error_code` (default `INTERNAL_ERROR`) |
 | `dns_fail` | WireGuard mode only: answer the host's DNS query with `SERVFAIL` or `NXDOMAIN` |
 
@@ -98,7 +98,9 @@ rule's `on_error: fail` option turns that into a 502 instead.
 long as its body takes to upload at `up_kbps`, forwards it, then streams the response body at `down_kbps` as it
 arrives (kilobits a second; each at least 1, both optional), so a long-lived stream such as server-sent events
 still flows. HEAD and bodyless responses are not paced. The flow's time runs to the end of the paced body, and a
-transfer the client abandons is recorded as `throttled-incomplete`. HTTP trailers are not passed on. Packet loss (`loss_pct`) is refused: a proxy sees requests,
+transfer that ends early (the client leaves or the upstream fails mid-body) is recorded as `throttled-incomplete`,
+in the flow and the summary; one still streaming reads `throttled`. HTTP trailers pass through. `fail: slow_body`
+drips the real body as it streams in, never buffering it. Packet loss (`loss_pct`) is refused: a proxy sees requests,
 not packets. For a share of failed requests use `fail` with `limits.probability`.
 
 ### `block`

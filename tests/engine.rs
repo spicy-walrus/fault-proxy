@@ -288,10 +288,11 @@ fn mutation_survivors_validation_and_counts() {
     assert_eq!(fault_proxy::rules::transfer_ms(0, 64), 0);
     assert_eq!(fault_proxy::rules::transfer_ms(10, 0), 80, "0 kbps is treated as 1, never a divide by zero");
     assert_eq!(fault_proxy::rules::kbps_to_bytes_per_sec(256), 32_000);
-    assert_eq!(fault_proxy::rules::bytes_ms(1, 1), 1000, "1 byte at 1 B/s is a second");
-    assert_eq!(fault_proxy::rules::bytes_ms(13, 125), 104, "13 bytes at 1 kbps");
-    assert_eq!(fault_proxy::rules::bytes_ms(1, 3), 334, "rounds up");
-    assert_eq!(fault_proxy::rules::bytes_ms(5, 0), 5000, "0 B/s is treated as 1");
+    assert_eq!(fault_proxy::rules::bytes_us(1, 1), 1_000_000, "1 byte at 1 B/s is a second");
+    assert_eq!(fault_proxy::rules::bytes_us(13, 125), 104_000, "13 bytes at 1 kbps");
+    assert_eq!(fault_proxy::rules::bytes_us(1, 3), 333_334, "rounds up");
+    assert_eq!(fault_proxy::rules::bytes_us(1, 1_000_000), 1, "a byte at 1 MB/s: a microsecond, not a millisecond");
+    assert_eq!(fault_proxy::rules::bytes_us(5, 0), 5_000_000, "0 B/s is treated as 1");
     assert_eq!(fault_proxy::rules::kbps_to_bytes_per_sec(20_000_000_000_000_000), 2_500_000_000_000_000_000, "exact when it fits");
     assert_eq!(fault_proxy::rules::kbps_to_bytes_per_sec(u64::MAX), u64::MAX, "saturates, never overflows");
     assert_eq!(fault_proxy::rules::transfer_ms(u64::MAX as usize / 4, 1), u64::MAX, "saturates, never overflows");
@@ -315,4 +316,28 @@ fn the_requests_kept_for_expectations_are_capped() {
         e.decide(&get("/x"), now);
     }
     assert_eq!(e.verify()[0].count, 10_000, "only the newest 10,000 requests are kept");
+}
+
+#[test]
+fn the_request_history_keeps_no_credentials_and_stays_within_its_byte_budget() {
+    let (mut e, now) = engine("version: 1\ntargets: [api.example.com]\n");
+    let headers = vec![("Authorization".to_string(), "Bearer secret-1".to_string()), ("Cookie".to_string(), "sid=abc".to_string()), ("X-Trace".to_string(), "t-1".to_string())];
+    e.decide(&Request { host: "api.example.com", method: "GET", path: "/me", headers: &headers, ..Default::default() }, now);
+    let count = |e: &Engine, m: serde_json::Value| e.count_matching(&serde_json::from_value(m).unwrap(), now).unwrap();
+    assert_eq!(count(&e, json!({"path": "/me", "headers": {"authorization": "Bearer secret-1"}})), 0, "the token is not kept");
+    assert_eq!(count(&e, json!({"path": "/me", "headers": {"cookie": "sid=abc"}})), 0, "nor the cookie");
+    assert_eq!(count(&e, json!({"path": "/me", "headers": {"authorization": fault_proxy::engine::NOT_KEPT}})), 1, "only that it was there");
+    assert_eq!(count(&e, json!({"path": "/me", "headers": {"x-trace": "t-1"}})), 1, "other headers are kept");
+
+    // About 1 MB a request against an 8 MB budget: the oldest go, the newest stays.
+    let big = json!({"blob": "x".repeat(1024 * 1024)});
+    for i in 0..12 {
+        let path = format!("/upload/{i}");
+        e.decide(&Request { host: "api.example.com", method: "POST", path: &path, body: Some(&big), ..Default::default() }, now);
+    }
+    let kept = count(&e, json!({"path": "/upload/**"}));
+    assert!((1..12).contains(&kept), "kept {kept} of 12");
+    assert!(kept <= (fault_proxy::engine::SEEN_BUDGET / (1024 * 1024)) as u64, "within the budget: {kept}");
+    assert_eq!(count(&e, json!({"path": "/upload/11"})), 1, "the newest is kept");
+    assert_eq!(count(&e, json!({"path": "/upload/0"})), 0, "the oldest went first");
 }

@@ -87,11 +87,18 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 5. **Redaction.** Flow logs keep method, host, path (as sent), status and outcome: never the query, header values
    or request bodies. Response bodies are only stored when capture is turned on for that session, with keys on
    the redaction list masked (at capture and again when read or exported). For `wait` and `verify`, a targeted
-   session keeps its newest 10,000 decrypted requests in memory; they are never written out.
+   session keeps its newest decrypted requests in memory (at most 10,000 and 8 MB, oldest dropped first); the
+   values of `Authorization`, `Cookie`, `Set-Cookie` and `Proxy-Authorization` are never kept (only that they
+   were sent), and nothing is written out. A HAR is full local evidence (file mode `0600`); `har --share` writes
+   one meant to leave the machine: id-like path segments as `{id}`, no bodies.
+   A request belongs to the session it arrived under. If that session ends (or is replaced by one of the same
+   name) before the request is decided or finished, a read is forwarded with no rules, a write is blocked, and
+   the flow is recorded nowhere: only counted as `orphaned_flows` in `/v1/health`.
 6. **One CA per home folder**, stored there with `0600` permissions, never in a repository. Its SHA-256
    fingerprint is shown by `fault-proxy ca show` so trust can be checked on each device. Each new CA gets its own
    name, so on Android it gets its own user-CA file; `device attach --ca` refuses a file that already holds a
-   different CA instead of replacing it.
+   different CA (compared as DER bytes) instead of replacing it. Attach, detach and restore hold a machine-wide
+   lock per device while they check and change it.
 
 ## Stages
 

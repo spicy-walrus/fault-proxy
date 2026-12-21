@@ -367,9 +367,9 @@ pub fn transfer_ms(len: usize, kbps: u64) -> u64 {
     (len as u64).saturating_mul(8).div_ceil(kbps.max(1))
 }
 
-/// Milliseconds to send `len` bytes at `bytes_per_sec`, rounded up (0 bytes/s is treated as 1).
-pub fn bytes_ms(len: usize, bytes_per_sec: u64) -> u64 {
-    (len as u64).saturating_mul(1000).div_ceil(bytes_per_sec.max(1))
+/// Microseconds to send `len` bytes at `bytes_per_sec`, rounded up (0 bytes/s is treated as 1).
+pub fn bytes_us(len: u64, bytes_per_sec: u64) -> u64 {
+    len.saturating_mul(1_000_000).div_ceil(bytes_per_sec.max(1))
 }
 
 /// `kbps` kilobits a second as bytes a second.

@@ -37,7 +37,7 @@ forwards the request unchanged.
 | GET | `/v1/sessions/{id}/rules` | List with hit counts and remaining limits |
 | DELETE | `/v1/sessions/{id}/rules/{rule}` | Disarm one. `?arm=N` (the token arming returned): only that arming, so a rule someone re-armed since under the same id is left alone (404) |
 | DELETE | `/v1/sessions/{id}/rules` | Disarm all |
-| POST | `/v1/sessions/{id}/scenarios` | Arm a rules document (its rules, expectations and redact keys) → `{armed: [ids], warnings: [...]}`: what it won't do in a running session (its targets and allow_writes stay as the session was created; a rule that will never see a request) |
+| POST | `/v1/sessions/{id}/scenarios` | Arm a rules document (its rules, expectations and redact keys) → `{armed: [ids], arms: [tokens], warnings: [...]}` (`arms[i]` is `armed[i]`'s token, for `DELETE ...?arm=`): what it won't do in a running session (its targets and allow_writes stay as the session was created; a rule that will never see a request) |
 | POST | `/v1/lint` | Validate a rules document without arming it |
 
 ## Flows and evidence
@@ -55,7 +55,7 @@ forwards the request unchanged.
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/v1/sessions/{id}/mark` | `{mark}`: a point in the session's time. Take it right before an action; `flows/wait?after=MARK` then counts only requests that started after it, so a request already in flight (a background refresh) can't stand in, however late it finishes. It shows a request started after the mark, not that the action sent it |
+| POST | `/v1/sessions/{id}/mark` | `{mark}`: a point in the session's time. Take it right before an action; `flows/wait?after=MARK` then counts only requests that started after it, so a request already in flight (a background refresh) can't stand in, however late it finishes. It shows a request started after the mark, not that the action sent it. A mark is daemon time, not tied to one session: hold the same session from the mark to the wait (a replacement started in between isn't refused until the wait begins). Arming tokens likewise hold for one daemon's life |
 | POST | `/v1/sessions/{id}/flows/wait` | Block until `count` (default 1, at least 1) flows with a final outcome match the flow filters (`rule`, `status`, `outcome`, `path`, `method`, `host`; query string) → `{matched, flows: [ids]}`, or 408; `timeout_ms` (default 5000, max 120000). Only flows of this run: requests that started at or after the last arm or reset (exact times) and, with `since`, after that flow id too (a log position); with `after`, only requests started after that mark (see `mark`). 409 if the session ends, is replaced or is reset meanwhile. "The fault was served", where `wait` is "a request arrived" |
 | POST | `/v1/sessions/{id}/wait` | Block until `count` requests match: `{match, count?: 1, timeout_ms?: 5000}` (max 120000) → `{matched}`, or 408. Counts requests since the session's last arm or reset; `?since=<ms>` reaches that far back instead |
 | POST | `/v1/sessions/{id}/expect` | Add expectations |

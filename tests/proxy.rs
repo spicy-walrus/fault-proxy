@@ -1031,6 +1031,8 @@ async fn a_request_in_flight_at_the_mark_is_not_the_actions_however_late_it_fini
     assert!(held, "the request is held in flight before the mark (else this proves nothing)");
     // ...the mark is taken while it is in flight, then it finishes (recorded after the mark, with a later id).
     let mark = h.control.ok("POST", "/v1/sessions/default/mark", None).await.unwrap()["mark"].as_u64().unwrap();
+    let recorded = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap()["flows"].as_array().unwrap().len();
+    assert_eq!(recorded, 0, "still in flight after the mark (else this proves nothing)");
     assert!(background.await.unwrap().starts_with("HTTP/1.1 200"));
     let (status, _) = h.control.call("POST", &format!("/v1/sessions/default/flows/wait?after={mark}&path=/hello&status=200&timeout_ms=200"), None).await.unwrap();
     assert_eq!(status, 408, "started before the mark: not the action's");
@@ -1100,6 +1102,14 @@ async fn disarming_by_arming_token_leaves_a_rule_re_armed_since() {
     assert_eq!(stale, 404, "the first arming is gone");
     assert_eq!(h.control.ok("GET", "/v1/sessions/default/rules", None).await.unwrap()["rules"][0]["arm"], second, "the re-armed rule stays");
     h.control.ok("DELETE", &format!("/v1/sessions/default/rules/r?arm={second}"), None).await.unwrap();
+    // A document's rules come with their tokens, in the same order.
+    let doc = "version: 1\nrules:\n  - id: a\n    match: { path: /a }\n    block: {}\n  - id: b\n    match: { path: /b }\n    block: {}\n";
+    let armed = h.control.ok("POST", "/v1/sessions/default/scenarios", Some(doc)).await.unwrap();
+    assert_eq!(armed["armed"], serde_json::json!(["a", "b"]));
+    let b_arm = armed["arms"][1].as_u64().unwrap();
+    h.control.ok("DELETE", &format!("/v1/sessions/default/rules/b?arm={b_arm}"), None).await.unwrap();
+    let left = h.control.ok("GET", "/v1/sessions/default/rules", None).await.unwrap();
+    assert_eq!(left["rules"].as_array().unwrap().iter().map(|r| r["id"].clone()).collect::<Vec<_>>(), [serde_json::json!("a")]);
 }
 
 #[tokio::test]

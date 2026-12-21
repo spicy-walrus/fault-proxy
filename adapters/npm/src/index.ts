@@ -140,6 +140,9 @@ export class FaultProxy {
   }
 }
 
+/** A rule id as the daemon checks it: "." or ".." in a URL would be read as the rules list, or the session itself. */
+const RULE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
 export class Session {
   readonly name: string;
   /** This session's own proxy port, when it has one. */
@@ -177,15 +180,24 @@ export class Session {
 
   /** Disarm every rule armed through this object: in a shared lane, a test's own rules and nobody else's. */
   async disarmOwned(): Promise<void> {
+    const unsafe: string[] = [];
     for (const [id, arm] of [...this.#owned]) {
+      // Only ever this arming: without a token (an older daemon), removing by id could take a rule someone else
+      // re-armed since, so it is refused, never guessed.
+      if (!RULE_ID.test(id) || !(Number.isSafeInteger(arm) && (arm as number) > 0)) {
+        unsafe.push(id);
+        this.#owned.delete(id);
+        continue;
+      }
       try {
-        // Only this arming: a rule re-armed since under the same id (by another test or handle) stays.
-        const q = arm === undefined ? "" : `?arm=${arm}`;
-        await this.#fp.call("DELETE", this.#path(`/rules/${encodeURIComponent(id)}${q}`));
+        await this.#fp.call("DELETE", this.#path(`/rules/${encodeURIComponent(id)}?arm=${arm}`));
       } catch (e) {
         if (!(e instanceof FaultProxyError && e.status === 404)) throw e; // already gone (or re-armed) is fine
       }
-      this.#owned.delete(id);
+      if (this.#owned.get(id) === arm) this.#owned.delete(id); // re-armed by this object meanwhile: that one stays owned
+    }
+    if (unsafe.length) {
+      throw new FaultProxyError(0, `not removed, as the daemon gave no arming token (is it older than this client?): ${unsafe.join(", ")}`, "disarm owned");
     }
   }
 
@@ -199,7 +211,7 @@ export class Session {
 
   async disarm(id: string): Promise<void> {
     // As the daemon checks ids: "." or ".." in a URL would be read as the rules list, or the session itself.
-    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id)) throw new FaultProxyError(0, `${JSON.stringify(id)} is not a rule id`, "disarm");
+    if (!RULE_ID.test(id)) throw new FaultProxyError(0, `${JSON.stringify(id)} is not a rule id`, "disarm");
     await this.#fp.call("DELETE", this.#path(`/rules/${encodeURIComponent(id)}`));
     this.#owned.delete(id);
   }

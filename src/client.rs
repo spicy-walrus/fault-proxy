@@ -581,7 +581,7 @@ mod tests {
         let err = Client::new(addr, "x".into()).call("DELETE", "/v1/sessions/s", None).await.unwrap_err().to_string();
         assert!(err.contains("may or may not have ended"), "{err}");
         let err = Client::new(addr, "x".into()).call("GET", "/v1/sessions/s", None).await.unwrap_err().to_string();
-        assert!(!err.contains("may or may not"), "only a DELETE: {err}");
+        assert!(err.contains("outcome is unknown") && !err.contains("may or may not"), "the same timeout, but only a DELETE says it: {err}");
     }
 
     #[tokio::test]

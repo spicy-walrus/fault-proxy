@@ -319,4 +319,3 @@ mod tests {
         assert_eq!(kept(never_ends, 100, Some(7)).await.1, Some(Bytes::from_static(b"{\"a\":1}")), "kept as soon as Content-Length bytes are in");
     }
 }
-

@@ -102,9 +102,16 @@ fn other_owner(devices: &Path, dir: &Path, serial: &str) -> Result<Option<PathBu
         Err(e) => return Err(e).context("read the device's owner record"),
     };
     // The same home under another spelling (a symlink, `..`) is this home, never "another".
-    // (A home that no longer exists can't be this one, and holds nothing: its journal reads as empty below.)
-    if std::fs::canonicalize(&owner).is_ok_and(|o| o == dir) {
+    // A home that no longer exists can't be this one (and holds nothing: its journal reads as empty below). One that
+    // can't be resolved is an error, never a guess: read as "another", this home's own entry would look stale.
+    if owner == dir {
         return Ok(None);
+    }
+    match std::fs::canonicalize(&owner) {
+        Ok(o) if o == dir => return Ok(None),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("resolve the device owner's home {}", owner.display())),
     }
     // Their journal unreadable: assume they still hold it (the safe side).
     Ok(journal(&owner).map_or(true, |j| j.iter().any(|e| e.serial == serial)).then_some(owner))
@@ -117,7 +124,7 @@ fn set_owner(devices: &Path, dir: &Path, serial: &str, ours: bool) -> Result<()>
         write_atomically(&path, dir.as_os_str().as_bytes())
     } else {
         let recorded = std::fs::read(&path).ok().map(|b| PathBuf::from(std::ffi::OsString::from_vec(b)));
-        if recorded.is_some_and(|o| std::fs::canonicalize(&o).is_ok_and(|c| c == dir)) {
+        if recorded.is_some_and(|o| o == dir || std::fs::canonicalize(&o).is_ok_and(|c| c == dir)) {
             std::fs::remove_file(&path).context("remove the device's owner record")?;
         }
         Ok(())
@@ -658,6 +665,23 @@ mod tests {
         assert_eq!(other_owner(&devices, &mine, "emulator-5554").unwrap(), None, "no journal, no claim: a stale record");
         set_owner(&devices, &mine, "emulator-5554", false).unwrap();
         assert!(owner_path(&devices, "emulator-5554").exists(), "releasing ours never removes another home's record");
+    }
+
+    #[test]
+    fn an_owner_home_that_cannot_be_resolved_is_an_error_not_another_owner() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = scratch("unresolvable-owner");
+        let devices = root.join("devices");
+        let (mine, locked) = (root.join("mine"), root.join("locked"));
+        let theirs = locked.join("home");
+        for d in [&devices, &mine, &theirs] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        set_owner(&devices, &theirs, "emulator-5554", true).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let r = other_owner(&devices, &mine, "emulator-5554");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(r.is_err(), "can't tell whose it is: {r:?}");
     }
 
     #[test]

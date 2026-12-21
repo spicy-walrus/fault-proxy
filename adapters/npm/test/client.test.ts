@@ -109,7 +109,7 @@ test("a share-safe HAR hides ids, and one from a daemon that ignored share is ne
   const stub = createServer((req, res) => {
     res.setHeader("content-type", "application/json");
     if (req.method === "DELETE") deletes.push(req.url ?? "");
-    const body = req.url === "/v1/health" ? { features } : req.method === "DELETE" ? { flows: {}, rules: [], expectations: [], har: full } : req.method === "GET" && req.url?.includes("/har") ? full : { name: "old" };
+    const body = req.url === "/v1/health" ? { features } : req.method === "DELETE" ? { flows: {}, rules: [], expectations: [], har: full } : req.method === "GET" && req.url?.includes("/har") ? full : req.url?.endsWith("/rules") ? { id: "r" } : { name: "old" };
     res.end(JSON.stringify(body));
   });
   await new Promise<void>((r) => stub.listen(0, "127.0.0.1", r));
@@ -124,6 +124,11 @@ test("a share-safe HAR hides ids, and one from a daemon that ignored share is ne
     const ended = await os.end({ har: true, share: true });
     assert.equal(ended.har, undefined, "the full HAR is not handed over as a shared one");
     assert.match(ended.harError ?? "", /ignored share/);
+    // A daemon that gives no arming token: cleanup refuses rather than removing by id alone.
+    deletes.length = 0;
+    await os.arm({ id: "r", match: { path: "/x" }, block: {} });
+    await assert.rejects(os.disarmOwned(), /no arming token/);
+    assert.deepEqual(deletes, [], "no unguarded delete");
   } finally {
     stub.close();
   }

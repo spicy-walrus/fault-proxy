@@ -366,14 +366,17 @@ mod tests {
     #[test]
     fn a_mark_is_on_one_clock_for_every_log_and_zero_means_no_limit() {
         let a = FlowLog::default();
-        let f = |log: &mut FlowLog| {
-            let id = log.record(NewFlow { host: "h".into(), outcome: "served".into(), ..Default::default() }, Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(50)); // a per-log clock would now be 50 ms off
+        let mut b = FlowLog::default();
+        let base = Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let f = |log: &mut FlowLog, at: Instant| {
+            let id = log.record(NewFlow { host: "h".into(), outcome: "served".into(), ..Default::default() }, at);
             log.get(id).unwrap().clone()
         };
-        let mut b = FlowLog::default();
-        let early = f(&mut b);
-        let mark = a.mark(Instant::now()); // taken on one log...
-        let late = f(&mut b); // ...read on another (a session recreated meanwhile)
+        let early = f(&mut b, base);
+        let mark = a.mark(base + ms(10)); // taken on one log...
+        let late = f(&mut b, base + ms(20)); // ...read on another (a session recreated meanwhile)
         assert!(b.started_after(&late, mark) && !b.started_after(&early, mark), "the same clock in both");
         assert!(b.started_after(&early, 0), "no mark, no limit");
     }

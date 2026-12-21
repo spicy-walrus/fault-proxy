@@ -134,7 +134,12 @@ pub struct RuleStatus {
 
 /// A new arming token: unique for the daemon's life (across sessions), so it names one arming of one rule.
 fn next_arm() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    // Seeded from the clock (microseconds), so a restarted daemon doesn't hand an old handle's token out again. Still
+    // far below 2^53, so a JavaScript number holds it exactly.
+    static NEXT: std::sync::LazyLock<std::sync::atomic::AtomicU64> = std::sync::LazyLock::new(|| {
+        let us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros());
+        std::sync::atomic::AtomicU64::new(u64::try_from(us).unwrap_or(0).max(1))
+    });
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 

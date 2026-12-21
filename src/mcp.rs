@@ -306,13 +306,15 @@ impl FaultProxyMcp {
             *s = crate::sessions::DEFAULT.into();
         }
         let har = v.as_object_mut().and_then(|o| o.remove("har"));
-        if !crate::client::is_end_summary(&v) {
-            return Ok(CallToolResult::structured_error(json!({"error": "the daemon's reply is not a session summary; the outcome is unknown", "reply": v})));
+        if !crate::client::is_end_summary(&v, &p.name) {
+            // The reply is not echoed: a malformed one can hold evidence (a partial HAR).
+            return Ok(CallToolResult::structured_error(json!({"error": format!("the daemon's reply is not the summary of session {}; the outcome is unknown (it may have ended)", p.name)})));
         }
         if let (Some(path), Some(staged)) = (&p.har_path, staged) {
-            let written = match har.filter(crate::client::is_har) {
-                Some(h) => serde_json::to_string_pretty(&h).map_err(|e| e.to_string()).and_then(|t| staged.publish(&(t + "\n")).map_err(|e| e.to_string())),
-                None => Err("the daemon returned no HAR (is it older than this client?)".into()),
+            let share = p.har_share == Some(true);
+            let written = match har.ok_or("the daemon returned no HAR (is it older than this client?)").and_then(|h| crate::client::har_problem(&h, share).map_or(Ok(h), Err)) {
+                Ok(h) => serde_json::to_string_pretty(&h).map_err(|e| e.to_string()).and_then(|t| staged.publish(&(t + "\n")).map_err(|e| e.to_string())),
+                Err(why) => Err(why.to_string()),
             };
             if let Err(e) = written {
                 // The summary is kept; only the file is missing.
@@ -340,8 +342,8 @@ impl FaultProxyMcp {
         let staged = stage_new(&p.path)?;
         let share = if p.share == Some(true) { "?share=1" } else { "" };
         let har = self.client.ok("GET", &format!("{}/har{share}", self.s()), None).await.map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
-        if !crate::client::is_har(&har) {
-            return Err(McpError::internal_error("the daemon's reply is not a HAR".to_string(), None));
+        if let Some(why) = crate::client::har_problem(&har, p.share == Some(true)) {
+            return Err(McpError::internal_error(format!("{why}; nothing was written"), None));
         }
         let text = serde_json::to_string_pretty(&har).map_err(|e| McpError::internal_error(e.to_string(), None))?;
         staged.publish(&(text + "\n")).map_err(|e| McpError::internal_error(format!("write {}: {e}", p.path), None))?;

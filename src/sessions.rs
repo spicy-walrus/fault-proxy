@@ -170,12 +170,13 @@ impl Sessions {
         }
     }
 
-    /// A streamed flow finished: its duration (and, if it did not complete, its outcome) is updated in the exact
-    /// session instance it was recorded in. Gone (ended, or the name reused) means the update is dropped.
-    pub fn finish(&mut self, instance: u64, id: u64, started: Instant, outcome: Option<&str>) {
+    /// A streamed flow finished, its outcome going `from` -> `to`, in the exact session instance it was recorded in.
+    /// Gone (ended, or the name reused): the update is dropped and counted as orphaned, like a late flow.
+    pub fn finish(&mut self, instance: u64, id: u64, started: Instant, from: &str, to: &str) {
         let ms = started.elapsed().as_millis() as u64;
-        if let Some(s) = self.by_instance_mut(instance) {
-            s.flows.finish(id, ms, outcome);
+        match self.by_instance_mut(instance) {
+            Some(s) => s.flows.finish(id, ms, from, to),
+            None => self.orphaned += 1,
         }
     }
 
@@ -302,7 +303,7 @@ mod tests {
         let now = Instant::now();
         let mut s = Sessions::new(&doc, 1, now).unwrap();
         s.create("a", ClientMatch::default(), &doc, None, now).unwrap();
-        let flow = || NewFlow { host: "h".into(), outcome: "throttled".into(), ..Default::default() };
+        let flow = || NewFlow { host: "h".into(), outcome: "throttled-pending".into(), ..Default::default() };
         let inst = s.get("a").unwrap().instance;
         let id = s.record(inst, flow(), now).unwrap();
         assert_eq!(s.record(0, flow(), now), Some(id), "default (instance 0) has its own log: ids alone can't tell them apart");
@@ -315,10 +316,11 @@ mod tests {
         assert!(s.get("a").unwrap().flows.list().is_empty(), "not into the new session of that name");
         assert_eq!(s.get(DEFAULT).unwrap().flows.list().len(), 1, "nor into default");
         let new_id = s.record(new_inst, flow(), now).unwrap();
-        s.finish(inst, id, now, Some("throttled-incomplete"));
-        assert_eq!(s.get(DEFAULT).unwrap().flows.list()[0].outcome, "throttled", "default untouched");
-        assert_eq!(s.get("a").unwrap().flows.list()[0].outcome, "throttled", "the replacement untouched");
-        s.finish(new_inst, new_id, now, Some("throttled-incomplete"));
+        s.finish(inst, id, now, "throttled-pending", "throttled-incomplete");
+        assert_eq!(s.orphaned, 2, "a finish for the ended instance is orphaned too");
+        assert_eq!(s.get(DEFAULT).unwrap().flows.list()[0].outcome, "throttled-pending", "default untouched");
+        assert_eq!(s.get("a").unwrap().flows.list()[0].outcome, "throttled-pending", "the replacement untouched");
+        s.finish(new_inst, new_id, now, "throttled-pending", "throttled-incomplete");
         assert_eq!(s.get("a").unwrap().flows.list()[0].outcome, "throttled-incomplete", "its own instance is updated");
     }
 

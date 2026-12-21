@@ -73,8 +73,13 @@ fn parse_response(raw: &[u8]) -> Result<(u16, Value)> {
     let head = std::str::from_utf8(&raw[..split])?;
     let status: u16 = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).ok_or_else(|| anyhow!("no status"))?;
     let mut payload = raw[split + 4..].to_vec();
-    if head.lines().any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked")) {
+    let header = |name: &str| head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_ascii_lowercase()));
+    if header("transfer-encoding").is_some_and(|v| v.contains("chunked")) {
         payload = dechunk(&payload)?;
+    } else if let Some(len) = header("content-length").and_then(|v| v.parse::<usize>().ok())
+        && payload.len() != len
+    {
+        bail!("the daemon's reply was cut off ({} of {len} bytes)", payload.len());
     }
     let value = serde_json::from_slice(&payload).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&payload).into()));
     Ok((status, value))
@@ -151,57 +156,97 @@ fn encode(value: &str) -> String {
 /// so a bad path fails before anything irreversible happens (ending a session); `publish` writes the content there
 /// and only then moves the complete file into place. Until then a file already at `path` is untouched. With
 /// `replace` false, an existing file at `path` is refused, at stage time and again at publish (no-replace link).
-/// A stage that is never published removes its temporary file when dropped.
+/// Something other than a file at `path` is refused at stage time. Dropping removes the temporary file.
 pub struct Staged {
     path: PathBuf,
     tmp: PathBuf,
+    /// Held open from stage to publish: the content goes through this handle, so it stays the private file made
+    /// here even if something removes or replaces the name meanwhile.
+    file: std::fs::File,
+    /// (device, inode) of that file: only a file still matching it is moved into place or cleaned up.
+    id: (u64, u64),
     replace: bool,
-    published: bool,
+}
+
+fn file_id(m: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+    (m.dev(), m.ino())
 }
 
 impl Staged {
     pub fn stage(path: &Path, replace: bool) -> std::io::Result<Staged> {
         use std::os::unix::fs::OpenOptionsExt as _;
-        if !replace && path.exists() {
-            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a file is already there (choose a new name)"));
+        match std::fs::symlink_metadata(path) {
+            Ok(_) if !replace => return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a file is already there (choose a new name)")),
+            Ok(m) if !m.is_file() => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "something other than a file is there")),
+            _ => {}
         }
         let name = path.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file path"))?;
         let tmp = path.with_file_name(format!(".{}.partial-{}", name.to_string_lossy(), std::process::id()));
-        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-        Ok(Staged { path: path.to_path_buf(), tmp, replace, published: false })
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        let id = file_id(&file.metadata()?);
+        Ok(Staged { path: path.to_path_buf(), tmp, file, id, replace })
+    }
+
+    /// Whether the temporary name still holds the file made at stage time.
+    fn still_ours(&self) -> bool {
+        std::fs::symlink_metadata(&self.tmp).is_ok_and(|m| file_id(&m) == self.id)
     }
 
     pub fn publish(mut self, text: &str) -> std::io::Result<()> {
-        std::fs::write(&self.tmp, text)?;
+        std::io::Write::write_all(&mut self.file, text.as_bytes())?;
+        self.file.sync_all()?;
+        if !self.still_ours() {
+            return Err(std::io::Error::other("the temporary file was moved or replaced; nothing was published"));
+        }
         if self.replace {
             std::fs::rename(&self.tmp, &self.path)?;
         } else {
-            std::fs::hard_link(&self.tmp, &self.path)?; // fails if something appeared at path meanwhile
-            std::fs::remove_file(&self.tmp)?;
+            // A link fails if something appeared at path meanwhile. Drives without hard links
+            // (ENOTSUP on macOS, EPERM on Linux FAT) get the same promise from create_new, at the cost of copying.
+            match std::fs::hard_link(&self.tmp, &self.path) {
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied) => {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&self.path)?;
+                    std::io::Write::write_all(&mut out, text.as_bytes())?;
+                }
+                other => other?,
+            }
+            // Published: the leftover temporary name is tidied up by Drop (a failure there loses nothing).
         }
-        self.published = true;
         Ok(())
     }
 }
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        if !self.published {
+        // The temporary name, if it still holds the file made at stage time (unpublished, or a second link to the
+        // published file): never a different file now under that name.
+        if self.still_ours() {
             let _ = std::fs::remove_file(&self.tmp);
         }
     }
 }
 
-/// A session-end reply that is really a summary: an object with `flows` and an `expectations` list of results.
-/// Anything else (a truncated or foreign body) leaves the outcome unknown and must not read as a pass.
-pub fn is_end_summary(v: &Value) -> bool {
-    v.get("flows").is_some_and(Value::is_object)
+/// A session-end reply that is really the summary of session `name`: `ended` names it, `flows.total` is a count,
+/// and `expectations` is a list of results. Anything else (a truncated or foreign body) leaves the outcome unknown
+/// and must not read as a pass.
+pub fn is_end_summary(v: &Value, name: &str) -> bool {
+    v.get("ended").and_then(Value::as_str) == Some(name)
+        && v.pointer("/flows/total").is_some_and(Value::is_u64)
         && v.get("expectations").and_then(Value::as_array).is_some_and(|e| e.iter().all(|x| x.get("passed").is_some_and(Value::is_boolean)))
 }
 
-/// A HAR document: an object with `log.entries` as a list.
-pub fn is_har(v: &Value) -> bool {
-    v.get("log").and_then(|l| l.get("entries")).is_some_and(Value::is_array)
+/// Why `v` must not be written as the HAR that was asked for: not a HAR (`log.entries` a list of objects), or, when
+/// `share` was asked for, not marked share-safe (a daemon older than this client ignores `share` and returns the full
+/// HAR, with literal paths and captured bodies).
+pub fn har_problem(v: &Value, share: bool) -> Option<&'static str> {
+    match v.pointer("/log/entries").and_then(Value::as_array) {
+        Some(entries) if entries.iter().all(Value::is_object) => {
+            (share && v.pointer("/log/_shared") != Some(&Value::Bool(true))).then_some("the daemon ignored share (is it older than this client?), so it may hold full paths and bodies")
+        }
+        _ => Some("the daemon's reply is not a HAR"),
+    }
 }
 
 #[cfg(test)]
@@ -262,6 +307,18 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file left");
         assert!(Staged::stage(&path, false).is_err(), "no-replace refuses an existing file up front");
         assert!(Staged::stage(&dir.join("missing/run.har"), true).is_err(), "a bad folder fails at stage time");
+        std::fs::create_dir(dir.join("folder.har")).unwrap();
+        assert!(Staged::stage(&dir.join("folder.har"), true).is_err(), "a folder at the path fails at stage time, before anything ends");
+        std::fs::remove_dir(dir.join("folder.har")).unwrap();
+        // The temporary name replaced by someone else's file meanwhile: not published, and their file is not deleted.
+        let staged = Staged::stage(&path, true).unwrap();
+        let tmp = staged.tmp.clone();
+        std::fs::remove_file(&tmp).unwrap();
+        std::fs::write(&tmp, "theirs").unwrap();
+        assert!(staged.publish("mine").is_err());
+        assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "theirs", "left alone");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "yesterday", "the target untouched");
+        std::fs::remove_file(&tmp).unwrap();
         // Published with replace: complete, owner-only, and only then in place.
         Staged::stage(&path, true).unwrap().publish("today").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "today");
@@ -278,13 +335,20 @@ mod tests {
 
     #[test]
     fn only_a_real_summary_or_har_is_trusted() {
-        let ok = serde_json::json!({"flows": {"total": 1}, "expectations": [{"passed": true}]});
-        assert!(is_end_summary(&ok));
-        for bad in [serde_json::json!("{\"flows\": {"), serde_json::json!({"expectations": []}), serde_json::json!({"flows": {}, "expectations": [{"passed": "yes"}]}), serde_json::json!({"flows": {}, "expectations": {}})] {
-            assert!(!is_end_summary(&bad), "{bad}");
+        use serde_json::json;
+        let ok = json!({"ended": "s", "flows": {"total": 1}, "expectations": [{"passed": true}]});
+        assert!(is_end_summary(&ok, "s"));
+        assert!(!is_end_summary(&ok, "other"), "another session's summary");
+        for bad in [json!("{\"flows\": {"), json!({"ended": "s", "expectations": []}), json!({"ended": "s", "flows": {}, "expectations": []}), json!({"ended": "s", "flows": {"total": 1}, "expectations": [{"passed": "yes"}]}), json!({"ended": "s", "flows": {"total": 1}, "expectations": {}})] {
+            assert!(!is_end_summary(&bad, "s"), "{bad}");
         }
-        assert!(is_har(&serde_json::json!({"log": {"entries": []}})));
-        assert!(!is_har(&serde_json::Value::Null) && !is_har(&serde_json::json!({"log": {}})));
+        assert_eq!(har_problem(&json!({"log": {"entries": [{}]}}), false), None);
+        assert_eq!(har_problem(&json!({"log": {"_shared": true, "entries": []}}), true), None);
+        assert!(har_problem(&json!({"log": {"entries": []}}), true).is_some_and(|p| p.contains("ignored share")), "an old daemon's full HAR");
+        assert!(har_problem(&json!({"log": {"_shared": false, "entries": []}}), true).is_some());
+        for bad in [serde_json::Value::Null, json!({"log": {}}), json!({"log": {"entries": [null]}})] {
+            assert_eq!(har_problem(&bad, false), Some("the daemon's reply is not a HAR"), "{bad}");
+        }
     }
 
 }

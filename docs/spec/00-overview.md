@@ -86,19 +86,27 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
    is written to a journal before it happens. `fault-proxy restore` replays the journal after a crash.
 5. **Redaction.** Flow logs keep method, host, path (as sent), status and outcome: never the query, header values
    or request bodies. Response bodies are only stored when capture is turned on for that session, with keys on
-   the redaction list masked (at capture and again when read or exported). For `wait` and `verify`, a targeted
-   session keeps its newest decrypted requests in memory (at most 10,000 and 8 MB, oldest dropped first); the
-   values of `Authorization`, `Cookie`, `Set-Cookie` and `Proxy-Authorization` are never kept (only that they
-   were sent), and nothing is written out. A HAR is full local evidence (file mode `0600`); `har --share` writes
-   one meant to leave the machine: id-like path segments as `{id}`, no bodies.
+   the redaction list masked (at capture and again when read or exported). Expectations are counted as each
+   request is decided, so nothing they saw can be lost. For `wait`, a targeted session keeps its newest decrypted
+   requests in memory (at most 10,000 and about 8 MB of raw request bytes, oldest dropped first; a body over 1 MB
+   is kept without its body), and nothing is written out. Credential headers keep only that they were sent, never
+   their value: `Authorization`, `Cookie`, `Set-Cookie`, `Proxy-Authorization`, and any whose name contains `auth`,
+   `token`, `secret`, `password`, `api-key`, `session`, `signature` or `credential`; a `wait` on such a value is
+   refused (match `{ regex: ".+" }` instead). A HAR is full local evidence (file mode `0600`); `har --share` writes
+   one meant to leave the machine: id-like path segments as `{id}`, no bodies, marked `_shared` so clients refuse
+   an older daemon's full HAR. Rule names, hosts and word-like path segments remain: review it before sending.
    A request belongs to the session it arrived under. If that session ends (or is replaced by one of the same
-   name) before the request is decided or finished, a read is forwarded with no rules, a write is blocked, and
-   the flow is recorded nowhere: only counted as `orphaned_flows` in `/v1/health`.
+   name) before the request is decided, a read is forwarded with no rules and a write is blocked; a write held by
+   a rule's delay is refused when its session ended during the delay. Such flows, and streamed flows whose session
+   ended before they finished, are recorded nowhere: only counted as `orphaned_flows` in `/v1/health`.
 6. **One CA per home folder**, stored there with `0600` permissions, never in a repository. Its SHA-256
    fingerprint is shown by `fault-proxy ca show` so trust can be checked on each device. Each new CA gets its own
    name, so on Android it gets its own user-CA file; `device attach --ca` refuses a file that already holds a
-   different CA (compared as DER bytes) instead of replacing it. Attach, detach and restore hold a machine-wide
-   lock per device while they check and change it.
+   different CA (one certificate with the same DER bytes; Android's own binary DER files are read too) instead of
+   replacing it, and installs by hard link so a slot taken meanwhile is never overwritten. Each attached device has
+   an owner record under `~/.local/state/fault-proxy/devices`: a second config home can't attach it until the
+   first detaches, and attach, detach and restore hold a per-device lock there (per user). An unreadable journal
+   stops attach, detach and restore instead of reading as "nothing to undo".
 
 ## Stages
 

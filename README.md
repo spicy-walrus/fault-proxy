@@ -1,6 +1,6 @@
 # zesty-fault-proxy
 
-<img src="docs/assets/pip.svg" alt="Pip, a winking lemon holding a striped barrier across the line between a phone and a server" width="128" align="right">
+<img src="docs/assets/trickle.svg" alt="Trickle: an hourglass with an orange slice on top, letting the juice through one drop at a time" width="128" align="right">
 
 Make the first HTTPS request fail and the retry succeed. `fault-proxy` lets you test how a browser or mobile app handles errors, slow connections and unexpected responses. It runs on its own. Each test can have its own proxy port, rules and request log.
 
@@ -53,7 +53,7 @@ The cURL command shows the method and URL without the query, headers or body. Us
 ## Test your app
 
 1. Put your API hosts in `targets`. [Rules](docs/spec/01-rules.md) can return fixtures, reset connections or slow a real response with `throttle: { down_kbps: 256 }`. See the [examples](examples/).
-2. Run `fault-proxy session new app --port 0 --rules app.yaml --no-cache`. Point the app at the returned proxy port and start with an empty cache. Traffic without a matching session goes to `default`.
+2. Run `fault-proxy session new app --port 0 --rules app.yaml --no-cache`. Point the app at the returned proxy port and start with an empty cache. The port listens on this machine only: an emulator or a USB phone reaches it with `fault-proxy device attach SERIAL --session app`, and a phone on Wi-Fi through [WireGuard mode](docs/testable-apps.md). Traffic without a matching session goes to `default`.
 3. [Set up trust on the test device](docs/testable-apps.md). With the proxy set, open `http://fault-proxy.test/` and check the certificate fingerprint against `fault-proxy ca show`. For apps that ignore proxy settings, use [WireGuard mode](docs/testable-apps.md). Certificate pinning still applies.
 4. Drive the app, inspect `fault-proxy --session app flows` and check the UI. Let requests finish before `fault-proxy session end app`. Failed expectations give exit code 1.
 

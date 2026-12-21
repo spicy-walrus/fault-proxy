@@ -19,6 +19,8 @@ pub fn build(flows: &[Flow], started_unix_ms: u64, captures: &Captures, redact: 
         "log": {
             "version": "1.2",
             "creator": {"name": "fault-proxy", "version": env!("CARGO_PKG_VERSION")},
+            // Clients asking for a share-safe HAR check this: a daemon that ignored the request returns a full one.
+            "_shared": share,
             "pages": [],
             "entries": entries,
         }
@@ -61,22 +63,21 @@ fn entry(f: &Flow, started_unix_ms: u64, captures: &Captures, redact: &[String],
             "headersSize": -1, "bodySize": -1,
         },
         "cache": {},
-        "timings": {"send": 0, "wait": f.duration_ms, "receive": 0},
+        // A streamed body's sending time is `receive`; the time to the headers is `wait`.
+        "timings": {"send": 0, "wait": f.duration_ms - f.receive_ms.unwrap_or(0).min(f.duration_ms), "receive": f.receive_ms.unwrap_or(0)},
         "_flowId": f.id,
         "_outcome": f.outcome,
         "_rule": f.rule,
     }))
 }
 
-/// A path with segments that look like identifiers replaced by `{id}`: all digits, a UUID, or a long run of
-/// hex or letters-and-digits (16 characters or more). Words such as `bills` or `v2` stay.
+/// A path with segments that look like identifiers replaced by `{id}`: all digits; two or more digits in 6+
+/// characters (UUIDs, tokens, account refs); and anything with `@` or `%` (an email, or something encoded). Words,
+/// with at most a version digit (`bills`, `v2`, `usageDetailsV2`), stay. Review the result: names can remain.
 pub fn share_path(path: &str) -> String {
     let id_like = |seg: &str| {
-        let alnum = seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-        !seg.is_empty()
-            && (seg.chars().all(|c| c.is_ascii_digit())
-                || (seg.len() == 36 && seg.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
-                || (seg.len() >= 16 && alnum && seg.chars().any(|c| c.is_ascii_digit())))
+        let digits = seg.chars().filter(char::is_ascii_digit).count();
+        seg.contains(['@', '%']) || (digits > 0 && digits == seg.len()) || (digits >= 2 && seg.len() >= 6)
     };
     path.split('/').map(|seg| if id_like(seg) { "{id}" } else { seg }).collect::<Vec<_>>().join("/")
 }
@@ -115,6 +116,7 @@ mod tests {
             outcome: "served".into(),
             rule: Some("bills-down".into()),
             duration_ms: 42,
+            receive_ms: None,
         }
     }
 
@@ -162,12 +164,16 @@ mod tests {
         assert_eq!(share_path("/v2/accounts/1234567/bills"), "/v2/accounts/{id}/bills");
         assert_eq!(share_path("/v2/cards/3f2a1b4c-9d8e-4f7a-8b6c-1a2b3c4d5e6f"), "/v2/cards/{id}");
         assert_eq!(share_path("/v1/tokens/AbC123dEf456GhI789"), "/v1/tokens/{id}");
+        assert_eq!(share_path("/users/alice@example.test/x/%61bc"), "/users/{id}/x/{id}", "an email, something encoded");
+        assert_eq!(share_path("/v2/9/acct_42abcd/ab12c/oauth2"), "/v2/{id}/{id}/ab12c/oauth2", "two digits in six characters");
         assert_eq!(share_path("/v2/private/usage/electricity/basic/usageDetailsV2"), "/v2/private/usage/electricity/basic/usageDetailsV2", "words stay");
         assert_eq!(share_path("/"), "/");
         let mut captures = Captures::default();
         captures.push(Captured { flow: 1, host: "h".into(), method: "GET".into(), path: "/".into(), status: 200, body: json!({"ok": true}), redacted: vec![] });
         let with_id = Flow { path: Some("/v1/accounts/987654".into()), ..flow(1) };
-        let e = &build(std::slice::from_ref(&with_id), 0, &captures, &[], true)["log"]["entries"][0];
+        let shared = build(std::slice::from_ref(&with_id), 0, &captures, &[], true);
+        assert_eq!(shared["log"]["_shared"], true, "marked, so a client can tell");
+        let e = &shared["log"]["entries"][0];
         assert_eq!(e["request"]["url"], "https://api.example.com/v1/accounts/{id}");
         assert_eq!(e["response"]["content"], json!({"size": -1, "mimeType": ""}), "no body when shared");
         let full = &build(&[with_id], 0, &captures, &[], false)["log"]["entries"][0];

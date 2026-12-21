@@ -91,6 +91,18 @@ impl Shared {
         self.sessions.lock().ok().and_then(|mut s| s.record(instance, flow, started))
     }
 
+    /// Whether session `instance` ended (or was replaced) since a request was decided under it: a write held back by
+    /// a rule's delay must not reach the backend after its policy is gone. Counted as orphaned when it has.
+    pub fn ended_since(&self, instance: u64) -> bool {
+        self.sessions.lock().is_ok_and(|mut s| {
+            let gone = s.by_instance_mut(instance).is_none();
+            if gone {
+                s.orphaned += 1;
+            }
+            gone
+        })
+    }
+
     /// The session instance a client's request belongs to, fixed when it arrives (0 = default).
     pub fn pick(&self, client: &Client, header: Option<&str>) -> u64 {
         self.sessions.lock().map(|s| s.pick_instance(client, header)).unwrap_or(0)
@@ -266,6 +278,9 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     let session = shared.pick(&client, header.as_deref());
     let bytes = Body::with_limit(body, MAX_BODY).collect().await.map_err(|e| anyhow!("read request body: {e}"))?.to_bytes();
     let json: Option<Value> = serde_json::from_slice(&bytes).ok();
+    let write = !["GET", "HEAD", "OPTIONS"].iter().any(|m| m.eq_ignore_ascii_case(&method));
+    // Refused when a delayed write's session ended before it went out (recorded nowhere: the session is gone).
+    let ended_reply = || json_response(StatusCode::FORBIDDEN, r#"{"error":"blocked-by-fault-proxy","reason":"the session ended before this write was sent"}"#);
 
     let (decision, no_cache) = {
         let mut sessions = shared.sessions.lock().map_err(|_| anyhow!("sessions lock poisoned"))?;
@@ -273,7 +288,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             // Decrypted because another session targets this host: this session forwards it untouched.
             Some(s) if s.engine.is_target(&host) => (
                 s.engine.decide(
-                    &engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: json.as_ref() },
+                    &engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: json.as_ref(), body_len: bytes.len() },
                     started,
                 ),
                 s.no_cache,
@@ -281,7 +296,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             Some(_) => (Decision::Forward, false),
             // The session ended (or was replaced) while this request was arriving: never send a write on without the
             // policy it came in under, and never judge it by another session's rules.
-            None if !["GET", "HEAD", "OPTIONS"].iter().any(|m| m.eq_ignore_ascii_case(&method)) => (Decision::Blocked, false),
+            None if write => (Decision::Blocked, false),
             None => (Decision::Forward, false),
         }
     };
@@ -335,10 +350,12 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                     };
                     let (shared, host, method, path) = (shared.clone(), host.clone(), method.clone(), path.clone());
                     let store = move |bytes: Bytes| {
-                        if let Ok(mut s) = shared.sessions.lock()
+                        // Keys read under the lock, redaction done outside it (every proxied request needs that lock).
+                        let keys = shared.sessions.lock().ok().and_then(|mut s| s.by_instance_mut(session)?.capture.as_ref().map(|c| c.redact.clone()));
+                        if let Some((json, redacted)) = keys.and_then(|keys| crate::capture::redact_json(&bytes, &keys))
+                            && let Ok(mut s) = shared.sessions.lock()
                             && let Some(s) = s.by_instance_mut(session)
-                            && let Some(keys) = s.capture.as_ref().map(|c| c.redact.clone())
-                            && let Some((json, redacted)) = crate::capture::redact_json(&bytes, &keys)
+                            && s.flows.live(id)
                         {
                             s.captures.push(crate::capture::Captured { flow: id, host, method, path, status, body: json, redacted });
                         }
@@ -369,15 +386,21 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 // Packet loss needs packets: a rule with loss_pct fails to deserialize (unknown field), so none gets here.
                 let upload_ms = t.up_kbps.map_or(0, |kbps| crate::rules::transfer_ms(bytes.len(), kbps));
                 tokio::time::sleep(Duration::from_millis(t.latency_ms.saturating_add(upload_ms))).await;
+                if write && shared.ended_since(session) {
+                    return Ok(ended_reply());
+                }
                 let resp = match forward(upstream_req()?, &shared).await {
                     Ok(r) => r,
                     Err(e) => return upstream_error(e, Some(&rule_id)),
                 };
                 let bodyless = method == "HEAD" || matches!(resp.status().as_u16(), 100..=199 | 204 | 304);
                 let instance = session;
-                let recorded = shared.record(session, flow(Some(resp.status().as_u16()), "throttled", Some(&rule_id)), started);
+                let paced = t.down_kbps.is_some() && !bodyless;
+                // A paced body is `throttled-pending` until it ends: `throttled` when complete, else `throttled-incomplete`.
+                let outcome = if paced { "throttled-pending" } else { "throttled" };
+                let recorded = shared.record(session, flow(Some(resp.status().as_u16()), outcome, Some(&rule_id)), started);
                 match (t.down_kbps, recorded) {
-                    (Some(kbps), Some(id)) if !bodyless => {
+                    (Some(kbps), Some(id)) if paced => {
                         // Paced as it streams (a never-ending stream still flows); the flow's time ends with the body,
                         // and a transfer that did not complete says so.
                         let (parts, body) = resp.into_parts();
@@ -385,7 +408,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                         let shared = shared.clone();
                         let done = move |complete: bool| {
                             if let Ok(mut s) = shared.sessions.lock() {
-                                s.finish(instance, id, started, (!complete).then_some("throttled-incomplete"));
+                                s.finish(instance, id, started, "throttled-pending", if complete { "throttled" } else { "throttled-incomplete" });
                             }
                         };
                         let rate = crate::rules::kbps_to_bytes_per_sec(kbps);
@@ -396,6 +419,9 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             }
             Action::Forward(fw) => {
                 tokio::time::sleep(Duration::from_millis(fw.delay_ms)).await;
+                if write && shared.ended_since(session) {
+                    return Ok(ended_reply());
+                }
                 let resp = match forward(upstream_req()?, &shared).await {
                     Ok(r) => r,
                     Err(e) => return upstream_error(e, Some(&rule_id)),
@@ -505,7 +531,8 @@ async fn rewrite_response(resp: Response, fw: &Forward) -> Result<(Response, &'s
         return Ok((resp, "forwarded"));
     }
     let (mut parts, body) = resp.into_parts();
-    let bytes = body.collect().await.map_err(|e| anyhow!("read upstream body: {e}"))?.to_bytes();
+    // Capped: a rewrite needs the whole body, and a download or an endless stream must not fill memory or hang.
+    let bytes = Body::with_limit(body, MAX_BODY).collect().await.map_err(|e| anyhow!("read upstream body (rewrite reads at most 8 MB): {e}"))?.to_bytes();
     match rewrite_body(&bytes, rw) {
         Ok(new_body) => {
             if let Some(s) = rw.status {
@@ -586,10 +613,26 @@ async fn fail(f: &Fail, real: Option<Response>) -> Result<Response, BoxError> {
         FailKind::Truncate => {
             let resp = real.ok_or_else(|| anyhow!("truncate needs the real response"))?;
             let (mut parts, body) = resp.into_parts();
-            let bytes = body.collect().await.map_err(|e| anyhow!("read upstream body: {e}"))?.to_bytes();
-            parts.headers.insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
-            // Promise the full length, send `after_bytes`, then error the stream: the client sees a cut-off body.
-            let cut = bytes.slice(..(f.after_bytes.unwrap_or(0) as usize).min(bytes.len()));
+            // Read only past the cut, so a large download or an endless stream is cut too, not waited for.
+            let after = (f.after_bytes.unwrap_or(0) as usize).min(MAX_BODY);
+            let mut frames = rama::http::body::util::BodyDataStream::new(body);
+            let mut read = Vec::new();
+            let mut ended = false;
+            while read.len() <= after {
+                match futures_util::StreamExt::next(&mut frames).await {
+                    Some(chunk) => read.extend_from_slice(&chunk.map_err(|e| anyhow!("read upstream body: {e}"))?),
+                    None => {
+                        ended = true;
+                        break;
+                    }
+                }
+            }
+            // Promise more than is sent, send `after_bytes`, then error the stream: the client sees a cut-off body.
+            // The promise: the whole body when it ended, else the upstream's length, else one byte past the cut.
+            let declared = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
+            let promised = if ended { read.len() } else { declared.filter(|n| *n > after).unwrap_or(after + 1) };
+            parts.headers.insert(header::CONTENT_LENGTH, HeaderValue::from(promised));
+            let cut = Bytes::from(read).slice(..after.min(promised));
             Ok(Response::from_parts(parts, Body::from_stream(stream::iter([Ok::<Bytes, BoxError>(cut), Err(anyhow!("fault: truncate").into())]))))
         }
     }
@@ -658,6 +701,11 @@ fn pace(body: Body, bytes_per_sec: u64, first_delay: Duration, expected: Option<
             (anchor, since, at) = (now, 0, now);
         }
         tokio::time::sleep_until(at).await;
+        // Woken late (a busy runtime): pace from now, so the slices after it don't go out together to catch up.
+        let woke = tokio::time::Instant::now();
+        if woke > at + STALL {
+            (anchor, since) = (woke, 0);
+        }
         since += piece.len() as u64;
         progress.sent += piece.len() as u64;
         Some((Ok(Frame::data(piece)), (inner, pending, anchor, since, progress)))
@@ -689,7 +737,8 @@ fn tee(body: Body, cap: usize, expected: Option<u64>, store: impl FnOnce(Bytes) 
             }
             Some(Err(e)) => Some((Err(e), (inner, None, store))),
             None => {
-                if let (Some(buf), Some(f)) = (copy, store.take()) {
+                // A clean end short of the declared length is a cut-off body: nothing kept.
+                if let (Some(buf), Some(f)) = (copy.filter(|b| expected.is_none_or(|n| n == b.len() as u64)), store.take()) {
                     f(Bytes::from(buf));
                 }
                 None
@@ -783,3 +832,92 @@ impl<S: AsyncWrite + Linger + Unpin> AsyncWrite for PrefixedIo<S> {
     }
 }
 
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use futures_util::StreamExt as _;
+    use rama::http::body::Frame;
+    use std::sync::{Arc, Mutex};
+
+    type Frames = Vec<Result<Frame<Bytes>, BoxError>>;
+
+    fn body(frames: Frames) -> Body {
+        Body::from_frame_stream(stream::iter(frames))
+    }
+
+    /// Each frame that comes out, with the (paused) time it arrived.
+    async fn drain(b: Body) -> Vec<(Duration, Result<Frame<Bytes>, String>)> {
+        let t = tokio::time::Instant::now();
+        let mut s = rama::http::body::util::BodyStream::new(b);
+        let mut out = Vec::new();
+        while let Some(f) = s.next().await {
+            out.push((t.elapsed(), f.map_err(|e| e.to_string())));
+        }
+        out
+    }
+
+    fn outcome() -> (Arc<Mutex<Vec<bool>>>, impl FnOnce(bool) + Send + 'static) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = seen.clone();
+        (seen, move |c| s.lock().unwrap().push(c))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_one_byte_a_second_drip_keeps_its_pace_and_its_trailers() {
+        let mut trailers = rama::http::HeaderMap::new();
+        trailers.insert("grpc-status", HeaderValue::from_static("0"));
+        let (done, f) = outcome();
+        let out = drain(pace(body(vec![Ok(Frame::data(Bytes::from_static(b"abc"))), Ok(Frame::trailers(trailers))]), 1, Duration::from_millis(100), Some(3), f)).await;
+        let at: Vec<u128> = out.iter().map(|(t, _)| t.as_millis()).collect();
+        assert_eq!(at, [100, 1100, 2100, 2100], "a byte a second after the first delay; trailers at the end");
+        let data: Vec<u8> = out.iter().filter_map(|(_, f)| f.as_ref().ok()?.data_ref().map(|d| d.to_vec())).flatten().collect();
+        assert_eq!(data, b"abc");
+        assert!(out.last().unwrap().1.as_ref().unwrap().trailers_ref().is_some_and(|t| t["grpc-status"] == "0"), "trailers pass through");
+        assert_eq!(*done.lock().unwrap(), [true]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_a_stall_the_pace_restarts_instead_of_bursting() {
+        let (_, f) = outcome();
+        let mut s = rama::http::body::util::BodyStream::new(pace(body(vec![Ok(Frame::data(Bytes::from_static(b"abcd")))]), 10, Duration::ZERO, None, f));
+        s.next().await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await; // a slow reader
+        let t = tokio::time::Instant::now();
+        s.next().await.unwrap().unwrap();
+        s.next().await.unwrap().unwrap();
+        assert!(t.elapsed() >= Duration::from_millis(100), "the next two bytes are still 100 ms apart, not owed and sent at once: {:?}", t.elapsed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_error_or_a_short_body_is_incomplete() {
+        let (done, f) = outcome();
+        let out = drain(pace(body(vec![Ok(Frame::data(Bytes::from_static(b"ab"))), Err("upstream died".into())]), 1000, Duration::ZERO, Some(10), f)).await;
+        assert!(out.last().unwrap().1.is_err());
+        assert_eq!(*done.lock().unwrap(), [false], "an error ends it as incomplete");
+        let (done, f) = outcome();
+        drain(pace(body(vec![Ok(Frame::data(Bytes::from_static(b"ab")))]), 1000, Duration::ZERO, Some(10), f)).await;
+        assert_eq!(*done.lock().unwrap(), [false], "a clean end short of Content-Length is incomplete");
+        let (done, f) = outcome();
+        drain(pace(body(vec![Ok(Frame::data(Bytes::from_static(b"ab")))]), 1000, Duration::ZERO, Some(2), f)).await;
+        assert_eq!(*done.lock().unwrap(), [true]);
+    }
+
+    #[tokio::test]
+    async fn the_capture_copy_is_kept_only_when_whole_and_within_the_cap() {
+        let kept = |frames: Frames, cap: usize, expected: Option<u64>| async move {
+            let store = Arc::new(Mutex::new(None));
+            let s = store.clone();
+            let out = drain(tee(body(frames), cap, expected, move |b| *s.lock().unwrap() = Some(b))).await;
+            let passed: Vec<u8> = out.iter().filter_map(|(_, f)| f.as_ref().ok()?.data_ref().map(|d| d.to_vec())).flatten().collect();
+            (passed, store.lock().unwrap().take())
+        };
+        let two = || vec![Ok(Frame::data(Bytes::from_static(b"{\"a\""))), Ok(Frame::data(Bytes::from_static(b":1}")))];
+        assert_eq!(kept(two(), 100, None).await, (b"{\"a\":1}".to_vec(), Some(Bytes::from_static(b"{\"a\":1}"))));
+        assert_eq!(kept(two(), 5, None).await, (b"{\"a\":1}".to_vec(), None), "over the cap: passed on whole, nothing kept");
+        assert_eq!(kept(two(), 100, Some(20)).await.1, None, "ended short of its Content-Length: nothing kept");
+        let mut never_ends = two();
+        never_ends.push(Err("never finishes cleanly".into()));
+        assert_eq!(kept(never_ends, 100, Some(7)).await.1, Some(Bytes::from_static(b"{\"a\":1}")), "kept as soon as Content-Length bytes are in");
+    }
+}

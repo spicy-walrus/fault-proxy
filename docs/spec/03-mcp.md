@@ -10,7 +10,7 @@ Built with [rmcp](https://docs.rs/rmcp) (`#[tool_router]`, `#[tool]` with annota
 
 | Transport | Command | Notes |
 |---|---|---|
-| stdio | `fault-proxy mcp` | Connects to the running daemon (starts one if none is running). Reads the control secret itself |
+| stdio | `fault-proxy mcp` | Connects to the running daemon (start it first: `fault-proxy serve`). Reads the control secret itself |
 | Streamable HTTP | `http://127.0.0.1:8790/mcp` | Same port as the control API, same bearer secret |
 
 Client config example (Claude Code / Codex):
@@ -96,7 +96,7 @@ All take `match` (at least `path` or `path_regex`) and optional `limits`.
 | `flow_get` | read-only | One flow and a cURL command for its method and URL (no headers, body or query are kept). Planned: `include_body` |
 | `traffic_summary` | read-only | Top endpoints, status mix, errors, slowest calls, for a time window |
 | `endpoints_discover` | read-only | Distinct `method + path template` seen (ids collapsed to `{id}`), with counts, statuses and a structure-only body shape — the starting point for writing rules |
-| `har_export` | writes a new file | Write a redacted HAR to a new local file (an existing one is refused); `share: true` for a share-safe one; returns the path and entry count |
+| `har_export` | writes a new file | Write a redacted HAR to a new local file (an existing one is refused); `share: true` for a share-safe one (refused if the daemon ignored it); returns the path and entry count. Shared or not, review a HAR before it leaves the machine: names and hosts remain |
 
 ### Synchronising and asserting
 

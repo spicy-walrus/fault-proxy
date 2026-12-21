@@ -362,6 +362,23 @@ pub fn validate(doc: &Document) -> Vec<String> {
     out
 }
 
+/// Whether the request history keeps only that this header was sent, never its value: the credential headers, and
+/// any whose name says it carries one (`X-API-Key`, `X-Auth-Token`, `X-Session-Id`, ...).
+pub fn secret_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["authorization", "cookie", "set-cookie", "proxy-authorization"].contains(&name.as_str())
+        || ["auth", "token", "secret", "password", "passwd", "api-key", "apikey", "session", "signature", "credential"].iter().any(|w| name.contains(w))
+}
+
+/// Why `wait` can't check `m` against the request history: an exact value for a header whose value is not kept
+/// would never match, so it is refused instead of timing out. Rules and expectations match live requests.
+pub fn history_match_problem(m: &Match) -> Option<String> {
+    m.headers.iter().find_map(|(name, h)| {
+        (secret_header(name) && matches!(h, HeaderMatch::Equals(_)))
+            .then(|| format!("header {name}: its value is not kept for wait; match that it was sent with {{ regex: \".+\" }}"))
+    })
+}
+
 /// Milliseconds to move `len` bytes at `kbps` kilobits a second (1 kbps = 1 bit per millisecond).
 pub fn transfer_ms(len: usize, kbps: u64) -> u64 {
     (len as u64).saturating_mul(8).div_ceil(kbps.max(1))

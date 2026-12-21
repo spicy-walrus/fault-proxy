@@ -20,10 +20,14 @@ pub struct Flow {
     pub method: Option<String>,
     pub path: Option<String>,
     pub status: Option<u16>,
-    /// `served`, `forwarded`, `rewritten`, `rewrite-skipped`, `failed:<kind>`, `blocked`, `tunnelled`, `refused`, `upstream-error`.
+    /// `served`, `forwarded`, `rewritten`, `rewrite-skipped`, `failed:<kind>`, `blocked`, `tunnelled`, `refused`,
+    /// `upstream-error`, `throttled`; a paced body reads `throttled-pending` until it ends (re-read it by id).
     pub outcome: String,
     pub rule: Option<String>,
     pub duration_ms: u64,
+    /// For a streamed body: the milliseconds spent sending it, after the headers (the rest of `duration_ms`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receive_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Default)]
@@ -39,6 +43,8 @@ pub struct FlowLog {
     /// The same moment as `started`, as milliseconds since the Unix epoch (for HAR timestamps).
     started_unix_ms: u64,
     next_id: u64,
+    /// Flows below this id were cleared by a reset: a late update for one is dropped (ids are never reused).
+    cleared_below: u64,
     flows: VecDeque<Flow>,
     summary: Summary,
 }
@@ -47,7 +53,7 @@ impl Default for FlowLog {
     fn default() -> Self {
         let started_unix_ms =
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-        Self { started: Instant::now(), started_unix_ms, next_id: 1, flows: VecDeque::new(), summary: Summary::default() }
+        Self { started: Instant::now(), started_unix_ms, next_id: 1, cleared_below: 1, flows: VecDeque::new(), summary: Summary::default() }
     }
 }
 
@@ -84,6 +90,7 @@ impl FlowLog {
             outcome: f.outcome,
             rule: f.rule,
             duration_ms: started.elapsed().as_millis() as u64,
+            receive_ms: None,
         });
         if self.flows.len() > KEEP {
             self.flows.pop_front();
@@ -106,22 +113,35 @@ impl FlowLog {
     pub fn clear(&mut self) {
         self.flows.clear();
         self.summary = Summary::default();
+        self.cleared_below = self.next_id;
     }
 
-    /// A flow whose body was still streaming when it was recorded has finished: its duration becomes `ms`, and
-    /// `outcome`, if given, replaces its outcome (e.g. a transfer that did not complete), in the summary too.
-    pub fn finish(&mut self, id: u64, ms: u64, outcome: Option<&str>) {
-        let Some(f) = self.flows.iter_mut().rev().find(|f| f.id == id) else { return };
-        f.duration_ms = ms;
-        let Some(new) = outcome.filter(|o| *o != f.outcome) else { return };
-        if let Some(n) = self.summary.by_outcome.get_mut(&f.outcome) {
-            *n -= 1;
-            if *n == 0 {
-                self.summary.by_outcome.remove(&f.outcome);
-            }
+    /// Whether flow `id` is still the one this log knows about: recorded here and not cleared by a reset since.
+    pub fn live(&self, id: u64) -> bool {
+        (self.cleared_below..self.next_id).contains(&id)
+    }
+
+    /// A flow whose body was still streaming when it was recorded has finished after `ms`, its outcome going `from`
+    /// -> `to`. The summary moves even when the row itself has been dropped from the log (it counts every flow); the
+    /// row, if still kept, gets the new outcome and its receive time. A flow cleared by a reset is left alone.
+    pub fn finish(&mut self, id: u64, ms: u64, from: &str, to: &str) {
+        if !self.live(id) {
+            return;
         }
-        *self.summary.by_outcome.entry(new.to_string()).or_default() += 1;
-        f.outcome = new.to_string();
+        if from != to {
+            if let Some(n) = self.summary.by_outcome.get_mut(from) {
+                *n -= 1;
+                if *n == 0 {
+                    self.summary.by_outcome.remove(from);
+                }
+            }
+            *self.summary.by_outcome.entry(to.to_string()).or_default() += 1;
+        }
+        if let Some(f) = self.flows.iter_mut().rev().find(|f| f.id == id) {
+            f.receive_ms = Some(ms.saturating_sub(f.duration_ms));
+            f.duration_ms = ms;
+            f.outcome = to.to_string();
+        }
     }
 
     /// The flows, oldest first, without copying them.
@@ -274,25 +294,35 @@ mod tests {
     }
 
     #[test]
-    fn finish_updates_only_that_flows_duration() {
+    fn finish_moves_the_row_and_the_summary_even_after_the_row_is_gone() {
         let mut log = FlowLog::default();
-        let flow = || NewFlow { host: "h".into(), outcome: "throttled".into(), ..Default::default() };
+        let flow = || NewFlow { host: "h".into(), outcome: "throttled-pending".into(), ..Default::default() };
         let (a, b) = (log.record(flow(), Instant::now()), log.record(flow(), Instant::now()));
-        log.finish(a, 1234, None);
-        log.finish(b, 5, Some("throttled-incomplete"));
-        log.finish(999, 7, Some("x"));
+        log.finish(a, 1234, "throttled-pending", "throttled");
+        log.finish(b, 5, "throttled-pending", "throttled-incomplete");
+        log.finish(999, 7, "throttled-pending", "x");
         let list = log.list();
         assert_eq!((list[0].id, list[0].duration_ms, list[0].outcome.as_str()), (a, 1234, "throttled"));
+        assert!(list[0].receive_ms.is_some_and(|r| (1230..=1234).contains(&r)), "the time after the headers: {:?}", list[0].receive_ms);
         assert_eq!((list[1].id, list[1].duration_ms, list[1].outcome.as_str()), (b, 5, "throttled-incomplete"));
-        assert_eq!(log.summary().by_outcome.get("throttled"), Some(&1), "the summary moves with the row");
-        assert_eq!(log.summary().by_outcome.get("throttled-incomplete"), Some(&1));
-        log.finish(b, 6, Some("throttled-incomplete"));
-        assert_eq!(log.summary().by_outcome.get("throttled-incomplete"), Some(&1), "the same outcome again counts once");
-        log.finish(a, 7, Some("throttled-incomplete"));
-        assert_eq!(log.summary().by_outcome.get("throttled"), None, "an emptied outcome is dropped");
-        assert_eq!(log.summary().total, 2);
-        assert_eq!(log.get(b).map(|f| f.id), Some(b));
-        assert_eq!(log.get(999), None);
+        let s = log.summary();
+        assert_eq!((s.by_outcome.get("throttled"), s.by_outcome.get("throttled-incomplete"), s.by_outcome.get("throttled-pending")), (Some(&1), Some(&1), None));
+        assert_eq!(s.by_outcome.get("x"), None, "an id never recorded changes nothing");
+        // Evicted from the kept rows, then finished: the summary still moves.
+        let c = log.record(flow(), Instant::now());
+        for _ in 0..KEEP {
+            log.record(NewFlow { host: "h".into(), outcome: "served".into(), ..Default::default() }, Instant::now());
+        }
+        assert!(log.get(c).is_none());
+        log.finish(c, 9, "throttled-pending", "throttled-incomplete");
+        let s = log.summary();
+        assert_eq!((s.by_outcome.get("throttled-pending"), s.by_outcome.get("throttled-incomplete")), (None, Some(&2)));
+        // Cleared by a reset: a late finish changes nothing, and the ids carry on.
+        let d = log.record(flow(), Instant::now());
+        log.clear();
+        log.finish(d, 9, "throttled-pending", "throttled-incomplete");
+        assert!(log.summary().by_outcome.is_empty());
+        assert!(!log.live(d) && log.record(flow(), Instant::now()) > d, "ids are never reused");
     }
 
     #[test]
@@ -314,6 +344,7 @@ mod tests {
             outcome: "served".into(),
             rule: Some("bills-down".into()),
             duration_ms: 1,
+            receive_ms: None,
         }
     }
 

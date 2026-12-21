@@ -75,10 +75,21 @@ removed on detach. With this CA already there (saved with CRLF line endings), at
 CA file and detach left it in place. With another CA there, attach refused before changing anything.
 **Undo, re-checked after the branch audit (same day):** detach and restore now delete a journaled CA file only
 while it still holds the certificate attach recorded. A fresh install was removed on detach. After the file was
-replaced by another CA, detach left it in place and printed the `adb ... rm` command. A journal entry without a
-recorded certificate (as older versions wrote) was left in place by `restore` with the same command, while the
+replaced by another CA, detach left it in place and printed the `adb ... rm` command (that build's advice; since
+2655f56 it prints an `openssl` fingerprint command instead). A journal entry without a recorded certificate (as
+older versions wrote) was left in place by `restore` with the same command, while the
 proxy setting was still put back to `:0`. On a USB phone, `--ca` was
 refused as before, and a plain `attach` / `detach` set and cleared the proxy and its `adb reverse`.
+
+**Device ownership and slot reads, re-checked after the third audit (same day):** one emulator (Android 15,
+`maestro-trial`), two fault-proxy homes A and B. A's `attach --ca` placed its CA by hard link (`system:system`,
+0644, `misc_user_data_file` label, no temporary file left) and wrote its owner record; B's `attach` was then refused
+("attached from another fault-proxy home") with the proxy unchanged; A's `detach` removed the CA, put the proxy
+back to `:0` and cleared the record. With A's CA already in the slot as binary DER (Android's own format), attach
+recognised it, journaled no CA file, and detach left it in place. A two-certificate bundle starting with A's CA was
+refused before any change. A corrupt journal stopped `attach` and `restore` ("unreadable"). The emulator's other CA
+(`ddc32dbc.0`) was untouched throughout. The same run found that `device attach SERIAL` without `--session` had
+never worked (the global `--session default` filled it); it now uses the main proxy port.
 
 ## 21 Dec 2026 — chained with Proxyman, both ways (Mac, public host)
 

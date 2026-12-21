@@ -12,7 +12,7 @@ One binary, `fault-proxy`. Every command that talks to a running daemon uses the
 | `fault-proxy disarm [rule-id \| --all] [--session s]` | Disarm |
 | `fault-proxy lint <file>` | Validate a rules document (planned: overlap and unreachable-rule warnings) |
 | `fault-proxy rules explain <file> <METHOD> <url>` | Planned: which rule would match, and why the others don't |
-| `fault-proxy flows [--session s] [--path P] [--method M] [--status N] [--rule R] [--since ID] [--limit N]` | Flows, newest first (redacted); with `--since`, the oldest page after that id, so polling skips nothing. Planned: `--follow` |
+| `fault-proxy flows [--session s] [--path P] [--method M] [--status N] [--rule R] [--since ID] [--limit N]` | Flows, newest first (redacted); with `--since`, the oldest page after that id, so polling skips nothing still kept (the newest 10,000 per session; a paced flow changes in place, re-read it by id). Planned: `--follow` |
 | `fault-proxy summary [--session s] [--json \| --junit file]` | Run summary; JUnit output for CI |
 | `fault-proxy wait --path P [--method M] [--count n] [--timeout-ms 30000]` | Block until traffic matches (counted from the last arm) |
 | `fault-proxy record start\|stop` / `fault-proxy fixture from-flow <id>` | Recording and fixtures |

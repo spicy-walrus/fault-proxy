@@ -21,7 +21,7 @@ The MCP server and the CLI are clients of the same engine and expose the same op
 | GET | `/v1/sessions` | List: name, client, rule count, flow count |
 | POST | `/v1/sessions` | Create `{name, client?: {wireguard_peer?, source?, port?}, seed?, document?}`; `port` opens a proxy listener for the session (0 = any free port, returned), closed when it ends; 409 if the name, client or port is taken |
 | GET | `/v1/sessions/{id}` | Rules, expectation status, `write_block`, `no_cache`, `capture_bodies` |
-| DELETE | `/v1/sessions/{id}` | End: returns the session summary, disarms its rules. `?har=1` adds `har`, built in the same step from the same flow log (minus connection-only ones, which have no request line); `&share=1` makes it share-safe as for `/har` |
+| DELETE | `/v1/sessions/{id}` | End: returns the session summary, disarms its rules. `?har=1` adds `har`, built in the same step from the same flow log: the summary counts every flow of the session's life, the HAR holds the request flows still kept (the newest 10,000; connection-only ones have no request line). `&share=1` makes it share-safe as for `/har`. A paced flow still streaming at the end shows as `throttled-pending` |
 | POST | `/v1/sessions/{id}/reset` | Clear counters and flows, keep rules |
 
 A default session (`default`) always exists for clients that never create one, and can't be ended. Routing: own proxy
@@ -61,7 +61,10 @@ forwards the request unchanged.
 | POST | `/v1/sessions/{id}/verify` | Check expectations now → pass/fail with counts |
 
 `wait` is how a test synchronises with the app ("wait until the app has called /bills, then check the UI"). A call the app
-made before the test armed its fault doesn't count, so arm first, then drive the app, then wait.
+made before the test armed its fault doesn't count, so arm first, then drive the app, then wait. `wait` reads the
+request history (the newest 10,000 requests, about 8 MB); expectations don't, they count each request as it is
+decided, from when they were armed or last reset. A `wait` matching the value of a credential header is refused
+(those values are never kept): match that it was sent, `{ regex: ".+" }`.
 
 ## Recording
 

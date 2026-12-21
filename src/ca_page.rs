@@ -21,9 +21,10 @@ pub fn wants_ca(head: &[u8]) -> bool {
 /// Whether a request to WireGuard's gateway address (origin form: `GET /ca.crt HTTP/1.1`) asks for the CA: a GET or
 /// HEAD of `/` or `/ca.crt`, with an HTTP/1.x version. Anything else there gets a 404.
 pub fn wants_ca_at_gateway(head: &[u8]) -> bool {
-    let Some(line) = std::str::from_utf8(head).ok().and_then(|t| t.split("\r\n").next()) else { return false };
+    // A complete line only (a read that stopped early is not a request), and exactly HTTP/1.0 or 1.1.
+    let Some((line, _)) = std::str::from_utf8(head).ok().and_then(|t| t.split_once("\r\n")) else { return false };
     let parts: Vec<&str> = line.split(' ').collect();
-    matches!(parts.as_slice(), [method, target, version] if (*method == "GET" || *method == "HEAD") && (*target == "/" || *target == "/ca.crt") && version.starts_with("HTTP/1."))
+    matches!(parts.as_slice(), [method, target, version] if (*method == "GET" || *method == "HEAD") && (*target == "/" || *target == "/ca.crt") && (*version == "HTTP/1.1" || *version == "HTTP/1.0"))
 }
 
 /// A bare 404 for anything else at the gateway address.
@@ -71,6 +72,8 @@ mod tests {
             assert!(!wants_ca_at_gateway(format!("{no}\r\n\r\n").as_bytes()), "{no}");
         }
         assert!(!wants_ca_at_gateway(&[0xff, 0xfe, b'\r', b'\n']));
+        assert!(!wants_ca_at_gateway(b"GET / HTTP/1.1"), "no end of line: a read cut short");
+        assert!(!wants_ca_at_gateway(b"GET / HTTP/1.\r\n\r\n"), "not a version");
     }
 
     #[test]

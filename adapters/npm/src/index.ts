@@ -191,19 +191,35 @@ export class Session {
     await this.#fp.call("POST", this.#path("/reset"));
   }
 
-  /** The session's flows as a HAR 1.2 document (redacted; captured bodies only). */
-  har(options: { share?: boolean } = {}): Promise<{ log: { entries: unknown[] } }> {
-    return this.#fp.call("GET", this.#path(options.share ? "/har?share=1" : "/har"));
+  /**
+   * The session's flows as a HAR 1.2 document (redacted; captured bodies only). With `share: true`, a HAR the daemon
+   * did not make share-safe (a daemon older than this client ignores `share`) is refused with an error.
+   */
+  async har(options: { share?: boolean } = {}): Promise<{ log: { entries: unknown[] } }> {
+    const har = await this.#fp.call<{ log: { entries: unknown[]; _shared?: boolean } }>("GET", this.#path(options.share ? "/har?share=1" : "/har"));
+    if (options.share && har?.log?._shared !== true) {
+      throw new FaultProxyError(200, "the daemon ignored share (is it older than this client?)", "har");
+    }
+    return har;
   }
 
   /**
    * End the session; returns its final summary and expectation results. Its port closes. With `{ har: true }` the
    * result also holds `har`, built in the same step from the same flow log as the summary (the HAR holds the request
    * flows still in the log, the newest 10,000; the summary counts every flow and connection); `share: true` makes it
-   * share-safe (id-like path segments as `{id}`, no bodies).
+   * share-safe (id-like path segments as `{id}`, no bodies). A HAR the daemon did not make share-safe is dropped
+   * from the result, with `harError` saying why (the session has ended either way).
    */
-  end(options: { har?: boolean; share?: boolean } = {}): Promise<{ flows: unknown; rules: unknown[]; expectations: { passed: boolean }[]; har?: { log: { entries: unknown[] } } }> {
-    return this.#fp.call("DELETE", this.#path(options.har ? (options.share ? "?har=1&share=1" : "?har=1") : ""));
+  async end(options: { har?: boolean; share?: boolean } = {}): Promise<{ flows: unknown; rules: unknown[]; expectations: { passed: boolean }[]; har?: { log: { entries: unknown[] } }; harError?: string }> {
+    const result = await this.#fp.call<{ flows: unknown; rules: unknown[]; expectations: { passed: boolean }[]; har?: { log: { entries: unknown[]; _shared?: boolean } }; harError?: string }>(
+      "DELETE",
+      this.#path(options.har ? (options.share ? "?har=1&share=1" : "?har=1") : ""),
+    );
+    if (options.har && options.share && result.har?.log?._shared !== true) {
+      delete result.har;
+      result.harError = "the daemon ignored share (is it older than this client?)";
+    }
+    return result;
   }
 }
 

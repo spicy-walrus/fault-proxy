@@ -2,7 +2,8 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, readFileSync } from "node:fs";
-import { connect as netConnect } from "node:net";
+import { createServer } from "node:http";
+import { connect as netConnect, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, before, test } from "node:test";
@@ -80,11 +81,41 @@ test("the new session options, flow filters and end({ har }) reach the daemon", 
   assert.equal(served.length, 1);
   assert.equal((await s.flows({ since: served[0].id as number })).length, 1, "only the flow after it");
   assert.equal((await s.har()).log.entries.length, 2);
-  const shared = (await s.har({ share: true })) as { log: { entries: { request: { url: string } }[] } };
+  const shared = (await s.har({ share: true })) as { log: { _shared: boolean; entries: { request: { url: string } }[] } };
   assert.equal(shared.log.entries.length, 2, "the share-safe HAR has the same flows");
+  assert.equal(shared.log._shared, true);
   const ended = await s.end({ har: true, share: true });
   assert.equal(ended.har?.log.entries.length, 2, "the HAR comes back with the end");
+  assert.equal(ended.harError, undefined);
   await assert.rejects(fp.createSession("npm-c", { port: 0, redact: "x" as unknown as string[] }), FaultProxyError, "the daemon checks types");
+});
+
+test("a share-safe HAR hides ids, and one from a daemon that ignored share is never handed over", async () => {
+  const fp = await FaultProxy.connect();
+  const s = await fp.createSession("npm-share", { port: 0, document: DOC });
+  await getVia(s.port!, "api.example.test", "/v1/accounts/123456");
+  const urls = (h: { log: { entries: unknown[] } }) => (h.log.entries as { request: { url: string } }[]).map((e) => e.request.url);
+  assert.deepEqual(urls(await s.har()), ["https://api.example.test/v1/accounts/123456"]);
+  assert.deepEqual(urls(await s.har({ share: true })), ["https://api.example.test/v1/accounts/{id}"]);
+  await s.end();
+  // An older daemon answers the same routes but ignores share: a stand-in that returns an unmarked HAR.
+  const full = { log: { entries: [{ request: { url: "https://api.example.test/v1/accounts/123456" } }] } };
+  const stub = createServer((req, res) => {
+    res.setHeader("content-type", "application/json");
+    const body = req.url === "/v1/health" ? {} : req.method === "DELETE" ? { flows: {}, rules: [], expectations: [], har: full } : req.method === "GET" && req.url?.includes("/har") ? full : { name: "old" };
+    res.end(JSON.stringify(body));
+  });
+  await new Promise<void>((r) => stub.listen(0, "127.0.0.1", r));
+  try {
+    const old = await FaultProxy.connect({ control: `127.0.0.1:${(stub.address() as AddressInfo).port}`, secret: "x" });
+    const os = await old.session("old");
+    await assert.rejects(os.har({ share: true }), /ignored share/);
+    const ended = await os.end({ har: true, share: true });
+    assert.equal(ended.har, undefined, "the full HAR is not handed over as a shared one");
+    assert.match(ended.harError ?? "", /ignored share/);
+  } finally {
+    stub.close();
+  }
 });
 
 test("errors carry the daemon's status and reason", async () => {

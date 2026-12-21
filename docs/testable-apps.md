@@ -8,7 +8,8 @@ builds that pin certificates or ignore user CAs are out of scope (see the spec's
 
 - **Any device with its proxy set to fault-proxy:** open `http://fault-proxy.test/` in the device's browser.
   The page exists only through fault-proxy (`.test` never resolves), and it downloads the CA.
-- **A phone over WireGuard:** open `http://10.66.0.1/ca.crt`.
+- **A phone over WireGuard** (once its peer is added and the tunnel is on, see below): open
+  `http://10.66.0.1/ca.crt`.
 - **A file:** `fault-proxy ca export fault-proxy-ca.crt` (DER), or the certificate block of `ca.pem` in the
   home folder (PEM). `fault-proxy ca show` prints the SHA-256 fingerprint to check against the device.
 - **BrowserStack App Automate:** upload the CA with `upload-media` and pass the `media://` id in

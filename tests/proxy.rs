@@ -379,6 +379,31 @@ async fn the_upstream_ca_is_what_lets_a_verified_forward_through_and_only_with_a
     assert!(direct.starts_with("HTTP/1.1 502"), "no upstream proxy, no extra trust: {direct}");
 }
 
+/// An upstream proxy whose CONNECT reply head is exactly `size` bytes, ending the head.
+async fn connect_reply_of(size: usize) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut b = [0u8; 512];
+        let _ = sock.read(&mut b).await;
+        let mut reply = b"HTTP/1.1 200 OK\r\nX: ".to_vec();
+        reply.resize(size - 4, b'a');
+        reply.extend_from_slice(b"\r\n\r\n");
+        let _ = sock.write_all(&reply).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+    proxy
+}
+
+#[tokio::test]
+async fn a_connect_reply_head_of_8192_bytes_is_read_and_8193_is_refused() {
+    let at_limit = fault_proxy::upstream::dial(Some(&connect_reply_of(8192).await), "93.184.216.34:443".parse().unwrap()).await;
+    assert!(at_limit.is_ok(), "8192 bytes fits: {:?}", at_limit.err());
+    let over = fault_proxy::upstream::dial(Some(&connect_reply_of(8193).await), "93.184.216.34:443".parse().unwrap()).await.err().map(|e| format!("{e:#}"));
+    assert!(over.as_deref().is_some_and(|e| e.contains("too long")), "{over:?}");
+}
+
 #[tokio::test]
 async fn an_upstream_proxy_reply_head_over_8_kb_is_refused() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -502,8 +527,11 @@ async fn arm_over_the_api_then_see_it_in_flows_summary_and_wait() {
     let served = h.control.ok("GET", "/v1/sessions/default/flows?rule=bills-down&status=503&method=get&path=%2Fv1%2F**", None).await.unwrap();
     assert_eq!(served["flows"].as_array().unwrap().len(), 1, "{served}");
     let first = served["flows"][0]["id"].as_u64().unwrap();
-    let newer = h.control.ok("GET", &format!("/v1/sessions/default/flows?since={first}"), None).await.unwrap();
-    assert!(newer["flows"].as_array().unwrap().iter().all(|f| f["id"].as_u64().unwrap() > first));
+    let ids = |v: &serde_json::Value| v["flows"].as_array().unwrap().iter().map(|f| f["id"].as_u64().unwrap()).collect::<Vec<_>>();
+    let all = ids(&h.control.ok("GET", "/v1/sessions/default/flows?limit=1000", None).await.unwrap());
+    let newer = ids(&h.control.ok("GET", &format!("/v1/sessions/default/flows?since={first}"), None).await.unwrap());
+    assert!(!newer.is_empty(), "there are flows after it");
+    assert_eq!(newer, all.iter().copied().filter(|id| *id > first).collect::<Vec<_>>(), "exactly the flows after it, newest first");
     let (bad, _) = h.control.call("GET", "/v1/sessions/default/flows?status=abc", None).await.unwrap();
     assert_eq!(bad, 400);
     let har = h.control.ok("GET", "/v1/sessions/default/har", None).await.unwrap();
@@ -695,6 +723,14 @@ async fn a_no_cache_session_strips_validators_and_makes_every_answer_uncacheable
     assert!(fwd.contains("cache-control: no-store") && !fwd.contains("etag:"), "{fwd}");
     let served = https_via(&h, via, &h.proxy_ca, &get("/down")).await.unwrap().to_ascii_lowercase();
     assert!(served.starts_with("http/1.1 503") && served.contains("cache-control: no-store"), "a rule's answer too: {served}");
+    // And the proxy's own 502 when the server can't be reached.
+    let closed = { let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); l.local_addr().unwrap().port() };
+    let mut tls = tls_via(via, closed, &h.proxy_ca).await.unwrap();
+    tls.write_all(get("/bills").as_bytes()).await.unwrap();
+    let mut down = String::new();
+    let _ = tls.read_to_string(&mut down).await;
+    let down = down.to_ascii_lowercase();
+    assert!(down.starts_with("http/1.1 502") && down.contains("cache-control: no-store"), "an upstream error too: {down}");
     // A write keeps its precondition even with no_cache: If-None-Match on an allowed PUT reaches the server.
     let writes = "version: 1\ntargets: [localhost]\nallow_writes:\n  - { method: PUT, path: /put }\n";
     let put_session = serde_json::json!({"name": "fresh-put", "client": {"port": 0}, "document": writes, "no_cache": true}).to_string();
@@ -837,6 +873,51 @@ async fn a_write_whose_session_ends_while_it_uploads_never_reaches_the_server() 
     let health = h.control.ok("GET", "/v1/health", None).await.unwrap();
     assert_eq!(health["orphaned_flows"], 1, "recorded nowhere, only counted: {health}");
     assert!(h.control.ok("GET", "/v1/sessions/brief/flows", None).await.unwrap()["flows"].as_array().unwrap().is_empty(), "not in the new session");
+}
+
+#[tokio::test]
+async fn truncate_cuts_a_stream_without_waiting_for_its_end() {
+    let h = harness(&format!("{TARGET}rules:\n  - match: {{ path: /stream }}\n    fail: {{ kind: truncate, after_bytes: 5 }}\n"), false).await;
+    let t = Instant::now();
+    let cut = https(&h, &h.proxy_ca, &get("/stream")).await.unwrap_or_else(|e| e);
+    assert!(t.elapsed() < Duration::from_millis(1500), "answered from the first frame, not after the 2 s second one: {:?}", t.elapsed());
+    assert!(cut.contains("content-length: 6") || cut.contains("Content-Length: 6"), "promises one byte past the cut: {cut}");
+    assert!(cut.ends_with("\r\n\r\nfirst"), "sends the first 5 bytes: {cut:?}");
+}
+
+#[tokio::test]
+async fn a_write_held_by_a_rules_delay_is_not_sent_once_its_session_ends() {
+    for action in ["forward: { delay_ms: 400 }", "throttle: { latency_ms: 400 }"] {
+        let h = harness("version: 1\n", false).await;
+        let doc = format!("version: 1\ntargets: [localhost]\nallow_writes:\n  - {{ method: PUT, path: /put }}\nrules:\n  - id: slow\n    match: {{ method: PUT, path: /put }}\n    {action}\n");
+        let body = serde_json::json!({"name": "held", "client": {"port": 0}, "document": doc});
+        let port = h.control.ok("POST", "/v1/sessions", Some(&body.to_string())).await.unwrap()["port"].as_u64().unwrap() as u16;
+        let put = "PUT /put HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        let (h_ca, via) = (h.proxy_ca.clone(), SocketAddr::from(([127, 0, 0, 1], port)));
+        let sent = tokio::spawn({
+            let up = h.upstream_port;
+            async move {
+                let mut tls = tls_via(via, up, &h_ca).await.unwrap();
+                tls.write_all(put.as_bytes()).await.unwrap();
+                let mut out = String::new();
+                let _ = tls.read_to_string(&mut out).await;
+                out
+            }
+        });
+        // The rule has been used (the request is in its delay), then the session ends.
+        for _ in 0..50 {
+            let rules = h.control.ok("GET", "/v1/sessions/held/rules", None).await.unwrap();
+            if rules["rules"][0]["hits"] == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        h.control.ok("DELETE", "/v1/sessions/held", None).await.unwrap();
+        let out = sent.await.unwrap();
+        assert!(out.starts_with("HTTP/1.1 403") && out.contains("session ended"), "{action}: {out}");
+        assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0, "{action}: never reached the server");
+        assert_eq!(h.control.ok("GET", "/v1/health", None).await.unwrap()["orphaned_flows"], 1, "{action}");
+    }
 }
 
 #[tokio::test]

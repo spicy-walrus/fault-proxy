@@ -20,8 +20,11 @@ pub fn check_address(addr: &str) -> Result<(), String> {
     let (host, port) = addr.rsplit_once(':').ok_or_else(bad)?;
     let host_ok = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
         Some(v6) => v6.parse::<std::net::Ipv6Addr>().is_ok(),
-        // A DNS name or IPv4 address: labels of letters, digits and hyphens.
-        None => !host.is_empty() && host.split('.').all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')),
+        // A DNS name or IPv4 address: labels of 1-63 letters, digits and hyphens, never starting or ending with one.
+        None => {
+            host.len() <= 253
+                && host.split('.').all(|l| (1..=63).contains(&l.len()) && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        }
     };
     if host_ok && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p > 0) { Ok(()) } else { Err(bad()) }
 }
@@ -89,7 +92,9 @@ mod tests {
         for ok in ["127.0.0.1:9090", "localhost:8888", "proxy.example.com:3128", "[::1]:9090"] {
             assert!(check_address(ok).is_ok(), "{ok}");
         }
-        for bad in ["localhost", "localhost:", ":9090", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:+80", "http://h:1", "u@h:1", "::1:9090", "[::1:9090", "::1]:9090", "h :1", "[]:9090", "[not:ipv6]:9090", "host?x:9090", "a..b:1", "user:pw@h:1"] {
+        let long_label = format!("{}.test:9090", "a".repeat(64));
+        assert!(check_address(&format!("{}.test:9090", "a".repeat(63))).is_ok(), "63 characters is the limit");
+        for bad in [long_label.as_str(), "-:9090", "-proxy.test:9090", "proxy-.test:9090", "localhost", "localhost:", ":9090", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:+80", "http://h:1", "u@h:1", "::1:9090", "[::1:9090", "::1]:9090", "h :1", "[]:9090", "[not:ipv6]:9090", "host?x:9090", "a..b:1", "user:pw@h:1"] {
             // One fixed message: the value itself (it may hold credentials) is never echoed.
             assert_eq!(check_address(bad), Err("--upstream-proxy: expected host:port, e.g. 127.0.0.1:9090 or [::1]:9090".to_string()), "{bad}");
         }

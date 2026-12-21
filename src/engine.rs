@@ -23,6 +23,8 @@ pub struct Request<'a> {
     /// Lower-case header names.
     pub headers: &'a [(String, String)],
     pub body: Option<&'a Value>,
+    /// The raw body's length in bytes (what the history budget counts).
+    pub body_len: usize,
 }
 
 /// The engine's answer.
@@ -87,9 +89,16 @@ struct Armed {
     hits: u64,
 }
 
-/// One recorded request, for expectations and `wait`: what matchers read (headers and the JSON body included).
+/// One recorded request, for `wait`: what matchers read (headers and the JSON body included).
 /// Kept in memory only, never returned by the API.
 #[derive(Debug, Clone)]
+struct ArmedExpectation {
+    e: Expectation,
+    compiled: Compiled,
+    since: Instant,
+    count: u64,
+}
+
 struct Seen {
     host: String,
     method: String,
@@ -121,7 +130,9 @@ pub struct Engine {
     rules: Vec<Armed>,
     targets: Vec<String>,
     allow_writes: Vec<(WriteAllowance, PathPattern)>,
-    expectations: Vec<(Expectation, Compiled, Instant)>,
+    /// Each expectation with its count, kept as requests are decided (never recounted from the history, which
+    /// drops old requests: a violation must not vanish because newer traffic pushed it out).
+    expectations: Vec<ArmedExpectation>,
     seen: VecDeque<Seen>,
     /// Bytes held by `seen` (approximate), kept under SEEN_BUDGET.
     seen_bytes: usize,
@@ -132,15 +143,15 @@ pub struct Engine {
     pub last_armed: Instant,
 }
 
-/// Requests kept for expectations and `wait`.
+/// Requests kept for `wait`.
 /// shortcut: counts only see the newest SEEN_KEEP requests, within SEEN_BUDGET bytes; raise them if a test needs more.
 const SEEN_KEEP: usize = 10_000;
 /// The request history for wait and verify holds at most this many bytes per session (oldest dropped first).
 pub const SEEN_BUDGET: usize = 8 * 1024 * 1024;
-/// Header values never kept in the history (presence only): credentials have no place in a later wait or verify.
-const SECRET_HEADERS: [&str; 4] = ["authorization", "cookie", "set-cookie", "proxy-authorization"];
+/// A request body bigger than this is kept in the history without its body (a wait on its fields won't match).
+const SEEN_BODY_MAX: usize = 1024 * 1024;
 /// What a secret header's value reads as in the history.
-pub const NOT_KEPT: &str = "[not kept]";
+const NOT_KEPT: &str = "[not kept]";
 
 /// A request's headers as the history keeps them: secret values replaced, names lower-cased.
 fn kept_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
@@ -148,7 +159,7 @@ fn kept_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
         .iter()
         .map(|(k, v)| {
             let k = k.to_ascii_lowercase();
-            let v = if SECRET_HEADERS.contains(&k.as_str()) { NOT_KEPT.to_string() } else { v.clone() };
+            let v = if crate::rules::secret_header(&k) { NOT_KEPT.to_string() } else { v.clone() };
             (k, v)
         })
         .collect()
@@ -217,7 +228,7 @@ impl Engine {
             ids.push(id.clone());
             armed.push(Armed { id, rule, compiled, armed_at: now, matches: 0, hits: 0 });
         }
-        let expect = expect.into_iter().map(|e| Compiled::new(&e.matcher).map(|c| (e, c, now))).collect::<Result<Vec<_>, _>>()?;
+        let expect = expect.into_iter().map(|e| Compiled::new(&e.matcher).map(|compiled| ArmedExpectation { e, compiled, since: now, count: 0 })).collect::<Result<Vec<_>, _>>()?;
         // Everything checked: now change the engine.
         let new_ids = armed.iter().map(|a| a.id.clone()).collect();
         self.next_id = next;
@@ -260,13 +271,22 @@ impl Engine {
 
     /// Decide what happens to `req`, and record it for expectations.
     pub fn decide(&mut self, req: &Request<'_>, now: Instant) -> Decision {
+        for x in &mut self.expectations {
+            let in_window = x.e.within_ms.is_none_or(|w| now.saturating_duration_since(x.since) <= Duration::from_millis(w));
+            let has_keys = x.e.body_keys.is_empty() || req.body.and_then(Value::as_object).is_some_and(|o| x.e.body_keys.iter().all(|k| o.contains_key(k)));
+            if in_window && has_keys && matches(&x.e.matcher, &x.compiled, req) {
+                x.count += 1;
+            }
+        }
         let headers = kept_headers(req.headers);
+        let body = req.body.filter(|_| req.body_len <= SEEN_BODY_MAX);
+        // Raw bytes (an estimate of the memory held, not an exact measure).
         let size = req.host.len()
             + req.method.len()
             + req.path.len()
             + req.query.map_or(0, str::len)
             + headers.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
-            + req.body.map_or(0, |b| serde_json::to_vec(b).map_or(0, |v| v.len()));
+            + body.map_or(0, |_| req.body_len);
         while self.seen.len() >= SEEN_KEEP || (!self.seen.is_empty() && self.seen_bytes + size > SEEN_BUDGET) {
             if let Some(old) = self.seen.pop_front() {
                 self.seen_bytes -= old.size;
@@ -280,7 +300,7 @@ impl Engine {
             path: req.path.to_string(),
             query: req.query.map(str::to_string),
             headers,
-            body: req.body.cloned(),
+            body: body.cloned(),
             at: now,
         });
         // The write block comes first: a rule that would send a write to the real backend applies only when
@@ -330,45 +350,23 @@ impl Engine {
         Decision::Forward
     }
 
-    /// Check every expectation against what has been seen so far. Counts and pass/fail only.
+    /// Every expectation's count since it was armed (or the last reset), and whether it passes.
     pub fn verify(&self) -> Vec<ExpectationResult> {
-        self.expectations
-            .iter()
-            .map(|(e, compiled, since)| {
-                let count = self
-                    .seen
-                    .iter()
-                    .filter(|s| e.within_ms.is_none_or(|w| s.at.duration_since(*since) <= Duration::from_millis(w)))
-                    .filter(|s| {
-                        let req = Request {
-                            host: &s.host,
-                            method: &s.method,
-                            path: &s.path,
-                            query: s.query.as_deref(),
-                            headers: &s.headers,
-                            body: s.body.as_ref(),
-                        };
-                        matches(&e.matcher, compiled, &req)
-                    })
-                    .filter(|s| {
-                        e.body_keys.is_empty()
-                            || s.body.as_ref().and_then(Value::as_object).is_some_and(|o| e.body_keys.iter().all(|k| o.contains_key(k)))
-                    })
-                    .count() as u64;
-                ExpectationResult { name: e.name.clone(), count, passed: e.count.accepts(count) }
-            })
-            .collect()
+        self.expectations.iter().map(|x| ExpectationResult { name: x.e.name.clone(), count: x.count, passed: x.e.count.accepts(x.count) }).collect()
     }
 
     /// How many recorded requests match `m` (for the control API's `wait`).
     pub fn count_matching(&self, m: &Match, since: Instant) -> Result<u64, String> {
+        if let Some(p) = crate::rules::history_match_problem(m) {
+            return Err(p);
+        }
         let compiled = Compiled::new(m)?;
         Ok(self
             .seen
             .iter()
             .filter(|s| s.at >= since)
             .filter(|s| {
-                let req = Request { host: &s.host, method: &s.method, path: &s.path, query: s.query.as_deref(), headers: &s.headers, body: s.body.as_ref() };
+                let req = Request { host: &s.host, method: &s.method, path: &s.path, query: s.query.as_deref(), headers: &s.headers, body: s.body.as_ref(), body_len: 0 };
                 matches(m, &compiled, &req)
             })
             .count() as u64)
@@ -384,7 +382,9 @@ impl Engine {
             r.hits = 0;
             r.armed_at = now;
         }
-        for (_, _, since) in &mut self.expectations {
+        for x in &mut self.expectations {
+            x.count = 0;
+            let since = &mut x.since;
             *since = now;
         }
     }

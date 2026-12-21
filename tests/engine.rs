@@ -179,7 +179,7 @@ fn body_and_header_matching() {
     );
     let headers = vec![("x-app-version".to_string(), "26.50.0".to_string())];
     let body = json!({"reading": 123, "unit": "kWh"});
-    let req = Request { host: "api.example.com", method: "POST", path: "/r", headers: &headers, body: Some(&body), query: None };
+    let req = Request { host: "api.example.com", method: "POST", path: "/r", headers: &headers, body: Some(&body), query: None, body_len: 0 };
     assert_eq!(rule_id(&e.decide(&req, now)), Some("big-reading"));
     let wrong_unit = json!({"reading": 123, "unit": "MJ"});
     assert_eq!(e.decide(&Request { body: Some(&wrong_unit), ..req.clone() }, now), Decision::Blocked, "no rule, and writes are blocked by default");
@@ -310,12 +310,14 @@ fn mutation_survivors_validation_and_counts() {
 }
 
 #[test]
-fn the_requests_kept_for_expectations_are_capped() {
+fn the_history_for_wait_is_capped_but_expectations_count_every_request() {
     let (mut e, now) = engine("version: 1\ntargets: [api.example.com]\nexpect:\n  - { name: all, match: { path: /x }, count: { min: 0 } }\n");
     for _ in 0..10_005 {
         e.decide(&get("/x"), now);
     }
-    assert_eq!(e.verify()[0].count, 10_000, "only the newest 10,000 requests are kept");
+    let m = serde_json::from_value(json!({"path": "/x"})).unwrap();
+    assert_eq!(e.count_matching(&m, now).unwrap(), 10_000, "wait sees only the newest 10,000 requests");
+    assert_eq!(e.verify()[0].count, 10_005, "an expectation counted each as it happened");
 }
 
 #[test]
@@ -324,20 +326,77 @@ fn the_request_history_keeps_no_credentials_and_stays_within_its_byte_budget() {
     let headers = vec![("Authorization".to_string(), "Bearer secret-1".to_string()), ("Cookie".to_string(), "sid=abc".to_string()), ("X-Trace".to_string(), "t-1".to_string())];
     e.decide(&Request { host: "api.example.com", method: "GET", path: "/me", headers: &headers, ..Default::default() }, now);
     let count = |e: &Engine, m: serde_json::Value| e.count_matching(&serde_json::from_value(m).unwrap(), now).unwrap();
-    assert_eq!(count(&e, json!({"path": "/me", "headers": {"authorization": "Bearer secret-1"}})), 0, "the token is not kept");
-    assert_eq!(count(&e, json!({"path": "/me", "headers": {"cookie": "sid=abc"}})), 0, "nor the cookie");
-    assert_eq!(count(&e, json!({"path": "/me", "headers": {"authorization": fault_proxy::engine::NOT_KEPT}})), 1, "only that it was there");
+    let refused = |m: serde_json::Value| e.count_matching(&serde_json::from_value(m).unwrap(), now).unwrap_err();
+    // A value match on a header whose value is not kept would always count 0: it is refused with the way out.
+    assert!(refused(json!({"path": "/me", "headers": {"authorization": "Bearer secret-1"}})).contains("regex"));
+    assert!(refused(json!({"path": "/me", "headers": {"Cookie": "sid=abc"}})).contains("not kept"), "any case");
+    assert_eq!(count(&e, json!({"path": "/me", "headers": {"authorization": {"regex": ".+"}}})), 1, "that it was sent still counts");
+    assert_eq!(count(&e, json!({"path": "/me", "headers": {"authorization": {"regex": "secret"}}})), 0, "the token itself is not there to match");
+    let token = rules::parse("version: 1\ntargets: [api.example.com]\nexpect:\n  - name: e\n    match: { headers: { authorization: Bearer secret-1 } }\n    count: 1\n").unwrap();
+    let (mut live, _) = engine("version: 1\ntargets: [api.example.com]\n");
+    live.arm_all(vec![], token.expect, now).unwrap();
+    live.decide(&Request { host: "api.example.com", method: "GET", path: "/me", headers: &headers, ..Default::default() }, now);
+    assert!(live.verify()[0].passed, "an expectation sees the live request, value and all");
     assert_eq!(count(&e, json!({"path": "/me", "headers": {"x-trace": "t-1"}})), 1, "other headers are kept");
 
-    // About 1 MB a request against an 8 MB budget: the oldest go, the newest stays.
-    let big = json!({"blob": "x".repeat(1024 * 1024)});
+    // The budget counts raw bytes: host 15 + method 4 + path 10 + header 8 + body. Eight such requests fill 8 MiB
+    // exactly; one byte more each and only seven fit. The oldest go first.
+    let meta = 15 + 4 + 10 + 8;
+    let trace = vec![("x-trace".to_string(), "t".to_string())];
+    let kept_of = |body_len: usize| {
+        let (mut e, now) = engine("version: 1\ntargets: [api.example.com]\n");
+        let big = json!({"blob": "x"});
+        for i in 0..12 {
+            let path = format!("/upload/{i:02}");
+            e.decide(&Request { host: "api.example.com", method: "POST", path: &path, headers: &trace, body: Some(&big), body_len, ..Default::default() }, now);
+        }
+        let n = |m| e.count_matching(&serde_json::from_value(m).unwrap(), now).unwrap();
+        (n(json!({"path": "/upload/**"})), n(json!({"path": "/upload/11"})), n(json!({"path": "/upload/00"})))
+    };
+    let exact = fault_proxy::engine::SEEN_BUDGET / 8 - meta;
+    assert_eq!(kept_of(exact), (8, 1, 0), "eight fill it exactly; the newest kept, the oldest gone");
+    assert_eq!(kept_of(exact + 1), (7, 1, 0), "one byte over each: seven");
+}
+
+#[test]
+fn verify_counts_requests_as_they_happen_so_history_loss_cannot_hide_a_violation() {
+    let doc = "version: 1\ntargets: [api.example.com]\nallow_writes:\n  - { method: POST, path: /upload/** }\nexpect:\n  - name: no-deletes\n    match: { method: DELETE }\n    count: 0\n";
+    let (mut e, now) = engine(doc);
+    e.decide(&Request { host: "api.example.com", method: "DELETE", path: "/x", ..Default::default() }, now);
+    // Newer traffic pushes the DELETE out of the history used by wait.
+    let big = json!({"blob": "x"});
     for i in 0..12 {
         let path = format!("/upload/{i}");
-        e.decide(&Request { host: "api.example.com", method: "POST", path: &path, body: Some(&big), ..Default::default() }, now);
+        e.decide(&Request { host: "api.example.com", method: "POST", path: &path, body: Some(&big), body_len: 1024 * 1024, ..Default::default() }, now);
     }
-    let kept = count(&e, json!({"path": "/upload/**"}));
-    assert!((1..12).contains(&kept), "kept {kept} of 12");
-    assert!(kept <= (fault_proxy::engine::SEEN_BUDGET / (1024 * 1024)) as u64, "within the budget: {kept}");
-    assert_eq!(count(&e, json!({"path": "/upload/11"})), 1, "the newest is kept");
-    assert_eq!(count(&e, json!({"path": "/upload/0"})), 0, "the oldest went first");
+    let m = |v| serde_json::from_value(v).unwrap();
+    assert_eq!(e.count_matching(&m(json!({"method": "DELETE"})), now).unwrap(), 0, "gone from the history");
+    let r = &e.verify()[0];
+    assert_eq!((r.count, r.passed), (1, false), "but the expectation counted it when it happened");
+}
+
+#[test]
+fn a_request_before_an_expectation_was_armed_does_not_count() {
+    let (mut e, now) = engine("version: 1\ntargets: [api.example.com]\n");
+    e.decide(&get("/bills"), now);
+    let later = now + std::time::Duration::from_millis(5);
+    let doc = rules::parse("version: 1\nexpect:\n  - name: one-bill\n    match: { path: /bills }\n    count: 1\n").unwrap();
+    e.arm_all(vec![], doc.expect, later).unwrap();
+    assert_eq!(e.verify()[0].count, 0, "the earlier request is not this expectation's");
+    e.decide(&get("/bills"), later);
+    assert_eq!((e.verify()[0].count, e.verify()[0].passed), (1, true));
+    e.reset(later);
+    assert_eq!(e.verify()[0].count, 0, "a reset starts the count again");
+}
+
+#[test]
+fn custom_credential_headers_are_kept_as_presence_only() {
+    let (mut e, now) = engine("version: 1\ntargets: [api.example.com]\n");
+    let headers = vec![("x-api-key".to_string(), "k-123".to_string()), ("x-request-id".to_string(), "r-1".to_string())];
+    e.decide(&Request { headers: &headers, ..get("/me") }, now);
+    let n = |m| e.count_matching(&serde_json::from_value(m).unwrap(), now);
+    assert!(n(json!({"headers": {"x-api-key": "k-123"}})).is_err(), "a value match on it is refused");
+    assert_eq!(n(json!({"headers": {"x-api-key": {"regex": "k-"}}})).unwrap(), 0, "its value is not there");
+    assert_eq!(n(json!({"headers": {"x-api-key": {"regex": ".+"}}})).unwrap(), 1, "that it was sent is");
+    assert_eq!(n(json!({"headers": {"x-request-id": "r-1"}})).unwrap(), 1, "an ordinary header keeps its value");
 }

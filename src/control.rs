@@ -342,12 +342,14 @@ async fn route(req: Request, c: &Control) -> Response {
         }
         (&Method::GET, ["v1", "sessions", name, "har"]) => {
             // Copied out under the lock, built after it: every proxied request needs this lock.
+            let share = query_param(&query, "share").as_deref() == Some("1");
             let (flows, started, captures, keys) = {
                 let mut g = sessions!();
                 let s = session!(g, name);
-                (s.flows.list(), s.flows.started_unix_ms(), s.captures.clone(), s.capture.as_ref().map(|c| c.redact.clone()).unwrap_or_default())
+                // A shared HAR has no bodies: don't copy them.
+                let captures = if share { Default::default() } else { s.captures.clone() };
+                (s.flows.list(), s.flows.started_unix_ms(), captures, s.capture.as_ref().map(|c| c.redact.clone()).unwrap_or_default())
             };
-            let share = query_param(&query, "share").as_deref() == Some("1");
             reply(StatusCode::OK, crate::har::build(&flows, started, &captures, &keys, share))
         }
         (&Method::GET, ["v1", "sessions", name, "summary"]) => {

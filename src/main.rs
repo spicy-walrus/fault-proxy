@@ -342,10 +342,12 @@ async fn main() -> Result<()> {
             match action {
                 DeviceAction::Attach { serial, session: name, ca } => {
                     let c = Client::from_env(&dir)?;
-                    let port = match &name {
+                    // `default` has no port of its own: it is the main proxy port (the global --session flag fills
+                    // this one with `default` when it is left out).
+                    let port = match name.as_deref().filter(|s| *s != fault_proxy::sessions::DEFAULT) {
                         Some(s) => c.ok("GET", "/v1/sessions", None).await?["sessions"]
                             .as_array()
-                            .and_then(|l| l.iter().find(|x| x["name"] == s.as_str()))
+                            .and_then(|l| l.iter().find(|x| x["name"] == s))
                             .ok_or_else(|| anyhow::anyhow!("no session {s}"))?["client"]["port"]
                             .as_u64()
                             .ok_or_else(|| anyhow::anyhow!("session {s} has no port of its own: fault-proxy session new {s} --port 0"))?
@@ -366,7 +368,7 @@ async fn main() -> Result<()> {
                     let e = device::detach(&dir, &serial)?;
                     println!("{serial}: proxy back to {:?}", if e.previous_proxy.is_empty() { ":0" } else { &e.previous_proxy });
                 }
-                DeviceAction::List => print(&serde_json::to_value(device::journal(&dir))?),
+                DeviceAction::List => print(&serde_json::to_value(device::journal(&dir)?)?),
             }
             Ok(())
         }
@@ -421,22 +423,23 @@ async fn main() -> Result<()> {
                     };
                     let mut v = c.ok("DELETE", &format!("/v1/sessions/{name}{query}"), None).await?;
                     let doc = v.as_object_mut().and_then(|o| o.remove("har"));
-                    if !client::is_end_summary(&v) {
-                        anyhow::bail!("the daemon's reply is not a session summary, so the outcome is unknown (the session may have ended): {v}");
+                    if !client::is_end_summary(&v, &name) {
+                        // Not echoed: a malformed reply can hold evidence (a partial HAR).
+                        anyhow::bail!("the daemon's reply is not the summary of session {name}, so the outcome is unknown (the session may have ended)");
                     }
                     print(&v);
                     let mut failed = v["expectations"].as_array().is_some_and(|e| e.iter().any(|x| x["passed"] == false));
                     if let (Some(path), Some(staged)) = (har, staged) {
-                        match doc.filter(client::is_har) {
-                            Some(doc) => match staged.publish(&(serde_json::to_string_pretty(&doc)? + "\n")) {
+                        match doc.ok_or("the daemon returned no HAR (is it older than this CLI?)").and_then(|d| client::har_problem(&d, share).map_or(Ok(d), Err)) {
+                            Ok(doc) => match staged.publish(&(serde_json::to_string_pretty(&doc)? + "\n")) {
                                 Ok(()) => eprintln!("{} entries -> {}", doc["log"]["entries"].as_array().map_or(0, Vec::len), path.display()),
                                 Err(e) => {
                                     eprintln!("could not write {}: {e}", path.display());
                                     failed = true;
                                 }
                             },
-                            None => {
-                                eprintln!("the daemon returned no HAR (is it older than this CLI?); {} was not written", path.display());
+                            Err(why) => {
+                                eprintln!("{why}; {} was not written", path.display());
                                 failed = true;
                             }
                         }
@@ -536,8 +539,8 @@ async fn main() -> Result<()> {
                 Command::Har { out, share } => {
                     let staged = out.as_ref().map(|p| client::Staged::stage(p, true).with_context(|| format!("{}", p.display()))).transpose()?;
                     let har = c.ok("GET", &format!("{session}/har{}", if share { "?share=1" } else { "" }), None).await?;
-                    if !client::is_har(&har) {
-                        anyhow::bail!("the daemon's reply is not a HAR: {har}");
+                    if let Some(why) = client::har_problem(&har, share) {
+                        anyhow::bail!("{why}; nothing was written");
                     }
                     match (out, staged) {
                         (Some(path), Some(staged)) => {

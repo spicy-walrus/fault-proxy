@@ -64,6 +64,7 @@ impl Client {
         );
         sock.write_all(req.as_bytes()).await?;
         let mut raw = Vec::new();
+        // shortcut: the exact limit is untested (a test reply would be 256 MB); a wrong limit still fails as cut-off JSON.
         (&mut sock).take(MAX_REPLY as u64 + 1).read_to_end(&mut raw).await?;
         if raw.len() > MAX_REPLY {
             bail!("the daemon's reply is over {} MB; not read", MAX_REPLY / (1024 * 1024));
@@ -441,6 +442,14 @@ mod tests {
     }
 
     #[test]
+    fn no_hard_links_is_read_from_the_kind_or_the_raw_code() {
+        assert!(no_hard_links(&std::io::Error::from(std::io::ErrorKind::Unsupported)), "a kind alone");
+        let code = if cfg!(target_os = "macos") { 45 } else { 95 };
+        assert!(no_hard_links(&std::io::Error::from_raw_os_error(code)), "a raw code alone");
+        assert!(!no_hard_links(&std::io::Error::from(std::io::ErrorKind::NotFound)));
+    }
+
+    #[test]
     fn responses_parse_plain_and_chunked() {
         assert_eq!(parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n{\"a\":1}").unwrap(), (200, serde_json::json!({"a": 1})));
         let chunked = b"HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n3;ext\r\n:12\r\nA\r\n}         \r\n0\r\n\r\n";
@@ -540,6 +549,39 @@ mod tests {
         assert_eq!(deadline_for("POST", "/v1/sessions/s/flows/wait?rule=r&timeout_ms=20000", None), Duration::from_secs(30), "a flow wait's timeout is in its query");
         assert_eq!(deadline_for("DELETE", "/v1/sessions/wait", None), Duration::from_secs(60), "a session named wait is not a wait");
         assert_eq!(deadline_for("DELETE", "/v1/sessions/s/rules/wait", None), Duration::from_secs(60), "nor a rule named wait");
+        assert_eq!(deadline_for("POST", "/v1/sessions/s/rules", Some(r#"{"timeout_ms":1000}"#)), Duration::from_secs(60), "only a wait route");
+        assert_eq!(deadline_for("GET", "/v1/sessions/s/wait", None), Duration::from_secs(60), "and only a POST to it");
+    }
+
+    #[tokio::test]
+    async fn a_large_reply_is_read_whole() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let big = format!(r#"{{"x":"{}"}}"#, "a".repeat(3 * 1024 * 1024)); // a HAR of a few MB
+        let len = big.len();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 4096];
+            let _ = sock.read(&mut req).await;
+            let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n{big}").as_bytes()).await;
+        });
+        let (status, v) = Client::new(addr, "x".into()).call("GET", "/v1/sessions/s/har", None).await.unwrap();
+        assert_eq!((status, v["x"].as_str().map(str::len)), (200, Some(3 * 1024 * 1024)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_delete_that_gets_no_answer_says_the_session_may_have_ended() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+        });
+        let err = Client::new(addr, "x".into()).call("DELETE", "/v1/sessions/s", None).await.unwrap_err().to_string();
+        assert!(err.contains("may or may not have ended"), "{err}");
+        let err = Client::new(addr, "x".into()).call("GET", "/v1/sessions/s", None).await.unwrap_err().to_string();
+        assert!(!err.contains("may or may not"), "only a DELETE: {err}");
     }
 
     #[tokio::test]
@@ -570,6 +612,8 @@ mod tests {
         assert_eq!(har_problem(&json!({"log": {"entries": [entry]}}), false), None);
         assert!(har_problem(&json!({"log": {"entries": [{}]}}), false).is_some(), "an entry needs a request and a response");
         assert!(har_problem(&json!({"log": {"entries": [{"request": {}, "response": {}}]}}), false).is_some(), "with a method, URL and status");
+        assert!(har_problem(&json!({"log": {"entries": [{"request": {"method": "GET"}, "response": {"status": 200}}]}}), false).is_some(), "each of them: no URL");
+        assert!(har_problem(&json!({"log": {"entries": [{"request": {"method": "GET", "url": "u"}, "response": {}}]}}), false).is_some(), "no status");
         let shown = summary_fields(&json!({"ended": "s", "flows": {"total": 1, "raw": "secret"}, "expectations": [{"name": "e", "count": 1, "passed": true, "evidence": "x"}], "har": {}}));
         assert_eq!(shown, json!({"ended": "s", "flows": {"total": 1, "by_outcome": {}, "by_rule": {}}, "rules": [], "expectations": [{"name": "e", "count": 1, "passed": true}]}), "known fields only, at every level");
         let odd = summary_fields(&json!({"ended": "s", "flows": {"total": 1, "by_outcome": {"served": 1, "x": {"raw": "evidence"}}}, "expectations": [{"name": {"raw": "evidence"}, "passed": true}]}));

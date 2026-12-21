@@ -102,7 +102,8 @@ fn other_owner(devices: &Path, dir: &Path, serial: &str) -> Result<Option<PathBu
         Err(e) => return Err(e).context("read the device's owner record"),
     };
     // The same home under another spelling (a symlink, `..`) is this home, never "another".
-    if std::fs::canonicalize(&owner).map_or(owner == dir, |o| o == dir) {
+    // (A home that no longer exists can't be this one, and holds nothing: its journal reads as empty below.)
+    if std::fs::canonicalize(&owner).is_ok_and(|o| o == dir) {
         return Ok(None);
     }
     // Their journal unreadable: assume they still hold it (the safe side).
@@ -116,7 +117,7 @@ fn set_owner(devices: &Path, dir: &Path, serial: &str, ours: bool) -> Result<()>
         write_atomically(&path, dir.as_os_str().as_bytes())
     } else {
         let recorded = std::fs::read(&path).ok().map(|b| PathBuf::from(std::ffi::OsString::from_vec(b)));
-        if recorded.is_some_and(|o| std::fs::canonicalize(&o).map_or(o == dir, |c| c == dir)) {
+        if recorded.is_some_and(|o| std::fs::canonicalize(&o).is_ok_and(|c| c == dir)) {
             std::fs::remove_file(&path).context("remove the device's owner record")?;
         }
         Ok(())
@@ -218,7 +219,7 @@ fn attach_locked(devices: &Path, dir: &Path, serial: &str, port: u16, ca_pem: Op
         let mine = entries.iter_mut().find(|x| x.serial == serial).context("the journal entry just written")?;
         if placed {
             mine.ca_placed = true; // our link went in: confirmed
-        } else if result.is_err() && matches!(read_slot(serial, target).map(|read| ca_slot(&read, pem)), Ok(Slot::Free)) {
+        } else if matches!(read_slot(serial, target).map(|read| ca_slot(&read, pem)), Ok(Slot::Free)) {
             // Confirmed empty: nothing to remember. Anything else (something there that our link can't be shown to
             // have put, or no answer): kept as claimed only, reported on undo, never deleted.
             (mine.ca_file, mine.ca_cert) = (None, None);
@@ -643,6 +644,20 @@ mod tests {
         set_owner(&devices, &via_real, "emulator-5554", false).unwrap();
         assert!(!owner_path(&devices, "emulator-5554").exists(), "and released by the real path");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_owner_whose_home_is_gone_holds_nothing_but_its_record_is_not_ours_to_remove() {
+        let root = scratch("gone-owner");
+        let devices = root.join("devices");
+        let mine = root.join("mine");
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::create_dir_all(&devices).unwrap();
+        let gone = root.join("gone"); // never created: its journal can't be read
+        set_owner(&devices, &gone, "emulator-5554", true).unwrap();
+        assert_eq!(other_owner(&devices, &mine, "emulator-5554").unwrap(), None, "no journal, no claim: a stale record");
+        set_owner(&devices, &mine, "emulator-5554", false).unwrap();
+        assert!(owner_path(&devices, "emulator-5554").exists(), "releasing ours never removes another home's record");
     }
 
     #[test]

@@ -463,6 +463,18 @@ fn arming_into_a_running_session_says_what_it_wont_do() {
     assert!(empty.arm_warnings(&with_a_host, false).is_empty(), "a sibling names a host, so the path-only rule sees it");
     let clean = rules::parse("version: 1\nrules:\n  - id: ok\n    match: { host: api.example.com, path: /a }\n    block: {}\n").unwrap();
     assert!(e.arm_warnings(&clean, true).is_empty(), "nothing to say");
+    // A wildcard on either side covers the other.
+    let (wild, _) = engine("version: 1
+targets: [\"*.example.com\"]
+");
+    assert!(wild.arm_warnings(&clean, true).is_empty(), "a rule under a wildcard target");
+    let under = rules::parse("version: 1
+rules:
+  - id: w
+    match: { host: \"*.example.com\", path: /a }
+    block: {}
+").unwrap();
+    assert!(e.arm_warnings(&under, true).iter().all(|w| !w.contains("never decrypted")), "a wildcard rule over a target");
 }
 
 #[test]
@@ -476,6 +488,18 @@ fn explain_names_the_rule_and_why_the_others_dont_match() {
     assert!(w["write_blocked"] == true && w["result"].as_str().unwrap().starts_with("blocked"), "{w}");
     let t = e.explain(&Request { host: "cdn.example.net", method: "GET", path: "/x", ..Default::default() }, now);
     assert!(t["result"].as_str().unwrap().starts_with("tunnelled"), "{t}");
+    // A rule that reaches the backend only skips a write; a read it handles, and its limits are spelled out.
+    let (mut e, now) = engine("version: 1
+targets: [api.example.com]
+rules:
+  - id: slow
+    match: { path: /v2/bills }
+    throttle: { latency_ms: 1 }
+    limits: { after: 2 }
+");
+    let x = e.explain(&get("/v2/bills"), now);
+    let v = x["rules"][0]["verdict"].as_str().unwrap();
+    assert!(!v.contains("skipped") && v.contains("skips its first 2 matches"), "{x}");
 }
 
 #[test]
@@ -487,9 +511,10 @@ fn explain_reads_the_host_from_any_url_form() {
     }
     let v6 = fault_proxy::engine::explain_request(&doc, "GET", "https://[::1]:443/v2/bills", &[], None).unwrap();
     assert_eq!(v6["decrypted"], false, "a different host, read as one: {v6}");
+    assert!(fault_proxy::engine::explain_request(&doc, "GET", "https://[::1]/v2/bills", &[], None).is_ok(), "a v6 host without a port");
     let root = fault_proxy::engine::explain_request(&doc, "GET", "https://api.example.com?x=1", &[], None).unwrap();
     assert_eq!(root["decrypted"], true, "a query on the root is not part of the host: {root}");
-    for bad in ["ftp://api.example.com/x", "https://api.example.com:http/x", "https://:443/x", "https://[::1/x", "https://api.example.com::443/x", "https://[::1]443/x"] {
+    for bad in ["https://api.example.com:0/x", "ftp://api.example.com/x", "https://api.example.com:http/x", "https://:443/x", "https://[::1/x", "https://api.example.com::443/x", "https://[::1]443/x"] {
         assert!(fault_proxy::engine::explain_request(&doc, "GET", bad, &[], None).is_err(), "{bad}");
     }
     assert!(fault_proxy::engine::is_write("post") && !fault_proxy::engine::is_write("Head"));

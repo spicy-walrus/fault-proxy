@@ -65,13 +65,11 @@ pub fn pace(body: Body, bytes_per_sec: u64, first_delay: Duration, expected: Opt
             }
         }
         let piece = pending.split_to(slice.min(pending.len()));
-        let now = tokio::time::Instant::now();
-        let mut at = anchor + Duration::from_micros(crate::rules::bytes_us(since, rate));
-        if now > at + STALL {
-            (anchor, since, at) = (now, 0, now);
-        }
+        let at = anchor + Duration::from_micros(crate::rules::bytes_us(since, rate));
         tokio::time::sleep_until(at).await;
-        // Woken late (a busy runtime): pace from now, so the slices after it don't go out together to catch up.
+        // Woken late (a busy runtime, or a reader that stopped asking): pace from now, so the slices after it don't
+        // go out together to catch up.
+        // shortcut: only the late-wake reset is tested (paused time wakes exactly); its boundary is untested.
         let woke = tokio::time::Instant::now();
         if woke > at + STALL {
             (anchor, since) = (woke, 0);
@@ -284,6 +282,23 @@ mod tests {
         assert!(drain(r.into_body()).await.last().unwrap().1.is_err());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_rewrite_read_stops_one_byte_past_the_cap_and_forwards_the_rest_as_it_came() {
+        let rest = |r: Read| async move {
+            let frames = drain(r.rest.unwrap()).await;
+            frames.into_iter().map(|(_, f)| f.unwrap().into_data().unwrap().to_vec()).collect::<Vec<_>>()
+        };
+        let d = |s: &'static [u8]| Ok(Frame::data(Bytes::from_static(s)));
+        // A frame that crosses the cap is split one byte past it, after what was already read.
+        let r = read_up_to(body(vec![d(b"abc"), d(b"defgh")]), 5, Duration::from_secs(30)).await;
+        assert_eq!(&r.data[..], b"abcdef");
+        assert_eq!(rest(r).await, [b"gh".to_vec()]);
+        // A frame that ends exactly one past the cap leaves no empty frame behind.
+        let r = read_up_to(body(vec![d(b"abc"), d(b"def"), d(b"gh")]), 5, Duration::from_secs(30)).await;
+        assert_eq!(&r.data[..], b"abcdef");
+        assert_eq!(rest(r).await, [b"gh".to_vec()]);
+    }
+
     #[tokio::test]
     async fn the_capture_copy_is_kept_only_when_whole_and_within_the_cap() {
         let kept = |frames: Frames, cap: usize, expected: Option<u64>| async move {
@@ -296,6 +311,8 @@ mod tests {
         let two = || vec![Ok(Frame::data(Bytes::from_static(b"{\"a\""))), Ok(Frame::data(Bytes::from_static(b":1}")))];
         assert_eq!(kept(two(), 100, None).await, (b"{\"a\":1}".to_vec(), Some(Bytes::from_static(b"{\"a\":1}"))));
         assert_eq!(kept(two(), 5, None).await, (b"{\"a\":1}".to_vec(), None), "over the cap: passed on whole, nothing kept");
+        assert_eq!(kept(two(), 7, None).await.1, Some(Bytes::from_static(b"{\"a\":1}")), "exactly the cap is kept");
+        assert_eq!(kept(vec![Ok(Frame::data(Bytes::from_static(b"1234567")))], 5, None).await.1, None, "one frame over the cap");
         assert_eq!(kept(two(), 100, Some(20)).await.1, None, "ended short of its Content-Length: nothing kept");
         let mut never_ends = two();
         never_ends.push(Err("never finishes cleanly".into()));

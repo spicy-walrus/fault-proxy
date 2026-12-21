@@ -147,6 +147,9 @@ pub struct WaitForFlow {
     /// Rules path syntax: `{name}` one segment, `**` the rest.
     pub path: Option<String>,
     pub method: Option<String>,
+    /// Only flows after this flow id: take the newest id (`flows_list` with `limit: 1`) right before the action
+    /// you're checking, so earlier background traffic can't stand in for it.
+    pub since: Option<u64>,
     /// How many flows to wait for (default 1).
     pub count: Option<u64>,
     /// Give up after this long (default 10000, max 120000).
@@ -157,6 +160,37 @@ pub struct WaitForFlow {
 pub struct Expectations {
     /// A list of `{"name", "match", "count", "body_keys"?, "within_ms"?}`.
     pub expectations: Value,
+}
+
+/// What an armed rule is, without the values it may carry: the match's host, method and path (header and query
+/// names only, body pointers only), the action's kind and status, and its limits. No header values, no bodies.
+fn rule_summary(rule: &Value) -> Value {
+    let m = &rule["match"];
+    let names = |v: &Value| v.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>());
+    let action = ["respond", "forward", "fail", "throttle", "block", "pass"].into_iter().find(|k| rule.get(*k).is_some());
+    let set = |v: Value| -> Value {
+        match v {
+            Value::Object(o) => Value::Object(o.into_iter().filter(|(_, x)| !x.is_null()).collect()),
+            other => other,
+        }
+    };
+    let summary = json!({
+        "match": {
+            "host": m["host"], "method": m["method"], "path": m["path"], "path_regex": m["path_regex"],
+            "headers": names(&m["headers"]), "query": names(&m["query"]),
+            "body": m["body"].as_array().map(|b| b.iter().map(|c| c["pointer"].clone()).collect::<Vec<_>>()),
+        },
+        "action": action,
+        "status": action.and_then(|a| rule[a].get("status")).cloned(),
+        "kind": rule["fail"].get("kind").cloned(),
+        "limits": rule.get("limits").cloned(),
+    });
+    // Only what is set, so it reads like the rule did.
+    let mut summary = set(summary);
+    if let Some(m) = summary.get_mut("match") {
+        *m = set(m.take());
+    }
+    summary
 }
 
 /// Where a shortcut applies. `path` supports `{id}` (one segment) and a trailing `**`.
@@ -278,8 +312,9 @@ impl FaultProxyMcp {
         let rule = Value::Object(rule);
         let q = if position == Some("last") { "?position=last" } else { "" };
         match self.client.call("POST", &format!("{}/rules{q}", self.s()), Some(&rule.to_string())).await {
-            Ok((status, value)) if (200..300).contains(&status) => Ok(CallToolResult::structured(json!({"id": value["id"], "armed": rule}))),
-            Ok((_, value)) => Ok(CallToolResult::structured_error(json!({"error": value, "rule": rule}))),
+            Ok((status, value)) if (200..300).contains(&status) => Ok(CallToolResult::structured(json!({"id": value["id"], "armed": rule_summary(&rule)}))),
+            // The daemon's reason only: the rule as sent may hold a cookie in a match or data in a body.
+            Ok((_, value)) => Ok(CallToolResult::structured_error(json!({"error": value}))),
             Err(e) => Err(McpError::internal_error(format!("{e:#}"), None)),
         }
     }
@@ -426,7 +461,7 @@ impl FaultProxyMcp {
 
     #[tool(description = "Disarm one rule by id.", annotations(idempotent_hint = true, open_world_hint = false))]
     async fn rule_disarm(&self, Parameters(p): Parameters<RuleId>) -> Result<CallToolResult, McpError> {
-        if !p.id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) {
+        if !crate::rules::valid_id(&p.id) {
             return Err(McpError::invalid_params(format!("no armed rule has the id {:?}", p.id), None));
         }
         self.api("DELETE", &format!("{}/rules/{}", self.s(), p.id), None).await
@@ -476,6 +511,7 @@ impl FaultProxyMcp {
     #[tool(description = "Block until flows with a final outcome match (rule, status, outcome, path, method): proof the fault you armed was served, or that the retry was forwarded. Counts from the last arm or reset. Prefer it to wait_for before claiming the UI shows a fault.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn wait_for_flow(&self, Parameters(p): Parameters<WaitForFlow>) -> Result<CallToolResult, McpError> {
         let q = crate::client::query(&[
+            ("since", p.since.map(|s| s.to_string())),
             ("rule", p.rule),
             ("status", p.status.map(|s| s.to_string())),
             ("outcome", p.outcome),
@@ -593,10 +629,74 @@ impl ServerHandler for FaultProxyMcp {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
             "fault-proxy makes chosen HTTPS requests fail, slow down or return fixtures, for testing an app's error states. \
              Typical loop: arm a fault (fault_status, fault_connection, mock_response…) with `times: 1`, drive the app, \
-             `wait_for` the request, check the UI, then `rule_disarm` or `verify`. `flows_list` shows what happened. \
-             Writes to target hosts are blocked unless a rule answers them. \
+             `wait_for_flow` with the rule's id and status (proof it was served), check the UI, then `rule_disarm` and \
+             `verify`. `flows_list` shows what happened; `rules_explain` says why a rule would or wouldn't match. \
+             Writes to target hosts are blocked unless a rule answers them locally or allow_writes opens them. \
              With several devices, `session_create` one session per device (by WireGuard peer or source IP) so faults \
              and counts stay apart; tools act on this connection's current session (`session_list`).",
         )
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// A daemon that answers health without `har_share` (an older one) and records every request it gets.
+    async fn old_daemon() -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let line = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string();
+                log.lock().unwrap().push(line);
+                let body = r#"{"version":"0.2.0"}"#;
+                let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            }
+        });
+        (addr, seen)
+    }
+
+    #[tokio::test]
+    async fn session_end_with_a_shared_har_asks_the_daemon_first_and_never_ends_on_an_old_one() {
+        let (addr, seen) = old_daemon().await;
+        let mcp = FaultProxyMcp::new(Client::new(addr, "x".into()), "lane");
+        let dir = std::env::temp_dir().join(format!("fp-mcp-share-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("run.har").to_string_lossy().into_owned();
+        let out = mcp.session_end(Parameters(SessionEnd { name: "lane".into(), har_path: Some(path), har_share: Some(true) })).await.unwrap();
+        let leftovers = std::fs::read_dir(&dir).unwrap().count();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(out.is_error, Some(true), "refused");
+        assert!(serde_json::to_string(&out.structured_content).unwrap().contains("share-safe"));
+        let requests = seen.lock().unwrap().clone();
+        assert!(requests.iter().all(|r| !r.starts_with("DELETE")), "never ended: {requests:?}");
+        assert_eq!(leftovers, 0, "no file left behind");
+        let no_path = mcp.session_end(Parameters(SessionEnd { name: "lane".into(), har_path: None, har_share: Some(true) })).await;
+        assert!(no_path.is_err(), "har_share without har_path is refused before anything is asked");
+    }
+
+    #[test]
+    fn an_armed_rule_comes_back_without_header_values_or_bodies() {
+        let rule = json!({
+            "id": "r",
+            "match": {"host": "api.example.com", "method": "GET", "path": "/me", "headers": {"cookie": "sid=SECRET"}, "query": {"token": "T0K"}, "body": [{"pointer": "/card", "equals": "4111"}]},
+            "respond": {"status": 503, "body": {"accountNumber": "12345678"}},
+            "limits": {"times": 1}
+        });
+        let s = rule_summary(&rule);
+        let text = s.to_string();
+        for secret in ["SECRET", "T0K", "4111", "12345678"] {
+            assert!(!text.contains(secret), "{secret} leaked: {text}");
+        }
+        assert_eq!(s["match"]["headers"], json!(["cookie"]));
+        assert_eq!(s["match"]["body"], json!(["/card"]));
+        assert_eq!((s["action"].as_str(), s["status"].as_u64(), s["limits"]["times"].as_u64()), (Some("respond"), Some(503), Some(1)));
     }
 }

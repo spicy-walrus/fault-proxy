@@ -104,6 +104,25 @@ fn ca_export_writes_der_or_pem_of_the_same_certificate_and_never_the_key() {
 }
 
 #[test]
+fn ca_export_never_overwrites_a_file_least_of_all_the_ca_itself() {
+    let home = std::env::temp_dir().join(format!("fp-cli-ca-keep-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    assert!(run(&home, &["ca", "show"]).status.success(), "the CA is made");
+    let ca = home.join("ca.pem");
+    let before = std::fs::read_to_string(&ca).expect("ca.pem");
+    let link = home.join("link.pem");
+    std::os::unix::fs::symlink(&ca, &link).expect("symlink");
+    let direct = run(&home, &["ca", "export", "--pem", ca.to_str().expect("path")]);
+    let aliased = run(&home, &["ca", "export", link.to_str().expect("path")]);
+    let after = std::fs::read_to_string(&ca).expect("ca.pem");
+    let still_signs = run(&home, &["ca", "show"]).status.success();
+    let _ = std::fs::remove_dir_all(&home);
+    assert!(!direct.status.success() && !aliased.status.success(), "both refused");
+    assert_eq!(after, before, "the key and certificate are untouched");
+    assert!(before.contains("PRIVATE KEY") && still_signs, "and the CA still loads with its key");
+}
+
+#[test]
 fn a_wireguard_peer_with_a_bad_endpoint_is_not_written() {
     let home = std::env::temp_dir().join(format!("fp-cli-wg-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
@@ -114,6 +133,23 @@ fn a_wireguard_peer_with_a_bad_endpoint_is_not_written() {
     let _ = std::fs::remove_dir_all(&home);
     assert!(!list.contains("pixel"), "nothing written by the failed add: {list}");
     assert!(retry.status.success(), "the corrected retry works: {}", String::from_utf8_lossy(&retry.stderr));
+}
+
+#[test]
+fn a_peer_config_is_never_reachable_at_port_0_and_is_always_written_private() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = std::env::temp_dir().join(format!("fp-cli-wg0-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let zero = run(&home, &["wg", "peer", "add", "pixel", "--endpoint", "192.168.1.30:0"]);
+    assert!(run(&home, &["wg", "peer", "add", "pixel", "--endpoint", "192.168.1.30"]).status.success());
+    let conf = home.join("wireguard/pixel.conf");
+    std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o644)).expect("loosen it");
+    let again = run(&home, &["wg", "peer", "config", "pixel", "--endpoint", "192.168.1.30"]);
+    let mode = std::fs::metadata(&conf).expect("conf").permissions().mode() & 0o777;
+    let _ = std::fs::remove_dir_all(&home);
+    assert!(!zero.status.success(), "port 0 refused");
+    assert!(again.status.success());
+    assert_eq!(mode, 0o600, "rewritten private, whatever the old file's mode");
 }
 
 #[test]

@@ -3,7 +3,7 @@
 
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -280,7 +280,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     let session = shared.pick(&client, header.as_deref());
     let bytes = Body::with_limit(body, MAX_BODY).collect().await.map_err(|e| anyhow!("read request body: {e}"))?.to_bytes();
     let json: Option<Value> = serde_json::from_slice(&bytes).ok();
-    let write = !["GET", "HEAD", "OPTIONS"].iter().any(|m| m.eq_ignore_ascii_case(&method));
+    let write = engine::is_write(&method);
     // Refused when a delayed write's session ended before it went out (recorded nowhere: the session is gone).
     let ended_reply = || json_response(StatusCode::FORBIDDEN, r#"{"error":"blocked-by-fault-proxy","reason":"the session ended before this write was sent"}"#);
 
@@ -488,12 +488,8 @@ pub fn respond(answer: &Answer, rules_dir: &Path) -> Result<Response, BoxError> 
     } else if let Some(t) = &answer.body_text {
         (Bytes::from(t.clone()), "text/plain; charset=utf-8")
     } else if let Some(f) = &answer.body_file {
-        let rel = Path::new(f);
-        if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
-            return Err(anyhow!("body_file must stay inside the rules folder: {f}").into());
-        }
         let kind = if f.ends_with(".json") { "application/json" } else { "application/octet-stream" };
-        (Bytes::from(std::fs::read(rules_dir.join(rel)).with_context(|| format!("read fixture {f}"))?), kind)
+        (Bytes::from(std::fs::read(crate::client::fixture_path(rules_dir, f)?).with_context(|| format!("read fixture {f}"))?), kind)
     } else {
         (Bytes::new(), "application/json")
     };
@@ -642,7 +638,11 @@ async fn fail(f: &Fail, real: Option<Response>) -> Result<Response, BoxError> {
             // Up to the cut and no further: a stream that sends exactly that much and pauses is cut at once.
             while read.len() < after {
                 match futures_util::StreamExt::next(&mut frames).await {
-                    Some(chunk) => read.extend_from_slice(&chunk.map_err(|e| anyhow!("read upstream body: {e}"))?),
+                    // Only up to the cut: the rest of a large frame is never copied.
+                    Some(chunk) => {
+                        let chunk = chunk.map_err(|e| anyhow!("read upstream body: {e}"))?;
+                        read.extend_from_slice(&chunk[..chunk.len().min(after - read.len())]);
+                    }
                     None => {
                         ended = true;
                         break;

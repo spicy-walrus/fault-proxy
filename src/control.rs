@@ -118,7 +118,11 @@ async fn route(req: Request, c: &Control) -> Response {
         Ok(b) => b.to_bytes(),
         Err(e) => return problem(StatusCode::BAD_REQUEST, format!("read body: {e}")),
     };
-    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    // Exactly as sent: a trailing slash or an empty segment is no route (".../rules/" must never mean ".../rules").
+    let segments: Vec<&str> = path.strip_prefix('/').unwrap_or(&path).split('/').collect();
+    if segments.iter().any(|s| s.is_empty()) {
+        return problem(StatusCode::NOT_FOUND, format!("no route {method} {path}"));
+    }
     let now = Instant::now();
     let shared = &c.shared;
 
@@ -238,7 +242,14 @@ async fn route(req: Request, c: &Control) -> Response {
             reply(StatusCode::OK, json!({"rules": session!(g, name).engine.rules()}))
         }
         (&Method::POST, ["v1", "sessions", name, "rules"]) => {
-            let rule: Rule = match serde_json::from_slice(&body) {
+            let raw: Value = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => return problem(StatusCode::BAD_REQUEST, format!("not a rule: {e}")),
+            };
+            if let Some(p) = rules::action_problem(&raw, "the rule") {
+                return problem(StatusCode::UNPROCESSABLE_ENTITY, p);
+            }
+            let rule: Rule = match serde_json::from_value(raw) {
                 Ok(r) => r,
                 Err(e) => return problem(StatusCode::BAD_REQUEST, format!("not a rule: {e}")),
             };
@@ -362,16 +373,24 @@ async fn route(req: Request, c: &Control) -> Response {
         (&Method::POST, ["v1", "sessions", name, "flows", "wait"]) => {
             // Until `count` flows match the filter with a final outcome (a paced one still pending doesn't count):
             // "the fault was served", not only "the request arrived". From the last arm or reset, or after `since`.
-            let filter = match crate::flows::FlowFilter::from_query(&query) {
+            let filter = match crate::flows::FlowFilter::from_query_with(&query, &["count", "timeout_ms"]) {
                 Ok(f) => f,
                 Err(e) => return problem(StatusCode::BAD_REQUEST, e),
             };
-            let num = |k: &str, default: u64| query_param(&query, k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(default);
-            let (count, deadline) = (num("count", 1), now + Duration::from_millis(num("timeout_ms", 5_000).min(120_000)));
-            let (instance, from_ms) = {
+            // Whole numbers only; a count of 0 would pass with no traffic at all.
+            let num = |k: &str, default: u64| query_param(&query, k).map_or(Ok(default), |v| v.parse::<u64>().map_err(|_| format!("{k} must be a whole number, got {v}")));
+            let (count, timeout_ms) = match (num("count", 1), num("timeout_ms", 5_000)) {
+                (Ok(0), _) => return problem(StatusCode::BAD_REQUEST, "count must be at least 1"),
+                (Ok(c), Ok(t)) => (c, t),
+                (Err(e), _) | (_, Err(e)) => return problem(StatusCode::BAD_REQUEST, e),
+            };
+            let deadline = now + Duration::from_millis(timeout_ms.min(120_000));
+            // This run: this session instance, since its last arm or reset (exact request start times), and with
+            // `since` given, after that flow too. A reset while waiting ends the wait: the next run isn't this one's.
+            let (instance, resets, armed) = {
                 let mut g = sessions!();
                 let s = session!(g, name);
-                (s.instance, s.flows.ms_at(s.engine.last_armed))
+                (s.instance, s.engine.resets, s.engine.last_armed)
             };
             loop {
                 let ids: Vec<u64> = {
@@ -379,9 +398,12 @@ async fn route(req: Request, c: &Control) -> Response {
                     let Some(s) = g.by_instance_mut(instance) else {
                         return problem(StatusCode::CONFLICT, format!("session {name} ended (or was replaced) while waiting"));
                     };
+                    if s.engine.resets != resets {
+                        return problem(StatusCode::CONFLICT, format!("session {name} was reset while waiting"));
+                    }
                     s.flows
                         .iter()
-                        .filter(|f| filter.matches(f) && f.outcome != "throttled-pending" && (filter.since.is_some() || f.at_ms >= from_ms))
+                        .filter(|f| filter.matches(f) && f.outcome != "throttled-pending" && f.started.is_some_and(|t| t >= armed))
                         .map(|f| f.id)
                         .collect()
                 };
@@ -405,10 +427,10 @@ async fn route(req: Request, c: &Control) -> Response {
             let back = query_param(&query, "since").and_then(|v| v.parse::<u64>().ok()).and_then(|ms| now.checked_sub(Duration::from_millis(ms)));
             // The wait belongs to this session instance: if it ends (or another of the same name replaces it) while
             // waiting, the wait ends too, and never counts the replacement's requests.
-            let (instance, since) = {
+            let (instance, resets, since) = {
                 let mut g = sessions!();
                 let s = session!(g, name);
-                (s.instance, back.unwrap_or(s.engine.last_armed))
+                (s.instance, s.engine.resets, back.unwrap_or(s.engine.last_armed))
             };
             loop {
                 let seen = {
@@ -416,6 +438,9 @@ async fn route(req: Request, c: &Control) -> Response {
                     let Some(s) = g.by_instance_mut(instance) else {
                         return problem(StatusCode::CONFLICT, format!("session {name} ended (or was replaced) while waiting"));
                     };
+                    if s.engine.resets != resets {
+                        return problem(StatusCode::CONFLICT, format!("session {name} was reset while waiting"));
+                    }
                     match s.engine.count_matching(&w.matcher, since) {
                         Ok(n) => n,
                         Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e),

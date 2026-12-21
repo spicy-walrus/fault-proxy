@@ -1,12 +1,16 @@
 // fault-proxy for Maestro flows (runScript runs on the host, so it reaches the loopback control API).
-// Env from the flow:  ACTION = arm | wait | wait-flow | verify | disarm | disarm-all
-//   arm:        RULE (JSON text, a rule from docs/spec/01-rules.md; give it an id) -> output.faultRuleId
+// Env from the flow:  ACTION = arm | mark | wait | wait-flow | verify | disarm | disarm-all
+//   arm:        RULE (JSON text, a rule from docs/spec/01-rules.md; give it an id) -> output.faultRuleId, set only
+//               once the daemon accepted it (so cleanup never removes a rule this flow didn't arm)
+//   mark:       the newest flow id now -> output.faultMark; pass it as SINCE to a later wait-flow, so traffic from
+//               before the action you're checking (a background refresh) can't stand in for it
 //   wait:       MATCH (JSON text), COUNT (default 1), TIMEOUT_MS (default 30000) -> output.faultMatched
 //               (a request arrived)
-//   wait-flow:  RULE_ID and/or STATUS, OUTCOME, FLOW_PATH; COUNT, TIMEOUT_MS -> output.faultFlows
+//   wait-flow:  RULE_ID and/or STATUS, OUTCOME, FLOW_PATH, METHOD, SINCE; COUNT, TIMEOUT_MS -> output.faultFlows
 //               (the fault was served by that rule, or the retry was forwarded: prefer it to `wait`)
 //   verify:     fails the step if any expectation is unmet
-//   disarm:     RULE_ID: removes that rule only (use it in onFlowComplete, so it runs even when the flow fails)
+//   disarm:     the rule this flow armed (output.faultRuleId), or RULE_ID; nothing if it armed none (use it in
+//               onFlowComplete, so it runs even when the flow fails)
 //   disarm-all: removes every rule in the session (only in a session this flow owns)
 // Always: FAULT_PROXY_SECRET and SESSION. Pass the secret from the shell, never on the command line:
 //   export MAESTRO_FAULT_PROXY_SECRET="$(cat ~/.config/fault-proxy/control-secret)"
@@ -14,7 +18,7 @@
 // Optional FAULT_PROXY_CONTROL (default 127.0.0.1:8790).
 var control = typeof FAULT_PROXY_CONTROL !== 'undefined' ? FAULT_PROXY_CONTROL : '127.0.0.1:8790';
 if (typeof FAULT_PROXY_SECRET === 'undefined' || !FAULT_PROXY_SECRET) throw new Error('fault-proxy: export MAESTRO_FAULT_PROXY_SECRET and pass it as FAULT_PROXY_SECRET');
-if (typeof SESSION === 'undefined' || !SESSION) throw new Error('fault-proxy: pass SESSION (a session this flow owns, never default)');
+if (typeof SESSION === 'undefined' || !SESSION || SESSION === 'default') throw new Error('fault-proxy: pass SESSION (a session this flow owns, never default)');
 var base = 'http://' + control + '/v1/sessions/' + encodeURIComponent(SESSION);
 var headers = { Authorization: 'Bearer ' + FAULT_PROXY_SECRET, 'Content-Type': 'application/json' };
 
@@ -31,11 +35,17 @@ var ruleId = typeof RULE_ID !== 'undefined' ? String(RULE_ID) : '';
 var status = typeof STATUS !== 'undefined' ? String(STATUS) : '';
 var outcome = typeof OUTCOME !== 'undefined' ? String(OUTCOME) : '';
 var flowPath = typeof FLOW_PATH !== 'undefined' ? String(FLOW_PATH) : '';
+var method = typeof METHOD !== 'undefined' ? String(METHOD) : '';
+var since = typeof SINCE !== 'undefined' ? String(SINCE) : '';
 var count = typeof COUNT !== 'undefined' && COUNT !== '' ? Number(COUNT) : 1;
 var timeout = typeof TIMEOUT_MS !== 'undefined' && TIMEOUT_MS !== '' ? Number(TIMEOUT_MS) : 30000;
 
 if (ACTION === 'arm') {
+  output.faultRuleId = undefined; // set only on success: a refused arm (the id already armed) owns nothing
   output.faultRuleId = call('POST', '/rules', RULE).id;
+} else if (ACTION === 'mark') {
+  var newest = call('GET', '/flows?limit=1').flows;
+  output.faultMark = newest.length ? newest[0].id : 0;
 } else if (ACTION === 'wait') {
   output.faultMatched = call('POST', '/wait', '{"match":' + MATCH + ',"count":' + count + ',"timeout_ms":' + timeout + '}').matched;
 } else if (ACTION === 'wait-flow') {
@@ -44,15 +54,17 @@ if (ACTION === 'arm') {
   if (status) q.push('status=' + encodeURIComponent(status));
   if (outcome) q.push('outcome=' + encodeURIComponent(outcome));
   if (flowPath) q.push('path=' + encodeURIComponent(flowPath));
+  if (method) q.push('method=' + encodeURIComponent(method));
+  if (since) q.push('since=' + encodeURIComponent(since));
   output.faultFlows = call('POST', '/flows/wait?' + q.join('&')).flows;
 } else if (ACTION === 'verify') {
   var result = call('POST', '/verify');
   if (!result.passed) throw new Error('fault-proxy expectations failed: ' + JSON.stringify(result.expectations));
 } else if (ACTION === 'disarm') {
-  if (!ruleId) throw new Error('fault-proxy: disarm needs RULE_ID');
-  call('DELETE', '/rules/' + encodeURIComponent(ruleId));
+  var owned = ruleId || (output.faultRuleId ? String(output.faultRuleId) : '');
+  if (owned) call('DELETE', '/rules/' + encodeURIComponent(owned));
 } else if (ACTION === 'disarm-all') {
   call('DELETE', '/rules');
 } else {
-  throw new Error('fault-proxy: ACTION must be arm, wait, wait-flow, verify, disarm or disarm-all');
+  throw new Error('fault-proxy: ACTION must be arm, mark, wait, wait-flow, verify, disarm or disarm-all');
 }

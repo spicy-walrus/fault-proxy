@@ -1,7 +1,8 @@
 # 01 · Rules
 
 A rules file is YAML or JSON, validated by [`schema/rules.schema.json`](../../schema/rules.schema.json)
-(JSON Schema 2020-12). `fault-proxy rules lint <file>` validates it and reports overlapping or unreachable rules.
+(JSON Schema 2020-12). `fault-proxy lint <file>` validates it, fixtures included; `fault-proxy rules explain <file>
+<METHOD> <url>` says which rule would handle a request (overlap and unreachable-rule warnings are planned).
 Examples live in [`examples/`](../../examples/).
 
 ## File shape

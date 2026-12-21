@@ -27,14 +27,14 @@ flowchart LR
   subgraph Clients
     T[Test runner<br/>Mobilewright / Playwright] -->|HTTP| API
     M[Maestro flow<br/>runScript http.post] -->|HTTP| API
-    A[AI agent] -->|MCP stdio / HTTP| MCP
+    A[AI agent] -->|MCP stdio| MCP
     C[CLI] -->|HTTP| API
   end
   subgraph fault-proxy
     API[Control API<br/>127.0.0.1] --> E
     MCP[MCP server] --> E
     E[Rule engine<br/>sessions · rules · expectations] --> P
-    P[Proxy core - Rama<br/>CONNECT · TLS MITM · h1/h2/h3] --> F[(Flow log<br/>summary · HAR)]
+    P[Proxy core - Rama<br/>CONNECT · TLS MITM · h1/h2] --> F[(Flow log<br/>summary · HAR)]
     WG[WireGuard listener<br/>userspace] --> P
   end
   D1[Android emulator / phone] -->|explicit proxy| P
@@ -48,9 +48,11 @@ flowchart LR
 
 | Mode | Listener | Who uses it |
 |---|---|---|
-| `explicit` | HTTP CONNECT (and SOCKS5) proxy on a port | Emulators, phones with a proxy setting, browsers, Proxyman External Proxy |
+| `explicit` | HTTP CONNECT proxy on a port | Emulators, phones with a proxy setting, browsers, Proxyman External Proxy |
 | `wireguard` | Userspace WireGuard server (boringtun + ipstack, [0004](../decisions/0004-wireguard-boringtun-ipstack.md)); one peer per device, client config as file and QR | Real phones, including apps that ignore proxy settings |
-| `reverse` | Plain HTTPS listener pretending to be one host | Apps or tests whose API address can be changed |
+
+Planned, not built: a SOCKS5 listener, a `reverse` mode (a plain HTTPS listener standing in for one host),
+HTTP/3, and the MCP HTTP transport.
 
 **Upstream forwarding.** Any mode can forward its outbound traffic to another proxy, such as Proxyman, so a
 person can watch a run in Proxyman's window while fault-proxy does the faulting.
@@ -80,7 +82,7 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 2. **No blind decryption.** Only `targets` are decrypted. Tunnels to other hosts go to public addresses only
    (no loopback, link-local or private ranges unless explicitly allowed), and resolved addresses are re-checked
    to stop DNS rebinding.
-3. **Loopback-only control.** The control API and MCP HTTP transport bind to `127.0.0.1` and need a bearer
+3. **Loopback-only control.** The control API binds to `127.0.0.1` and needs a bearer
    secret from a `0600` file. The proxy listener binds to loopback unless a LAN or WireGuard mode is chosen.
 4. **Device changes are journaled.** Anything changed on a device (proxy setting, `adb reverse`, installed CA)
    is written to a journal before it happens. `fault-proxy restore` replays the journal after a crash.

@@ -143,6 +143,8 @@ pub struct Engine {
     next_id: u64,
     /// When a rule was last armed, or the engine reset: `wait` counts requests from here by default.
     pub last_armed: Instant,
+    /// How many times the session was reset: a wait that started before a reset belongs to the run before it.
+    pub resets: u64,
 }
 
 /// Requests kept for `wait`.
@@ -167,7 +169,13 @@ fn kept_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
         .collect()
 }
 
-const SAFE_METHODS: [&str; 3] = ["GET", "HEAD", "OPTIONS"];
+/// Methods that only read: everything else is a write, for the write block and the proxy's late-write checks.
+pub const SAFE_METHODS: [&str; 3] = ["GET", "HEAD", "OPTIONS"];
+
+/// Whether `method` writes (anything but GET, HEAD and OPTIONS, in any case).
+pub fn is_write(method: &str) -> bool {
+    !SAFE_METHODS.iter().any(|m| m.eq_ignore_ascii_case(method))
+}
 
 /// Whether an action sends the request to the real backend (and so must pass the write block).
 fn contacts_backend(action: &Action) -> bool {
@@ -188,6 +196,7 @@ impl Engine {
             expectations: Vec::new(),
             seen: VecDeque::new(),
             seen_bytes: 0,
+            resets: 0,
             rng: SplitMix64(seed),
             write_block: true,
             next_id: 1,
@@ -276,10 +285,14 @@ impl Engine {
         if !doc.redact.is_empty() && !capturing {
             out.push("redact has no effect: this session doesn't capture bodies".into());
         }
+        // With no targets, a host is decrypted when any rule names it: a path-only rule then sees those hosts.
+        let some_host = self.rules.iter().any(|r| r.rule.matcher.host.is_some()) || doc.rules.iter().any(|r| r.matcher.host.is_some());
         for (i, r) in doc.rules.iter().enumerate() {
             let at = r.id.clone().unwrap_or_else(|| format!("rules[{i}]"));
             match &r.matcher.host {
-                None if self.targets.is_empty() => out.push(format!("{at}: names no host and the session has no targets, so it will never see a request (add match.host)")),
+                None if self.targets.is_empty() && !some_host => {
+                    out.push(format!("{at}: names no host, and neither the session's targets nor any rule does, so it will never see a request (add match.host)"))
+                }
                 Some(h) if !self.targets.is_empty() && !self.targets.iter().any(|t| host_matches(t, h) || host_matches(h, t)) => {
                     out.push(format!("{at}: host {h} isn't one of this session's targets, so it is never decrypted"))
                 }
@@ -287,6 +300,17 @@ impl Engine {
             }
         }
         out
+    }
+
+    /// Whether the write block stops `req` from reaching the backend: a write to a target host that no
+    /// `allow_writes` entry lets through. The one place this is decided (`decide` and `explain` both ask).
+    fn write_blocked(&self, req: &Request<'_>) -> bool {
+        self.write_block
+            && is_write(req.method)
+            && self.is_target(req.host)
+            && !self.allow_writes.iter().any(|(a, pattern)| {
+                a.host.as_deref().is_none_or(|h| host_matches(h, req.host)) && a.method.contains(req.method) && pattern.matches(req.path)
+            })
     }
 
     /// Is this host one we decrypt? With no targets listed, any host a rule names counts.
@@ -338,12 +362,7 @@ impl Engine {
         });
         // The write block comes first: a rule that would send a write to the real backend applies only when
         // allow_writes lets that write through. Rules that answer locally still apply to writes.
-        let write_blocked = self.write_block
-            && !SAFE_METHODS.iter().any(|m| m.eq_ignore_ascii_case(req.method))
-            && self.is_target(req.host)
-            && !self.allow_writes.iter().any(|(a, pattern)| {
-                a.host.as_deref().is_none_or(|h| host_matches(h, req.host)) && a.method.contains(req.method) && pattern.matches(req.path)
-            });
+        let write_blocked = self.write_blocked(req);
         for i in 0..self.rules.len() {
             let r = &self.rules[i];
             if !matches(&r.rule.matcher, &r.compiled, req) || (write_blocked && contacts_backend(&r.rule.action)) {
@@ -389,12 +408,7 @@ impl Engine {
     /// counters move; never call it on a live session's engine.
     pub fn explain(&mut self, req: &Request<'_>, now: Instant) -> Value {
         let decrypted = self.is_target(req.host);
-        let write_blocked = self.write_block
-            && !SAFE_METHODS.iter().any(|m| m.eq_ignore_ascii_case(req.method))
-            && decrypted
-            && !self.allow_writes.iter().any(|(a, pattern)| {
-                a.host.as_deref().is_none_or(|h| host_matches(h, req.host)) && a.method.contains(req.method) && pattern.matches(req.path)
-            });
+        let write_blocked = self.write_blocked(req);
         let rules: Vec<Value> = self
             .rules
             .iter()
@@ -458,6 +472,7 @@ impl Engine {
 
     /// Forget recorded requests and counters; keep the rules (control API `reset`).
     pub fn reset(&mut self, now: Instant) {
+        self.resets += 1;
         self.seen.clear();
         self.seen_bytes = 0;
         self.last_armed = now;
@@ -478,12 +493,26 @@ impl Engine {
 /// `doc`, `url` as `https://host[:port]/path[?query]`, headers as `Name: value`, an optional JSON body.
 pub fn explain_request(doc: &crate::rules::Document, method: &str, url: &str, headers: &[String], body: Option<&str>) -> Result<Value, String> {
     let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).ok_or("the URL starts with https:// or http://")?;
-    let (authority, path_query) = rest.split_once('/').map_or((rest, "/".to_string()), |(a, p)| (a, format!("/{p}")));
-    let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h).to_ascii_lowercase();
-    let (path, query) = path_query.split_once('?').map_or((path_query.as_str(), None), |(p, q)| (p, Some(q)));
+    let rest = rest.split_once('#').map_or(rest, |(r, _)| r); // a fragment never reaches the server
+    // The authority ends at the first '/', '?' (a query on the root) or the end.
+    let cut = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, target) = rest.split_at(cut);
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a); // never a user:password@ part
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split_once(']').ok_or("an IPv6 host needs its closing ]")?,
+        None => authority.split_once(':').unwrap_or((authority, "")),
+    };
+    let (host, port) = (host.0, host.1.trim_start_matches(':'));
+    if host.is_empty() || !(port.is_empty() || port.parse::<u16>().is_ok_and(|p| p > 0)) {
+        return Err(format!("not a host and port: {authority}"));
+    }
+    let host = host.to_ascii_lowercase();
+    let target = if target.starts_with('/') { target.to_string() } else { format!("/{target}") };
+    let (path, query) = target.split_once('?').map_or((target.as_str(), None), |(p, q)| (p, Some(q)));
     let headers: Vec<(String, String)> = headers
         .iter()
-        .map(|h| h.split_once(':').map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())).ok_or(format!("header {h}: expected Name: value")))
+        .enumerate()
+        .map(|(i, h)| h.split_once(':').map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())).ok_or(format!("header {}: expected Name: value", i + 1)))
         .collect::<Result<_, _>>()?;
     let json = body.map(serde_json::from_str::<Value>).transpose().map_err(|e| format!("the body is not JSON: {e}"))?;
     let method = method.to_ascii_uppercase();

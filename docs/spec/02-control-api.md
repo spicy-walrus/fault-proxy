@@ -5,13 +5,14 @@ A JSON HTTP API on `127.0.0.1:<control-port>` (default `8790`), versioned under 
 `~/.config/fault-proxy/control-secret` (mode `0600`). Clients read it from that file or from
 `FAULT_PROXY_SECRET`. Errors use `application/problem+json` (RFC 9457).
 
-The MCP server and the CLI are clients of the same engine and expose the same operations.
+The CLI and the MCP server are clients of this API. They cover most of it, with their own names and defaults
+(04 and 03 list theirs), and every unknown or misspelled query parameter is refused with a 400.
 
 ## Health and state
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/health` | Version, modes listening, ports, CA fingerprint, `orphaned_flows` (requests and stream completions whose session had ended; recorded nowhere), `features` (e.g. `har_share`: clients check it before ending a session with a share-safe HAR) |
+| GET | `/v1/health` | `version`, `proxy` (its address), `ca_sha256`, `sessions` (names), `orphaned_flows` (requests and stream completions whose session had ended; recorded nowhere), `features` (e.g. `har_share`: clients check it before ending a session with a share-safe HAR) |
 
 ## Sessions
 
@@ -54,7 +55,7 @@ forwards the request unchanged.
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/v1/sessions/{id}/flows/wait` | Block until `count` (default 1) flows with a final outcome match the flow filters (`rule`, `status`, `outcome`, `path`, `method`, `host`, `since`; query string), counted from the last arm or reset → `{matched, flows: [ids]}`, or 408; `timeout_ms` (default 5000, max 120000); 409 if the session ends meanwhile. "The fault was served", where `wait` is "a request arrived" |
+| POST | `/v1/sessions/{id}/flows/wait` | Block until `count` (default 1, at least 1) flows with a final outcome match the flow filters (`rule`, `status`, `outcome`, `path`, `method`, `host`; query string) → `{matched, flows: [ids]}`, or 408; `timeout_ms` (default 5000, max 120000). Only flows of this run: requests that started at or after the last arm or reset (exact times) and, with `since`, after that flow id too (take the newest id right before an action to check only what follows it). 409 if the session ends, is replaced or is reset meanwhile. "The fault was served", where `wait` is "a request arrived" |
 | POST | `/v1/sessions/{id}/wait` | Block until `count` requests match: `{match, count?: 1, timeout_ms?: 5000}` (max 120000) → `{matched}`, or 408. Counts requests since the session's last arm or reset; `?since=<ms>` reaches that far back instead |
 | POST | `/v1/sessions/{id}/expect` | Add expectations |
 | POST | `/v1/sessions/{id}/verify` | Check expectations now → pass/fail with counts |
@@ -70,7 +71,7 @@ it was sent, `{ regex: ".+" }`.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/ca` | Fingerprint, paths of the public certificate (never the key) |
+| GET | `/v1/ca` | `sha256` and `der_base64`: the public certificate (never the key) |
 
 ## Client snippets
 
@@ -85,14 +86,20 @@ const res = http.post(`http://127.0.0.1:8790/v1/sessions/${SESSION}/rules`, {
 if (!res.ok) throw new Error(`fault-proxy refused the rule: ${res.status} ${res.body}`);
 ```
 
-**TypeScript** (npm adapter, stage 5):
+**TypeScript** ([npm adapter](../../adapters/npm/)):
 
 ```ts
 const fp = await FaultProxy.connect();
-const s = await fp.session("bills-error");
-await s.arm({ match: { path: "/v2/bills" }, respond: { status: 503 }, limits: { times: 1 } });
-await s.wait({ path: "/v2/bills" });
-expect((await s.verify()).passed).toBe(true);
+const s = await fp.createSession("bills-error", { port: 0 }); // point the app or browser at s.proxy
+await s.arm({ id: "bills-503", match: { host: "api.example.com", path: "/v2/bills" }, respond: { status: 503 }, limits: { times: 1 } });
+await s.expect([{ name: "bills, then the retry", match: { path: "/v2/bills" }, count: 2 }]);
+// ...drive the app
+await s.waitForFlow({ rule: "bills-503", status: 503 });                  // the fault was served
+const mark = await s.mark();
+// ...tap "Try again"
+await s.waitForFlow({ since: mark, path: "/v2/bills", outcome: "forwarded", status: 200 }); // and the retry got through
+const ended = await s.end();
+expect(ended.expectations.every((e) => e.passed)).toBe(true);
 ```
 
 ## Planned (not built yet)

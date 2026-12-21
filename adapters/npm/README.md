@@ -16,7 +16,8 @@ import { faultProxyFixtures } from "@spicy-walrus/fault-proxy";
 const test = base.extend(faultProxyFixtures);
 
 test("bills fail once, then recover", async ({ browser, faultSession }) => {
-  // This test's own session and port; the browser must trust the fault-proxy CA.
+  // A fresh per-test session always has its own port (a lane session the runner made may not: check it).
+  // The browser must trust the fault-proxy CA.
   const context = await browser.newContext({ proxy: { server: faultSession.proxy! } });
   const page = await context.newPage();
   await faultSession.arm({ id: "bills-503", match: { host: "api.example.com", path: "/v2/bills" }, respond: { status: 503 }, limits: { times: 1 } });

@@ -306,10 +306,26 @@ pub enum RulesError {
     Invalid(Vec<String>),
 }
 
+/// The action keys; a rule has exactly one.
+const ACTIONS: [&str; 6] = ["respond", "forward", "fail", "throttle", "block", "pass"];
+
+/// A rule (as sent, before typing) with more than one action: the typed form keeps one, so a second would be
+/// dropped without a word. `at` names it when it has no id.
+pub fn action_problem(rule: &serde_json::Value, at: &str) -> Option<String> {
+    let actions: Vec<&str> = ACTIONS.iter().copied().filter(|a| rule.get(*a).is_some()).collect();
+    let at = rule.get("id").and_then(serde_json::Value::as_str).unwrap_or(at);
+    (actions.len() > 1).then(|| format!("{at}: one action per rule, found {}", actions.join(" and ")))
+}
+
 /// Parse a rules document (YAML, which includes JSON) and check what the types can't.
 pub fn parse(text: &str) -> Result<Document, RulesError> {
     let doc: Document = serde_saphyr::from_str(text).map_err(|e| RulesError::Parse(e.to_string()))?;
-    let problems = validate(&doc);
+    let mut problems = validate(&doc);
+    // Exactly one action per rule: the typed form keeps one action, so a second would be dropped without a word.
+    let raw: serde_json::Value = serde_saphyr::from_str(text).map_err(|e| RulesError::Parse(e.to_string()))?;
+    for (i, r) in raw.get("rules").and_then(serde_json::Value::as_array).into_iter().flatten().enumerate() {
+        problems.extend(action_problem(r, &format!("rules[{i}]")));
+    }
     if problems.is_empty() { Ok(doc) } else { Err(RulesError::Invalid(problems)) }
 }
 
@@ -321,11 +337,10 @@ pub fn validate(doc: &Document) -> Vec<String> {
     }
     for (i, rule) in doc.rules.iter().enumerate() {
         let at = rule.id.clone().unwrap_or_else(|| format!("rules[{i}]"));
-        // Ids go into URLs (disarm, flows ?rule=) as they are: one safe set of characters for every route.
         if let Some(id) = &rule.id
-            && (id.is_empty() || id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+            && !valid_id(id)
         {
-            out.push(format!("rules[{i}]: id {id:?} uses letters, digits, '.', '-' and '_' only (1-64)"));
+            out.push(format!("rules[{i}]: id {id:?}: 1-64 letters, digits, '.', '-' and '_', starting with a letter or digit"));
         }
         out.extend(check_match(&rule.matcher).into_iter().map(|p| format!("{at}: {p}")));
         match &rule.action {
@@ -388,6 +403,14 @@ pub fn secret_header(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     ["authorization", "cookie", "set-cookie", "proxy-authorization"].contains(&name.as_str())
         || ["auth", "token", "secret", "password", "passwd", "key", "session", "signature", "credential"].iter().any(|w| name.contains(w))
+}
+
+/// A rule id: 1-64 letters, digits, `.`, `-` and `_`, starting with a letter or digit. Ids go into URLs as they are
+/// (`DELETE .../rules/ID`), where `.`, `..` or an empty id would be read as the rules list or the session itself.
+pub fn valid_id(id: &str) -> bool {
+    id.len() <= 64
+        && id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
 /// Why `wait` can't check `m` against the request history: an exact value for a header whose value is not kept

@@ -20,7 +20,7 @@ One binary, `fault-proxy`. Every command that talks to a running daemon uses the
 | `fault-proxy ca show \| export [--pem] FILE` | CA fingerprint; the certificate as DER (phones) or PEM (curl, Node, Python), never the key |
 | `fault-proxy device attach SERIAL [--session S] [--ca] / detach SERIAL / list` | Android routing over adb, journaled (emulators via `10.0.2.2`, USB phones via `adb reverse`) |
 | `fault-proxy restore` | Undo every journaled device change |
-| `fault-proxy wg peer add NAME --endpoint IP / config NAME / list / rm NAME` | WireGuard peers (the endpoint is checked before anything is written) |
+| `fault-proxy wg peer add NAME --endpoint IP / config NAME --endpoint IP / list / rm NAME` | WireGuard peers (the endpoint is checked before anything is written) |
 | `fault-proxy doctor [--json]` | Pre-flight checks |
 
 The global `--session S` (or `FAULT_PROXY_SESSION`) picks the session commands act on; `default` otherwise.

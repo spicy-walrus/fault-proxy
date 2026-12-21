@@ -57,11 +57,12 @@ or slow a real response with `throttle: { down_kbps: 256 }`. See the [examples](
 app.yaml` checks a file; `fault-proxy rules explain app.yaml GET https://api.example.com/v2/bills` says which rule
 would handle a request and why the others don't.
 
-**An Android emulator or a USB phone**
+**An Android emulator or a USB phone** (`app.yaml` with your API host in `targets` and a rule, say `id: bills-503`)
 
 ```sh
 fault-proxy session new app --port 0 --rules app.yaml --no-cache
-fault-proxy device attach SERIAL --session app --ca        # --ca on emulators; on a phone install the CA by hand
+fault-proxy device attach emulator-5554 --session app --ca   # an emulator: proxy and CA
+fault-proxy device attach SERIAL --session app               # a USB phone: proxy only; install the CA by hand
 # drive the app, then:
 fault-proxy --session app wait-flow --rule bills-503 --status 503   # the fault was really served
 fault-proxy device detach SERIAL && fault-proxy session end app       # detach first: the device keeps the port
@@ -71,7 +72,8 @@ fault-proxy device detach SERIAL && fault-proxy session end app       # detach f
 phone's peer instead of a port. [Step by step](docs/testable-apps.md#wireguard-a-phone-on-wi-fi).
 
 **A browser**: the [TypeScript client and Playwright fixture](adapters/npm/) give each test its own session and
-port, and fail the test on unmet expectations.
+port, and fail the test on unmet expectations. In a lane a runner set up (`FAULT_PROXY_SESSION`), tests share the
+lane's session: each test's own rules are removed after it, and the lane's creator ends and verifies it.
 
 On the device, trust the CA: open `http://fault-proxy.test/` through the proxy and compare the fingerprint with
 `fault-proxy ca show` ([per platform](docs/testable-apps.md)). Certificate pinning still applies. Failed
@@ -87,7 +89,7 @@ not packets: use `limits.probability` for a share of failed requests).
 
 - Use test accounts. On the selected session's targets, methods other than GET, HEAD and OPTIONS are blocked unless answered locally or allowed by `allow_writes`. Other hosts can still receive writes.
 - Keep the CA private key, control secret and WireGuard keys private. The [control API](docs/spec/02-control-api.md) listens on loopback port 8790.
-- `wait` uses recent requests held in memory, including queries, header values (never credentials) and JSON bodies; that history rolls over at 10,000 requests or roughly 8 MiB per session. Expectations (`verify`) count each request as it happens, so nothing rolls out of them.
+- `wait` uses recent requests held in memory, including queries, header values and JSON bodies (credential-like headers, by name, keep only that they were sent: `Authorization`, `Cookie`, and names with `auth`, `token`, `key`, `secret`, `session` and the like; a custom name outside that list keeps its value); that history rolls over at 10,000 requests or roughly 8 MiB per session. Expectations (`verify`) count each request as it happens, so nothing rolls out of them.
 - Regular HAR files include literal paths and can include captured JSON when `--capture-bodies` is enabled. Redaction masks matching keys. `--share` omits bodies and masks likely IDs in paths. Review names, paths and rule IDs before sharing.
 
 [Device results](docs/verification.md) · [Security](SECURITY.md) · [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option. Contributions use the same terms.

@@ -101,6 +101,11 @@ fn sniffing_helpers() {
     ext.extend(name);
     hello.extend((ext.len() as u16).to_be_bytes());
     hello.extend(ext);
+    // The lengths a real hello carries: the record's (bytes 3-4) and the handshake message's (bytes 6-8).
+    let record = (hello.len() - 5) as u16;
+    hello[3..5].copy_from_slice(&record.to_be_bytes());
+    let message = (hello.len() - 9) as u32;
+    hello[6..9].copy_from_slice(&message.to_be_bytes()[1..]);
     assert_eq!(tls_sni(&hello).as_deref(), Some("api.example.com"));
     assert_eq!(tls_sni(b"GET / HTTP/1.1\r\n"), None);
     let q = dns_query("_dns.resolver.arpa");

@@ -152,10 +152,17 @@ pub async fn read_up_to(body: Body, cap: usize, limit: Duration) -> Read {
     let mut frames = rama::http::body::util::BodyStream::new(body);
     let mut data = Vec::new();
     let mut trailers = None;
+    let mut tail = None; // the part of a frame past the cap: not copied, sent on ahead of the rest
     while data.len() <= cap {
         match tokio::time::timeout_at(deadline, frames.next()).await {
             Ok(Some(Ok(frame))) => match frame.into_data() {
-                Ok(d) => data.extend_from_slice(&d),
+                Ok(mut d) => {
+                    let room = cap + 1 - data.len(); // one byte past the cap is enough to know it's too big
+                    if d.len() > room {
+                        tail = Some(d.split_off(room));
+                    }
+                    data.extend_from_slice(&d);
+                }
                 Err(f) => trailers = f.into_trailers().ok(),
             },
             Ok(Some(Err(_))) => return Read { data: Bytes::from(data), trailers, rest: None, whole: false },
@@ -163,7 +170,8 @@ pub async fn read_up_to(body: Body, cap: usize, limit: Duration) -> Read {
             Err(_) => break, // too slow: give up, keep the rest
         }
     }
-    Read { data: Bytes::from(data), trailers, rest: Some(Body::from_frame_stream(frames)), whole: false }
+    let rest = stream::iter(tail.map(|t| Ok::<_, BoxError>(rama::http::body::Frame::data(t)))).chain(frames);
+    Read { data: Bytes::from(data), trailers, rest: Some(Body::from_frame_stream(rest)), whole: false }
 }
 
 #[cfg(test)]
@@ -249,9 +257,10 @@ mod tests {
         let out = drain(r.into_body()).await;
         assert_eq!(data_of(&out), b"not json");
         assert!(out.last().unwrap().1.as_ref().unwrap().trailers_ref().is_some_and(|t| t["x-checksum"] == "abc"), "trailers kept on a skip");
-        // Over the cap: what was read, then the rest, nothing lost.
+        // Over the cap: what was read, then the rest, nothing lost; a large frame is split, not copied whole.
         let r = read_up_to(body(vec![Ok(Frame::data(Bytes::from_static(b"abcdef"))), Ok(Frame::data(Bytes::from_static(b"ghi")))]), 4, Duration::from_secs(30)).await;
         assert!(!r.whole && r.rest.is_some());
+        assert_eq!(&r.data[..], b"abcde", "cap + 1 bytes copied, not the whole frame");
         assert_eq!(data_of(&drain(r.into_body()).await), b"abcdefghi");
         // A stream that stalls: given up on at the limit, the rest still flows.
         let slow = Body::from_frame_stream(stream::unfold(0u8, |n| async move {

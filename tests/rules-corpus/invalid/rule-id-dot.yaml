@@ -1,0 +1,6 @@
+# rejects: id ".."
+version: 1
+rules:
+  - id: ".."
+    match: { path: /x }
+    block: {}

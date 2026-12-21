@@ -25,6 +25,10 @@ pub struct Flow {
     pub outcome: String,
     pub rule: Option<String>,
     pub duration_ms: u64,
+    /// When the request started, exactly (not shown): which run a flow belongs to is decided on this, never on
+    /// the rounded `at_ms`.
+    #[serde(skip)]
+    pub started: Option<Instant>,
     /// For a streamed body: the milliseconds spent sending it, after the headers (the rest of `duration_ms`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receive_ms: Option<u64>,
@@ -90,6 +94,7 @@ impl FlowLog {
             outcome: f.outcome,
             rule: f.rule,
             duration_ms: started.elapsed().as_millis() as u64,
+            started: Some(started),
             receive_ms: None,
         });
         if self.flows.len() > KEEP {
@@ -142,11 +147,6 @@ impl FlowLog {
             f.duration_ms = ms;
             f.outcome = to.to_string();
         }
-    }
-
-    /// Milliseconds from this log's start to `t` (0 if `t` is earlier): the scale of a flow's `at_ms`.
-    pub fn ms_at(&self, t: Instant) -> u64 {
-        t.saturating_duration_since(self.started).as_millis() as u64
     }
 
     /// The flows, oldest first, without copying them.
@@ -214,8 +214,21 @@ impl FlowFilter {
     /// From a query string (`host`, `outcome`, `path`, `method`, `status`, `rule`, `since`; values
     /// percent-decoded). `path` takes the rules' path syntax: `{name}` for one segment, `**` for the rest.
     pub fn from_query(query: &str) -> Result<Self, String> {
+        Self::from_query_with(query, &[])
+    }
+
+    /// As `from_query`, where `also` names the other keys the route reads itself. Any other key is an error: a
+    /// misspelled filter (`rul=`) must not quietly match everything.
+    pub fn from_query_with(query: &str, also: &[&str]) -> Result<Self, String> {
         let mut f = Self::default();
-        for (key, raw) in query.split('&').filter_map(|p| p.split_once('=')) {
+        for pair in query.split('&').filter(|p| !p.is_empty()) {
+            let (key, raw) = pair.split_once('=').unwrap_or((pair, ""));
+            if also.contains(&key) {
+                continue;
+            }
+            if !pair.contains('=') {
+                return Err(format!("filter {key:?} needs a value ({key}=...)"));
+            }
             let value = percent_decode(raw)?;
             match key {
                 "host" => f.host = Some(value),
@@ -226,7 +239,7 @@ impl FlowFilter {
                 "rule" => f.rule = Some(value),
                 "since" => f.since = Some(value.parse().map_err(|_| format!("since must be a flow id, got {value}"))?),
                 "limit" => f.limit = Some(value.parse().map_err(|_| format!("limit must be a number, got {value}"))?),
-                _ => {}
+                other => return Err(format!("unknown filter {other:?} (host, outcome, path, method, status, rule, since, limit)")),
             }
         }
         Ok(f)
@@ -349,6 +362,7 @@ mod tests {
             outcome: "served".into(),
             rule: Some("bills-down".into()),
             duration_ms: 1,
+            started: None,
             receive_ms: None,
         }
     }
@@ -395,7 +409,9 @@ mod tests {
         for bad in ["status=abc", "since=-1", "path=%zz", "path=%2", "path=%+1", "path=no-slash", "host=%FF", "limit=abc", "limit=-1"] {
             assert!(FlowFilter::from_query(bad).is_err(), "{bad} should be refused");
         }
-        assert!(FlowFilter::from_query("unknown=x").unwrap().host.is_none(), "unknown keys are ignored");
+        assert!(FlowFilter::from_query("rul=x").unwrap_err().contains("unknown filter"), "a misspelled filter is refused, not ignored");
+        assert!(FlowFilter::from_query("rule").is_err(), "a key with no value too");
+        assert!(FlowFilter::from_query_with("rule=r&count=2", &["count"]).is_ok_and(|f| f.rule.as_deref() == Some("r")), "keys the route reads itself are passed over");
         assert_eq!(FlowFilter::from_query("limit=%31").unwrap().limit, Some(1), "limit is decoded like the rest");
     }
 }

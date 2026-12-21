@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { connect as tlsConnect } from "node:tls";
-import { FaultProxy, FaultProxyError, faultProxyFixtures, type Session } from "../src/index.ts";
+import { FaultProxy, FaultProxyError, faultProxyFixtures, Session } from "../src/index.ts";
 
 const BIN = process.env.FAULT_PROXY_BIN ?? resolve(import.meta.dirname, "../../../target/debug/fault-proxy");
 const HOME = mkdtempSync(join(tmpdir(), "fp-npm-"));
@@ -61,6 +61,9 @@ test("a session on its own port answers from its rules, counts, and closes its p
   assert.equal(await getVia(s.port!, "api.example.test", "/v1/status"), "HTTP/1.1 503 Service Unavailable");
   assert.equal(await s.wait({ path: "/v1/status" }, { timeoutMs: 2_000 }), 1);
   assert.equal((await s.waitForFlow({ rule: "down", status: 503, outcome: "served" }, { timeoutMs: 2_000 })).length, 1, "the fault was served by that rule");
+  const mark = await s.mark();
+  assert.ok(mark >= 1, "the newest flow id");
+  await assert.rejects(s.waitForFlow({ since: mark, status: 503 }, { timeoutMs: 200 }), (e: unknown) => e instanceof FaultProxyError && e.status === 408, "nothing after the mark");
   assert.equal((await s.summary()).flows.by_rule.down, 1);
 
   const id = await s.arm({ match: { path: "/v1/other" }, respond: { status: 418 } });
@@ -126,6 +129,40 @@ test("a share-safe HAR hides ids, and one from a daemon that ignored share is ne
   }
 });
 
+test("arming a document says what it won't do, a test's own failure outlives a failed end, and a silent daemon is given up on", async () => {
+  const fp = await FaultProxy.connect();
+  const s = await fp.createSession("npm-warn", { port: 0, document: DOC });
+  const r = await s.armDocument("version: 1\ntargets: [other.example.test]\nrules:\n  - id: w\n    match: { host: other.example.test, path: /x }\n    block: {}\n");
+  assert.deepEqual(r.armed, ["w"]);
+  for (const bad of [".", "..", "", "a/b"]) await assert.rejects(s.disarm(bad), /not a rule id/, JSON.stringify(bad));
+  assert.equal((await fp.call<{ rules: unknown[] }>("GET", "/v1/sessions/npm-warn/rules")).rules.length, 2, "nothing removed");
+  assert.ok(r.warnings.some((w) => w.includes("other.example.test")), JSON.stringify(r.warnings));
+  await s.end();
+
+  // The test ends its own session, then fails: its error is what the runner sees, not the fixture's failed end.
+  await assert.rejects(
+    faultProxyFixtures.faultSession({}, async (t) => { await t.end(); throw new Error("the test's own failure"); }, { testId: "t-own" }),
+    (e: unknown) => e instanceof AggregateError && (e.errors[0] as Error).message === "the test's own failure" && e.errors[1] instanceof FaultProxyError,
+    "both kept, the test's own first",
+  );
+
+  // A daemon that answers health, then never answers a wait: given up on, the outcome reported as unknown.
+  const stub = createServer((req, res) => {
+    if (req.url === "/v1/health") return void res.end("{}");
+    // never answers
+  });
+  await new Promise<void>((r2) => stub.listen(0, "127.0.0.1", r2));
+  try {
+    const silent = await FaultProxy.connect({ control: `127.0.0.1:${(stub.address() as AddressInfo).port}`, secret: "x" });
+    const t = Date.now();
+    await assert.rejects(new Session(silent, "x", undefined).wait({ path: "/x" }, { timeoutMs: 0 }), /outcome is unknown/);
+    assert.ok(Date.now() - t < 12_000, "within the wait's own limit plus 10 s");
+  } finally {
+    stub.closeAllConnections();
+    stub.close();
+  }
+});
+
 test("errors carry the daemon's status and reason", async () => {
   const fp = await FaultProxy.connect();
   await assert.rejects(fp.session("missing"), (e: unknown) => e instanceof FaultProxyError && e.status === 404);
@@ -147,12 +184,17 @@ test("the fixture uses the lane's session when the runner set one, otherwise a p
   const names = (await (await FaultProxy.connect()).health()).sessions;
   assert.ok(!names.includes("test-t-2"), "ended after the test");
 
-  // A lane with its own port: the fixture hands it over with that port.
+  // A lane with its own port: the fixture hands it over with that port, and removes only the test's own rules.
   const fp = await FaultProxy.connect();
   const lane = await fp.createSession("lane-1", { port: 0 });
+  await lane.arm({ id: "lane-rule", match: { path: "/keep" }, block: {} });
   process.env.FAULT_PROXY_SESSION = "lane-1";
-  await faultProxyFixtures.faultSession({}, async (s) => void (seen = s), { testId: "t-3" });
+  for (const testId of ["t-3", "t-3b"]) {
+    await faultProxyFixtures.faultSession({}, async (s) => { seen = s; await s.arm({ id: "bills-503", match: { path: "/v2/bills" }, respond: { status: 503 } }); }, { testId });
+  }
   delete process.env.FAULT_PROXY_SESSION;
+  const left = (await fp.call<{ rules: { id: string }[] }>("GET", "/v1/sessions/lane-1/rules")).rules.map((r) => r.id);
+  assert.deepEqual(left, ["lane-rule"], "the same id armed by two tests in a row, each removed after its test; the lane's own rule kept");
   assert.equal(seen?.port, lane.port, "the lane's own port");
   assert.equal(seen?.proxy, lane.proxy);
   await lane.end();

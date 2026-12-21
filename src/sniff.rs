@@ -1,12 +1,32 @@
 //! Reading just enough of a connection or packet to route it: TLS SNI, DNS question names.
 
-/// The server name (SNI) from a TLS ClientHello, if `data` starts with one.
+/// The handshake bytes carried by the TLS records at the start of `data` (consecutive records of type 22,
+/// payloads joined), and whether the first handshake message is complete in them. A ClientHello may span records.
+pub fn tls_handshake(data: &[u8]) -> (Vec<u8>, bool) {
+    let mut out = Vec::new();
+    let mut at = 0;
+    let whole = |hs: &[u8]| hs.len() >= 4 && hs.len() >= 4 + (usize::from(hs[1]) << 16 | usize::from(hs[2]) << 8 | usize::from(hs[3]));
+    while data.len() >= at + 5 && data[at] == 0x16 {
+        let len = usize::from(u16::from_be_bytes([data[at + 3], data[at + 4]]));
+        let end = at + 5 + len;
+        out.extend_from_slice(&data[at + 5..end.min(data.len())]);
+        if end > data.len() || whole(&out) {
+            break; // a record cut short, or the message is all here
+        }
+        at = end;
+    }
+    let complete = whole(&out);
+    (out, complete)
+}
+
+/// The server name (SNI) from a TLS ClientHello, if `data` starts with one (across records if it spans them).
 pub fn tls_sni(data: &[u8]) -> Option<String> {
-    // Record header: type 0x16 (handshake), version (2), length (2); then handshake type 0x01 (ClientHello).
-    if data.len() < 6 || data[0] != 0x16 || data[5] != 0x01 {
+    let (data, _) = tls_handshake(data);
+    // Handshake type 0x01 (ClientHello), length (3); then client version (2) and random (32).
+    if data.first() != Some(&0x01) {
         return None;
     }
-    let mut at = 5 + 4 + 2 + 32; // handshake header, client version, random
+    let mut at = 4 + 2 + 32;
     let skip = |at: &mut usize, len_bytes: usize| -> Option<()> {
         let len = match len_bytes {
             1 => usize::from(*data.get(*at)?),

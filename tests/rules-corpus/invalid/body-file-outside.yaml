@@ -1,0 +1,5 @@
+# rejects: inside the rules folder
+version: 1
+rules:
+  - match: { path: /y }
+    respond: { status: 200, body_file: ../../etc/passwd }

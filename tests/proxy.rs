@@ -413,6 +413,29 @@ async fn a_connect_reply_head_of_8192_bytes_is_read_and_8193_is_refused() {
 }
 
 #[tokio::test]
+async fn an_upstream_proxy_dripping_its_reply_is_cut_off_by_one_overall_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut b = [0u8; 512];
+        let _ = sock.read(&mut b).await;
+        // A byte every 300 ms, never ending the head: each byte is in time, the whole never is.
+        for byte in b"HTTP/1.1 200 OK\r\nX: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".iter().cycle().take(100) {
+            if sock.write_all(&[*byte]).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    });
+    let t = Instant::now();
+    let r = fault_proxy::upstream::dial(Some(&proxy), "93.184.216.34:443".parse().unwrap()).await;
+    assert!(r.is_err(), "refused");
+    let took = t.elapsed();
+    assert!(took >= Duration::from_millis(4500) && took < Duration::from_millis(7000), "one 5 s deadline for the whole head, not per byte: {took:?}");
+}
+
+#[tokio::test]
 async fn an_upstream_proxy_reply_head_over_8_kb_is_refused() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = listener.local_addr().unwrap().to_string();
@@ -641,7 +664,7 @@ async fn mcp_lists_annotated_tools_and_a_shortcut_arms_exactly_what_it_returns()
 
     send(serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fault_status","arguments":{"path":"/v1/bills","status":503,"times":1}}})).await;
     let armed = reply(&mut lines, 3).await["result"]["structuredContent"].clone();
-    assert_eq!(armed["armed"], serde_json::json!({"match": {"path": "/v1/bills"}, "respond": {"status": 503}, "limits": {"times": 1}}), "{armed}");
+    assert_eq!(armed["armed"], serde_json::json!({"match": {"path": "/v1/bills"}, "action": "respond", "status": 503, "limits": {"times": 1}}), "what was armed, as a summary: {armed}");
     let id = armed["id"].as_str().unwrap().to_string();
 
     assert!(https(&h, &h.proxy_ca, &get("/v1/bills")).await.unwrap().starts_with("HTTP/1.1 503"));
@@ -943,12 +966,71 @@ async fn wait_for_flow_sees_the_served_fault_and_then_the_forwarded_retry() {
     https(&h, &h.proxy_ca, &get("/hello")).await.unwrap();
     let retry = h.control.ok("POST", "/v1/sessions/default/flows/wait?path=/hello&outcome=forwarded&status=200&timeout_ms=2000", None).await.unwrap();
     assert_eq!(retry["matched"], 1, "the retry was forwarded: {retry}");
+    // A baseline (the newest id) right before a "retry" that never comes: the earlier success doesn't stand in.
+    let mark = h.control.ok("GET", "/v1/sessions/default/flows?limit=1", None).await.unwrap()["flows"][0]["id"].as_u64().unwrap();
+    let (no_retry, _) = h.control.call("POST", &format!("/v1/sessions/default/flows/wait?since={mark}&path=/hello&outcome=forwarded&status=200&timeout_ms=200"), None).await.unwrap();
+    assert_eq!(no_retry, 408, "nothing after the mark");
+    https(&h, &h.proxy_ca, &get("/hello")).await.unwrap();
+    let retry = h.control.ok("POST", &format!("/v1/sessions/default/flows/wait?since={mark}&path=/hello&outcome=forwarded&status=200&timeout_ms=2000"), None).await.unwrap();
+    assert_eq!(retry["flows"][0].as_u64(), Some(mark + 1), "the retry after the mark: {retry}");
     let (late, _) = h.control.call("POST", "/v1/sessions/default/flows/wait?rule=once&count=2&timeout_ms=200", None).await.unwrap();
     assert_eq!(late, 408, "only one 503 was served");
     // After a reset, the earlier flows are not this run's.
     h.control.ok("POST", "/v1/sessions/default/reset", None).await.unwrap();
     let (fresh, _) = h.control.call("POST", "/v1/sessions/default/flows/wait?path=/hello&timeout_ms=200", None).await.unwrap();
     assert_eq!(fresh, 408);
+    // Bad input is refused, not read as "match anything" or "pass at once".
+    for q in ["rul=once", "count=0", "count=two", "timeout_ms=-1", "rule=once&bogus"] {
+        let (status, body) = h.control.call("POST", &format!("/v1/sessions/default/flows/wait?{q}&timeout_ms=100"), None).await.unwrap();
+        assert_eq!(status, 400, "{q}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_flow_wait_counts_only_this_run() {
+    let doc = format!("{TARGET}rules:\n  - id: r\n    match: {{ path: /hello }}\n    respond: {{ status: 503 }}\n");
+    let h = harness(&doc, false).await;
+    https(&h, &h.proxy_ca, &get("/hello")).await.unwrap();
+    // Rearmed straight away (likely within the same millisecond): the earlier flow is not the new run's.
+    h.control.ok("DELETE", "/v1/sessions/default/rules/r", None).await.unwrap();
+    h.control.ok("POST", "/v1/sessions/default/rules", Some(r#"{"id": "r", "match": {"path": "/hello"}, "respond": {"status": 503}}"#)).await.unwrap();
+    let (status, _) = h.control.call("POST", "/v1/sessions/default/flows/wait?rule=r&timeout_ms=150", None).await.unwrap();
+    assert_eq!(status, 408, "the flow before the rearm doesn't count");
+    https(&h, &h.proxy_ca, &get("/hello")).await.unwrap();
+    let ok = h.control.ok("POST", "/v1/sessions/default/flows/wait?rule=r&timeout_ms=1000", None).await.unwrap();
+    let all = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap();
+    assert_eq!(ok["flows"], serde_json::json!([all["flows"][0]["id"]]), "exactly the new flow: {ok}");
+    // A reset while a wait is pending ends it: the next run's traffic is not its answer.
+    for route in ["/v1/sessions/default/flows/wait?rule=r&count=5&timeout_ms=3000", "/v1/sessions/default/wait"] {
+        let waiting = {
+            let c = h.control.clone();
+            let route = route.to_string();
+            tokio::spawn(async move { c.call("POST", &route, Some(r#"{"match": {"path": "/nothing"}, "timeout_ms": 3000}"#)).await.unwrap() })
+        };
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        h.control.ok("POST", "/v1/sessions/default/reset", None).await.unwrap();
+        let (status, body) = waiting.await.unwrap();
+        assert_eq!(status, 409, "{route}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_rule_with_two_actions_is_refused_not_half_armed() {
+    let h = harness(TARGET, false).await;
+    let (status, body) = h.control.call("POST", "/v1/sessions/default/rules", Some(r#"{"match": {"path": "/x"}, "respond": {"status": 503}, "fail": {"kind": "reset"}}"#)).await.unwrap();
+    assert_eq!(status, 422, "{body}");
+    assert!(h.control.ok("GET", "/v1/sessions/default/rules", None).await.unwrap()["rules"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_rule_path_with_an_empty_id_never_reaches_the_list_or_the_session() {
+    let h = harness(&format!("{TARGET}rules:\n  - id: a\n    match: {{ path: /a }}\n    block: {{}}\n  - id: b\n    match: {{ path: /b }}\n    block: {{}}\n"), false).await;
+    for path in ["/v1/sessions/default/rules/", "/v1/sessions/default//rules", "/v1/sessions/default/"] {
+        let (status, _) = h.control.call("DELETE", path, None).await.unwrap();
+        assert_eq!(status, 404, "{path}");
+    }
+    let rules = h.control.ok("GET", "/v1/sessions/default/rules", None).await.unwrap();
+    assert_eq!(rules["rules"].as_array().unwrap().len(), 2, "both rules still armed: {rules}");
 }
 
 #[tokio::test]
@@ -989,13 +1071,16 @@ async fn a_write_held_by_a_rules_delay_is_not_sent_once_its_session_ends() {
             }
         });
         // The rule has been used (the request is in its delay), then the session ends.
+        let mut hit = false;
         for _ in 0..50 {
             let rules = h.control.ok("GET", "/v1/sessions/held/rules", None).await.unwrap();
             if rules["rules"][0]["hits"] == 1 {
+                hit = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        assert!(hit, "{action}: the rule was used before the session ended (else this proves nothing)");
         h.control.ok("DELETE", "/v1/sessions/held", None).await.unwrap();
         let out = sent.await.unwrap();
         assert!(out.starts_with("HTTP/1.1 403") && out.contains("session ended"), "{action}: {out}");
@@ -1013,6 +1098,30 @@ async fn a_throttled_body_the_upstream_breaks_is_recorded_as_incomplete_in_the_r
     assert_eq!(flows["flows"][0]["outcome"], "throttled-incomplete", "{flows}");
     let s = default_summary(&h);
     assert_eq!((s.by_outcome.get("throttled-incomplete"), s.by_outcome.get("throttled")), (Some(&1), None), "{s:?}");
+}
+
+#[tokio::test]
+async fn a_capture_whose_session_is_reset_mid_body_is_not_stored() {
+    let h = harness("version: 1\n", false).await;
+    let body = serde_json::json!({"name": "cap-reset", "client": {"port": 0}, "document": "version: 1\ntargets: [localhost]\n", "capture_bodies": true});
+    let port = h.control.ok("POST", "/v1/sessions", Some(&body.to_string())).await.unwrap()["port"].as_u64().unwrap() as u16;
+    // /stream sends its first frame, then the second two seconds later: reset in between.
+    let mut tls = tls_via(([127, 0, 0, 1], port).into(), h.upstream_port, &h.proxy_ca).await.unwrap();
+    tls.write_all(get("/stream").as_bytes()).await.unwrap();
+    let mut buf = vec![0u8; 4096];
+    let mut got = String::new();
+    while !got.contains("first-frame") {
+        let n = tls.read(&mut buf).await.unwrap();
+        assert!(n > 0);
+        got.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+    let id = h.control.ok("GET", "/v1/sessions/cap-reset/flows", None).await.unwrap()["flows"][0]["id"].as_u64().unwrap();
+    h.control.ok("POST", "/v1/sessions/cap-reset/reset", None).await.unwrap();
+    let mut rest = String::new();
+    let _ = tls.read_to_string(&mut rest).await;
+    assert!(rest.contains("second-frame"), "the client still gets the whole body");
+    let (status, _) = h.control.call("GET", &format!("/v1/sessions/cap-reset/flows/{id}/body"), None).await.unwrap();
+    assert_eq!(status, 404, "the reset run's body is not kept for the next one");
 }
 
 #[tokio::test]

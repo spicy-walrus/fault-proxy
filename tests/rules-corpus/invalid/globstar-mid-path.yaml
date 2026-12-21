@@ -1,0 +1,5 @@
+# rejects: ** is only allowed at the end
+version: 1
+rules:
+  - match: { path: "/v1/**/bills" }
+    respond: { status: 503 }

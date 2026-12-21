@@ -45,7 +45,7 @@ impl Client {
     /// answering is given up on after a deadline (a `wait` gets its own timeout plus a margin), and a reply is read
     /// up to MAX_REPLY; a give-up says the outcome is unknown, and nothing is retried.
     pub async fn call(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, Value)> {
-        let limit = deadline_for(path, body);
+        let limit = deadline_for(method, path, body);
         let unknown = || {
             let what = if method == "DELETE" { " (the session may or may not have ended)" } else { "" };
             anyhow!("no complete reply from fault-proxy within {}s: the outcome is unknown{what}", limit.as_secs())
@@ -86,9 +86,13 @@ const MAX_REPLY: usize = 256 * 1024 * 1024;
 
 /// How long to wait for a reply: a `wait` for its own `timeout_ms` (default 5 s, at most 120 s) plus 10 s, anything
 /// else 60 s (a large HAR takes a moment to build).
-fn deadline_for(path: &str, body: Option<&str>) -> std::time::Duration {
+fn deadline_for(method: &str, path: &str, body: Option<&str>) -> std::time::Duration {
     let (route, query) = path.split_once('?').unwrap_or((path, ""));
-    if route.ends_with("/wait") {
+    // Only the two wait routes (`POST /v1/sessions/NAME/wait` and `.../flows/wait`), not a session or rule that
+    // happens to be named "wait".
+    let segments: Vec<&str> = route.trim_start_matches('/').split('/').collect();
+    let is_wait = method == "POST" && matches!(segments.as_slice(), ["v1", "sessions", _, "wait"] | ["v1", "sessions", _, "flows", "wait"]);
+    if is_wait {
         let in_query = query.split('&').find_map(|kv| kv.strip_prefix("timeout_ms=")?.parse::<u64>().ok());
         let in_body = body.and_then(|b| serde_json::from_str::<Value>(b).ok()).and_then(|v| v.get("timeout_ms")?.as_u64());
         let ms = in_query.or(in_body).unwrap_or(5_000).min(120_000);
@@ -147,6 +151,20 @@ pub fn read_document(path: &Path) -> Result<String> {
     Ok(doc.to_string())
 }
 
+/// The path of fixture `rel` under `base`, if it really is inside: no absolute path or `..`, and, followed
+/// through any symlinks, still under `base` (a link in the rules folder must not reach a file outside it).
+pub fn fixture_path(base: &Path, rel: &str) -> Result<PathBuf> {
+    let p = Path::new(rel);
+    if p.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+        bail!("body_file must stay inside the rules folder: {rel}");
+    }
+    let (root, file) = (std::fs::canonicalize(base).with_context(|| format!("rules folder {}", base.display()))?, std::fs::canonicalize(base.join(p)).with_context(|| format!("read fixture {rel}"))?);
+    if !file.starts_with(&root) {
+        bail!("body_file must stay inside the rules folder: {rel} leads outside it");
+    }
+    Ok(file)
+}
+
 /// Inline `body_file` where the rules format has it, and nowhere else: a rule's `respond`, and each answer in its
 /// `sequence`. A `body_file` key inside a fixture body or a match is the app's data, left as it is.
 fn inline_body_files(doc: &mut serde_json::Value, base: &Path) -> Result<()> {
@@ -162,11 +180,17 @@ fn inline_body_files(doc: &mut serde_json::Value, base: &Path) -> Result<()> {
 
 fn inline_answer(answer: &mut serde_json::Value, base: &Path) -> Result<()> {
     let Some(map) = answer.as_object_mut() else { return Ok(()) };
-    let Some(serde_json::Value::String(rel)) = map.remove("body_file") else { return Ok(()) };
-    if rel.starts_with('/') || rel.split('/').any(|s| s == "..") {
-        return Err(anyhow!("body_file must stay inside the rules folder: {rel}"));
+    // Checked before anything is replaced, so the rules check still sees what the file said.
+    let rel = match map.get("body_file") {
+        None => return Ok(()),
+        Some(serde_json::Value::String(rel)) => rel.clone(),
+        Some(other) => bail!("body_file must be a path, got {other}"),
+    };
+    if map.contains_key("body") || map.contains_key("body_text") {
+        bail!("use one of body, body_text, body_file (body_file {rel} is given with another)");
     }
-    let bytes = std::fs::read(base.join(&rel)).with_context(|| format!("read fixture {rel}"))?;
+    map.remove("body_file");
+    let bytes = std::fs::read(fixture_path(base, &rel)?).with_context(|| format!("read fixture {rel}"))?;
     match serde_json::from_slice::<serde_json::Value>(&bytes) {
         Ok(json) => map.insert("body".into(), json),
         Err(_) => map.insert(
@@ -276,7 +300,14 @@ impl Staged {
             match linked {
                 Err(e) if no_hard_links(&e) => {
                     use std::os::unix::fs::OpenOptionsExt as _;
-                    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&self.path)?;
+                    let mut out = match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&self.path) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            // No final file at all (no room for it, say): the complete copy stays, and is named.
+                            self.keep = true;
+                            return Err(std::io::Error::new(e.kind(), format!("{e}; the complete file is kept at {}", self.tmp.display())));
+                        }
+                    };
                     if let Err(e) = std::io::Write::write_all(&mut out, text.as_bytes()).and_then(|()| out.sync_all()) {
                         // Never leave a partial file under the final name: remove the one made here (and only it).
                         // Made here a moment ago with create_new (the folder is trusted on such a drive).
@@ -312,18 +343,20 @@ pub async fn supports(c: &Client, feature: &str) -> Result<bool> {
     Ok(health.get("features").and_then(Value::as_array).is_some_and(|f| f.iter().any(|x| x == feature)))
 }
 
-/// Only the fields of an end summary that are meant to be shown, down to each item: anything else in the reply
-/// (a partial HAR, say) is not echoed.
+/// Only the fields of an end summary that are meant to be shown, down to each item and only of the type each
+/// should have (a name a string, a count a number, maps of counts): anything else in the reply (a partial HAR, say,
+/// even under a known key) is not echoed.
 pub fn summary_fields(v: &Value) -> Value {
-    let pick = |v: &Value, keys: &[&str]| -> Value {
-        Value::Object(keys.iter().filter_map(|k| v.get(*k).map(|x| ((*k).to_string(), x.clone()))).collect())
-    };
-    let items = |v: Option<&Value>, keys: &[&str]| -> Value { Value::Array(v.and_then(Value::as_array).map_or(Vec::new(), |a| a.iter().map(|x| pick(x, keys)).collect())) };
+    let text = |x: &Value| x.as_str().map(|s| Value::String(s.to_string()));
+    let number = |x: &Value| x.as_u64().map(Value::from);
+    let counts = |x: &Value| -> Value { Value::Object(x.as_object().map_or_else(Default::default, |o| o.iter().filter_map(|(k, n)| Some((k.clone(), number(n)?))).collect())) };
+    let items = |x: Option<&Value>, f: &dyn Fn(&Value) -> Option<Value>| -> Value { Value::Array(x.and_then(Value::as_array).map_or_else(Vec::new, |a| a.iter().filter_map(f).collect())) };
+    let flows = &v["flows"];
     serde_json::json!({
-        "ended": v.get("ended").cloned().unwrap_or(Value::Null),
-        "flows": pick(v.get("flows").unwrap_or(&Value::Null), &["total", "by_outcome", "by_rule"]),
-        "rules": items(v.get("rules"), &["id", "matches", "hits", "remaining"]),
-        "expectations": items(v.get("expectations"), &["name", "count", "passed"]),
+        "ended": text(&v["ended"]),
+        "flows": {"total": number(&flows["total"]), "by_outcome": counts(&flows["by_outcome"]), "by_rule": counts(&flows["by_rule"])},
+        "rules": items(v.get("rules"), &|r| Some(serde_json::json!({"id": text(&r["id"])?, "matches": number(&r["matches"]), "hits": number(&r["hits"]), "remaining": number(&r["remaining"])}))),
+        "expectations": items(v.get("expectations"), &|e| Some(serde_json::json!({"name": text(&e["name"])?, "count": number(&e["count"]), "passed": e["passed"].as_bool()?}))),
     })
 }
 
@@ -381,6 +414,19 @@ mod tests {
 
         std::fs::write(dir.join("bad.yaml"), "version: 1\nrules:\n  - id: x\n    match: { path: /x }\n    respond: { body_file: ../secret }\n").unwrap();
         assert!(read_document(&dir.join("bad.yaml")).unwrap_err().to_string().contains("inside the rules folder"));
+        // A symlink inside the folder that points outside it is refused too.
+        let outside = std::env::temp_dir().join(format!("fp-doc-outside-{}.json", std::process::id()));
+        std::fs::write(&outside, "{\"secret\": true}").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("fixtures/escape.json")).unwrap();
+        std::fs::write(dir.join("link.yaml"), "version: 1\nrules:\n  - id: x\n    match: { path: /x }\n    respond: { status: 200, body_file: fixtures/escape.json }\n").unwrap();
+        assert!(read_document(&dir.join("link.yaml")).unwrap_err().to_string().contains("leads outside"));
+        assert!(fixture_path(&dir, "fixtures/escape.json").is_err() && fixture_path(&dir, "fixtures/bills.json").is_ok(), "the daemon's check is the same");
+        let _ = std::fs::remove_file(&outside);
+        // A body_file that isn't a path, or one given with a body, is an error, not quietly dropped or overridden.
+        std::fs::write(dir.join("num.yaml"), "version: 1\nrules:\n  - id: x\n    match: { path: /x }\n    respond: { status: 200, body_file: 42 }\n").unwrap();
+        assert!(read_document(&dir.join("num.yaml")).unwrap_err().to_string().contains("must be a path"));
+        std::fs::write(dir.join("both.yaml"), "version: 1\nrules:\n  - id: x\n    match: { path: /x }\n    respond: { status: 200, body: {a: 1}, body_file: fixtures/bills.json }\n").unwrap();
+        assert!(read_document(&dir.join("both.yaml")).unwrap_err().to_string().contains("one of body"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -473,11 +519,13 @@ mod tests {
     #[test]
     fn a_wait_gets_its_own_timeout_plus_a_margin_and_everything_else_a_minute() {
         use std::time::Duration;
-        assert_eq!(deadline_for("/v1/sessions/s/wait", Some(r#"{"match":{},"timeout_ms":30000}"#)), Duration::from_secs(40));
-        assert_eq!(deadline_for("/v1/sessions/s/wait?since=500", Some("{}")), Duration::from_secs(15), "the default 5 s");
-        assert_eq!(deadline_for("/v1/sessions/s/wait", Some(r#"{"timeout_ms":999999}"#)), Duration::from_secs(130), "capped like the daemon caps it");
-        assert_eq!(deadline_for("/v1/sessions/s/har", None), Duration::from_secs(60));
-        assert_eq!(deadline_for("/v1/sessions/s/flows/wait?rule=r&timeout_ms=20000", None), Duration::from_secs(30), "a flow wait's timeout is in its query");
+        assert_eq!(deadline_for("POST", "/v1/sessions/s/wait", Some(r#"{"match":{},"timeout_ms":30000}"#)), Duration::from_secs(40));
+        assert_eq!(deadline_for("POST", "/v1/sessions/s/wait?since=500", Some("{}")), Duration::from_secs(15), "the default 5 s");
+        assert_eq!(deadline_for("POST", "/v1/sessions/s/wait", Some(r#"{"timeout_ms":999999}"#)), Duration::from_secs(130), "capped like the daemon caps it");
+        assert_eq!(deadline_for("GET", "/v1/sessions/s/har", None), Duration::from_secs(60));
+        assert_eq!(deadline_for("POST", "/v1/sessions/s/flows/wait?rule=r&timeout_ms=20000", None), Duration::from_secs(30), "a flow wait's timeout is in its query");
+        assert_eq!(deadline_for("DELETE", "/v1/sessions/wait", None), Duration::from_secs(60), "a session named wait is not a wait");
+        assert_eq!(deadline_for("DELETE", "/v1/sessions/s/rules/wait", None), Duration::from_secs(60), "nor a rule named wait");
     }
 
     #[tokio::test]
@@ -508,7 +556,9 @@ mod tests {
         assert!(har_problem(&json!({"log": {"entries": [{}]}}), false).is_some(), "an entry needs a request and a response");
         assert!(har_problem(&json!({"log": {"entries": [{"request": {}, "response": {}}]}}), false).is_some(), "with a method, URL and status");
         let shown = summary_fields(&json!({"ended": "s", "flows": {"total": 1, "raw": "secret"}, "expectations": [{"name": "e", "count": 1, "passed": true, "evidence": "x"}], "har": {}}));
-        assert_eq!(shown, json!({"ended": "s", "flows": {"total": 1}, "rules": [], "expectations": [{"name": "e", "count": 1, "passed": true}]}), "known fields only, at every level");
+        assert_eq!(shown, json!({"ended": "s", "flows": {"total": 1, "by_outcome": {}, "by_rule": {}}, "rules": [], "expectations": [{"name": "e", "count": 1, "passed": true}]}), "known fields only, at every level");
+        let odd = summary_fields(&json!({"ended": "s", "flows": {"total": 1, "by_outcome": {"served": 1, "x": {"raw": "evidence"}}}, "expectations": [{"name": {"raw": "evidence"}, "passed": true}]}));
+        assert!(!odd.to_string().contains("evidence"), "values of the wrong type are dropped: {odd}");
         assert_eq!(har_problem(&json!({"log": {"_shared": true, "entries": []}}), true), None);
         assert!(har_problem(&json!({"log": {"entries": []}}), true).is_some_and(|p| p.contains("ignored share")), "an old daemon's full HAR");
         assert!(har_problem(&json!({"log": {"_shared": false, "entries": []}}), true).is_some());

@@ -1,3 +1,4 @@
+# rejects: at most 8388608
 version: 1
 rules:
   - match: { path: /x }

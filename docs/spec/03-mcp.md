@@ -25,10 +25,11 @@ Client config example (Claude Code / Codex):
 - **Annotations**: `read_only_hint` on every read; `destructive_hint` on tools that change devices, allow real
   writes, or undo state; `idempotent_hint` where repeating is harmless; `open_world_hint: false` throughout
   (the server only touches the local machine and attached devices).
-- **Undo**: every mutating tool returns what undoes it (`rule_id`, `journal_id`, `peer`).
+- **Undo**: rule tools return the rule `id`, for `rule_disarm`.
 - **Paging**: `flows_list` takes `limit` (default 100, max 1000) and `since` (a flow id) to page.
-- **Redaction**: outputs never contain the control secret, the CA private key, `Authorization`/`Cookie`
-  values, or keys on the redaction list. Response bodies only appear when the session captures bodies, through
+- **Redaction**: outputs never contain the control secret or the CA private key. Arming returns a summary of the
+  rule (match host, method and path; header and query names; the action and its status; limits), never header
+  values or bodies, and an error returns the daemon's reason without the rule. Response bodies only appear when the session captures bodies, through
   `fixture_from_flow` and `har_export` (planned: `include_body` on `flow_get`).
 - **Current session**: each MCP connection (one agent) has one; every tool acts on it. It starts as `--session`,
   `FAULT_PROXY_SESSION` or `default`; `session_create` and `session_use` change it.
@@ -39,9 +40,8 @@ Client config example (Claude Code / Codex):
 
 | Tool | Hints | Purpose |
 |---|---|---|
-| `status` | read-only | Version, listening modes and ports, targets, CA fingerprint, sessions with counters |
+| `status` | read-only | The daemon's health (version, proxy address, CA fingerprint, sessions) and this session's summary |
 | `doctor` | read-only | Every check from `fault-proxy doctor`, each with `ok`, `detail` and a `fix` hint |
-| `targets_add` / `targets_remove` | idempotent | Edit the list |
 
 ### Sessions
 
@@ -60,31 +60,31 @@ Client config example (Claude Code / Codex):
 |---|---|---|
 | `rule_arm` | — | Arm a full rule ([01 Rules](01-rules.md)); `position: first\|last` |
 | `rule_list` | read-only | Armed rules with hits and remaining limits |
-| `rule_disarm` | idempotent | By `rule_id` |
+| `rule_disarm` | idempotent | By `id` |
 | `rule_disarm_all` | destructive, idempotent | Every rule in the session |
-| `scenario_arm` | — | Arm a scenario by name or path |
-| `rules_lint` | read-only | Validate a rules document; returns schema errors and overlap warnings |
+| `scenario_arm` | — | Arm a rules document given as text `{document}` → the armed ids and `warnings` (what it won't do in this running session) |
+| `rules_lint` | read-only | Validate a rules document given as text: its problems, or valid with rule and expectation counts |
 | `rules_explain` | read-only | Offline, for `{document, method, url, headers?, body?}`: which rule would handle it, and why the others don't (the failing part of each match, the write policy, whether the host is decrypted). |
 
 ### Fault shortcuts
 
-Each builds a rule, arms it, and returns the rule so the agent can see exactly what was armed.
-All take `match` (at least `path` or `path_regex`) and optional `limits`.
+Each builds a rule, arms it, and returns its `id` and a summary of what was armed. All take `path` (`{id}` for one
+segment, a trailing `**`), and optionally `method`, `host` and `times`; probabilities use the session's seed.
 
 | Tool | Purpose |
 |---|---|
 | `fault_status` | Answer with a status code and optional body: `{status, body?}` |
 | `fault_delay` | Hold the request or response: `{ms, phase: request\|response}` |
 | `fault_connection` | `{kind: reset\|close\|hang\|truncate\|slow_body\|malformed\|tls_alert\|h2_rst_stream, ...}` |
-| `fault_flaky` | Random failures with a seed: `{probability, kind\|status, seed?}` |
-| `mock_response` | Local answer from JSON or a fixture file, optionally a `sequence` |
+| `fault_flaky` | Random failures, reproducible with the session's seed: `{probability, kind\|status}` |
+| `mock_response` | Local answer from JSON: `{status?, body?, sequence?}` |
 | `rewrite_response` | Forward, then merge-patch or set JSON Pointer values in the real response |
 
 ### Traffic
 
 | Tool | Hints | Purpose |
 |---|---|---|
-| `flows_list` | read-only | Filter by host, path, method, status, outcome, rule, since; with `since`, the oldest page after it |
+| `flows_list` | read-only | Filter by host, path, method, status, outcome, rule, since; `limit` 50 by default (max 1000); with `since`, the oldest page after it |
 | `flow_get` | read-only | One flow and a cURL command for its method and URL (no headers, body or query are kept). Planned: `include_body` |
 | `har_export` | writes a new file | Write a redacted HAR to a new local file (an existing one is refused); `share: true` for a share-safe one (refused if the daemon ignored it); returns the path and entry count. Shared or not, review a HAR before it leaves the machine: names and hosts remain |
 
@@ -93,7 +93,7 @@ All take `match` (at least `path` or `path_regex`) and optional `limits`.
 | Tool | Hints | Purpose |
 |---|---|---|
 | `wait_for_flow` | read-only | Block until flows with a final outcome match `{rule?, status?, outcome?, path?, method?, count?, timeout_ms?}`: the fault was served by that rule, or the retry forwarded. Counts from the last arm or reset. Prefer it to `wait_for` before describing the UI |
-| `wait_for` | read-only | Block until `count` requests match, or time out (max 120 s). Sends MCP progress notifications |
+| `wait_for` | read-only | Block until `count` requests arrive that match, or time out (max 120 s). Only arrival: use `wait_for_flow` to know what they got |
 | `expect_add` | — | Add expectations ([01 Rules](01-rules.md#expectations)) |
 | `verify` | read-only | Check expectations now; counts and pass/fail only |
 
@@ -101,50 +101,20 @@ All take `match` (at least `path` or `path_regex`) and optional `limits`.
 
 | Tool | Hints | Purpose |
 |---|---|---|
-| `record_start` / `record_stop` | — | Capture bodies of matching flows to a local folder |
-| `fixture_from_flow` | — | Make a `respond` rule and fixture file from a captured flow, redaction applied |
+| `fixture_from_flow` | read-only | A captured flow's response as a ready `respond` rule with the (redacted) body inline, to arm with `rule_arm` |
 
 ### Devices and certificates
 
 | Tool | Hints | Purpose |
 |---|---|---|
-| `ca_info` | read-only | Fingerprint and public certificate path |
+| `ca_info` | read-only | The CA's SHA-256 fingerprint and certificate (DER, base64) |
 
-## Resources
+## Trust boundary
 
-| URI | Content |
-|---|---|
-| `fault-proxy://state` | Same as `status` (subscribable) |
-| `fault-proxy://schema/rules` | The rules JSON Schema |
-| `fault-proxy://docs/rules` | The rules reference (this spec's 01) |
-| `fault-proxy://scenarios/{name}` | A scenario file |
-| `fault-proxy://sessions/{id}/summary` | Session summary (subscribable: updates as flows arrive) |
-| `fault-proxy://sessions/{id}/flows/{flow}` | One flow, redacted |
-| `fault-proxy://ca/cert.pem` | Public CA certificate |
-
-## Prompts
-
-| Prompt | Arguments | Guides the agent to |
-|---|---|---|
-
-## Agent policy
-
-`~/.config/fault-proxy/agent-policy.yaml` is enforced by the server for MCP calls (the CLI and API ignore it
-unless `--policy` is given):
-
-```yaml
-deny_targets: [login.example.com]   # never decrypt these (e.g. sign-in hosts)
-allow_writes: never                 # never | ask | always
-real_devices: read-only             # read-only | attach
-max_probability: 0.5
-max_wait_ms: 120000
-```
-
-When a call needs a human decision (`allow_writes: ask`), the server uses MCP elicitation where the client
-supports it, and refuses otherwise.
-
-Every MCP tool call is appended to `~/.local/state/fault-proxy/audit.jsonl` (tool, arguments with values
-redacted, result status, time).
+The MCP server is a client of the local control API with the same rights as the CLI: whoever can run it can create
+sessions (including a document's `allow_writes`), arm any rule and end sessions. It adds no policy of its own yet;
+the write block, targets and the session model are the protections. Run it only for agents you would let use the
+CLI on this machine.
 
 ## Planned (not built yet)
 
@@ -175,3 +145,9 @@ Streamable HTTP transport (`http://127.0.0.1:8790/mcp`) and truncating long text
 - `chaos_run`: `fault_flaky` on all GET endpoints, drive the app, report crashes and stuck screens with the seed to reproduce
 - `triage_red_run`: Read the summary; decide whether the proxy, the rules, the device route or the app caused the failure
 - `make_fixture`: Record one real response, make a fixture with redaction, arm it, confirm it is served
+- Resources (`fault-proxy://state`, `.../schema/rules`, `.../sessions/{id}/summary`, a flow, the CA certificate) and
+  prompts.
+- An agent policy file (`~/.config/fault-proxy/agent-policy.yaml`: `deny_targets`, `allow_writes: never | ask |
+  always` with MCP elicitation for `ask`, `real_devices`, `max_probability`, `max_wait_ms`) and an audit log of
+  every tool call (`~/.local/state/fault-proxy/audit.jsonl`).
+- `targets_add` / `targets_remove`, `record_start` / `record_stop`, MCP progress notifications from `wait_for`.

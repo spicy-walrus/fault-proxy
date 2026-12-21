@@ -20,8 +20,11 @@ matching request gets. Everything is scoped to a **session**: one per device or 
 5. **Prove the fault was served** before looking at the UI: `wait_for_flow` with that rule's `rule` id and the
    `status` it answers (CLI `wait-flow --rule ID --status 503`, npm `waitForFlow`). A plain `wait_for` only proves
    a request arrived: it may have been forwarded after the rule ran out, or hit a different rule.
-6. **Check the UI**, then the recovery: with `times: 1` the retry is forwarded, so wait for it the same way
-   (`outcome: forwarded`, `status: 200`) before saying the app recovered.
+6. **Check the UI**, then the recovery: with `times: 1` the retry is forwarded. Take a baseline right before the
+   retry (the newest flow id: `flows_list` with `limit: 1`, npm `mark()`), then `wait_for_flow` with `since` that id,
+   the method and path, `outcome: forwarded` and `status: 200`: only a call made after the baseline counts (a
+   background refresh before it can't). Then check the app shows its recovered state, not only that the error
+   went away.
 7. **`verify`**, then **clean up**: `session end` (or `rule_disarm` the rule you armed), and switch device tunnels
    or proxies back off. A `verify` with no expectations proves nothing: add one (`expect_add`) for what the test
    claims, such as "the bills call was made twice".
@@ -36,14 +39,14 @@ A fault whose rule id never shows up in a served flow did not happen: say so rat
 | Android emulator or USB phone | `fault-proxy device attach SERIAL --session S [--ca]` (journaled; `device detach` before ending the session) | `session new S --port 0` |
 | Browser (Playwright) | context `proxy: { server: session.proxy }` | `createSession(S, { port: 0 })` |
 | BrowserStack App Automate | one BrowserStack Local per lane: `--force-local --force-proxy --local-proxy-host 127.0.0.1 --local-proxy-port <port>`, CA via `customCertificates` | `session new S --port <port>` |
-| Machine on the LAN | its proxy set to `<mac-ip>:8899` | `session new S --source <ip>` |
+| Machine on the LAN | its proxy set to `<mac-ip>:8899`, with the daemon started as `serve --bind 0.0.0.0` (it listens on loopback otherwise) | `session new S --source <ip>` |
 | iOS Simulator | shares the Mac's network: one at a time per Mac | `default`, or a port via Proxyman External Proxy |
 
 The device must trust the fault-proxy CA (through the proxy: `http://fault-proxy.test/`; over WireGuard,
 `http://10.66.0.1/ca.crt`; as a file: `fault-proxy ca export ca.der`, or `--pem` for curl/Node/Python).
 **Installing a root CA on someone's device is their decision** — ask; never do it on a personal phone unprompted.
 
-## Rules (YAML or JSON; first match wins; API-armed rules go first)
+## Rules (YAML or JSON; first match wins; one rule armed alone goes first, a document's rules go after those already armed)
 
 ```yaml
 version: 1
@@ -54,9 +57,9 @@ rules:
     respond: { status: 503, body: { error: maintenance } }            # answer locally
     limits: { times: 1 }
 expect:
-  - name: bills requested once
+  - name: bills requested twice (the fault, then the retry)
     match: { path: /v2/bills }
-    count: 1
+    count: 2
 ```
 
 Actions (exactly one per rule): `respond` (status, body / body_text / body_file, `sequence` of answers),

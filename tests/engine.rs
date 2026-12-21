@@ -42,10 +42,14 @@ fn the_parser_agrees_with_the_schema_on_the_shared_corpus() {
     for path in yaml("examples").into_iter().chain(yaml("tests/rules-corpus/valid")) {
         rules::parse(&std::fs::read_to_string(&path).unwrap()).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     }
-    let invalid = yaml("tests/rules-corpus/invalid");
-    assert!(invalid.len() >= 9, "the corpus is there");
+    let (valid, invalid) = (yaml("tests/rules-corpus/valid"), yaml("tests/rules-corpus/invalid"));
+    assert!(valid.len() >= 4 && invalid.len() >= 12, "the corpus is there: {} valid, {} invalid", valid.len(), invalid.len());
+    // Each invalid file says why it must be refused (`# rejects: ...`): refused for another reason doesn't count.
     for path in invalid {
-        assert!(rules::parse(&std::fs::read_to_string(&path).unwrap()).is_err(), "{} should be refused", path.display());
+        let text = std::fs::read_to_string(&path).unwrap();
+        let reason = text.lines().next().and_then(|l| l.strip_prefix("# rejects: ")).unwrap_or_else(|| panic!("{}: no # rejects line", path.display()));
+        let err = rules::parse(&text).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("{} should be refused", path.display()));
+        assert!(err.contains(reason), "{} refused, but not for {reason:?}: {err}", path.display());
     }
 }
 
@@ -438,7 +442,7 @@ fn a_dropped_body_never_answers_a_body_check_in_wait() {
 #[test]
 fn rule_ids_use_one_url_safe_set_of_characters() {
     assert!(rules::parse("version: 1\nrules:\n  - id: bills-503.v2_a\n    match: { path: /x }\n    block: {}\n").is_ok());
-    for bad in ["\"bills down\"", "\"a/b\"", "\"50%\"", "\"\"", &"a".repeat(65)] {
+    for bad in ["\"bills down\"", "\"a/b\"", "\"50%\"", "\"\"", "\".\"", "\"..\"", "\"-x\"", &"a".repeat(65)] {
         let doc = format!("version: 1\nrules:\n  - id: {bad}\n    match: {{ path: /x }}\n    block: {{}}\n");
         assert!(rules::parse(&doc).is_err(), "{bad}");
     }
@@ -455,6 +459,8 @@ fn arming_into_a_running_session_says_what_it_wont_do() {
     let (empty, _) = engine("version: 1\n");
     let path_only = rules::parse("version: 1\nrules:\n  - id: p\n    match: { path: /a }\n    block: {}\n").unwrap();
     assert!(empty.arm_warnings(&path_only, false).iter().any(|x| x.contains("never see a request")));
+    let with_a_host = rules::parse("version: 1\nrules:\n  - id: p\n    match: { path: /a }\n    block: {}\n  - id: h\n    match: { host: api.example.com, path: /b }\n    block: {}\n").unwrap();
+    assert!(empty.arm_warnings(&with_a_host, false).is_empty(), "a sibling names a host, so the path-only rule sees it");
     let clean = rules::parse("version: 1\nrules:\n  - id: ok\n    match: { host: api.example.com, path: /a }\n    block: {}\n").unwrap();
     assert!(e.arm_warnings(&clean, true).is_empty(), "nothing to say");
 }
@@ -470,4 +476,21 @@ fn explain_names_the_rule_and_why_the_others_dont_match() {
     assert!(w["write_blocked"] == true && w["result"].as_str().unwrap().starts_with("blocked"), "{w}");
     let t = e.explain(&Request { host: "cdn.example.net", method: "GET", path: "/x", ..Default::default() }, now);
     assert!(t["result"].as_str().unwrap().starts_with("tunnelled"), "{t}");
+}
+
+#[test]
+fn explain_reads_the_host_from_any_url_form() {
+    let doc = rules::parse("version: 1\ntargets: [api.example.com]\nrules:\n  - id: bills\n    match: { path: /v2/bills }\n    block: {}\n").unwrap();
+    for url in ["https://api.example.com/v2/bills", "https://user:pw@api.example.com:8443/v2/bills?x=1", "http://API.example.com/v2/bills", "https://api.example.com/v2/bills#top"] {
+        let x = fault_proxy::engine::explain_request(&doc, "GET", url, &[], None).unwrap();
+        assert_eq!(x["result"], "handled by bills", "{url}: {x}");
+    }
+    let v6 = fault_proxy::engine::explain_request(&doc, "GET", "https://[::1]:443/v2/bills", &[], None).unwrap();
+    assert_eq!(v6["decrypted"], false, "a different host, read as one: {v6}");
+    let root = fault_proxy::engine::explain_request(&doc, "GET", "https://api.example.com?x=1", &[], None).unwrap();
+    assert_eq!(root["decrypted"], true, "a query on the root is not part of the host: {root}");
+    for bad in ["ftp://api.example.com/x", "https://api.example.com:http/x", "https://:443/x", "https://[::1/x"] {
+        assert!(fault_proxy::engine::explain_request(&doc, "GET", bad, &[], None).is_err(), "{bad}");
+    }
+    assert!(fault_proxy::engine::is_write("post") && !fault_proxy::engine::is_write("Head"));
 }

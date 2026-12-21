@@ -1,3 +1,4 @@
+# rejects: can't set Content-Length
 version: 1
 rules:
   - match: { path: /x }

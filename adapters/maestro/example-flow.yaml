@@ -9,10 +9,10 @@ appId: com.example.app
 env:
   SECRET: ${MAESTRO_FAULT_PROXY_SECRET}
 onFlowComplete:
-  # Runs even when a step failed: removes only the rule this flow armed.
+  # Runs even when a step failed: removes only the rule this flow armed (none if the arm was refused).
   - runScript:
       file: fault-proxy.js
-      env: { ACTION: disarm, RULE_ID: status-503-once, FAULT_PROXY_SECRET: "${SECRET}", SESSION: maestro }
+      env: { ACTION: disarm, FAULT_PROXY_SECRET: "${SECRET}", SESSION: maestro }
 ---
 - runScript:
     file: fault-proxy.js
@@ -23,14 +23,20 @@ onFlowComplete:
       RULE: '{"id":"status-503-once","match":{"host":"api.example.com","method":"GET","path":"/v1/status"},"respond":{"status":503},"limits":{"times":1}}'
 - launchApp:
     clearState: true
-# The fault was really served by this rule, before the UI is checked.
+# The fault was really served by this rule (answered locally), before the UI is checked.
 - runScript:
     file: fault-proxy.js
-    env: { ACTION: wait-flow, RULE_ID: status-503-once, STATUS: "503", FAULT_PROXY_SECRET: "${SECRET}", SESSION: maestro }
+    env: { ACTION: wait-flow, RULE_ID: status-503-once, STATUS: "503", OUTCOME: served, FAULT_PROXY_SECRET: "${SECRET}", SESSION: maestro }
 - assertVisible: "Try again"
-- tapOn: "Try again"
-# The retry went through to the real API.
+# A baseline right before the retry: only a call made after it counts as the retry.
 - runScript:
     file: fault-proxy.js
-    env: { ACTION: wait-flow, FLOW_PATH: /v1/status, OUTCOME: forwarded, FAULT_PROXY_SECRET: "${SECRET}", SESSION: maestro }
+    env: { ACTION: mark, FAULT_PROXY_SECRET: "${SECRET}", SESSION: maestro }
+- tapOn: "Try again"
+# The retry reached the real API and succeeded.
+- runScript:
+    file: fault-proxy.js
+    env: { ACTION: wait-flow, SINCE: "${output.faultMark}", METHOD: GET, FLOW_PATH: /v1/status, OUTCOME: forwarded, STATUS: "200", FAULT_PROXY_SECRET: "${SECRET}", SESSION: maestro }
+# And the app shows it recovered (use your app's own recovered state, not only the error going away).
+- assertVisible: "All systems normal"
 - assertNotVisible: "Try again"

@@ -159,6 +159,10 @@ enum Command {
         path: Option<String>,
         #[arg(long)]
         method: Option<String>,
+        /// Only flows after this flow id: take it (`flows --limit 1`) right before the action, so earlier
+        /// background traffic can't stand in for the one you're checking.
+        #[arg(long)]
+        since: Option<u64>,
         #[arg(long, default_value_t = 1)]
         count: u64,
         #[arg(long, default_value_t = 30_000)]
@@ -269,10 +273,12 @@ enum PeerAction {
 }
 
 fn endpoint(s: &str) -> Result<SocketAddr> {
-    if let Ok(a) = s.parse() {
-        return Ok(a);
-    }
-    Ok(SocketAddr::new(s.parse().with_context(|| format!("not an IP address: {s}"))?, 51820))
+    let a = match s.parse::<SocketAddr>() {
+        Ok(a) => a,
+        Err(_) => SocketAddr::new(s.parse().with_context(|| format!("not an IP address: {s}"))?, 51820),
+    };
+    anyhow::ensure!(a.port() != 0, "{s}: port 0 can't be reached; leave the port out for 51820");
+    Ok(a)
 }
 
 fn show_peer(dir: &std::path::Path, peer: &fault_proxy::wireguard::PeerFile, endpoint: SocketAddr) -> Result<()> {
@@ -282,9 +288,14 @@ fn show_peer(dir: &std::path::Path, peer: &fault_proxy::wireguard::PeerFile, end
     let qr = qrcode::QrCode::new(config.as_bytes())?.render::<qrcode::render::unicode::Dense1x2>().quiet_zone(true).build();
     let file = dir.join("wireguard").join(format!("{}.conf", peer.name));
     {
+        // A fresh private file every time, moved into place: an older copy with looser permissions is replaced,
+        // never written into (the file holds the phone's private key).
         use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt as _;
-        std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&file)?.write_all(config.as_bytes())?;
+        let tmp = file.with_extension(format!("conf.tmp-{}", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?.write_all(config.as_bytes())?;
+        std::fs::rename(&tmp, &file)?;
     }
     println!("{qr}
 Peer {} ({}): scan in the WireGuard app, or import {}
@@ -545,7 +556,14 @@ async fn main() -> Result<()> {
                 CaAction::Show => println!("{}\nsha256 {}", dir.join("ca.pem").display(), control::fingerprint(ca.cert_der())),
                 CaAction::Export { out, pem } => {
                     let bytes = if pem { fault_proxy::ca::der_to_pem(ca.cert_der()).into_bytes() } else { ca.cert_der().to_vec() };
-                    std::fs::write(&out, bytes)?;
+                    // A new file only: never over an existing one (the CA's own ca.pem, or a link to it, holds the key).
+                    use std::io::Write as _;
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&out)
+                        .and_then(|mut f| f.write_all(&bytes))
+                        .with_context(|| format!("{}: choose a new file name (an existing file is never overwritten)", out.display()))?;
                     println!("wrote {} (sha256 {})", out.display(), control::fingerprint(ca.cert_der()));
                 }
             }
@@ -570,7 +588,10 @@ async fn main() -> Result<()> {
                     print(&c.ok("POST", &format!("{session}/scenarios"), Some(&text)).await?);
                 }
                 Command::Disarm { id, all } => match (id, all) {
-                    (Some(id), false) => print(&c.ok("DELETE", &format!("{session}/rules/{id}"), None).await?),
+                    (Some(id), false) => {
+                        anyhow::ensure!(rules::valid_id(&id), "{id:?} is not a rule id");
+                        print(&c.ok("DELETE", &format!("{session}/rules/{id}"), None).await?)
+                    }
                     (None, true) => print(&c.ok("DELETE", &format!("{session}/rules"), None).await?),
                     _ => anyhow::bail!("give a rule id or --all"),
                 },
@@ -625,8 +646,9 @@ async fn main() -> Result<()> {
                     let body = json!({"match": matcher, "count": count, "timeout_ms": timeout_ms}).to_string();
                     print(&c.ok("POST", &format!("{session}/wait"), Some(&body)).await?);
                 }
-                Command::WaitFlow { rule, status, outcome, path, method, count, timeout_ms } => {
+                Command::WaitFlow { rule, status, outcome, path, method, since, count, timeout_ms } => {
                     let q = client::query(&[
+                        ("since", since.map(|s| s.to_string())),
                         ("rule", rule),
                         ("status", status.map(|s| s.to_string())),
                         ("outcome", outcome),

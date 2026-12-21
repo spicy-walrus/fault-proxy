@@ -84,14 +84,26 @@ export class FaultProxy {
     // A daemon that stops answering is given up on, as the CLI does: a wait for its own timeout plus 10 s, else 60 s.
     const [route, query = ""] = path.split("?");
     const fromQuery = new URLSearchParams(query).get("timeout_ms");
-    const waitMs = route.endsWith("/wait") ? Math.min(Number(fromQuery ?? (body as { timeout_ms?: number })?.timeout_ms ?? 5_000), 120_000) : undefined;
-    const res = await fetch(this.base + path, {
-      signal: AbortSignal.timeout(waitMs === undefined ? 60_000 : waitMs + 10_000),
-      method,
-      headers: { Authorization: `Bearer ${this.#secret}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
-      body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
-    });
-    const text = await res.text();
+    // Only the two wait routes, not a session or rule that happens to be named "wait".
+    const isWait = method === "POST" && /^\/v1\/sessions\/[^/]+\/(flows\/)?wait$/.test(route);
+    const waitMs = isWait ? Math.min(Number(fromQuery ?? (body as { timeout_ms?: number })?.timeout_ms ?? 5_000), 120_000) : undefined;
+    const limitMs = waitMs === undefined ? 60_000 : waitMs + 10_000;
+    let res: Response;
+    let text: string;
+    try {
+      res = await fetch(this.base + path, {
+        signal: AbortSignal.timeout(limitMs),
+        method,
+        headers: { Authorization: `Bearer ${this.#secret}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+        body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
+      });
+      text = await res.text(); // the deadline covers the body too
+    } catch (e) {
+      if (e instanceof Error && e.name === "TimeoutError") {
+        throw new FaultProxyError(0, `no reply within ${limitMs / 1000}s: the outcome is unknown${method === "DELETE" ? " (the session may or may not have ended)" : ""}`, what);
+      }
+      throw e;
+    }
     const parsed = text ? JSON.parse(text) : undefined;
     if (!res.ok) throw new FaultProxyError(res.status, parsed, what);
     return parsed as T;
@@ -133,6 +145,8 @@ export class Session {
   /** This session's own proxy port, when it has one. */
   readonly port: number | undefined;
   readonly #fp: FaultProxy;
+  /** Rules armed through this object (and not disarmed since): what `disarmOwned` removes. */
+  readonly #owned = new Set<string>();
 
   /** @internal */
   constructor(fp: FaultProxy, name: string, port: number | undefined) {
@@ -153,16 +167,36 @@ export class Session {
   /** Arm one rule (first by default); returns its id, to disarm. */
   async arm(rule: Rule, position: "first" | "last" = "first"): Promise<string> {
     const q = position === "last" ? "?position=last" : "";
-    return (await this.#fp.call<{ id: string }>("POST", this.#path(`/rules${q}`), rule, "arm")).id;
+    const id = (await this.#fp.call<{ id: string }>("POST", this.#path(`/rules${q}`), rule, "arm")).id;
+    this.#owned.add(id);
+    return id;
+  }
+
+  /** Disarm every rule armed through this object: in a shared lane, a test's own rules and nobody else's. */
+  async disarmOwned(): Promise<void> {
+    for (const id of [...this.#owned]) {
+      try {
+        await this.disarm(id);
+      } catch (e) {
+        if (!(e instanceof FaultProxyError && e.status === 404)) throw e; // already gone is fine
+        this.#owned.delete(id);
+      }
+    }
   }
 
   /** Arm a whole rules document (YAML or JSON text): its rules and expectations. */
-  async armDocument(document: string): Promise<string[]> {
-    return (await this.#fp.call<{ armed: string[] }>("POST", this.#path("/scenarios"), document, "arm document")).armed;
+  async armDocument(document: string): Promise<{ armed: string[]; warnings: string[] }> {
+    const r = await this.#fp.call<{ armed: string[]; warnings?: string[] }>("POST", this.#path("/scenarios"), document, "arm document");
+    r.armed.forEach((id) => this.#owned.add(id));
+    return { armed: r.armed, warnings: r.warnings ?? [] };
   }
 
+
   async disarm(id: string): Promise<void> {
+    // As the daemon checks ids: "." or ".." in a URL would be read as the rules list, or the session itself.
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id)) throw new FaultProxyError(0, `${JSON.stringify(id)} is not a rule id`, "disarm");
     await this.#fp.call("DELETE", this.#path(`/rules/${encodeURIComponent(id)}`));
+    this.#owned.delete(id);
   }
 
   async disarmAll(): Promise<void> {
@@ -196,11 +230,20 @@ export class Session {
    * Wait until flows with a final outcome match `filter` (rule, status, outcome, path, method): proof the fault was
    * served by the rule you meant, or that the retry was forwarded. Counts from the last arm or reset. Returns ids.
    */
-  async waitForFlow(filter: Omit<FlowFilter, "since" | "limit">, options: { count?: number; timeoutMs?: number } = {}): Promise<number[]> {
+  async waitForFlow(filter: Omit<FlowFilter, "limit">, options: { count?: number; timeoutMs?: number } = {}): Promise<number[]> {
     const q = new URLSearchParams(Object.entries(filter).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v)]));
     q.set("count", String(options.count ?? 1));
     q.set("timeout_ms", String(options.timeoutMs ?? 30_000));
     return (await this.#fp.call<{ flows: number[] }>("POST", this.#path(`/flows/wait?${q}`), undefined, "wait for flow")).flows;
+  }
+
+  /**
+   * The newest flow id now (0 if none): take it right before the action you're checking, then
+   * `waitForFlow({ since: mark, ... })`, so earlier background traffic can't stand in for it.
+   */
+  async mark(): Promise<number> {
+    const flows = (await this.#fp.call<{ flows: { id: number }[] }>("GET", this.#path("/flows?limit=1"))).flows;
+    return flows[0]?.id ?? 0;
   }
 
   async reset(): Promise<void> {
@@ -250,24 +293,41 @@ export class Session {
  * Point the browser context at `faultSession.proxy` (Playwright `use: { proxy: { server } }`).
  *
  * A fresh session's expectations are checked when it ends: an unmet one fails the test (after the test's own
- * failure, if it had one). A lane's session is shared by the lane's tests, so it is not ended or verified here:
- * whoever created the lane verifies it when the lane ends.
+ * failure, if it had one). A lane's session is shared by the lane's tests, so it is not ended or verified here
+ * (whoever created the lane does that when it ends); only the rules the test armed are removed after it.
  */
 export const faultProxyFixtures = {
   faultSession: async ({}: object, use: (s: Session) => Promise<void>, testInfo: { testId: string }) => {
     const fp = await FaultProxy.connect();
     const lane = process.env.FAULT_PROXY_SESSION;
     if (lane) {
-      await use(await fp.session(lane));
+      // A shared lane: the test's own rules are removed after it (so the next test can arm the same ids); the
+      // lane is ended and verified by whoever created it, not here.
+      const session = await fp.session(lane);
+      try {
+        await use(session);
+      } finally {
+        await session.disarmOwned();
+      }
       return;
     }
     const session = await fp.createSession(`test-${testInfo.testId}`.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 60), { port: 0 });
-    let ended: Awaited<ReturnType<Session["end"]>> | undefined;
+    // The test's own failure comes first: a failed end (daemon gone, say) never replaces it.
+    let failure: unknown;
     try {
       await use(session);
-    } finally {
-      ended = await session.end();
+    } catch (e) {
+      failure = e;
     }
+    let ended: Awaited<ReturnType<Session["end"]>>;
+    try {
+      ended = await session.end();
+    } catch (e) {
+      // Both failed: keep both, the test's own first.
+      if (failure !== undefined) throw new AggregateError([failure, e], "the test failed, and ending its fault-proxy session failed too");
+      throw e;
+    }
+    if (failure !== undefined) throw failure;
     const unmet = ended.expectations.filter((e) => !e.passed) as { name?: string; count?: number }[];
     if (unmet.length) {
       throw new FaultProxyError(200, `unmet expectations: ${unmet.map((e) => `${e.name} (seen ${e.count})`).join(", ")}`, `session ${session.name}`);

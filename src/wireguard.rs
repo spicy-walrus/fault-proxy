@@ -408,7 +408,7 @@ async fn tcp_stream(mut phone: ipstack::IpStackTcpStream, shared: Arc<Shared>, c
         // http://10.66.0.1/ca.crt — the CA certificate, so a phone can install it with one visit.
         let mut req = [0u8; 2048];
         let _ = timeout(Duration::from_secs(2), phone.read(&mut req)).await;
-        phone.write_all(&crate::ca_page::response(shared.ca.cert_der())).await?;
+        phone.write_all(&crate::ca_page::response(shared.ca.cert_der(), false)).await?;
         phone.shutdown().await.ok();
         return Ok(());
     }
@@ -442,7 +442,7 @@ async fn tcp_stream(mut phone: ipstack::IpStackTcpStream, shared: Arc<Shared>, c
     }
     let label = host.unwrap_or_else(|| dst.ip().to_string());
     let session = shared.pick(&client, None);
-    let flow = |outcome: &str| NewFlow { host: label.clone(), outcome: outcome.into(), ..Default::default() };
+    let flow = |outcome: &str| NewFlow { host: label.clone(), port: (dst.port() != 443).then_some(dst.port()), outcome: outcome.into(), ..Default::default() };
     if !shared.config.allow_private_tunnels && !is_public(dst.ip()) {
         shared.record(&session, flow("refused"), started);
         return Ok(());

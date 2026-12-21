@@ -189,9 +189,8 @@ async fn route(req: Request, c: &Control) -> Response {
             if let Some(s) = g.get_mut(&req.name) {
                 if req.capture_bodies == Some(true) {
                     let mut c = crate::capture::CaptureConfig::default();
-                    if let Some(keys) = req.redact {
-                        c.redact = keys;
-                    }
+                    // Added to the defaults, never in place of them: asking for one more key must not unmask emails.
+                    c.redact.extend(req.redact.unwrap_or_default());
                     c.redact.extend(doc.redact.iter().cloned()); // the rules document's own `redact` keys
                     s.capture = Some(c);
                 }
@@ -246,8 +245,15 @@ async fn route(req: Request, c: &Control) -> Response {
         (&Method::POST, ["v1", "sessions", name, "scenarios"]) => match parse_doc(&body) {
             Ok(doc) => {
                 let mut g = sessions!();
-                match session!(g, name).engine.arm_all(doc.rules, doc.expect, now) {
-                    Ok(ids) => reply(StatusCode::CREATED, json!({"armed": ids})),
+                let s = session!(g, name);
+                match s.engine.arm_all(doc.rules, doc.expect, now) {
+                    Ok(ids) => {
+                        // A scenario's `redact` keys apply to what this session captures from now on.
+                        if let Some(c) = &mut s.capture {
+                            c.redact.extend(doc.redact);
+                        }
+                        reply(StatusCode::CREATED, json!({"armed": ids}))
+                    }
                     Err(err) => problem(StatusCode::CONFLICT, err),
                 }
             }
@@ -284,12 +290,8 @@ async fn route(req: Request, c: &Control) -> Response {
                 let mut g = sessions!();
                 session!(g, name).flows.list()
             };
-            let limit = query_param(&query, "limit").and_then(|v| v.parse().ok()).unwrap_or(100usize).min(1000);
             match crate::flows::FlowFilter::from_query(&query) {
-                Ok(filter) => {
-                    let picked: Vec<_> = flows.into_iter().rev().filter(|f| filter.matches(f)).take(limit).collect();
-                    reply(StatusCode::OK, json!({"flows": picked}))
-                }
+                Ok(filter) => reply(StatusCode::OK, json!({"flows": filter.pick(flows)})),
                 Err(e) => problem(StatusCode::BAD_REQUEST, e),
             }
         }

@@ -88,7 +88,7 @@ mod tests {
             host: "api.example.com".into(),
             port: None,
             method: Some("GET".into()),
-            path: Some("/v1/bills?page=2".into()),
+            path: Some("/v1/bills".into()),
             status: Some(503),
             outcome: "served".into(),
             rule: Some("bills-down".into()),
@@ -105,7 +105,7 @@ mod tests {
         assert_eq!(entries.len(), 1, "the tunnelled flow has no request line");
         let e = &entries[0];
         assert_eq!(e["startedDateTime"], "2025-12-21T00:00:01.500Z");
-        assert_eq!(e["request"]["url"], "https://api.example.com/v1/bills?page=2");
+        assert_eq!(e["request"]["url"], "https://api.example.com/v1/bills", "flows keep the path only, never the query");
         assert_eq!((e["request"]["method"].as_str(), e["response"]["status"].as_u64()), (Some("GET"), Some(503)));
         assert_eq!((e["time"].as_u64(), e["timings"]["wait"].as_u64()), (Some(42), Some(42)));
         assert_eq!((e["_outcome"].as_str(), e["_rule"].as_str(), e["_flowId"].as_u64()), (Some("served"), Some("bills-down"), Some(1)));

@@ -4,7 +4,7 @@ One binary, `fault-proxy`. Every command that talks to a running daemon uses the
 
 | Command | Purpose |
 |---|---|
-| `fault-proxy serve [--mode explicit,wireguard] [--port 8899] [--bind 127.0.0.1] [--targets a,b] [--rules file] [--upstream-proxy host:port [--upstream-ca ca.pem]]` | Run the daemon in the foreground. `--upstream-proxy` sends forwarded requests and tunnels on through another HTTP proxy (tunnels CONNECT to the address fault-proxy checked); `--upstream-ca` trusts that proxy's CA when it decrypts too |
+| `fault-proxy serve [--mode explicit,wireguard] [--port 8899] [--bind 127.0.0.1] [--targets a,b] [--rules file] [--upstream-proxy host:port [--upstream-ca ca.pem]]` | Run the daemon in the foreground. `--upstream-proxy` sends forwarded requests and tunnels on through another HTTP proxy (tunnels CONNECT to the address fault-proxy checked); `--upstream-ca` trusts that proxy's CA when it decrypts too: it is added to the trust store for every forwarded TLS connection, since the upstream sits in front of all of them |
 | `fault-proxy mcp` | MCP server on stdio (starts the daemon if needed) |
 | `fault-proxy status` | Health, ports, sessions, counters |
 | `fault-proxy har [--out run.har]` | The session's flows as HAR 1.2: method, URL, status, timing, outcome and rule; captured (redacted) bodies only; no header values |
@@ -12,7 +12,7 @@ One binary, `fault-proxy`. Every command that talks to a running daemon uses the
 | `fault-proxy disarm [rule-id \| --all] [--session s]` | Disarm |
 | `fault-proxy rules lint <file>` | Validate against the schema, warn about overlaps and unreachable rules |
 | `fault-proxy rules explain <file> <METHOD> <url>` | Which rule would match, and why the others don't |
-| `fault-proxy flows [--session s] [--follow]` | Tail flows (redacted) |
+| `fault-proxy flows [--session s] [--path P] [--method M] [--status N] [--rule R] [--since ID] [--limit N]` | Flows, newest first (redacted); with `--since`, the oldest page after that id, so polling skips nothing. Planned: `--follow` |
 | `fault-proxy summary [--session s] [--json \| --junit file]` | Run summary; JUnit output for CI |
 | `fault-proxy wait --path P [--method M] [--count n] [--timeout-ms 30000]` | Block until traffic matches (counted from the last arm) |
 | `fault-proxy record start\|stop` / `fault-proxy fixture from-flow <id>` | Recording and fixtures |

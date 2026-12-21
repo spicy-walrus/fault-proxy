@@ -85,14 +85,15 @@ fn attach_locked(dir: &Path, serial: &str, port: u16, ca_pem: Option<&str>) -> R
     }
     if let Some(pem) = ca_pem {
         let target = ca_user_store_path(pem)?;
-        // Checked before journaling: a journaled path is removed on restore, which would delete the other CA.
-        adb(serial, &["root"])?;
-        let _ = adb(serial, &["wait-for-device"]);
-        let existing = adb(serial, &["shell", &format!("cat {target} 2>/dev/null || true")])?;
-        if ca_slot_taken(&existing, pem) {
-            bail!("{target} on {serial} already holds a different CA; remove it or attach without --ca");
+        // Checked before journaling: a journaled path is removed on restore. Only a slot confirmed free is
+        // installed into and journaled; one already holding this CA is left as it is (and is not removed later).
+        ensure_root(serial)?;
+        let read = adb(serial, &["shell", &format!("if [ -e {target} ]; then cat {target}; else echo {ABSENT}; fi")])?;
+        match ca_slot(&read, pem) {
+            Slot::Free => entry.ca_file = Some(target),
+            Slot::Ours => {}
+            Slot::Other => bail!("{target} on {serial} already holds a different CA; remove it or attach without --ca"),
         }
-        entry.ca_file = Some(target);
     }
     entries.push(entry.clone());
     save(dir, &entries)?;
@@ -188,9 +189,42 @@ fn ca_user_store_path(pem: &str) -> Result<String> {
 }
 
 /// Whether the device's CA file holds something other than this CA (an empty read means the slot is free).
-fn ca_slot_taken(existing: &str, pem: &str) -> bool {
-    let existing = existing.trim();
-    !existing.is_empty() && existing != cert_only(pem).trim()
+/// `adb root`, then a check that it took effect: some images report success and leave adbd unprivileged.
+fn ensure_root(serial: &str) -> Result<()> {
+    adb(serial, &["root"])?;
+    adb(serial, &["wait-for-device"])?;
+    if !root_effective(&adb(serial, &["shell", "id", "-u"])?) {
+        bail!("{serial}: adb root did not take effect; --ca needs a rootable emulator image (Google APIs, not Google Play)");
+    }
+    Ok(())
+}
+
+/// Whether `id -u` output says the shell runs as root.
+fn root_effective(id_u: &str) -> bool {
+    id_u.trim() == "0"
+}
+
+/// Printed by the slot read when the file does not exist (a failed read is an adb error, never this).
+const ABSENT: &str = "FAULT_PROXY_CA_SLOT_ABSENT";
+
+#[derive(Debug, PartialEq)]
+enum Slot {
+    Free,
+    /// Already holds this CA (line endings and wrapping aside).
+    Ours,
+    /// Holds something else, or something unreadable as this CA: refused.
+    Other,
+}
+
+fn ca_slot(read: &str, pem: &str) -> Slot {
+    let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    if read.trim() == ABSENT {
+        Slot::Free
+    } else if squash(read) == squash(&cert_only(pem)) {
+        Slot::Ours
+    } else {
+        Slot::Other
+    }
 }
 
 /// The certificate block of a PEM that also holds the private key: only the certificate goes to a device.
@@ -227,12 +261,19 @@ mod tests {
     }
 
     #[test]
-    fn a_ca_slot_is_free_when_empty_or_already_this_ca() {
-        let pem = "-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----\n-----BEGIN CERTIFICATE-----\nABC\n-----END CERTIFICATE-----\n";
-        assert!(!ca_slot_taken("", pem));
-        assert!(!ca_slot_taken("  \n", pem));
-        assert!(!ca_slot_taken(&cert_only(pem), pem), "re-installing the same CA is allowed");
-        assert!(ca_slot_taken("-----BEGIN CERTIFICATE-----\nXYZ\n-----END CERTIFICATE-----", pem));
+    fn root_is_effective_only_for_uid_0() {
+        assert!(root_effective("0") && root_effective("0\r\n"));
+        assert!(!root_effective("2000") && !root_effective("") && !root_effective("10"));
+    }
+
+    #[test]
+    fn a_ca_slot_is_free_only_when_confirmed_absent() {
+        let pem = "-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----\n-----BEGIN CERTIFICATE-----\nABCDEF\n-----END CERTIFICATE-----\n";
+        assert_eq!(ca_slot(&format!("{ABSENT}\n"), pem), Slot::Free);
+        assert_eq!(ca_slot(&cert_only(pem), pem), Slot::Ours);
+        assert_eq!(ca_slot("-----BEGIN CERTIFICATE-----\r\nABC\r\nDEF\r\n-----END CERTIFICATE-----", pem), Slot::Ours, "CRLF and wrapping don't matter");
+        assert_eq!(ca_slot("-----BEGIN CERTIFICATE-----\nXYZ\n-----END CERTIFICATE-----", pem), Slot::Other);
+        assert_eq!(ca_slot("", pem), Slot::Other, "an existing empty file is not ours, and not free");
     }
 
     #[test]

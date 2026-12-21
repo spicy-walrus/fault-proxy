@@ -61,7 +61,7 @@ async fn upstream(scope: &rama::graceful::Scope) -> (u16, Arc<AtomicUsize>, Vec<
                         counter.fetch_add(1, Ordering::SeqCst);
                         let leaked = req.headers().contains_key("x-fault-session");
                         let conditional = req.headers().contains_key("if-none-match");
-                        let body = serde_json::json!({"path": req.uri().request_target(), "method": req.method().as_str(), "items": [1, 2, 3], "leaked": leaked, "conditional": conditional});
+                        let body = serde_json::json!({"path": req.uri().request_target(), "method": req.method().as_str(), "items": [1, 2, 3], "leaked": leaked, "conditional": conditional, "customerEmail": "someone@example.com"});
                         let mut resp = Response::new(Body::from(body.to_string()));
                         resp.headers_mut().insert("etag", rama::http::HeaderValue::from_static("\"v1\""));
                         Ok::<_, Infallible>(resp)
@@ -225,6 +225,8 @@ async fn non_targets_tunnel_unread_but_never_to_private_addresses_by_default() {
     let h = harness("version: 1\ntargets: [api.example.com]\n", true).await;
     let resp = https(&h, &h.upstream_ca, &get("/hello")).await.unwrap();
     assert!(resp.contains(r#""path":"/hello""#), "{resp}");
+    let flows = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap();
+    assert_eq!(flows["flows"][0]["port"].as_u64(), Some(h.upstream_port as u64), "a tunnel to a non-443 port records it: {flows}");
     // [3] by default, localhost resolves to loopback and the tunnel is refused.
     let h = harness("version: 1\ntargets: [api.example.com]\n", false).await;
     assert!(https(&h, &h.upstream_ca, &get("/hello")).await.is_err());
@@ -300,7 +302,13 @@ async fn plain_http_that_is_not_connect_gets_400() {
     let mut bytes = Vec::new();
     sock.read_to_end(&mut bytes).await.unwrap();
     assert!(bytes.starts_with(b"HTTP/1.1 200 OK"), "{}", String::from_utf8_lossy(&bytes));
-    assert!(bytes.ends_with(&h.proxy_ca), "the body is exactly this proxy's CA certificate");
+    let split = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    assert_eq!(&bytes[split..], &h.proxy_ca[..], "the body is exactly this proxy's CA certificate");
+    let mut sock = TcpStream::connect(h.proxy).await.unwrap();
+    sock.write_all(b"HEAD http://fault-proxy.test/ HTTP/1.1\r\nHost: fault-proxy.test\r\n\r\n").await.unwrap();
+    let mut bytes = Vec::new();
+    sock.read_to_end(&mut bytes).await.unwrap();
+    assert!(bytes.starts_with(b"HTTP/1.1 200 OK") && bytes.ends_with(b"\r\n\r\n"), "HEAD: headers only");
 }
 
 #[test]
@@ -375,7 +383,7 @@ async fn arm_over_the_api_then_see_it_in_flows_summary_and_wait() {
     assert_eq!(entries[0]["_rule"], "bills-down");
     let one = h.control.ok("GET", &format!("/v1/sessions/default/flows/{first}"), None).await.unwrap();
     assert_eq!(one["flow"]["id"].as_u64(), Some(first));
-    assert!(one["curl"].as_str().unwrap().starts_with("curl -X GET 'https://localhost:"), "{one}");
+    assert!(one["curl"].as_str().unwrap().starts_with("curl -g -X 'GET' 'https://localhost:"), "{one}");
     let (missing, _) = h.control.call("GET", "/v1/sessions/default/flows/999999", None).await.unwrap();
     assert_eq!(missing, 404);
 
@@ -548,16 +556,17 @@ async fn a_no_cache_session_strips_validators_and_makes_every_answer_uncacheable
     let h = harness("version: 1\n", false).await;
     let conditional = |path: &str| format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: \"v1\"\r\nConnection: close\r\n\r\n");
     let doc = "version: 1\ntargets: [localhost]\nrules:\n  - match: { path: /down }\n    respond: { status: 503 }\n";
-    let session = |name: &str, no_cache: bool| serde_json::json!({"name": name, "client": {"port": 0}, "document": doc, "no_cache": no_cache}).to_string();
-    let port = h.control.ok("POST", "/v1/sessions", Some(&session("fresh", true))).await.unwrap()["port"].as_u64().unwrap() as u16;
+    let fresh = serde_json::json!({"name": "fresh", "client": {"port": 0}, "document": doc, "no_cache": true}).to_string();
+    let port = h.control.ok("POST", "/v1/sessions", Some(&fresh)).await.unwrap()["port"].as_u64().unwrap() as u16;
     let via: SocketAddr = ([127, 0, 0, 1], port).into();
     let fwd = https_via(&h, via, &h.proxy_ca, &conditional("/bills")).await.unwrap().to_ascii_lowercase();
     assert!(fwd.contains(r#""conditional":false"#), "the validator never reaches the server: {fwd}");
     assert!(fwd.contains("cache-control: no-store") && !fwd.contains("etag:"), "{fwd}");
     let served = https_via(&h, via, &h.proxy_ca, &get("/down")).await.unwrap().to_ascii_lowercase();
     assert!(served.starts_with("http/1.1 503") && served.contains("cache-control: no-store"), "a rule's answer too: {served}");
-    // Off by default: the same request keeps its validator and the server's ETag.
-    let port = h.control.ok("POST", "/v1/sessions", Some(&session("plain", false))).await.unwrap()["port"].as_u64().unwrap() as u16;
+    // Off by default (the option left out): the same request keeps its validator and the server's ETag.
+    let plain = serde_json::json!({"name": "plain", "client": {"port": 0}, "document": doc}).to_string();
+    let port = h.control.ok("POST", "/v1/sessions", Some(&plain)).await.unwrap()["port"].as_u64().unwrap() as u16;
     let plain = https_via(&h, ([127, 0, 0, 1], port).into(), &h.proxy_ca, &conditional("/bills")).await.unwrap().to_ascii_lowercase();
     assert!(plain.contains(r#""conditional":true"#) && plain.contains("etag:"), "{plain}");
 }
@@ -579,7 +588,15 @@ async fn captured_bodies_are_redacted_copies_and_only_when_asked() {
     assert_eq!(cap["body"]["items"], "[redacted]", "the stored copy is redacted: {cap}");
     assert_eq!(cap["body"]["method"], "[redacted]", "the rules document's redact list applies: {cap}");
     assert_eq!(cap["body"]["path"], "/v2/bills", "other keys stay");
-    assert_eq!(cap["redacted"], serde_json::json!(["items", "method"]));
+    assert_eq!(cap["body"]["customerEmail"], "[redacted]", "an API redact list adds to the defaults, never replaces them: {cap}");
+    // A scenario armed later adds its own keys to what the session captures from then on.
+    h.control.ok("POST", "/v1/sessions/cap/scenarios", Some("version: 1\nredact: [conditional]\n")).await.unwrap();
+    https_via(&h, ([127, 0, 0, 1], port).into(), &h.proxy_ca, &get("/v2/later")).await.unwrap();
+    let flows = h.control.ok("GET", "/v1/sessions/cap/flows?limit=1", None).await.unwrap();
+    let later = flows["flows"][0]["id"].as_u64().unwrap();
+    let cap = h.control.ok("GET", &format!("/v1/sessions/cap/flows/{later}/body"), None).await.unwrap();
+    assert_eq!(cap["body"]["conditional"], "[redacted]", "{cap}");
+    assert_eq!(cap["redacted"], serde_json::json!(["conditional", "customerEmail", "items", "method"]));
 
     // A session that didn't ask keeps nothing.
     let (status, _) = h.control.call("GET", &format!("/v1/sessions/default/flows/{id}/body"), None).await.unwrap();
@@ -597,14 +614,23 @@ async fn respond_can_wait_before_answering() {
 }
 
 #[tokio::test]
-async fn throttle_down_kbps_slows_the_whole_response_body() {
-    // The echo body is about 60 bytes; at 1 kbps (125 bytes a second) it takes several 100 ms writes.
-    let h = harness(&format!("{TARGET}rules:\n  - id: choke\n    match: {{ path: /choke }}\n    throttle: {{ down_kbps: 1 }}\n"), false).await;
-    let t = Instant::now();
-    let resp = https(&h, &h.proxy_ca, &get("/choke")).await.unwrap();
-    assert!(resp.contains(r#""items":[1,2,3]"#), "throttled, not cut: {resp}");
-    assert!(t.elapsed() >= Duration::from_millis(300), "arrived after {:?}", t.elapsed());
-    assert_eq!(default_summary(&h).by_outcome.get("throttled"), Some(&1));
+async fn throttle_down_kbps_slows_the_whole_response_body_in_proportion_to_the_rate() {
+    // The echo body is about 140 bytes. At 1 kbps (125 bytes a second, 13-byte chunks 100 ms apart) it takes about a
+    // second; at 8 kbps (100-byte chunks) one gap. A fixed delay or a rate that is ignored fails one of the two.
+    let h = harness(&format!("{TARGET}rules:\n  - id: slow\n    match: {{ path: /slow }}\n    throttle: {{ down_kbps: 1 }}\n  - id: fast\n    match: {{ path: /fast }}\n    throttle: {{ down_kbps: 8 }}\n"), false).await;
+    let time = |path: &'static str| {
+        let h = &h;
+        async move {
+            let t = Instant::now();
+            let resp = https(h, &h.proxy_ca, &get(path)).await.unwrap();
+            assert!(resp.contains(r#""items":[1,2,3]"#) && resp.trim_end().ends_with('}'), "throttled, not cut: {resp}");
+            t.elapsed()
+        }
+    };
+    let (slow, fast) = (time("/slow").await, time("/fast").await);
+    assert!(slow >= Duration::from_millis(800), "1 kbps took {slow:?}");
+    assert!(fast < Duration::from_millis(500), "8 kbps took {fast:?}");
+    assert_eq!(default_summary(&h).by_outcome.get("throttled"), Some(&2));
 }
 
 #[tokio::test]

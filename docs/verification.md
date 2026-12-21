@@ -68,7 +68,11 @@ file and put the proxy back to the other's port; `restore` on the other removed 
 to `:0`. A CA already in the store from another tool was untouched throughout. With the second instance's
 certificate placed in the first instance's file, `attach --ca` refused ("already holds a different CA") before
 changing anything: no journal entry, proxy still `:0`, the placed certificate intact. With the first instance's
-own certificate already in its file, `attach --ca` was allowed and `detach` removed it. On a USB phone, `--ca` was
+own certificate already in its file, `attach --ca` was allowed and `detach` removed it. **Re-checked after review
+(same day):** attach now confirms `adb root` took effect (`id -u` is 0) and reads the file with an explicit
+"absent" marker, so a failed read is an error rather than an empty slot. A free slot was installed, journaled and
+removed on detach. With this CA already there (saved with CRLF line endings), attach recognised it, journaled no
+CA file and detach left it in place. With another CA there, attach refused before changing anything. On a USB phone, `--ca` was
 refused as before, and a plain `attach` / `detach` set and cleared the proxy and its `adb reverse`.
 
 ## 21 Dec 2026 — chained with Proxyman, both ways (Mac, public host)

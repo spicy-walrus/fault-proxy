@@ -369,12 +369,12 @@ pub fn validate(doc: &Document) -> Vec<String> {
 
 /// Milliseconds to move `len` bytes at `kbps` kilobits a second (1 kbps = 1 bit per millisecond).
 pub fn transfer_ms(len: usize, kbps: u64) -> u64 {
-    (len as u64 * 8).div_ceil(kbps.max(1))
+    (len as u64).saturating_mul(8).div_ceil(kbps.max(1))
 }
 
 /// `kbps` kilobits a second as bytes a second.
 pub fn kbps_to_bytes_per_sec(kbps: u64) -> u64 {
-    kbps * 1000 / 8
+    kbps.saturating_mul(1000) / 8
 }
 
 fn check_match(m: &Match) -> Vec<String> {

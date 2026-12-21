@@ -19,7 +19,7 @@ examine_globs = [
 # test a fake. They were proved on real emulators and phones; their pure parts (previous_setting, attach's
 # refusals, ca_expiry, wireguard_endpoints, android_proxy) are mutated.
 exclude_re = [
-  "src/device.rs:\\d+:\\d+: .*\\b(adb|flush|undo|restore|ca_user_store_path|install_ca)\\b",
+  "src/device.rs:\\d+:\\d+: .*\\b(adb|flush|undo|restore|ca_user_store_path|install_ca|ensure_root)\\b",
   "src/upstream.rs:\\d+:\\d+: .*\\bdial\\b",
   "src/doctor.rs:\\d+:\\d+: .*\\b(run|android|firewall|lan_ip|run_cmd)\\b",
   "src/client.rs:\\d+:\\d+: replace config_dir ",

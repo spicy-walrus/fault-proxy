@@ -132,5 +132,6 @@ Expectation results report counts and pass/fail only. Values never appear in res
 ## Identity and evidence
 
 Each rule may have an `id` (generated if absent). Every flow records the rule `id` that handled it and the
-outcome: `served`, `forwarded`, `rewritten`, `rewrite-skipped`, `failed:<kind>`, `blocked`, `passed`,
-`tunnelled`. The run summary aggregates these per rule and per session.
+outcome: `served`, `forwarded` (also for `pass`), `rewritten`, `rewrite-skipped`, `rewrite-failed`, `throttled`,
+`failed:<kind>`, `blocked`, `tunnelled`, `refused`, `upstream-error`. Flows keep the path, never the query. The
+run summary aggregates these per rule and per session.

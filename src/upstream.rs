@@ -24,11 +24,14 @@ pub fn reply_status(head: &[u8]) -> Option<u16> {
     let (head, _) = text.split_once("\r\n\r\n")?;
     let line = head.lines().next()?;
     let mut parts = line.split(' ');
-    let version = parts.next()?;
-    if !version.starts_with("HTTP/1.") {
+    if !matches!(parts.next()?, "HTTP/1.0" | "HTTP/1.1") {
         return None;
     }
-    parts.next()?.parse().ok()
+    let code = parts.next()?;
+    if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    code.parse().ok()
 }
 
 /// A TCP stream to `target`: direct, or through `upstream` with CONNECT when one is set.
@@ -38,18 +41,18 @@ pub async fn dial(upstream: Option<&str>, target: SocketAddr) -> Result<TcpStrea
     };
     let mut s = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(proxy)).await??;
     s.write_all(connect_request(&target.to_string()).as_bytes()).await?;
+    // One byte at a time, so nothing after the head (the tunnel's first bytes) is read off the stream.
     let mut head = Vec::new();
-    let mut buf = [0u8; 1024];
-    // Byte budget, not a loop counter: a reply that never ends its head is refused.
-    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-        if head.len() > MAX_REPLY {
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() >= MAX_REPLY {
             bail!("upstream proxy {proxy}: CONNECT reply head too long");
         }
-        let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await??;
+        let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut byte)).await??;
         if n == 0 {
             bail!("upstream proxy {proxy} closed the connection during CONNECT");
         }
-        head.extend_from_slice(&buf[..n]);
+        head.push(byte[0]);
     }
     match reply_status(&head) {
         Some(200) => Ok(s),
@@ -76,6 +79,10 @@ mod tests {
         assert_eq!(reply_status(b"SSH-2.0\r\n\r\n"), None);
         assert_eq!(reply_status(b"HTTP/1.1 abc\r\n\r\n"), None);
         assert_eq!(reply_status(b"HTTP/1.1\r\n\r\n"), None);
+        assert_eq!(reply_status(b"HTTP/1.x 200 OK\r\n\r\n"), None, "only 1.0 and 1.1");
+        assert_eq!(reply_status(b"HTTP/1.1 20 OK\r\n\r\n"), None, "three digits");
+        assert_eq!(reply_status(b"HTTP/1.1 +20 OK\r\n\r\n"), None);
+        assert_eq!(reply_status(b"HTTP/1.1 2000 OK\r\n\r\n"), None);
         assert_eq!(reply_status(&[0xff, 0xfe, b'\r', b'\n', b'\r', b'\n']), None);
     }
 }

@@ -15,7 +15,9 @@ builds that pin certificates or ignore user CAs are out of scope (see the spec's
   `bstack:options.customCertificates`; route the device with one BrowserStack Local per lane
   (`--force-local --force-proxy --local-proxy-host 127.0.0.1 --local-proxy-port <session port>`).
 
-Each fault-proxy home has its own CA with its own name, so CAs from two installs never replace each other.
+Each fault-proxy home has its own CA with a random name suffix, so two installs' CAs land in different
+Android files (a clash is a one-in-billions chance, and `device attach --ca` refuses a file that already holds a
+different CA either way).
 
 ## Android
 
@@ -60,5 +62,9 @@ fault-proxy does not defeat pinning. A debug build that pins should leave the ho
 ## Caching
 
 An app that revalidates with `If-None-Match` or keeps responses can skip a request the rules are waiting for.
-Create the session with `--no-cache` (API `no_cache: true`): requests to its targets lose their validators,
-and every response, forwarded or served by a rule, comes back `no-store`.
+Create the session with its targets and `--no-cache` (API `no_cache: true`), e.g.
+`fault-proxy session new S --port 0 --rules faults.yaml --no-cache`, and route the app to that port. Reads (GET
+and HEAD) to its targets lose their validators; writes keep theirs, since a precondition such as
+`If-None-Match: *` on a PUT must still hold. Every response, forwarded or served by a rule, comes back
+`no-store`. A response the app cached before the session started is not touched, so start the app with an
+empty cache (clear its data, or a fresh install).

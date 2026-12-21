@@ -113,12 +113,13 @@ impl Flow {
     /// A cURL command that repeats this request's method and URL. Headers and bodies are not kept (safety
     /// model §5), so add any the API needs; None for a connection-only flow.
     pub fn curl(&self) -> Option<String> {
-        let method = self.method.as_deref()?;
-        let url = self.url()?.replace('\'', "'\\''");
-        Some(format!("curl -X {method} '{url}'"))
+        let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+        // -g: brackets and braces in a path are literal, not curl ranges.
+        Some(format!("curl -g -X {} {}", quote(self.method.as_deref()?), quote(&self.url()?)))
     }
 
-    /// The request's URL (HTTPS, with the port when it isn't 443); None for a connection-only flow.
+    /// The request's URL (HTTPS, with the port when it isn't 443), without the query string, which flows never
+    /// keep; None for a connection-only flow.
     pub fn url(&self) -> Option<String> {
         let path = self.path.as_deref()?;
         Some(match self.port {
@@ -139,9 +140,26 @@ pub struct FlowFilter {
     pub status: Option<u16>,
     pub rule: Option<String>,
     pub since: Option<u64>,
+    /// Most flows returned (default 100, at most 1000).
+    pub limit: Option<usize>,
 }
 
 impl FlowFilter {
+    /// The matching flows from `log` (oldest first), newest first. With `since`, the page is the OLDEST `limit`
+    /// matches after it, so a caller that polls with the newest id it saw never skips a flow.
+    pub fn pick(&self, log: Vec<Flow>) -> Vec<Flow> {
+        let limit = self.limit.unwrap_or(100).min(1000);
+        let matched = log.into_iter().filter(|f| self.matches(f));
+        let mut page: Vec<Flow> = if self.since.is_some() {
+            matched.take(limit).collect()
+        } else {
+            let all: Vec<Flow> = matched.collect();
+            all[all.len().saturating_sub(limit)..].to_vec()
+        };
+        page.reverse();
+        page
+    }
+
     /// From a query string (`host`, `outcome`, `path`, `method`, `status`, `rule`, `since`; values
     /// percent-decoded). `path` takes the rules' path syntax: `{name}` for one segment, `**` for the rest.
     pub fn from_query(query: &str) -> Result<Self, String> {
@@ -156,6 +174,7 @@ impl FlowFilter {
                 "status" => f.status = Some(value.parse().map_err(|_| format!("status must be a number, got {value}"))?),
                 "rule" => f.rule = Some(value),
                 "since" => f.since = Some(value.parse().map_err(|_| format!("since must be a flow id, got {value}"))?),
+                "limit" => f.limit = Some(value.parse().map_err(|_| format!("limit must be a number, got {value}"))?),
                 _ => {}
             }
         }
@@ -181,6 +200,9 @@ fn percent_decode(s: &str) -> Result<String, String> {
     while let Some((&b, tail)) = rest.split_first() {
         if b == b'%' {
             let (hex, after) = tail.split_at_checked(2).ok_or_else(bad)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return Err(bad());
+            }
             let hex = std::str::from_utf8(hex).map_err(|_| bad())?;
             out.push(u8::from_str_radix(hex, 16).map_err(|_| bad())?);
             rest = after;
@@ -217,9 +239,9 @@ mod tests {
 
     #[test]
     fn curl_repeats_method_and_url_quoted_and_skips_connection_only_flows() {
-        assert_eq!(sample().curl().unwrap(), "curl -X POST 'https://api.example.com/v1/bills/42'");
-        let quoted = Flow { path: Some("/a'b".into()), ..sample() };
-        assert_eq!(quoted.curl().unwrap(), r"curl -X POST 'https://api.example.com/a'\''b'");
+        assert_eq!(sample().curl().unwrap(), "curl -g -X 'POST' 'https://api.example.com/v1/bills/42'");
+        let quoted = Flow { path: Some("/a'b".into()), method: Some("X'Y".into()), ..sample() };
+        assert_eq!(quoted.curl().unwrap(), r"curl -g -X 'X'\''Y' 'https://api.example.com/a'\''b'");
         assert_eq!(Flow { method: None, ..sample() }.curl(), None);
         assert_eq!(Flow { path: None, ..sample() }.curl(), None);
         assert_eq!(Flow { port: Some(8443), ..sample() }.url().unwrap(), "https://api.example.com:8443/v1/bills/42");
@@ -263,11 +285,26 @@ mod tests {
     }
 
     #[test]
+    fn a_page_after_since_is_the_oldest_matches_so_polling_skips_nothing() {
+        let log: Vec<Flow> = (1..=70).map(|id| Flow { id, ..sample() }).collect();
+        let ids = |q: &str| FlowFilter::from_query(q).unwrap().pick(log.clone()).iter().map(|f| f.id).collect::<Vec<_>>();
+        assert_eq!(ids("limit=3"), [70, 69, 68], "no since: the newest, newest first");
+        assert_eq!(ids("since=10&limit=3"), [13, 12, 11], "since: the oldest after it, still newest first");
+        assert_eq!(ids("since=68&limit=50"), [70, 69]);
+        assert_eq!(ids("since=70"), Vec::<u64>::new());
+        assert_eq!(ids("").len(), 70, "default limit 100");
+        assert_eq!(ids("limit=5000").len(), 70, "capped, never an error for a large limit");
+        let long: Vec<Flow> = (1..=1500).map(|id| Flow { id, ..sample() }).collect();
+        assert_eq!(FlowFilter::from_query("limit=5000").unwrap().pick(long).len(), 1000, "at most 1000");
+    }
+
+    #[test]
     fn filter_values_are_percent_decoded_and_checked() {
         assert_eq!(percent_decode("a%20b%2Fc+d").unwrap(), "a b/c+d");
-        for bad in ["status=abc", "since=-1", "path=%zz", "path=%2", "path=no-slash", "host=%FF"] {
+        for bad in ["status=abc", "since=-1", "path=%zz", "path=%2", "path=%+1", "path=no-slash", "host=%FF", "limit=abc", "limit=-1"] {
             assert!(FlowFilter::from_query(bad).is_err(), "{bad} should be refused");
         }
-        assert!(FlowFilter::from_query("limit=5&unknown=x").unwrap().host.is_none(), "unknown keys are ignored");
+        assert!(FlowFilter::from_query("unknown=x").unwrap().host.is_none(), "unknown keys are ignored");
+        assert_eq!(FlowFilter::from_query("limit=%31").unwrap().limit, Some(1), "limit is decoded like the rest");
     }
 }

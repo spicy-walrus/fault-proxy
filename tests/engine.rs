@@ -259,6 +259,8 @@ fn mutation_survivors_validation_and_counts() {
     assert_eq!(fault_proxy::rules::transfer_ms(0, 64), 0);
     assert_eq!(fault_proxy::rules::transfer_ms(10, 0), 80, "0 kbps is treated as 1, never a divide by zero");
     assert_eq!(fault_proxy::rules::kbps_to_bytes_per_sec(256), 32_000);
+    assert_eq!(fault_proxy::rules::kbps_to_bytes_per_sec(u64::MAX), u64::MAX / 8, "saturates, never overflows");
+    assert_eq!(fault_proxy::rules::transfer_ms(usize::MAX, 1), u64::MAX, "saturates, never overflows");
 
     assert!(Count::Range { min: Some(1), max: None }.accepts(1));
     assert!(!Count::Range { min: Some(1), max: None }.accepts(0));

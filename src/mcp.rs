@@ -18,6 +18,17 @@ pub struct FaultProxyMcp {
     session: Arc<Mutex<String>>,
 }
 
+/// Write `text` to a file that must not exist yet: evidence from an earlier run is never overwritten.
+fn write_new(path: &str, text: &str) -> Result<(), McpError> {
+    use std::io::Write as _;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| McpError::invalid_params(format!("{path}: {e} (choose a new file name)"), None))?;
+    f.write_all(format!("{text}\n").as_bytes()).map_err(|e| McpError::internal_error(format!("write {path}: {e}"), None))
+}
+
 #[derive(Deserialize, JsonSchema)]
 pub struct FlowId {
     /// A flow id from flows_list.
@@ -28,13 +39,13 @@ pub struct FlowId {
 pub struct SessionEnd {
     /// Session name: letters, digits, - and _.
     pub name: String,
-    /// Save the session's flows to this local HAR file first (ending clears them).
+    /// Save the session's flows to this new local HAR file first (ending clears them; an existing file is refused).
     pub har_path: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct HarExport {
-    /// Local file to write the HAR to, e.g. /tmp/run.har (overwritten if it exists).
+    /// A new local file to write the HAR to, e.g. /tmp/run.har (an existing file is refused, never overwritten).
     pub path: String,
 }
 
@@ -281,7 +292,7 @@ impl FaultProxyMcp {
         if let Some(path) = &p.har_path {
             let har = self.client.ok("GET", &format!("/v1/sessions/{name}/har"), None).await.map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
             let text = serde_json::to_string_pretty(&har).map_err(|e| McpError::internal_error(e.to_string(), None))?;
-            std::fs::write(path, text + "\n").map_err(|e| McpError::invalid_params(format!("write {path}: {e}"), None))?;
+            write_new(path, &text)?;
         }
         let result = self.api("DELETE", &format!("/v1/sessions/{name}"), None).await?;
         if let Ok(mut s) = self.session.lock()
@@ -308,7 +319,7 @@ impl FaultProxyMcp {
     async fn har_export(&self, Parameters(p): Parameters<HarExport>) -> Result<CallToolResult, McpError> {
         let har = self.client.ok("GET", &format!("{}/har", self.s()), None).await.map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
         let text = serde_json::to_string_pretty(&har).map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        std::fs::write(&p.path, text + "\n").map_err(|e| McpError::invalid_params(format!("write {}: {e}", p.path), None))?;
+        write_new(&p.path, &text)?;
         Ok(CallToolResult::structured(json!({"path": p.path, "entries": har["log"]["entries"].as_array().map_or(0, Vec::len)})))
     }
 
@@ -502,5 +513,22 @@ impl ServerHandler for FaultProxyMcp {
              With several devices, `session_create` one session per device (by WireGuard peer or source IP) so faults \
              and counts stay apart; tools act on this connection's current session (`session_list`).",
         )
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evidence_files_are_new_or_refused() {
+        let path = std::env::temp_dir().join(format!("fp-mcp-har-{}.har", std::process::id()));
+        let p = path.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&path);
+        write_new(&p, "first").unwrap();
+        assert!(write_new(&p, "second").is_err(), "an existing file is refused");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\n", "and left as it was");
+        std::fs::remove_file(&path).unwrap();
     }
 }

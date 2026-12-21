@@ -92,11 +92,11 @@ All take `match` (at least `path` or `path_regex`) and optional `limits`.
 
 | Tool | Hints | Purpose |
 |---|---|---|
-| `flows_list` | read-only | Filter by host, path, method, status, outcome, rule, since; paged |
-| `flow_get` | read-only | One flow; headers redacted; body only with `include_body` and capture on |
+| `flows_list` | read-only | Filter by host, path, method, status, outcome, rule, since; with `since`, the oldest page after it |
+| `flow_get` | read-only | One flow and a cURL command for its method and URL (no headers, body or query are kept). Planned: `include_body` |
 | `traffic_summary` | read-only | Top endpoints, status mix, errors, slowest calls, for a time window |
 | `endpoints_discover` | read-only | Distinct `method + path template` seen (ids collapsed to `{id}`), with counts, statuses and a structure-only body shape — the starting point for writing rules |
-| `har_export` | read-only | Write a redacted HAR to a local file; returns the path |
+| `har_export` | writes a new file | Write a redacted HAR to a new local file (an existing one is refused); returns the path and entry count |
 
 ### Synchronising and asserting
 

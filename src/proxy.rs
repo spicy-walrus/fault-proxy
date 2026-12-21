@@ -142,7 +142,7 @@ async fn handle_connection(mut sock: TcpStream, client: Client, shared: Arc<Shar
     }
     let Some((host, port, used)) = parse_connect(&head) else {
         if crate::ca_page::wants_ca(&head) {
-            sock.write_all(&crate::ca_page::response(shared.ca.cert_der())).await?;
+            sock.write_all(&crate::ca_page::response(shared.ca.cert_der(), crate::ca_page::is_head(&head))).await?;
             return Ok(());
         }
         sock.write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\ncontent-length: 39\r\nconnection: close\r\n\r\nfault-proxy accepts only CONNECT here\r\n").await?;
@@ -183,7 +183,7 @@ async fn tunnel(mut sock: TcpStream, leftover: Vec<u8>, host: &str, port: u16, s
     // Resolve once and connect to a checked address, so a rebinding DNS answer can't sneak a private target in.
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await.map(Iterator::collect).unwrap_or_default();
     let allowed: Vec<SocketAddr> = addrs.into_iter().filter(|a| shared.config.allow_private_tunnels || is_public(a.ip())).collect();
-    let flow = |outcome: &str| NewFlow { host: host.to_string(), outcome: outcome.into(), ..Default::default() };
+    let flow = |outcome: &str| NewFlow { host: host.to_string(), port: (port != 443).then_some(port), outcome: outcome.into(), ..Default::default() };
     if allowed.is_empty() {
         shared.record(&session, flow("refused"), started);
         return Ok(()); // dropping the socket closes the tunnel
@@ -280,7 +280,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         }
     };
     if no_cache {
-        crate::nocache::request(&mut parts.headers);
+        crate::nocache::request(&method, &mut parts.headers);
     }
     let flow = |status: Option<u16>, outcome: &str, rule: Option<&str>| NewFlow {
         host: host.clone(),
@@ -357,19 +357,22 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 // Latency first, then the upload at up_kbps; the response body comes down at down_kbps.
                 // Packet loss needs packets: validate() refuses loss_pct.
                 let upload_ms = t.up_kbps.map_or(0, |kbps| crate::rules::transfer_ms(bytes.len(), kbps));
-                tokio::time::sleep(Duration::from_millis(t.latency_ms + upload_ms)).await;
+                tokio::time::sleep(Duration::from_millis(t.latency_ms.saturating_add(upload_ms))).await;
                 let resp = match forward(upstream_req()?, &shared).await {
                     Ok(r) => r,
                     Err(e) => return upstream_error(e, Some(&rule_id)),
                 };
+                // shortcut: the body is buffered before pacing, so a never-ending stream (SSE) never arrives;
+                // pace frames as they come if a streaming endpoint needs throttling.
+                let bodyless = method == "HEAD" || matches!(resp.status().as_u16(), 100..=199 | 204 | 304);
                 let resp = match t.down_kbps {
-                    Some(kbps) => {
+                    Some(kbps) if !bodyless => {
                         let (mut parts, body) = resp.into_parts();
                         let bytes = body.collect().await.map_err(|e| anyhow!("read upstream body: {e}"))?.to_bytes();
                         parts.headers.insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
                         Response::from_parts(parts, paced(&bytes, crate::rules::kbps_to_bytes_per_sec(kbps)))
                     }
-                    None => resp,
+                    _ => resp,
                 };
                 shared.record(&session, flow(Some(resp.status().as_u16()), "throttled", Some(&rule_id)), started);
                 Ok(resp)
@@ -572,14 +575,17 @@ async fn fail(f: &Fail, real: Option<Response>) -> Result<Response, BoxError> {
     }
 }
 
-/// `bytes` as a body that arrives at about `bytes_per_sec`, in ten writes a second.
+/// `bytes` as a body that arrives at about `bytes_per_sec`: a tenth of a second's worth at once, then 100 ms
+/// between chunks, so a body smaller than one chunk is not delayed at all.
 fn paced(bytes: &Bytes, bytes_per_sec: u64) -> Body {
     let chunk = (bytes_per_sec.max(1) as usize).div_ceil(10).max(1);
     let chunks: Vec<Bytes> = bytes.chunks(chunk).map(Bytes::copy_from_slice).collect();
-    Body::from_stream(stream::unfold(chunks.into_iter(), |mut it| async move {
+    Body::from_stream(stream::unfold((chunks.into_iter(), true), |(mut it, first)| async move {
         let next = it.next()?;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        Some((Ok::<Bytes, BoxError>(next), it))
+        if !first {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Some((Ok::<Bytes, BoxError>(next), (it, false)))
     }))
 }
 

@@ -3,8 +3,12 @@
 
 use rama::http::{HeaderMap, HeaderValue, header};
 
-/// Drop the validators that make a server answer `304 Not Modified`, and ask every cache on the way not to answer.
-pub fn request(h: &mut HeaderMap) {
+/// For a read (GET or HEAD): drop the validators that make a server answer `304 Not Modified`, and ask every
+/// cache on the way not to answer. Writes keep theirs: on a PUT, `If-None-Match: *` is a precondition.
+pub fn request(method: &str, h: &mut HeaderMap) {
+    if method != "GET" && method != "HEAD" {
+        return;
+    }
     h.remove(header::IF_NONE_MATCH);
     h.remove(header::IF_MODIFIED_SINCE);
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
@@ -31,7 +35,16 @@ mod tests {
     #[test]
     fn requests_lose_their_validators_and_ask_for_a_fresh_answer() {
         let mut h = map(&[(header::IF_NONE_MATCH, "\"abc\""), (header::IF_MODIFIED_SINCE, "Sun, 21 Dec 2026 00:00:00 GMT"), (header::CACHE_CONTROL, "max-age=60"), (header::ACCEPT, "application/json")]);
-        request(&mut h);
+        let untouched = h.clone();
+        for write in ["PUT", "POST", "DELETE", "PATCH"] {
+            let mut w = untouched.clone();
+            request(write, &mut w);
+            assert_eq!(w, untouched, "{write} keeps its preconditions");
+        }
+        let mut head = untouched.clone();
+        request("HEAD", &mut head);
+        assert!(!head.contains_key(header::IF_NONE_MATCH), "HEAD is a read too");
+        request("GET", &mut h);
         assert!(!h.contains_key(header::IF_NONE_MATCH) && !h.contains_key(header::IF_MODIFIED_SINCE));
         assert_eq!(h[header::CACHE_CONTROL], "no-cache");
         assert_eq!(h[header::PRAGMA], "no-cache");

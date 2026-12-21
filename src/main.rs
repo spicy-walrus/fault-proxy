@@ -121,6 +121,9 @@ enum Command {
     Har {
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Share-safe: id-like path segments as {id}, no bodies.
+        #[arg(long)]
+        share: bool,
     },
     /// Counts per outcome and rule, rule hits, expectation results.
     Summary,
@@ -185,9 +188,12 @@ enum SessionAction {
     /// End a session and print its final summary. Exits 1 if any expectation failed.
     End {
         name: String,
-        /// Save the session's flows as a HAR file first (ending clears them).
+        /// Save the session's flows as a HAR file, from the same step that ends it.
         #[arg(long)]
         har: Option<PathBuf>,
+        /// Make that HAR share-safe: id-like path segments as {id}, no bodies.
+        #[arg(long, requires = "har")]
+        share: bool,
     },
 }
 
@@ -404,27 +410,38 @@ async fn main() -> Result<()> {
                     print(&c.ok("POST", "/v1/sessions", Some(&body.to_string())).await?);
                 }
                 SessionAction::List => print(&c.ok("GET", "/v1/sessions", None).await?),
-                SessionAction::End { name, har } => {
-                    // The HAR comes back with the end itself, so it holds exactly the flows the summary counts. The
-                    // file is opened first: a bad path fails while the session still exists, not after it is gone.
-                    let file = har.as_ref().map(|p| client::evidence_file(p, true).with_context(|| format!("open {} (the session was not ended)", p.display()))).transpose()?;
-                    let query = if file.is_some() { "?har=1" } else { "" };
+                SessionAction::End { name, har, share } => {
+                    // The HAR comes back with the end itself, from the same flows as the summary. It is staged first
+                    // (a bad path fails while the session still exists) and only a complete file replaces one at the path.
+                    let staged = har.as_ref().map(|p| client::Staged::stage(p, true).with_context(|| format!("{} (the session was not ended)", p.display()))).transpose()?;
+                    let query = match (staged.is_some(), share) {
+                        (false, _) => "",
+                        (true, false) => "?har=1",
+                        (true, true) => "?har=1&share=1",
+                    };
                     let mut v = c.ok("DELETE", &format!("/v1/sessions/{name}{query}"), None).await?;
-                    match (har, file, v.as_object_mut().and_then(|o| o.remove("har"))) {
-                        (Some(path), Some(mut f), Some(doc)) => {
-                            use std::io::Write as _;
-                            let text = serde_json::to_string_pretty(&doc)? + "\n";
-                            match f.write_all(text.as_bytes()) {
-                                Ok(()) => eprintln!("{} entries -> {}", doc["log"]["entries"].as_array().map_or(0, Vec::len), path.display()),
-                                // Still print the summary below and keep the exit code: only the file is lost.
-                                Err(e) => eprintln!("could not write {}: {e}", path.display()),
-                            }
-                        }
-                        (Some(path), _, None) => eprintln!("the daemon returned no HAR (is it older than this CLI?); {} was left empty", path.display()),
-                        _ => {}
+                    let doc = v.as_object_mut().and_then(|o| o.remove("har"));
+                    if !client::is_end_summary(&v) {
+                        anyhow::bail!("the daemon's reply is not a session summary, so the outcome is unknown (the session may have ended): {v}");
                     }
                     print(&v);
-                    if v["expectations"].as_array().is_some_and(|e| e.iter().any(|x| x["passed"] == false)) {
+                    let mut failed = v["expectations"].as_array().is_some_and(|e| e.iter().any(|x| x["passed"] == false));
+                    if let (Some(path), Some(staged)) = (har, staged) {
+                        match doc.filter(client::is_har) {
+                            Some(doc) => match staged.publish(&(serde_json::to_string_pretty(&doc)? + "\n")) {
+                                Ok(()) => eprintln!("{} entries -> {}", doc["log"]["entries"].as_array().map_or(0, Vec::len), path.display()),
+                                Err(e) => {
+                                    eprintln!("could not write {}: {e}", path.display());
+                                    failed = true;
+                                }
+                            },
+                            None => {
+                                eprintln!("the daemon returned no HAR (is it older than this CLI?); {} was not written", path.display());
+                                failed = true;
+                            }
+                        }
+                    }
+                    if failed {
                         std::process::exit(1);
                     }
                 }
@@ -516,17 +533,18 @@ async fn main() -> Result<()> {
                         (false, _) => print(&v["flow"]),
                     }
                 }
-                Command::Har { out } => {
-                    let har = c.ok("GET", &format!("{session}/har"), None).await?;
-                    match out {
-                        Some(path) => {
-                            use std::io::Write as _;
-                            client::evidence_file(&path, true)
-                                .and_then(|mut f| f.write_all((serde_json::to_string_pretty(&har)? + "\n").as_bytes()))
-                                .with_context(|| format!("write {}", path.display()))?;
+                Command::Har { out, share } => {
+                    let staged = out.as_ref().map(|p| client::Staged::stage(p, true).with_context(|| format!("{}", p.display()))).transpose()?;
+                    let har = c.ok("GET", &format!("{session}/har{}", if share { "?share=1" } else { "" }), None).await?;
+                    if !client::is_har(&har) {
+                        anyhow::bail!("the daemon's reply is not a HAR: {har}");
+                    }
+                    match (out, staged) {
+                        (Some(path), Some(staged)) => {
+                            staged.publish(&(serde_json::to_string_pretty(&har)? + "\n")).with_context(|| format!("write {}", path.display()))?;
                             println!("{} entries -> {}", har["log"]["entries"].as_array().map_or(0, Vec::len), path.display());
                         }
-                        None => print(&har),
+                        _ => print(&har),
                     }
                 }
                 Command::Summary => print(&c.ok("GET", &format!("{session}/summary"), None).await?),

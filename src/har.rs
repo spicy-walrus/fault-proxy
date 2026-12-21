@@ -12,8 +12,9 @@ use crate::flows::Flow;
 
 /// A HAR document for `flows` (oldest first), whose `at_ms` count from `started_unix_ms`. Captured bodies get the
 /// session's current `redact` keys applied again on the way out.
-pub fn build(flows: &[Flow], started_unix_ms: u64, captures: &Captures, redact: &[String]) -> Value {
-    let entries: Vec<Value> = flows.iter().filter_map(|f| entry(f, started_unix_ms, captures, redact)).collect();
+/// With `share`, the HAR is meant to leave the machine: id-like path segments become `{id}` and no bodies are kept.
+pub fn build(flows: &[Flow], started_unix_ms: u64, captures: &Captures, redact: &[String], share: bool) -> Value {
+    let entries: Vec<Value> = flows.iter().filter_map(|f| entry(f, started_unix_ms, captures, redact, share)).collect();
     json!({
         "log": {
             "version": "1.2",
@@ -24,9 +25,16 @@ pub fn build(flows: &[Flow], started_unix_ms: u64, captures: &Captures, redact: 
     })
 }
 
-fn entry(f: &Flow, started_unix_ms: u64, captures: &Captures, redact: &[String]) -> Option<Value> {
+fn entry(f: &Flow, started_unix_ms: u64, captures: &Captures, redact: &[String], share: bool) -> Option<Value> {
     let method = f.method.as_deref()?;
-    let content = match captures.get(f.id) {
+    let shared_flow;
+    let f = if share {
+        shared_flow = Flow { path: f.path.as_deref().map(share_path), ..f.clone() };
+        &shared_flow
+    } else {
+        f
+    };
+    let content = match captures.get(f.id).filter(|_| !share) {
         Some(c) => {
             let text = c.redacted_again(redact).body.to_string();
             json!({"size": text.len(), "mimeType": "application/json", "text": text})
@@ -58,6 +66,19 @@ fn entry(f: &Flow, started_unix_ms: u64, captures: &Captures, redact: &[String])
         "_outcome": f.outcome,
         "_rule": f.rule,
     }))
+}
+
+/// A path with segments that look like identifiers replaced by `{id}`: all digits, a UUID, or a long run of
+/// hex or letters-and-digits (16 characters or more). Words such as `bills` or `v2` stay.
+pub fn share_path(path: &str) -> String {
+    let id_like = |seg: &str| {
+        let alnum = seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        !seg.is_empty()
+            && (seg.chars().all(|c| c.is_ascii_digit())
+                || (seg.len() == 36 && seg.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
+                || (seg.len() >= 16 && alnum && seg.chars().any(|c| c.is_ascii_digit())))
+    };
+    path.split('/').map(|seg| if id_like(seg) { "{id}" } else { seg }).collect::<Vec<_>>().join("/")
 }
 
 /// `YYYY-MM-DDTHH:MM:SS.mmmZ` (HAR's ISO 8601) for milliseconds since the Unix epoch.
@@ -100,7 +121,7 @@ mod tests {
     #[test]
     fn entries_carry_url_status_timing_and_outcome_and_skip_connection_only_flows() {
         let tunnelled = Flow { method: None, path: None, status: None, outcome: "tunnelled".into(), ..flow(2) };
-        let har = build(&[flow(1), tunnelled], 1_766_275_200_000, &Captures::default(), &[]);
+        let har = build(&[flow(1), tunnelled], 1_766_275_200_000, &Captures::default(), &[], false);
         let entries = har["log"]["entries"].as_array().unwrap();
         assert_eq!(har["log"]["version"], "1.2");
         assert_eq!(entries.len(), 1, "the tunnelled flow has no request line");
@@ -112,7 +133,7 @@ mod tests {
         assert_eq!((e["_outcome"].as_str(), e["_rule"].as_str(), e["_flowId"].as_u64()), (Some("served"), Some("bills-down"), Some(1)));
         assert_eq!(e["response"]["content"], json!({"size": -1, "mimeType": ""}), "no body without a capture");
         let no_status = Flow { status: None, ..flow(3) };
-        assert_eq!(build(&[no_status], 0, &Captures::default(), &[])["log"]["entries"][0]["response"]["status"], 0);
+        assert_eq!(build(&[no_status], 0, &Captures::default(), &[], false)["log"]["entries"][0]["response"]["status"], 0);
     }
 
     #[test]
@@ -120,7 +141,7 @@ mod tests {
         let mut captures = Captures::default();
         let body = json!({"amount": 12, "email": "[redacted]"});
         captures.push(Captured { flow: 1, host: "h".into(), method: "GET".into(), path: "/".into(), status: 200, body: body.clone(), redacted: vec!["email".into()] });
-        let content = &build(&[flow(1)], 0, &captures, &[])["log"]["entries"][0]["response"]["content"];
+        let content = &build(&[flow(1)], 0, &captures, &[], false)["log"]["entries"][0]["response"]["content"];
         assert_eq!(content["mimeType"], "application/json");
         assert_eq!(content["text"], body.to_string());
         assert_eq!(content["size"].as_u64(), Some(body.to_string().len() as u64));
@@ -130,10 +151,28 @@ mod tests {
     fn a_key_added_after_capture_is_still_masked_on_export() {
         let mut captures = Captures::default();
         captures.push(Captured { flow: 1, host: "h".into(), method: "GET".into(), path: "/".into(), status: 200, body: json!({"customerRef": "C-123", "ok": true}), redacted: vec![] });
-        let text = |keys: &[String]| build(&[flow(1)], 0, &captures, keys)["log"]["entries"][0]["response"]["content"]["text"].as_str().unwrap().to_string();
+        let text = |keys: &[String]| build(&[flow(1)], 0, &captures, keys, false)["log"]["entries"][0]["response"]["content"]["text"].as_str().unwrap().to_string();
         assert!(text(&[]).contains("C-123"), "nothing asked: the stored body as it is");
         let masked = text(&["CustomerRef".to_string()]);
         assert!(!masked.contains("C-123") && masked.contains("[redacted]") && masked.contains("\"ok\":true"), "{masked}");
+    }
+
+    #[test]
+    fn a_shared_har_has_id_like_segments_templated_and_no_bodies() {
+        assert_eq!(share_path("/v2/accounts/1234567/bills"), "/v2/accounts/{id}/bills");
+        assert_eq!(share_path("/v2/cards/3f2a1b4c-9d8e-4f7a-8b6c-1a2b3c4d5e6f"), "/v2/cards/{id}");
+        assert_eq!(share_path("/v1/tokens/AbC123dEf456GhI789"), "/v1/tokens/{id}");
+        assert_eq!(share_path("/v2/private/usage/electricity/basic/usageDetailsV2"), "/v2/private/usage/electricity/basic/usageDetailsV2", "words stay");
+        assert_eq!(share_path("/"), "/");
+        let mut captures = Captures::default();
+        captures.push(Captured { flow: 1, host: "h".into(), method: "GET".into(), path: "/".into(), status: 200, body: json!({"ok": true}), redacted: vec![] });
+        let with_id = Flow { path: Some("/v1/accounts/987654".into()), ..flow(1) };
+        let e = &build(std::slice::from_ref(&with_id), 0, &captures, &[], true)["log"]["entries"][0];
+        assert_eq!(e["request"]["url"], "https://api.example.com/v1/accounts/{id}");
+        assert_eq!(e["response"]["content"], json!({"size": -1, "mimeType": ""}), "no body when shared");
+        let full = &build(&[with_id], 0, &captures, &[], false)["log"]["entries"][0];
+        assert_eq!(full["request"]["url"], "https://api.example.com/v1/accounts/987654", "the full HAR keeps the path");
+        assert_eq!(full["response"]["content"]["mimeType"], "application/json");
     }
 
     #[test]

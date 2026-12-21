@@ -764,11 +764,16 @@ async fn a_write_whose_session_ends_while_it_uploads_never_reaches_the_server() 
     tls.write_all(b"PUT /put HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\nConnection: close\r\n\r\nhalf").await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     h.control.ok("DELETE", "/v1/sessions/brief", None).await.unwrap();
+    // The name comes back with no targets: its rules must not judge the old request either.
+    h.control.ok("POST", "/v1/sessions", Some(&serde_json::json!({"name": "brief", "document": "version: 1\n"}).to_string())).await.unwrap();
     tls.write_all(b"-rest").await.unwrap();
     let mut out = String::new();
     let _ = tls.read_to_string(&mut out).await;
-    assert!(out.starts_with("HTTP/1.1 403"), "blocked, not forwarded under no policy: {out}");
+    assert!(out.starts_with("HTTP/1.1 403"), "blocked, not forwarded under no policy or another session's: {out}");
     assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0);
+    let health = h.control.ok("GET", "/v1/health", None).await.unwrap();
+    assert_eq!(health["orphaned_flows"], 1, "recorded nowhere, only counted: {health}");
+    assert!(h.control.ok("GET", "/v1/sessions/brief/flows", None).await.unwrap()["flows"].as_array().unwrap().is_empty(), "not in the new session");
 }
 
 #[tokio::test]

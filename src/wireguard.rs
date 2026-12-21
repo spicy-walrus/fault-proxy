@@ -444,15 +444,15 @@ async fn tcp_stream(mut phone: ipstack::IpStackTcpStream, shared: Arc<Shared>, c
     let session = shared.pick(&client, None);
     let flow = |outcome: &str| NewFlow { host: label.clone(), port: (dst.port() != 443).then_some(dst.port()), outcome: outcome.into(), ..Default::default() };
     if !shared.config.allow_private_tunnels && !is_public(dst.ip()) {
-        shared.record(&session, flow("refused"), started);
+        shared.record(session, flow("refused"), started);
         return Ok(());
     }
     let Ok(mut upstream) = crate::upstream::dial(shared.config.upstream_proxy.as_deref(), dst).await else {
-        shared.record(&session, flow("upstream-error"), started);
+        shared.record(session, flow("upstream-error"), started);
         return Ok(());
     };
     upstream.write_all(&head).await?;
-    shared.record(&session, flow("tunnelled"), started);
+    shared.record(session, flow("tunnelled"), started);
     let _ = tokio::io::copy_bidirectional(&mut phone, &mut upstream).await;
     Ok(())
 }

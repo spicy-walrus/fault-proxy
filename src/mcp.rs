@@ -18,23 +18,9 @@ pub struct FaultProxyMcp {
     session: Arc<Mutex<String>>,
 }
 
-/// Create a file that must not exist yet: evidence from an earlier run is never overwritten.
-fn create_new(path: &str) -> Result<std::fs::File, McpError> {
-    crate::client::evidence_file(std::path::Path::new(path), false).map_err(|e| McpError::invalid_params(format!("{path}: {e} (choose a new file name)"), None))
-}
-
-/// Write `text` into the file `create_new` made; on failure remove it, so a half-written file never blocks a retry.
-fn fill(path: &str, mut f: std::fs::File, text: &str) -> Result<(), McpError> {
-    use std::io::Write as _;
-    f.write_all(format!("{text}\n").as_bytes()).map_err(|e| {
-        let _ = std::fs::remove_file(path);
-        McpError::internal_error(format!("write {path}: {e}"), None)
-    })
-}
-
-/// Write `text` to a new file (never overwriting one).
-fn write_new(path: &str, text: &str) -> Result<(), McpError> {
-    fill(path, create_new(path)?, text)
+/// Stage a new evidence file (an existing one is refused): see `client::Staged`.
+fn stage_new(path: &str) -> Result<crate::client::Staged, McpError> {
+    crate::client::Staged::stage(std::path::Path::new(path), false).map_err(|e| McpError::invalid_params(format!("{path}: {e}"), None))
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -47,14 +33,18 @@ pub struct FlowId {
 pub struct SessionEnd {
     /// Session name: letters, digits, - and _.
     pub name: String,
-    /// Save the session's flows to this new local HAR file first (ending clears them; an existing file is refused).
+    /// Save the session's flows to this new local HAR file, from the same step that ends it (an existing file is refused).
     pub har_path: Option<String>,
+    /// Make that HAR share-safe: id-like path segments as {id}, no bodies.
+    pub har_share: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct HarExport {
     /// A new local file to write the HAR to, e.g. /tmp/run.har (an existing file is refused, never overwritten).
     pub path: String,
+    /// Share-safe HAR: id-like path segments as {id}, no bodies.
+    pub share: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -297,41 +287,38 @@ impl FaultProxyMcp {
     #[tool(description = "End a session: returns its final summary and expectation results, and frees its device for `default`. This connection falls back to `default` if it was using it.", annotations(destructive_hint = true, open_world_hint = false))]
     async fn session_end(&self, Parameters(p): Parameters<SessionEnd>) -> Result<CallToolResult, McpError> {
         let name = Self::named(&p.name)?;
-        // Claim the file before ending, so a bad path fails while the session still exists.
-        let file = p.har_path.as_deref().map(create_new).transpose()?;
-        let query = if file.is_some() { "?har=1" } else { "" };
-        let unclaim = || {
-            if let Some(path) = &p.har_path {
-                let _ = std::fs::remove_file(path); // ours and still empty
-            }
+        // Staged before ending, so a bad path fails while the session still exists; dropped (removed) on any failure.
+        let staged = p.har_path.as_deref().map(stage_new).transpose()?;
+        let query = match (staged.is_some(), p.har_share == Some(true)) {
+            (false, _) => "",
+            (true, false) => "?har=1",
+            (true, true) => "?har=1&share=1",
         };
         let mut v = match self.client.call("DELETE", &format!("/v1/sessions/{name}{query}"), None).await {
             Ok((200, v)) => v,
-            Ok((_, v)) => {
-                unclaim(); // the session was not ended
-                return Ok(CallToolResult::structured_error(v));
-            }
-            Err(e) => {
-                unclaim();
-                return Err(McpError::internal_error(format!("{e:#}"), None));
-            }
+            Ok((_, v)) => return Ok(CallToolResult::structured_error(v)), // not ended
+            Err(e) => return Err(McpError::internal_error(format!("{e:#} (the session may or may not have ended)"), None)),
         };
-        // Ended: this connection falls back to default now, whatever happens to the file.
+        // Ended: this connection falls back to default now, whatever happens next.
         if let Ok(mut s) = self.session.lock()
             && *s == p.name
         {
             *s = crate::sessions::DEFAULT.into();
         }
-        match (p.har_path.as_deref().zip(file), v.as_object_mut().and_then(|o| o.remove("har"))) {
-            (Some((path, f)), Some(har)) => {
-                let text = serde_json::to_string_pretty(&har).map_err(|e| McpError::internal_error(e.to_string(), None))?;
-                fill(path, f, &text)?;
+        let har = v.as_object_mut().and_then(|o| o.remove("har"));
+        if !crate::client::is_end_summary(&v) {
+            return Ok(CallToolResult::structured_error(json!({"error": "the daemon's reply is not a session summary; the outcome is unknown", "reply": v})));
+        }
+        if let (Some(path), Some(staged)) = (&p.har_path, staged) {
+            let written = match har.filter(crate::client::is_har) {
+                Some(h) => serde_json::to_string_pretty(&h).map_err(|e| e.to_string()).and_then(|t| staged.publish(&(t + "\n")).map_err(|e| e.to_string())),
+                None => Err("the daemon returned no HAR (is it older than this client?)".into()),
+            };
+            if let Err(e) = written {
+                // The summary is kept; only the file is missing.
+                v["har_error"] = json!(format!("{path}: {e}"));
+                return Ok(CallToolResult::structured_error(v));
             }
-            (Some(_), None) => {
-                unclaim();
-                v["warning"] = json!("the daemon returned no HAR (is it older than this client?); the session has ended");
-            }
-            _ => {}
         }
         Ok(CallToolResult::structured(v))
     }
@@ -350,9 +337,14 @@ impl FaultProxyMcp {
 
     #[tool(description = "Write this session's flows to a local HAR 1.2 file (method, URL, status, timing, outcome and rule per request; captured bodies only, already redacted; no header values). Returns the path and entry count, not the HAR.", annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false))]
     async fn har_export(&self, Parameters(p): Parameters<HarExport>) -> Result<CallToolResult, McpError> {
-        let har = self.client.ok("GET", &format!("{}/har", self.s()), None).await.map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
+        let staged = stage_new(&p.path)?;
+        let share = if p.share == Some(true) { "?share=1" } else { "" };
+        let har = self.client.ok("GET", &format!("{}/har{share}", self.s()), None).await.map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
+        if !crate::client::is_har(&har) {
+            return Err(McpError::internal_error("the daemon's reply is not a HAR".to_string(), None));
+        }
         let text = serde_json::to_string_pretty(&har).map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        write_new(&p.path, &text)?;
+        staged.publish(&(text + "\n")).map_err(|e| McpError::internal_error(format!("write {}: {e}", p.path), None))?;
         Ok(CallToolResult::structured(json!({"path": p.path, "entries": har["log"]["entries"].as_array().map_or(0, Vec::len)})))
     }
 
@@ -546,22 +538,5 @@ impl ServerHandler for FaultProxyMcp {
              With several devices, `session_create` one session per device (by WireGuard peer or source IP) so faults \
              and counts stay apart; tools act on this connection's current session (`session_list`).",
         )
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn evidence_files_are_new_or_refused() {
-        let path = std::env::temp_dir().join(format!("fp-mcp-har-{}.har", std::process::id()));
-        let p = path.to_string_lossy().to_string();
-        let _ = std::fs::remove_file(&path);
-        write_new(&p, "first").unwrap();
-        assert!(write_new(&p, "second").is_err(), "an existing file is refused");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\n", "and left as it was");
-        std::fs::remove_file(&path).unwrap();
     }
 }

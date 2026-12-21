@@ -148,10 +148,13 @@ async fn route(req: Request, c: &Control) -> Response {
 
     match (&method, segments.as_slice()) {
         (&Method::GET, ["v1", "health"]) => {
-            let names: Vec<String> = sessions!().list().into_iter().map(|s| s.name).collect();
+            let (names, orphaned) = {
+                let g = sessions!();
+                (g.list().into_iter().map(|s| s.name).collect::<Vec<String>>(), g.orphaned)
+            };
             reply(
                 StatusCode::OK,
-                json!({"version": env!("CARGO_PKG_VERSION"), "proxy": c.proxy_addr.to_string(), "ca_sha256": fingerprint(shared.ca.cert_der()), "sessions": names}),
+                json!({"version": env!("CARGO_PKG_VERSION"), "proxy": c.proxy_addr.to_string(), "ca_sha256": fingerprint(shared.ca.cert_der()), "sessions": names, "orphaned_flows": orphaned}),
             )
         }
         (&Method::GET, ["v1", "ca"]) => reply(StatusCode::OK, json!({"sha256": fingerprint(shared.ca.cert_der()), "der_base64": base64::engine::general_purpose::STANDARD.encode(shared.ca.cert_der())})),
@@ -213,7 +216,8 @@ async fn route(req: Request, c: &Control) -> Response {
                 // nothing more can be recorded against it).
                 if query_param(&query, "har").as_deref() == Some("1") {
                     let keys = s.capture.as_ref().map(|c| c.redact.clone()).unwrap_or_default();
-                    out["har"] = crate::har::build(&s.flows.list(), s.flows.started_unix_ms(), &s.captures, &keys);
+                    let share = query_param(&query, "share").as_deref() == Some("1");
+                    out["har"] = crate::har::build(&s.flows.list(), s.flows.started_unix_ms(), &s.captures, &keys, share);
                 }
                 reply(StatusCode::OK, out)
             }
@@ -335,7 +339,8 @@ async fn route(req: Request, c: &Control) -> Response {
                 let s = session!(g, name);
                 (s.flows.list(), s.flows.started_unix_ms(), s.captures.clone(), s.capture.as_ref().map(|c| c.redact.clone()).unwrap_or_default())
             };
-            reply(StatusCode::OK, crate::har::build(&flows, started, &captures, &keys))
+            let share = query_param(&query, "share").as_deref() == Some("1");
+            reply(StatusCode::OK, crate::har::build(&flows, started, &captures, &keys, share))
         }
         (&Method::GET, ["v1", "sessions", name, "summary"]) => {
             let mut g = sessions!();

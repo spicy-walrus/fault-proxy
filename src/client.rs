@@ -147,22 +147,61 @@ fn encode(value: &str) -> String {
         .collect()
 }
 
-/// A file for run evidence (HAR, flows), readable by its owner only (0600). `replace` overwrites an existing file
-/// (and narrows its mode); otherwise an existing file is refused, so earlier evidence is never lost.
-pub fn evidence_file(path: &Path, replace: bool) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).mode(0o600);
-    if replace {
-        options.create(true).truncate(true);
-    } else {
-        options.create_new(true);
+/// Run evidence (a HAR) written safely: `stage` creates a private (0600) temporary file beside `path` straight away,
+/// so a bad path fails before anything irreversible happens (ending a session); `publish` writes the content there
+/// and only then moves the complete file into place. Until then a file already at `path` is untouched. With
+/// `replace` false, an existing file at `path` is refused, at stage time and again at publish (no-replace link).
+/// A stage that is never published removes its temporary file when dropped.
+pub struct Staged {
+    path: PathBuf,
+    tmp: PathBuf,
+    replace: bool,
+    published: bool,
+}
+
+impl Staged {
+    pub fn stage(path: &Path, replace: bool) -> std::io::Result<Staged> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        if !replace && path.exists() {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a file is already there (choose a new name)"));
+        }
+        let name = path.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file path"))?;
+        let tmp = path.with_file_name(format!(".{}.partial-{}", name.to_string_lossy(), std::process::id()));
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        Ok(Staged { path: path.to_path_buf(), tmp, replace, published: false })
     }
-    let file = options.open(path)?;
-    if replace {
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+
+    pub fn publish(mut self, text: &str) -> std::io::Result<()> {
+        std::fs::write(&self.tmp, text)?;
+        if self.replace {
+            std::fs::rename(&self.tmp, &self.path)?;
+        } else {
+            std::fs::hard_link(&self.tmp, &self.path)?; // fails if something appeared at path meanwhile
+            std::fs::remove_file(&self.tmp)?;
+        }
+        self.published = true;
+        Ok(())
     }
-    Ok(file)
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = std::fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+/// A session-end reply that is really a summary: an object with `flows` and an `expectations` list of results.
+/// Anything else (a truncated or foreign body) leaves the outcome unknown and must not read as a pass.
+pub fn is_end_summary(v: &Value) -> bool {
+    v.get("flows").is_some_and(Value::is_object)
+        && v.get("expectations").and_then(Value::as_array).is_some_and(|e| e.iter().all(|x| x.get("passed").is_some_and(Value::is_boolean)))
+}
+
+/// A HAR document: an object with `log.entries` as a list.
+pub fn is_har(v: &Value) -> bool {
+    v.get("log").and_then(|l| l.get("entries")).is_some_and(Value::is_array)
 }
 
 #[cfg(test)]
@@ -210,20 +249,42 @@ mod tests {
     }
 
     #[test]
-    fn evidence_files_are_owner_only_and_new_unless_replacing() {
+    fn staged_evidence_never_touches_an_existing_file_until_it_is_complete() {
         use std::os::unix::fs::PermissionsExt as _;
-        let path = std::env::temp_dir().join(format!("fp-evidence-{}.har", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        std::fs::write(&path, "old").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(evidence_file(&path, false).is_err(), "an existing file is refused");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
-        evidence_file(&path, true).unwrap();
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600, "replacing narrows the mode");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "", "and truncates");
-        std::fs::remove_file(&path).unwrap();
-        evidence_file(&path, false).unwrap();
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600, "a new file is owner-only");
-        std::fs::remove_file(&path).unwrap();
+        let dir = std::env::temp_dir().join(format!("fp-staged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("run.har");
+        std::fs::write(&path, "yesterday").unwrap();
+        // Staged but never published (the end failed): the old file is untouched and nothing is left behind.
+        drop(Staged::stage(&path, true).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "yesterday");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file left");
+        assert!(Staged::stage(&path, false).is_err(), "no-replace refuses an existing file up front");
+        assert!(Staged::stage(&dir.join("missing/run.har"), true).is_err(), "a bad folder fails at stage time");
+        // Published with replace: complete, owner-only, and only then in place.
+        Staged::stage(&path, true).unwrap().publish("today").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "today");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        // No-replace: a file that appears between stage and publish is not overwritten.
+        let new = dir.join("new.har");
+        let staged = Staged::stage(&new, false).unwrap();
+        std::fs::write(&new, "someone else").unwrap();
+        assert!(staged.publish("mine").is_err());
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "someone else");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "only run.har and new.har");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[test]
+    fn only_a_real_summary_or_har_is_trusted() {
+        let ok = serde_json::json!({"flows": {"total": 1}, "expectations": [{"passed": true}]});
+        assert!(is_end_summary(&ok));
+        for bad in [serde_json::json!("{\"flows\": {"), serde_json::json!({"expectations": []}), serde_json::json!({"flows": {}, "expectations": [{"passed": "yes"}]}), serde_json::json!({"flows": {}, "expectations": {}})] {
+            assert!(!is_end_summary(&bad), "{bad}");
+        }
+        assert!(is_har(&serde_json::json!({"log": {"entries": []}})));
+        assert!(!is_har(&serde_json::Value::Null) && !is_har(&serde_json::json!({"log": {}})));
+    }
+
 }

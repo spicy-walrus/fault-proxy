@@ -86,12 +86,14 @@ impl Shared {
         Self { sessions: Mutex::new(sessions), ca, config, scope }
     }
 
-    pub fn record(&self, session: &str, flow: NewFlow, started: Instant) -> Option<u64> {
-        self.sessions.lock().ok().map(|mut s| s.record(session, flow, started))
+    /// Record a flow in the session instance it arrived under (None if that instance has gone).
+    pub fn record(&self, instance: u64, flow: NewFlow, started: Instant) -> Option<u64> {
+        self.sessions.lock().ok().and_then(|mut s| s.record(instance, flow, started))
     }
 
-    pub fn pick(&self, client: &Client, header: Option<&str>) -> String {
-        self.sessions.lock().map(|s| s.pick(client, header)).unwrap_or_else(|_| crate::sessions::DEFAULT.into())
+    /// The session instance a client's request belongs to, fixed when it arrives (0 = default).
+    pub fn pick(&self, client: &Client, header: Option<&str>) -> u64 {
+        self.sessions.lock().map(|s| s.pick_instance(client, header)).unwrap_or(0)
     }
 
     /// Decrypt this host? Yes if any session targets it.
@@ -185,7 +187,7 @@ async fn tunnel(mut sock: TcpStream, leftover: Vec<u8>, host: &str, port: u16, s
     let allowed: Vec<SocketAddr> = addrs.into_iter().filter(|a| shared.config.allow_private_tunnels || is_public(a.ip())).collect();
     let flow = |outcome: &str| NewFlow { host: host.to_string(), port: (port != 443).then_some(port), outcome: outcome.into(), ..Default::default() };
     if allowed.is_empty() {
-        shared.record(&session, flow("refused"), started);
+        shared.record(session, flow("refused"), started);
         return Ok(()); // dropping the socket closes the tunnel
     }
     let mut upstream = None;
@@ -196,11 +198,11 @@ async fn tunnel(mut sock: TcpStream, leftover: Vec<u8>, host: &str, port: u16, s
         }
     }
     let Some(mut upstream) = upstream else {
-        shared.record(&session, flow("upstream-error"), started);
+        shared.record(session, flow("upstream-error"), started);
         return Ok(());
     };
     upstream.write_all(&leftover).await?;
-    shared.record(&session, flow("tunnelled"), started);
+    shared.record(session, flow("tunnelled"), started);
     let _ = tokio::io::copy_bidirectional(&mut sock, &mut upstream).await;
     Ok(())
 }
@@ -267,7 +269,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
 
     let (decision, no_cache) = {
         let mut sessions = shared.sessions.lock().map_err(|_| anyhow!("sessions lock poisoned"))?;
-        match sessions.get_mut(&session) {
+        match sessions.by_instance_mut(session) {
             // Decrypted because another session targets this host: this session forwards it untouched.
             Some(s) if s.engine.is_target(&host) => (
                 s.engine.decide(
@@ -277,7 +279,8 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 s.no_cache,
             ),
             Some(_) => (Decision::Forward, false),
-            // The session ended while this request was arriving: never send a write on without the policy it came in under.
+            // The session ended (or was replaced) while this request was arriving: never send a write on without the
+            // policy it came in under, and never judge it by another session's rules.
             None if !["GET", "HEAD", "OPTIONS"].iter().any(|m| m.eq_ignore_ascii_case(&method)) => (Decision::Blocked, false),
             None => (Decision::Forward, false),
         }
@@ -296,7 +299,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     };
     // The backend couldn't be reached: a 502 and an `upstream-error` flow, whether or not a rule matched.
     let upstream_error = |e: BoxError, rule: Option<&str>| -> Result<Response, BoxError> {
-        shared.record(&session, flow(Some(502), "upstream-error", rule), started);
+        shared.record(session, flow(Some(502), "upstream-error", rule), started);
         eprintln!("upstream {method} {host}: {e}"); // never the path: it can carry account ids
         Ok(json_response(StatusCode::BAD_GATEWAY, UPSTREAM_ERROR))
     };
@@ -310,7 +313,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     let result: Result<Response, BoxError> = async {
     match decision {
         Decision::Blocked => {
-            shared.record(&session, flow(Some(403), "blocked", None), started);
+            shared.record(session, flow(Some(403), "blocked", None), started);
             Ok(json_response(StatusCode::FORBIDDEN, r#"{"error":"blocked-by-fault-proxy","reason":"writes to target hosts are blocked unless a rule allows them"}"#))
         }
         Decision::Forward | Decision::Rule { action: Action::Pass(_), .. } => {
@@ -319,20 +322,20 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             match resp {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
-                    let capture = shared.sessions.lock().ok().and_then(|s| s.get(&session).and_then(|s| s.capture.clone()));
+                    let capture = shared.sessions.lock().ok().and_then(|mut s| s.by_instance_mut(session).and_then(|s| s.capture.clone()));
                     let Some(capture) = capture.filter(|_| crate::capture::worth_buffering(resp.headers())) else {
-                        shared.record(&session, flow(Some(status), "forwarded", rule.as_deref()), started);
+                        shared.record(session, flow(Some(status), "forwarded", rule.as_deref()), started);
                         return Ok(resp);
                     };
                     // Capture on: buffer the body (sent on unchanged) and keep a redacted copy of JSON bodies.
                     let (parts, body) = resp.into_parts();
                     let bytes = body.collect().await.map_err(|e| anyhow!("read upstream body: {e}"))?.to_bytes();
-                    let id = shared.record(&session, flow(Some(status), "forwarded", rule.as_deref()), started);
+                    let id = shared.record(session, flow(Some(status), "forwarded", rule.as_deref()), started);
                     if let Some(id) = id
                         && bytes.len() <= crate::capture::MAX_BODY_BYTES
                         && let Some((json, redacted)) = crate::capture::redact_json(&bytes, &capture.redact)
                         && let Ok(mut s) = shared.sessions.lock()
-                        && let Some(s) = s.get_mut(&session)
+                        && let Some(s) = s.by_instance_mut(session)
                     {
                         s.captures.push(crate::capture::Captured { flow: id, host: host.clone(), method: method.clone(), path: path.clone(), status, body: json, redacted });
                     }
@@ -348,12 +351,12 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                     tokio::time::sleep(Duration::from_millis(ms)).await;
                 }
                 let resp = respond(&answer, &shared.config.rules_dir)?;
-                shared.record(&session, flow(Some(resp.status().as_u16()), "served", Some(&rule_id)), started);
+                shared.record(session, flow(Some(resp.status().as_u16()), "served", Some(&rule_id)), started);
                 Ok(resp)
             }
             Action::Block(b) => {
                 let status = StatusCode::from_u16(b.status.unwrap_or(403)).unwrap_or(StatusCode::FORBIDDEN);
-                shared.record(&session, flow(Some(status.as_u16()), "blocked", Some(&rule_id)), started);
+                shared.record(session, flow(Some(status.as_u16()), "blocked", Some(&rule_id)), started);
                 Ok(json_response(status, r#"{"error":"blocked-by-fault-proxy"}"#))
             }
             Action::Throttle(t) => {
@@ -366,9 +369,10 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                     Err(e) => return upstream_error(e, Some(&rule_id)),
                 };
                 let bodyless = method == "HEAD" || matches!(resp.status().as_u16(), 100..=199 | 204 | 304);
-                let recorded = shared.sessions.lock().ok().map(|mut s| s.record_in(&session, flow(Some(resp.status().as_u16()), "throttled", Some(&rule_id)), started));
+                let instance = session;
+                let recorded = shared.record(session, flow(Some(resp.status().as_u16()), "throttled", Some(&rule_id)), started);
                 match (t.down_kbps, recorded) {
-                    (Some(kbps), Some((id, instance))) if !bodyless => {
+                    (Some(kbps), Some(id)) if !bodyless => {
                         // Paced as it streams (a never-ending stream still flows); the flow's time ends with the body,
                         // and a transfer that did not complete says so.
                         let (parts, body) = resp.into_parts();
@@ -393,7 +397,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 };
                 tokio::time::sleep(Duration::from_millis(fw.response_delay_ms)).await;
                 let (resp, outcome) = rewrite_response(resp, &fw).await?;
-                shared.record(&session, flow(Some(resp.status().as_u16()), outcome, Some(&rule_id)), started);
+                shared.record(session, flow(Some(resp.status().as_u16()), outcome, Some(&rule_id)), started);
                 Ok(resp)
             }
             Action::Fail(f) => {
@@ -409,7 +413,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 };
                 let result = fail(&f, real).await;
                 let status = result.as_ref().ok().map(|r| r.status().as_u16());
-                shared.record(&session, flow(status, &outcome, Some(&rule_id)), started);
+                shared.record(session, flow(status, &outcome, Some(&rule_id)), started);
                 result
             }
             Action::Pass(_) => unreachable!("handled above"),

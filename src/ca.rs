@@ -48,6 +48,15 @@ pub fn generate_pem(common_name: &str) -> Result<String> {
     Ok(format!("{}{}", key.serialize_pem(), params.self_signed(&key)?.pem()))
 }
 
+/// A per-CA name. Android files a user CA under the hash of its subject, so two CAs with one name would
+/// share a file on a device and the second install would replace the first.
+fn unique_common_name() -> Result<String> {
+    use std::io::Read as _;
+    let mut bytes = [0u8; 4];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(format!("fault-proxy CA (test only) {}", hex::encode(bytes)))
+}
+
 fn pem_blocks(pem: &str) -> Vec<String> {
     pem.split("-----BEGIN ")
         .skip(1)
@@ -83,7 +92,7 @@ impl Ca {
                 std::fs::create_dir_all(dir)?;
             }
             let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
-            f.write_all(generate_pem("fault-proxy CA (test only)")?.as_bytes())?;
+            f.write_all(generate_pem(&unique_common_name()?)?.as_bytes())?;
         }
         Self::from_pem(&std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?)
     }

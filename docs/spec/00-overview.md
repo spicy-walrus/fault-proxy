@@ -86,8 +86,10 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
    is written to a journal before it happens. `fault-proxy restore` replays the journal after a crash.
 5. **Redaction.** Flow logs drop `Authorization`, `Cookie`, `Set-Cookie` and any header or JSON key on the
    redaction list. Bodies are only stored when capture is turned on for that session.
-6. **One CA per machine**, stored in the user config folder with `0600` permissions, never in a repository.
-   Its SHA-256 fingerprint is shown by `fault-proxy ca show` so trust can be checked on each device.
+6. **One CA per home folder**, stored there with `0600` permissions, never in a repository. Its SHA-256
+   fingerprint is shown by `fault-proxy ca show` so trust can be checked on each device. Each new CA gets its own
+   name, so on Android it gets its own user-CA file; `device attach --ca` refuses a file that already holds a
+   different CA instead of replacing it.
 
 ## Stages
 

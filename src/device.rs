@@ -84,7 +84,15 @@ fn attach_locked(dir: &Path, serial: &str, port: u16, ca_pem: Option<&str>) -> R
         entry.reverse_port = Some(port);
     }
     if let Some(pem) = ca_pem {
-        entry.ca_file = Some(ca_user_store_path(pem)?);
+        let target = ca_user_store_path(pem)?;
+        // Checked before journaling: a journaled path is removed on restore, which would delete the other CA.
+        adb(serial, &["root"])?;
+        let _ = adb(serial, &["wait-for-device"]);
+        let existing = adb(serial, &["shell", &format!("cat {target} 2>/dev/null || true")])?;
+        if ca_slot_taken(&existing, pem) {
+            bail!("{target} on {serial} already holds a different CA; remove it or attach without --ca");
+        }
+        entry.ca_file = Some(target);
     }
     entries.push(entry.clone());
     save(dir, &entries)?;
@@ -179,6 +187,12 @@ fn ca_user_store_path(pem: &str) -> Result<String> {
     Ok(format!("/data/misc/user/0/cacerts-added/{hash}.0"))
 }
 
+/// Whether the device's CA file holds something other than this CA (an empty read means the slot is free).
+fn ca_slot_taken(existing: &str, pem: &str) -> bool {
+    let existing = existing.trim();
+    !existing.is_empty() && existing != cert_only(pem).trim()
+}
+
 /// The certificate block of a PEM that also holds the private key: only the certificate goes to a device.
 pub fn cert_only(pem: &str) -> String {
     let start = pem.find("-----BEGIN CERTIFICATE-----").unwrap_or(0);
@@ -210,6 +224,27 @@ mod tests {
         let pem = "-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----\n-----BEGIN CERTIFICATE-----\nABC\n-----END CERTIFICATE-----\n";
         let cert = cert_only(pem);
         assert!(cert.starts_with("-----BEGIN CERTIFICATE-----") && !cert.contains("SECRET"), "{cert}");
+    }
+
+    #[test]
+    fn a_ca_slot_is_free_when_empty_or_already_this_ca() {
+        let pem = "-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----\n-----BEGIN CERTIFICATE-----\nABC\n-----END CERTIFICATE-----\n";
+        assert!(!ca_slot_taken("", pem));
+        assert!(!ca_slot_taken("  \n", pem));
+        assert!(!ca_slot_taken(&cert_only(pem), pem), "re-installing the same CA is allowed");
+        assert!(ca_slot_taken("-----BEGIN CERTIFICATE-----\nXYZ\n-----END CERTIFICATE-----", pem));
+    }
+
+    #[test]
+    fn two_new_cas_get_different_android_file_names() {
+        let dir = std::env::temp_dir().join(format!("fp-ca-names-{}", std::process::id()));
+        let (a, b) = (dir.join("a/ca.pem"), dir.join("b/ca.pem"));
+        crate::ca::Ca::load_or_create(&a).unwrap();
+        crate::ca::Ca::load_or_create(&b).unwrap();
+        let (pa, pb) = (std::fs::read_to_string(&a).unwrap(), std::fs::read_to_string(&b).unwrap());
+        let (na, nb) = (ca_user_store_path(&pa).unwrap(), ca_user_store_path(&pb).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_ne!(na, nb, "each CA has its own subject, so its own /data/misc/user/0/cacerts-added file");
     }
 
     #[test]

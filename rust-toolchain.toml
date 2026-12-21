@@ -1,0 +1,6 @@
+# The one Rust for local builds and CI alike, so a new release's lints can't fail main unannounced. Upgrade it in a
+# pull request (bump the channel, fix what the new clippy finds). rust-version in Cargo.toml is the floor, not this.
+[toolchain]
+channel = "1.100.0"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

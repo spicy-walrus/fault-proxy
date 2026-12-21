@@ -9,7 +9,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - run: rustup toolchain install # the version in rust-toolchain.toml
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -21,6 +21,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: rustup toolchain install # the version in rust-toolchain.toml
       - run: cargo install cargo-deny --version 0.22.3 --locked
       - run: cargo deny --locked check

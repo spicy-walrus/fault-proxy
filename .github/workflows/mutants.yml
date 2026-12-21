@@ -17,7 +17,7 @@ jobs:
       - name: Diff against the base branch
         env: { BASE_REF: "${{ github.base_ref }}" }
         run: git diff "origin/${BASE_REF}.." | tee git.diff
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: rustup toolchain install # the version in rust-toolchain.toml
       - run: cargo install cargo-mutants --version 27.1.0 --locked
       # Exit 3 is only timeouts: a mutant that hangs the tests was detected (an endless loop), not missed.
       - run: cargo mutants --no-shuffle --in-diff git.diff --timeout 120 --shard ${{ matrix.shard }}/8 || [ $? -eq 3 ]

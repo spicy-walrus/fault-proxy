@@ -508,7 +508,7 @@ mod tests {
         assert_eq!(proxy_for("RFCT42N944B", 8901), "127.0.0.1:8901");
         let pem = "-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----\n-----BEGIN CERTIFICATE-----\nABC\n-----END CERTIFICATE-----\n";
         let cert = cert_only(pem).unwrap();
-        assert!(cert.starts_with("-----BEGIN CERTIFICATE-----") && !cert.contains("SECRET"), "{cert}");
+        assert!(cert.starts_with("-----BEGIN CERTIFICATE-----") && !cert.contains("SECRET"), "only the certificate is kept, never the key");
     }
 
     /// A real CA's certificate, and another one's.

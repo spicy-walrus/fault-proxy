@@ -141,6 +141,8 @@ pub struct RulesExplain {
 pub struct WaitForFlow {
     /// The rule that should have handled it (its id).
     pub rule: Option<String>,
+    /// The API host (in a session with several targets, the same path on another host doesn't count).
+    pub host: Option<String>,
     pub status: Option<u16>,
     /// e.g. `served`, `forwarded`, `failed:reset`, `throttled`.
     pub outcome: Option<String>,
@@ -513,6 +515,7 @@ impl FaultProxyMcp {
     #[tool(description = "Block until flows with a final outcome match (rule, status, outcome, path, method): proof the fault you armed was served, or that the retry was forwarded. Counts from the last arm or reset. Prefer it to wait_for before claiming the UI shows a fault.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn wait_for_flow(&self, Parameters(p): Parameters<WaitForFlow>) -> Result<CallToolResult, McpError> {
         let q = crate::client::query(&[
+            ("host", p.host),
             ("since", p.since.map(|s| s.to_string())),
             ("after", p.after.map(|s| s.to_string())),
             ("rule", p.rule),

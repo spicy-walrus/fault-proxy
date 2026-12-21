@@ -82,6 +82,9 @@ impl Compiled {
 #[derive(Debug, Clone)]
 struct Armed {
     id: String,
+    /// This arming, unique in the daemon's life: a rule re-armed under the same id is a different arm, so whoever
+    /// armed the first can't remove the second by its id alone.
+    arm: u64,
     rule: Rule,
     compiled: Compiled,
     armed_at: Instant,
@@ -123,9 +126,16 @@ pub struct ExpectationResult {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct RuleStatus {
     pub id: String,
+    pub arm: u64,
     pub matches: u64,
     pub hits: u64,
     pub remaining: Option<u64>,
+}
+
+/// A new arming token: unique for the daemon's life (across sessions), so it names one arming of one rule.
+fn next_arm() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 pub struct Engine {
@@ -237,7 +247,7 @@ impl Engine {
                 }
             };
             ids.push(id.clone());
-            armed.push(Armed { id, rule, compiled, armed_at: now, matches: 0, hits: 0 });
+            armed.push(Armed { id, arm: next_arm(), rule, compiled, armed_at: now, matches: 0, hits: 0 });
         }
         let expect = expect.into_iter().map(|e| Compiled::new(&e.matcher).map(|compiled| ArmedExpectation { e, compiled, since: now, count: 0 })).collect::<Result<Vec<_>, _>>()?;
         // Everything checked: now change the engine.
@@ -255,6 +265,18 @@ impl Engine {
         self.rules.len() != before
     }
 
+    /// Disarm rule `id` only if it is still the arming `arm` (see `arm_of`): a rule re-armed since is left alone.
+    pub fn disarm_arm(&mut self, id: &str, arm: u64) -> bool {
+        let before = self.rules.len();
+        self.rules.retain(|r| !(r.id == id && r.arm == arm));
+        self.rules.len() != before
+    }
+
+    /// The arming token of armed rule `id`.
+    pub fn arm_of(&self, id: &str) -> Option<u64> {
+        self.rules.iter().find(|r| r.id == id).map(|r| r.arm)
+    }
+
     pub fn disarm_all(&mut self) {
         self.rules.clear();
     }
@@ -264,6 +286,7 @@ impl Engine {
             .iter()
             .map(|r| RuleStatus {
                 id: r.id.clone(),
+                arm: r.arm,
                 matches: r.matches,
                 hits: r.hits,
                 remaining: r.rule.limits.times.map(|t| t.saturating_sub(r.hits)),

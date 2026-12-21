@@ -265,7 +265,10 @@ async fn route(req: Request, c: &Control) -> Response {
             let first = !query.contains("position=last");
             let mut g = sessions!();
             match session!(g, name).engine.arm(rule, first, now) {
-                Ok(id) => reply(StatusCode::CREATED, json!({"id": id})),
+                Ok(id) => {
+                    let arm = session!(g, name).engine.arm_of(&id);
+                    reply(StatusCode::CREATED, json!({"id": id, "arm": arm}))
+                }
                 Err(e) => problem(StatusCode::CONFLICT, e),
             }
         }
@@ -276,7 +279,22 @@ async fn route(req: Request, c: &Control) -> Response {
         }
         (&Method::DELETE, ["v1", "sessions", name, "rules", id]) => {
             let mut g = sessions!();
-            if session!(g, name).engine.disarm(id) { reply(StatusCode::OK, json!({"disarmed": id})) } else { problem(StatusCode::NOT_FOUND, format!("no armed rule {id}")) }
+            // With ?arm=N, only that arming of the rule: one re-armed since (by someone else) is left alone.
+            let arm = match query_param(&query, "arm").map(|v| v.parse::<u64>()) {
+                Some(Ok(a)) => Some(a),
+                Some(Err(_)) => return problem(StatusCode::BAD_REQUEST, "arm must be the number arming returned"),
+                None => None,
+            };
+            let engine = &mut session!(g, name).engine;
+            let gone = match arm {
+                Some(a) => engine.disarm_arm(id, a),
+                None => engine.disarm(id),
+            };
+            if gone {
+                reply(StatusCode::OK, json!({"disarmed": id}))
+            } else {
+                problem(StatusCode::NOT_FOUND, if arm.is_some() { format!("no armed rule {id} from that arming (removed, or re-armed since)") } else { format!("no armed rule {id}") })
+            }
         }
         (&Method::POST, ["v1", "sessions", name, "scenarios"]) => match parse_doc(&body) {
             Ok(doc) => {
@@ -289,7 +307,8 @@ async fn route(req: Request, c: &Control) -> Response {
                         if let Some(c) = &mut s.capture {
                             crate::capture::add_keys(&mut c.redact, doc.redact);
                         }
-                        reply(StatusCode::CREATED, json!({"armed": ids, "warnings": warnings}))
+                        let arms: Vec<Option<u64>> = ids.iter().map(|id| s.engine.arm_of(id)).collect();
+                        reply(StatusCode::CREATED, json!({"armed": ids, "arms": arms, "warnings": warnings}))
                     }
                     Err(err) => problem(StatusCode::CONFLICT, err),
                 }
@@ -502,11 +521,17 @@ fn check_query(method: &Method, segments: &[&str], query: &str) -> Result<(), St
         (&Method::POST, ["v1", "sessions", _, "flows", "wait"]) => &["host", "outcome", "path", "method", "status", "rule", "since", "after", "count", "timeout_ms"],
         (&Method::POST, ["v1", "sessions", _, "wait"]) => &["since"],
         (&Method::POST, ["v1", "sessions", _, "rules"]) => &["position"],
+        (&Method::DELETE, ["v1", "sessions", _, "rules", _]) => &["arm"],
         _ => &[],
     };
     let mut seen = Vec::new();
     for pair in query.split('&').filter(|p| !p.is_empty()) {
-        let Some((key, _)) = pair.split_once('=') else { return Err(format!("query key {pair:?} needs a value")) };
+        let Some((key, value)) = pair.split_once('=') else { return Err(format!("query key {pair:?} needs a value")) };
+        // Switches take 1 only: `share=true` read as "not 1" would hand over a full HAR, `har=true` end a session
+        // without its export.
+        if matches!(key, "har" | "share") && value != "1" {
+            return Err(format!("{key} is a switch: {key}=1 (got {value:?})"));
+        }
         if !allowed.contains(&key) {
             return Err(if allowed.is_empty() { format!("this route takes no query (got {key:?})") } else { format!("unknown query key {key:?} (this route takes: {})", allowed.join(", ")) });
         }
@@ -514,6 +539,9 @@ fn check_query(method: &Method, segments: &[&str], query: &str) -> Result<(), St
             return Err(format!("query key {key:?} given twice"));
         }
         seen.push(key);
+    }
+    if seen.contains(&"share") && !seen.contains(&"har") && *method == Method::DELETE {
+        return Err("share=1 needs har=1 (it says how the HAR is made)".into());
     }
     Ok(())
 }

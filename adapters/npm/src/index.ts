@@ -145,8 +145,11 @@ export class Session {
   /** This session's own proxy port, when it has one. */
   readonly port: number | undefined;
   readonly #fp: FaultProxy;
-  /** Rules armed through this object (and not disarmed since): what `disarmOwned` removes. */
-  readonly #owned = new Set<string>();
+  /**
+   * Rules armed through this object (and not disarmed since), with each one's arming token: `disarmOwned` removes
+   * exactly those armings, so a rule someone else re-armed under the same id is left alone.
+   */
+  readonly #owned = new Map<string, number | undefined>();
 
   /** @internal */
   constructor(fp: FaultProxy, name: string, port: number | undefined) {
@@ -167,27 +170,29 @@ export class Session {
   /** Arm one rule (first by default); returns its id, to disarm. */
   async arm(rule: Rule, position: "first" | "last" = "first"): Promise<string> {
     const q = position === "last" ? "?position=last" : "";
-    const id = (await this.#fp.call<{ id: string }>("POST", this.#path(`/rules${q}`), rule, "arm")).id;
-    this.#owned.add(id);
-    return id;
+    const r = await this.#fp.call<{ id: string; arm?: number }>("POST", this.#path(`/rules${q}`), rule, "arm");
+    this.#owned.set(r.id, r.arm);
+    return r.id;
   }
 
   /** Disarm every rule armed through this object: in a shared lane, a test's own rules and nobody else's. */
   async disarmOwned(): Promise<void> {
-    for (const id of [...this.#owned]) {
+    for (const [id, arm] of [...this.#owned]) {
       try {
-        await this.disarm(id);
+        // Only this arming: a rule re-armed since under the same id (by another test or handle) stays.
+        const q = arm === undefined ? "" : `?arm=${arm}`;
+        await this.#fp.call("DELETE", this.#path(`/rules/${encodeURIComponent(id)}${q}`));
       } catch (e) {
-        if (!(e instanceof FaultProxyError && e.status === 404)) throw e; // already gone is fine
-        this.#owned.delete(id);
+        if (!(e instanceof FaultProxyError && e.status === 404)) throw e; // already gone (or re-armed) is fine
       }
+      this.#owned.delete(id);
     }
   }
 
   /** Arm a whole rules document (YAML or JSON text): its rules and expectations. */
   async armDocument(document: string): Promise<{ armed: string[]; warnings: string[] }> {
-    const r = await this.#fp.call<{ armed: string[]; warnings?: string[] }>("POST", this.#path("/scenarios"), document, "arm document");
-    r.armed.forEach((id) => this.#owned.add(id));
+    const r = await this.#fp.call<{ armed: string[]; arms?: (number | null)[]; warnings?: string[] }>("POST", this.#path("/scenarios"), document, "arm document");
+    r.armed.forEach((id, i) => this.#owned.set(id, r.arms?.[i] ?? undefined));
     return { armed: r.armed, warnings: r.warnings ?? [] };
   }
 

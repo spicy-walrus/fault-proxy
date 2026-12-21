@@ -1017,7 +1017,18 @@ async fn a_request_in_flight_at_the_mark_is_not_the_actions_however_late_it_fini
             out
         })
     };
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // In flight for sure: the rule has fired, and nothing is recorded yet (it is held in the rule's delay).
+    let mut held = false;
+    for _ in 0..30 {
+        let hits = h.control.ok("GET", "/v1/sessions/default/rules", None).await.unwrap()["rules"][0]["hits"].as_u64();
+        let flows = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap()["flows"].as_array().unwrap().len();
+        if hits == Some(1) && flows == 0 {
+            held = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(held, "the request is held in flight before the mark (else this proves nothing)");
     // ...the mark is taken while it is in flight, then it finishes (recorded after the mark, with a later id).
     let mark = h.control.ok("POST", "/v1/sessions/default/mark", None).await.unwrap()["mark"].as_u64().unwrap();
     assert!(background.await.unwrap().starts_with("HTTP/1.1 200"));
@@ -1067,11 +1078,28 @@ async fn every_route_refuses_a_query_key_it_does_not_read_before_doing_anything(
         ("POST", "/v1/sessions/q/flows/wait?count"),
         ("POST", "/v1/sessions/q/flows/wait?count=2&count=3"),
         ("GET", "/v1/sessions/q/summary?verbose=1"),
+        ("GET", "/v1/sessions/q/har?share=true"),
+        ("DELETE", "/v1/sessions/q?har=true"),
+        ("DELETE", "/v1/sessions/q?share=1"),
     ] {
         let (status, body) = h.control.call(method, path, if method == "POST" { Some("{}") } else { None }).await.unwrap();
         assert_eq!(status, 400, "{method} {path}: {body}");
     }
     assert!(h.control.ok("GET", "/v1/sessions", None).await.unwrap().to_string().contains("\"q\""), "the misspelled DELETE ended nothing");
+}
+
+#[tokio::test]
+async fn disarming_by_arming_token_leaves_a_rule_re_armed_since() {
+    let h = harness(TARGET, false).await;
+    let rule = r#"{"id": "r", "match": {"path": "/x"}, "block": {}}"#;
+    let first = h.control.ok("POST", "/v1/sessions/default/rules", Some(rule)).await.unwrap()["arm"].as_u64().unwrap();
+    h.control.ok("DELETE", "/v1/sessions/default/rules/r", None).await.unwrap();
+    let second = h.control.ok("POST", "/v1/sessions/default/rules", Some(rule)).await.unwrap()["arm"].as_u64().unwrap();
+    assert_ne!(first, second, "a new arming, a new token");
+    let (stale, _) = h.control.call("DELETE", &format!("/v1/sessions/default/rules/r?arm={first}"), None).await.unwrap();
+    assert_eq!(stale, 404, "the first arming is gone");
+    assert_eq!(h.control.ok("GET", "/v1/sessions/default/rules", None).await.unwrap()["rules"][0]["arm"], second, "the re-armed rule stays");
+    h.control.ok("DELETE", &format!("/v1/sessions/default/rules/r?arm={second}"), None).await.unwrap();
 }
 
 #[tokio::test]

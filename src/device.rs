@@ -254,7 +254,13 @@ fn detach_locked(devices: &Path, dir: &Path, serial: &str) -> Result<(Entry, Opt
     let note = undo(&entry)?;
     entries.remove(i);
     save(dir, &entries)?; // a failure here keeps the owner record: the journal still holds the entry
-    set_owner(devices, dir, serial, false)?;
+    if let Err(e) = set_owner(devices, dir, serial, false) {
+        // The journal no longer holds it: a note about a CA left in place must not be lost with this error.
+        return Err(match note {
+            Some(n) => e.context(format!("undone, but {n}")),
+            None => e,
+        });
+    }
     Ok((entry, note))
 }
 
@@ -340,7 +346,11 @@ fn restore_locked(devices: &Path, dir: &Path) -> Vec<(String, Result<Option<Stri
         if r.is_ok() && serial.as_str() != "journal" {
             // Under the device's lock again: another home may be attaching it right now.
             if let Err(e) = device_lock(devices, serial).and_then(|_held| set_owner(devices, dir, serial, false)) {
-                *r = Err(e);
+                let note = r.as_ref().ok().cloned().flatten();
+                *r = Err(match note {
+                    Some(n) => e.context(format!("undone, but {n}")),
+                    None => e,
+                });
             }
         }
     }

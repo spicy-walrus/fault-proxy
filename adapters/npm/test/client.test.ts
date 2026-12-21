@@ -205,6 +205,15 @@ test("the fixture uses the lane's session when the runner set one, otherwise a p
   await b.arm({ id: "shared-id", match: { path: "/b" }, block: {} });
   await a.disarmOwned();
   assert.deepEqual((await fp.call<{ rules: { id: string }[] }>("GET", "/v1/sessions/lane-1/rules")).rules.map((r) => r.id), ["shared-id"], "b's rule stays");
+  // The other way round: another handle clears the lane and re-arms the id; the first handle's cleanup must not
+  // remove the replacement (only its own arming).
+  const c = await fp.session("lane-1");
+  await c.arm({ id: "relay", match: { path: "/c" }, block: {} });
+  const d = await fp.session("lane-1");
+  await d.disarmAll();
+  await d.arm({ id: "relay", match: { path: "/d" }, block: {} });
+  await c.disarmOwned();
+  assert.ok((await fp.call<{ rules: { id: string }[] }>("GET", "/v1/sessions/lane-1/rules")).rules.some((r) => r.id === "relay"), "d's re-armed rule stays");
   // A test that rejects with undefined still fails.
   await assert.rejects(faultProxyFixtures.faultSession({}, async () => { throw undefined; }, { testId: "t-undef" }), (e: unknown) => e === undefined);
   assert.equal(seen?.proxy, lane.proxy);

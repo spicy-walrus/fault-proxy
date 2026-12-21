@@ -33,9 +33,9 @@ forwards the request unchanged.
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/v1/sessions/{id}/rules` | Arm one rule (body = a rule from [01](01-rules.md)); `?position=first\|last` |
+| POST | `/v1/sessions/{id}/rules` | Arm one rule (body = a rule from [01](01-rules.md)); `?position=first\|last` → `{id, arm}` (`arm`: this arming's token, for `DELETE ...?arm=`) |
 | GET | `/v1/sessions/{id}/rules` | List with hit counts and remaining limits |
-| DELETE | `/v1/sessions/{id}/rules/{rule}` | Disarm one |
+| DELETE | `/v1/sessions/{id}/rules/{rule}` | Disarm one. `?arm=N` (the token arming returned): only that arming, so a rule someone re-armed since under the same id is left alone (404) |
 | DELETE | `/v1/sessions/{id}/rules` | Disarm all |
 | POST | `/v1/sessions/{id}/scenarios` | Arm a rules document (its rules, expectations and redact keys) → `{armed: [ids], warnings: [...]}`: what it won't do in a running session (its targets and allow_writes stay as the session was created; a rule that will never see a request) |
 | POST | `/v1/lint` | Validate a rules document without arming it |
@@ -44,7 +44,7 @@ forwards the request unchanged.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/sessions/{id}/flows` | Newest first. `limit` (default 100, max 1000), `host`, `outcome`, `path` (rules path syntax), `method`, `status`, `rule`, `since` (flow id, exclusive). With `since`, the page is the oldest `limit` matches after it, so polling with the newest id seen skips nothing among the flows still kept (the newest 10,000 per session). Values are percent-decoded, `+` as a space (send a literal plus as `%2B`); a bad value is a 400. A paced flow changes outcome in place (`throttled-pending` to `throttled` or `throttled-incomplete`): a filtered `since` cursor can pass it while pending, so re-read pending ids, or poll unfiltered |
+| GET | `/v1/sessions/{id}/flows` | Newest first. `limit` (default 100, max 1000), `host`, `outcome`, `path` (rules path syntax), `method`, `status`, `rule`, `since` (flow id, exclusive). With `since`, the page is the oldest `limit` matches after it, so polling with the newest id seen skips nothing among the flows still kept (the newest 10,000 per session). Values are percent-decoded, `+` as a space (send a literal plus as `%2B`); a bad value is a 400. A paced flow changes outcome in place (`throttled-pending` to `throttled` or `throttled-incomplete`): a `since` cursor passes it while pending, so re-read pending ids by id |
 | GET | `/v1/sessions/{id}/flows/{flow}` | One flow, plus `curl`: a cURL command for its method and URL (null for a connection-only flow) |
 | GET | `/v1/sessions/{id}/flows/{flow}/body` | The captured, redacted JSON body of a forwarded flow (sessions created with `capture_bodies: true`, optional `redact` key list). The body streams to the client unchanged while a copy is kept: JSON up to 256 KB, the last 50 per session |
 | — | `http://fault-proxy.test/` through the proxy | The CA certificate as a download, for a device whose proxy is set to fault-proxy (`.test` never resolves elsewhere). Over WireGuard, `http://<gateway>/` or `/ca.crt` (GET or HEAD; anything else there is a 404) |
@@ -55,8 +55,8 @@ forwards the request unchanged.
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/v1/sessions/{id}/mark` | `{mark}`: a point in the session's time. Take it right before an action; `flows/wait?after=MARK` then counts only requests that started after it, so a request already in flight (a background refresh) can't stand in for the action's, however late it finishes |
-| POST | `/v1/sessions/{id}/flows/wait` | Block until `count` (default 1, at least 1) flows with a final outcome match the flow filters (`rule`, `status`, `outcome`, `path`, `method`, `host`; query string) → `{matched, flows: [ids]}`, or 408; `timeout_ms` (default 5000, max 120000). Only flows of this run: requests that started at or after the last arm or reset (exact times) and, with `since`, after that flow id too (a log position); with `after`, only requests started after that mark (see `mark`: the way to check what an action caused). 409 if the session ends, is replaced or is reset meanwhile. "The fault was served", where `wait` is "a request arrived" |
+| POST | `/v1/sessions/{id}/mark` | `{mark}`: a point in the session's time. Take it right before an action; `flows/wait?after=MARK` then counts only requests that started after it, so a request already in flight (a background refresh) can't stand in, however late it finishes. It shows a request started after the mark, not that the action sent it |
+| POST | `/v1/sessions/{id}/flows/wait` | Block until `count` (default 1, at least 1) flows with a final outcome match the flow filters (`rule`, `status`, `outcome`, `path`, `method`, `host`; query string) → `{matched, flows: [ids]}`, or 408; `timeout_ms` (default 5000, max 120000). Only flows of this run: requests that started at or after the last arm or reset (exact times) and, with `since`, after that flow id too (a log position); with `after`, only requests started after that mark (see `mark`). 409 if the session ends, is replaced or is reset meanwhile. "The fault was served", where `wait` is "a request arrived" |
 | POST | `/v1/sessions/{id}/wait` | Block until `count` requests match: `{match, count?: 1, timeout_ms?: 5000}` (max 120000) → `{matched}`, or 408. Counts requests since the session's last arm or reset; `?since=<ms>` reaches that far back instead |
 | POST | `/v1/sessions/{id}/expect` | Add expectations |
 | POST | `/v1/sessions/{id}/verify` | Check expectations now → pass/fail with counts |
@@ -98,7 +98,7 @@ await s.expect([{ name: "bills, then the retry", match: { path: "/v2/bills" }, c
 await s.waitForFlow({ rule: "bills-503", status: 503 });                  // the fault was served
 const mark = await s.mark();
 // ...tap "Try again"
-await s.waitForFlow({ after: mark, host: "api.example.com", path: "/v2/bills", outcome: "forwarded", status: 200 }); // the retry got through
+await s.waitForFlow({ after: mark, host: "api.example.com", method: "GET", path: "/v2/bills", outcome: "forwarded", status: 200 }); // a retry got through
 const ended = await s.end();
 expect(ended.expectations.every((e) => e.passed)).toBe(true);
 ```

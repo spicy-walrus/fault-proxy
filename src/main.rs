@@ -152,6 +152,8 @@ enum Command {
         #[arg(long)]
         rule: Option<String>,
         #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
         status: Option<u16>,
         #[arg(long)]
         outcome: Option<String>,
@@ -659,8 +661,9 @@ async fn main() -> Result<()> {
                     print(&c.ok("POST", &format!("{session}/wait"), Some(&body)).await?);
                 }
                 Command::Mark => print(&c.ok("POST", &format!("{session}/mark"), None).await?),
-                Command::WaitFlow { rule, status, outcome, path, method, since, after, count, timeout_ms } => {
+                Command::WaitFlow { rule, host, status, outcome, path, method, since, after, count, timeout_ms } => {
                     let q = client::query(&[
+                        ("host", host),
                         ("since", since.map(|s| s.to_string())),
                         ("after", after.map(|s| s.to_string())),
                         ("rule", rule),

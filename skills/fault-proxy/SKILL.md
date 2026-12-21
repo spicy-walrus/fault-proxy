@@ -23,8 +23,9 @@ matching request gets. Everything is scoped to a **session**: one per device or 
 6. **Check the UI**, then the recovery: with `times: 1` the retry is forwarded. Take a mark right before the retry
    (`flow_mark`; CLI `mark`; npm `mark()`), then `wait_for_flow` with `after` that mark, the host, method and path,
    `outcome: forwarded` and `status: 200`: only a request started after the mark counts (a background refresh
-   already in flight can't, however late it finishes). It proves a matching request followed the tap, not that the
-   tap sent it. Then check the app shows its recovered state, not only that the error went away.
+   already in flight can't, however late it finishes). It proves a matching request started after the mark, not
+   that the tap sent it (a refresh starting between mark and tap would count too), so take the mark as close to the
+   tap as you can, and check the app shows its recovered state, not only that the error went away.
 7. **`verify`**, then **clean up**: `session end` (or `rule_disarm` the rule you armed), and switch device tunnels
    or proxies back off. A `verify` with no expectations proves nothing: add one (`expect_add`) for what the test
    claims, such as "the bills call was made twice".

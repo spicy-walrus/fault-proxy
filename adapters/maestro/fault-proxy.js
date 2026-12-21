@@ -6,7 +6,8 @@
 //               requests started after it count (a background request already in flight can't stand in)
 //   wait:       MATCH (JSON text), COUNT (default 1), TIMEOUT_MS (default 30000) -> output.faultMatched
 //               (a request arrived)
-//   wait-flow:  RULE_ID and/or STATUS, OUTCOME, FLOW_PATH, METHOD, HOST, AFTER; COUNT, TIMEOUT_MS -> output.faultFlows
+//   wait-flow:  RULE_ID and/or STATUS, OUTCOME, FLOW_PATH, METHOD, HOST, AFTER (a mark), SINCE (a flow id);
+//               COUNT, TIMEOUT_MS -> output.faultFlows
 //               (the fault was served by that rule, or the retry was forwarded: prefer it to `wait`)
 //   verify:     fails the step if any expectation is unmet
 //   disarm:     the rule this flow armed (output.faultRuleId), or RULE_ID; nothing if it armed none (use it in
@@ -38,6 +39,7 @@ var flowPath = typeof FLOW_PATH !== 'undefined' ? String(FLOW_PATH) : '';
 var method = typeof METHOD !== 'undefined' ? String(METHOD) : '';
 var host = typeof HOST !== 'undefined' ? String(HOST) : '';
 var after = typeof AFTER !== 'undefined' ? String(AFTER) : '';
+var since = typeof SINCE !== 'undefined' ? String(SINCE) : '';
 var count = typeof COUNT !== 'undefined' && COUNT !== '' ? Number(COUNT) : 1;
 var timeout = typeof TIMEOUT_MS !== 'undefined' && TIMEOUT_MS !== '' ? Number(TIMEOUT_MS) : 30000;
 
@@ -57,6 +59,7 @@ if (ACTION === 'arm') {
   if (method) q.push('method=' + encodeURIComponent(method));
   if (host) q.push('host=' + encodeURIComponent(host));
   if (after) q.push('after=' + encodeURIComponent(after));
+  if (since) q.push('since=' + encodeURIComponent(since));
   output.faultFlows = call('POST', '/flows/wait?' + q.join('&')).flows;
 } else if (ACTION === 'verify') {
   var result = call('POST', '/verify');

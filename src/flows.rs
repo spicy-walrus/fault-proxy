@@ -55,6 +55,7 @@ pub struct FlowLog {
 
 impl Default for FlowLog {
     fn default() -> Self {
+        epoch();
         let started_unix_ms =
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
         Self { started: Instant::now(), started_unix_ms, next_id: 1, cleared_below: 1, flows: VecDeque::new(), summary: Summary::default() }
@@ -72,6 +73,13 @@ pub struct NewFlow {
     pub status: Option<u16>,
     pub outcome: String,
     pub rule: Option<String>,
+}
+
+/// The daemon's time origin for marks: set when the first flow log is made (before any flow can be recorded), so
+/// every request start is after it.
+fn epoch() -> &'static Instant {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(Instant::now)
 }
 
 impl FlowLog {
@@ -149,16 +157,16 @@ impl FlowLog {
         }
     }
 
-    /// A point in this log's time (nanoseconds from its start): `mark(now)` before an action, then only flows whose
-    /// request started at or after it (`started_after`) are the action's. A request already in flight at the mark
-    /// is not, however late it finishes.
+    /// A point in the daemon's time (nanoseconds from one start for the whole process, so a mark means the same in
+    /// every session, a recreated one included): `mark(now)` before an action, then only flows whose request started
+    /// at or after it (`started_after`). A request already in flight at the mark is not, however late it finishes.
     pub fn mark(&self, t: Instant) -> u64 {
-        u64::try_from(t.saturating_duration_since(self.started).as_nanos()).unwrap_or(u64::MAX)
+        u64::try_from(t.saturating_duration_since(*epoch()).as_nanos()).unwrap_or(u64::MAX)
     }
 
     /// Whether `f`'s request started at or after `mark` (see `mark`).
     pub fn started_after(&self, f: &Flow, mark: u64) -> bool {
-        f.started.is_some_and(|t| t >= self.started + std::time::Duration::from_nanos(mark))
+        mark == 0 || f.started.is_some_and(|t| t >= *epoch() + std::time::Duration::from_nanos(mark))
     }
 
     /// The flows, oldest first, without copying them.
@@ -353,6 +361,21 @@ mod tests {
         log.finish(d, 9, "throttled-pending", "throttled-incomplete");
         assert!(log.summary().by_outcome.is_empty());
         assert!(!log.live(d) && log.record(flow(), Instant::now()) > d, "ids are never reused");
+    }
+
+    #[test]
+    fn a_mark_is_on_one_clock_for_every_log_and_zero_means_no_limit() {
+        let a = FlowLog::default();
+        let f = |log: &mut FlowLog| {
+            let id = log.record(NewFlow { host: "h".into(), outcome: "served".into(), ..Default::default() }, Instant::now());
+            log.get(id).unwrap().clone()
+        };
+        let mut b = FlowLog::default();
+        let early = f(&mut b);
+        let mark = a.mark(Instant::now()); // taken on one log...
+        let late = f(&mut b); // ...read on another (a session recreated meanwhile)
+        assert!(b.started_after(&late, mark) && !b.started_after(&early, mark), "the same clock in both");
+        assert!(b.started_after(&early, 0), "no mark, no limit");
     }
 
     #[test]

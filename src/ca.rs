@@ -62,6 +62,14 @@ pub fn pem_certificate(pem: &str) -> Option<String> {
     pem_blocks(pem).into_iter().find(|b| b.starts_with("-----BEGIN CERTIFICATE"))
 }
 
+/// A DER certificate as PEM text (64-character lines).
+pub fn der_to_pem(der: &[u8]) -> String {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+    let lines: Vec<&str> = b64.as_bytes().chunks(64).filter_map(|c| std::str::from_utf8(c).ok()).collect();
+    format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", lines.join("\n"))
+}
+
 /// The first certificate in a PEM file, as DER (e.g. another proxy's CA, to trust upstream).
 pub fn pem_certificate_der(pem: &str) -> Result<Vec<u8>> {
     let cert = pem_certificate(pem).context("no certificate")?;

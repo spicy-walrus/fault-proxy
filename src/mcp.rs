@@ -289,6 +289,9 @@ impl FaultProxyMcp {
         let name = Self::named(&p.name)?;
         // Staged before ending, so a bad path fails while the session still exists; dropped (removed) on any failure.
         let staged = p.har_path.as_deref().map(stage_new).transpose()?;
+        if p.har_share == Some(true) && p.har_path.is_none() {
+            return Err(McpError::invalid_params("har_share needs har_path (the share-safe HAR is written there)".to_string(), None));
+        }
         if p.har_share == Some(true) && !crate::client::supports(&self.client, "har_share").await.map_err(|e| McpError::internal_error(format!("{e:#}"), None))? {
             return Ok(CallToolResult::structured_error(json!({"error": "this daemon can't make a share-safe HAR (it is older than this client); the session was not ended"})));
         }

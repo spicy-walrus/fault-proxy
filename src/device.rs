@@ -86,7 +86,8 @@ fn other_owner(devices: &Path, dir: &Path, serial: &str) -> Result<Option<PathBu
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).context("read the device's owner record"),
     };
-    if owner == dir {
+    // The same home under another spelling (a symlink, `..`) is this home, never "another".
+    if std::fs::canonicalize(&owner).map_or(owner == dir, |o| o == dir) {
         return Ok(None);
     }
     // Their journal unreadable: assume they still hold it (the safe side).
@@ -98,11 +99,18 @@ fn set_owner(devices: &Path, dir: &Path, serial: &str, ours: bool) -> Result<()>
     if ours {
         write_atomically(&path, &dir.to_string_lossy())
     } else {
-        if std::fs::read_to_string(&path).is_ok_and(|t| Path::new(t.trim()) == dir) {
+        if std::fs::read_to_string(&path).is_ok_and(|t| std::fs::canonicalize(t.trim()).map_or(Path::new(t.trim()) == dir, |o| o == dir)) {
             std::fs::remove_file(&path).context("remove the device's owner record")?;
         }
         Ok(())
     }
+}
+
+/// A config home as one canonical path (created if missing): owner records compare homes, and the same folder
+/// reached through a symlink or a relative path must be recognised as the same home.
+fn home(dir: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    std::fs::canonicalize(dir).with_context(|| format!("resolve {}", dir.display()))
 }
 
 /// Write a file as a whole or not at all: a temporary file beside it, then a rename.
@@ -143,8 +151,8 @@ pub fn proxy_for(serial: &str, port: u16) -> String {
 /// Point a device at `port`. Journals first, so a failure halfway can still be restored.
 pub fn attach(dir: &Path, serial: &str, port: u16, ca_pem: Option<&str>) -> Result<Entry> {
     let devices = devices_dir()?;
-    // Absolute: the owner record names this home, and another process may read it from another folder.
-    let dir = &std::path::absolute(dir)?;
+    // Canonical: the owner record names this home, read by other processes from other folders and spellings.
+    let dir = &home(dir)?;
     locked(dir, || attach_locked(&devices, dir, serial, port, ca_pem))?
 }
 
@@ -190,8 +198,11 @@ fn attach_locked(devices: &Path, dir: &Path, serial: &str, port: u16, ca_pem: Op
     if let (Some(pem), Some(target)) = (ca_pem, &entry.ca_file) {
         let (placed, result) = install_ca(serial, pem, target);
         if let Err(e) = result {
-            if !placed {
-                // Not ours in the slot: no right to delete it later. The rest of the entry stays journaled.
+            // A failed link may still have placed the file (the reply was lost): look before giving up the record.
+            // Ours in the slot, or no answer at all: keep it (undo removes it only while it holds exactly our
+            // certificate). Free or someone else's: no right to delete it later, so the CA part is dropped.
+            let keep = placed || read_slot(serial, target).map_or(true, |read| ca_slot(&read, pem) == Slot::Ours);
+            if !keep {
                 if let Some(mine) = entries.iter_mut().find(|x| x.serial == serial) {
                     (mine.ca_file, mine.ca_cert) = (None, None);
                 }
@@ -208,7 +219,7 @@ fn attach_locked(devices: &Path, dir: &Path, serial: &str, port: u16, ca_pem: Op
 /// Undo one device's changes and drop its journal entry.
 pub fn detach(dir: &Path, serial: &str) -> Result<Entry> {
     let devices = devices_dir()?;
-    let dir = &std::path::absolute(dir)?;
+    let dir = &home(dir)?;
     locked(dir, || detach_locked(&devices, dir, serial))?
 }
 
@@ -266,7 +277,7 @@ fn flush(serial: &str) {
 /// Undo every journaled change. Devices that aren't connected stay in the journal.
 pub fn restore(dir: &Path) -> Vec<(String, Result<()>)> {
     devices_dir()
-        .and_then(|devices| Ok((devices, std::path::absolute(dir)?)))
+        .and_then(|devices| Ok((devices, home(dir)?)))
         .and_then(|(devices, dir)| locked(&dir, || restore_locked(&devices, &dir)))
         .unwrap_or_else(|e| vec![("journal".into(), Err(e))])
 }
@@ -288,9 +299,13 @@ fn restore_locked(devices: &Path, dir: &Path) -> Vec<(String, Result<()>)> {
             }
             None => undo(&e),
         });
-        if r.is_err() && !stale {
-            left.push(e.clone());
-        }
+        let r = match r {
+            Err(err) if !stale => {
+                left.push(e.clone());
+                Err(anyhow!("{err:#}; still in the journal"))
+            }
+            other => other,
+        };
         report.push((e.serial.clone(), r));
     }
     // Owner records go only once the journal no longer holds the entries; if it can't be saved, they stay.
@@ -300,7 +315,8 @@ fn restore_locked(devices: &Path, dir: &Path) -> Vec<(String, Result<()>)> {
     }
     for (serial, r) in &mut report {
         if r.is_ok() && serial.as_str() != "journal" {
-            *r = set_owner(devices, dir, serial, false);
+            // Under the device's lock again: another home may be attaching it right now.
+            *r = device_lock(devices, serial).and_then(|_held| set_owner(devices, dir, serial, false));
         }
     }
     report
@@ -332,13 +348,21 @@ fn ca_user_store_path(pem: &str) -> Result<String> {
 /// successful listing of the folder (or, when the folder is missing, of its parent), so a lookup that failed is
 /// never taken for a free slot (`exit 3` is an adb error). Nothing is created here: the folder belongs to Android.
 fn read_slot(serial: &str, file: &str) -> Result<String> {
+    adb(serial, &["shell", &slot_command(file)])
+}
+
+/// The shell for `read_slot` (POSIX sh, toybox): the slot's PRESENT + base64 contents, ABSENT, or exit 3.
+fn slot_command(file: &str) -> String {
     let (dir, name) = file.rsplit_once('/').unwrap_or(("/", file));
     let parent = dir.rsplit_once('/').map_or("/", |(p, _)| if p.is_empty() { "/" } else { p });
-    // Present or absent as the folder's own listing says (not a separate lookup that could fail on its own); a
-    // listed file that can't be read is an error, never absent.
-    adb(
-        serial,
-        &["shell", &format!("if L=$(ls -a {dir} 2>/dev/null); then if printf '%s\\n' \"$L\" | grep -qxF {name}; then echo {PRESENT}; base64 {file} || exit 3; else echo {ABSENT}; fi; elif ls -a {parent} 2>/dev/null | grep -qxF {dn} ; then exit 3; elif ls {parent} >/dev/null 2>&1; then echo {ABSENT}; else exit 3; fi", dn = dir.rsplit('/').next().unwrap_or(dir))],
+    // Present or absent as one listing says (not a separate lookup that could fail on its own). Each listing is
+    // read once; grep's 0 is a match, 1 a clean miss, anything else (and any failed listing) an error, never absent.
+    let dn = dir.rsplit('/').next().unwrap_or(dir);
+    format!(
+            "if [ -d {dir} ]; then L=$(ls -a {dir}) || exit 3; printf '%s\\n' \"$L\" | grep -qxF {name}; r=$?; \
+             if [ $r = 0 ]; then echo {PRESENT}; base64 {file} || exit 3; elif [ $r = 1 ]; then echo {ABSENT}; else exit 3; fi; \
+             else P=$(ls -a {parent}) || exit 3; printf '%s\\n' \"$P\" | grep -qxF {dn}; r=$?; \
+             if [ $r = 1 ]; then echo {ABSENT}; else exit 3; fi; fi"
     )
 }
 
@@ -520,6 +544,72 @@ mod tests {
         std::fs::remove_dir_all(&devices).unwrap();
     }
 
+    /// Run `slot_command` in a local POSIX shell (with a `base64 FILE` shim, as toybox takes it).
+    fn run_slot(root: &Path, file: &Path) -> (Option<i32>, String) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let shim = root.join("shim");
+        std::fs::create_dir_all(&shim).unwrap();
+        std::fs::write(shim.join("base64"), "#!/bin/sh\nexec /usr/bin/base64 -i \"$1\" 2>/dev/null || exec /usr/bin/base64 \"$1\"\n").unwrap();
+        std::fs::set_permissions(shim.join("base64"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", shim.display(), std::env::var("PATH").unwrap_or_default());
+        let out = std::process::Command::new("/bin/sh").arg("-c").arg(slot_command(file.to_str().unwrap())).env("PATH", path).output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    #[test]
+    fn the_slot_read_says_present_or_absent_only_from_a_listing_it_could_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = scratch("slot-sh");
+        let dir = root.join("cacerts-added");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("abcd1234.0");
+        assert_eq!(run_slot(&root, &file), (Some(0), format!("{ABSENT}\n")), "folder there, file not");
+        std::fs::write(&file, b"\x30\x82binary").unwrap();
+        let (code, out) = run_slot(&root, &file);
+        assert_eq!(code, Some(0));
+        assert!(out.starts_with(&format!("{PRESENT}\n")) && out.contains("MIJiaW5hcnk="), "{out}");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = run_slot(&root, &file).0;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(unreadable, Some(3), "listed but unreadable is an error, never absent");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unlistable = run_slot(&root, &file).0;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(unlistable, Some(3), "a folder that can't be listed is an error");
+        let missing = root.join("not-yet/x.0");
+        assert_eq!(run_slot(&root, &missing), (Some(0), format!("{ABSENT}\n")), "no folder yet, parent listable: absent");
+        let locked = root.join("locked");
+        std::fs::create_dir_all(locked.join("inner")).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let blind = run_slot(&root, &locked.join("inner/x.0")).0;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(blind, Some(3), "a parent that can't be listed is an error, never absent");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_same_home_through_a_symlink_is_never_another_owner() {
+        let root = scratch("alias");
+        let (devices, real) = (root.join("devices"), root.join("real-home"));
+        std::fs::create_dir_all(&devices).unwrap();
+        std::fs::create_dir_all(&real).unwrap();
+        let alias = root.join("alias-home");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let entry = Entry { serial: "emulator-5554".into(), previous_proxy: String::new(), proxy: "10.0.2.2:1".into(), reverse_port: None, ca_file: None, ca_cert: None };
+        // Attached through the alias (recorded canonically), detached through the real path, and the other way.
+        let (via_alias, via_real) = (home(&alias).unwrap(), home(&real).unwrap());
+        assert_eq!(via_alias, via_real, "one canonical home");
+        save(&via_alias, std::slice::from_ref(&entry)).unwrap();
+        set_owner(&devices, &via_alias, "emulator-5554", true).unwrap();
+        assert_eq!(other_owner(&devices, &via_real, "emulator-5554").unwrap(), None, "not someone else: no stale-drop");
+        // A record written with the alias spelling (as an older build would) is still recognised.
+        std::fs::write(owner_path(&devices, "emulator-5554"), alias.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(other_owner(&devices, &via_real, "emulator-5554").unwrap(), None);
+        set_owner(&devices, &via_real, "emulator-5554", false).unwrap();
+        assert!(!owner_path(&devices, "emulator-5554").exists(), "and released by the real path");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn a_device_file_name_is_a_plain_file_name() {
         assert_eq!(device_file_name("emulator-5554"), "emulator-5554");
@@ -530,10 +620,10 @@ mod tests {
     #[test]
     fn a_device_attached_from_one_home_is_refused_to_another_until_detached_there() {
         let root = scratch("owner");
-        let (devices, a, b) = (root.join("devices"), root.join("home-a"), root.join("home-b"));
-        for d in [&devices, &a, &b] {
-            std::fs::create_dir_all(d).unwrap();
-        }
+        let devices = root.join("devices");
+        std::fs::create_dir_all(&devices).unwrap();
+        // Homes as attach/detach see them: canonical (on macOS the temp folder itself is behind a symlink).
+        let (a, b) = (home(&root.join("home-a")).unwrap(), home(&root.join("home-b")).unwrap());
         let entry = |serial: &str| Entry { serial: serial.into(), previous_proxy: String::new(), proxy: "10.0.2.2:1".into(), reverse_port: None, ca_file: None, ca_cert: None };
         assert_eq!(other_owner(&devices, &b, "emulator-5554").unwrap(), None, "nobody has it");
         save(&a, &[entry("emulator-5554")]).unwrap();
@@ -587,6 +677,9 @@ mod tests {
         assert!(journal(&dir).unwrap().len() == 1 && !dir.read_dir().unwrap().any(|f| f.unwrap().file_name().to_string_lossy().contains("tmp-")), "written whole, no temporary file left");
         save(&dir, &[]).unwrap();
         assert!(!journal_path(&dir).exists());
+        save(&dir, &[]).unwrap(); // nothing to remove: fine
+        std::fs::create_dir_all(journal_path(&dir).join("x")).unwrap();
+        assert!(save(&dir, &[]).is_err(), "a journal that can't be removed is an error, not silently kept");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

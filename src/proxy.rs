@@ -531,7 +531,6 @@ async fn forward(req: Request, shared: &Shared) -> Result<Response, BoxError> {
 
 /// A `forward` rule's rewrite, applied to the real response.
 async fn rewrite_response(resp: Response, fw: &Forward) -> Result<(Response, &'static str), BoxError> {
-    use futures_util::StreamExt as _;
     let Some(rw) = &fw.rewrite else { return Ok((resp, "forwarded")) };
     if !rw.only_status.contains(&resp.status().as_u16()) {
         return Ok((resp, "forwarded"));
@@ -555,54 +554,71 @@ async fn rewrite_response(resp: Response, fw: &Forward) -> Result<(Response, &'s
         apply_head(&mut parts)?;
         return Ok((Response::from_parts(parts, body), "rewritten"));
     }
-    // A body rewrite needs the whole body: at most MAX_BODY of it. Bigger, or a read error, is a rewrite that can't
-    // be done, handled like any other (`on_error`), with what was read sent on ahead of the rest.
-    let (read, rest) = read_up_to(body, MAX_BODY).await;
-    let whole = match (read, rest) {
-        (Ok(bytes), None) => Ok(bytes),
-        (Ok(prefix), Some(rest)) => Err((prefix, Some(rest))),
-        (Err(prefix), _) => Err((prefix, None)),
-    };
-    let rewritten = whole.as_ref().map_err(|_| ()).and_then(|bytes| rewrite_body(bytes, rw).map_err(|_| ()));
-    match (rewritten, whole) {
-        (Ok(new_body), _) => {
+    // A body rewrite needs the whole body: at most MAX_BODY of it, within REWRITE_READ_LIMIT. Too big (declared or
+    // read), too slow, or an error: a rewrite that can't be done, handled like any other (`on_error`), with the body
+    // passed on unchanged: what was read first, then the rest, then its trailers.
+    let declared = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
+    let read = if declared.is_some_and(|n| n > MAX_BODY) { Read { data: Bytes::new(), trailers: None, rest: Some(body), whole: false } } else { read_up_to(body, MAX_BODY, REWRITE_READ_LIMIT).await };
+    let rewritten = if read.whole { rewrite_body(&read.data, rw).ok() } else { None };
+    match rewritten {
+        Some(new_body) => {
             apply_head(&mut parts)?;
             parts.headers.remove(header::CONTENT_LENGTH);
+            // Trailers describe the original body (a checksum, say): not sent with a rewritten one.
             Ok((Response::from_parts(parts, Body::from(new_body)), "rewritten"))
         }
-        (Err(()), _) if fw.on_error == OnError::Fail => Ok((json_response(StatusCode::BAD_GATEWAY, r#"{"error":"rewrite-failed","by":"fault-proxy"}"#), "rewrite-failed")),
-        (Err(()), Ok(bytes)) => Ok((Response::from_parts(parts, Body::from(bytes)), "rewrite-skipped")),
-        (Err(()), Err((prefix, rest))) => {
-            // Too big (or cut off): passed on unchanged, the bytes already read first.
-            let head = stream::once(async move { Ok::<_, BoxError>(rama::http::body::Frame::data(prefix)) });
-            let body = match rest {
-                Some(rest) => Body::from_frame_stream(head.chain(rama::http::body::util::BodyStream::new(rest))),
-                None => Body::from_frame_stream(head.chain(stream::once(async { Err::<rama::http::body::Frame<Bytes>, BoxError>("upstream body ended with an error".into()) }))),
-            };
-            Ok((Response::from_parts(parts, body), "rewrite-skipped"))
+        None if fw.on_error == OnError::Fail => Ok((json_response(StatusCode::BAD_GATEWAY, r#"{"error":"rewrite-failed","by":"fault-proxy"}"#), "rewrite-failed")),
+        None => Ok((Response::from_parts(parts, read.into_body()), "rewrite-skipped")),
+    }
+}
+
+/// How long a body rewrite may spend reading the body before it gives up and passes it on unchanged.
+const REWRITE_READ_LIMIT: Duration = Duration::from_secs(30);
+
+/// What `read_up_to` got: `whole` when the body ended cleanly within the cap and the time limit (then `data` is all
+/// of it and `trailers` its trailers); otherwise `rest` holds what is still to come (none after an error).
+struct Read {
+    data: Bytes,
+    trailers: Option<rama::http::HeaderMap>,
+    rest: Option<Body>,
+    whole: bool,
+}
+
+impl Read {
+    /// The body as it came: what was read, then the rest, then the trailers. A read that failed ends with an error.
+    fn into_body(self) -> Body {
+        use futures_util::StreamExt as _;
+        use rama::http::body::Frame;
+        let failed = !self.whole && self.rest.is_none();
+        let head = stream::iter([Ok::<_, BoxError>(Frame::data(self.data))].into_iter().chain(self.trailers.map(|t| Ok(Frame::trailers(t)))));
+        match self.rest {
+            Some(rest) => Body::from_frame_stream(head.chain(rama::http::body::util::BodyStream::new(rest))),
+            None if failed => Body::from_frame_stream(head.chain(stream::once(async { Err::<Frame<Bytes>, BoxError>("upstream body ended with an error".into()) }))),
+            None => Body::from_frame_stream(head),
         }
     }
 }
 
-/// Read `body` until it ends or holds more than `cap` bytes. Ended: `(Ok(all), None)`. Over the cap: `(Ok(what was
-/// read), Some(the rest))`, nothing lost. A read error: `(Err(what was read), None)`.
-async fn read_up_to(body: Body, cap: usize) -> (Result<Bytes, Bytes>, Option<Body>) {
+/// Read `body` until it ends, holds more than `cap` bytes, or `limit` has passed. Nothing is lost: what wasn't
+/// read is left in `rest`.
+async fn read_up_to(body: Body, cap: usize, limit: Duration) -> Read {
     use futures_util::StreamExt as _;
+    let deadline = tokio::time::Instant::now() + limit;
     let mut frames = rama::http::body::util::BodyStream::new(body);
-    let mut read = Vec::new();
-    while read.len() <= cap {
-        match frames.next().await {
-            Some(Ok(frame)) => {
-                if let Some(d) = frame.data_ref() {
-                    read.extend_from_slice(d);
-                }
-            }
-            Some(Err(_)) => return (Err(Bytes::from(read)), None),
-            None => return (Ok(Bytes::from(read)), None),
+    let mut data = Vec::new();
+    let mut trailers = None;
+    while data.len() <= cap {
+        match tokio::time::timeout_at(deadline, frames.next()).await {
+            Ok(Some(Ok(frame))) => match frame.into_data() {
+                Ok(d) => data.extend_from_slice(&d),
+                Err(f) => trailers = f.into_trailers().ok(),
+            },
+            Ok(Some(Err(_))) => return Read { data: Bytes::from(data), trailers, rest: None, whole: false },
+            Ok(None) => return Read { data: Bytes::from(data), trailers, rest: None, whole: true },
+            Err(_) => break, // too slow: give up, keep the rest
         }
     }
-    let rest = Body::from_frame_stream(frames);
-    (Ok(Bytes::from(read)), Some(rest))
+    Read { data: Bytes::from(data), trailers, rest: Some(Body::from_frame_stream(frames)), whole: false }
 }
 
 /// Apply a JSON merge patch (RFC 7386) and JSON Pointer sets to a JSON body.
@@ -954,6 +970,43 @@ mod tests {
         let (done, f) = outcome();
         drain(pace(body(vec![Ok(Frame::data(Bytes::from_static(b"ab")))]), 1000, Duration::ZERO, Some(2), f)).await;
         assert_eq!(*done.lock().unwrap(), [true]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rewrite_read_keeps_everything_it_does_not_use() {
+        let mut trailers = rama::http::HeaderMap::new();
+        trailers.insert("x-checksum", HeaderValue::from_static("abc"));
+        let data_of = |out: &[(Duration, Result<Frame<Bytes>, String>)]| -> Vec<u8> { out.iter().filter_map(|(_, f)| f.as_ref().ok()?.data_ref().map(|d| d.to_vec())).flatten().collect() };
+        // Whole, with trailers: both kept, and passed on unchanged as a skip.
+        let r = read_up_to(body(vec![Ok(Frame::data(Bytes::from_static(b"not json"))), Ok(Frame::trailers(trailers.clone()))]), 100, Duration::from_secs(30)).await;
+        assert!(r.whole && r.trailers.is_some());
+        let out = drain(r.into_body()).await;
+        assert_eq!(data_of(&out), b"not json");
+        assert!(out.last().unwrap().1.as_ref().unwrap().trailers_ref().is_some_and(|t| t["x-checksum"] == "abc"), "trailers kept on a skip");
+        // Over the cap: what was read, then the rest, nothing lost.
+        let r = read_up_to(body(vec![Ok(Frame::data(Bytes::from_static(b"abcdef"))), Ok(Frame::data(Bytes::from_static(b"ghi")))]), 4, Duration::from_secs(30)).await;
+        assert!(!r.whole && r.rest.is_some());
+        assert_eq!(data_of(&drain(r.into_body()).await), b"abcdefghi");
+        // A stream that stalls: given up on at the limit, the rest still flows.
+        let slow = Body::from_frame_stream(stream::unfold(0u8, |n| async move {
+            match n {
+                0 => Some((Ok::<_, BoxError>(Frame::data(Bytes::from_static(b"first"))), 1)),
+                1 => {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    Some((Ok(Frame::data(Bytes::from_static(b"-late"))), 2))
+                }
+                _ => None,
+            }
+        }));
+        let t = tokio::time::Instant::now();
+        let r = read_up_to(slow, 100, Duration::from_secs(30)).await;
+        assert_eq!(t.elapsed(), Duration::from_secs(30), "gave up at the limit");
+        assert!(!r.whole);
+        assert_eq!(data_of(&drain(r.into_body()).await), b"first-late");
+        // An error mid-read: what was read, then the error.
+        let r = read_up_to(body(vec![Ok(Frame::data(Bytes::from_static(b"ab"))), Err("died".into())]), 100, Duration::from_secs(30)).await;
+        assert!(!r.whole && r.rest.is_none());
+        assert!(drain(r.into_body()).await.last().unwrap().1.is_err());
     }
 
     #[tokio::test]

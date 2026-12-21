@@ -272,8 +272,12 @@ The QR code and file hold this phone's private key; don't share them.", peer.nam
 enum CaAction {
     /// Print the CA certificate's SHA-256 fingerprint and file location.
     Show,
-    /// Write the CA certificate (DER, for phones) to a file.
-    Export { out: PathBuf },
+    /// Write the CA certificate to a file: DER (for phones), or PEM with --pem (for curl, Node, Python). Never the key.
+    Export {
+        out: PathBuf,
+        #[arg(long)]
+        pem: bool,
+    },
 }
 
 fn print(v: &Value) {
@@ -396,7 +400,7 @@ async fn main() -> Result<()> {
             for (serial, r) in &report {
                 match r {
                     Ok(()) => println!("{serial}: restored"),
-                    Err(e) => { failed = true; println!("{serial}: NOT restored ({e}); still in the journal") }
+                    Err(e) => { failed = true; println!("{serial}: NOT restored ({e:#})") }
                 }
             }
             if report.is_empty() { println!("nothing to restore"); }
@@ -457,7 +461,11 @@ async fn main() -> Result<()> {
         Command::Wg { action: WgAction::Peer { action } } => {
             use fault_proxy::wireguard;
             match action {
-                PeerAction::Add { name, endpoint: e } => show_peer(&dir, &wireguard::add_peer(&dir, &name)?, endpoint(&e)?)?,
+                PeerAction::Add { name, endpoint: e } => {
+                    // The endpoint first: a typo must not leave a peer behind that blocks the corrected retry.
+                    let at = endpoint(&e)?;
+                    show_peer(&dir, &wireguard::add_peer(&dir, &name)?, at)?
+                }
                 PeerAction::Config { name, endpoint: e } => {
                     let peer = wireguard::list_peers(&dir)?.into_iter().find(|p| p.name == name).with_context(|| format!("no peer {name}"))?;
                     show_peer(&dir, &peer, endpoint(&e)?)?;
@@ -488,8 +496,9 @@ async fn main() -> Result<()> {
             let ca = Ca::load_or_create(&dir.join("ca.pem"))?;
             match action {
                 CaAction::Show => println!("{}\nsha256 {}", dir.join("ca.pem").display(), control::fingerprint(ca.cert_der())),
-                CaAction::Export { out } => {
-                    std::fs::write(&out, ca.cert_der())?;
+                CaAction::Export { out, pem } => {
+                    let bytes = if pem { fault_proxy::ca::der_to_pem(ca.cert_der()).into_bytes() } else { ca.cert_der().to_vec() };
+                    std::fs::write(&out, bytes)?;
                     println!("wrote {} (sha256 {})", out.display(), control::fingerprint(ca.cert_der()));
                 }
             }

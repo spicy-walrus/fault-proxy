@@ -68,7 +68,7 @@ fn session_end_share_against_an_older_daemon_refuses_before_ending() {
 
 #[test]
 fn har_share_refuses_an_unmarked_har_and_writes_nothing() {
-    let (addr, _) = stub_daemon(|_, _| r#"{"log":{"entries":[{"request":{"url":"https://h/accounts/123"},"response":{}}]}}"#.into());
+    let (addr, _) = stub_daemon(|_, _| r#"{"log":{"entries":[{"request":{"method":"GET","url":"https://h/accounts/123"},"response":{"status":200}}]}}"#.into());
     let dir = std::env::temp_dir().join(format!("fp-cli-har-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("dir");
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
@@ -84,4 +84,61 @@ fn har_share_refuses_an_unmarked_har_and_writes_nothing() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(!out.status.success() && err.contains("ignored share"), "{err}");
     assert!(files.is_empty(), "nothing written: {files:?}");
+}
+
+fn run(home: &std::path::Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy")).args(args).env("FAULT_PROXY_HOME", home).output().expect("run fault-proxy")
+}
+
+#[test]
+fn ca_export_writes_der_or_pem_of_the_same_certificate_and_never_the_key() {
+    let home = std::env::temp_dir().join(format!("fp-cli-ca-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let (der, pem) = (home.join("ca.der"), home.join("ca.crt"));
+    assert!(run(&home, &["ca", "export", der.to_str().expect("path")]).status.success());
+    assert!(run(&home, &["ca", "export", "--pem", pem.to_str().expect("path")]).status.success());
+    let (der, pem) = (std::fs::read(&der).expect("der"), std::fs::read_to_string(&pem).expect("pem"));
+    let _ = std::fs::remove_dir_all(&home);
+    assert!(pem.starts_with("-----BEGIN CERTIFICATE-----\n") && !pem.contains("PRIVATE KEY"), "{pem}");
+    assert_eq!(fault_proxy::ca::pem_certificate_der(&pem).expect("parses"), der, "the same certificate");
+}
+
+#[test]
+fn a_wireguard_peer_with_a_bad_endpoint_is_not_written() {
+    let home = std::env::temp_dir().join(format!("fp-cli-wg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let bad = run(&home, &["wg", "peer", "add", "pixel", "--endpoint", "192.168.1.300"]);
+    assert!(!bad.status.success(), "a typo is refused");
+    let list = String::from_utf8_lossy(&run(&home, &["wg", "peer", "list"]).stdout).to_string();
+    let retry = run(&home, &["wg", "peer", "add", "pixel", "--endpoint", "192.168.1.30"]);
+    let _ = std::fs::remove_dir_all(&home);
+    assert!(!list.contains("pixel"), "nothing written by the failed add: {list}");
+    assert!(retry.status.success(), "the corrected retry works: {}", String::from_utf8_lossy(&retry.stderr));
+}
+
+#[test]
+fn session_end_share_against_a_current_daemon_writes_the_shared_har() {
+    let (addr, seen) = stub_daemon(|_, path| {
+        if path == "/v1/health" {
+            r#"{"version":"0.3.0","features":["har_share"]}"#.into()
+        } else {
+            r#"{"ended":"s","flows":{"total":1},"rules":[],"expectations":[],"har":{"log":{"_shared":true,"entries":[{"request":{"method":"GET","url":"https://h/accounts/{id}"},"response":{"status":200}}]}}}"#.into()
+        }
+    });
+    let dir = std::env::temp_dir().join(format!("fp-cli-share-ok-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
+        .args(["session", "end", "s", "--har"])
+        .arg(dir.join("run.har"))
+        .arg("--share")
+        .env("FAULT_PROXY_HOME", &dir)
+        .env("FAULT_PROXY_CONTROL", &addr)
+        .env("FAULT_PROXY_SECRET", "x")
+        .output()
+        .expect("run fault-proxy");
+    let har = std::fs::read_to_string(dir.join("run.har")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(seen.lock().expect("log").iter().any(|r| r == "DELETE /v1/sessions/s?har=1&share=1"), "{:?}", seen.lock().expect("log"));
+    assert!(har.contains("accounts/{id}"), "{har}");
 }

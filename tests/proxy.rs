@@ -917,7 +917,9 @@ async fn truncate_cuts_a_stream_without_waiting_for_its_end() {
     let cut = https(&exact, &exact.proxy_ca, &get("/stream")).await.unwrap_or_else(|e| e);
     assert!(t.elapsed() < Duration::from_millis(1500), "exactly the cut, then a pause: cut at once, not after it: {:?}", t.elapsed());
     assert!(cut.ends_with("\r\n\r\nfirst-frame\n"), "{cut:?}");
-    assert!(fault_proxy::rules::parse("version: 1\nrules:\n  - match: { path: /x }\n    fail: { kind: truncate, after_bytes: 9000000 }\n").is_err(), "a cut past 8 MB is refused");
+    assert!(fault_proxy::rules::parse("version: 1\nrules:\n  - match: { path: /x }\n    fail: { kind: truncate, after_bytes: 8388609 }\n").is_err(), "a cut past 8 MB is refused");
+    assert!(fault_proxy::rules::parse("version: 1\nrules:\n  - match: { path: /x }\n    fail: { kind: truncate, after_bytes: 8388608 }\n").is_ok(), "8 MB exactly is fine");
+    assert_eq!(fault_proxy::rules::MAX_TRUNCATE_AFTER, 8 * 1024 * 1024);
     let h = harness(&format!("{TARGET}rules:\n  - match: {{ path: /stream }}\n    fail: {{ kind: truncate, after_bytes: 5 }}\n"), false).await;
     let t = Instant::now();
     let cut = https(&h, &h.proxy_ca, &get("/stream")).await.unwrap_or_else(|e| e);

@@ -65,7 +65,7 @@ An [upstream proxy](docs/spec/04-cli.md) is optional. If you add `--upstream-ca`
 
 - Use test accounts. On the selected session's targets, methods other than GET, HEAD and OPTIONS are blocked unless answered locally or allowed by `allow_writes`. Other hosts can still receive writes.
 - Keep the CA private key, control secret and WireGuard keys private. The [control API](docs/spec/02-control-api.md) listens on loopback port 8790.
-- `wait` and `verify` use recent requests held in memory, including queries, some header values and JSON bodies. History rolls over at 10,000 requests or roughly 8 MiB per session.
+- `wait` uses recent requests held in memory, including queries, header values (never credentials) and JSON bodies; that history rolls over at 10,000 requests or roughly 8 MiB per session. Expectations (`verify`) count each request as it happens, so nothing rolls out of them.
 - Regular HAR files include literal paths and can include captured JSON when `--capture-bodies` is enabled. Redaction masks matching keys. `--share` omits bodies and masks likely IDs in paths. Review names, paths and rule IDs before sharing.
 
 [Device results](docs/verification.md) · [Security](SECURITY.md) · [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option. Contributions use the same terms.

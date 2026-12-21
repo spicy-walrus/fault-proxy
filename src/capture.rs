@@ -41,18 +41,19 @@ pub struct Captured {
     pub redacted: Vec<String>,
 }
 
-/// The last MAX_BODIES captures of a session.
+/// The last MAX_BODIES captures of a session. Shared, not copied: a HAR or a body read takes a snapshot of the
+/// list under the sessions lock (every proxied request needs that lock), which then costs pointers, not bodies.
 #[derive(Debug, Default, Clone)]
-pub struct Captures(VecDeque<Captured>);
+pub struct Captures(VecDeque<std::sync::Arc<Captured>>);
 
 impl Captures {
     pub fn push(&mut self, c: Captured) {
         if self.0.len() == MAX_BODIES {
             self.0.pop_front();
         }
-        self.0.push_back(c);
+        self.0.push_back(std::sync::Arc::new(c));
     }
-    pub fn get(&self, flow: u64) -> Option<&Captured> {
+    pub fn get(&self, flow: u64) -> Option<&std::sync::Arc<Captured>> {
         self.0.iter().find(|c| c.flow == flow)
     }
     pub fn clear(&mut self) {

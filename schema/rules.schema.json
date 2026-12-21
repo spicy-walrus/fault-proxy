@@ -219,9 +219,6 @@
               }
             ]
           }
-        },
-        "session": {
-          "type": "string"
         }
       },
       "not": {

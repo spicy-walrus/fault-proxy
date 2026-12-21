@@ -83,8 +83,8 @@ pub struct Match {
     pub headers: BTreeMap<String, HeaderMatch>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub body: Vec<BodyCheck>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session: Option<String>,
+    // No `session` field: a rule applies to the session it is armed in. One that named another session was
+    // accepted and ignored before, so a document scoped "to lane A" also matched lane B; it is refused now.
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -340,6 +340,14 @@ pub fn validate(doc: &Document) -> Vec<String> {
                 }
                 if f.kind == FailKind::SlowBody && f.bytes_per_sec.unwrap_or(0) == 0 {
                     out.push(format!("{at}: fail.kind slow_body needs bytes_per_sec > 0"));
+                }
+            }
+            Action::Forward(fw) => {
+                // Framing belongs to the proxy: a rewritten length or encoding would no longer match the body sent.
+                for h in fw.rewrite.iter().flat_map(|rw| rw.headers.keys()) {
+                    if ["content-length", "transfer-encoding"].contains(&h.to_ascii_lowercase().as_str()) {
+                        out.push(format!("{at}: rewrite.headers can't set {h} (the proxy frames the body)"));
+                    }
                 }
             }
             Action::Pass(false) => out.push(format!("{at}: pass must be true")),

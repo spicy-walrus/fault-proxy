@@ -423,4 +423,8 @@ fn a_dropped_body_never_answers_a_body_check_in_wait() {
     assert_eq!(n(json!({"path": "/reading"})), 1, "the request is in the history");
     assert_eq!(n(json!({"path": "/reading", "body": [{"pointer": "/reading", "exists": false}]})), 0, "its body is unknown, not absent");
     assert_eq!(n(json!({"path": "/reading", "body": [{"pointer": "/reading", "exists": true}]})), 0, "nor present");
+    let small = json!({"reading": 2});
+    e.decide(&Request { host: "api.example.com", method: "POST", path: "/reading", body: Some(&small), body_len: 12, ..Default::default() }, now);
+    let kept = e.count_matching(&serde_json::from_value(json!({"path": "/reading", "body": [{"pointer": "/reading", "equals": 2}]})).unwrap(), now).unwrap();
+    assert_eq!(kept, 1, "a kept body still answers");
 }

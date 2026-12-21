@@ -174,6 +174,8 @@ mod tests {
         assert_eq!(share_path("/objects/abcdefab-cdef-abcd-efab-cdefabcdefab"), "/objects/{id}", "a UUID shape with none");
         assert_eq!(share_path("/accounts/abcdefghijklmnop1"), "/accounts/{id}", "a long ref with one digit");
         assert_eq!(share_path("/a_b-c/abcdefghijklmnopq"), "/a_b-c/abcdefghijklmnopq", "a long word with no digit stays");
+        assert_eq!(share_path("/t/abcd-efgh-ijkl-m1/abcd_efgh_ijkl_m1"), "/t/{id}/{id}", "long refs with - or _ and one digit");
+        assert_eq!(share_path("/t/abcd.efgh.ijkl.m1"), "/t/abcd.efgh.ijkl.m1", "a dotted name isn't a token");
         assert_eq!(share_path("/v2/private/usage/electricity/basic/usageDetailsV2"), "/v2/private/usage/electricity/basic/usageDetailsV2", "words stay");
         assert_eq!(share_path("/"), "/");
         let mut captures = Captures::default();

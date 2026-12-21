@@ -97,7 +97,11 @@ fn dechunk(mut data: &[u8]) -> Result<Vec<u8>> {
             return if data.starts_with(b"\r\n") { Ok(out) } else { Err(anyhow!("the daemon's reply was cut off (no end of message)")) };
         }
         out.extend_from_slice(data.get(..size).ok_or_else(|| anyhow!("short chunk"))?);
-        data = data.get(size + 2..).unwrap_or_default();
+        // Each chunk ends with CRLF: anything else is not this framing.
+        if data.get(size..size + 2) != Some(b"\r\n") {
+            bail!("bad chunk end");
+        }
+        data = &data[size + 2..];
     }
 }
 
@@ -165,9 +169,20 @@ pub struct Staged {
     /// Held open from stage to publish: the content goes through this handle, so it stays the private file made
     /// here even if something removes or replaces the name meanwhile.
     file: std::fs::File,
-    /// (device, inode) of that file: only a file still matching it is moved into place or cleaned up.
-    id: (u64, u64),
+    /// (device, inode) of that file: only a file still matching it is moved into place or cleaned up. None on a
+    /// drive without hard links (exFAT/FAT), whose inode numbers aren't stable either (exFAT's changes when the
+    /// file gets its first data): there the folder is trusted not to change under us, and the name alone is used.
+    id: Option<(u64, u64)>,
     replace: bool,
+    /// Kept on purpose: the only complete copy, after the final copy failed (its path is in the error).
+    keep: bool,
+}
+
+/// Whether a hard-link error means "this drive has no hard links". Rust has no kind for ENOTSUP on macOS (it
+/// reads as Uncategorized), so the raw codes are checked too: ENOTSUP/EOPNOTSUPP, and EPERM (Linux FAT).
+fn no_hard_links(e: &std::io::Error) -> bool {
+    const NOT_SUPPORTED: &[i32] = if cfg!(target_os = "macos") { &[45, 102] } else { &[95] };
+    matches!(e.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied) || e.raw_os_error().is_some_and(|c| NOT_SUPPORTED.contains(&c))
 }
 
 fn file_id(m: &std::fs::Metadata) -> (u64, u64) {
@@ -186,13 +201,26 @@ impl Staged {
         let name = path.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file path"))?;
         let tmp = path.with_file_name(format!(".{}.partial-{}", name.to_string_lossy(), std::process::id()));
         let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-        let id = file_id(&file.metadata()?);
-        Ok(Staged { path: path.to_path_buf(), tmp, file, id, replace })
+        let by_handle = file_id(&file.metadata()?);
+        // Does this drive have hard links (and so stable inodes)? A probe link says, and is removed at once.
+        let probe = tmp.with_file_name(format!("{}.probe", tmp.file_name().map_or_else(Default::default, |n| n.to_string_lossy().into_owned())));
+        let id = match std::fs::hard_link(&tmp, &probe) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&probe);
+                Some(by_handle)
+            }
+            Err(e) if no_hard_links(&e) => None,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+        Ok(Staged { path: path.to_path_buf(), tmp, file, id, replace, keep: false })
     }
 
     /// Whether the temporary name still holds the file made at stage time.
     fn still_ours(&self) -> bool {
-        std::fs::symlink_metadata(&self.tmp).is_ok_and(|m| file_id(&m) == self.id)
+        std::fs::symlink_metadata(&self.tmp).is_ok_and(|m| self.id.is_none_or(|id| file_id(&m) == id))
     }
 
     pub fn publish(mut self, text: &str) -> std::io::Result<()> {
@@ -206,17 +234,18 @@ impl Staged {
         } else {
             // A link fails if something appeared at path meanwhile. Drives without hard links
             // (ENOTSUP on macOS, EPERM on Linux FAT) get the same promise from create_new, at the cost of copying.
-            match std::fs::hard_link(&self.tmp, &self.path) {
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied) => {
+            let linked = if self.id.is_some() { std::fs::hard_link(&self.tmp, &self.path) } else { Err(std::io::ErrorKind::Unsupported.into()) };
+            match linked {
+                Err(e) if no_hard_links(&e) => {
                     use std::os::unix::fs::OpenOptionsExt as _;
                     let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&self.path)?;
-                    let made = file_id(&out.metadata()?);
                     if let Err(e) = std::io::Write::write_all(&mut out, text.as_bytes()).and_then(|()| out.sync_all()) {
                         // Never leave a partial file under the final name: remove the one made here (and only it).
-                        if std::fs::symlink_metadata(&self.path).is_ok_and(|m| file_id(&m) == made) {
-                            let _ = std::fs::remove_file(&self.path);
-                        }
-                        return Err(e);
+                        // Made here a moment ago with create_new (the folder is trusted on such a drive).
+                        let _ = std::fs::remove_file(&self.path);
+                        // The complete copy stays where it is: it may be the only record of the run.
+                        self.keep = true;
+                        return Err(std::io::Error::new(e.kind(), format!("{e}; the complete file is kept at {}", self.tmp.display())));
                     }
                 }
                 other => other?,
@@ -230,8 +259,9 @@ impl Staged {
 impl Drop for Staged {
     fn drop(&mut self) {
         // The temporary name, if it still holds the file made at stage time (unpublished, or a second link to the
-        // published file): never a different file now under that name.
-        if self.still_ours() {
+        // published file), unless it was kept on purpose. Assumes nobody else writes to that folder meanwhile:
+        // between the identity check and the removal, a swapped-in file would not be noticed.
+        if !self.keep && self.still_ours() {
             let _ = std::fs::remove_file(&self.tmp);
         }
     }
@@ -244,15 +274,19 @@ pub async fn supports(c: &Client, feature: &str) -> Result<bool> {
     Ok(health.get("features").and_then(Value::as_array).is_some_and(|f| f.iter().any(|x| x == feature)))
 }
 
-/// Only the fields of an end summary that are meant to be shown: anything else in the reply is not echoed.
+/// Only the fields of an end summary that are meant to be shown, down to each item: anything else in the reply
+/// (a partial HAR, say) is not echoed.
 pub fn summary_fields(v: &Value) -> Value {
-    let mut out = serde_json::Map::new();
-    for k in ["ended", "flows", "rules", "expectations"] {
-        if let Some(x) = v.get(k) {
-            out.insert(k.into(), x.clone());
-        }
-    }
-    Value::Object(out)
+    let pick = |v: &Value, keys: &[&str]| -> Value {
+        Value::Object(keys.iter().filter_map(|k| v.get(*k).map(|x| ((*k).to_string(), x.clone()))).collect())
+    };
+    let items = |v: Option<&Value>, keys: &[&str]| -> Value { Value::Array(v.and_then(Value::as_array).map_or(Vec::new(), |a| a.iter().map(|x| pick(x, keys)).collect())) };
+    serde_json::json!({
+        "ended": v.get("ended").cloned().unwrap_or(Value::Null),
+        "flows": pick(v.get("flows").unwrap_or(&Value::Null), &["total", "by_outcome", "by_rule"]),
+        "rules": items(v.get("rules"), &["id", "matches", "hits", "remaining"]),
+        "expectations": items(v.get("expectations"), &["name", "count", "passed"]),
+    })
 }
 
 /// A session-end reply that is really the summary of session `name`: `ended` names it, `flows.total` is a count,
@@ -269,7 +303,14 @@ pub fn is_end_summary(v: &Value, name: &str) -> bool {
 /// HAR, with literal paths and captured bodies).
 pub fn har_problem(v: &Value, share: bool) -> Option<&'static str> {
     match v.pointer("/log/entries").and_then(Value::as_array) {
-        Some(entries) if entries.iter().all(|e| e.get("request").is_some_and(Value::is_object) && e.get("response").is_some_and(Value::is_object)) => {
+        // Each entry at least as the daemon writes it: a request with a method and URL, a response with a status.
+        Some(entries)
+            if entries.iter().all(|e| {
+                e.pointer("/request/method").is_some_and(Value::is_string)
+                    && e.pointer("/request/url").is_some_and(Value::is_string)
+                    && e.pointer("/response/status").is_some_and(Value::is_number)
+            }) =>
+        {
             (share && v.pointer("/log/_shared") != Some(&Value::Bool(true))).then_some("the daemon ignored share (is it older than this client?), so it may hold full paths and bodies")
         }
         _ => Some("the daemon's reply is not a HAR"),
@@ -310,6 +351,7 @@ mod tests {
         assert_eq!(parse_response(b"HTTP/1.1 200 OK\r\nX-Note: chunked\r\n\r\n1\r\nok").unwrap().1, serde_json::json!("1\r\nok"));
         assert!(dechunk(b"5\r\nab").is_err(), "short chunk");
         assert!(dechunk(b"zz\r\n").is_err(), "bad size");
+        assert!(dechunk(b"2\r\n{}XX0\r\n\r\n").is_err(), "a chunk not ended by CRLF");
         assert!(parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{\"a\":1}").is_err(), "short of Content-Length");
         assert!(parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n{}").is_err(), "a Content-Length that isn't a number");
         assert!(parse_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n").is_err(), "the last chunk without the end of the message");
@@ -364,6 +406,28 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Needs a folder on a drive without hard links (exFAT/FAT): FP_NOLINK_DIR, and FP_NOLINK_BYTES a size that fits
+    /// once but not twice. Run by hand: `FP_NOLINK_DIR=/Volumes/x FP_NOLINK_BYTES=... cargo test -- --ignored nolink`.
+    #[test]
+    #[ignore = "needs an exFAT/FAT folder"]
+    fn nolink_publish_writes_whole_files_and_keeps_the_only_copy_when_space_runs_out() {
+        let dir = PathBuf::from(std::env::var("FP_NOLINK_DIR").unwrap());
+        let big: usize = std::env::var("FP_NOLINK_BYTES").unwrap().parse().unwrap();
+        let small = dir.join("small.har");
+        Staged::stage(&small, false).unwrap().publish("{\"log\":{}}").unwrap();
+        assert_eq!(std::fs::read_to_string(&small).unwrap(), "{\"log\":{}}", "published by copy");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".partial-")).count(), 0, "no temporary file left");
+        std::fs::remove_file(&small).unwrap();
+        let target = dir.join("big.har");
+        let staged = Staged::stage(&target, false).unwrap();
+        let tmp = staged.tmp.clone();
+        let err = staged.publish(&"x".repeat(big)).unwrap_err().to_string();
+        assert!(err.contains("kept at"), "{err}");
+        assert!(!target.exists(), "no partial file under the final name");
+        assert_eq!(std::fs::metadata(&tmp).unwrap().len(), big as u64, "the complete copy is kept");
+        std::fs::remove_file(&tmp).unwrap();
+    }
+
     #[test]
     fn only_a_real_summary_or_har_is_trusted() {
         use serde_json::json;
@@ -373,9 +437,12 @@ mod tests {
         for bad in [json!("{\"flows\": {"), json!({"ended": "s", "expectations": []}), json!({"ended": "s", "flows": {}, "expectations": []}), json!({"ended": "s", "flows": {"total": 1}, "expectations": [{"passed": "yes"}]}), json!({"ended": "s", "flows": {"total": 1}, "expectations": {}})] {
             assert!(!is_end_summary(&bad, "s"), "{bad}");
         }
-        let entry = json!({"request": {}, "response": {}});
+        let entry = json!({"request": {"method": "GET", "url": "https://h/x"}, "response": {"status": 200}});
         assert_eq!(har_problem(&json!({"log": {"entries": [entry]}}), false), None);
         assert!(har_problem(&json!({"log": {"entries": [{}]}}), false).is_some(), "an entry needs a request and a response");
+        assert!(har_problem(&json!({"log": {"entries": [{"request": {}, "response": {}}]}}), false).is_some(), "with a method, URL and status");
+        let shown = summary_fields(&json!({"ended": "s", "flows": {"total": 1, "raw": "secret"}, "expectations": [{"name": "e", "count": 1, "passed": true, "evidence": "x"}], "har": {}}));
+        assert_eq!(shown, json!({"ended": "s", "flows": {"total": 1}, "rules": [], "expectations": [{"name": "e", "count": 1, "passed": true}]}), "known fields only, at every level");
         assert_eq!(har_problem(&json!({"log": {"_shared": true, "entries": []}}), true), None);
         assert!(har_problem(&json!({"log": {"entries": []}}), true).is_some_and(|p| p.contains("ignored share")), "an old daemon's full HAR");
         assert!(har_problem(&json!({"log": {"_shared": false, "entries": []}}), true).is_some());

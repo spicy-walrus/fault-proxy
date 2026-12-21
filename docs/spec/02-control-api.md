@@ -55,7 +55,8 @@ forwards the request unchanged.
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/v1/sessions/{id}/flows/wait` | Block until `count` (default 1, at least 1) flows with a final outcome match the flow filters (`rule`, `status`, `outcome`, `path`, `method`, `host`; query string) → `{matched, flows: [ids]}`, or 408; `timeout_ms` (default 5000, max 120000). Only flows of this run: requests that started at or after the last arm or reset (exact times) and, with `since`, after that flow id too (take the newest id right before an action to check only what follows it). 409 if the session ends, is replaced or is reset meanwhile. "The fault was served", where `wait` is "a request arrived" |
+| POST | `/v1/sessions/{id}/mark` | `{mark}`: a point in the session's time. Take it right before an action; `flows/wait?after=MARK` then counts only requests that started after it, so a request already in flight (a background refresh) can't stand in for the action's, however late it finishes |
+| POST | `/v1/sessions/{id}/flows/wait` | Block until `count` (default 1, at least 1) flows with a final outcome match the flow filters (`rule`, `status`, `outcome`, `path`, `method`, `host`; query string) → `{matched, flows: [ids]}`, or 408; `timeout_ms` (default 5000, max 120000). Only flows of this run: requests that started at or after the last arm or reset (exact times) and, with `since`, after that flow id too (a log position); with `after`, only requests started after that mark (see `mark`: the way to check what an action caused). 409 if the session ends, is replaced or is reset meanwhile. "The fault was served", where `wait` is "a request arrived" |
 | POST | `/v1/sessions/{id}/wait` | Block until `count` requests match: `{match, count?: 1, timeout_ms?: 5000}` (max 120000) → `{matched}`, or 408. Counts requests since the session's last arm or reset; `?since=<ms>` reaches that far back instead |
 | POST | `/v1/sessions/{id}/expect` | Add expectations |
 | POST | `/v1/sessions/{id}/verify` | Check expectations now → pass/fail with counts |
@@ -97,7 +98,7 @@ await s.expect([{ name: "bills, then the retry", match: { path: "/v2/bills" }, c
 await s.waitForFlow({ rule: "bills-503", status: 503 });                  // the fault was served
 const mark = await s.mark();
 // ...tap "Try again"
-await s.waitForFlow({ since: mark, path: "/v2/bills", outcome: "forwarded", status: 200 }); // and the retry got through
+await s.waitForFlow({ after: mark, host: "api.example.com", path: "/v2/bills", outcome: "forwarded", status: 200 }); // the retry got through
 const ended = await s.end();
 expect(ended.expectations.every((e) => e.passed)).toBe(true);
 ```

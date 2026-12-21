@@ -20,11 +20,11 @@ matching request gets. Everything is scoped to a **session**: one per device or 
 5. **Prove the fault was served** before looking at the UI: `wait_for_flow` with that rule's `rule` id and the
    `status` it answers (CLI `wait-flow --rule ID --status 503`, npm `waitForFlow`). A plain `wait_for` only proves
    a request arrived: it may have been forwarded after the rule ran out, or hit a different rule.
-6. **Check the UI**, then the recovery: with `times: 1` the retry is forwarded. Take a baseline right before the
-   retry (the newest flow id: `flows_list` with `limit: 1`, npm `mark()`), then `wait_for_flow` with `since` that id,
-   the method and path, `outcome: forwarded` and `status: 200`: only a call made after the baseline counts (a
-   background refresh before it can't). Then check the app shows its recovered state, not only that the error
-   went away.
+6. **Check the UI**, then the recovery: with `times: 1` the retry is forwarded. Take a mark right before the retry
+   (`flow_mark`; CLI `mark`; npm `mark()`), then `wait_for_flow` with `after` that mark, the host, method and path,
+   `outcome: forwarded` and `status: 200`: only a request started after the mark counts (a background refresh
+   already in flight can't, however late it finishes). It proves a matching request followed the tap, not that the
+   tap sent it. Then check the app shows its recovered state, not only that the error went away.
 7. **`verify`**, then **clean up**: `session end` (or `rule_disarm` the rule you armed), and switch device tunnels
    or proxies back off. A `verify` with no expectations proves nothing: add one (`expect_add`) for what the test
    claims, such as "the bills call was made twice".

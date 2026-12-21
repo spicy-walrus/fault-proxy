@@ -154,6 +154,8 @@ pub fn read_document(path: &Path) -> Result<String> {
 /// The path of fixture `rel` under `base`, if it really is inside: no absolute path or `..`, and, followed
 /// through any symlinks, still under `base` (a link in the rules folder must not reach a file outside it).
 pub fn fixture_path(base: &Path, rel: &str) -> Result<PathBuf> {
+    // A rules file named without a folder (`app.yaml`) has an empty parent: that is the current folder.
+    let base = if base.as_os_str().is_empty() { Path::new(".") } else { base };
     let p = Path::new(rel);
     if p.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
         bail!("body_file must stay inside the rules folder: {rel}");
@@ -280,6 +282,13 @@ impl Staged {
         Ok(Staged { path: path.to_path_buf(), tmp, file, id, replace, keep: false })
     }
 
+    /// After the content is written and synced, any failure to put it in place keeps the complete temporary file
+    /// (it may be the only record of a run whose session has ended) and names it in the error.
+    fn kept(&mut self, e: std::io::Error) -> std::io::Error {
+        self.keep = true;
+        std::io::Error::new(e.kind(), format!("{e}; the complete file is kept at {}", self.tmp.display()))
+    }
+
     /// Whether the temporary name still holds the file made at stage time.
     fn still_ours(&self) -> bool {
         std::fs::symlink_metadata(&self.tmp).is_ok_and(|m| self.id.is_none_or(|id| file_id(&m) == id))
@@ -292,7 +301,9 @@ impl Staged {
             return Err(std::io::Error::other("the temporary file was moved or replaced; nothing was published"));
         }
         if self.replace {
-            std::fs::rename(&self.tmp, &self.path)?;
+            if let Err(e) = std::fs::rename(&self.tmp, &self.path) {
+                return Err(self.kept(e));
+            }
         } else {
             // A link fails if something appeared at path meanwhile. Drives without hard links
             // (ENOTSUP on macOS, EPERM on Linux FAT) get the same promise from create_new, at the cost of copying.
@@ -302,22 +313,19 @@ impl Staged {
                     use std::os::unix::fs::OpenOptionsExt as _;
                     let mut out = match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&self.path) {
                         Ok(f) => f,
-                        Err(e) => {
-                            // No final file at all (no room for it, say): the complete copy stays, and is named.
-                            self.keep = true;
-                            return Err(std::io::Error::new(e.kind(), format!("{e}; the complete file is kept at {}", self.tmp.display())));
-                        }
+                        // No final file at all (no room for it, say): the complete copy stays, and is named.
+                        Err(e) => return Err(self.kept(e)),
                     };
                     if let Err(e) = std::io::Write::write_all(&mut out, text.as_bytes()).and_then(|()| out.sync_all()) {
                         // Never leave a partial file under the final name: remove the one made here (and only it).
                         // Made here a moment ago with create_new (the folder is trusted on such a drive).
                         let _ = std::fs::remove_file(&self.path);
                         // The complete copy stays where it is: it may be the only record of the run.
-                        self.keep = true;
-                        return Err(std::io::Error::new(e.kind(), format!("{e}; the complete file is kept at {}", self.tmp.display())));
+                        return Err(self.kept(e));
                     }
                 }
-                other => other?,
+                Err(e) => return Err(self.kept(e)),
+                Ok(()) => {}
             }
             // Published: the leftover temporary name is tidied up by Drop (a failure there loses nothing).
         }
@@ -356,7 +364,9 @@ pub fn summary_fields(v: &Value) -> Value {
         "ended": text(&v["ended"]),
         "flows": {"total": number(&flows["total"]), "by_outcome": counts(&flows["by_outcome"]), "by_rule": counts(&flows["by_rule"])},
         "rules": items(v.get("rules"), &|r| Some(serde_json::json!({"id": text(&r["id"])?, "matches": number(&r["matches"]), "hits": number(&r["hits"]), "remaining": number(&r["remaining"])}))),
-        "expectations": items(v.get("expectations"), &|e| Some(serde_json::json!({"name": text(&e["name"])?, "count": number(&e["count"]), "passed": e["passed"].as_bool()?}))),
+        // A result whose pass/fail is known is always shown, a failed one above all: a malformed name becomes a
+        // placeholder rather than hiding the row.
+        "expectations": items(v.get("expectations"), &|e| Some(serde_json::json!({"name": text(&e["name"]).unwrap_or_else(|| Value::String("(unnamed)".into())), "count": number(&e["count"]), "passed": e["passed"].as_bool()?}))),
     })
 }
 
@@ -487,10 +497,14 @@ mod tests {
         // No-replace: a file that appears between stage and publish is not overwritten.
         let new = dir.join("new.har");
         let staged = Staged::stage(&new, false).unwrap();
+        let tmp = staged.tmp.clone();
         std::fs::write(&new, "someone else").unwrap();
-        assert!(staged.publish("mine").is_err());
+        let err = staged.publish("mine").unwrap_err().to_string();
         assert_eq!(std::fs::read_to_string(&new).unwrap(), "someone else");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "only run.har and new.har");
+        // Ours is complete and may be the only copy (its session ended): kept beside it, and named.
+        assert!(err.contains("kept at") && err.contains(&tmp.display().to_string()), "{err}");
+        assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "mine");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "run.har, new.har and the kept copy");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -539,7 +553,8 @@ mod tests {
         let c = Client::new(addr, "x".into());
         let t = std::time::Instant::now();
         let err = c.call("POST", "/v1/sessions/s/wait", Some(r#"{"timeout_ms":0}"#)).await.unwrap_err().to_string();
-        assert!(err.contains("outcome is unknown") && t.elapsed() < std::time::Duration::from_secs(12), "{err} after {:?}", t.elapsed());
+        let took = t.elapsed();
+        assert!(err.contains("outcome is unknown") && took >= std::time::Duration::from_secs(9) && took < std::time::Duration::from_secs(12), "{err} after {took:?}: given up at the deadline, not before");
     }
 
     #[test]
@@ -559,6 +574,8 @@ mod tests {
         assert_eq!(shown, json!({"ended": "s", "flows": {"total": 1, "by_outcome": {}, "by_rule": {}}, "rules": [], "expectations": [{"name": "e", "count": 1, "passed": true}]}), "known fields only, at every level");
         let odd = summary_fields(&json!({"ended": "s", "flows": {"total": 1, "by_outcome": {"served": 1, "x": {"raw": "evidence"}}}, "expectations": [{"name": {"raw": "evidence"}, "passed": true}]}));
         assert!(!odd.to_string().contains("evidence"), "values of the wrong type are dropped: {odd}");
+        let failed = summary_fields(&json!({"ended": "s", "flows": {"total": 0}, "expectations": [{"name": 7, "passed": false}]}));
+        assert_eq!(failed["expectations"], json!([{"name": "(unnamed)", "count": null, "passed": false}]), "a failed row is never hidden");
         assert_eq!(har_problem(&json!({"log": {"_shared": true, "entries": []}}), true), None);
         assert!(har_problem(&json!({"log": {"entries": []}}), true).is_some_and(|p| p.contains("ignored share")), "an old daemon's full HAR");
         assert!(har_problem(&json!({"log": {"_shared": false, "entries": []}}), true).is_some());

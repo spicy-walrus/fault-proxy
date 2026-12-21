@@ -89,6 +89,22 @@ async fn upstream(scope: &rama::graceful::Scope) -> (u16, Arc<AtomicUsize>, Vec<
                             });
                             return Ok::<_, Infallible>(Response::new(Body::from_stream(frames)));
                         }
+                        if req.uri().request_target() == "/json-stream" {
+                            // Valid JSON split over two frames, the second 600 ms later: room to reset in between.
+                            let frames = futures_util::stream::unfold(0u8, |n| async move {
+                                match n {
+                                    0 => Some((Ok::<_, Infallible>(rama::bytes::Bytes::from_static(b"{\"part\": ")), 1)),
+                                    1 => {
+                                        tokio::time::sleep(Duration::from_millis(600)).await;
+                                        Some((Ok(rama::bytes::Bytes::from_static(b"\"two\"}")), 2))
+                                    }
+                                    _ => None,
+                                }
+                            });
+                            let mut resp = Response::new(Body::from_stream(frames));
+                            resp.headers_mut().insert("content-type", rama::http::HeaderValue::from_static("application/json"));
+                            return Ok::<_, Infallible>(resp);
+                        }
                         if req.uri().request_target() == "/stream" {
                             // A stream that never finishes in time: the first frame now, the second two seconds later.
                             let frames = futures_util::stream::unfold(0u8, |n| async move {
@@ -987,6 +1003,32 @@ async fn wait_for_flow_sees_the_served_fault_and_then_the_forwarded_retry() {
 }
 
 #[tokio::test]
+async fn a_request_in_flight_at_the_mark_is_not_the_actions_however_late_it_finishes() {
+    let h = harness(&format!("{TARGET}rules:\n  - id: slow\n    match: {{ path: /hello }}\n    forward: {{ delay_ms: 400 }}\n"), false).await;
+    // A background request starts, and is held by the rule...
+    let background = {
+        let (ca, proxy) = (h.proxy_ca.clone(), h.proxy);
+        let up = h.upstream_port;
+        tokio::spawn(async move {
+            let mut tls = tls_via(proxy, up, &ca).await.unwrap();
+            tls.write_all(get("/hello").as_bytes()).await.unwrap();
+            let mut out = String::new();
+            let _ = tls.read_to_string(&mut out).await;
+            out
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // ...the mark is taken while it is in flight, then it finishes (recorded after the mark, with a later id).
+    let mark = h.control.ok("POST", "/v1/sessions/default/mark", None).await.unwrap()["mark"].as_u64().unwrap();
+    assert!(background.await.unwrap().starts_with("HTTP/1.1 200"));
+    let (status, _) = h.control.call("POST", &format!("/v1/sessions/default/flows/wait?after={mark}&path=/hello&status=200&timeout_ms=200"), None).await.unwrap();
+    assert_eq!(status, 408, "started before the mark: not the action's");
+    https(&h, &h.proxy_ca, &get("/hello")).await.unwrap();
+    let after = h.control.ok("POST", &format!("/v1/sessions/default/flows/wait?after={mark}&path=/hello&status=200&timeout_ms=2000"), None).await.unwrap();
+    assert_eq!(after["matched"], 1, "a request started after the mark counts: {after}");
+}
+
+#[tokio::test]
 async fn a_flow_wait_counts_only_this_run() {
     let doc = format!("{TARGET}rules:\n  - id: r\n    match: {{ path: /hello }}\n    respond: {{ status: 503 }}\n");
     let h = harness(&doc, false).await;
@@ -1012,6 +1054,24 @@ async fn a_flow_wait_counts_only_this_run() {
         let (status, body) = waiting.await.unwrap();
         assert_eq!(status, 409, "{route}: {body}");
     }
+}
+
+#[tokio::test]
+async fn every_route_refuses_a_query_key_it_does_not_read_before_doing_anything() {
+    let h = harness(TARGET, false).await;
+    h.control.ok("POST", "/v1/sessions", Some(r#"{"name": "q"}"#)).await.unwrap();
+    for (method, path) in [
+        ("GET", "/v1/sessions/q/har?shar=1"),
+        ("DELETE", "/v1/sessions/q?ha=1"),
+        ("GET", "/v1/sessions/q/flows?rul=x"),
+        ("POST", "/v1/sessions/q/flows/wait?count"),
+        ("POST", "/v1/sessions/q/flows/wait?count=2&count=3"),
+        ("GET", "/v1/sessions/q/summary?verbose=1"),
+    ] {
+        let (status, body) = h.control.call(method, path, if method == "POST" { Some("{}") } else { None }).await.unwrap();
+        assert_eq!(status, 400, "{method} {path}: {body}");
+    }
+    assert!(h.control.ok("GET", "/v1/sessions", None).await.unwrap().to_string().contains("\"q\""), "the misspelled DELETE ended nothing");
 }
 
 #[tokio::test]
@@ -1105,23 +1165,36 @@ async fn a_capture_whose_session_is_reset_mid_body_is_not_stored() {
     let h = harness("version: 1\n", false).await;
     let body = serde_json::json!({"name": "cap-reset", "client": {"port": 0}, "document": "version: 1\ntargets: [localhost]\n", "capture_bodies": true});
     let port = h.control.ok("POST", "/v1/sessions", Some(&body.to_string())).await.unwrap()["port"].as_u64().unwrap() as u16;
-    // /stream sends its first frame, then the second two seconds later: reset in between.
-    let mut tls = tls_via(([127, 0, 0, 1], port).into(), h.upstream_port, &h.proxy_ca).await.unwrap();
-    tls.write_all(get("/stream").as_bytes()).await.unwrap();
-    let mut buf = vec![0u8; 4096];
-    let mut got = String::new();
-    while !got.contains("first-frame") {
-        let n = tls.read(&mut buf).await.unwrap();
-        assert!(n > 0);
-        got.push_str(&String::from_utf8_lossy(&buf[..n]));
-    }
-    let id = h.control.ok("GET", "/v1/sessions/cap-reset/flows", None).await.unwrap()["flows"][0]["id"].as_u64().unwrap();
-    h.control.ok("POST", "/v1/sessions/cap-reset/reset", None).await.unwrap();
-    let mut rest = String::new();
-    let _ = tls.read_to_string(&mut rest).await;
-    assert!(rest.contains("second-frame"), "the client still gets the whole body");
-    let (status, _) = h.control.call("GET", &format!("/v1/sessions/cap-reset/flows/{id}/body"), None).await.unwrap();
-    assert_eq!(status, 404, "the reset run's body is not kept for the next one");
+    let run = |reset: bool| {
+        let (ca, control, up) = (h.proxy_ca.clone(), h.control.clone(), h.upstream_port);
+        async move {
+            let mut tls = tls_via(([127, 0, 0, 1], port).into(), up, &ca).await.unwrap();
+            tls.write_all(get("/json-stream").as_bytes()).await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let mut got = String::new();
+            let t = Instant::now();
+            while !got.contains("{\"part\": ") {
+                let n = tls.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                got.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+            assert!(t.elapsed() < Duration::from_millis(500), "the first frame streams through before the body ends");
+            let id = control.ok("GET", "/v1/sessions/cap-reset/flows?limit=1", None).await.unwrap()["flows"][0]["id"].as_u64().unwrap();
+            if reset {
+                control.ok("POST", "/v1/sessions/cap-reset/reset", None).await.unwrap();
+            }
+            let mut rest = String::new();
+            let _ = tls.read_to_string(&mut rest).await;
+            assert!(rest.contains("\"two\"}"), "the client gets the whole body");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            control.call("GET", &format!("/v1/sessions/cap-reset/flows/{id}/body"), None).await.unwrap()
+        }
+    };
+    let (kept, body) = run(false).await;
+    assert_eq!(kept, 200, "without a reset the JSON body is kept (the control): {body}");
+    assert_eq!(body["body"]["part"], "two");
+    let (dropped, _) = run(true).await;
+    assert_eq!(dropped, 404, "a reset mid-body: the old run's body is not kept for the next one");
 }
 
 #[tokio::test]

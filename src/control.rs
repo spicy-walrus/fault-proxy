@@ -123,6 +123,11 @@ async fn route(req: Request, c: &Control) -> Response {
     if segments.iter().any(|s| s.is_empty()) {
         return problem(StatusCode::NOT_FOUND, format!("no route {method} {path}"));
     }
+    // Every query key is checked before anything is done: a misspelled `shar=1` must not export full evidence,
+    // nor a misspelled `ha=1` end a session without its HAR.
+    if let Err(e) = check_query(&method, &segments, &query) {
+        return problem(StatusCode::BAD_REQUEST, e);
+    }
     let now = Instant::now();
     let shared = &c.shared;
 
@@ -164,7 +169,7 @@ async fn route(req: Request, c: &Control) -> Response {
         }
         (&Method::GET, ["v1", "ca"]) => reply(StatusCode::OK, json!({"sha256": fingerprint(shared.ca.cert_der()), "der_base64": base64::engine::general_purpose::STANDARD.encode(shared.ca.cert_der())})),
         (&Method::POST, ["v1", "lint"]) => match parse_doc(&body) {
-            Ok(doc) => reply(StatusCode::OK, json!({"valid": true, "rules": doc.rules.len()})),
+            Ok(doc) => reply(StatusCode::OK, json!({"valid": true, "rules": doc.rules.len(), "expectations": doc.expect.len()})),
             Err(e) => reply(StatusCode::OK, json!({"valid": false, "problems": e.lines().collect::<Vec<_>>()})),
         },
         (&Method::GET, ["v1", "sessions"]) => reply(StatusCode::OK, json!({"sessions": sessions!().list()})),
@@ -370,19 +375,25 @@ async fn route(req: Request, c: &Control) -> Response {
             let s = session!(g, name);
             reply(StatusCode::OK, json!({"session": name, "flows": s.flows.summary(), "rules": s.engine.rules(), "expectations": s.engine.verify()}))
         }
+        (&Method::POST, ["v1", "sessions", name, "mark"]) => {
+            // Take this right before an action; `flows/wait?after=MARK` then counts only requests started after it.
+            let mut g = sessions!();
+            let s = session!(g, name);
+            reply(StatusCode::OK, json!({"mark": s.flows.mark(Instant::now())}))
+        }
         (&Method::POST, ["v1", "sessions", name, "flows", "wait"]) => {
             // Until `count` flows match the filter with a final outcome (a paced one still pending doesn't count):
             // "the fault was served", not only "the request arrived". From the last arm or reset, or after `since`.
-            let filter = match crate::flows::FlowFilter::from_query_with(&query, &["count", "timeout_ms"]) {
+            let filter = match crate::flows::FlowFilter::from_query_with(&query, &["count", "timeout_ms", "after"]) {
                 Ok(f) => f,
                 Err(e) => return problem(StatusCode::BAD_REQUEST, e),
             };
             // Whole numbers only; a count of 0 would pass with no traffic at all.
             let num = |k: &str, default: u64| query_param(&query, k).map_or(Ok(default), |v| v.parse::<u64>().map_err(|_| format!("{k} must be a whole number, got {v}")));
-            let (count, timeout_ms) = match (num("count", 1), num("timeout_ms", 5_000)) {
-                (Ok(0), _) => return problem(StatusCode::BAD_REQUEST, "count must be at least 1"),
-                (Ok(c), Ok(t)) => (c, t),
-                (Err(e), _) | (_, Err(e)) => return problem(StatusCode::BAD_REQUEST, e),
+            let (count, timeout_ms, after) = match (num("count", 1), num("timeout_ms", 5_000), num("after", 0)) {
+                (Ok(0), _, _) => return problem(StatusCode::BAD_REQUEST, "count must be at least 1"),
+                (Ok(c), Ok(t), Ok(a)) => (c, t, a),
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return problem(StatusCode::BAD_REQUEST, e),
             };
             let deadline = now + Duration::from_millis(timeout_ms.min(120_000));
             // This run: this session instance, since its last arm or reset (exact request start times), and with
@@ -403,7 +414,7 @@ async fn route(req: Request, c: &Control) -> Response {
                     }
                     s.flows
                         .iter()
-                        .filter(|f| filter.matches(f) && f.outcome != "throttled-pending" && f.started.is_some_and(|t| t >= armed))
+                        .filter(|f| filter.matches(f) && f.outcome != "throttled-pending" && f.started.is_some_and(|t| t >= armed) && s.flows.started_after(f, after))
                         .map(|f| f.id)
                         .collect()
                 };
@@ -479,6 +490,32 @@ struct CreateSession {
 fn parse_doc(body: &[u8]) -> Result<rules::Document, String> {
     let text = std::str::from_utf8(body).map_err(|_| "body is not UTF-8".to_string())?;
     rules::parse(text).map_err(|e| e.to_string())
+}
+
+/// The query keys each route reads; any other key, a key without `=`, or a key given twice is an error.
+fn check_query(method: &Method, segments: &[&str], query: &str) -> Result<(), String> {
+    const FILTERS: [&str; 8] = ["host", "outcome", "path", "method", "status", "rule", "since", "limit"];
+    let allowed: &[&str] = match (method, segments) {
+        (&Method::DELETE, ["v1", "sessions", _]) => &["har", "share"],
+        (&Method::GET, ["v1", "sessions", _, "har"]) => &["share"],
+        (&Method::GET, ["v1", "sessions", _, "flows"]) => &FILTERS,
+        (&Method::POST, ["v1", "sessions", _, "flows", "wait"]) => &["host", "outcome", "path", "method", "status", "rule", "since", "after", "count", "timeout_ms"],
+        (&Method::POST, ["v1", "sessions", _, "wait"]) => &["since"],
+        (&Method::POST, ["v1", "sessions", _, "rules"]) => &["position"],
+        _ => &[],
+    };
+    let mut seen = Vec::new();
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let Some((key, _)) = pair.split_once('=') else { return Err(format!("query key {pair:?} needs a value")) };
+        if !allowed.contains(&key) {
+            return Err(if allowed.is_empty() { format!("this route takes no query (got {key:?})") } else { format!("unknown query key {key:?} (this route takes: {})", allowed.join(", ")) });
+        }
+        if seen.contains(&key) {
+            return Err(format!("query key {key:?} given twice"));
+        }
+        seen.push(key);
+    }
+    Ok(())
 }
 
 fn query_param(query: &str, name: &str) -> Option<String> {

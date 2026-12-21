@@ -498,11 +498,17 @@ pub fn explain_request(doc: &crate::rules::Document, method: &str, url: &str, he
     let cut = rest.find(['/', '?']).unwrap_or(rest.len());
     let (authority, target) = rest.split_at(cut);
     let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a); // never a user:password@ part
-    let host = match authority.strip_prefix('[') {
-        Some(v6) => v6.split_once(']').ok_or("an IPv6 host needs its closing ]")?,
+    // host, host:port, [v6] or [v6]:port: exactly one ':' before a port, nothing else after a bracket.
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(v6) => {
+            let (h, after) = v6.split_once(']').ok_or("an IPv6 host needs its closing ]")?;
+            match after {
+                "" => (h, ""),
+                _ => (h, after.strip_prefix(':').ok_or(format!("not a host and port: {authority}"))?),
+            }
+        }
         None => authority.split_once(':').unwrap_or((authority, "")),
     };
-    let (host, port) = (host.0, host.1.trim_start_matches(':'));
     if host.is_empty() || !(port.is_empty() || port.parse::<u16>().is_ok_and(|p| p > 0)) {
         return Err(format!("not a host and port: {authority}"));
     }

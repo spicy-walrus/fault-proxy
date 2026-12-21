@@ -2,11 +2,11 @@
 // Env from the flow:  ACTION = arm | mark | wait | wait-flow | verify | disarm | disarm-all
 //   arm:        RULE (JSON text, a rule from docs/spec/01-rules.md; give it an id) -> output.faultRuleId, set only
 //               once the daemon accepted it (so cleanup never removes a rule this flow didn't arm)
-//   mark:       the newest flow id now -> output.faultMark; pass it as SINCE to a later wait-flow, so traffic from
-//               before the action you're checking (a background refresh) can't stand in for it
+//   mark:       a mark in the session's time -> output.faultMark; pass it as AFTER to a later wait-flow, so only
+//               requests started after it count (a background request already in flight can't stand in)
 //   wait:       MATCH (JSON text), COUNT (default 1), TIMEOUT_MS (default 30000) -> output.faultMatched
 //               (a request arrived)
-//   wait-flow:  RULE_ID and/or STATUS, OUTCOME, FLOW_PATH, METHOD, SINCE; COUNT, TIMEOUT_MS -> output.faultFlows
+//   wait-flow:  RULE_ID and/or STATUS, OUTCOME, FLOW_PATH, METHOD, HOST, AFTER; COUNT, TIMEOUT_MS -> output.faultFlows
 //               (the fault was served by that rule, or the retry was forwarded: prefer it to `wait`)
 //   verify:     fails the step if any expectation is unmet
 //   disarm:     the rule this flow armed (output.faultRuleId), or RULE_ID; nothing if it armed none (use it in
@@ -36,7 +36,8 @@ var status = typeof STATUS !== 'undefined' ? String(STATUS) : '';
 var outcome = typeof OUTCOME !== 'undefined' ? String(OUTCOME) : '';
 var flowPath = typeof FLOW_PATH !== 'undefined' ? String(FLOW_PATH) : '';
 var method = typeof METHOD !== 'undefined' ? String(METHOD) : '';
-var since = typeof SINCE !== 'undefined' ? String(SINCE) : '';
+var host = typeof HOST !== 'undefined' ? String(HOST) : '';
+var after = typeof AFTER !== 'undefined' ? String(AFTER) : '';
 var count = typeof COUNT !== 'undefined' && COUNT !== '' ? Number(COUNT) : 1;
 var timeout = typeof TIMEOUT_MS !== 'undefined' && TIMEOUT_MS !== '' ? Number(TIMEOUT_MS) : 30000;
 
@@ -44,8 +45,7 @@ if (ACTION === 'arm') {
   output.faultRuleId = undefined; // set only on success: a refused arm (the id already armed) owns nothing
   output.faultRuleId = call('POST', '/rules', RULE).id;
 } else if (ACTION === 'mark') {
-  var newest = call('GET', '/flows?limit=1').flows;
-  output.faultMark = newest.length ? newest[0].id : 0;
+  output.faultMark = call('POST', '/mark').mark;
 } else if (ACTION === 'wait') {
   output.faultMatched = call('POST', '/wait', '{"match":' + MATCH + ',"count":' + count + ',"timeout_ms":' + timeout + '}').matched;
 } else if (ACTION === 'wait-flow') {
@@ -55,13 +55,16 @@ if (ACTION === 'arm') {
   if (outcome) q.push('outcome=' + encodeURIComponent(outcome));
   if (flowPath) q.push('path=' + encodeURIComponent(flowPath));
   if (method) q.push('method=' + encodeURIComponent(method));
-  if (since) q.push('since=' + encodeURIComponent(since));
+  if (host) q.push('host=' + encodeURIComponent(host));
+  if (after) q.push('after=' + encodeURIComponent(after));
   output.faultFlows = call('POST', '/flows/wait?' + q.join('&')).flows;
 } else if (ACTION === 'verify') {
   var result = call('POST', '/verify');
   if (!result.passed) throw new Error('fault-proxy expectations failed: ' + JSON.stringify(result.expectations));
 } else if (ACTION === 'disarm') {
   var owned = ruleId || (output.faultRuleId ? String(output.faultRuleId) : '');
+  // As the daemon checks ids: "." or ".." in a URL would be read as the rules list, or the session itself.
+  if (owned && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(owned)) throw new Error('fault-proxy: ' + JSON.stringify(owned) + ' is not a rule id');
   if (owned) call('DELETE', '/rules/' + encodeURIComponent(owned));
 } else if (ACTION === 'disarm-all') {
   call('DELETE', '/rules');

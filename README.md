@@ -61,8 +61,8 @@ would handle a request and why the others don't.
 
 ```sh
 fault-proxy session new app --port 0 --rules app.yaml --no-cache
-fault-proxy device attach emulator-5554 --session app --ca   # an emulator: proxy and CA
-fault-proxy device attach SERIAL --session app               # a USB phone: proxy only; install the CA by hand
+fault-proxy device attach SERIAL --session app --ca   # an emulator (SERIAL like emulator-5554): proxy and CA
+# or, a USB phone: fault-proxy device attach SERIAL --session app   (proxy only; install the CA by hand)
 # drive the app, then:
 fault-proxy --session app wait-flow --rule bills-503 --status 503   # the fault was really served
 fault-proxy device detach SERIAL && fault-proxy session end app       # detach first: the device keeps the port

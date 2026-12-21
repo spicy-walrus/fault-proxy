@@ -149,6 +149,18 @@ impl FlowLog {
         }
     }
 
+    /// A point in this log's time (nanoseconds from its start): `mark(now)` before an action, then only flows whose
+    /// request started at or after it (`started_after`) are the action's. A request already in flight at the mark
+    /// is not, however late it finishes.
+    pub fn mark(&self, t: Instant) -> u64 {
+        u64::try_from(t.saturating_duration_since(self.started).as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    /// Whether `f`'s request started at or after `mark` (see `mark`).
+    pub fn started_after(&self, f: &Flow, mark: u64) -> bool {
+        f.started.is_some_and(|t| t >= self.started + std::time::Duration::from_nanos(mark))
+    }
+
     /// The flows, oldest first, without copying them.
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Flow> {
         self.flows.iter()

@@ -159,15 +159,21 @@ enum Command {
         path: Option<String>,
         #[arg(long)]
         method: Option<String>,
-        /// Only flows after this flow id: take it (`flows --limit 1`) right before the action, so earlier
-        /// background traffic can't stand in for the one you're checking.
+        /// Only flows after this flow id (a log position).
         #[arg(long)]
         since: Option<u64>,
+        /// Only requests that started after this mark (`fault-proxy mark`, taken right before the action you're
+        /// checking): a background request already in flight can't stand in for it.
+        #[arg(long)]
+        after: Option<u64>,
         #[arg(long, default_value_t = 1)]
         count: u64,
         #[arg(long, default_value_t = 30_000)]
         timeout_ms: u64,
     },
+    /// A mark in the session's time, to take right before an action; then `wait-flow --after MARK` counts only
+    /// requests that started after it.
+    Mark,
     /// Pre-flight checks: daemon, CA, this Mac's proxy and firewall, Android proxies, WireGuard endpoints.
     /// Exits 1 on any fail. Reads only.
     Doctor {
@@ -421,8 +427,13 @@ async fn main() -> Result<()> {
                         if e.ca_file.is_some() { ", CA in the user store" } else { "" });
                 }
                 DeviceAction::Detach { serial } => {
-                    let e = device::detach(&dir, &serial)?;
+                    let (e, note) = device::detach(&dir, &serial)?;
                     println!("{serial}: proxy back to {:?}", if e.previous_proxy.is_empty() { ":0" } else { &e.previous_proxy });
+                    if let Some(note) = note {
+                        // Undone, but a person should look: exit 1 so an unattended run notices.
+                        eprintln!("{serial}: {note}");
+                        std::process::exit(1);
+                    }
                 }
                 DeviceAction::List => print(&serde_json::to_value(device::journal(&dir)?)?),
             }
@@ -451,7 +462,8 @@ async fn main() -> Result<()> {
             let mut failed = false;
             for (serial, r) in &report {
                 match r {
-                    Ok(()) => println!("{serial}: restored"),
+                    Ok(None) => println!("{serial}: restored"),
+                    Ok(Some(note)) => { failed = true; println!("{serial}: restored, but {note}") }
                     Err(e) => { failed = true; println!("{serial}: NOT restored ({e:#})") }
                 }
             }
@@ -646,9 +658,11 @@ async fn main() -> Result<()> {
                     let body = json!({"match": matcher, "count": count, "timeout_ms": timeout_ms}).to_string();
                     print(&c.ok("POST", &format!("{session}/wait"), Some(&body)).await?);
                 }
-                Command::WaitFlow { rule, status, outcome, path, method, since, count, timeout_ms } => {
+                Command::Mark => print(&c.ok("POST", &format!("{session}/mark"), None).await?),
+                Command::WaitFlow { rule, status, outcome, path, method, since, after, count, timeout_ms } => {
                     let q = client::query(&[
                         ("since", since.map(|s| s.to_string())),
+                        ("after", after.map(|s| s.to_string())),
                         ("rule", rule),
                         ("status", status.map(|s| s.to_string())),
                         ("outcome", outcome),

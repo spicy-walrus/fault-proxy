@@ -111,8 +111,11 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
    an owner record under `~/.local/state/fault-proxy/devices`: a second config home can't attach it until the
    first detaches, and attach, detach and restore hold a per-device lock there (per user). A journal entry for a
    device another home has attached since is stale: detach and restore drop it without touching the device. An
-   unreadable journal stops attach, detach and restore instead of reading as "nothing to undo". A CA install that
-   didn't place its file leaves no right to remove one later.
+   unreadable journal stops attach, detach and restore instead of reading as "nothing to undo". A CA install is
+   pending until its link into the slot is confirmed: a pending one, or a file that isn't provably ours, is left in
+   place on undo, and `detach`/`restore` say so and exit 1. shortcut: journals written before this (no
+   `ca_placed` field) count as confirmed, as they did then; an install that crashed before its link under such a
+   version can be removed by undo.
 
 ## Stages
 

@@ -147,9 +147,11 @@ pub struct WaitForFlow {
     /// Rules path syntax: `{name}` one segment, `**` the rest.
     pub path: Option<String>,
     pub method: Option<String>,
-    /// Only flows after this flow id: take the newest id (`flows_list` with `limit: 1`) right before the action
-    /// you're checking, so earlier background traffic can't stand in for it.
+    /// Only flows after this flow id (a log position).
     pub since: Option<u64>,
+    /// Only requests that started after this mark (`flow_mark`, taken right before the action you're checking):
+    /// a background request already in flight can't stand in for it.
+    pub after: Option<u64>,
     /// How many flows to wait for (default 1).
     pub count: Option<u64>,
     /// Give up after this long (default 10000, max 120000).
@@ -446,7 +448,7 @@ impl FaultProxyMcp {
         self.api("POST", "/v1/lint", Some(p.document)).await
     }
 
-    #[tool(description = "Arm one rule. Returns its id (to disarm) and the rule as armed.", annotations(open_world_hint = false))]
+    #[tool(description = "Arm one rule. Returns its id (to disarm) and a summary of what was armed (match, action, status, limits; no header values or bodies).", annotations(open_world_hint = false))]
     async fn rule_arm(&self, Parameters(p): Parameters<ArmRule>) -> Result<CallToolResult, McpError> {
         match p.rule {
             Value::Object(m) => self.arm(m, p.position.as_deref()).await,
@@ -512,6 +514,7 @@ impl FaultProxyMcp {
     async fn wait_for_flow(&self, Parameters(p): Parameters<WaitForFlow>) -> Result<CallToolResult, McpError> {
         let q = crate::client::query(&[
             ("since", p.since.map(|s| s.to_string())),
+            ("after", p.after.map(|s| s.to_string())),
             ("rule", p.rule),
             ("status", p.status.map(|s| s.to_string())),
             ("outcome", p.outcome),
@@ -521,6 +524,11 @@ impl FaultProxyMcp {
             ("timeout_ms", Some(p.timeout_ms.unwrap_or(10_000).min(120_000).to_string())),
         ]);
         self.api("POST", &format!("{}/flows/wait?{q}", self.s()), None).await
+    }
+
+    #[tool(description = "A mark in the session's time: take it right before an action (a tap, a retry), then wait_for_flow with `after` set to it counts only requests that started after it.", annotations(read_only_hint = true, open_world_hint = false))]
+    async fn flow_mark(&self) -> Result<CallToolResult, McpError> {
+        self.api("POST", &format!("{}/mark", self.s()), None).await
     }
 
     #[tool(description = "Offline: which rule in a document would handle a request, and why the others don't (which part of their match failed, the write policy, whether the host is decrypted). Arms nothing, touches no session.", annotations(read_only_hint = true, open_world_hint = false))]

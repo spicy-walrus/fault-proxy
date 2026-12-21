@@ -232,13 +232,15 @@ fn attach_locked(devices: &Path, dir: &Path, serial: &str, port: u16, ca_pem: Op
 }
 
 /// Undo one device's changes and drop its journal entry.
-pub fn detach(dir: &Path, serial: &str) -> Result<Entry> {
+pub fn detach(dir: &Path, serial: &str) -> Result<(Entry, Option<String>)> {
     let devices = devices_dir()?;
     let dir = &home(dir)?;
     locked(dir, || detach_locked(&devices, dir, serial))?
 }
 
-fn detach_locked(devices: &Path, dir: &Path, serial: &str) -> Result<Entry> {
+/// Undone, with a note when a CA file was left in place for a person to look at (never silently: the device may
+/// still trust it).
+fn detach_locked(devices: &Path, dir: &Path, serial: &str) -> Result<(Entry, Option<String>)> {
     let _device = device_lock(devices, serial)?;
     let mut entries = journal(dir)?;
     let i = entries.iter().position(|e| e.serial == serial).ok_or_else(|| anyhow!("{serial} has no journaled changes"))?;
@@ -249,14 +251,15 @@ fn detach_locked(devices: &Path, dir: &Path, serial: &str) -> Result<Entry> {
         save(dir, &entries)?;
         bail!("{serial} is attached from another fault-proxy home ({}) now; this home's stale entry was dropped without touching the device", other.display());
     }
-    undo(&entry)?;
+    let note = undo(&entry)?;
     entries.remove(i);
     save(dir, &entries)?; // a failure here keeps the owner record: the journal still holds the entry
     set_owner(devices, dir, serial, false)?;
-    Ok(entry)
+    Ok((entry, note))
 }
 
-fn undo(e: &Entry) -> Result<()> {
+/// Put a device back. A CA file that may still be trusted but isn't provably ours stays, and comes back as a note.
+fn undo(e: &Entry) -> Result<Option<String>> {
     adb(&e.serial, &["shell", "settings", "put", "global", "http_proxy", previous_setting(&e.previous_proxy)])?;
     if let Some(p) = e.reverse_port {
         let _ = adb(&e.serial, &["reverse", "--remove", &format!("tcp:{p}")]);
@@ -264,23 +267,23 @@ fn undo(e: &Entry) -> Result<()> {
     if let Some(f) = &e.ca_file {
         ensure_root(&e.serial)?;
         let read = read_slot(&e.serial, f)?;
-        if !e.ca_placed && ca_slot(&read, "") != Slot::Free {
-            eprintln!(
-                "{s}: {f} left in place (fault-proxy's install was never confirmed). To see whose it is: adb -s {s} shell cat {f} | openssl x509 -noout -subject -fingerprint -sha256",
-                s = e.serial
-            );
+        let check = |why: &str| format!("{f} left in place ({why}); the device may still trust it. To see whose it is: adb -s {s} shell cat {f} | openssl x509 -noout -subject -fingerprint -sha256", s = e.serial);
+        let note = if !e.ca_placed && ca_slot(&read, "") != Slot::Free {
+            Some(check("fault-proxy's install was never confirmed"))
         } else if removable(&read, e.ca_cert.as_deref()) {
             adb(&e.serial, &["shell", "rm", "-f", f])?;
+            None
         } else if ca_slot(&read, "") != Slot::Free {
             // Replaced since, or journaled by an older fault-proxy that did not record the certificate: not ours to delete.
-            eprintln!(
-                "{s}: {f} left in place (not provably the CA fault-proxy installed). To see whose it is: adb -s {s} shell cat {f} | openssl x509 -noout -subject -fingerprint -sha256",
-                s = e.serial
-            );
-        }
+            Some(check("not provably the CA fault-proxy installed"))
+        } else {
+            None
+        };
+        flush(&e.serial);
+        return Ok(note);
     }
     flush(&e.serial);
-    Ok(())
+    Ok(None)
 }
 
 /// What to put back: an unset proxy reads back as "" or "null", and is cleared with ":0".
@@ -295,14 +298,14 @@ fn flush(serial: &str) {
 }
 
 /// Undo every journaled change. Devices that aren't connected stay in the journal.
-pub fn restore(dir: &Path) -> Vec<(String, Result<()>)> {
+pub fn restore(dir: &Path) -> Vec<(String, Result<Option<String>>)> {
     devices_dir()
         .and_then(|devices| Ok((devices, home(dir)?)))
         .and_then(|(devices, dir)| locked(&dir, || restore_locked(&devices, &dir)))
         .unwrap_or_else(|e| vec![("journal".into(), Err(e))])
 }
 
-fn restore_locked(devices: &Path, dir: &Path) -> Vec<(String, Result<()>)> {
+fn restore_locked(devices: &Path, dir: &Path) -> Vec<(String, Result<Option<String>>)> {
     let entries = match journal(dir) {
         Ok(entries) => entries,
         Err(e) => return vec![("journal".into(), Err(e))],
@@ -336,7 +339,9 @@ fn restore_locked(devices: &Path, dir: &Path) -> Vec<(String, Result<()>)> {
     for (serial, r) in &mut report {
         if r.is_ok() && serial.as_str() != "journal" {
             // Under the device's lock again: another home may be attaching it right now.
-            *r = device_lock(devices, serial).and_then(|_held| set_owner(devices, dir, serial, false));
+            if let Err(e) = device_lock(devices, serial).and_then(|_held| set_owner(devices, dir, serial, false)) {
+                *r = Err(e);
+            }
         }
     }
     report

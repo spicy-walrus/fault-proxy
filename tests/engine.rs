@@ -489,7 +489,7 @@ fn explain_reads_the_host_from_any_url_form() {
     assert_eq!(v6["decrypted"], false, "a different host, read as one: {v6}");
     let root = fault_proxy::engine::explain_request(&doc, "GET", "https://api.example.com?x=1", &[], None).unwrap();
     assert_eq!(root["decrypted"], true, "a query on the root is not part of the host: {root}");
-    for bad in ["ftp://api.example.com/x", "https://api.example.com:http/x", "https://:443/x", "https://[::1/x"] {
+    for bad in ["ftp://api.example.com/x", "https://api.example.com:http/x", "https://:443/x", "https://[::1/x", "https://api.example.com::443/x", "https://[::1]443/x"] {
         assert!(fault_proxy::engine::explain_request(&doc, "GET", bad, &[], None).is_err(), "{bad}");
     }
     assert!(fault_proxy::engine::is_write("post") && !fault_proxy::engine::is_write("Head"));

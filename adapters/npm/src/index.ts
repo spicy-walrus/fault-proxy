@@ -201,6 +201,7 @@ export class Session {
 
   async disarmAll(): Promise<void> {
     await this.#fp.call("DELETE", this.#path("/rules"));
+    this.#owned.clear(); // nothing of ours is left: a later disarmOwned must not touch whoever arms those ids next
   }
 
   /** Block until `count` requests match (throws on timeout). Use it to sync with the app before checking the UI. */
@@ -230,7 +231,7 @@ export class Session {
    * Wait until flows with a final outcome match `filter` (rule, status, outcome, path, method): proof the fault was
    * served by the rule you meant, or that the retry was forwarded. Counts from the last arm or reset. Returns ids.
    */
-  async waitForFlow(filter: Omit<FlowFilter, "limit">, options: { count?: number; timeoutMs?: number } = {}): Promise<number[]> {
+  async waitForFlow(filter: Omit<FlowFilter, "limit"> & { after?: number }, options: { count?: number; timeoutMs?: number } = {}): Promise<number[]> {
     const q = new URLSearchParams(Object.entries(filter).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v)]));
     q.set("count", String(options.count ?? 1));
     q.set("timeout_ms", String(options.timeoutMs ?? 30_000));
@@ -238,12 +239,12 @@ export class Session {
   }
 
   /**
-   * The newest flow id now (0 if none): take it right before the action you're checking, then
-   * `waitForFlow({ since: mark, ... })`, so earlier background traffic can't stand in for it.
+   * A mark in the session's time: take it right before the action you're checking, then
+   * `waitForFlow({ after: mark, ... })` counts only requests that started after it (a background request already
+   * in flight can't stand in for it, however late it finishes).
    */
   async mark(): Promise<number> {
-    const flows = (await this.#fp.call<{ flows: { id: number }[] }>("GET", this.#path("/flows?limit=1"))).flows;
-    return flows[0]?.id ?? 0;
+    return (await this.#fp.call<{ mark: number }>("POST", this.#path("/mark"), undefined, "mark")).mark;
   }
 
   async reset(): Promise<void> {
@@ -304,30 +305,41 @@ export const faultProxyFixtures = {
       // A shared lane: the test's own rules are removed after it (so the next test can arm the same ids); the
       // lane is ended and verified by whoever created it, not here.
       const session = await fp.session(lane);
+      let failed = false;
+      let failure: unknown;
       try {
         await use(session);
-      } finally {
-        await session.disarmOwned();
+      } catch (e) {
+        [failed, failure] = [true, e];
       }
+      try {
+        await session.disarmOwned();
+      } catch (e) {
+        if (failed) throw new AggregateError([failure, e], "the test failed, and removing its rules from the lane failed too");
+        throw e;
+      }
+      if (failed) throw failure;
       return;
     }
     const session = await fp.createSession(`test-${testInfo.testId}`.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 60), { port: 0 });
-    // The test's own failure comes first: a failed end (daemon gone, say) never replaces it.
+    // The test's own failure comes first: a failed end (daemon gone, say) never replaces it. (A flag, not the
+    // value: a test may reject with undefined.)
+    let failed = false;
     let failure: unknown;
     try {
       await use(session);
     } catch (e) {
-      failure = e;
+      [failed, failure] = [true, e];
     }
     let ended: Awaited<ReturnType<Session["end"]>>;
     try {
       ended = await session.end();
     } catch (e) {
       // Both failed: keep both, the test's own first.
-      if (failure !== undefined) throw new AggregateError([failure, e], "the test failed, and ending its fault-proxy session failed too");
+      if (failed) throw new AggregateError([failure, e], "the test failed, and ending its fault-proxy session failed too");
       throw e;
     }
-    if (failure !== undefined) throw failure;
+    if (failed) throw failure;
     const unmet = ended.expectations.filter((e) => !e.passed) as { name?: string; count?: number }[];
     if (unmet.length) {
       throw new FaultProxyError(200, `unmet expectations: ${unmet.map((e) => `${e.name} (seen ${e.count})`).join(", ")}`, `session ${session.name}`);

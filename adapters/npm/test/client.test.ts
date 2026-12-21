@@ -62,8 +62,8 @@ test("a session on its own port answers from its rules, counts, and closes its p
   assert.equal(await s.wait({ path: "/v1/status" }, { timeoutMs: 2_000 }), 1);
   assert.equal((await s.waitForFlow({ rule: "down", status: 503, outcome: "served" }, { timeoutMs: 2_000 })).length, 1, "the fault was served by that rule");
   const mark = await s.mark();
-  assert.ok(mark >= 1, "the newest flow id");
-  await assert.rejects(s.waitForFlow({ since: mark, status: 503 }, { timeoutMs: 200 }), (e: unknown) => e instanceof FaultProxyError && e.status === 408, "nothing after the mark");
+  assert.ok(Number.isInteger(mark) && mark > 0, "a point in the session's time");
+  await assert.rejects(s.waitForFlow({ after: mark, status: 503 }, { timeoutMs: 200 }), (e: unknown) => e instanceof FaultProxyError && e.status === 408, "nothing after the mark");
   assert.equal((await s.summary()).flows.by_rule.down, 1);
 
   const id = await s.arm({ match: { path: "/v1/other" }, respond: { status: 418 } });
@@ -156,7 +156,8 @@ test("arming a document says what it won't do, a test's own failure outlives a f
     const silent = await FaultProxy.connect({ control: `127.0.0.1:${(stub.address() as AddressInfo).port}`, secret: "x" });
     const t = Date.now();
     await assert.rejects(new Session(silent, "x", undefined).wait({ path: "/x" }, { timeoutMs: 0 }), /outcome is unknown/);
-    assert.ok(Date.now() - t < 12_000, "within the wait's own limit plus 10 s");
+    const took = Date.now() - t;
+    assert.ok(took >= 9_000 && took < 12_000, `given up at the wait's own limit plus 10 s, not before: ${took} ms`);
   } finally {
     stub.closeAllConnections();
     stub.close();
@@ -196,6 +197,16 @@ test("the fixture uses the lane's session when the runner set one, otherwise a p
   const left = (await fp.call<{ rules: { id: string }[] }>("GET", "/v1/sessions/lane-1/rules")).rules.map((r) => r.id);
   assert.deepEqual(left, ["lane-rule"], "the same id armed by two tests in a row, each removed after its test; the lane's own rule kept");
   assert.equal(seen?.port, lane.port, "the lane's own port");
+  // disarmAll leaves nothing owned: a later disarmOwned can't remove the next owner's rule of the same id.
+  const a = await fp.session("lane-1");
+  await a.arm({ id: "shared-id", match: { path: "/a" }, block: {} });
+  await a.disarmAll();
+  const b = await fp.session("lane-1");
+  await b.arm({ id: "shared-id", match: { path: "/b" }, block: {} });
+  await a.disarmOwned();
+  assert.deepEqual((await fp.call<{ rules: { id: string }[] }>("GET", "/v1/sessions/lane-1/rules")).rules.map((r) => r.id), ["shared-id"], "b's rule stays");
+  // A test that rejects with undefined still fails.
+  await assert.rejects(faultProxyFixtures.faultSession({}, async () => { throw undefined; }, { testId: "t-undef" }), (e: unknown) => e === undefined);
   assert.equal(seen?.proxy, lane.proxy);
   await lane.end();
 

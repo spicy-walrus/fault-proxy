@@ -28,7 +28,7 @@ onFlowComplete:
     file: fault-proxy.js
     env: { ACTION: wait-flow, RULE_ID: status-503-once, STATUS: "503", OUTCOME: served, FAULT_PROXY_SECRET: "${SECRET}", SESSION: maestro }
 - assertVisible: "Try again"
-# A baseline right before the retry: only a call made after it counts as the retry.
+# A mark right before the retry: only a request started after it counts as the retry.
 - runScript:
     file: fault-proxy.js
     env: { ACTION: mark, FAULT_PROXY_SECRET: "${SECRET}", SESSION: maestro }
@@ -36,7 +36,7 @@ onFlowComplete:
 # The retry reached the real API and succeeded.
 - runScript:
     file: fault-proxy.js
-    env: { ACTION: wait-flow, SINCE: "${output.faultMark}", METHOD: GET, FLOW_PATH: /v1/status, OUTCOME: forwarded, STATUS: "200", FAULT_PROXY_SECRET: "${SECRET}", SESSION: maestro }
+    env: { ACTION: wait-flow, AFTER: "${output.faultMark}", HOST: api.example.com, METHOD: GET, FLOW_PATH: /v1/status, OUTCOME: forwarded, STATUS: "200", FAULT_PROXY_SECRET: "${SECRET}", SESSION: maestro }
 # And the app shows it recovered (use your app's own recovered state, not only the error going away).
 - assertVisible: "All systems normal"
 - assertNotVisible: "Try again"

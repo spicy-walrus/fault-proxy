@@ -26,7 +26,7 @@ Client config example (Claude Code / Codex):
   writes, or undo state; `idempotent_hint` where repeating is harmless; `open_world_hint: false` throughout
   (the server only touches the local machine and attached devices).
 - **Undo**: rule tools return the rule `id`, for `rule_disarm`.
-- **Paging**: `flows_list` takes `limit` (default 100, max 1000) and `since` (a flow id) to page.
+- **Paging**: `flows_list` takes `limit` (default 50, max 1000) and `since` (a flow id) to page.
 - **Redaction**: outputs never contain the control secret or the CA private key. Arming returns a summary of the
   rule (match host, method and path; header and query names; the action and its status; limits), never header
   values or bodies, and an error returns the daemon's reason without the rule. Response bodies only appear when the session captures bodies, through
@@ -92,7 +92,8 @@ segment, a trailing `**`), and optionally `method`, `host` and `times`; probabil
 
 | Tool | Hints | Purpose |
 |---|---|---|
-| `wait_for_flow` | read-only | Block until flows with a final outcome match `{rule?, status?, outcome?, path?, method?, count?, timeout_ms?}`: the fault was served by that rule, or the retry forwarded. Counts from the last arm or reset. Prefer it to `wait_for` before describing the UI |
+| `flow_mark` | read-only | A mark in the session's time: take it right before an action, then pass it as `after` to `wait_for_flow` |
+| `wait_for_flow` | read-only | Block until flows with a final outcome match `{rule?, status?, outcome?, path?, method?, since?, after?, count?, timeout_ms?}` (`after`: only requests started after a `flow_mark`): the fault was served by that rule, or the retry forwarded. Counts from the last arm or reset. Prefer it to `wait_for` before describing the UI |
 | `wait_for` | read-only | Block until `count` requests arrive that match, or time out (max 120 s). Only arrival: use `wait_for_flow` to know what they got |
 | `expect_add` | — | Add expectations ([01 Rules](01-rules.md#expectations)) |
 | `verify` | read-only | Check expectations now; counts and pass/fail only |

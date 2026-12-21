@@ -178,3 +178,12 @@ fn session_end_share_against_a_current_daemon_writes_the_shared_har() {
     assert!(seen.lock().expect("log").iter().any(|r| r == "DELETE /v1/sessions/s?har=1&share=1"), "{:?}", seen.lock().expect("log"));
     assert!(har.contains("accounts/{id}"), "{har}");
 }
+
+#[test]
+fn lint_finds_fixtures_next_to_a_rules_file_named_without_a_folder() {
+    let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    for name in ["empty-state-and-safe-submit.yaml", "./empty-state-and-safe-submit.yaml"] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy")).args(["lint", name]).current_dir(&examples).output().expect("run");
+        assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}

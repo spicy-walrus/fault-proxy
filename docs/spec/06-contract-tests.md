@@ -54,5 +54,5 @@ src/, and adapters/npm/test. A case marked **planned** describes something not b
 ## MCP
 
 23. Every tool in [03](03-mcp.md)'s tables (not its planned list) is listed with the documented annotations.
-24. Shortcut tools arm exactly the rule they return.
+24. Shortcut tools arm exactly the rule they describe in their summary (match, action, status, limits).
 25. **Planned**: outputs over the size cap are truncated with `truncated: true`.

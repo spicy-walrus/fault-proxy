@@ -284,16 +284,13 @@ async fn route(req: Request, c: &Control) -> Response {
                 session!(g, name).flows.list()
             };
             let limit = query_param(&query, "limit").and_then(|v| v.parse().ok()).unwrap_or(100usize).min(1000);
-            let host = query_param(&query, "host");
-            let outcome = query_param(&query, "outcome");
-            let picked: Vec<_> = flows
-                .into_iter()
-                .rev()
-                .filter(|f| host.as_deref().is_none_or(|h| f.host == h))
-                .filter(|f| outcome.as_deref().is_none_or(|o| f.outcome == o))
-                .take(limit)
-                .collect();
-            reply(StatusCode::OK, json!({"flows": picked}))
+            match crate::flows::FlowFilter::from_query(&query) {
+                Ok(filter) => {
+                    let picked: Vec<_> = flows.into_iter().rev().filter(|f| filter.matches(f)).take(limit).collect();
+                    reply(StatusCode::OK, json!({"flows": picked}))
+                }
+                Err(e) => problem(StatusCode::BAD_REQUEST, e),
+            }
         }
         (&Method::GET, ["v1", "sessions", name, "flows", id, "body"]) => {
             let mut g = sessions!();

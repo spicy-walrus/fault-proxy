@@ -128,6 +128,25 @@ fn inline_body_files(v: &mut serde_json::Value, base: &Path) -> Result<()> {
     }
 }
 
+/// A query string from `(key, value)` pairs, skipping unset values and percent-encoding the rest.
+pub fn query(pairs: &[(&str, Option<String>)]) -> String {
+    pairs
+        .iter()
+        .filter_map(|(k, v)| v.as_ref().map(|v| format!("{k}={}", encode(v))))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn encode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -162,5 +181,13 @@ mod tests {
         assert_eq!(parse_response(b"HTTP/1.1 200 OK\r\nX-Note: chunked\r\n\r\n1\r\nok").unwrap().1, serde_json::json!("1\r\nok"));
         assert!(dechunk(b"5\r\nab").is_err(), "short chunk");
         assert!(dechunk(b"zz\r\n").is_err(), "bad size");
+    }
+
+    #[test]
+    fn query_skips_unset_values_and_encodes_the_rest() {
+        let q = query(&[("limit", Some("5".into())), ("host", None), ("path", Some("/v1/{id} a&b".into()))]);
+        assert_eq!(q, "limit=5&path=/v1/%7Bid%7D%20a%26b");
+        let f = crate::flows::FlowFilter::from_query(&query(&[("path", Some("/v1/{id}".into()))])).unwrap();
+        assert!(f.path.is_some(), "the flow filter decodes what the client encodes");
     }
 }

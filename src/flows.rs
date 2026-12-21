@@ -95,6 +95,69 @@ impl FlowLog {
     }
 }
 
+/// Which flows a listing returns. Every field that is set must match; `since` is a flow id (exclusive), so a
+/// caller can poll for what is new since the last id it saw.
+#[derive(Debug, Default)]
+pub struct FlowFilter {
+    pub host: Option<String>,
+    pub outcome: Option<String>,
+    pub path: Option<crate::rules::PathPattern>,
+    pub method: Option<String>,
+    pub status: Option<u16>,
+    pub rule: Option<String>,
+    pub since: Option<u64>,
+}
+
+impl FlowFilter {
+    /// From a query string (`host`, `outcome`, `path`, `method`, `status`, `rule`, `since`; values
+    /// percent-decoded). `path` takes the rules' path syntax: `{name}` for one segment, `**` for the rest.
+    pub fn from_query(query: &str) -> Result<Self, String> {
+        let mut f = Self::default();
+        for (key, raw) in query.split('&').filter_map(|p| p.split_once('=')) {
+            let value = percent_decode(raw)?;
+            match key {
+                "host" => f.host = Some(value),
+                "outcome" => f.outcome = Some(value),
+                "path" => f.path = Some(crate::rules::PathPattern::parse(&value)?),
+                "method" => f.method = Some(value.to_ascii_uppercase()),
+                "status" => f.status = Some(value.parse().map_err(|_| format!("status must be a number, got {value}"))?),
+                "rule" => f.rule = Some(value),
+                "since" => f.since = Some(value.parse().map_err(|_| format!("since must be a flow id, got {value}"))?),
+                _ => {}
+            }
+        }
+        Ok(f)
+    }
+
+    pub fn matches(&self, flow: &Flow) -> bool {
+        self.host.as_deref().is_none_or(|h| flow.host == h)
+            && self.outcome.as_deref().is_none_or(|o| flow.outcome == o)
+            && self.path.as_ref().is_none_or(|p| flow.path.as_deref().is_some_and(|fp| p.matches(fp)))
+            && self.method.as_deref().is_none_or(|m| flow.method.as_deref().is_some_and(|fm| fm.eq_ignore_ascii_case(m)))
+            && self.status.is_none_or(|s| flow.status == Some(s))
+            && self.rule.as_deref().is_none_or(|r| flow.rule.as_deref() == Some(r))
+            && self.since.is_none_or(|id| flow.id > id)
+    }
+}
+
+/// Decode `%XX` escapes; `+` stays a plus (paths use it literally).
+fn percent_decode(s: &str) -> Result<String, String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = s.get(i + 1..i + 3).ok_or_else(|| format!("bad escape in {s}"))?;
+            out.push(u8::from_str_radix(hex, 16).map_err(|_| format!("bad escape in {s}"))?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| format!("not UTF-8 after decoding: {s}"))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -116,5 +179,43 @@ mod tests {
         log.clear();
         assert!(log.list().is_empty());
         assert_eq!(log.summary(), Summary::default());
+    }
+
+    fn sample() -> Flow {
+        Flow {
+            id: 7,
+            at_ms: 0,
+            host: "api.example.com".into(),
+            method: Some("POST".into()),
+            path: Some("/v1/bills/42".into()),
+            status: Some(503),
+            outcome: "served".into(),
+            rule: Some("bills-down".into()),
+            duration_ms: 1,
+        }
+    }
+
+    #[test]
+    fn a_filter_matches_only_when_every_set_field_matches() {
+        let f = |q: &str| FlowFilter::from_query(q).unwrap().matches(&sample());
+        assert!(f(""), "no filter matches everything");
+        assert!(f("host=api.example.com&outcome=served&method=post&status=503&rule=bills-down&since=6"));
+        assert!(f("path=%2Fv1%2Fbills%2F%7Bid%7D") && f("path=/v1/**"));
+        for miss in ["host=other", "outcome=forwarded", "path=/v1/accounts/{id}", "method=GET", "status=200", "rule=other", "since=7"] {
+            assert!(!f(miss), "{miss} should not match");
+        }
+        let bare = Flow { method: None, path: None, status: None, rule: None, ..sample() };
+        for q in ["method=GET", "path=/**", "status=503", "rule=bills-down"] {
+            assert!(!FlowFilter::from_query(q).unwrap().matches(&bare), "{q} needs the field to be present");
+        }
+    }
+
+    #[test]
+    fn filter_values_are_percent_decoded_and_checked() {
+        assert_eq!(percent_decode("a%20b%2Fc+d").unwrap(), "a b/c+d");
+        for bad in ["status=abc", "since=-1", "path=%zz", "path=%2", "path=no-slash", "host=%FF"] {
+            assert!(FlowFilter::from_query(bad).is_err(), "{bad} should be refused");
+        }
+        assert!(FlowFilter::from_query("limit=5&unknown=x").unwrap().host.is_none(), "unknown keys are ignored");
     }
 }

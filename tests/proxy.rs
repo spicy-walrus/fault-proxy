@@ -292,6 +292,13 @@ async fn arm_over_the_api_then_see_it_in_flows_summary_and_wait() {
     let flows = h.control.ok("GET", "/v1/sessions/default/flows?limit=1", None).await.unwrap();
     assert_eq!(flows["flows"].as_array().unwrap().len(), 1);
     assert_eq!(flows["flows"][0]["outcome"], "forwarded", "newest first");
+    let served = h.control.ok("GET", "/v1/sessions/default/flows?rule=bills-down&status=503&method=get&path=%2Fv1%2F**", None).await.unwrap();
+    assert_eq!(served["flows"].as_array().unwrap().len(), 1, "{served}");
+    let first = served["flows"][0]["id"].as_u64().unwrap();
+    let newer = h.control.ok("GET", &format!("/v1/sessions/default/flows?since={first}"), None).await.unwrap();
+    assert!(newer["flows"].as_array().unwrap().iter().all(|f| f["id"].as_u64().unwrap() > first));
+    let (bad, _) = h.control.call("GET", "/v1/sessions/default/flows?status=abc", None).await.unwrap();
+    assert_eq!(bad, 400);
 
     let (timeout_status, _) = h.control.call("POST", "/v1/sessions/default/wait", Some(r#"{"match":{"path":"/never"},"timeout_ms":200}"#)).await.unwrap();
     assert_eq!(timeout_status, 408);

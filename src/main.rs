@@ -83,10 +83,27 @@ enum Command {
     },
     /// Validate a rules document locally (no daemon needed).
     Lint { file: PathBuf },
-    /// Recent flows, newest first.
+    /// Recent flows, newest first. Every filter given must match.
     Flows {
         #[arg(long, default_value_t = 50)]
         limit: usize,
+        #[arg(long)]
+        host: Option<String>,
+        /// e.g. served, forwarded, blocked, failed:reset.
+        #[arg(long)]
+        outcome: Option<String>,
+        /// A path pattern, as in rules: `{name}` for one segment, `**` for the rest.
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long)]
+        method: Option<String>,
+        #[arg(long)]
+        status: Option<u16>,
+        #[arg(long)]
+        rule: Option<String>,
+        /// Only flows after this flow id.
+        #[arg(long)]
+        since: Option<u64>,
     },
     /// Counts per outcome and rule, rule hits, expectation results.
     Summary,
@@ -420,7 +437,19 @@ async fn main() -> Result<()> {
                     (None, true) => print(&c.ok("DELETE", &format!("{session}/rules"), None).await?),
                     _ => anyhow::bail!("give a rule id or --all"),
                 },
-                Command::Flows { limit } => print(&c.ok("GET", &format!("{session}/flows?limit={limit}"), None).await?),
+                Command::Flows { limit, host, outcome, path, method, status, rule, since } => {
+                    let q = fault_proxy::client::query(&[
+                        ("limit", Some(limit.to_string())),
+                        ("host", host),
+                        ("outcome", outcome),
+                        ("path", path),
+                        ("method", method),
+                        ("status", status.map(|s| s.to_string())),
+                        ("rule", rule),
+                        ("since", since.map(|s| s.to_string())),
+                    ]);
+                    print(&c.ok("GET", &format!("{session}/flows?{q}"), None).await?)
+                }
                 Command::Summary => print(&c.ok("GET", &format!("{session}/summary"), None).await?),
                 Command::Verify => {
                     let v = c.ok("POST", &format!("{session}/verify"), None).await?;

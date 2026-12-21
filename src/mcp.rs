@@ -78,6 +78,13 @@ pub struct FlowsQuery {
     pub host: Option<String>,
     /// e.g. served, forwarded, blocked, failed:reset, tunnelled.
     pub outcome: Option<String>,
+    /// A path pattern, as in rules: `{name}` for one segment, `**` for the rest.
+    pub path: Option<String>,
+    pub method: Option<String>,
+    pub status: Option<u16>,
+    pub rule: Option<String>,
+    /// Only flows after this flow id: pass the newest id you have seen to get what is new.
+    pub since: Option<u64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -337,13 +344,16 @@ impl FaultProxyMcp {
 
     #[tool(description = "Recent flows (newest first): host, method, path, status, outcome, rule. Never bodies or header values.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn flows_list(&self, Parameters(p): Parameters<FlowsQuery>) -> Result<CallToolResult, McpError> {
-        let mut q = format!("limit={}", p.limit.unwrap_or(50).min(1000));
-        if let Some(h) = p.host {
-            q.push_str(&format!("&host={h}"));
-        }
-        if let Some(o) = p.outcome {
-            q.push_str(&format!("&outcome={o}"));
-        }
+        let q = crate::client::query(&[
+            ("limit", Some(p.limit.unwrap_or(50).min(1000).to_string())),
+            ("host", p.host),
+            ("outcome", p.outcome),
+            ("path", p.path),
+            ("method", p.method),
+            ("status", p.status.map(|s| s.to_string())),
+            ("rule", p.rule),
+            ("since", p.since.map(|s| s.to_string())),
+        ]);
         self.api("GET", &format!("{}/flows?{q}", self.s()), None).await
     }
 

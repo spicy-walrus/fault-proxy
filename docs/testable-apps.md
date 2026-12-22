@@ -64,7 +64,9 @@ For a real phone that should send everything (even apps that ignore the Wi-Fi pr
   Wi-Fi proxy still come through WireGuard mode.
 - **Simulator:** `xcrun simctl keychain booted add-root-cert <ca.pem>` trusts the CA. The Simulator uses the
   Mac's network, so route it with a proxy that captures it (Proxyman's Network Extension, with its External
-  Proxy set to fault-proxy's port) or the Mac's own proxy setting. fault-proxy never changes Mac-wide settings.
+  Proxy set to fault-proxy's port) or the Mac's own proxy setting. fault-proxy never changes Mac-wide settings
+  today; a scoped route for the Simulator is decided but not built
+  ([0006](decisions/0006-scoped-pac-for-the-simulator.md)).
 
 ## Certificate pinning
 

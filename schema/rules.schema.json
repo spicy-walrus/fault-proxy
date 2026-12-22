@@ -60,9 +60,11 @@
       ]
     },
     "method": {
-      "enum": [
-        "GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE", "TRACE", "QUERY", "PROPFIND", "PROPPATCH", "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK", "REPORT", "SEARCH",
-        "get", "head", "options", "post", "put", "patch", "delete", "trace", "query", "propfind", "proppatch", "mkcol", "copy", "move", "lock", "unlock", "report", "search"
+      "description": "In any case. The daemon also refuses a slip of one listed here, such as GETT.",
+      "type": "string",
+      "anyOf": [
+        { "enum": ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"] },
+        { "pattern": "^[A-Za-z][A-Za-z0-9_-]*$" }
       ]
     },
     "methods": {

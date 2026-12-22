@@ -25,12 +25,23 @@ pub struct Entry {
     pub wanted: Wanted,
 }
 
+/// A session that this copy of the app asked to keep its answers, to be turned off again.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+pub struct Kept {
+    pub control: SocketAddr,
+    pub session: String,
+    /// What the daemon gave for it, to give back when done. None until it has answered.
+    pub turn: Option<u64>,
+}
+
 /// Lines are only ever added, so a crash can spoil no more than the last one.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Line {
     Armed(Entry),
     Gone(String),
+    Keeping(Kept),
+    NotKeeping(Kept),
 }
 
 #[derive(Default)]
@@ -38,6 +49,7 @@ pub struct Journal {
     /// None: nothing can be written there. Closing the app still undoes its faults, a crash doesn't.
     file: Option<(File, PathBuf)>,
     pub entries: Vec<Entry>,
+    pub kept: Vec<Kept>,
 }
 
 impl Journal {
@@ -69,6 +81,9 @@ impl Journal {
         for entry in journal.entries.clone() {
             journal.write(&Line::Armed(entry))?;
         }
+        for kept in journal.kept.clone() {
+            journal.write(&Line::Keeping(kept))?;
+        }
         for path in left {
             std::fs::remove_file(path)?;
         }
@@ -76,13 +91,17 @@ impl Journal {
     }
 
     fn keep(&mut self, line: Line) {
-        let id = match &line {
-            Line::Armed(entry) => &entry.id,
-            Line::Gone(id) => id,
-        };
-        self.entries.retain(|e| e.id != *id);
-        if let Line::Armed(entry) = line {
-            self.entries.push(entry);
+        match line {
+            Line::Armed(entry) => {
+                self.entries.retain(|e| e.id != entry.id);
+                self.entries.push(entry);
+            }
+            Line::Gone(id) => self.entries.retain(|e| e.id != id),
+            Line::Keeping(kept) => {
+                self.kept.retain(|k| (k.control, &k.session) != (kept.control, &kept.session));
+                self.kept.push(kept);
+            }
+            Line::NotKeeping(kept) => self.kept.retain(|k| (k.control, &k.session) != (kept.control, &kept.session)),
         }
     }
 
@@ -106,11 +125,20 @@ impl Journal {
     pub fn gone(&mut self, id: &str) {
         self.add(Line::Gone(id.into()));
     }
+
+    /// The session keeps its answers because this copy asked for it.
+    pub fn keeping(&mut self, kept: Kept) {
+        self.add(Line::Keeping(kept));
+    }
+
+    pub fn not_keeping(&mut self, kept: Kept) {
+        self.add(Line::NotKeeping(kept));
+    }
 }
 
 impl Drop for Journal {
     fn drop(&mut self) {
-        if let Some((_, path)) = self.file.take().filter(|_| self.entries.is_empty()) {
+        if let Some((_, path)) = self.file.take().filter(|_| self.entries.is_empty() && self.kept.is_empty()) {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -157,6 +185,23 @@ mod tests {
         // It was taken over, not copied, and is still there for the opening after that.
         assert_eq!(dir.files().len(), 1);
         assert_eq!(Journal::open(&dir.0).unwrap().entries, [entry("studio-1", Some(7))]);
+    }
+
+    #[test]
+    fn a_session_that_was_asked_to_keep_answers_is_found_again_too() {
+        let dir = Dir::new("kept");
+        let kept = |session: &str, turn| Kept { control: "127.0.0.1:8790".parse().unwrap(), session: session.into(), turn };
+        let mut first = Journal::open(&dir.0).unwrap();
+        first.keeping(kept("phone", None));
+        first.keeping(kept("phone", Some(1)));
+        first.keeping(kept("tablet", Some(2)));
+        first.not_keeping(kept("tablet", None));
+        drop(first);
+        let mut next = Journal::open(&dir.0).unwrap();
+        assert_eq!((next.kept.clone(), dir.files().len()), (vec![kept("phone", Some(1))], 1));
+        next.not_keeping(kept("phone", Some(1)));
+        drop(next);
+        assert_eq!(dir.files().len(), 0);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # The desktop app: design
 
-**Status:** 23 Dec 2026. Three steps are built: [a window that finds the daemon, lists a session's requests as they happen, and makes one fail](#what-is-built).
+**Status:** 23 Dec 2026. Four steps are built: [a window that finds the daemon, lists a session's requests as they happen, makes one fail, and changes a real answer](#what-is-built).
 Everything else here is design only. This page records what is decided and why, and [what is still open](#still-open). Some of it needs daemon work that [doesn't exist yet](#what-the-daemon-must-offer-first).
 
 - [What is built](#what-is-built) · [Purpose](#purpose) · [Who it is for](#who-it-is-for) · [Places](#places)
@@ -34,16 +34,31 @@ ids become `{id}`, and the path can be changed. It happens once, or every time u
   when a row arrives, and says when it was served, when something else gets the request first, and when the rule, the session or the daemon is gone.
 - One at a time.
 
+**Change this answer.** Open a real answer, edit it as text, and the app under test gets the next real answer with only those edits, once. The daemon does the work
+([Changing an answer](../spec/02-control-api.md#changing-an-answer)); the app lists each edit under the text (where, from, to) and says on which line it
+stops being JSON.
+
+- **A session keeps no answers by default.** The app asks before it turns that on, because it is on for everyone who uses the session. The next answer
+  like it then opens by itself. When the app closes it is done with them, and the daemon keeps them only while somebody else has asked for them too.
+- Values that the daemon hides stay hidden here. In a read they can be left alone, and the app under test still gets the real ones. A request that changes
+  something on the server is answered by zesty and not sent, so there the sheet names the ones to fill in.
+- Such a request changed to an error stays so until it is undone, because an app may try again by itself. The sheet says so. An error alone is sent with
+  an empty answer, so that nothing hidden has to be filled in.
+- A request that a rule sends to another server gets that server's answer changed, and the sheet says that the real API isn't called.
+- An edit is dropped only after a question, and stays when somebody else resets the session.
+- An answer that no longer looks like the edited one is passed on as it is. The window says where they differ, and waits for a newer one to edit.
+- It has an id of the app's own, so nobody else's change takes its place, and it takes nobody else's.
+
 **Closing undoes it.** Closing the window or choosing Quit takes back every fault this copy of the app armed, and asks first if one is still
 waiting. Closing again while it asks counts as a yes. Quit from the Dock and logging out can't be asked about: they undo it straight away.
 If that isn't possible, because the app crashed or zesty didn't answer in time, the next opening shows what was left, with Undo. A fault still
 on its way to zesty is waited for, and one that got no answer stays on the list for a minute, as it may yet be armed.
 
-To know its own faults from anyone else's, each open copy keeps a private list of what it armed (session, rule id, host, method, path) in
+To know its own faults from anyone else's, each open copy keeps a private list of what it armed (session, rule id, host, method, path, never what was typed into an answer) in
 `~/Library/Application Support/dev.zesty.studio/armed`, and holds a lock on it. A list that is locked belongs to a copy that is still open, and
 is left alone. A list is deleted once its faults are undone.
 
-The page can ask for these three faults only. It can't send a rule of its own, or undo one that its copy of the app didn't arm. It can arm them for any host and path of any
+The page can ask for these three faults and one changed answer only. It can't send a rule of its own, or undo one that its copy of the app didn't arm. It can arm them for any host and path of any
 session, not only for the request on screen: that would take hostile code in the page, and nothing in the app loads any.
 
 To build and open it on a Mac, with Rust, CMake and Node 24:
@@ -82,7 +97,7 @@ One window with six places. It opens on **Traffic**.
 
 | Place | Its job |
 |---|---|
-| **Traffic** | The flow list with a timing waterfall and a strip of armed rules. A flow's detail shows the request, the response, real against served, timing and the rule. Also a timeline view, "What would the rules do now?", and pausing the next match |
+| **Traffic** | The flow list with a timing waterfall and a strip of armed rules. A flow's detail shows the request, the response, real against served, timing and the rule. "Fail this next time" and "Change this answer". Also a timeline view, and "What would the rules do now?" |
 | **Overview** | The dashboard: what is ready, what needs you, the last 15 minutes by outcome, armed faults, devices, latest runs |
 | **Rules** | Armed and saved rules, a builder, and an explanation of why a rule would or wouldn't fire |
 | **Runs** | Saved runs: a row for each, its checks and verdict, and text to paste into a ticket |
@@ -217,7 +232,7 @@ as [the API describes](../spec/02-control-api.md#following-flows), and tells the
 - stop, restart or replace a daemon it didn't start;
 - change a device or the Mac with code of its own: fault-proxy does that, and journals each change first so that it can be undone;
 - turn off the write block, which has no switch, or widen `allow_writes` without the user writing the entry;
-- count a run that used "pause the next match" as a pass or a fail. Such a run is marked exploratory.
+- count a run in which an answer was changed by hand as a pass or a fail. Such a run is marked exploratory.
 
 Agreed for later: starting a load script or a passive security scan with a tool the user already has. The app will name the target
 hosts and ask first, run only scripts the user picked, and not offer active scanning.
@@ -230,7 +245,7 @@ hosts and ask first, run only scripts the user picked, and not offer active scan
 - Runs are saved only when asked for. They hold what the tester wrote (rule names, check names, patterns, an optional label), with
   aliases for real hosts and paths. They have no headers, bodies, screenshots, marks or HAR.
 - Runs stay on this computer, never in a repository.
-- The app writes down the faults it armed until they are undone, so that a crash can't leave one behind unseen. Parts of a path that look
+- The app writes down the faults it armed and the sessions it asked to keep answers, until they are undone, so that a crash can't leave one behind unseen. Parts of a path that look
   like ids are already `{id}` there, unless the tester put them back.
 - The app sends the control secret to whatever answers at the control address, every two seconds, as the CLI does when it is run. A program
   on this computer that takes the port while no daemon runs would get it.
@@ -361,6 +376,7 @@ Space Grotesk for titles, Inter for reading, and JetBrains Mono for paths, ids a
 
 | Decision | Reason |
 |---|---|
+| "Change this answer" instead of pausing a request while the tester edits it | The app under test gives up on a paused request after a while, perhaps before the edit is done. Edited first and armed once, the change is ready when the request comes |
 | The app is a client of the control API, like the CLI, MCP server and npm client ([0003](../decisions/0003-cli-api-mcp.md)) | One engine: a fault behaves the same however it was armed |
 | Tauri: a Rust shell with a web page | An empty window used about 160 MB and opened in half a second. The alternative tried uses the same web view and cost much the same |
 | Svelte 5 with strict TypeScript | Three frameworks were tried on the same screen. Speed and memory were a tie, and Svelte needed the least code |
@@ -384,7 +400,6 @@ The app can't do these through the control API on `main` today. Each is daemon w
 | Needed for | Missing |
 |---|---|
 | Pending rows | A flow is recorded once it is answered or fails, so a request being held isn't visible |
-| Pausing the next match | Everything |
 | Agents | The daemon can't tell an MCP client from any other, and keeps no log of its calls |
 
 ## Still open

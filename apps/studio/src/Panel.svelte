@@ -1,10 +1,10 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
 
-  let { title, onclose, children }: { title: string; onclose: () => void; children: Snippet } = $props();
+  let { title, wide = false, onclose, children }: { title: string; wide?: boolean; onclose: () => void; children: Snippet } = $props();
 </script>
 
-<aside aria-label={title}>
+<aside class={{ wide }} aria-label={title}>
   <header>
     <h2>{title}</h2>
     <button onclick={onclose}>Close</button>
@@ -14,11 +14,38 @@
 
 <style>
   aside {
+    display: flex;
+    flex-direction: column;
     flex: 0 0 300px;
     overflow: auto;
     border-left: 1px solid var(--line);
     padding: 14px 18px;
     background: var(--side);
+  }
+  .wide {
+    flex-basis: 470px;
+  }
+  /* The bottom of a sheet, in reach however long the words above are. */
+  aside :global(.buttons) {
+    position: sticky;
+    bottom: -14px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: -14px;
+    border-top: 1px solid var(--line);
+    padding: 10px 0 14px;
+    background: var(--side);
+  }
+  aside :global(.buttons p) {
+    flex: 1 0 100%;
+    box-sizing: border-box;
+    margin: 0;
+  }
+  aside :global(.buttons .problem) {
+    border: 1px solid var(--text);
+    border-radius: 8px;
+    padding: 8px 12px;
   }
   /* The system hides its own until you scroll, and then nothing says that there is more. */
   aside::-webkit-scrollbar {

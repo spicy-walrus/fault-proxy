@@ -3,6 +3,8 @@
   import { tick } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
   import type { Flow, FlowEvent } from "../../../adapters/npm/src/contract.ts";
+  import { newer } from "./answer.ts";
+  import ChangeAnswer from "./ChangeAnswer.svelte";
   import Detail from "./Detail.svelte";
   import FailNext from "./FailNext.svelte";
   import { checked, join, standing, type Armed, type Check, type Problem } from "./fault.ts";
@@ -22,7 +24,10 @@
   let note = $state<"" | "gap" | "reset">("");
   let rows = $state.raw<Flow[]>([]);
   let selected = $state.raw<Flow>();
-  let panel = $state<"" | "detail" | "fail">("");
+  let panel = $state<"" | "detail" | "fail" | "change">("");
+  const sheet = $derived(panel === "fail" || panel === "change");
+  // The change sheet then waits for an answer after this one.
+  let past = $state.raw<Flow>();
   // One is armed at a time, but more may be left from before. They outlive the sheet, and their session's place on screen.
   let faults = $state.raw<Armed[]>([]);
   // Every rule armed or found here, so that a row can say whose it was after the fault is done with.
@@ -61,13 +66,27 @@
         const now = rows[find(rows, selected.id)];
         if (now?.id === selected.id) selected = now;
       }
-    } else if (message.event === "reset") clear("reset");
-    else if (message.event === "gap") note = "gap";
+    } else if (message.event === "reset") {
+      // Somebody else may have done it: an edit stays, though the answer it was made from is gone.
+      const editing = panel === "change" && dirty ? selected : undefined;
+      clear("reset");
+      if (editing) [selected, panel] = [editing, "change"];
+    } else if (message.event === "gap") note = "gap";
     else {
       link = message.event;
       if (link === "open") void findLeft();
       else refresh();
     }
+  }
+
+  // An edit is dropped only when the person says so.
+  let dirty = $state(false);
+  let drop: () => void = () => {};
+  let ask: HTMLDialogElement;
+  function leave(then: () => void) {
+    if (panel !== "change" || !dirty) return then();
+    drop = then;
+    ask.showModal();
   }
 
   async function close() {
@@ -121,21 +140,49 @@
     faults = faults.filter(a => a.id !== id);
   }
 
-  function fail() {
+  /** Open a sheet for the request selected. Whatever is done with goes first. */
+  function open(which: "fail" | "change", after?: Flow) {
     for (const a of faults) if (!standing(a).live) dismiss(a.id);
-    panel = "fail";
+    past = after;
+    panel = which;
+  }
+
+  /** Edit the answer after the one that `fault` left as it was, whatever is selected now. */
+  function newerThan(fault: Armed) {
+    const served = fault.check!.served!;
+    const from = rows[find(rows, fault.flow)];
+    selected = from?.id === fault.flow ? from : served;
+    open("change", served);
+  }
+
+  function armed(fault: Armed) {
+    faults = [...faults.filter(a => a.id !== fault.id), fault];
+    add(fault);
   }
 
   // The default session never expires, so watching it unasked keeps nothing alive.
   watch("default");
 </script>
 
-<svelte:window onkeydown={e => e.key === "Escape" && panel && !document.querySelector("dialog[open]") && void close()} />
+<svelte:window onkeydown={e => e.key === "Escape" && panel && !document.querySelector("dialog[open]") && leave(close)} />
+
+<dialog bind:this={ask} aria-labelledby="drop">
+  <h2 id="drop">Drop your edit?</h2>
+  <p>What you changed in this answer isn’t armed, and isn’t kept anywhere.</p>
+  <form method="dialog">
+    <button class="main">Keep editing</button>
+    <button onclick={() => drop()}>Drop it</button>
+  </form>
+</dialog>
 
 <div class="tools">
   <label>
     Session
-    <select value={session} onchange={e => watch(e.currentTarget.value)}>
+    <select value={session} onchange={e => {
+      const name = e.currentTarget.value;
+      e.currentTarget.value = session;
+      leave(() => watch(name));
+    }}>
       {#each sessions as name (name)}<option>{name}</option>{/each}
       {#if !sessions.includes(session)}<option value={session}>{session} (ended)</option>{/if}
     </select>
@@ -163,24 +210,29 @@
 {/if}
 
 {#each faults as fault (fault.id)}
-  {#if panel !== "fail" || fault !== last}
+  {#if !sheet || fault !== last}
     <div class="strip"><Standing {fault} onundo={() => undo(fault.id)} ondone={() => { dismiss(fault.id); list.focus(); }} /></div>
   {/if}
 {/each}
 
 <div class="split">
-  <FlowList bind:this={list} {rows} bind:follow {selected} {mine} onselect={(flow, show) => { selected = flow; if (show || panel) panel = "detail"; }} />
-  {#if panel === "fail" && last}
-    <Panel title="Fail this next time" onclose={close}>
+  <FlowList bind:this={list} {rows} bind:follow {selected} {mine} narrow={panel === "change"} onselect={(flow, show) => leave(() => { selected = flow; if (show || panel) panel = "detail"; })} />
+  {#if sheet && last}
+    <Panel title={last.wanted.fault.kind === "answer" ? "Change this answer" : "Fail this next time"} wide={panel === "change"} onclose={close}>
       <Standing fault={last} onundo={() => undo(last.id)} ondone={() => { dismiss(last.id); close(); }} focus />
-      {#if last.flow !== selected?.id && standing(last).live}<p class="one">One at a time: undo this one to fail another.</p>{/if}
+      {#if last.flow !== selected?.id && standing(last).live}<p class="one">One at a time: undo this one to arm another.</p>{/if}
+      {#if selected && last.check?.served?.outcome === "rewrite-skipped"}<p class="one"><button class="main" onclick={() => newerThan(last)}>Edit a newer answer…</button></p>{/if}
     </Panel>
   {:else if panel === "fail" && selected}
     <Panel title="Fail this next time" onclose={close}>
-      <FailNext flow={selected} {session} ended={link === "end" || link === "missing"} onarmed={armed => { faults = [...faults.filter(a => a.id !== armed.id), armed]; add(armed); }} onclose={close} />
+      <FailNext flow={selected} {session} ended={link === "end" || link === "missing"} onarmed={armed} onclose={close} />
+    </Panel>
+  {:else if panel === "change" && selected}
+    <Panel title="Change this answer" wide onclose={() => leave(close)}>
+      <ChangeAnswer flow={selected} next={newer(rows, past ?? selected)} wait={!!past} {session} ended={link === "end" || link === "missing"} onarmed={armed} ondirty={d => (dirty = d)} onclose={close} />
     </Panel>
   {:else if panel && selected}
-    <Detail flow={selected} mine={!!selected.rule && mine.has(selected.rule)} onclose={close} onfail={fail} />
+    <Detail flow={selected} mine={!!selected.rule && mine.has(selected.rule)} onclose={close} onfail={() => open("fail")} onchange={() => open("change")} />
   {/if}
   {#if !rows.length && link === "open"}
     <p class="empty">No requests yet. Point a device or a test at this session, or pick another one above.</p>

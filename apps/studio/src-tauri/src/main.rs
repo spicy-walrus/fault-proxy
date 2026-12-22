@@ -1,6 +1,7 @@
 //! zesty Studio: a window that finds the fault-proxy daemon, shows one session's flows as they happen and can make one
 //! request fail. The control secret stays on this side: the page gets typed replies, never an error as the daemon wrote it.
 
+mod answer;
 mod journal;
 
 use std::sync::Mutex;
@@ -130,13 +131,20 @@ async fn find(client: &Client, limit: Duration) -> Daemon {
     }
 }
 
-/// The faults the page can ask for. It can't send a rule of its own.
+/// The faults the page can ask for. It can't send a rule of its own. A changed answer is armed by `change` only.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Fault {
     Error { status: u16 },
     Slow { ms: u64 },
     NoConnection,
+    /// Only how much was changed: the journal is on disk, and what was typed may be private.
+    Answer {
+        edits: usize,
+        status: Option<u16>,
+        /// zesty answers, and the request isn't sent.
+        instead: bool,
+    },
 }
 
 /// What the page wants to fail. FailNext.svelte sends the same names.
@@ -220,26 +228,31 @@ async fn arm_in(client: &Client, faults: &Faults, session: &str, flow: u64, want
     fault_proxy::sessions::check_name(session).map_err(|_| Problem::Refused)?;
     let id = format!("{OURS}{}", now());
     let rule = rule(&id, &wanted).ok_or(Problem::Refused)?.to_string();
-    let mut entry = Entry { control: client.addr, session: session.into(), id, arm: None, flow, wanted };
+    let entry = Entry { control: client.addr, session: session.into(), id, arm: None, flow, wanted };
+    send(client, faults, entry, &format!("/v1/sessions/{session}/rules"), &rule).await.map_err(|refused| if refused.0 == 404 { Problem::Ended } else { Problem::Refused })
+}
+
+/// Arm `entry` by posting `body`. `Err`: the daemon's status and words, and nothing was armed.
+async fn send(client: &Client, faults: &Faults, mut entry: Entry, path: &str, body: &str) -> Result<Entry, (u16, String)> {
     let _arming = faults.arming.lock().await;
     if faults.closing.load(Ordering::Relaxed) {
-        return Err(Problem::Refused);
+        return Err((0, String::new()));
     }
     // Written down first, for a crash that comes before the answer.
     faults.journal().armed(entry.clone());
-    let problem = match ask(client, "POST", &format!("/v1/sessions/{session}/rules"), Some(&rule)).await {
+    match ask(client, "POST", path, Some(body)).await {
         Ok((201, reply)) => {
             entry.arm = reply["arm"].as_u64();
             faults.journal().armed(entry.clone());
-            return Ok(entry);
+            Ok(entry)
         }
-        Ok((404, _)) => Problem::Ended,
-        Ok((400..500, _)) => Problem::Refused,
+        Ok((status @ 400..500, problem)) => {
+            faults.journal().gone(&entry.id);
+            Err((status, problem["detail"].as_str().unwrap_or_default().into()))
+        }
         // It may be armed all the same. Without a token it is shown, checked and undone by its id, which is ours alone.
-        _ => return Ok(entry),
-    };
-    faults.journal().gone(&entry.id);
-    Err(problem)
+        _ => Ok(entry),
+    }
 }
 
 /// Make the next request like this one fail, ahead of every rule there is now.
@@ -281,6 +294,7 @@ async fn undo_all(client: &Client, faults: &Faults, limit: Duration) {
         for entry in faults.at(client) {
             let _ = undo_in(client, faults, &entry.id).await;
         }
+        answer::stop_keeping(client, faults).await;
     };
     let _ = tokio::time::timeout(limit, all).await;
 }
@@ -346,7 +360,7 @@ fn stay(faults: State<'_, Faults>) {
 /// while the page asks counts as a yes, so a page that hangs can't keep the app open.
 fn on_close(window: &tauri::Window, api: &tauri::CloseRequestApi) {
     let faults = window.state::<Faults>();
-    if faults.at(&client()).is_empty() {
+    if faults.at(&client()).is_empty() && faults.journal().kept.is_empty() {
         return;
     }
     api.prevent_close();
@@ -453,7 +467,7 @@ fn main() {
             app.manage(Faults { journal: Mutex::new(journal), ..Default::default() });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![daemon, watch, check, arm, undo, left, close, stay])
+        .invoke_handler(tauri::generate_handler![daemon, watch, check, arm, undo, left, close, stay, answer::answer, answer::compare, answer::keep, answer::change])
         .build(tauri::generate_context!())
         .expect("zesty Studio could not start")
         .run(|app, event| {
@@ -473,13 +487,13 @@ fn main() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::{Read as _, Write as _};
     use std::net::{SocketAddr, TcpListener};
 
     use super::*;
 
-    const SECRET: &str = "the-control-secret";
+    pub const SECRET: &str = "the-control-secret";
 
     /// A stand-in daemon that gives one reply (none: it reads the request and stays silent), then what `find` made of it.
     fn found(reply: Option<(u16, Value)>) -> (Daemon, String) {
@@ -592,7 +606,7 @@ mod tests {
     }
 
     /// Stand-in replies, one per connection; then what `act` made of them, and each request as it came in.
-    fn answered<T>(replies: Vec<(u16, Value)>, act: impl AsyncFnOnce(Client) -> T) -> (T, Vec<String>) {
+    pub fn answered<T>(replies: Vec<(u16, Value)>, act: impl AsyncFnOnce(Client) -> T) -> (T, Vec<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let client = Client::new(listener.local_addr().unwrap(), SECRET.into());
@@ -731,7 +745,7 @@ mod tests {
         faults
     }
 
-    fn asked(requests: &[String]) -> Vec<&str> {
+    pub fn asked(requests: &[String]) -> Vec<&str> {
         requests.iter().map(|r| r.split(" HTTP").next().unwrap()).collect()
     }
 

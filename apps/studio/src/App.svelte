@@ -173,4 +173,21 @@
     outline: 3px solid var(--brand);
     outline-offset: 2px;
   }
+  :global(dialog) {
+    max-width: 400px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 20px 24px;
+    background: var(--panel);
+    color: var(--text);
+  }
+  :global(dialog::backdrop) {
+    background: rgb(0 0 0 / 0.55);
+  }
+  :global(dialog form) {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 16px;
+  }
 </style>

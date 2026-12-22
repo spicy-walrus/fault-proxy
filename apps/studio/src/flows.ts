@@ -30,6 +30,12 @@ export const took = (ms: number) => (ms < 1000 ? `${ms} ms` : `${(ms / 1000).toF
 
 export const host = (flow: Flow) => (flow.port ? `${flow.host}:${flow.port}` : flow.host);
 
+/** The statuses offered, with the most wanted first. */
+export const STATUSES: [number, string][] = [
+  [503, "Service Unavailable"], [500, "Internal Server Error"], [502, "Bad Gateway"], [504, "Gateway Timeout"],
+  [429, "Too Many Requests"], [401, "Unauthorized"], [403, "Forbidden"], [404, "Not Found"],
+];
+
 export interface Outcome {
   word: string;
   /** What happened, for someone new to the word. */

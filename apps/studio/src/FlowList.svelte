@@ -11,13 +11,15 @@
     selected: Flow | undefined;
     /** The rules armed in this window. */
     mine: Set<string>;
+    /** A wide sheet is open: only the columns that tell one request from another. */
+    narrow: boolean;
     onselect: (flow: Flow, open: boolean) => void;
   }
-  let { rows, follow = $bindable(), selected, mine, onselect }: Props = $props();
+  let { rows, follow = $bindable(), selected, mine, narrow, onselect }: Props = $props();
 
   const ROW = 28; // also the header's height: `.row` below
   const SPARE = 6; // rows drawn beyond each edge
-  const COLUMNS = ["Outcome", "Method", "Host", "Path", "Status", "Time"];
+  const COLUMNS = $derived(["Outcome", "Method", ...(narrow ? [] : ["Host"]), "Path", "Status", ...(narrow ? [] : ["Time"])]);
 
   let grid: HTMLElement;
   let top = $state(0);
@@ -101,7 +103,7 @@
 </script>
 
 <div
-  class="grid" role="grid" aria-label="Requests" aria-rowcount={rows.length + 1} aria-colcount={COLUMNS.length} tabindex="0"
+  class={{ grid: true, narrow }} role="grid" aria-label="Requests" aria-rowcount={rows.length + 1} aria-colcount={COLUMNS.length} tabindex="0"
   aria-activedescendant={active} bind:this={grid} {onscroll} {onkeydown} onwheel={e => e.deltaY < 0 && follow && hold()}>
   <div class="row head" role="row" aria-rowindex={1}>
     {#each COLUMNS as name (name)}<span role="columnheader" class={{ number: name === "Status" || name === "Time" }}>{name}</span>{/each}
@@ -117,10 +119,10 @@
           onclick={() => { select(flow, true); grid.focus(); }}>
           <span role="gridcell"><Outcome name={flow.outcome} pop={flow.id === pop} /></span>
           <span role="gridcell">{flow.method ?? "—"}</span>
-          <span role="gridcell" title={host(flow)}>{host(flow)}</span>
+          {#if !narrow}<span role="gridcell" title={host(flow)}>{host(flow)}</span>{/if}
           <span role="gridcell" title={flow.path}>{#if fromStudio(flow.rule)}<b class={{ tag: true, yours: mine.has(flow.rule!) }} title={mine.has(flow.rule!) ? "Armed in this window" : "Armed in zesty Studio, not in this window"}>{mine.has(flow.rule!) ? "yours" : "Studio"}</b>{/if}{flow.path ?? "—"}</span>
           <span role="gridcell" class="number">{flow.status ?? "—"}</span>
-          <span role="gridcell" class="number">{took(flow.duration_ms)}</span>
+          {#if !narrow}<span role="gridcell" class="number">{took(flow.duration_ms)}</span>{/if}
         </div>
       {/each}
     </div>
@@ -156,6 +158,10 @@
     border-bottom: 1px solid var(--line);
     padding: 0 14px;
     font-size: 12px;
+  }
+  .narrow .row {
+    grid-template-columns: 152px 48px minmax(120px, 1fr) 46px;
+    min-width: 0;
   }
   .row > span {
     overflow: hidden;

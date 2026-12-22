@@ -87,7 +87,7 @@ On the device, trust the CA: open `http://fault-proxy.test/` through the proxy a
 expectations make `session end` exit 1. Maestro: [example flow](adapters/maestro/example-flow.yaml). Agents: run
 `fault-proxy mcp` with the daemon running ([agent guide](skills/fault-proxy/SKILL.md)). An
 [upstream proxy](docs/spec/04-cli.md) is optional: chain to Proxyman or Charles for a traffic UI (with
-`--upstream-ca`, its CA is trusted for every forwarded TLS connection).
+`--upstream-ca`, its CA is trusted for every forwarded TLS connection). [Passive security checks with ZAP](docs/zap.md) work the same way.
 
 Not built, on purpose: a traffic-inspection UI, persistent raw recording, and packet loss (a proxy sees requests,
 not packets: use `limits.probability` for a share of failed requests).

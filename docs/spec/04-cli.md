@@ -46,7 +46,7 @@ exit gets what the pipe held, and if that was full (about 64 KB), those are its 
 ## `flows --follow`
 
 ```
-   12  served            GET     503      12 ms  api.example.com/v1/bills
+   12  served               GET     503      12 ms  api.example.com/v1/bills
 ```
 
 Id, outcome, method, status, time taken, address. A slowed reply and a tunnel are shown when they start and get a second line, with the
@@ -55,7 +55,8 @@ same id, when they end. The filters are those of `flows`; `--limit` is refused.
 - Missed requests, a reset, a lost connection and the session's end are said on stderr. The command connects again by itself and goes on where it was.
 - `--json`: each line is a flow, as `flows` prints it. `{"event": "gap"}` (requests are missing here; also said at the start of a session with more than 10,000, whatever `--since` is), `{"event": "reset"}` (a new run: ids may start
   again) and `{"event": "end"}` stand between them.
-- Exit 0 when the session ends, on Ctrl+C, and when the reader of the output has gone (noticed at the next line). Exit 1 without such a session.
+- Exit 0 when the session ends, on Ctrl+C, and when the reader of the output has gone (noticed at the next line). Exit 1 without such a session, or when the daemon no longer accepts the secret.
+- While the daemon is stopped it keeps trying. In a CI job that runs it in the background, end the session first (`session end` is enough) or stop the command.
 - Like any [stream](02-control-api.md#following-flows), it keeps its session from expiring for as long as it runs.
 
 ## `doctor` checks

@@ -804,6 +804,20 @@ async fn a_mark_and_the_flows_around_it_share_the_sessions_clock() {
 }
 
 #[tokio::test]
+async fn an_allow_writes_entry_with_an_empty_host_makes_no_session() {
+    let h = harness("version: 1\n", true).await;
+    let make = async |document: &str| h.control.call("POST", "/v1/sessions", Some(&serde_json::json!({"name": "lane", "client": {"port": 0}, "document": document}).to_string())).await.unwrap();
+    let yaml = |host: &str| format!("version: 1\ntargets: [localhost, b.test]\nallow_writes:\n  - {host}method: POST\n    path: /v1/pay\n");
+    for empty in [yaml("host:\n    "), yaml("host: null\n    "), r#"{"version": 1, "targets": ["localhost"], "allow_writes": [{"host": null, "method": "POST", "path": "/v1/pay"}]}"#.into()] {
+        let (status, why) = make(&empty).await;
+        assert!(status == 422 && why["detail"].as_str().unwrap().contains("allow_writes[0]: host is empty"), "{empty}: {why}");
+    }
+    let (status, no) = h.control.call("POST", "/v1/sessions/default/rules", Some(r#"{"match": {"host": null, "path": "/x"}, "respond": {"status": 500}}"#)).await.unwrap();
+    assert!(status == 422 && no["detail"].as_str().unwrap().contains("host is empty"), "{no}");
+    assert_eq!(make(&yaml("")).await.0, 201, "left out, it still means every target");
+}
+
+#[tokio::test]
 async fn a_sessions_own_redact_keys_mask_its_rules_whether_or_not_it_captures() {
     let rule = "rules:\n  - { id: r, match: { path: /a, headers: { x-meter: SECRET } }, respond: { status: 200, body: { meter: SECRET, note: kept } } }\n";
     let with_keys = format!("{TARGET}redact: [meter]\n{rule}");

@@ -11,7 +11,7 @@ Examples live in [`examples/`](../../examples/).
 version: 1
 name: billing-errors            # scenario name, used to arm it as a whole
 targets: [api.example.com]      # hosts to decrypt, without https:// or a port; everything else is tunnelled unread
-allow_writes: []                # host + method + path patterns of writes allowed to leave
+allow_writes: []                # host + method + path patterns of writes allowed to leave (an empty host: is refused; without the line: every target)
 redact: [accountNumber, email]  # extra names to mask in captured bodies and in rules read back
 rules: [...]
 expect: [...]                   # optional expectations, checked at session end or on demand
@@ -41,7 +41,8 @@ requests go by unread, past the write block too. A rule that will never see a re
 
 ## Match
 
-All present fields must match (AND). A key that doesn't exist is refused, here and anywhere else in a rule. Strings are exact unless marked otherwise.
+All present fields must match (AND). A key that doesn't exist is refused, here and anywhere else in a rule. So is `host`, `method`, `path` or
+`path_regex` without a value: it would match everything. Leave the line out if that is what you want. Strings are exact unless marked otherwise.
 
 | Field | Meaning |
 |---|---|

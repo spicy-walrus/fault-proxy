@@ -15,6 +15,14 @@ valid:
   - rule: { match: {}, respond: { status: 200, body_file: "a../b.json" } }
   - rule: { match: {}, fail: { kind: tls_alert, alert: unknown_ca, error_code: CANCEL, dns_answer: NXDOMAIN, for_ms: 600000 }, limits: { times: 1, after: 0, window_ms: 1, probability: 1 } }
 invalid:
+  # Written but left empty: it would allow that write to every target, or match everything.
+  - { rejects: "allow_writes[0]: host is empty: write the host, or leave the line out to allow every target", doc: { version: 1, targets: [a.test, b.test], allow_writes: [{ host: , method: POST, path: /pay }] } }
+  - { rejects: "allow_writes[1]: method is empty", doc: { version: 1, allow_writes: [{ method: POST, path: /a }, { method: null, path: /pay }] } }
+  - { rejects: "allow_writes[0]: path is empty", doc: { version: 1, allow_writes: [{ method: POST, path: ~ }] } }
+  - { rejects: "rules[0].match: host is empty: write it, or leave the line out to match any", rule: { match: { host: , path: /a }, pass: true } }
+  - { rejects: "rules[0].match: method is empty", rule: { match: { method: , path: /a }, pass: true } }
+  - { rejects: "rules[0].match: path is empty", rule: { match: { host: a.test, path: }, pass: true } }
+  - { rejects: "rules[0].match: path_regex is empty", rule: { match: { host: a.test, path_regex: }, pass: true } }
   # A host is a name, `*.` and a name, or an IP address. Anything else never equals a host, so nothing is protected.
   - { rejects: "targets[0]: not a host name: write api.example.com, without", doc: { version: 1, targets: ["https://api.example.com"] } }
   - { rejects: "targets[1]: not a host name: write api.example.com, without", doc: { version: 1, targets: [localhost, "api.example.com:443"] } }

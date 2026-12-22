@@ -341,7 +341,7 @@ pub enum RulesError {
 /// The action keys; a rule has exactly one.
 const ACTIONS: [&str; 6] = ["respond", "forward", "fail", "throttle", "block", "pass"];
 
-/// What typing a rule would drop without a word: a second action, and any key a rule doesn't have. `at` names the rule
+/// What typing a rule would drop without a word: a second action, any key a rule doesn't have, and an empty key in its `match`. `at` names the rule
 /// when it has no id.
 pub fn raw_problems(rule: &Value, at: &str) -> Vec<String> {
     let at = rule.get("id").and_then(Value::as_str).unwrap_or(at);
@@ -351,7 +351,15 @@ pub fn raw_problems(rule: &Value, at: &str) -> Vec<String> {
     for key in rule.as_object().into_iter().flat_map(|r| r.keys()).filter(|k| !known.contains(&k.as_str())) {
         out.push(format!("{at}: unknown key {key:?}{}", meant(key, &known, "a rule has")));
     }
+    // Read as "not given", which matches everything.
+    let matcher = rule.get("match").unwrap_or(&Value::Null);
+    out.extend(empty_keys(matcher, &["host", "method", "path", "path_regex"]).map(|key| format!("{at}.match: {key} is empty: write it, or leave the line out to match any")));
     out
+}
+
+/// Those of `keys` that are written, but without a value.
+fn empty_keys<'a>(of: &Value, keys: &[&'a str]) -> impl Iterator<Item = &'a str> {
+    keys.iter().copied().filter(|key| of.get(key).is_some_and(Value::is_null)).collect::<Vec<_>>().into_iter()
 }
 
 /// `: did you mean "limits"?`, or all there is to choose from.
@@ -379,7 +387,13 @@ fn edits(a: &str, b: &str) -> usize {
 /// Parse a rules document (YAML, which includes JSON) and check what the types can't.
 pub fn parse(text: &str) -> Result<Document, RulesError> {
     let raw: Value = crate::yaml::read(text).map_err(RulesError::Parse)?;
-    let mut problems: Vec<String> = raw.get("rules").and_then(Value::as_array).into_iter().flatten().enumerate().flat_map(|(i, r)| raw_problems(r, &format!("rules[{i}]"))).collect();
+    let each = |list: &str| raw.get(list).and_then(Value::as_array).cloned().unwrap_or_default().into_iter().enumerate();
+    let mut problems: Vec<String> = each("rules").flat_map(|(i, r)| raw_problems(&r, &format!("rules[{i}]"))).collect();
+    for (i, entry) in each("allow_writes") {
+        // Read as "no host given", which allows the write to every target.
+        problems.extend(empty_keys(&entry, &["host"]).map(|_| format!("allow_writes[{i}]: host is empty: write the host, or leave the line out to allow every target")));
+        problems.extend(empty_keys(&entry, &["method", "path"]).map(|key| format!("allow_writes[{i}]: {key} is empty: write it")));
+    }
     match crate::yaml::read::<Document>(text) {
         Ok(doc) => {
             problems.extend(validate(&doc));

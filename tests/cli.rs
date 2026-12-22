@@ -722,6 +722,22 @@ fn a_failed_expectation_counts_even_when_the_har_was_not_written() {
 }
 
 #[test]
+fn an_empty_host_in_allow_writes_is_refused_wherever_a_file_is_read() {
+    let tmp = tempfile::tempdir().expect("home");
+    let home = tmp.path().canonicalize().expect("path");
+    let file = home.join("empty.yaml");
+    std::fs::write(&file, "version: 1\ntargets: [a.test, b.test]\nallow_writes:\n  - host:\n    method: POST\n    path: /pay\n").expect("write");
+    let file = file.to_str().expect("utf-8");
+    with_daemon(&home, &[], |run| {
+        for args in [&["lint", file][..], &["arm", file], &["session", "new", "s", "--rules", file], &["serve", "--port", "0", "--control-port", "0", "--rules", file]] {
+            let out = run(args);
+            let all = String::from_utf8_lossy(&[out.stdout.as_slice(), &out.stderr].concat()).into_owned();
+            assert!(!out.status.success() && all.contains("allow_writes[0]: host is empty"), "{args:?}: {all}");
+        }
+    });
+}
+
+#[test]
 fn a_word_in_a_rules_file_reaches_the_app_as_it_was_written() {
     let tmp = tempfile::tempdir().expect("home");
     let home = tmp.path().canonicalize().expect("path");

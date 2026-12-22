@@ -1,6 +1,8 @@
 name: Release
 # Push a tag like v0.2.0: builds fault-proxy for macOS (Apple silicon) and Linux (x86_64) and attaches the archives
 # and their SHA-256 sums to a GitHub release. Only GitHub's own actions; the token can only write releases.
+# Before the tag, when the version in Cargo.toml goes up: run `cargo update fault-proxy` in apps/studio/src-tauri too, or the
+# app's check refuses its old Cargo.lock.
 on:
   push:
     tags: ["v*"]

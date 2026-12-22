@@ -1,0 +1,909 @@
+//! zesty Studio: a window that finds the fault-proxy daemon, shows one session's flows as they happen and can make one
+//! request fail. The control secret stays on this side: the page gets typed replies, never an error as the daemon wrote it.
+
+mod journal;
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use fault_proxy::client::{Client, DEFAULT_CONTROL, config_dir};
+use journal::{Entry, Journal};
+use serde_json::{Value, json};
+use tauri::ipc::Channel;
+use tauri::menu::{Menu, MenuItem};
+use tauri::{Manager as _, State};
+use tokio::io::AsyncBufReadExt as _;
+
+/// What the page shows. App.svelte has the same type.
+#[derive(serde::Serialize, Debug, PartialEq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum Daemon {
+    Connected { address: String, version: String, proxy: String, sessions: Vec<String> },
+    /// Nothing listens there.
+    Missing { address: String },
+    /// Something listens, but it refused our secret or (`secret: false`) gave no answer a daemon would.
+    Refused { address: String, secret: bool },
+    /// It can't stream flows, which the app is built on.
+    Old { address: String, version: String },
+}
+
+fn client() -> Client {
+    // Without a secret to read, ask anyway: whether a daemon is there is what the window has to say.
+    Client::from_env(&config_dir()).unwrap_or_else(|_| Client::new(DEFAULT_CONTROL.parse().expect("a valid address"), String::new()))
+}
+
+#[tauri::command]
+async fn daemon() -> Daemon {
+    find(&client(), Duration::from_secs(5)).await
+}
+
+/// What the page is told about the session it watches: the daemon's own events (`flows`, `reset`, `gap`, `end`), and
+/// `open`, `lost` (trying again) and `missing` (no such session), which have no data.
+#[derive(serde::Serialize, Clone, Debug, PartialEq)]
+struct Event {
+    event: String,
+    data: Value,
+}
+
+/// The one stream there is. An open one keeps its session from expiring, so a new one ends the last.
+#[derive(Default)]
+struct Watching(Mutex<Option<tauri::async_runtime::JoinHandle<()>>>);
+
+#[tauri::command]
+fn watch(session: String, to: Channel<Event>, watching: tauri::State<'_, Watching>) -> Result<(), String> {
+    fault_proxy::sessions::check_name(&session)?;
+    let mut current = watching.0.lock().map_err(|e| e.to_string())?;
+    if let Some(last) = current.take() {
+        last.abort();
+    }
+    // The daemon sends a comment every 15 seconds, so 40 of silence is a lost connection.
+    *current = Some(tauri::async_runtime::spawn(async move { relay(client, &session, |e| to.send(e).is_ok(), Duration::from_secs(40), Duration::from_secs(1)).await }));
+    Ok(())
+}
+
+/// Pass a session's events on until it ends, the session is gone or nobody listens (`send` says no). A lost
+/// connection is opened again after `retry`, from the last event received, with the secret as it is by then.
+async fn relay(client: impl Fn() -> Client, session: &str, send: impl Fn(Event) -> bool, silence: Duration, retry: Duration) {
+    let path = format!("/v1/sessions/{session}/flows/stream");
+    let own = |event: &str| send(Event { event: event.into(), data: Value::Null });
+    let mut last = None;
+    loop {
+        match tokio::time::timeout(silence, client().stream(&path, last)).await {
+            Ok(Ok((404, _))) => {
+                own("missing");
+                return;
+            }
+            Ok(Ok((200, mut body))) => {
+                if !own("open") {
+                    return;
+                }
+                let (mut line, mut id, mut event, mut data) = (String::new(), None, String::new(), Value::Null);
+                // A line cut short has no line break: its event never got here whole, and is sent again.
+                while let Ok(Ok(_)) = tokio::time::timeout(silence, body.read_line(&mut line)).await
+                    && let Some(text) = line.strip_suffix('\n')
+                {
+                    match text.split_once(": ") {
+                        Some(("event", v)) => event = v.into(),
+                        Some(("id", v)) => id = v.parse().ok(),
+                        Some(("data", v)) => data = serde_json::from_str(v).unwrap_or_default(),
+                        None if text.is_empty() && !event.is_empty() => {
+                            let ended = event == "end";
+                            if !send(Event { event: std::mem::take(&mut event), data: data.take() }) || ended {
+                                return;
+                            }
+                            last = id.take().or(last);
+                        }
+                        _ => {}
+                    }
+                    line.clear();
+                }
+            }
+            _ => {}
+        }
+        if !own("lost") {
+            return;
+        }
+        tokio::time::sleep(retry).await;
+    }
+}
+
+async fn find(client: &Client, limit: Duration) -> Daemon {
+    let address = client.addr.to_string();
+    let (status, health) = match tokio::time::timeout(limit, client.call("GET", "/v1/health", None)).await {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(e)) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) => return Daemon::Missing { address },
+        _ => return Daemon::Refused { address, secret: false },
+    };
+    let text = |key: &str| health[key].as_str().map(str::to_string);
+    let list = |key: &str| health[key].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>());
+    match (status, text("version"), text("proxy"), list("sessions")) {
+        (401, ..) => Daemon::Refused { address, secret: true },
+        (200, Some(version), Some(proxy), Some(sessions)) => {
+            if list("features").is_some_and(|f| f.iter().any(|f| f == "flow_stream")) {
+                Daemon::Connected { address, version, proxy, sessions }
+            } else {
+                Daemon::Old { address, version }
+            }
+        }
+        _ => Daemon::Refused { address, secret: false },
+    }
+}
+
+/// The faults the page can ask for. It can't send a rule of its own.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Fault {
+    Error { status: u16 },
+    Slow { ms: u64 },
+    NoConnection,
+}
+
+/// What the page wants to fail. FailNext.svelte sends the same names.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+struct Wanted {
+    host: String,
+    method: String,
+    path: String,
+    fault: Fault,
+    once: bool,
+}
+
+/// How the ids of the rules armed here start. A number follows, so no two are the same.
+const OURS: &str = "studio-";
+
+fn rule(id: &str, wanted: &Wanted) -> Option<Value> {
+    let (action, how) = match wanted.fault {
+        Fault::Error { status } if (400..600).contains(&status) => ("respond", json!({ "status": status })),
+        Fault::Slow { ms } if (1..=60_000).contains(&ms) => ("throttle", json!({ "latency_ms": ms })),
+        Fault::NoConnection => ("fail", json!({ "kind": "reset" })),
+        _ => return None,
+    };
+    let limits = if wanted.once { json!({ "times": 1 }) } else { json!({}) };
+    Some(json!({ "id": id, "match": { "host": wanted.host, "method": wanted.method, "path": wanted.path }, action: how, "limits": limits }))
+}
+
+/// Why something wasn't done.
+#[derive(serde::Serialize, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Problem {
+    /// There is no such session any more.
+    Ended,
+    /// The daemon won't have this rule.
+    Refused,
+    /// No clear answer, so nobody knows whether it was done.
+    Unsure,
+}
+
+/// Ask the daemon one thing. No answer within 5 seconds is no answer.
+async fn ask(client: &Client, method: &str, path: &str, body: Option<&str>) -> Result<(u16, Value), Problem> {
+    tokio::time::timeout(Duration::from_secs(5), client.call(method, path, body)).await.map_err(|_| Problem::Unsure)?.map_err(|_| Problem::Unsure)
+}
+
+/// The faults this copy of the app armed, or took over from one that is gone.
+#[derive(Default)]
+struct Faults {
+    journal: Mutex<Journal>,
+    /// Held while one is on its way to the daemon: until it has answered, a rule that isn't there may still come.
+    arming: tokio::sync::Mutex<()>,
+    /// The page is asking whether to undo them and close.
+    asked: AtomicBool,
+    /// Nothing more may be armed.
+    closing: AtomicBool,
+}
+
+impl Faults {
+    fn journal(&self) -> std::sync::MutexGuard<'_, Journal> {
+        self.journal.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Those in this daemon. One armed in another waits for the app to be opened with that one.
+    fn at(&self, client: &Client) -> Vec<Entry> {
+        self.journal().entries.iter().filter(|e| e.control == client.addr).cloned().collect()
+    }
+}
+
+/// Microseconds since 1970.
+fn now() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros()
+}
+
+/// Whether "no such rule" is the last word on it. An arm that got no answer may still be on its way: the daemon can be slow
+/// to read what it was sent. After a minute it is not.
+fn settled(entry: &Entry) -> bool {
+    let sent: u128 = entry.id.strip_prefix(OURS).and_then(|n| n.parse().ok()).unwrap_or_default();
+    entry.arm.is_some() || now().saturating_sub(sent) > 60_000_000
+}
+
+async fn arm_in(client: &Client, faults: &Faults, session: &str, flow: u64, wanted: Wanted) -> Result<Entry, Problem> {
+    fault_proxy::sessions::check_name(session).map_err(|_| Problem::Refused)?;
+    let id = format!("{OURS}{}", now());
+    let rule = rule(&id, &wanted).ok_or(Problem::Refused)?.to_string();
+    let mut entry = Entry { control: client.addr, session: session.into(), id, arm: None, flow, wanted };
+    let _arming = faults.arming.lock().await;
+    if faults.closing.load(Ordering::Relaxed) {
+        return Err(Problem::Refused);
+    }
+    // Written down first, for a crash that comes before the answer.
+    faults.journal().armed(entry.clone());
+    let problem = match ask(client, "POST", &format!("/v1/sessions/{session}/rules"), Some(&rule)).await {
+        Ok((201, reply)) => {
+            entry.arm = reply["arm"].as_u64();
+            faults.journal().armed(entry.clone());
+            return Ok(entry);
+        }
+        Ok((404, _)) => Problem::Ended,
+        Ok((400..500, _)) => Problem::Refused,
+        // It may be armed all the same. Without a token it is shown, checked and undone by its id, which is ours alone.
+        _ => return Ok(entry),
+    };
+    faults.journal().gone(&entry.id);
+    Err(problem)
+}
+
+/// Make the next request like this one fail, ahead of every rule there is now.
+#[tauri::command]
+async fn arm(session: String, flow: u64, wanted: Wanted, faults: State<'_, Faults>) -> Result<Entry, Problem> {
+    arm_in(&client(), &faults, &session, flow, wanted).await
+}
+
+/// Whether this is the id of a rule that some copy of the app armed.
+fn ours(id: &str) -> bool {
+    id.strip_prefix(OURS).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Take back one of this copy's own faults. There is no way to name another's.
+async fn undo_in(client: &Client, faults: &Faults, id: &str) -> Result<(), Problem> {
+    let Some(entry) = faults.at(client).into_iter().find(|e| e.id == id) else {
+        return Ok(()); // undone already
+    };
+    let session = &entry.session;
+    let only = entry.arm.map(|arm| format!("?arm={arm}")).unwrap_or_default();
+    match ask(client, "DELETE", &format!("/v1/sessions/{session}/rules/{id}{only}"), None).await?.0 {
+        200 => faults.journal().gone(id),
+        404 if settled(&entry) => faults.journal().gone(id), // gone already is as good
+        404 => {}
+        _ => return Err(Problem::Unsure),
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn undo(id: String, faults: State<'_, Faults>) -> Result<(), Problem> {
+    undo_in(&client(), &faults, &id).await
+}
+
+/// Take back all of them. One that can't be undone now stays in the journal, for the next opening.
+async fn undo_all(client: &Client, faults: &Faults, limit: Duration) {
+    let all = async {
+        let _none_on_its_way = faults.arming.lock().await;
+        for entry in faults.at(client) {
+            let _ = undo_in(client, faults, &entry.id).await;
+        }
+    };
+    let _ = tokio::time::timeout(limit, all).await;
+}
+
+/// This copy's faults that can still fail a request. One that is used up, or gone with its session, is tidied away, but not
+/// while the request that used it up is still held.
+async fn waiting(client: &Client, faults: &Faults, limit: Duration) -> Vec<Entry> {
+    let mut found = Vec::new();
+    let all = async {
+        let _none_on_its_way = faults.arming.lock().await;
+        for mut entry in faults.at(client) {
+            match check_in(client, &entry.session, entry.flow, Some(&entry.id)).await {
+                Ok(Check { rule: Some(rule), .. }) if rule["remaining"] != 0 => {
+                    if entry.arm.is_none() {
+                        entry.arm = rule["arm"].as_u64();
+                        faults.journal().armed(entry.clone());
+                    }
+                    found.push(entry);
+                }
+                Ok(Check { rule: Some(_), served: None, .. }) => {}
+                Ok(_) | Err(Problem::Ended) => drop(undo_in(client, faults, &entry.id).await),
+                Err(_) => {}
+            }
+        }
+    };
+    let _ = tokio::time::timeout(limit, all).await;
+    found
+}
+
+/// The faults of this copy, and those it took over from one that crashed. The page asks each time a stream opens, so that
+/// none can be armed and out of its sight.
+#[tauri::command]
+async fn left(faults: State<'_, Faults>) -> Result<Vec<Entry>, Problem> {
+    Ok(waiting(&client(), &faults, Duration::from_secs(5)).await)
+}
+
+/// Undo this copy's faults, then close. A daemon that doesn't answer can't keep the app open.
+#[tauri::command]
+async fn close(window: tauri::Window) {
+    window.state::<Faults>().closing.store(true, Ordering::Relaxed);
+    undo_all(&client(), &window.state::<Faults>(), Duration::from_secs(3)).await;
+    let _ = window.destroy();
+}
+
+/// Not closing after all.
+#[tauri::command]
+fn stay(faults: State<'_, Faults>) {
+    faults.asked.store(false, Ordering::Relaxed);
+}
+
+/// The window is to close: undo what was armed here, asking first if a request could still meet it. Closing again
+/// while the page asks counts as a yes, so a page that hangs can't keep the app open.
+fn on_close(window: &tauri::Window, api: &tauri::CloseRequestApi) {
+    let faults = window.state::<Faults>();
+    if faults.at(&client()).is_empty() {
+        return;
+    }
+    api.prevent_close();
+    let sure = faults.asked.swap(true, Ordering::Relaxed);
+    let window = window.clone();
+    tauri::async_runtime::spawn(async move {
+        let count = if sure { 0 } else { waiting(&client(), &window.state::<Faults>(), Duration::from_secs(3)).await.len() };
+        if count == 0 {
+            close(window).await;
+        } else if let Some(page) = window.webviews().first() {
+            let _ = page.eval(format!("dispatchEvent(new CustomEvent('closing', {{ detail: {count} }}))"));
+        }
+    });
+}
+
+/// How a fault stands, or would. `Check` in fault.ts.
+#[derive(serde::Serialize, Debug, Default, PartialEq)]
+struct Check {
+    /// What the rules armed now would do with the request (`FlowExplained`). None: the daemon no longer has it.
+    explained: Option<Value>,
+    /// The rule asked about (`RuleStatus`). None: it isn't armed any more.
+    rule: Option<Value>,
+    /// The newest request it handled (`Flow`).
+    served: Option<Value>,
+}
+
+async fn check_in(client: &Client, session: &str, flow: u64, id: Option<&str>) -> Result<Check, Problem> {
+    if fault_proxy::sessions::check_name(session).is_err() || id.is_some_and(|id| !ours(id)) {
+        return Err(Problem::Refused);
+    }
+    let base = format!("/v1/sessions/{session}");
+    let mut found = match ask(client, "GET", &base, None).await? {
+        (200, found) => found,
+        (404, _) => return Err(Problem::Ended),
+        _ => return Err(Problem::Unsure),
+    };
+    let mut check = Check::default();
+    if let Some(id) = id {
+        check.rule = found["rules"].as_array_mut().and_then(|rules| rules.iter_mut().find(|r| r["id"] == id)).map(Value::take);
+        if let (200, mut page) = ask(client, "GET", &format!("{base}/flows?limit=1&rule={id}"), None).await? {
+            check.served = page["flows"].get_mut(0).map(Value::take);
+        }
+    }
+    if let (200, explained) = ask(client, "GET", &format!("{base}/flows/{flow}/explain"), None).await? {
+        check.explained = Some(explained);
+    }
+    Ok(check)
+}
+
+/// What the rules would do with a request seen before, and how a rule armed here stands. It changes nothing.
+#[tauri::command]
+async fn check(session: String, flow: u64, id: Option<String>) -> Result<Check, Problem> {
+    check_in(&client(), &session, flow, id.as_deref()).await
+}
+
+const QUIT: &str = "quit";
+/// Menu id, words, key, and what it does to the size of the page. The built-in keys would need the page to have a permission.
+type Zoom = (&'static str, &'static str, &'static str, fn(f64) -> f64);
+const ZOOM: [Zoom; 3] =
+    [("larger", "Larger", "CmdOrCtrl+=", |z| (z + 0.2).min(3.0)), ("smaller", "Smaller", "CmdOrCtrl+-", |z| (z - 0.2).max(0.6)), ("actual", "Actual Size", "CmdOrCtrl+0", |_| 1.0)];
+
+/// The usual menu, with sizes for the page. Quit closes the window like its close button does: the system's own asks nobody.
+fn menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let menu = Menu::default(app)?;
+    if let Some(first) = menu.items()?.first().and_then(|item| item.as_submenu().cloned()) {
+        if let Some(quit) = first.items()?.last() {
+            first.remove(quit)?;
+        }
+        first.append(&MenuItem::with_id(app, QUIT, "Quit zesty Studio", true, Some("CmdOrCtrl+Q"))?)?;
+    }
+    let view = menu.items()?.iter().filter_map(|item| item.as_submenu().cloned()).find(|m| m.text().is_ok_and(|t| t == "View"));
+    if let Some(view) = view {
+        for (id, words, key, _) in ZOOM {
+            view.append(&MenuItem::with_id(app, id, words, true, Some(key))?)?;
+        }
+    }
+    Ok(menu)
+}
+
+fn main() {
+    let zoom = Mutex::new(1.0);
+    tauri::Builder::default()
+        .manage(Watching::default())
+        .menu(menu)
+        .on_menu_event(move |app, event| {
+            let Some(window) = app.get_webview_window("main") else { return };
+            if event.id() == QUIT {
+                let _ = window.unminimize().and(window.set_focus());
+                let _ = window.close();
+            } else if let Some((.., change)) = ZOOM.iter().find(|(id, ..)| event.id() == id)
+                && let Ok(mut zoom) = zoom.lock()
+            {
+                *zoom = change(*zoom);
+                let _ = window.set_zoom(*zoom);
+            }
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                on_close(window, api);
+            }
+        })
+        .setup(|app| {
+            let journal = Journal::open(&app.path().app_data_dir()?.join("armed")).unwrap_or_default();
+            app.manage(Faults { journal: Mutex::new(journal), ..Default::default() });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![daemon, watch, check, arm, undo, left, close, stay])
+        .build(tauri::generate_context!())
+        .expect("zesty Studio could not start")
+        .run(|app, event| {
+            // Quit from the Dock, or by logging out, comes straight here: too late to ask, not to undo.
+            if let tauri::RunEvent::Exit = event {
+                let faults = app.state::<Faults>();
+                faults.closing.store(true, Ordering::Relaxed);
+                tauri::async_runtime::block_on(undo_all(&client(), &faults, Duration::from_secs(2)));
+                drop(std::mem::take(&mut *faults.journal()));
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read as _, Write as _};
+    use std::net::{SocketAddr, TcpListener};
+
+    use super::*;
+
+    const SECRET: &str = "the-control-secret";
+
+    /// A stand-in daemon that gives one reply (none: it reads the request and stays silent), then what `find` made of it.
+    fn found(reply: Option<(u16, Value)>) -> (Daemon, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            let n = sock.read(&mut request).unwrap();
+            let request = String::from_utf8_lossy(&request[..n]).into_owned();
+            match reply {
+                Some((status, body)) => {
+                    let body = body.to_string();
+                    write!(sock, "HTTP/1.1 {status} x\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                }
+                None => drop(sock.read(&mut [0; 1])), // until the app gives up
+            }
+            request
+        });
+        let daemon = found_at(addr);
+        (daemon, server.join().unwrap())
+    }
+
+    fn found_at(addr: SocketAddr) -> Daemon {
+        tauri::async_runtime::block_on(find(&Client::new(addr, SECRET.into()), Duration::from_millis(500)))
+    }
+
+    /// A health reply that also repeats the secret, as nothing should.
+    fn health(features: &[&str]) -> Value {
+        serde_json::json!({"version": "9.9.9", "proxy": "127.0.0.1:8899", "sessions": ["default", "phone"], "features": features, "echo": SECRET})
+    }
+
+    #[test]
+    fn a_daemon_that_streams_flows_is_connected() {
+        let (daemon, request) = found(Some((200, health(&["har_share", "flow_stream"]))));
+        assert!(matches!(&daemon, Daemon::Connected { version, proxy, sessions, .. } if version == "9.9.9" && proxy == "127.0.0.1:8899" && sessions == &["default", "phone"]), "{daemon:?}");
+        assert!(request.starts_with("GET /v1/health ") && request.contains(SECRET), "{request}");
+    }
+
+    #[test]
+    fn one_that_cannot_is_old() {
+        assert!(matches!(found(Some((200, health(&["har_share"])))).0, Daemon::Old { version, .. } if version == "9.9.9"));
+        let mut before_features = health(&[]);
+        before_features.as_object_mut().unwrap().remove("features");
+        assert!(matches!(found(Some((200, before_features))).0, Daemon::Old { .. }));
+    }
+
+    #[test]
+    fn nothing_listening_is_missing() {
+        let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap(); // closed again
+        assert_eq!(found_at(addr), Daemon::Missing { address: addr.to_string() });
+    }
+
+    #[test]
+    fn a_wrong_secret_is_told_apart_from_another_program() {
+        assert!(matches!(found(Some((401, Value::Null))).0, Daemon::Refused { secret: true, .. }));
+        for other in [Some((404, health(&["flow_stream"]))), Some((200, serde_json::json!("hello"))), None] {
+            assert!(matches!(found(other).0, Daemon::Refused { secret: false, .. }));
+        }
+    }
+
+    #[test]
+    fn a_program_that_hangs_up_is_not_taken_for_no_daemon() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || drop(listener.accept().unwrap()));
+        assert_eq!(found_at(addr), Daemon::Refused { address: addr.to_string(), secret: false });
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn the_page_never_gets_the_secret() {
+        for reply in [(200, health(&["flow_stream"])), (200, health(&[])), (401, serde_json::json!({"detail": SECRET})), (500, serde_json::json!({"detail": SECRET}))] {
+            let (daemon, request) = found(Some(reply));
+            assert!(request.contains(SECRET), "the stand-in never saw it, so this proves nothing");
+            let page = serde_json::to_string(&daemon).unwrap();
+            assert!(!page.contains(SECRET), "{page}");
+        }
+    }
+
+    /// Stand-in streams, one per connection; then what the page was told, and each request's Last-Event-ID.
+    fn relayed(replies: Vec<&'static str>, wanted: usize) -> (Vec<String>, Vec<Option<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for reply in replies {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut request = [0; 1024];
+                let n = sock.read(&mut request).unwrap();
+                asked.push(String::from_utf8_lossy(&request[..n]).lines().find_map(|l| l.strip_prefix("Last-Event-ID: ").map(str::to_string)));
+                sock.write_all(reply.as_bytes()).unwrap();
+                if reply.ends_with(": silent\n\n") {
+                    drop(sock.read(&mut [0; 1])); // until the app gives up on it
+                }
+            }
+            asked
+        });
+        let told = Mutex::new(Vec::new());
+        let send = |e: Event| {
+            let mut told = told.lock().unwrap();
+            told.push(if e.data.is_null() { e.event } else { format!("{} {}", e.event, e.data) });
+            told.len() < wanted
+        };
+        let client = Client::new(addr, SECRET.into());
+        tauri::async_runtime::block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), relay(|| client.clone(), "phone", send, Duration::from_millis(300), Duration::from_millis(10))).await.expect("it stops")
+        });
+        (told.into_inner().unwrap(), server.join().unwrap())
+    }
+
+    /// Stand-in replies, one per connection; then what `act` made of them, and each request as it came in.
+    fn answered<T>(replies: Vec<(u16, Value)>, act: impl AsyncFnOnce(Client) -> T) -> (T, Vec<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let client = Client::new(listener.local_addr().unwrap(), SECRET.into());
+        let requests = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let out = tauri::async_runtime::block_on(async move {
+            let server = tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                for (status, body) in replies {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let mut request = [0; 4096];
+                    let n = sock.read(&mut request).await.unwrap();
+                    seen.lock().unwrap().push(String::from_utf8_lossy(&request[..n]).into_owned());
+                    let body = body.to_string();
+                    sock.write_all(format!("HTTP/1.1 {status} x\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                }
+            });
+            let out = act(client).await;
+            server.abort();
+            out
+        });
+        let requests = requests.lock().unwrap().clone();
+        (out, requests)
+    }
+
+    fn wanted(fault: Value, once: bool) -> Wanted {
+        serde_json::from_value(json!({"host": "api.example.com", "method": "GET", "path": "/v1/accounts/{id}", "fault": fault, "once": once})).unwrap()
+    }
+
+    #[test]
+    fn each_fault_is_an_ordinary_rule_the_daemon_accepts() {
+        for (fault, once, action) in [
+            (json!({"kind": "error", "status": 503}), true, json!({"respond": {"status": 503}})),
+            (json!({"kind": "slow", "ms": 5000}), true, json!({"throttle": {"latency_ms": 5000}})),
+            (json!({"kind": "no_connection"}), false, json!({"fail": {"kind": "reset"}})),
+        ] {
+            let mut expected = json!({"id": "studio-1", "match": {"host": "api.example.com", "method": "GET", "path": "/v1/accounts/{id}"}, "limits": if once { json!({"times": 1}) } else { json!({}) }});
+            expected.as_object_mut().unwrap().extend(action.as_object().unwrap().clone());
+            let made = rule("studio-1", &wanted(fault, once)).unwrap();
+            assert_eq!(made, expected);
+            let document = fault_proxy::rules::Document { version: 1, rules: vec![serde_json::from_value(made).unwrap()], ..Default::default() };
+            assert_eq!(fault_proxy::rules::validate(&document), Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn a_fault_outside_the_sheets_choices_is_never_sent() {
+        for (fault, sent) in [
+            (json!({"kind": "error", "status": 399}), false),
+            (json!({"kind": "error", "status": 400}), true),
+            (json!({"kind": "error", "status": 599}), true),
+            (json!({"kind": "error", "status": 600}), false),
+            (json!({"kind": "slow", "ms": 0}), false),
+            (json!({"kind": "slow", "ms": 1}), true),
+            (json!({"kind": "slow", "ms": 60_000}), true),
+            (json!({"kind": "slow", "ms": 60_001}), false),
+        ] {
+            assert_eq!(rule("studio-1", &wanted(fault.clone(), true)).is_some(), sent, "{fault}");
+        }
+        assert!(serde_json::from_value::<Fault>(json!({"kind": "pass"})).is_err());
+    }
+
+    #[test]
+    fn arming_sends_the_rule_and_gives_back_its_token() {
+        let faults = Faults::default();
+        let (armed, requests) = answered(vec![(201, json!({"id": "x", "arm": 7}))], async |c| arm_in(&c, &faults, "phone", 3, wanted(json!({"kind": "error", "status": 503}), true)).await);
+        let armed = armed.unwrap();
+        assert!(ours(&armed.id) && armed.arm == Some(7), "{armed:?}");
+        assert_eq!(faults.journal().entries, std::slice::from_ref(&armed));
+        assert!(requests[0].starts_with("POST /v1/sessions/phone/rules HTTP") && requests[0].contains(&format!(r#""id":"{}""#, armed.id)), "{}", requests[0]);
+    }
+
+    #[test]
+    fn a_rule_that_was_not_armed_says_why_and_never_in_the_daemons_words() {
+        for (status, why) in [(404, Problem::Ended), (422, Problem::Refused)] {
+            let faults = Faults::default();
+            let (armed, requests) = answered(vec![(status, json!({"detail": SECRET}))], async |c| arm_in(&c, &faults, "phone", 3, wanted(json!({"kind": "no_connection"}), true)).await);
+            assert!(requests[0].contains(SECRET), "the stand-in never saw it, so this proves nothing");
+            assert_eq!(armed, Err(why));
+            assert!(!serde_json::to_string(&armed.unwrap_err()).unwrap().contains(SECRET));
+            assert_eq!(faults.journal().entries, []);
+        }
+        let faults = Faults::default();
+        assert_eq!(answered(vec![], async |c| arm_in(&c, &faults, "../default", 3, wanted(json!({"kind": "no_connection"}), true)).await).0, Err(Problem::Refused));
+        assert_eq!(faults.journal().entries, []);
+    }
+
+    #[test]
+    fn a_rule_whose_reply_was_lost_is_given_back_so_that_it_can_be_undone() {
+        // The daemon read the request, and may well have armed it: a cut connection, and an answer that says nothing.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cut = Client::new(listener.local_addr().unwrap(), SECRET.into());
+        let server = std::thread::spawn(move || listener.accept().unwrap().0.read(&mut [0; 4096]).unwrap());
+        let faults = Faults::default();
+        let armed = tauri::async_runtime::block_on(arm_in(&cut, &faults, "phone", 3, wanted(json!({"kind": "no_connection"}), true))).unwrap();
+        assert!(server.join().unwrap() > 0);
+        assert!(ours(&armed.id) && armed.arm.is_none(), "{armed:?}");
+        assert_eq!(faults.at(&cut), [armed]);
+
+        let faults = Faults::default();
+        let (armed, _) = answered(vec![(500, json!({}))], async |c| arm_in(&c, &faults, "phone", 3, wanted(json!({"kind": "no_connection"}), true)).await);
+        assert_eq!(faults.journal().entries, [armed.unwrap()]);
+    }
+
+    /// A journal that holds one fault for each (id, token), in the daemon `client` talks to.
+    fn holding(client: &Client, held: &[(&str, Option<u64>)]) -> Faults {
+        let faults = Faults::default();
+        for (id, arm) in held {
+            faults.journal().armed(Entry { control: client.addr, session: "phone".into(), id: (*id).into(), arm: *arm, flow: 3, wanted: wanted(json!({"kind": "no_connection"}), true) });
+        }
+        faults
+    }
+
+    fn asked(requests: &[String]) -> Vec<&str> {
+        requests.iter().map(|r| r.split(" HTTP").next().unwrap()).collect()
+    }
+
+    #[test]
+    fn only_a_fault_of_this_copy_can_be_undone_and_only_that_arming() {
+        for (status, undone, kept) in [(200, Ok(()), 0), (404, Ok(()), 0), (500, Err(Problem::Unsure), 1)] {
+            let ((done, left), requests) = answered(vec![(status, json!({}))], async |c| {
+                let faults = holding(&c, &[("studio-12", Some(7))]);
+                (undo_in(&c, &faults, "studio-12").await, faults.at(&c).len())
+            });
+            assert_eq!((done, left), (undone, kept), "{status}");
+            assert_eq!(asked(&requests), ["DELETE /v1/sessions/phone/rules/studio-12?arm=7"]);
+        }
+        // Another copy's, someone else's, or one armed in another daemon: nothing is sent.
+        for id in ["studio-13", "bills-down"] {
+            let (done, requests) = answered(vec![(200, json!({}))], async |c| undo_in(&c, &holding(&c, &[("studio-12", Some(7))]), id).await);
+            assert_eq!((done, requests.len()), (Ok(()), 0), "{id}");
+        }
+        let elsewhere = holding(&Client::new("127.0.0.1:1".parse().unwrap(), String::new()), &[("studio-12", Some(7))]);
+        assert_eq!(answered(vec![(200, json!({}))], async |c| undo_in(&c, &elsewhere, "studio-12").await).1.len(), 0);
+        assert_eq!(elsewhere.journal().entries.len(), 1);
+    }
+
+    #[test]
+    fn closing_undoes_every_fault_and_keeps_what_it_could_not() {
+        let (left, requests) = answered(vec![(200, json!({})), (500, json!({})), (404, json!({}))], async |c| {
+            let faults = holding(&c, &[("studio-1", Some(7)), ("studio-2", None), ("studio-3", Some(9))]);
+            undo_all(&c, &faults, Duration::from_secs(5)).await;
+            faults.at(&c)
+        });
+        assert_eq!(asked(&requests), ["DELETE /v1/sessions/phone/rules/studio-1?arm=7", "DELETE /v1/sessions/phone/rules/studio-2", "DELETE /v1/sessions/phone/rules/studio-3?arm=9"]);
+        assert_eq!(left.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["studio-2"]);
+        // A daemon that never answers holds nothing up.
+        let start = std::time::Instant::now();
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = Client::new(silent.local_addr().unwrap(), SECRET.into());
+        tauri::async_runtime::block_on(undo_all(&client, &holding(&client, &[("studio-1", Some(7))]), Duration::from_millis(200)));
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn closing_waits_for_an_arm_that_is_on_its_way() {
+        // The daemon takes 200 ms to arm. An undo that didn't wait would go without the token, or find no rule and forget it.
+        let slow = |limit: u64| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let client = Client::new(listener.local_addr().unwrap(), SECRET.into());
+            let server = std::thread::spawn(move || {
+                let mut asked = Vec::new();
+                for (wait, status, body) in [(200, 201, r#"{"arm":7}"#), (0, 200, "{}")] {
+                    listener.set_nonblocking(false).unwrap();
+                    let (mut sock, _) = listener.accept().unwrap();
+                    let mut request = [0; 4096];
+                    let n = sock.read(&mut request).unwrap();
+                    asked.push(String::from_utf8_lossy(&request[..n]).split(" HTTP").next().unwrap().to_string());
+                    std::thread::sleep(Duration::from_millis(wait));
+                    let _ = write!(sock, "HTTP/1.1 {status} x\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                    if limit < 200 {
+                        break; // nothing more is asked
+                    }
+                }
+                asked
+            });
+            let faults = Faults::default();
+            let kept = tauri::async_runtime::block_on(async {
+                let arming = arm_in(&client, &faults, "phone", 3, wanted(json!({"kind": "no_connection"}), true));
+                let closing = async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    undo_all(&client, &faults, Duration::from_millis(limit)).await;
+                    faults.at(&client)
+                };
+                tokio::join!(arming, closing).1
+            });
+            (kept, server.join().unwrap())
+        };
+        let (kept, asked) = slow(5000);
+        assert_eq!(kept, []);
+        assert!(asked[1].starts_with("DELETE /v1/sessions/phone/rules/studio-") && asked[1].ends_with("?arm=7"), "{asked:?}");
+        // Out of time: it stays on the list, for the next opening.
+        let (kept, asked) = slow(50);
+        assert_eq!((kept.len(), asked.len()), (1, 1));
+    }
+
+    #[test]
+    fn an_arm_that_got_no_answer_is_not_forgotten_while_it_may_still_arrive() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros();
+        let (fresh, old) = (format!("{OURS}{now}"), format!("{OURS}{}", now - 61_000_000));
+        for (id, arm, kept) in [(&fresh, None, 1), (&fresh, Some(7), 0), (&old, None, 0)] {
+            let (left, _) = answered(vec![(404, json!({}))], async |c| {
+                let faults = holding(&c, &[(id, arm)]);
+                undo_in(&c, &faults, id).await.unwrap();
+                faults.at(&c).len()
+            });
+            assert_eq!(left, kept, "{id} {arm:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_armed_once_the_app_is_closing() {
+        let faults = Faults::default();
+        faults.closing.store(true, Ordering::Relaxed);
+        let (armed, requests) = answered(vec![(201, json!({"arm": 7}))], async |c| arm_in(&c, &faults, "phone", 3, wanted(json!({"kind": "no_connection"}), true)).await);
+        assert_eq!((armed, requests.len()), (Err(Problem::Refused), 0));
+        assert_eq!(faults.journal().entries, []);
+    }
+
+    #[test]
+    fn a_rule_found_after_a_lost_reply_is_known_by_its_token_from_then_on() {
+        let (known, _) = answered(vec![(200, json!({"rules": [{"id": "studio-1", "arm": 9, "remaining": 1}]})), (404, json!({})), (404, json!({}))], async |c| {
+            let faults = holding(&c, &[("studio-1", None)]);
+            waiting(&c, &faults, Duration::from_secs(5)).await;
+            faults.at(&c)
+        });
+        assert_eq!(known[0].arm, Some(9));
+    }
+
+    #[test]
+    fn only_a_fault_that_can_still_be_met_is_waiting_and_a_spent_one_is_tidied_away() {
+        let session = |rules: Value| (200, json!({ "rules": rules }));
+        let none = || (404, json!({}));
+        for (replies, count, kept) in [
+            (vec![session(json!([{"id": "studio-1", "remaining": 1}])), none(), none()], 1, 1),
+            (vec![session(json!([{"id": "studio-1", "remaining": null}])), none(), none()], 1, 1),
+            (vec![session(json!([{"id": "studio-1", "remaining": 0, "hits": 1}])), none(), none(), (200, json!({}))], 0, 1), // held
+            (vec![session(json!([{"id": "studio-1", "remaining": 0, "hits": 1}])), (200, json!({"flows": [{"id": 5}]})), none(), (200, json!({}))], 0, 0),
+            (vec![session(json!([])), none(), none(), none()], 0, 0),
+            (vec![none(), none()], 0, 0),
+            (vec![(500, json!({}))], 0, 1),
+        ] {
+            let ((found, left), _) = answered(replies, async |c| {
+                let faults = holding(&c, &[("studio-1", Some(7))]);
+                (waiting(&c, &faults, Duration::from_secs(5)).await.len(), faults.at(&c).len())
+            });
+            assert_eq!((found, left), (count, kept));
+        }
+    }
+
+    /// The command as the page calls it: refused before anything is sent.
+    #[test]
+    fn the_page_may_not_ask_about_another_rule() {
+        assert_eq!(tauri::async_runtime::block_on(check("phone".into(), 3, Some("bills-down".into()))), Err(Problem::Refused));
+    }
+
+    #[test]
+    fn a_check_gives_the_rule_what_it_served_and_what_would_happen() {
+        let session = || (200, json!({"rules": [{"id": "other", "hits": 9}, {"id": "studio-1", "hits": 1}]}));
+        let (check, requests) = answered(vec![session(), (200, json!({"flows": [{"id": 5}]})), (200, json!({"result": "r"}))], async |c| check_in(&c, "phone", 3, Some("studio-1")).await);
+        assert_eq!(check, Ok(Check { explained: Some(json!({"result": "r"})), rule: Some(json!({"id": "studio-1", "hits": 1})), served: Some(json!({"id": 5})) }));
+        assert_eq!(asked(&requests), ["GET /v1/sessions/phone", "GET /v1/sessions/phone/flows?limit=1&rule=studio-1", "GET /v1/sessions/phone/flows/3/explain"]);
+
+        // Before arming there is no rule to ask about, and a request the daemon dropped can't be explained.
+        assert_eq!(answered(vec![session(), (404, json!({}))], async |c| check_in(&c, "phone", 3, None).await).0, Ok(Check::default()));
+        assert_eq!(answered(vec![(200, json!({"rules": []})), (200, json!({"flows": []})), (404, json!({}))], async |c| check_in(&c, "phone", 3, Some("studio-1")).await).0, Ok(Check::default()));
+        assert_eq!(answered(vec![(404, json!({}))], async |c| check_in(&c, "phone", 3, None).await).0, Err(Problem::Ended));
+        assert_eq!(answered(vec![(500, json!({}))], async |c| check_in(&c, "phone", 3, None).await).0, Err(Problem::Unsure));
+        for (session, id) in [("a/b", None), ("phone", Some("other"))] {
+            let (check, requests) = answered(vec![(200, json!({}))], async |c| check_in(&c, session, 3, id).await);
+            assert_eq!((check, requests.len()), (Err(Problem::Refused), 0));
+        }
+    }
+
+    #[test]
+    fn events_are_passed_on_until_the_session_ends() {
+        let (told, asked) = relayed(vec!["HTTP/1.0 200 OK\r\n\r\nevent: gap\ndata: {}\n\n: still here\n\nevent: flows\nid: 7\ndata: {\"flows\":[1]}\n\nevent: end\ndata: {}\n\nevent: gap\ndata: {}\n\n"], 99);
+        assert_eq!(told, ["open", "gap {}", r#"flows {"flows":[1]}"#, "end {}"]);
+        assert_eq!(asked, [None]);
+    }
+
+    #[test]
+    fn a_lost_stream_resumes_after_the_last_whole_event() {
+        let (told, asked) = relayed(
+            vec![
+                "HTTP/1.0 200 OK\r\n\r\nevent: flows\nid: 7\ndata: 1\n\nevent: gap\ndata: {}\n\nevent: flows\nid: 8\ndata: 2",
+                "HTTP/1.0 503 Busy\r\n\r\n",
+                "HTTP/1.0 200 OK\r\n\r\n: silent\n\n",
+                "HTTP/1.0 404 Not Found\r\n\r\n",
+            ],
+            99,
+        );
+        assert_eq!(told, ["open", "flows 1", "gap {}", "lost", "lost", "open", "lost", "missing"]);
+        assert_eq!(asked, [None, Some("7".into()), Some("7".into()), Some("7".into())]);
+    }
+
+    #[test]
+    fn each_try_uses_the_secret_as_it_is_by_then() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            ["HTTP/1.0 401 No\r\n\r\n", "HTTP/1.0 404 Not Found\r\n\r\n"].map(|reply| {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut request = [0; 1024];
+                let n = sock.read(&mut request).unwrap();
+                sock.write_all(reply.as_bytes()).unwrap();
+                String::from_utf8_lossy(&request[..n]).lines().find_map(|l| l.strip_prefix("Authorization: Bearer ").map(str::to_string)).unwrap()
+            })
+        });
+        let tries = std::sync::atomic::AtomicUsize::new(0);
+        let client = || Client::new(addr, format!("secret-{}", tries.fetch_add(1, Ordering::Relaxed)));
+        tauri::async_runtime::block_on(relay(client, "phone", |_| true, Duration::from_secs(5), Duration::from_millis(1)));
+        assert_eq!(server.join().unwrap(), ["secret-0", "secret-1"]);
+    }
+
+    #[test]
+    fn the_page_gets_larger_and_smaller_within_reason() {
+        let after = |id: &str, times: usize| (0..times).fold(1.0, |z, _| ZOOM.iter().find(|(name, ..)| *name == id).unwrap().3(z));
+        assert_eq!([after("larger", 1), after("larger", 99), after("smaller", 1), after("smaller", 99), after("actual", 1)], [1.2, 3.0, 0.8, 0.6, 1.0]);
+        assert_eq!(ZOOM[2].3(2.4), 1.0);
+    }
+
+    #[test]
+    fn it_stops_when_nobody_listens() {
+        let stream = "HTTP/1.0 200 OK\r\n\r\nevent: gap\ndata: {}\n\nevent: gap\ndata: {}\n\n";
+        assert_eq!(relayed(vec![stream], 1).0, ["open"]);
+        assert_eq!(relayed(vec![stream], 2).0, ["open", "gap {}"]);
+        assert_eq!(relayed(vec!["HTTP/1.0 503 Busy\r\n\r\n"], 1).0, ["lost"]);
+    }
+}

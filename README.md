@@ -91,7 +91,9 @@ expectations make `session end` exit 1. Maestro: [example flow](adapters/maestro
 [upstream proxy](docs/spec/04-cli.md) is optional: chain to Proxyman or Charles for a traffic UI (with
 `--upstream-ca`, its CA is trusted for every forwarded TLS connection). [Passive security checks with ZAP](docs/zap.md) work the same way.
 
-Not built, on purpose: a traffic-inspection UI, persistent raw recording, and packet loss (a proxy sees requests,
+A [desktop app for macOS](docs/design/desktop-app.md) that lists a session's requests as they happen, and can make the next one fail, is being built.
+
+Not built, on purpose: persistent raw recording, and packet loss (a proxy sees requests,
 not packets: use `limits.probability` for a share of failed requests).
 
 ## Saved runs

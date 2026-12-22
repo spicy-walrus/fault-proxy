@@ -1,0 +1,402 @@
+# The desktop app: design
+
+**Status:** 23 Dec 2026. Three steps are built: [a window that finds the daemon, lists a session's requests as they happen, and makes one fail](#what-is-built).
+Everything else here is design only. This page records what is decided and why, and [what is still open](#still-open). Some of it needs daemon work that [doesn't exist yet](#what-the-daemon-must-offer-first).
+
+- [What is built](#what-is-built) · [Purpose](#purpose) · [Who it is for](#who-it-is-for) · [Places](#places)
+- [Main flows](#main-flows)
+- [What the app may and may not do](#what-the-app-may-and-may-not-do) · [Privacy](#privacy)
+- [Outcomes](#outcomes) · [The mark, and when it moves](#the-mark-and-when-it-moves) · [Colour tokens](#colour-tokens)
+- [Decisions](#decisions) · [What the daemon must offer first](#what-the-daemon-must-offer-first) · [Still open](#still-open)
+
+## What is built
+
+**Finding the daemon.** The window reads `/v1/health` every two seconds. It says when no daemon is running, when it can't use what answers (a
+refused secret, or another program on that port), and when the daemon is older than 0.4.0. It starts and stops nothing, and
+never tells you to stop a daemon that something else may be using.
+
+**The list.** Pick a session and its requests appear as they happen, newest last: outcome, method, host, path, status and time. The list follows the
+newest until you scroll up, press Pause or select a row, and then stays where it is. Enter or a click opens what is known about a request,
+and Escape closes it. The window says when a session was reset or has ended, when requests are missing, and when the connection is lost, which it
+then tries again. It holds the 10,000 requests the daemon keeps, and up to 20,000 while you have scrolled up. It opens on `default`, which never
+expires, so looking keeps no other session alive.
+
+**Fail this next time.** From a request, pick what goes wrong: an error (503 first), a slow answer, or no connection. The sheet says in words
+what will happen, to which requests, and whether the real API is called, which matters most for a write. Parts of the path that look like
+ids become `{id}`, and the path can be changed. It happens once, or every time until you undo it.
+
+- It arms an ordinary rule, ahead of the others, with an id that starts with `studio-`. Rows it handled are marked "yours", and those another window or an earlier opening armed "Studio".
+- Before arming, the daemon says what its rules do with that request now ([dry run](../spec/02-control-api.md#dry-run-of-a-flow)), so the sheet can say
+  what the request after that will get. A slow answer isn't offered for a write that the session blocks: there is no real answer to slow.
+- While it is armed the mark listens and Undo is in reach, whichever session is on screen. The window asks the daemon every second, and at once
+  when a row arrives, and says when it was served, when something else gets the request first, and when the rule, the session or the daemon is gone.
+- One at a time.
+
+**Closing undoes it.** Closing the window or choosing Quit takes back every fault this copy of the app armed, and asks first if one is still
+waiting. Closing again while it asks counts as a yes. Quit from the Dock and logging out can't be asked about: they undo it straight away.
+If that isn't possible, because the app crashed or zesty didn't answer in time, the next opening shows what was left, with Undo. A fault still
+on its way to zesty is waited for, and one that got no answer stays on the list for a minute, as it may yet be armed.
+
+To know its own faults from anyone else's, each open copy keeps a private list of what it armed (session, rule id, host, method, path) in
+`~/Library/Application Support/dev.zesty.studio/armed`, and holds a lock on it. A list that is locked belongs to a copy that is still open, and
+is left alone. A list is deleted once its faults are undone.
+
+The page can ask for these three faults only. It can't send a rule of its own, or undo one that its copy of the app didn't arm. It can arm them for any host and path of any
+session, not only for the request on screen: that would take hostile code in the page, and nothing in the app loads any.
+
+To build and open it on a Mac, with Rust, CMake and Node 24:
+
+```sh
+cd apps/studio
+npm ci --ignore-scripts
+npm run app
+open "src-tauri/target/release/bundle/macos/zesty Studio.app"
+```
+
+## Purpose
+
+zesty Studio is a window on the fault-proxy daemon. It helps a person break one request on purpose, see that the fault was really
+served, and prove that the app under test recovered. It has two targets:
+
+- the first served fault within 2 minutes of opening the app;
+- every later fault in 3 clicks: pick, arm, mark.
+
+macOS comes first. Windows and Linux follow only if people ask.
+
+## Who it is for
+
+| User | Wants to | Mostly uses |
+|---|---|---|
+| QA tester, daily, on devices | Make the error screen appear on a real phone, prove the retry, file it | Menu bar, Devices, Runs |
+| App developer, weekly, at a desk | Reproduce a 503 or a timeout, then check the fix | Traffic, Rules |
+| Test automation, headless | Run the same faults in CI | The CLI and npm client; the app only to write rules and read runs |
+| AI agent, over MCP | Arm faults and read flows for someone | Nothing visual; its person uses Agents to oversee it |
+
+The app is designed for the first two.
+
+## Places
+
+One window with six places. It opens on **Traffic**.
+
+| Place | Its job |
+|---|---|
+| **Traffic** | The flow list with a timing waterfall and a strip of armed rules. A flow's detail shows the request, the response, real against served, timing and the rule. Also a timeline view, "What would the rules do now?", and pausing the next match |
+| **Overview** | The dashboard: what is ready, what needs you, the last 15 minutes by outcome, armed faults, devices, latest runs |
+| **Rules** | Armed and saved rules, a builder, and an explanation of why a rule would or wouldn't fire |
+| **Runs** | Saved runs: a row for each, its checks and verdict, and text to paste into a ticket |
+| **Devices** | Each device with its route and checks, a setup guide for each kind, and Doctor |
+| **Agents** | Connected MCP clients and what they did. Hidden until one connects |
+
+Outside the window:
+
+- **Menu bar:** armed faults, one-click presets, the newest flows, Mark, and Open Studio.
+- **Run HUD:** a small window that stays on top during a run, with the last outcome, the last 16 as a strip, what is armed, and
+  Mark. Off by default.
+- **Settings:** a sheet for appearance, agents, privacy and updates.
+
+They are built in order of value: menu bar, Traffic, Devices, Rules, Runs, Settings, Agents, then the extra Traffic views.
+Overview needs Devices and Runs to feed it, so it comes after them. First run comes last, because it is built from the device guides.
+
+## Main flows
+
+### The core loop
+
+The two places where people are left guessing each get an answer on screen: an explanation when a fault didn't fire, and a mark to
+tell the retry from other requests.
+
+```mermaid
+flowchart TD
+  D{{Device ready?}} -->|no| S[Set it up<br/>in Devices]
+  S --> D
+  D -->|yes| P[Pick a fault]
+  P --> A[Arm it, once]
+  A --> M[Mark, then act<br/>on the device]
+  M --> F{{Was it served?}}
+  F -->|no| X[Explain why,<br/>fix, try again]
+  X --> A
+  F -->|yes| C[Check the<br/>error screen]
+  C --> R[Mark, then<br/>tap Retry]
+  R --> G{{Did the retry<br/>get through?}}
+  G -->|yes| Y[Recovered]
+  G -->|no| N[The app didn't<br/>recover: write<br/>the defect]
+```
+
+A run is saved only if that was asked for when its session was created. After the fact is too late.
+
+### Opening the app
+
+The app attaches to a daemon that is already running, or starts the one it ships with. It never runs a second one beside the first.
+
+```mermaid
+flowchart TD
+  O[Open the app] --> H{{Does the control<br/>address answer?}}
+  H -->|no| B[Start the bundled<br/>daemon, which<br/>the app owns]
+  H -->|yes| K{{Is the secret<br/>accepted?}}
+  K -->|no| E[Say so, and<br/>start nothing]
+  K -->|yes| V{{Does it have the<br/>features the<br/>app needs?}}
+  V -->|no| L[Read-only, and<br/>suggest an update]
+  V -->|yes| T[Attach: the app<br/>doesn't own it]
+```
+
+### Quitting
+
+Only a daemon this app process started may be stopped. `started_by` is a label, so it never decides this. The signs of use are those in
+[Before stopping a daemon](../flows.md#before-stopping-a-daemon).
+
+```mermaid
+flowchart TD
+  Q[Quit] --> W{{Did this app<br/>start the daemon?}}
+  W -->|no| L[Leave it running]
+  W -->|yes| U{{Any sign that<br/>it is in use?}}
+  U -->|no| S[Stop it]
+  U -->|yes| A{{Keep running in<br/>the menu bar?}}
+  A -->|yes| M[Close the window,<br/>keep both]
+  A -->|no| S
+```
+
+### Adding a device
+
+One question, "What are you testing?", picks the guide. Setup ends on proof, a decrypted request from that device, and never on a
+Done button.
+
+```mermaid
+flowchart TD
+  Q{{What are you<br/>testing?}} -->|Android emulator| E[Set the proxy<br/>and CA]
+  Q -->|iOS Simulator| I[Scoped PAC on<br/>the Mac, CA in<br/>the Simulator]
+  Q -->|Browser or tests| B[Its own profile<br/>or test fixture]
+  Q -->|Real phone| W[WireGuard, or<br/>the Wi-Fi proxy<br/>if you pick it]
+  W --> C[Install and<br/>trust the CA]
+  E --> R{{Decrypted<br/>request seen?}}
+  I --> R
+  B --> R
+  C --> R
+  R -->|yes| Y[Ready: suggest<br/>a first fault]
+  R -->|not yet| N[Show which step<br/>has no evidence]
+  N --> R
+```
+
+The Simulator's route changes a Mac setting, on the terms of [0006](../decisions/0006-scoped-pac-for-the-simulator.md). The guide must
+say that macOS sends requests straight to the real API if the daemon dies, with no faults and no write block.
+
+### Live flows
+
+```mermaid
+sequenceDiagram
+  participant P as Page
+  participant R as App's Rust side
+  participant D as Daemon
+  P->>R: show this session
+  R->>D: open its flow stream,<br/>with the secret
+  D-->>R: flows, in batches
+  R-->>P: flows, without the secret
+  opt the connection breaks
+    R->>D: reconnect with Last-Event-ID
+    D-->>R: changes since then
+  end
+  P->>R: show another session
+  R->>D: close the first stream,<br/>open the other
+```
+
+Only the session on screen is streamed, because an open stream stops its session from expiring. The page handles `reset`, `gap` and `end`
+as [the API describes](../spec/02-control-api.md#following-flows), and tells the user when rows were lost.
+
+## What the app may and may not do
+
+**It may:**
+- talk to the daemon through the [control API](../spec/02-control-api.md), with the same rights as the CLI;
+- run the `fault-proxy` command it ships with, for Doctor and for attaching or detaching a device;
+- read the control secret the way the CLI does, and keep it on its Rust side;
+- start the daemon it ships with, and stop that one only;
+- remember its own settings, such as mood and edition, and the faults it armed.
+
+**It may not:**
+- have a second rule engine, proxy or flow log, or read the daemon's own files apart from the secret;
+- give the page the secret, or let the page call the daemon directly;
+- stop, restart or replace a daemon it didn't start;
+- change a device or the Mac with code of its own: fault-proxy does that, and journals each change first so that it can be undone;
+- turn off the write block, which has no switch, or widen `allow_writes` without the user writing the entry;
+- count a run that used "pause the next match" as a pass or a fail. Such a run is marked exploratory.
+
+Agreed for later: starting a load script or a passive security scan with a tool the user already has. The app will name the target
+hosts and ask first, run only scripts the user picked, and not offer active scanning.
+
+## Privacy
+
+- The app shows what the daemon keeps and nothing more. Today a flow has a method, host, path, status, outcome, rule and timing. It
+  has no query, header values or request body. A response body exists only if its session captures bodies, and is redacted.
+- Paths can hold account numbers. A screenshot or a shared screen shows them, so ticket text and shared HARs use the share-safe form.
+- Runs are saved only when asked for. They hold what the tester wrote (rule names, check names, patterns, an optional label), with
+  aliases for real hosts and paths. They have no headers, bodies, screenshots, marks or HAR.
+- Runs stay on this computer, never in a repository.
+- The app writes down the faults it armed until they are undone, so that a crash can't leave one behind unseen. Parts of a path that look
+  like ids are already `{id}` there, unless the tester put them back.
+- The app sends the control secret to whatever answers at the control address, every two seconds, as the CLI does when it is run. A program
+  on this computer that takes the port while no daemon runs would get it.
+- No analytics. Fonts ship inside the app, so opening it fetches nothing.
+
+## Outcomes
+
+Each outcome has a shape that can be named without its colour, and the word is always beside it. **Solid: zesty did it.
+Outline: it didn't.** The shapes and words are the same in every mood and edition. Every solid shape also has a thin edge in the mood's
+text colour, so it stands out on any background. An outcome the app doesn't know keeps the API's word and gets no shape, never the nearest one.
+
+| Shown as | API outcome | Meaning | Shape | Colour |
+|---|---|---|---|---|
+| forwarded | `forwarded` | It went to the real API and back, untouched | Plain arrow, outline | `--fwd` |
+| served | `served` | zesty answered. The real API was never called | Citrus wedge | `--srv` |
+| rewritten | `rewritten` | A real answer, changed on the way back | Two halves, slipped | `--srv` |
+| rewrite skipped | `rewrite-skipped` | The change could not be made, so the app got the real answer, untouched | Two halves, not slipped, outline | `--srv` |
+| rewrite failed | `rewrite-failed` | The change could not be made, and the rule says to fail then: the app got a 502 | One half left, the other crossed out | `--srv` |
+| rerouted | `rerouted` | A rule sent it to another server instead of the real API | Turning arrow | `--srv` |
+| slowed | `throttled` | A real answer, sent slowly | Drop | `--thr` |
+| slowing | `throttled-pending` | A real answer, being sent slowly now | Drop, dripping | `--thr` |
+| slowed, cut short | `throttled-incomplete` | The slow answer ended early: the app left, or the real API broke off | Drop, sliced off above a dotted outline | `--thr` |
+| blocked | `blocked` | zesty refused to send it on | Stop sign with a bar | `--blk` |
+| refused | `refused` | zesty would not connect to that address | Shield with a cross | `--blk` |
+| failed | `failed:<kind>` | zesty broke this one on purpose | Diamond, cracked in two | `--fal` |
+| API error | `upstream-error` | The real API could not be reached | Warning triangle, outline | `--muted` |
+| tunnelled | `tunnelled` | Not a host this session tests, so it passed by unread | Pipe, outline | `--muted` |
+| tunnel closed | `tunnelled-closed` | zesty cut an unread connection, so that it can read the next one | Capped pipe | `--muted` |
+| app gave up | `abandoned` | The app stopped waiting before it had an answer | Hourglass, outline | `--muted` |
+| connection dropped | `dropped` | A fault on another request closed the connection they shared | Line with a cross, outline | `--muted` |
+| pending | none yet | No answer yet | Broken ring, outline | `--muted` |
+
+Only what is still happening moves:
+
+| When | Motion |
+|---|---|
+| A rule is armed and waiting | A slow pulse, until it is used up |
+| A response is being slowed | Drips, until the last byte is sent |
+| A request has no answer yet | The ring turns |
+| A row has just arrived | One pop and one ring, then still. In a burst, only the newest row |
+
+## The mark, and when it moves
+
+The mark is half an orange and half a network, in a ring ([still](../assets/mark.svg), [listening](../assets/mark-listening.svg)). In
+the app, its network half takes the mood's text colour, its citrus half and ring take the edition's, and the dots stay teal.
+
+| State | When | What moves |
+|---|---|---|
+| Still | Nothing is armed: most of the day | Nothing |
+| Hello | The app opens, once | The ring draws itself, the halves meet, the dots light. Just over a second |
+| Listening | A fault is armed | A signal runs from the citrus along the network, every 3.6 seconds |
+| Served | A fault goes out, once | The segments squeeze in turn and one ring goes out. A green tick stays |
+
+In the menu bar it has one colour: an outline when nothing is armed, half filled with a count when something is, orange for a second when a
+fault goes out, and an exclamation mark when Doctor finds a problem. The Dock icon never moves.
+
+**Reduce Motion**, or motion turned off in Settings, stops every animation on this page. Each state is then a still picture, and no
+information is lost: the words, shapes, fills and counts still tell the states apart.
+
+## Colour tokens
+
+A **mood** colours the whole window and an **edition** colours the brand, which makes 48 combinations. Both are CSS variables, shared by
+every window. Zest dark and Orange are the defaults.
+
+### Editions
+
+`--brand` is used for the mark, a 3 px stripe across the top of the window, the active tab and the selected row's edge. It never
+means an outcome.
+
+| Edition | `--brand` |
+|---|---|
+| Orange | `#FF9F1C` |
+| Lemon | `#FFD43B` |
+| Lime | `#8BD12F` |
+| Grapefruit | `#FF6248` |
+
+### Outcome colours
+
+| Token | Dark moods | Light moods (Cream, Citrus, Paper, Sunset) |
+|---|---|---|
+| `--fwd` | `#21B5A0` | `#0F9C89` |
+| `--srv` | `#E67E06` | `#D07B00` |
+| `--thr` | `#2E8FF0` | `#2476C7` |
+| `--blk` | `#D62839` | `#A8102C` |
+| `--fal` | `#C04FB0` | `#86268C` |
+
+### Moods: surfaces
+
+| Mood | `--bg` | `--win` | `--panel` | `--side` | `--line` | `--field` | `--sel` |
+|---|---|---|---|---|---|---|---|
+| Zest dark | `#0B0E12` | `#12161C` | `#171C24` | `#10141A` | `#263140` | `#0F1318` | `#1B2531` |
+| Cream | `#E9E1CC` | `#FFF8E8` | `#FFFFFF` | `#F7EDD3` | `#E2D6B8` | `#F1E8D2` | `#FFEBC8` |
+| Night navy | `#0C1826` | `#132840` | `#102238` | `#0F1F33` | `#2B4462` | `#0F1F33` | `#1A3555` |
+| Citrus | `#EFE8B8` | `#FFFDF0` | `#FFFFFF` | `#FBF6D6` | `#E0D795` | `#F3EDC4` | `#EAF5B0` |
+| Terminal | `#020402` | `#070C07` | `#0C140C` | `#050A05` | `#1F361F` | `#0A120A` | `#132613` |
+| Paper | `#E4E4E1` | `#FFFFFF` | `#FFFFFF` | `#F5F5F3` | `#CFCFCB` | `#F0F0ED` | `#FFF3C4` |
+| Dusk | `#120D1C` | `#1D1530` | `#251B3D` | `#181128` | `#3A2D57` | `#160F25` | `#2E2249` |
+| High contrast | `#000000` | `#000000` | `#000000` | `#000000` | `#FFFFFF` | `#000000` | `#262626` |
+| Tokyo night | `#13131A` | `#1A1B26` | `#1F2335` | `#16161E` | `#2F334D` | `#14141B` | `#283457` |
+| Graphite | `#26282B` | `#323438` | `#3A3D42` | `#2C2E31` | `#4A4E54` | `#2A2C2F` | `#464A50` |
+| Rust | `#1A110D` | `#251813` | `#2E1F19` | `#20150F` | `#4A3226` | `#1C130E` | `#3A271F` |
+| Sunset | `#F1CFC3` | `#FFF4EF` | `#FFFFFF` | `#FCE6DD` | `#EBC3B4` | `#FBE3D9` | `#F9D6E6` |
+
+### Moods: text and controls
+
+`--accent` fills the main button and `--on` is the text on it.
+
+| Mood | `--text` | `--muted` | `--accent` | `--on` | `--link` |
+|---|---|---|---|---|---|
+| Zest dark | `#E9EEF3` | `#9FAAB6` | `#FFF5D8` | `#182C42` | `#7FE3D4` |
+| Cream | `#182C42` | `#4A5A6B` | `#182C42` | `#FFF8E8` | `#0E6B5E` |
+| Night navy | `#FFF5D8` | `#A9B8C8` | `#FFF5D8` | `#182C42` | `#7FE3D4` |
+| Citrus | `#1E2A12` | `#55603F` | `#1E2A12` | `#FFFDF0` | `#2F6B10` |
+| Terminal | `#D2F5CF` | `#8DB58A` | `#D2F5CF` | `#030603` | `#9BE89A` |
+| Paper | `#111111` | `#555555` | `#111111` | `#FFFFFF` | `#111111` |
+| Dusk | `#F3E9FF` | `#B7A6D1` | `#F3E9FF` | `#1D1530` | `#C9B2FF` |
+| High contrast | `#FFFFFF` | `#E6E6E6` | `#FFFFFF` | `#000000` | `#FFFFFF` |
+| Tokyo night | `#C0CAF5` | `#9AA5CE` | `#7AA2F7` | `#16161E` | `#7DCFFF` |
+| Graphite | `#ECEDEE` | `#B8BCC1` | `#ECEDEE` | `#26282B` | `#D3D9E0` |
+| Rust | `#F6E7DA` | `#CDB3A1` | `#F6E7DA` | `#251813` | `#E9C9A8` |
+| Sunset | `#3A1838` | `#6E4A66` | `#3A1838` | `#FFF4EF` | `#8A2B6A` |
+
+### Type
+
+Space Grotesk for titles, Inter for reading, and JetBrains Mono for paths, ids and status codes. Terminal uses JetBrains Mono throughout.
+
+## Decisions
+
+| Decision | Reason |
+|---|---|
+| The app is a client of the control API, like the CLI, MCP server and npm client ([0003](../decisions/0003-cli-api-mcp.md)) | One engine: a fault behaves the same however it was armed |
+| Tauri: a Rust shell with a web page | An empty window used about 160 MB and opened in half a second. The alternative tried uses the same web view and cost much the same |
+| Svelte 5 with strict TypeScript | Three frameworks were tried on the same screen. Speed and memory were a tie, and Svelte needed the least code |
+| The daemon's types are generated from Rust, the same ones the npm client uses | A changed reply fails the type check instead of the window |
+| Flows arrive as server-sent events, relayed by the app's Rust side | About 9 ms typical delay against 125 ms for polling four times a second, close to no work when idle, and the secret stays out of the page |
+| Attach to a running daemon, or start the bundled one | Tests and agents may already be using one. Starting it for a new user saves a step |
+| The code lives in `apps/studio` in this repository, and CI runs for it only when its files or the API change | One commit can change the API, the types and the app, and daemon work doesn't wait for app checks |
+| It opens on Traffic | It is useful from the first request. A dashboard is empty until devices and runs exist |
+| "What would the rules do now?" sends nothing | Sign-in values are never kept, so a request sent again would rarely be the same one, and a write could happen twice |
+| Forwarding to another host never falls back to the real API, and a write needs an `allow_writes` entry naming the new host | A test must not pass against the wrong server, and one rule must not redirect a permission |
+| Editions colour only the brand, never an outcome | The data reads the same in all 48 combinations |
+| The app runs its bundled `fault-proxy` command for Doctor and for attaching a device | Both use other tools, such as adb, and Doctor must work when no daemon is running. One implementation keeps the app and the CLI in agreement |
+| Every solid outcome shape gets an edge in the mood's text colour, and the colours stay as they are | In nine of the twelve moods at least one outcome colour falls short of 3:1 on some surface (the lowest is blocked in Graphite, 1.8:1). Text passes 4.5:1 in all of them. One rule fixes every mood, and a colour keeps its meaning |
+| Five MPL-2.0 crates that Tauri needs are allowed, by name, in the app's own `deny.toml` only | The app doesn't change them, and the daemon keeps its permissive-only rule |
+| A Developer ID signs the app before its first download, not before | Local builds don't need it, and macOS blocks unsigned downloads |
+
+## What the daemon must offer first
+
+The app can't do these through the control API on `main` today. Each is daemon work of its own, and useful to the CLI too.
+
+| Needed for | Missing |
+|---|---|
+| Pending rows | A flow is recorded once it is answered or fails, so a request being held isn't visible |
+| Pausing the next match | Everything |
+| Agents | The daemon can't tell an MCP client from any other, and keeps no log of its calls |
+
+## Still open
+
+1. **Telling colours apart.** Forwarded and slowed look close to someone with tritanopia. Shape and word cover it. The charts in Overview
+   need more than colour too.
+2. **Real against served** needs a real response to compare with. It exists only if the session captures bodies, and only for JSON up to 256 KB.
+   What the tab shows otherwise is not decided.
+3. **Retry timeline in Runs.** A saved run has no marks, so it can show the order of requests but not when the tester acted.
+4. **Rules files.** Whether the app may write a rules file in the user's project, and how it keeps one in step with the armed rules.
+5. **After a crash of the app,** the daemon it started may still be running. The app would then attach to it as one it doesn't own, and
+   nothing would stop it.
+6. **Quitting with a device attached.** The device would keep pointing at a stopped proxy. Undoing it first is the likely answer.
+7. **A daemon on another control port** isn't found. The CLI has `FAULT_PROXY_CONTROL`, which an app opened from the Dock doesn't see.
+8. **Read-only mode:** what exactly still works with an older daemon.
+9. **Updates.** Checking for one means contacting a server, an exception to talking only to the daemon. Whether it is on by default is not decided.
+10. **Following the system's light and dark setting,** and which two moods that would use.

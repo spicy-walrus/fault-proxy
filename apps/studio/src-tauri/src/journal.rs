@@ -1,0 +1,205 @@
+//! What this copy of the app armed and hasn't taken back, kept on disk so that the next opening can undo it after a crash.
+//!
+//! Each copy has a file of its own and holds its lock while it runs. The system lets go of the lock when the copy ends,
+//! however it ends, so a file that can be locked was left behind, and one that can't belongs to a copy that is still open.
+
+use std::fs::{DirBuilder, File, OpenOptions};
+use std::io::{Read as _, Write as _};
+use std::net::SocketAddr;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
+
+use crate::Wanted;
+
+/// One rule armed here.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+pub struct Entry {
+    /// The daemon it was armed in.
+    pub control: SocketAddr,
+    pub session: String,
+    pub id: String,
+    /// None until the daemon has answered.
+    pub arm: Option<u64>,
+    /// The request it was made from.
+    pub flow: u64,
+    pub wanted: Wanted,
+}
+
+/// Lines are only ever added, so a crash can spoil no more than the last one.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Line {
+    Armed(Entry),
+    Gone(String),
+}
+
+#[derive(Default)]
+pub struct Journal {
+    /// None: nothing can be written there. Closing the app still undoes its faults, a crash doesn't.
+    file: Option<(File, PathBuf)>,
+    pub entries: Vec<Entry>,
+}
+
+impl Journal {
+    /// This copy's journal, with what copies that are gone left behind.
+    pub fn open(dir: &Path) -> std::io::Result<Self> {
+        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        let private = |path: &Path| OpenOptions::new().read(true).append(true).create(true).mode(0o600).open(path);
+        // One copy at a time, or one could take over a file that another has made and not locked yet.
+        let turn = private(&dir.join("opening"))?;
+        turn.lock()?;
+        let mut left = Vec::new();
+        let mut journal = Self::default();
+        for path in std::fs::read_dir(dir)?.filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|x| x == "jsonl")) {
+            let mut file = private(&path)?;
+            if file.try_lock().is_ok() {
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                for line in bytes.split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice(l).ok()) {
+                    journal.keep(line);
+                }
+                left.push(path);
+            }
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros();
+        let path = dir.join(format!("{}-{now}.jsonl", std::process::id()));
+        let file = private(&path)?;
+        file.lock()?;
+        journal.file = Some((file, path));
+        for entry in journal.entries.clone() {
+            journal.write(&Line::Armed(entry))?;
+        }
+        for path in left {
+            std::fs::remove_file(path)?;
+        }
+        Ok(journal)
+    }
+
+    fn keep(&mut self, line: Line) {
+        let id = match &line {
+            Line::Armed(entry) => &entry.id,
+            Line::Gone(id) => id,
+        };
+        self.entries.retain(|e| e.id != *id);
+        if let Line::Armed(entry) = line {
+            self.entries.push(entry);
+        }
+    }
+
+    fn write(&mut self, line: &Line) -> std::io::Result<()> {
+        let Some((file, _)) = &mut self.file else { return Ok(()) };
+        file.write_all(format!("{}\n", serde_json::to_string(line)?).as_bytes())
+    }
+
+    /// A line that can't be written is no reason not to arm or undo: this copy still knows.
+    fn add(&mut self, line: Line) {
+        let _ = self.write(&line);
+        self.keep(line);
+    }
+
+    /// It is armed, or about to be. One already there is replaced.
+    pub fn armed(&mut self, entry: Entry) {
+        self.add(Line::Armed(entry));
+    }
+
+    /// It is not armed any more.
+    pub fn gone(&mut self, id: &str) {
+        self.add(Line::Gone(id.into()));
+    }
+}
+
+impl Drop for Journal {
+    fn drop(&mut self) {
+        if let Some((_, path)) = self.file.take().filter(|_| self.entries.is_empty()) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Fault;
+
+    fn entry(id: &str, arm: Option<u64>) -> Entry {
+        let wanted = Wanted { host: "api.example.com".into(), method: "GET".into(), path: "/v1/bills".into(), fault: Fault::Error { status: 503 }, once: true };
+        Entry { control: "127.0.0.1:8790".parse().unwrap(), session: "phone".into(), id: id.into(), arm, flow: 3, wanted }
+    }
+
+    /// A folder of its own, removed afterwards.
+    struct Dir(PathBuf);
+    impl Dir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("zesty-studio-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+        fn files(&self) -> Vec<PathBuf> {
+            std::fs::read_dir(&self.0).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some()).collect()
+        }
+    }
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn the_next_opening_finds_what_was_left_and_only_that() {
+        let dir = Dir::new("left");
+        let mut first = Journal::open(&dir.0).unwrap();
+        first.armed(entry("studio-1", None));
+        first.armed(entry("studio-1", Some(7)));
+        first.armed(entry("studio-2", Some(8)));
+        first.gone("studio-2");
+        drop(first);
+        assert_eq!(Journal::open(&dir.0).unwrap().entries, [entry("studio-1", Some(7))]);
+        // It was taken over, not copied, and is still there for the opening after that.
+        assert_eq!(dir.files().len(), 1);
+        assert_eq!(Journal::open(&dir.0).unwrap().entries, [entry("studio-1", Some(7))]);
+    }
+
+    #[test]
+    fn a_copy_that_is_still_open_keeps_its_own() {
+        let dir = Dir::new("open");
+        let mut first = Journal::open(&dir.0).unwrap();
+        first.armed(entry("studio-1", Some(7)));
+        let second = Journal::open(&dir.0).unwrap();
+        assert_eq!(second.entries, []);
+        assert_eq!(dir.files().len(), 2);
+        drop(second);
+        drop(first);
+        assert_eq!(Journal::open(&dir.0).unwrap().entries.len(), 1);
+    }
+
+    #[test]
+    fn a_line_cut_short_by_a_crash_spoils_nothing_else() {
+        let dir = Dir::new("cut");
+        let mut first = Journal::open(&dir.0).unwrap();
+        first.armed(entry("studio-1", Some(7)));
+        let (file, _) = first.file.as_mut().unwrap();
+        file.write_all(b"{\"armed\":{\"control\":\"127.0").unwrap();
+        drop(first);
+        assert_eq!(Journal::open(&dir.0).unwrap().entries, [entry("studio-1", Some(7))]);
+    }
+
+    #[test]
+    fn nothing_is_left_on_disk_when_all_was_undone_and_what_is_there_is_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = Dir::new("private");
+        let mut journal = Journal::open(&dir.0).unwrap();
+        journal.armed(entry("studio-1", Some(7)));
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&dir.0), mode(&dir.files()[0])), (0o700, 0o600));
+        journal.gone("studio-1");
+        drop(journal);
+        assert_eq!(dir.files(), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn without_a_folder_it_still_knows_its_own() {
+        let mut journal = Journal::default();
+        journal.armed(entry("studio-1", Some(7)));
+        assert_eq!(journal.entries.len(), 1);
+    }
+}

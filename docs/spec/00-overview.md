@@ -16,7 +16,8 @@
 
 ## Non-goals
 
-- A traffic-viewing GUI, for now. fault-proxy may forward to a viewer such as Proxyman (see Modes).
+- A full traffic inspector. The [desktop app](../design/desktop-app.md), being built, lists what the flow log keeps;
+  fault-proxy may forward to a viewer such as Proxyman for the rest (see Modes).
 - Defeating certificate pinning, or making release builds trust user CAs.
 - Its own macOS Network Extension, for now (needs a paid Apple Developer ID; see
   [0006](../decisions/0006-scoped-pac-for-the-simulator.md)).

@@ -4,20 +4,34 @@ use fault_proxy::{
 };
 use schemars::{JsonSchema, generate::SchemaSettings};
 
-fn output<T: JsonSchema>() -> schemars::Schema {
-    SchemaSettings::default()
-        .for_serialize()
-        .into_generator()
-        .into_root_schema_for::<T>()
+/// A reply's schema. A field a reply may leave out is never sent as null, which schemars cannot tell.
+fn output<T: JsonSchema>() -> serde_json::Value {
+    let mut schema = SchemaSettings::default().for_serialize().into_generator().into_root_schema_for::<T>().to_value();
+    absent_not_null(&mut schema);
+    schema
+}
+
+fn absent_not_null(schema: &mut serde_json::Value) {
+    let required = schema.get("required").cloned().unwrap_or_default();
+    let required = required.as_array().cloned().unwrap_or_default();
+    if let Some(properties) = schema.get_mut("properties").and_then(|p| p.as_object_mut()) {
+        for (_, field) in properties.iter_mut().filter(|(name, _)| !required.iter().any(|r| r == name.as_str())) {
+            if let Some(types) = field.get_mut("type").and_then(|t| t.as_array_mut()) {
+                types.retain(|t| t != "null");
+            }
+        }
+    }
+    for child in schema.as_object_mut().into_iter().flat_map(|o| o.values_mut()) {
+        absent_not_null(child);
+    }
 }
 
 fn main() {
     println!(
         "{}",
-        serde_json::json!([
-            schemars::schema_for!(Rule),
-            output::<FlowsReply>(),
-            output::<Problem>()
-        ])
+        serde_json::json!({
+            "rule": schemars::schema_for!(Rule),
+            "replies": { "FlowsReply": output::<FlowsReply>(), "Problem": output::<Problem>() },
+        })
     );
 }

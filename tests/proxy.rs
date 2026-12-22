@@ -738,12 +738,12 @@ async fn sessions_keep_rules_and_flows_apart_and_the_header_never_leaks() {
 }
 
 #[tokio::test]
-async fn a_seed_a_javascript_client_would_round_is_refused() {
+async fn a_seed_past_the_exact_json_integers_is_refused() {
     let h = harness("version: 1\n", false).await;
     let create = |name: &str, seed: u64| serde_json::json!({"name": name, "seed": seed}).to_string();
     let (status, _) = h.control.call("POST", "/v1/sessions", Some(&create("largest", (1 << 53) - 1))).await.unwrap();
     assert_eq!(status, 201);
-    let (status, body) = h.control.call("POST", "/v1/sessions", Some(&create("rounded", 1 << 53))).await.unwrap();
+    let (status, body) = h.control.call("POST", "/v1/sessions", Some(&create("too-large", 1 << 53))).await.unwrap();
     assert_eq!(status, 400, "{body}");
     assert!(body.to_string().contains("9007199254740991"), "{body}");
 }

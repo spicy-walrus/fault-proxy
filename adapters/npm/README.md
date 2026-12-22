@@ -32,9 +32,18 @@ The daemon must be running (`fault-proxy serve`); the client reads its secret fr
 `FAULT_PROXY_SECRET`. With `FAULT_PROXY_SESSION` set (a lane a runner created), the fixture uses that session and
 leaves verifying it to whoever ends the lane.
 
+### Types
+
+`Rule`, `Match`, `Flow`, `FlowsReply` and `Problem` are generated from the daemon's Rust types. They used to be loose
+records, so existing code may need a change:
+
+- Build a rule in a variable with `satisfies Rule`; otherwise TypeScript widens `kind: "reset"` to `string`.
+- A rule has exactly one action, and unknown keys are errors.
+- `session.flows()` returns `Flow[]`, not `Record<string, unknown>[]`.
+
 ### Checking the contract
 
-Build the daemon with `cargo build --locked` at the repo root. In `adapters/npm`, run
+This needs a checkout of the repo, not a release archive. Build the daemon with `cargo build --locked` at the repo root. In `adapters/npm`, run
 `npm ci --ignore-scripts`, `npm run check` and `npm test`. Set `FAULT_PROXY_BIN` if the daemon is outside
 `target/debug`. The check regenerates types and reply schemas in memory and runs strict TypeScript checks.
 After changing the Rust wire types, run `npm run generate` and review both generated files.

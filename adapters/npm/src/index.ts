@@ -21,6 +21,7 @@ export interface SessionOptions {
   source?: string;
   /** Rules document (YAML or JSON text) to start with. */
   document?: string;
+  /** Seed for probability limits: a whole number from 0 to Number.MAX_SAFE_INTEGER. */
   seed?: number;
   /** End the session after this many idle seconds (default 1800; 0 = never). */
   ttlSecs?: number;
@@ -114,6 +115,9 @@ export class FaultProxy {
 
   /** Create a session. With `port`, point the device or browser context at `session.proxy`. */
   async createSession(name: string, options: SessionOptions = {}): Promise<Session> {
+    // JSON turns NaN into null, which the daemon reads as "no seed given".
+    if (options.seed !== undefined && !(Number.isSafeInteger(options.seed) && options.seed >= 0))
+      throw new RangeError(`seed must be a whole number from 0 to ${Number.MAX_SAFE_INTEGER}, got ${options.seed}`);
     const created = await this.call<{ name: string; port: number | null }>(
       "POST",
       "/v1/sessions",

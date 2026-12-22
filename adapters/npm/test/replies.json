@@ -1,5 +1,5 @@
-[
-  {
+{
+  "FlowsReply": {
     "$defs": {
       "Flow": {
         "properties": {
@@ -43,13 +43,17 @@
             "format": "uint16",
             "maximum": 65535,
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer"
+            ]
           },
           "receive_ms": {
             "description": "For a streamed body: the milliseconds spent sending it, after the headers (the rest of `duration_ms`).",
             "format": "uint64",
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer"
+            ]
           },
           "rule": {
             "type": [
@@ -96,7 +100,7 @@
     "title": "FlowsReply",
     "type": "object"
   },
-  {
+  "Problem": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "properties": {
       "detail": {
@@ -120,4 +124,4 @@
     "title": "Problem",
     "type": "object"
   }
-]
+}

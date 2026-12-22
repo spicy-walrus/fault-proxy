@@ -198,7 +198,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 Err(e) => return problem(StatusCode::BAD_REQUEST, format!("expected {{name, client?, seed?, document?}}: {e}")),
             };
             if req.seed.is_some_and(|s| s > MAX_JSON_INTEGER) {
-                return problem(StatusCode::BAD_REQUEST, format!("seed must be at most {MAX_JSON_INTEGER}: a JavaScript client would round a larger one"));
+                return problem(StatusCode::BAD_REQUEST, format!("seed must be at most {MAX_JSON_INTEGER}, the largest integer every JSON client reads exactly"));
             }
             let doc = match req.document.as_deref().map(|d| parse_doc(d.as_bytes())).transpose() {
                 Ok(d) => d.unwrap_or(rules::Document { version: 1, ..Default::default() }),

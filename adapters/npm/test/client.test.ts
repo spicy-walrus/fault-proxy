@@ -15,8 +15,8 @@ import replies from "./replies.json" with { type: "json" };
 import type { FlowsReply, Problem } from "../src/index.ts";
 
 const ajv = new Ajv2020({ validateFormats: false });
-const isPage = ajv.compile<FlowsReply>(replies[0]);
-const isProblem = ajv.compile<Problem>(replies[1]);
+const isPage = ajv.compile<FlowsReply>(replies.FlowsReply);
+const isProblem = ajv.compile<Problem>(replies.Problem);
 
 const BIN = process.env.FAULT_PROXY_BIN ?? resolve(import.meta.dirname, "../../../target/debug/fault-proxy");
 const HOME = mkdtempSync(join(tmpdir(), "fp-npm-"));
@@ -179,6 +179,12 @@ test("arming a document says what it won't do, a test's own failure outlives a f
     stub.closeAllConnections();
     stub.close();
   }
+});
+
+test("a seed JSON cannot carry exactly is refused before it is sent", async () => {
+  const fp = await FaultProxy.connect();
+  for (const seed of [NaN, -1, 1.5, 2 ** 53]) await assert.rejects(fp.createSession("bad-seed", { seed }), RangeError);
+  await (await fp.createSession("largest-seed", { seed: Number.MAX_SAFE_INTEGER })).end();
 });
 
 test("errors carry the daemon's status and reason", async () => {

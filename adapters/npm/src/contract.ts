@@ -10,21 +10,51 @@ export type Rule = {
 } & (
   | {
       respond: Respond;
+      forward?: never;
+      fail?: never;
+      throttle?: never;
+      block?: never;
+      pass?: never;
     }
   | {
       forward: Forward;
+      respond?: never;
+      fail?: never;
+      throttle?: never;
+      block?: never;
+      pass?: never;
     }
   | {
       fail: Fail;
+      respond?: never;
+      forward?: never;
+      throttle?: never;
+      block?: never;
+      pass?: never;
     }
   | {
       throttle: Throttle;
+      respond?: never;
+      forward?: never;
+      fail?: never;
+      block?: never;
+      pass?: never;
     }
   | {
       block: Block;
+      respond?: never;
+      forward?: never;
+      fail?: never;
+      throttle?: never;
+      pass?: never;
     }
   | {
       pass: boolean;
+      respond?: never;
+      forward?: never;
+      fail?: never;
+      throttle?: never;
+      block?: never;
     }
 );
 export type HeaderMatch =

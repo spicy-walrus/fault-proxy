@@ -110,7 +110,7 @@ struct Armed {
     rule: Rule,
     /// Made from a flow: its host and path are real traffic, not what the tester wrote.
     from_flow: bool,
-    /// Made by `fail`, whose words say that it holds: nothing goes ahead of it unasked that would let a write through.
+    /// Made by `fail`, whose words say what will happen: nothing goes ahead of it unasked that would let its request through.
     by_fail: bool,
     compiled: Compiled,
     armed_at: Instant,
@@ -143,6 +143,11 @@ impl Armed {
             (Some(a), Some(b)) => methods(a).iter().any(|x| is_write(x) && b.contains(x)),
         };
         write && !lets_go_on(&self.rule.action)
+    }
+
+    /// Whether `fail` made it, and it does more than wait: its words are false once another rule gets its requests.
+    fn is_a_fault(&self) -> bool {
+        self.by_fail && (!lets_go_on(&self.rule.action) || matches!(&self.rule.action, Action::Forward(f) if f.rewrite.is_some()))
     }
 
     /// "fail-1 still answers POST /v1/payments itself."
@@ -644,10 +649,10 @@ impl Engine {
         self.rules.iter().any(|r| r.may_share(m, now))
     }
 
-    /// Where to arm a rule for `m` that lets a write go on, so that none gets past a rule that keeps such a write from its real
-    /// backend: right behind the last of those. `held`: only those that `fail` made.
-    pub fn behind_answers(&self, m: &Match, held: bool, now: Instant) -> usize {
-        self.rules.iter().rposition(|r| (r.by_fail || !held) && r.keeps_a_write(m) && r.may_share(m, now)).map_or(0, |i| i + 1)
+    /// Where to arm a rule for `m` that lets a request go on: right behind the last fault that `fail` made for one, and, if
+    /// `any`, behind any rule that keeps such a write from its real backend.
+    pub fn behind_answers(&self, m: &Match, any: bool, now: Instant) -> usize {
+        self.rules.iter().rposition(|r| (r.is_a_fault() || any && r.keeps_a_write(m)) && r.may_share(m, now)).map_or(0, |i| i + 1)
     }
 
     /// The rules before `place` that may get a request `m` matches, in words, and whether one of them gets them all.

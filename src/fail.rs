@@ -250,8 +250,9 @@ pub fn plan(ask: &Ask, s: &Session) -> Result<FailReply, String> {
     let (count, of) = matching(s, &host, method.as_deref(), &pattern);
     let now = std::time::Instant::now();
     let others = s.engine.another_rule_for(&matcher, now);
-    // A delay lets a write go on: it goes behind the rules that answer one themselves, and says so. Any other fault goes first.
-    let place = if ask.what == What::Slow { s.engine.behind_answers(&matcher, false, now) } else { 0 };
+    // A delay lets a request go on: it goes behind other faults and the rules that answer a write themselves, and says so. Any
+    // other fault goes first.
+    let place = if ask.what == What::Slow { s.engine.behind_answers(&matcher, true, now) } else { 0 };
     let (ahead, covered) = s.engine.ahead(&matcher, place, now);
     let subject = {
         let m = method.as_deref().unwrap_or("request");

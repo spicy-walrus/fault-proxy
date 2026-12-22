@@ -194,7 +194,7 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 104. A failed payment, an ended login and no connection hold until undone, for every method they name, and none of it reaches the API, ahead of any rule
     that was there. A read fails once.
 105. For a write the session lets through, a number of times is refused unless the caller says that the next one is real.
-106. It still holds with a delay armed after or before it, or a rule by hand: whatever would let a write go on goes behind what keeps it from the API, and the
+106. It still holds with a delay armed after or before it, or a rule by hand: whatever would let a request go on, read or write, goes behind the fault, and the
     sentence names what stays ahead. Only `position=first` changes that, with a warning.
 107. What is missing is an error that names what it could be. A guess is shown and can't be armed.
 108. The sentence says what the app gets, whether the API is called, how long it holds, and what comes after, other rules included.

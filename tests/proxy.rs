@@ -1147,6 +1147,10 @@ async fn what_a_fail_says_holds_whatever_is_armed_after_or_before_it() {
         ("slow after no connection", vec![json!({"fail": {"what": "no-connection", "path": PAY}}), slow(json!({}))], vec![(post(PAY), ""), (post(PAY), "")], 0),
         ("slow after a rule by hand", vec![by_hand(json!({"match": {"path": PAY, "method": "POST"}, "respond": {"status": 500}})), slow(json!({}))], vec![(post(PAY), "500"), (post(PAY), "500")], 0),
         ("a rule by hand after a payment", vec![payment(), by_hand(json!({"match": {"path": "/v1/**"}, "forward": {"delay_ms": 1}}))], vec![(post(PAY), "402"), (post(PAY), "402"), (get("/v1/me"), "200")], 0),
+        ("slow after a read that fails until undone", vec![json!({"fail": {"what": "error", "method": "GET", "path": "/r", "status": 503, "until_undone": true}}), slow(json!({}))], vec![(get("/r"), "503"), (get("/r"), "503"), (get("/v1/me"), "200")], 0),
+        ("slow after a read that fails once", vec![json!({"fail": {"what": "error", "method": "GET", "path": "/r", "status": 503}}), slow(json!({}))], vec![(get("/r"), "503"), (get("/r"), "200")], 0),
+        ("a slow read after an ended login", vec![json!({"fail": {"what": "login"}}), slow(json!({"method": "GET", "path": "/r"}))], vec![(get("/r"), "401"), (get("/r"), "401")], 0),
+        ("a rule by hand after a read that fails", vec![json!({"fail": {"what": "error", "method": "GET", "path": "/r", "status": 503, "until_undone": true}}), by_hand(json!({"match": {"path": "/r", "method": "GET"}, "pass": true}))], vec![(get("/r"), "503"), (get("/r"), "503")], 0),
         ("two payments", vec![payment(), payment()], vec![(post(PAY), "402"), (post(PAY), "402")], 0),
         ("an error once on top", vec![payment(), json!({"fail": {"what": "error", "path": PAY, "method": "POST", "status": 503, "times": 1, "then_real": true}})], vec![(post(PAY), "503"), (post(PAY), "402")], 0),
         ("spellings", vec![payment()], vec![(post("/v1/payments?a=1"), "402"), (post(PAY).replace("localhost", "LOCALHOST"), "402")], 0),
@@ -1178,8 +1182,8 @@ async fn a_rule_by_hand_says_when_it_goes_behind_or_ahead_of_a_fail() {
     let h = harness(&format!("{TARGET}allow_writes: [{{ method: POST, path: \"/v1/**\" }}]\n"), false).await;
     h.control.ok("POST", "/v1/sessions/default/fail", Some(r#"{"what":"payment","path":"/v1/payments","id":"pay"}"#)).await.unwrap();
     for (query, rule, says, order) in [
-        ("", r#"{"match":{"path":"/v1/**"},"pass":true}"#, "armed behind a fault that holds until it is undone: pay still answers POST /v1/payments itself.", "pay r1"),
-        ("?position=first", r#"{"match":{"path":"/v1/**"},"pass":true}"#, "armed first, as asked, so a write goes on", "r2 pay r1"),
+        ("", r#"{"match":{"path":"/v1/**"},"pass":true}"#, "armed behind a fault that is still on: pay still answers POST /v1/payments itself.", "pay r1"),
+        ("?position=first", r#"{"match":{"path":"/v1/**"},"pass":true}"#, "armed first, as asked, so a request gets past a fault", "r2 pay r1"),
         ("?position=last", r#"{"match":{"path":"/v1/**"},"pass":true}"#, "", "r2 pay r1 r3"),
         ("", r#"{"match":{"path":"/v1/me"},"pass":true}"#, "", "r4 r2 pay r1 r3"),
         ("", r#"{"match":{"path":"/v1/**"},"respond":{"status":500}}"#, "", "r5 r4 r2 pay r1 r3"),
@@ -1192,6 +1196,29 @@ async fn a_rule_by_hand_says_when_it_goes_behind_or_ahead_of_a_fail() {
         assert_eq!(ids.join(" "), order, "{query} {rule}");
         assert!(if says.is_empty() { !warnings.contains("armed ") } else { warnings.contains(says) }, "{query} {rule}: {warnings}");
     }
+    let (status, v) = h.control.call("POST", "/v1/sessions/default/rules?position=lst", Some(r#"{"match":{"path":"/v1/**"},"pass":true}"#)).await.unwrap();
+    assert!(status == 400 && v["detail"].as_str().unwrap().contains("first or last"), "{status} {v}");
+
+    // An emptied list goes on to the API, and still stays ahead of a delay, which names it. A newer delay goes ahead of an older one.
+    let h = harness(TARGET, false).await;
+    let mut notes = Vec::new();
+    for ask in [r#"{"what":"slow","seconds":1}"#, r#"{"what":"empty-list","path":"/r","list":"rows"}"#, r#"{"what":"slow","seconds":2}"#] {
+        notes.push(h.control.ok("POST", "/v1/sessions/default/fail", Some(ask)).await.unwrap()["note"].to_string());
+    }
+    let v = h.control.ok("GET", "/v1/sessions/default/summary", None).await.unwrap();
+    let ids: Vec<&str> = v["rules"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["fail-2", "fail-3", "fail-1"]);
+    assert!(notes[2].contains("fail-2 still comes first for GET /r."), "{}", notes[2]);
+
+    // A change made from a failed payment answers the next one itself.
+    let h = harness(&format!("{TARGET}allow_writes: [{{ method: POST, path: \"/v1/**\" }}]\n"), false).await;
+    h.control.ok("POST", "/v1/sessions/default/fail", Some(r#"{"what":"payment","path":"/v1/payments"}"#)).await.unwrap();
+    let pay = "POST /v1/payments HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+    assert!(https(&h, &h.proxy_ca, pay).await.unwrap().starts_with("HTTP/1.1 402"));
+    h.control.ok("POST", "/v1/sessions/default/flows/1/change", Some(r#"{"status":500}"#)).await.unwrap();
+    assert!(https(&h, &h.proxy_ca, pay).await.unwrap().starts_with("HTTP/1.1 500"));
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0);
+
     // Only a `fail` has said that it holds: a rule by hand goes ahead of another, as ever.
     let h = harness(&format!("{TARGET}allow_writes: [{{ method: POST, path: \"/v1/**\" }}]\n"), false).await;
     for rule in [r#"{"id":"mine","match":{"path":"/v1/payments"},"respond":{"status":500}}"#, r#"{"id":"next","match":{"path":"/v1/**"},"pass":true}"#] {

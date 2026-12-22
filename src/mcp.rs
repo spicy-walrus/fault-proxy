@@ -140,7 +140,7 @@ pub struct Document {
 pub struct ArmRule {
     /// One rule: `{"id"?, "match": {...}, "respond"|"forward"|"fail"|"throttle"|"block"|"pass": ..., "limits"?: {...}}`.
     pub rule: Value,
-    /// Default: ahead of everything, but behind a `fail` that keeps a write from the API. `first`: ahead of that too. `last`: a fallback.
+    /// Default: ahead of everything, but behind a `fail` if it lets the request go on. `first`: ahead of that too. `last`: a fallback.
     pub position: Option<Position>,
 }
 

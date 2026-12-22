@@ -622,12 +622,13 @@ async fn route(req: Request, c: &Control) -> Response {
             let position = query_param(&query, "position");
             let mut g = sessions!();
             let engine = &mut session!(g, name).engine;
-            // Unasked, a rule that would let a write go on doesn't go ahead of a `fail` that said it holds.
-            let behind = if crate::engine::lets_go_on(&rule.action) && engine.write_may_pass(&rule.matcher) { engine.behind_answers(&rule.matcher, true, now) } else { 0 };
+            // Unasked, a rule that would let a request go on doesn't go ahead of a `fail` that said what will happen to it.
+            let behind = if crate::engine::lets_go_on(&rule.action) { engine.behind_answers(&rule.matcher, false, now) } else { 0 };
             let place = match position.as_deref() {
                 Some("last") => usize::MAX,
-                Some(_) => 0,
+                Some("first") => 0,
                 None => behind,
+                Some(_) => return problem(StatusCode::BAD_REQUEST, "position is first or last"),
             };
             let ahead = if position.as_deref() == Some("last") { Vec::new() } else { engine.ahead(&rule.matcher, behind, now).0 };
             match engine.arm_at(rule.clone(), place, false, now) {
@@ -636,9 +637,9 @@ async fn route(req: Request, c: &Control) -> Response {
                     let mut warnings = engine.rule_warnings(&[Rule { id: Some(id.clone()), ..rule }]);
                     if !ahead.is_empty() {
                         warnings.push(if place == 0 {
-                            format!("armed first, as asked, so a write goes on that a fault would have kept from the API: {}", ahead.join(" ").replace(" still ", " otherwise "))
+                            format!("armed first, as asked, so a request gets past a fault: {}", ahead.join(" ").replace(" still ", " otherwise "))
                         } else {
-                            format!("armed behind a fault that holds until it is undone: {}", ahead.join(" "))
+                            format!("armed behind a fault that is still on: {}", ahead.join(" "))
                         });
                     }
                     let arm = engine.arm_of(&id);

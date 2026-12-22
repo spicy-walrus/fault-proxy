@@ -154,7 +154,7 @@ saved to. Skipped files stay on disk outside these limits. Nothing can be pinned
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/v1/sessions/{id}/rules` | Arm one rule (body = a rule from [01](01-rules.md)); `?position=first\|last` (absent: first, but behind a [`fail`](#one-fault-from-a-few-words) that keeps such a write from the API) → `{id, arm, warnings}` (`arm`: this arming's token, for `DELETE ...?arm=`; `warnings`: why it will never be served in this session, when it won't: its host is no target, or it needs the backend for a write that `allow_writes` doesn't cover) |
+| POST | `/v1/sessions/{id}/rules` | Arm one rule (body = a rule from [01](01-rules.md)); `?position=first\|last` (absent: first, but behind a [`fail`](#one-fault-from-a-few-words) for such a request, if it would let that go on) → `{id, arm, warnings}` (`arm`: this arming's token, for `DELETE ...?arm=`; `warnings`: why it will never be served in this session, when it won't: its host is no target, or it needs the backend for a write that `allow_writes` doesn't cover) |
 | GET | `/v1/sessions/{id}/rules` | List with hit counts, remaining limits and [the rule itself](#reading-a-rule-back) |
 | DELETE | `/v1/sessions/{id}/rules/{rule}` | Disarm one. `?arm=N` (the token arming returned): only that arming, so a rule someone re-armed since under the same id is left alone (404) |
 | DELETE | `/v1/sessions/{id}/rules` | Disarm all |
@@ -337,8 +337,8 @@ the app all use it, so they do and say the same. Health lists it as `fail`.
 - **`list`** is a name such as `bills`, or a JSON pointer, `""` when the answer itself is the list. It is checked against the newest kept answer to that path, if there is one.
 - **A write that fails stays failed until it is undone.** An app, a browser or a person tries again, and that would be real. For a write that `allow_writes` lets through,
   `times` is refused unless `then_real: true` says that this is meant.
-- **What it says holds.** A `slow` goes behind any rule that answers such a write itself, from `fail` or armed by hand, and `note` names it: "fail-1 still answers POST /v1/payments itself." A rule
-  armed by hand later goes behind it too if it would let the write go on, with a warning; `?position=first` puts it ahead, with another.
+- **What it says holds.** A `slow` goes behind any other fault that `fail` made, and behind a rule armed by hand that answers such a write itself. `note` names it: "fail-1 still answers POST /v1/payments itself." A rule
+  armed by hand later goes behind a `fail` too if it would let the request go on, with a warning; `?position=first` puts it ahead, with another.
 - **`guess: true`** fills in a missing payment path or list from the newest requests, and says so in `guessed`. It only works with `arm: false`: look at it, then arm it with every value named.
   Without `guess`, a missing value is a 422 that names what it could be.
 - **422 too** for what can't work, with the way out: a session without targets, a host that is none, a delay for a write the session blocks.

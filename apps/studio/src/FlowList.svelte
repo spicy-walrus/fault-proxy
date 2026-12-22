@@ -32,11 +32,12 @@
   const active = $derived(selected && shown.some(f => f.id === selected.id) ? `flow-${selected.id}` : undefined);
 
   // One pop for the newest row, and at most two a second, so a busy session doesn't flicker.
+  // None in a hidden window: it draws no frames, so the animation never ends and WebKit keeps every one.
   let popped = 0;
   let poppedAt = 0;
   const pop = $derived.by(() => {
     const newest = rows.at(-1)?.id ?? 0;
-    if (newest !== popped && Date.now() - poppedAt > 500) [popped, poppedAt] = [newest, Date.now()];
+    if (!document.hidden && newest !== popped && Date.now() - poppedAt > 500) [popped, poppedAt] = [newest, Date.now()];
     return popped;
   });
 

@@ -16,7 +16,7 @@
 
 ## Non-goals
 
-- A traffic-viewing GUI, for now ([a design exists](../design/desktop-app.md), not built). fault-proxy may forward to a viewer
+- A traffic-viewing GUI, for now ([designed](../design/desktop-app.md); only a window that shows the daemon's health is built). fault-proxy may forward to a viewer
   such as Proxyman (see Modes).
 - Defeating certificate pinning, or making release builds trust user CAs.
 - Its own macOS Network Extension, for now (needs a paid Apple Developer ID; see

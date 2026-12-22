@@ -1,13 +1,26 @@
 # The desktop app: design
 
-**Status:** design only, 22 Dec 2026. No part of the app is built, and building it has not been asked for yet. This page records
-what is decided and why, and [what is still open](#still-open). Some of it needs daemon work that [doesn't exist yet](#what-the-daemon-must-offer-first).
+**Status:** 22 Dec 2026. The first step is built: [one window that says which daemon it found](#the-first-window). Everything else here is
+design only. This page records what is decided and why, and [what is still open](#still-open). Some of it needs daemon work that [doesn't exist yet](#what-the-daemon-must-offer-first).
 
-- [Purpose](#purpose) · [Who it is for](#who-it-is-for) · [Places](#places)
+- [The first window](#the-first-window) · [Purpose](#purpose) · [Who it is for](#who-it-is-for) · [Places](#places)
 - [Main flows](#main-flows)
 - [What the app may and may not do](#what-the-app-may-and-may-not-do) · [Privacy](#privacy)
 - [Outcomes](#outcomes) · [The mark, and when it moves](#the-mark-and-when-it-moves) · [Colour tokens](#colour-tokens)
 - [Decisions](#decisions) · [What the daemon must offer first](#what-the-daemon-must-offer-first) · [Still open](#still-open)
+
+## The first window
+
+It reads `/v1/health` and shows one of four states: connected (version, addresses, sessions), no daemon running, an answer it can't
+use (a refused secret, or another program on that port), or a daemon too old to stream flows. It looks again when you come back to it. It starts,
+stops and changes nothing, and never tells you to stop a daemon that something else may be using. To build and open it on a Mac, with Rust, CMake and Node 24:
+
+```sh
+cd apps/studio
+npm ci --ignore-scripts
+npm run app
+open "src-tauri/target/release/bundle/macos/zesty Studio.app"
+```
 
 ## Purpose
 
@@ -160,6 +173,7 @@ as [the API describes](../spec/02-control-api.md#following-flows), and tells the
 
 **It may:**
 - talk to the daemon through the [control API](../spec/02-control-api.md), with the same rights as the CLI;
+- run the `fault-proxy` command it ships with, for Doctor and for attaching or detaching a device;
 - read the control secret the way the CLI does, and keep it on its Rust side;
 - start the daemon it ships with, and stop that one only;
 - remember its own settings, such as mood and edition.
@@ -188,7 +202,8 @@ hosts and ask first, run only scripts the user picked, and not offer active scan
 ## Outcomes
 
 Each outcome has a shape that can be named without its colour, and the word is always beside it. **Solid: zesty did it.
-Outline: it didn't.** The shapes and words are the same in every mood and edition.
+Outline: it didn't.** The shapes and words are the same in every mood and edition. Every solid shape also has a thin edge in the mood's
+text colour, so it stands out on any background.
 
 | Shown as | API outcome | Shape | Colour |
 |---|---|---|---|
@@ -312,6 +327,9 @@ Space Grotesk for titles, Inter for reading, and JetBrains Mono for paths, ids a
 | "What would the rules do now?" sends nothing | Sign-in values are never kept, so a request sent again would rarely be the same one, and a write could happen twice |
 | Forwarding to another host never falls back to the real API, and a write needs an `allow_writes` entry naming the new host | A test must not pass against the wrong server, and one rule must not redirect a permission |
 | Editions colour only the brand, never an outcome | The data reads the same in all 48 combinations |
+| The app runs its bundled `fault-proxy` command for Doctor and for attaching a device | Both use other tools, such as adb, and Doctor must work when no daemon is running. One implementation keeps the app and the CLI in agreement |
+| Every solid outcome shape gets an edge in the mood's text colour, and the colours stay as they are | In nine of the twelve moods at least one outcome colour falls short of 3:1 on some surface (the lowest is blocked in Graphite, 1.8:1). Text passes 4.5:1 in all of them. One rule fixes every mood, and a colour keeps its meaning |
+| Five MPL-2.0 crates that Tauri needs are allowed, by name, in the app's own `deny.toml` only | The app doesn't change them, and the daemon keeps its permissive-only rule |
 | A Developer ID signs the app before its first download, not before | Local builds don't need it, and macOS blocks unsigned downloads |
 
 ## What the daemon must offer first
@@ -325,7 +343,7 @@ The app can't do these through the control API on `main` today. Each is daemon w
 | The served state for sessions that aren't on screen | An event or counter that isn't tied to one session's stream |
 | Pending rows | A flow is recorded once it is answered or fails, so a request being held isn't visible |
 | Clock times, and marks in the list | A flow's `at_ms` counts from when its session's log began, which the API doesn't give. A mark counts from another start |
-| Devices and Doctor | Both exist only as CLI commands |
+| Devices | A list of devices, and what recent traffic proves about each |
 | Explaining a flow | `rules explain` reads a file. It doesn't know the armed rules |
 | Runs | Saving and listing runs (in review) |
 | Pausing the next match | Everything |
@@ -335,22 +353,17 @@ The app can't do these through the control API on `main` today. Each is daemon w
 
 1. **Shapes for the other outcomes:** `throttled-incomplete`, `rewrite-skipped`, `rewrite-failed` and `refused` have none yet. Until
    they do, show the API's word with no shape, never the nearest shape.
-2. **Contrast.** Text passes 4.5:1 in every mood. The outcome colours don't all reach the 3:1 that shapes should have: nine of the twelve
-   moods have at least one that falls short on some surface, the lowest being blocked in Graphite at 1.8:1. The word beside each shape
-   carries the meaning meanwhile. Either adjust the colours for each mood or draw the shape's edge in the text colour.
-3. **Telling colours apart.** Forwarded and slowed look close to someone with tritanopia. Shape and word cover it. The charts in Overview
+2. **Telling colours apart.** Forwarded and slowed look close to someone with tritanopia. Shape and word cover it. The charts in Overview
    need more than colour too.
-4. **Real against served** needs a real response to compare with. It exists only if the session captures bodies, and only for JSON up to 256 KB.
+3. **Real against served** needs a real response to compare with. It exists only if the session captures bodies, and only for JSON up to 256 KB.
    What the tab shows otherwise is not decided.
-5. **Retry timeline in Runs.** A saved run has no marks, so it can show the order of requests but not when the tester acted.
-6. **Rules files.** Whether the app may write a rules file in the user's project, and how it keeps one in step with the armed rules.
-7. **After a crash of the app,** the daemon it started may still be running. The app would then attach to it as one it doesn't own, and
+4. **Retry timeline in Runs.** A saved run has no marks, so it can show the order of requests but not when the tester acted.
+5. **Rules files.** Whether the app may write a rules file in the user's project, and how it keeps one in step with the armed rules.
+6. **After a crash of the app,** the daemon it started may still be running. The app would then attach to it as one it doesn't own, and
    nothing would stop it.
-8. **Quitting with a device attached.** The device would keep pointing at a stopped proxy. Undoing it first is the likely answer, but the
+7. **Quitting with a device attached.** The device would keep pointing at a stopped proxy. Undoing it first is the likely answer, but the
    daemon doesn't report attached devices yet.
-9. **A daemon on another control port** isn't found. The CLI has `FAULT_PROXY_CONTROL`, which an app opened from the Dock doesn't see.
-10. **Read-only mode:** what exactly still works with an older daemon.
-11. **Updates.** Checking for one means contacting a server, an exception to talking only to the daemon. Whether it is on by default is not decided.
-12. **Doctor and attaching a device.** Both use other tools, such as adb, and Doctor must work when no daemon is running. Whether the app may
-    run the bundled `fault-proxy` command for them, a second exception to talking only to the control API, is not decided.
-13. **Following the system's light and dark setting,** and which two moods that would use.
+8. **A daemon on another control port** isn't found. The CLI has `FAULT_PROXY_CONTROL`, which an app opened from the Dock doesn't see.
+9. **Read-only mode:** what exactly still works with an older daemon.
+10. **Updates.** Checking for one means contacting a server, an exception to talking only to the daemon. Whether it is on by default is not decided.
+11. **Following the system's light and dark setting,** and which two moods that would use.

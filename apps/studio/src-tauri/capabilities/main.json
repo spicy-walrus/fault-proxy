@@ -1,0 +1,6 @@
+{
+  "identifier": "main",
+  "description": "The window may ask which daemon was found, and nothing else",
+  "windows": ["main"],
+  "permissions": ["allow-daemon"]
+}

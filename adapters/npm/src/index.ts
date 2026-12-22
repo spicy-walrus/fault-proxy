@@ -168,7 +168,7 @@ export class Session {
   /** This session's own proxy port, when it has one. */
   readonly port: number | undefined;
   readonly runId?: string;
-  /** About the document it was created with, such as a number that is sent without its last zeros. */
+  /** What the daemon said about its document and the rules armed one by one, such as one that will never be served, and why. */
   readonly warnings: string[];
   readonly #fp: FaultProxy;
   /**
@@ -198,8 +198,9 @@ export class Session {
   /** Arm one rule (first by default); returns its id, to disarm. */
   async arm(rule: Rule, position?: "first" | "last"): Promise<string> {
     const q = position ? `?position=${position}` : "";
-    const r = await this.#fp.call<{ id: string; arm?: number }>("POST", this.#path(`/rules${q}`), rule, "arm");
+    const r = await this.#fp.call<{ id: string; arm?: number; warnings?: string[] }>("POST", this.#path(`/rules${q}`), rule, "arm");
     this.#owned.set(r.id, r.arm);
+    this.warnings.push(...(r.warnings ?? []));
     return r.id;
   }
 
@@ -410,7 +411,9 @@ export const faultProxyFixtures = {
       if (failed) throw failure;
       return;
     }
-    const session = await fp.createSession(`test-${testInfo.testId}`.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 60), { port: 0 });
+    // The end is by chance: the same test may run twice at once, or again while a killed run's session is still there.
+    const name = `test-${testInfo.testId}`.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 60);
+    const session = await fp.createSession(`${name}-${crypto.randomUUID().slice(0, 8)}`, { port: 0 });
     // The test's own failure comes first: a failed end (daemon gone, say) never replaces it. (A flag, not the
     // value: a test may reject with undefined.)
     let failed = false;

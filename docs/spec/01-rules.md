@@ -24,6 +24,9 @@ as `12.5` with a warning from `lint` and when it is armed, in case it is text, s
 or an answer pasted into it with its quoted keys. **One exception:** beside or below a key in double quotes, a number such as
 `1.10` or `1e3` is still changed, without a word. Quote such a number too.
 
+**In a mock file** (`body_file`), `serve --rules` sends every number as written. `arm` and `session new` send the file's JSON along, where `12.50` becomes
+`12.5` and an id of more than 19 digits may become another one: they warn, and so does `lint`.
+
 **List the hosts in `targets`.** In a session without any, a host counts as a target only while a rule that names it is armed: before and after that its
 requests go by unread, past the write block too. A rule that will never see a request is armed all the same, with a warning in the reply.
 

@@ -141,7 +141,8 @@ pub fn add_peer(config: &Path, name: &str) -> Result<PeerFile> {
 
 pub fn remove_peer(config: &Path, name: &str) -> Result<bool> {
     let path = peer_file(config, name);
-    if path.exists() {
+    // By the names in the folder: on a Mac's usual file system, `phone` finds the file of `Phone` too.
+    if std::fs::read_dir(wg_dir(config).join("peers")).is_ok_and(|all| all.flatten().any(|e| Some(e.file_name().as_os_str()) == path.file_name())) {
         let _held = crate::private::hold(&wg_dir(config).join("peers")); // or a phone added meanwhile is not in that note
         let last = list_peers(config).map(|peers| last_address(config, &peers));
         std::fs::remove_file(path)?;

@@ -15,6 +15,31 @@ pub fn warnings(text: &str) -> Vec<String> {
     changed(text).into_iter().filter(|(_, only_zeros)| *only_zeros).map(|(why, _)| why).collect()
 }
 
+/// What to say of a JSON file whose numbers change when it is read and written again: `12.50` loses its zero, and a very long
+/// id becomes another one.
+pub fn json_numbers(json: &str) -> Option<String> {
+    let mut changed = Vec::new();
+    for (i, line) in json.lines().enumerate() {
+        // Every other piece is a string: valid JSON has its line breaks outside them.
+        for outside in line.replace("\\\\", "").replace("\\\"", "").split('"').step_by(2) {
+            for written in outside.split(|c: char| !(c.is_ascii_alphanumeric() || "+-.".contains(c))) {
+                if let Ok(n) = serde_json::from_str::<serde_json::Number>(written)
+                    && n.to_string() != written
+                {
+                    changed.push(format!("line {}: {written} is sent as {n}", i + 1));
+                }
+            }
+        }
+    }
+    let more = match changed.len() {
+        0 => return None,
+        1 => String::new(),
+        2 => ", and 1 more number in it changes too".into(),
+        n => format!(", and {} more numbers in it change too", n - 1),
+    };
+    Some(format!("{}{more}: only `serve --rules` sends them as written", changed[0]))
+}
+
 /// Only `true` and `false` are booleans, and `0123` is text.
 fn typed<T: DeserializeOwned>(text: &str) -> Result<T, serde_saphyr::Error> {
     serde_saphyr::from_str_with_options(text, serde_saphyr::options! { strict_booleans: true, leading_zero_numbers_as_strings: true })

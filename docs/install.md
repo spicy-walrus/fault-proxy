@@ -12,7 +12,7 @@ the one that runs.
 ## By hand
 
 ```sh
-v=v0.4.0; n=fault-proxy-$v-aarch64-apple-darwin    # on Linux: n=fault-proxy-$v-x86_64-unknown-linux-gnu
+v=v0.4.1; n=fault-proxy-$v-aarch64-apple-darwin    # on Linux: n=fault-proxy-$v-x86_64-unknown-linux-gnu
 u=https://github.com/spicy-walrus/zesty-fault-proxy/releases/download/$v/$n.tar.gz
 curl -fsSLO $u -O $u.sha256
 shasum -a 256 -c $n.tar.gz.sha256 && tar -xzf $n.tar.gz
@@ -31,4 +31,4 @@ cargo install --locked --path .
 
 ## From 0.3.0
 
-[Five steps](releases/0.4.0.md), and what changed.
+[Five steps](releases/0.4.0.md), with `v=v0.4.1` in the second, and what changed.

@@ -98,6 +98,13 @@ async fn upstream(scope: &rama::graceful::Scope, connections: Arc<AtomicUsize>, 
                             lost.notify_one();
                             return std::future::pending().await;
                         }
+                        if req.uri().request_target().starts_with("/ws") {
+                            let mut resp = Response::new(Body::empty());
+                            *resp.status_mut() = rama::http::StatusCode::SWITCHING_PROTOCOLS;
+                            resp.headers_mut().insert("connection", "Upgrade".parse().unwrap());
+                            resp.headers_mut().insert("upgrade", "websocket".parse().unwrap());
+                            return Ok::<_, Infallible>(resp);
+                        }
                         if req.uri().request_target() == "/huge" {
                             // About 9 MB of JSON: over the 8 MB a body rewrite reads.
                             let chunks = std::iter::once(rama::bytes::Bytes::from_static(b"{\"blob\": \""))
@@ -497,6 +504,25 @@ async fn an_upstream_proxy_that_comes_back_is_used_at_once() {
     connect_proxy_on(gone).await;
     let resp = https(&h, &h.proxy_ca, &get("/b")).await.unwrap();
     assert!(resp.contains(r#""path":"/b""#), "the next request, not one in a minute: {resp}");
+}
+
+#[tokio::test]
+async fn a_websocket_says_why_it_closes() {
+    let h = harness("version: 1\ntargets: [localhost]\nrules:\n  - match: { query: { ruled: '1' } }\n    forward: {}\n", true).await;
+    let (h1, ..) = upstream(&h._scope, Arc::default(), false).await;
+    // Over HTTP/2 the server can't answer an upgrade at all.
+    for (path, port, status) in [("/ws", h1, 101), ("/ws?ruled=1", h1, 101), ("/ws", h.upstream_port, 502)] {
+        let ask = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+        let mut tls = tls_via(h.proxy, port, &h.proxy_ca).await.unwrap();
+        tls.write_all(ask.as_bytes()).await.unwrap();
+        let mut head = [0; 12];
+        tls.read_exact(&mut head).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&head), format!("HTTP/1.1 {status}"));
+        let flow = h.control.ok("GET", "/v1/sessions/default/flows?limit=1", None).await.unwrap()["flows"][0].clone();
+        assert!(flow["status"] == status && flow["reason"].as_str().is_some_and(|r| r.contains("WebSocket")), "{flow}");
+    }
+    https(&h, &h.proxy_ca, &get("/plain")).await.unwrap();
+    assert!(h.control.ok("GET", "/v1/sessions/default/flows?limit=1", None).await.unwrap()["flows"][0]["reason"].is_null());
 }
 
 #[tokio::test]

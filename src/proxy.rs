@@ -447,7 +447,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         to: to.as_ref().map(ToString::to_string),
         delayed: false,
         write_refused: false,
-        reason: None,
+        reason: (status == Some(101) || upgrade && outcome == "upstream-error").then(|| "a WebSocket or another upgrade: fault-proxy doesn't carry its messages yet, so the app and the server get none".into()),
         reached: None,
     };
     let progress = Arc::new(Progress::default());
@@ -638,7 +638,8 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 let reason = reason.or_else(|| refused.then(|| REFUSED_PLAIN.into()));
                 let outcome = if to.is_some() && outcome == "forwarded" { "rerouted" } else { outcome };
                 let delayed = fw.delay_ms > 0 || fw.response_delay_ms > 0;
-                shared.record(session, NewFlow { delayed, reason, ..flow(Some(resp.status().as_u16()), outcome, Some(&rule_id)) }, started);
+                let flow = flow(Some(resp.status().as_u16()), outcome, Some(&rule_id));
+                shared.record(session, NewFlow { delayed, reason: reason.or(flow.reason), ..flow }, started);
                 Ok(resp)
             }
             Action::Fail(f) => {

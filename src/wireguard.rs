@@ -120,9 +120,9 @@ pub fn add_peer(config: &Path, name: &str) -> Result<PeerFile> {
     let dir = wg_dir(config).join("peers");
     let _held = crate::private::hold(&dir)?; // or two added at once get one address
     let peers = list_peers(config)?;
-    // Without capitals: on a Mac, `iPhone` and `iphone` are one file.
-    if let Some(p) = peers.iter().find(|p| p.name.eq_ignore_ascii_case(name)) {
-        bail!("a peer named {} already exists", p.name);
+    // On a Mac's usual file system, `phone` is the file of `Phone`.
+    if let Some(there) = peers.iter().find(|p| p.name.eq_ignore_ascii_case(name)) {
+        bail!("a peer named {} already exists{}", there.name, if there.name == name { "" } else { ": use a name that differs in more than capitals" });
     }
     let last = last_address(config, &peers);
     let host = (last.saturating_add(1).max(2)..=254).chain(2..=last.min(254)).find(|h| !peers.iter().any(|p| p.address.octets()[3] == *h)).context("no free tunnel addresses")?;

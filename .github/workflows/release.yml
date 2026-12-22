@@ -1,7 +1,8 @@
 name: Release
 # Push a tag like v0.2.0: builds fault-proxy for macOS (Apple silicon) and Linux (x86_64) and attaches the archives
-# and their SHA-256 sums to a GitHub release, then a Docker image for both kinds of Linux to ghcr.io. Only GitHub's own actions. Each
-# job's token can do one thing: the release job writes releases, the image jobs write packages, the build only reads.
+# and their SHA-256 sums to a GitHub release, then a Docker image for both kinds of Linux to ghcr.io, and puts the npm client in
+# npm's waiting area. Only GitHub's own actions. Each job's token can do one thing: the release job writes releases, the image jobs
+# write packages, the npm job proves to npm which workflow it is, the build only reads.
 # Before the tag, when the version in Cargo.toml goes up: run `cargo update fault-proxy` in apps/studio/src-tauri too, or the
 # app's check refuses its old Cargo.lock.
 on:
@@ -92,3 +93,17 @@ jobs:
           docker buildx imagetools create -t "$image:$v" -t "$image:latest" "$image:$v-amd64" "$image:$v-arm64"
           docker buildx imagetools inspect "$image:$v"
         env: { GH_TOKEN: "${{ github.token }}" }
+  # The npm client. Nobody can install it until its owner approves it on npmjs.com, or with `npm stage approve ID`. No token is
+  # stored: npm trusts this workflow by name (the package's settings, Trusted publishing). It adds the proof of where it was built.
+  npm:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions: { contents: read, id-token: write }
+    environment: npm # only a tag v* may use it (the repository's settings, Environments), and npm asks for it
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 24.24.0, registry-url: "https://registry.npmjs.org", package-manager-cache: false } # its npm can stage (11.15 or later)
+      - run: npm ci --ignore-scripts && npm run build && npm stage publish ./dist
+        working-directory: adapters/npm

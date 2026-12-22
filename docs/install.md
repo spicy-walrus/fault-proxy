@@ -9,6 +9,10 @@
 Use the whole name with Homebrew, `spicy-walrus/tap/fault-proxy`. If you have a copy of your own, remove it: whichever comes first in your `PATH` is
 the one that runs.
 
+## Updating
+
+End your sessions and stop the daemon first: a restart ends them. Then `brew upgrade fault-proxy`, or download the new version as below.
+
 ## By hand
 
 ```sh

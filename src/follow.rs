@@ -24,20 +24,22 @@ pub struct Event {
 }
 
 /// Pass a session's events on until it ends, the session is gone or nobody listens (`send` says no). A lost
-/// connection is opened again after `retry`, from the last event received.
-pub async fn relay(client: &Client, session: &str, mut send: impl FnMut(Event) -> bool, silence: Duration, retry: Duration) {
+/// connection is opened again after `retry`, from the last event received, and so is a refused one: `client` is asked each
+/// time, as the secret may be another by then.
+pub async fn relay(client: impl Fn() -> Client, session: &str, mut send: impl FnMut(Event) -> bool, silence: Duration, retry: Duration) {
     let path = format!("/v1/sessions/{session}/flows/stream");
     let own = |event: &str| Event { event: event.into(), data: Value::Null };
     let mut last = None;
     loop {
-        match tokio::time::timeout(silence, client.stream(&path, last)).await {
+        match tokio::time::timeout(silence, client().stream(&path, last)).await {
             Ok(Ok((404, _))) => {
                 send(own("missing"));
                 return;
             }
             Ok(Ok((401, _))) => {
-                send(own("refused"));
-                return;
+                if !send(own("refused")) {
+                    return;
+                }
             }
             Ok(Ok((200, mut body))) => {
                 if !send(own("open")) {
@@ -82,7 +84,7 @@ pub async fn print(client: &Client, session: &str, filter: FlowFilter, json: boo
         result = printer.event(&e);
         result.is_ok()
     };
-    relay(client, session, send, SILENCE, RETRY).await;
+    relay(|| client.clone(), session, send, SILENCE, RETRY).await;
     match result {
         Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == ErrorKind::BrokenPipe) => Ok(()),
         other => other,
@@ -189,8 +191,8 @@ mod tests {
             told.push(if e.data.is_null() { e.event } else { format!("{} {}", e.event, e.data) });
             told.len() < wanted
         };
-        tokio::time::timeout(Duration::from_secs(5), relay(&client, "phone", send, Duration::from_millis(300), Duration::from_millis(10))).await.expect("it stops");
-        (told, server.await.unwrap())
+        tokio::time::timeout(Duration::from_secs(5), relay(|| client.clone(), "phone", send, Duration::from_millis(300), Duration::from_millis(10))).await.expect("it stops");
+        (told, tokio::time::timeout(Duration::from_secs(5), server).await.expect("it asks for every reply").unwrap())
     }
 
     #[tokio::test]
@@ -217,9 +219,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_daemon_back_with_another_secret_is_not_asked_for_ever() {
-        let (told, asked) = relayed(vec!["HTTP/1.0 200 OK\r\n\r\nevent: gap\ndata: {}\n\n", "HTTP/1.0 401 Unauthorized\r\n\r\n"], 5).await;
+    async fn whoever_reads_decides_whether_a_refused_secret_is_the_end() {
+        let (told, asked) = relayed(vec!["HTTP/1.0 200 OK\r\n\r\nevent: gap\ndata: {}\n\n", "HTTP/1.0 401 Unauthorized\r\n\r\n"], 4).await;
         assert_eq!((told, asked.len()), (vec!["open".into(), "gap {}".into(), "lost".into(), "refused".into()], 2));
+        let (told, _) = relayed(vec!["HTTP/1.0 401 Unauthorized\r\n\r\n", "HTTP/1.0 404 Not Found\r\n\r\n"], 99).await;
+        assert_eq!(told, ["refused", "lost", "missing"]);
     }
 
     #[tokio::test]

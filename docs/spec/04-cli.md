@@ -46,7 +46,8 @@ program's arguments, given only when it undoes a change fault-proxy made: run it
 *effective* proxy — global or Wi-Fi — must be empty or a live fault-proxy port on this machine; the fix names which
 setting to change), 11, and WireGuard peer configs still pointing at this machine's current address (DHCP drift).
 10 (an attached device whose port nothing listens on any more, and a Simulator route) is built too: the fix detaches only that one, since others may be in
-use. So is 9 (a peer the running daemon doesn't serve, or that hasn't connected since it started), and a warning when a device's newest TLS handshake
+use. For a USB phone it also checks that `adb reverse` still carries
+the port. So is 9 (a peer the running daemon doesn't serve, or that hasn't connected since it started), and a warning when a device's newest TLS handshake
 failed. **Deferred:** 5, 6, 8, 12.
 
 `device attach SERIAL [--session S] [--ca]` sets an Android device's global proxy to a session's port (emulators via

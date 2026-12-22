@@ -56,13 +56,17 @@ here is a way in, not a piece of hardware.
 | `session` | Where its next connection goes. Absent: nothing receives it, because its port is closed or the daemon doesn't serve the peer (added since it started, or no `--wireguard`) |
 | `shared` | Another device uses the same port. What was seen there could be either's, so neither shows it: give each a session with a port of its own |
 | `ca_placed` | `device attach --ca` put the CA in the emulator's user store |
+| `attached_earlier` | It was attached before the session on its port began, or before the daemon started for the main port: perhaps left by an earlier run |
 | `open_connections`, `connected_ms_ago` | Connections open now, and when the newest was opened. This shows the route works, not that the app under test uses it |
 | `handshake_ms_ago` | The last WireGuard handshake |
 | `decrypted` | The newest request read inside TLS, `{host, ms_ago}`: the app that sent it accepted the certificate |
-| `handshake_failed` | The newest TLS handshake the client began and didn't finish, `{host, ms_ago, alert?}`. With an `alert` such as `UnknownCA`, the app refused the certificate: it doesn't trust the CA, or pins its own. Without one the reason is unknown: some apps refuse that way, and any app that cancels a request looks the same |
+| `handshake_failed` | The newest TLS handshake the client began and didn't finish, `{host, ms_ago, alert?}`. The `alert` is what the app answered. `UnknownCA`, `BadCertificate`, `CertificateUnknown`, `CertificateExpired`, `CertificateRevoked`, `UnsupportedCertificate` and `AccessDenied` mean it refused the certificate: it doesn't trust the CA, or pins its own. Any other alert means something else went wrong. Without one the reason is unknown: some apps refuse that way, and an app that cancels a request, or offers no TLS version or cipher the daemon has, looks the same |
+
+For an attached device and the Simulator, only connections opened after it was attached count, however recently an older one was used.
 
 Nothing here says "this device trusts the CA": on Android each app decides that. What was seen is held in memory for the
-newest 256 ways in and forgotten when the daemon stops. A field with nothing to show is absent. A journal or peer file that can't be
+newest 256 ways in and forgotten when the daemon stops. With more than 256 in use at once, a device that is connected can show nothing until it
+opens a new connection. A field with nothing to show is absent. A journal or peer file that can't be
 read is a 500 with the reason, never an empty list. The list holds serials, peer names and addresses; flows, HAR files, saved runs and the daemon's log don't.
 
 ## Sessions

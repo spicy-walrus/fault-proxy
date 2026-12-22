@@ -2,7 +2,7 @@
 //! in: a WireGuard peer, a device `attach` changed, the Simulator's route, or an address or port traffic came by.
 //! What was seen is kept in memory only, and never guessed: no fact here says that a device trusts the CA.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
@@ -48,9 +48,11 @@ pub struct Decrypted {
 pub struct HandshakeFailed {
     pub host: String,
     pub ms_ago: u64,
-    /// The TLS alert the client answered with, e.g. `UnknownCA`: the app doesn't trust the CA, or pins its own
-    /// certificate. Absent: it ended without one, which some apps do when they refuse a certificate, and any app does
-    /// when it cancels a request.
+    /// The TLS alert the client answered with. `UnknownCA`, `BadCertificate`, `CertificateUnknown`, `CertificateExpired`,
+    /// `CertificateRevoked`, `UnsupportedCertificate` and `AccessDenied` mean the app refused the certificate: it
+    /// doesn't trust the CA, or pins its own. Any other means something else went wrong. Absent: the app gave no
+    /// reason. Some refuse a certificate that way, any app that cancels a request looks the same, and so does one that
+    /// offers no TLS version or cipher we have.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alert: Option<String>,
 }
@@ -71,6 +73,10 @@ pub struct Device {
     pub shared: bool,
     /// `device attach --ca` put the CA in the emulator's user store. An app may still not trust it.
     pub ca_placed: bool,
+    /// It was attached before the session on its port began (or before the daemon started, for the main port), so
+    /// perhaps by an earlier run that never detached it.
+    #[serde(default)]
+    pub attached_earlier: bool,
     pub open_connections: usize,
     /// The last WireGuard handshake, if any since the daemon started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,13 +125,32 @@ impl Way {
     }
 }
 
+/// Something seen on a connection.
+#[derive(Debug, Clone)]
+struct Fact {
+    /// When its connection was opened: a device attached later than that didn't open it.
+    opened: Instant,
+    at: Instant,
+    host: String,
+    alert: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 struct Facts {
+    /// When each open connection was opened.
+    open: Vec<Instant>,
     connected: Instant,
     /// The last time a connection was opened or closed.
     last: Instant,
-    decrypted: Option<(String, Instant)>,
-    failed: Option<(String, Option<String>, Instant)>,
+    decrypted: Vec<Fact>,
+    failed: Vec<Fact>,
+}
+
+/// Adds the newest fact, and drops those it replaces for every reader: the ones on a connection no younger. One on a younger
+/// connection stays, for a device attached between the two.
+fn note(facts: &mut Vec<Fact>, new: Fact) {
+    facts.retain(|f| f.opened > new.opened);
+    facts.push(new);
 }
 
 impl Facts {
@@ -136,26 +161,32 @@ impl Facts {
 }
 
 /// One open connection, telling its row what happens on it.
-pub struct Visit(Arc<Mutex<Facts>>);
+pub struct Visit {
+    row: Arc<Mutex<Facts>>,
+    opened: Instant,
+}
 
 impl Visit {
     pub fn decrypted(&self, host: &str) {
-        if let Ok(mut f) = self.0.lock() {
-            f.decrypted = Some((host.into(), Instant::now()));
+        if let Ok(mut f) = self.row.lock() {
+            note(&mut f.decrypted, Fact { opened: self.opened, at: Instant::now(), host: host.into(), alert: None });
         }
     }
 
     pub fn handshake_failed(&self, host: &str, error: &(dyn Error + 'static)) {
-        if let Ok(mut f) = self.0.lock() {
-            f.failed = Some((host.into(), alert(error), Instant::now()));
+        if let Ok(mut f) = self.row.lock() {
+            note(&mut f.failed, Fact { opened: self.opened, at: Instant::now(), host: host.into(), alert: alert(error) });
         }
     }
 }
 
 impl Drop for Visit {
     fn drop(&mut self) {
-        if let Ok(mut f) = self.0.lock() {
+        if let Ok(mut f) = self.row.lock() {
             f.last = Instant::now();
+            if let Some(i) = f.open.iter().position(|t| *t == self.opened) {
+                f.open.swap_remove(i);
+            }
         }
     }
 }
@@ -192,25 +223,23 @@ pub struct Seen {
     pub wireguard: OnceLock<Arc<WgCore>>,
 }
 
-/// A row as it is now: its facts, and how many connections are open.
-type Row = (Facts, usize);
-
 impl Seen {
     /// A connection has opened. It counts as open until the result is dropped.
     pub fn visit(&self, client: &Client) -> Visit {
         let now = Instant::now();
-        let fresh = || Arc::new(Mutex::new(Facts { connected: now, last: now, decrypted: None, failed: None }));
-        let (Some(way), Ok(mut rows)) = (Way::of(client), self.rows.lock()) else { return Visit(fresh()) };
+        let fresh = || Arc::new(Mutex::new(Facts { open: vec![], connected: now, last: now, decrypted: vec![], failed: vec![] }));
+        let (Some(way), Ok(mut rows)) = (Way::of(client), self.rows.lock()) else { return Visit { row: fresh(), opened: now } };
         if !rows.contains_key(&way) && rows.len() >= KEEP {
             // The one quiet for longest, an open one only when all are.
-            let oldest = rows.iter().min_by_key(|(_, r)| (Arc::strong_count(r) > 1, r.lock().map_or(now, |f| f.last))).map(|(w, _)| w.clone());
+            let oldest = rows.iter().min_by_key(|(_, r)| r.lock().map_or((true, now), |f| (!f.open.is_empty(), f.last))).map(|(w, _)| w.clone());
             oldest.and_then(|w| rows.remove(&w));
         }
         let row = rows.entry(way).or_insert_with(fresh).clone();
         if let Ok(mut f) = row.lock() {
             (f.connected, f.last) = (now, now);
+            f.open.push(now);
         }
-        Visit(row)
+        Visit { row, opened: now }
     }
 
     /// A port has a new owner: what came by it before was somebody else's.
@@ -220,25 +249,28 @@ impl Seen {
         }
     }
 
-    fn rows(&self) -> BTreeMap<Way, Row> {
+    fn rows(&self) -> BTreeMap<Way, Facts> {
         let rows = self.rows.lock();
-        rows.iter().flat_map(|r| r.iter()).filter_map(|(w, r)| Some((w.clone(), (r.lock().ok()?.clone(), Arc::strong_count(r) - 1)))).collect()
+        rows.iter().flat_map(|r| r.iter()).filter_map(|(w, r)| Some((w.clone(), r.lock().ok()?.clone()))).collect()
     }
 }
 
 impl Device {
     fn new(id: String, kind: DeviceKind, port: Option<u16>) -> Self {
-        Self { id, kind, session: None, port, shared: false, ca_placed: false, open_connections: 0, handshake_ms_ago: None, connected_ms_ago: None, decrypted: None, handshake_failed: None }
+        Self { id, kind, session: None, port, shared: false, ca_placed: false, attached_earlier: false, open_connections: 0, handshake_ms_ago: None, connected_ms_ago: None, decrypted: None, handshake_failed: None }
     }
 
-    /// Fill in what was seen `since` this device got its way in: anything earlier was another's.
-    fn saw(mut self, row: Option<&Row>, since: Option<Instant>, now: Instant) -> Self {
-        let Some((facts, open)) = row else { return self };
-        let ago = |t: Instant| since.is_none_or(|s| t >= s).then(|| ms(now.saturating_duration_since(t)));
-        self.open_connections = *open;
-        self.connected_ms_ago = ago(facts.connected);
-        self.decrypted = facts.decrypted.as_ref().and_then(|(host, t)| Some(Decrypted { host: host.clone(), ms_ago: ago(*t)? }));
-        self.handshake_failed = facts.failed.as_ref().and_then(|(host, alert, t)| Some(HandshakeFailed { host: host.clone(), ms_ago: ago(*t)?, alert: alert.clone() }));
+    /// Fill in what was seen on connections opened `since` this device got its way in: an earlier one is another's, however
+    /// recently it was used.
+    fn saw(mut self, facts: Option<&Facts>, since: Option<Instant>, now: Instant) -> Self {
+        let Some(facts) = facts else { return self };
+        let own = |opened: Instant| since.is_none_or(|s| opened >= s);
+        let ago = |t: Instant| ms(now.saturating_duration_since(t));
+        let newest = |facts: &[Fact]| facts.iter().rfind(|f| own(f.opened)).cloned();
+        self.open_connections = facts.open.iter().filter(|t| own(**t)).count();
+        self.connected_ms_ago = own(facts.connected).then(|| ago(facts.connected));
+        self.decrypted = newest(&facts.decrypted).map(|f| Decrypted { host: f.host, ms_ago: ago(f.at) });
+        self.handshake_failed = newest(&facts.failed).map(|f| HandshakeFailed { host: f.host, ms_ago: ago(f.at), alert: f.alert });
         self
     }
 }
@@ -273,18 +305,19 @@ pub async fn list(shared: &Shared, main: SocketAddr, now: Instant) -> Result<Vec
     let rows = shared.devices.rows();
 
     // Everything that owns a port, with when it got it.
-    let mut owners: Vec<(Device, Option<Instant>)> = journal
+    let mut owners: Vec<(Device, Option<Instant>, Option<u64>)> = journal
         .iter()
         .map(|e| {
             let age = e.attached_unix_ms.map(|t| Duration::from_millis(ms(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()).saturating_sub(t)));
-            (android(e), age.and_then(|age| now.checked_sub(age)))
+            (android(e), age.and_then(|age| now.checked_sub(age)), e.attached_unix_ms)
         })
         .collect();
-    owners.extend(simulator.map(|(port, since)| (Device::new("simulator".into(), DeviceKind::Simulator, Some(port)), Some(since))));
+    owners.extend(simulator.map(|(port, since)| (Device::new("simulator".into(), DeviceKind::Simulator, Some(port)), Some(since), None)));
 
     let sessions = shared.sessions.lock().map_err(|_| anyhow::anyhow!("sessions lock poisoned"))?;
-    let live = |port: u16| port == main.port() || sessions.list(now).iter().any(|s| s.client.port == Some(port));
-    let by_port = |source: IpAddr, port: u16| live(port).then(|| sessions.pick(&Client { source, wireguard_peer: None, port: Some(port) }, None));
+    // Once, not for every row: requests wait for this lock.
+    let live: BTreeSet<u16> = sessions.list(now).iter().filter_map(|s| s.client.port).chain([main.port()]).collect();
+    let by_port = |source: IpAddr, port: u16| live.contains(&port).then(|| sessions.pick(&Client { source, wireguard_peer: None, port: Some(port) }, None));
 
     let mut out: Vec<Device> = Vec::new();
     for p in &peers {
@@ -297,8 +330,8 @@ pub async fn list(shared: &Shared, main: SocketAddr, now: Instant) -> Result<Vec
         let handshake_ms_ago = handshake.map(|t| ms(now.saturating_duration_since(t)));
         out.push(Device { session: Some(session), handshake_ms_ago, ..device.saw(rows.get(&Way::Peer(p.name.clone())), None, now) });
     }
-    let ports: Vec<Option<u16>> = owners.iter().map(|(d, _)| d.port).collect();
-    for (device, since) in owners {
+    let ports: Vec<Option<u16>> = owners.iter().map(|(d, ..)| d.port).collect();
+    for (device, since, attached) in owners {
         let Some(port) = device.port else {
             out.push(device);
             continue;
@@ -306,18 +339,18 @@ pub async fn list(shared: &Shared, main: SocketAddr, now: Instant) -> Result<Vec
         let session = by_port(Ipv4Addr::LOCALHOST.into(), port);
         let shared = ports.iter().filter(|p| **p == Some(port)).count() > 1;
         let device = if shared { device } else { device.saw(rows.get(&Way::Local(port)), since, now) };
-        out.push(Device { session, shared, ..device });
+        let began = session.as_deref().and_then(|s| sessions.get(s)).map(|s| s.flows.started_unix_ms());
+        out.push(Device { session, shared, attached_earlier: attached.is_some_and(|t| began.is_some_and(|b| t < b)), ..device });
     }
-    for (way, row) in &rows {
+    for (way, facts) in &rows {
         let (id, kind, source, port) = match way {
             Way::Local(p) if !ports.contains(&Some(*p)) => (format!("port:{p}"), DeviceKind::Port, Ipv4Addr::LOCALHOST.into(), *p),
             Way::Address(ip, p) => (format!("address:{}", SocketAddr::new(*ip, *p)), DeviceKind::Address, *ip, *p),
             _ => continue,
         };
         let session = by_port(source, port);
-        let (facts, open) = row;
-        if *open > 0 || session.is_some() && facts.recent(now) {
-            out.push(Device { session, ..Device::new(id, kind, Some(port)).saw(Some(row), None, now) });
+        if !facts.open.is_empty() || session.is_some() && facts.recent(now) {
+            out.push(Device { session, ..Device::new(id, kind, Some(port)).saw(Some(facts), None, now) });
         }
     }
     Ok(out)
@@ -370,19 +403,32 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         let closing = Instant::now();
         drop(visit);
-        let (facts, open) = seen.rows().into_values().next().unwrap();
-        assert!(open == 0 && facts.connected < closing && facts.last >= closing, "{facts:?}");
+        let facts = seen.rows().into_values().next().unwrap();
+        assert!(facts.open.is_empty() && facts.connected < closing && facts.last >= closing, "{facts:?}");
         assert!(facts.recent(facts.last + LISTED - Duration::from_nanos(1)) && !facts.recent(facts.last + LISTED));
     }
 
     #[test]
-    fn nothing_seen_before_a_device_got_its_way_in_is_its_own() {
+    fn only_connections_opened_since_a_device_got_its_way_in_are_its_own_however_recently_used() {
         let t = Instant::now();
         let at = |s: u64| t + Duration::from_secs(s);
-        let row = (Facts { connected: at(10), last: at(10), decrypted: Some(("a".into(), at(5))), failed: Some(("b".into(), None, at(10))) }, 2);
-        let d = Device::new("x".into(), DeviceKind::Android, Some(1)).saw(Some(&row), Some(at(10)), at(12));
-        assert_eq!((d.open_connections, d.connected_ms_ago, d.decrypted), (2, Some(2000), None));
-        assert_eq!(d.handshake_failed, Some(HandshakeFailed { host: "b".into(), ms_ago: 2000, alert: None }));
+        let fact = |opened, seen, host: &str| Fact { opened: at(opened), at: at(seen), host: host.into(), alert: None };
+        let mut decrypted = Vec::new();
+        for (opened, seen, host) in [(1, 2, "old"), (10, 11, "own"), (3, 12, "old, still open")] {
+            note(&mut decrypted, fact(opened, seen, host));
+        }
+        let facts = Facts { open: vec![at(3), at(10), at(10)], connected: at(10), last: at(12), decrypted, failed: vec![fact(9, 13, "old")] };
+        let see = |since| Device::new("x".into(), DeviceKind::Android, Some(1)).saw(Some(&facts), since, at(14));
+        let d = see(Some(at(10)));
+        assert_eq!((d.open_connections, d.connected_ms_ago, d.handshake_failed), (2, Some(4000), None));
+        assert_eq!(d.decrypted, Some(Decrypted { host: "own".into(), ms_ago: 3000 }), "another's newer request hides nothing");
+        assert_eq!(see(None).decrypted.unwrap().host, "old, still open");
+        let none = see(Some(at(11)));
+        assert_eq!((none.open_connections, none.connected_ms_ago, none.decrypted), (0, None, None));
+        // What replaces an older fact for everyone takes its place.
+        let mut same = vec![fact(1, 2, "a")];
+        note(&mut same, fact(1, 3, "b"));
+        assert!(same.len() == 1 && same[0].host == "b");
     }
 
     #[test]

@@ -34,6 +34,11 @@
       },
       "Device": {
         "properties": {
+          "attached_earlier": {
+            "default": false,
+            "description": "It was attached before the session on its port began (or before the daemon started, for the main port), so\nperhaps by an earlier run that never detached it.",
+            "type": "boolean"
+          },
           "ca_placed": {
             "description": "`device attach --ca` put the CA in the emulator's user store. An app may still not trust it.",
             "type": "boolean"
@@ -113,6 +118,7 @@
           "kind",
           "shared",
           "ca_placed",
+          "attached_earlier",
           "open_connections"
         ],
         "type": "object"
@@ -143,7 +149,7 @@
         "description": "A TLS handshake the client began and didn't finish.",
         "properties": {
           "alert": {
-            "description": "The TLS alert the client answered with, e.g. `UnknownCA`: the app doesn't trust the CA, or pins its own\ncertificate. Absent: it ended without one, which some apps do when they refuse a certificate, and any app does\nwhen it cancels a request.",
+            "description": "The TLS alert the client answered with. `UnknownCA`, `BadCertificate`, `CertificateUnknown`, `CertificateExpired`,\n`CertificateRevoked`, `UnsupportedCertificate` and `AccessDenied` mean the app refused the certificate: it\ndoesn't trust the CA, or pins its own. Any other means something else went wrong. Absent: the app gave no\nreason. Some refuse a certificate that way, any app that cancels a request looks the same, and so does one that\noffers no TLS version or cipher we have.",
             "type": [
               "string"
             ]

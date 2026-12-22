@@ -99,7 +99,9 @@ impl Check {
     /// The fix is this command of ours. It undoes something, so it has no undo of its own.
     fn run(self, args: &[&str]) -> Self {
         let run: Vec<String> = std::iter::once("fault-proxy").chain(args.iter().copied()).map(str::to_string).collect();
-        Self { fix: Some(run.join(" ")), run: Some(run), undo: None, ..self }
+        // The serial is a device's word: `run` takes no shell, but a person pastes `fix` into one.
+        let fix = if args.iter().all(|a| pasteable(a)) { run.join(" ") } else { "detach it with fault-proxy device detach; its serial has characters a shell would act on, so quote it".into() };
+        Self { fix: Some(fix), run: Some(run), undo: None, ..self }
     }
 }
 
@@ -128,38 +130,70 @@ pub async fn run(dir: &Path, client: Option<&Client>, binary: &Path) -> Vec<Chec
         out.push(mac_proxy(&run_cmd("scutil", &["--proxy"]).await.unwrap_or_default()));
         out.push(firewall(binary).await);
     }
+    // A daemon that can't answer (an older one, or a file it can't read) has nothing to add.
+    let seen: Vec<Device> = match (client, &daemon) {
+        (Some(c), Some(_)) => c.ok("GET", "/v1/devices", None).await.ok().and_then(|v| serde_json::from_value::<DevicesReply>(v).ok()).map_or_else(Vec::new, |r| r.devices),
+        _ => Vec::new(),
+    };
     let journal = crate::device::journal(dir);
     let ours: Vec<&str> = journal.iter().flatten().map(|e| e.serial.as_str()).collect();
     out.extend(android(lan, &ports, &ours).await);
     out.extend(wireguard_endpoints(dir, lan));
     out.extend(simulator(dir, client).await);
     match &journal {
-        Ok(entries) => out.extend(entries.iter().map(|e| attached(e, &ports))),
+        Ok(entries) => {
+            for e in entries {
+                // None: this device isn't connected, so nobody can say.
+                let reversed = match e.reverse_port {
+                    Some(port) => run_cmd("adb", &["-s", &e.serial, "reverse", "--list"]).await.map(|list| has_reverse(&list, port)),
+                    None => Some(true),
+                };
+                let earlier = seen.iter().any(|d| d.id == devices::android_id(&e.serial) && d.attached_earlier);
+                out.push(attached(e, &ports, reversed, earlier));
+            }
+        }
         Err(e) => out.push(bad(Kind::DeviceJournal, "device journal", Status::Fail, "The record of changed devices can't be read.", format!("{e:#}"), "undo its devices by hand, then move the file aside")),
     }
-    // A daemon that can't answer (an older one, or a file it can't read) has nothing to add.
-    if let (Some(c), Some(_)) = (client, &daemon)
-        && let Ok(seen) = c.ok("GET", "/v1/devices", None).await
-        && let Ok(DevicesReply { devices }) = serde_json::from_value(seen)
-    {
-        out.extend(devices.iter().flat_map(traffic));
-    }
+    out.extend(seen.iter().flat_map(traffic));
     out
 }
 
 /// A device `attach` changed: fine while its port is live, else left behind. Only that device is detached: others may
 /// be in use.
-fn attached(e: &crate::device::Entry, ports: &[u16]) -> Check {
+fn attached(e: &crate::device::Entry, ports: &[u16], reversed: Option<bool>, earlier: bool) -> Check {
     let name = format!("attached {}", e.serial);
     let live = e.proxy.rsplit(':').next().and_then(|p| p.parse().ok()).is_some_and(|p| ports.contains(&p));
-    let check = if live {
-        good(Kind::AttachedDevice, &name, format!("proxy {}, a live fault-proxy port", e.proxy))
-    } else {
-        bad(Kind::AttachedDevice, &name, Status::Warn, "This device was left attached.", format!("its changes are not undone, and nothing of ours listens on {}", e.proxy), "")
-            .run(&["device", "detach", &e.serial])
+    let detach = ["device", "detach", "--", &e.serial];
+    let check = match (live, reversed) {
+        (false, _) => bad(Kind::AttachedDevice, &name, Status::Warn, "This device was left attached.", format!("its changes are not undone, and nothing of ours listens on {}", e.proxy), "").run(&detach),
+        (true, Some(false)) => bad(Kind::AttachedDevice, &name, Status::Warn, "This phone's way to fault-proxy is gone, so its requests fail.", format!("its proxy is still {}, but adb no longer carries that port to this machine. Attach it again after detaching", e.proxy), "").run(&detach),
+        (true, reversed) => {
+            let mut detail = format!("proxy {}, a live fault-proxy port", e.proxy);
+            if reversed.is_none() {
+                detail += "; adb can't reach the phone now, so its way here wasn't checked";
+            }
+            if earlier {
+                detail += "; attached before this session or daemon started, so perhaps left by an earlier run";
+            }
+            good(Kind::AttachedDevice, &name, detail)
+        }
     };
     check.on(devices::android_id(&e.serial))
 }
+
+/// Whether `adb reverse --list` has our port: each line ends with the device's side and this machine's.
+fn has_reverse(list: &str, port: u16) -> bool {
+    let port = format!("tcp:{port}");
+    list.lines().any(|l| l.split_whitespace().rev().take(2).filter(|p| *p == port).count() == 2)
+}
+
+/// Whether text from a device may stand in a command someone will paste: nothing a shell would act on.
+fn pasteable(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || ".:_-[]".contains(c))
+}
+
+/// The TLS alerts that say a client refused the certificate itself.
+const REFUSALS: &[&str] = &["UnknownCA", "BadCertificate", "CertificateUnknown", "CertificateExpired", "CertificateRevoked", "UnsupportedCertificate", "AccessDenied"];
 
 /// What a device's traffic shows is wrong.
 fn traffic(d: &Device) -> Vec<Check> {
@@ -177,11 +211,14 @@ fn traffic(d: &Device) -> Vec<Check> {
         && d.decrypted.as_ref().is_none_or(|ok| f.ms_ago < ok.ms_ago)
     {
         let ago = f.ms_ago / 1000;
-        let (problem, detail) = match &f.alert {
-            Some(alert) => ("An app refused our certificate.", format!("{} {ago} s ago: the app answered with the TLS alert {alert}", f.host)),
-            None => ("A TLS connection ended before it was set up.", format!("{} {ago} s ago, with no reason given: the app refused our certificate, or only cancelled the request", f.host)),
+        const TRUST: &str = "trust the CA on the device, and in the app's debug build on Android (docs/testable-apps.md); an app that pins its certificate can't be decrypted";
+        const ENDED: &str = "A TLS connection ended before it was set up.";
+        let (problem, detail, fix) = match f.alert.as_deref() {
+            Some(alert) if REFUSALS.contains(&alert) => ("An app refused our certificate.", format!("{} {ago} s ago: the app answered with the TLS alert {alert}", f.host), TRUST.to_string()),
+            Some(alert) => (ENDED, format!("{} {ago} s ago: the app sent the TLS alert {alert}, which doesn't blame the certificate", f.host), "try the request again; if it keeps failing, look up that alert".into()),
+            None => (ENDED, format!("{} {ago} s ago, and the app gave no reason: it may have refused our certificate, cancelled the request, or offered no TLS version or cipher we have", f.host), format!("try the request again. If every one ends like this: {TRUST}")),
         };
-        out.push(bad(Kind::TlsHandshake, &format!("tls {}", d.id), Status::Warn, problem, detail, "trust the CA on the device, and in the app's debug build on Android (docs/testable-apps.md); an app that pins its certificate can't be decrypted"));
+        out.push(bad(Kind::TlsHandshake, &format!("tls {}", d.id), Status::Warn, problem, detail, &fix));
     }
     out.into_iter().map(|c| c.on(d.id.clone())).collect()
 }
@@ -313,7 +350,7 @@ async fn android(lan: Option<IpAddr>, ports: &[u16], ours: &[&str]) -> Vec<Check
         let check = android_proxy(serial, &effective_proxy(&dump), global, lan, ports);
         // A global proxy on a device we attached is undone by detaching, which knows what was there before.
         let detach = global && check.status != Status::Ok && ours.contains(&serial);
-        out.push(if detach { check.run(&["device", "detach", serial]) } else { check });
+        out.push(if detach { check.run(&["device", "detach", "--", serial]) } else { check });
     }
     out
 }
@@ -337,7 +374,8 @@ pub fn android_proxy(serial: &str, proxy: &str, global: bool, lan: Option<IpAddr
         return good(KIND, &name, "no global proxy").on(id);
     }
     let put = |value: &str| format!("adb -s {serial} shell settings put global http_proxy {value}");
-    let clear = if global { put(":0") } else { "on the device: Wi-Fi → this network → Proxy → None (or this machine's address)".to_string() };
+    let paste = pasteable(serial) && pasteable(proxy);
+    let clear = if global && !paste { "clear the device's global http_proxy setting with adb; no command is shown, because its serial or proxy has characters a shell would act on".to_string() } else if global { put(":0") } else { "on the device: Wi-Fi → this network → Proxy → None (or this machine's address)".to_string() };
     let parts = proxy.rsplit_once(':');
     let here = parts.is_some_and(|(host, _)| host == "10.0.2.2" || host == "127.0.0.1" || lan.is_some_and(|ip| ip.to_string() == host));
     let live = parts.and_then(|(_, port)| port.parse::<u16>().ok()).is_some_and(|p| ports.contains(&p));
@@ -354,7 +392,11 @@ pub fn android_proxy(serial: &str, proxy: &str, global: bool, lan: Option<IpAddr
             &clear,
         ),
     };
-    let check = if global { check.undo(put(proxy)) } else { check.undo(format!("on the device, set the proxy to {proxy} again")) };
+    let check = match (paste, global) {
+        (false, _) => check, // what it was is in the evidence
+        (true, true) => check.undo(put(proxy)),
+        (true, false) => check.undo(format!("on the device, set the proxy to {proxy} again")),
+    };
     check.on(id)
 }
 
@@ -539,8 +581,20 @@ mod tests {
         let refused = traffic(&device(Some((4000, Some("UnknownCA"))), Some(9000)));
         assert!(refused.len() == 1 && refused[0].status == Status::Warn && refused[0].detail.contains("h.test 4 s ago") && refused[0].detail.contains("UnknownCA"), "{refused:?}");
         assert_eq!(refused[0].device.as_deref(), Some("port:1"));
-        let ended = traffic(&device(Some((4000, None)), None));
-        assert!(ended[0].detail.contains("or only cancelled") && !ended[0].problem.as_ref().unwrap().contains("certificate"), "{ended:?}");
+        for (alert, blames_it) in [("BadCertificate", true), ("CertificateUnknown", true), ("AccessDenied", true), ("CloseNotify", false), ("ProtocolVersion", false), ("HandshakeFailure", false), ("InternalError", false)] {
+            let c = &traffic(&device(Some((4000, Some(alert))), None))[0];
+            assert_eq!(c.problem.as_ref().unwrap().contains("refused our certificate"), blames_it, "{alert}");
+            assert!(c.detail.contains(alert), "{c:?}");
+        }
+        let ended = &traffic(&device(Some((4000, None)), None))[0];
+        assert!(ended.detail.contains("gave no reason") && !ended.problem.as_ref().unwrap().contains("certificate"), "{ended:?}");
+    }
+
+    #[test]
+    fn a_reversed_port_is_ours_only_when_both_sides_are() {
+        for (list, has) in [("UsbFfs tcp:8901 tcp:8901\n", true), ("a tcp:1 tcp:1\n(reverse) tcp:8901 tcp:8901", true), ("UsbFfs tcp:8901 tcp:9\n", false), ("UsbFfs tcp:89011 tcp:8901", false), ("", false)] {
+            assert_eq!(has_reverse(list, 8901), has, "{list}");
+        }
     }
 
     #[test]

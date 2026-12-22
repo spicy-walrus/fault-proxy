@@ -212,6 +212,7 @@ impl Sessions {
     /// (never into default, and never into a new session of the same name).
     pub fn record(&mut self, instance: u64, flow: NewFlow, started: Instant) -> Option<u64> {
         match self.by_instance_mut(instance) {
+            Some(s) if s.engine.before_reset(started) => None,
             Some(s) => {
                 s.last_active = started.max(s.last_active);
                 s.last_used = s.last_used.max(Some(started));

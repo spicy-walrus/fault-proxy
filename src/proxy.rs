@@ -572,13 +572,21 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     let bytes = read.data;
     let json: Option<Value> = serde_json::from_slice(&bytes).ok();
     let write = engine::is_write(&method);
-    // A refused write has no flow to record once its session is gone.
-    let ended_reply = || json_response(StatusCode::FORBIDDEN, r#"{"error":"blocked-by-fault-proxy","reason":"the session ended before this write was sent"}"#);
+    // A refused write has no flow to record once its session, or its run, is over.
+    let over_reply = |what: &str| json_response(StatusCode::FORBIDDEN, &format!(r#"{{"error":"blocked-by-fault-proxy","reason":"the session {what} before this write was sent"}}"#));
+    let ended_reply = || over_reply("ended");
 
     let (decision, no_cache, capture) = {
         let mut sessions = shared.sessions.lock().map_err(|_| anyhow!("sessions lock poisoned"))?;
         let req = engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: json.as_ref(), body_len: bytes.len() };
         match sessions.by_instance_mut(session) {
+            // Reset while this request was arriving: it must not use up a fault of the new run, nor pass without one.
+            Some(s) if s.engine.before_reset(started) => {
+                if write {
+                    return Ok(over_reply("was reset"));
+                }
+                (Decision::Forward, false, false)
+            }
             Some(s) if s.engine.is_target(&host) => (s.engine.decide(&req, started), s.no_cache, s.capturing()),
             // Decrypted because another session targets this host: this one's rules don't apply, but the write block
             // does. A device whose own session has ended lands here while other tests still run.

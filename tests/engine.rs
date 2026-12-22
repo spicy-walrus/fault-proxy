@@ -1104,3 +1104,19 @@ fn a_method_list_is_named_whole_and_an_armed_id_says_what_to_do() {
     let again = rules::parse("version: 1\nrules: [{ id: many, match: { path: /x }, block: {} }]\n").unwrap();
     assert_eq!(e.arm_all(again.rules, vec![], now).unwrap_err(), "a rule with id many is already armed: disarm it first");
 }
+
+#[test]
+fn only_a_reset_starts_a_new_run() {
+    let (mut e, t0) = engine("version: 1\ntargets: [api.example.com]\nexpect:\n  - { name: seen, match: { path: /a }, count: 1 }\n");
+    let at = |ms| t0 + Duration::from_millis(ms);
+    assert!(!e.before_reset(t0), "no reset yet");
+    e.reset(at(10));
+    assert_eq!([9, 10, 11].map(|ms| e.before_reset(at(ms))), [true, false, false]);
+    e.arm_all(Vec::new(), Vec::new(), at(20)).unwrap();
+    assert!(!e.before_reset(at(15)), "arming starts none");
+    let a = Request { host: "api.example.com", method: "GET", path: "/a", ..Default::default() };
+    e.note(&a, at(9));
+    assert_eq!((e.requests, e.verify()[0].count), (0, 0), "of the run before");
+    e.note(&a, at(15));
+    assert_eq!((e.requests, e.verify()[0].count), (1, 1));
+}

@@ -26,8 +26,15 @@ that uses `fault-proxy mcp`: [three of its tools have a new name](#what-changed)
 - **A rule by hand that lets requests go on** is placed behind a `fail` for the same requests, unless `position` is `first` (in the API and the MCP tools). The reply says so.
 - **A browser's question before a request** (`OPTIONS`) uses up no rule and counts for no expectation or `wait`, except those that name `OPTIONS`.
 - **A removed phone's address** in the tunnel goes to another only after all the others have had their turn.
+- **Maestro:** `disarm` takes back every rule the flow has armed. Before, it took back only the last one. If your flow arms two rules and drops one of them in the
+  middle, name it: `RULE_ID: status-503-once`. A rule that somebody else has armed since under the same id stays.
+- **Playwright:** the session made for a test has a name that ends in 8 random characters. The same test can run twice at once, or again after a killed run.
 
 ## Fixed
 
 - **The app names your own server** when a rule sent the request there and it was down. It used to blame the real API.
+- **A mock file's numbers:** `lint`, `arm` and `session new` say when one changes on the way, such as `12.50` to `12.5` or a very long id. `serve --rules` sends them as written.
+- **npm:** `session.warnings` also says when a rule armed on its own can never be served. The warning used to be dropped.
+- **Saved runs** work when your home folder is behind a link.
+- **On a Mac, `wg peer rm phone`** no longer removes `Phone`.
 <!-- list B: one line for each branch as it is merged -->

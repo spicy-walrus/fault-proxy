@@ -204,6 +204,6 @@ app give up?". `reached` says how far the request had got, which matters most fo
 
 The rule's hit stays counted, so a rule with `times: 1` is used up and a retry gets the next rule or the real answer. An app that leaves
 once the answer has begun is not `abandoned`: a slowed body then ends as `throttled-incomplete`, and any other keeps its outcome. A
-request cancelled while still being uploaded reaches no rule and leaves no flow.
+request cancelled while still being uploaded is `abandoned` and `not_sent`, without a rule: it reached none, and counts for no expectation or `wait`.
 
 `dropped` is the same, but not the app's doing: a fault on another request closed the HTTP/2 connection the two shared.

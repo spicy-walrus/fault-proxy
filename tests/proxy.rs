@@ -4030,15 +4030,37 @@ async fn an_abandoned_request_uses_up_its_rule_and_ends_a_wait_for_it() {
 }
 
 #[tokio::test]
-async fn only_a_whole_request_the_app_left_is_abandoned() {
-    let h = harness(&format!("{TARGET}rules:\n  - {{ id: held, match: {{ path: /held }}, respond: {{ status: 200, delay_ms: 1000 }} }}\n  - {{ id: cut, match: {{ path: /cut }}, fail: {{ kind: reset }} }}\n"), true).await;
-    // A connection opened ahead of need, and an upload that was cancelled: no rule ever saw a request.
-    for sent in ["", "POST /held HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\npart"] {
-        let mut tls = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap();
-        tls.write_all(sent.as_bytes()).await.unwrap();
-        tls.flush().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+async fn an_upload_the_app_breaks_off_leaves_a_flow_but_is_no_request() {
+    let h = harness("version: 1\ntargets: [localhost]\nallow_writes: [{ method: [POST, PUT], path: /** }]\nrules: [{ id: r, match: {}, respond: { status: 200 } }]\nexpect: [{ name: sent, match: {}, count: 0 }]\n", true).await;
+    let mut tls = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap();
+    tls.write_all(b"POST /half HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5000\r\n\r\npart").await.unwrap();
+    tls.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(tls);
+    let big = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(big.path(), vec![b'x'; 1_000_000]).unwrap();
+    let mut args = vec!["-sk", "-m", "1.5", "--http2", "--limit-rate", "20k", "--noproxy", "", "-T", big.path().to_str().unwrap()];
+    let (proxy, url) = (format!("http://{}", h.proxy), format!("https://localhost:{}/half", h.upstream_port));
+    args.extend(["--proxy", &proxy, &url]);
+    let first = flow_number(&h, 1).await;
+    let out = tokio::process::Command::new("curl").args(args).output().await.unwrap();
+    assert_eq!(out.status.code(), Some(28), "{out:?}");
+    for (flow, method) in [(first, "POST"), (flow_number(&h, 2).await, "PUT")] {
+        assert_eq!((&flow["outcome"], &flow["reached"], &flow["method"], &flow["path"]), (&"abandoned".into(), &"not_sent".into(), &method.into(), &"/half".into()), "{flow}");
+        assert_eq!((&flow["rule"], &flow["status"]), (&serde_json::Value::Null, &serde_json::Value::Null), "{flow}");
     }
+    let v = h.control.ok("POST", "/v1/sessions/default/verify", None).await.unwrap();
+    assert_eq!((&v["passed"], &v["requests"]), (&true.into(), &0.into()), "it never arrived whole: {v}");
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn an_unused_connection_and_one_closed_by_a_fault_are_not_abandoned() {
+    let h = harness(&format!("{TARGET}rules:\n  - {{ id: held, match: {{ path: /held }}, respond: {{ status: 200, delay_ms: 1000 }} }}\n  - {{ id: cut, match: {{ path: /cut }}, fail: {{ kind: reset }} }}\n"), true).await;
+    // A connection opened ahead of need: there never was a request.
+    let tls = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(tls);
     for _ in 0..200 {
         if h.shared.open_connections() == 0 { break }
         tokio::time::sleep(Duration::from_millis(10)).await;

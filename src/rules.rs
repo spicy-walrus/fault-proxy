@@ -378,16 +378,15 @@ fn edits(a: &str, b: &str) -> usize {
 
 /// Parse a rules document (YAML, which includes JSON) and check what the types can't.
 pub fn parse(text: &str) -> Result<Document, RulesError> {
-    let bad = |e: serde_saphyr::Error| RulesError::Parse(e.to_string());
-    let raw: Value = serde_saphyr::from_str(text).map_err(bad)?;
+    let raw: Value = crate::yaml::read(text).map_err(RulesError::Parse)?;
     let mut problems: Vec<String> = raw.get("rules").and_then(Value::as_array).into_iter().flatten().enumerate().flat_map(|(i, r)| raw_problems(r, &format!("rules[{i}]"))).collect();
-    match serde_saphyr::from_str::<Document>(text) {
+    match crate::yaml::read::<Document>(text) {
         Ok(doc) => {
             problems.extend(validate(&doc));
             if problems.is_empty() { Ok(doc) } else { Err(RulesError::Invalid(problems)) }
         }
         // A misspelt action leaves the rule without one: the spelling is the better thing to say.
-        Err(e) => Err(if problems.is_empty() { bad(e) } else { RulesError::Invalid(problems) }),
+        Err(e) => Err(if problems.is_empty() { RulesError::Parse(e) } else { RulesError::Invalid(problems) }),
     }
 }
 

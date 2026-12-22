@@ -667,7 +667,7 @@ export interface SessionCreated {
   port: number | null;
   run_id?: string;
   /**
-   * Rules of its document that will never be served in it, and why.
+   * About its document: rules that will never be served in it, and why; numbers that are sent without their last zeros.
    */
   warnings?: string[];
 }

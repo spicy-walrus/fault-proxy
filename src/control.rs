@@ -112,7 +112,7 @@ pub struct SessionCreated {
     /// With `capture_bodies`: to give back when the answers aren't wanted any more, as turning it on gives.
     #[serde(skip_serializing_if = "Option::is_none")]
     capture_turn: Option<u64>,
-    /// Rules of its document that will never be served in it, and why.
+    /// About its document: rules that will never be served in it, and why; numbers that are sent without their last zeros.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
 }
@@ -546,6 +546,7 @@ async fn route(req: Request, c: &Control) -> Response {
                     s.listener = Some(tokio::spawn(crate::proxy::serve(l, shared.clone())).abort_handle());
                 }
             }
+            warnings.extend(req.document.as_deref().map(crate::yaml::warnings).unwrap_or_default());
             reply(StatusCode::CREATED, json!(SessionCreated { name: req.name, port, run_id, capture_turn, warnings }))
         }
         (&Method::DELETE, ["v1", "sessions", name]) => {
@@ -659,7 +660,8 @@ async fn route(req: Request, c: &Control) -> Response {
             Ok(doc) => {
                 let mut g = sessions!();
                 let s = session!(g, name);
-                let warnings = s.engine.arm_warnings(&doc);
+                let mut warnings = s.engine.arm_warnings(&doc);
+                warnings.extend(std::str::from_utf8(&body).map(crate::yaml::warnings).unwrap_or_default());
                 match s.engine.arm_all(doc.rules, doc.expect, now) {
                     Ok(ids) => {
                         shared.retarget();

@@ -145,7 +145,7 @@ export class FaultProxy {
       } satisfies CreateSession,
       `create session ${name}`,
     );
-    return new Session(this, name, created.port ?? undefined, created.run_id);
+    return new Session(this, name, created.port ?? undefined, created.run_id, created.warnings);
   }
 
   /** An existing session (`default`, or one a runner created for this lane), with its own port if it has one. */
@@ -168,6 +168,8 @@ export class Session {
   /** This session's own proxy port, when it has one. */
   readonly port: number | undefined;
   readonly runId?: string;
+  /** About the document it was created with, such as a number that is sent without its last zeros. */
+  readonly warnings: string[];
   readonly #fp: FaultProxy;
   /**
    * Rules armed through this object (and not disarmed since), with each one's arming token: `disarmOwned` removes
@@ -176,8 +178,9 @@ export class Session {
   readonly #owned = new Map<string, number | undefined>();
 
   /** @internal */
-  constructor(fp: FaultProxy, name: string, port: number | undefined, runId?: string) {
+  constructor(fp: FaultProxy, name: string, port: number | undefined, runId?: string, warnings: string[] = []) {
     this.runId = runId;
+    this.warnings = warnings;
     this.#fp = fp;
     this.name = name;
     this.port = port;

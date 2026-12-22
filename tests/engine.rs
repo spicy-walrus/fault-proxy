@@ -59,7 +59,7 @@ fn the_parser_and_the_schema_judge_the_same_cases_alike() {
     // scripts/check_schema.py asks the schema about the same file.
     let cases: serde_json::Value = serde_saphyr::from_str(&std::fs::read_to_string("tests/rules-corpus/cases.yaml").unwrap()).unwrap();
     let mut wrong = Vec::new();
-    for (kind, list) in cases.as_object().unwrap() {
+    for (kind, list) in cases.as_object().unwrap().iter().filter(|(kind, _)| *kind != "spelling") {
         for case in list.as_array().unwrap() {
             let doc = case.get("doc").cloned().unwrap_or_else(|| serde_json::json!({"version": 1, "rules": [case["rule"]]})).to_string();
             match (kind.as_str(), rules::parse(&doc)) {
@@ -72,6 +72,86 @@ fn the_parser_and_the_schema_judge_the_same_cases_alike() {
         }
     }
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// The body a one-rule document answers with, `body` being its lines in YAML.
+fn body_of(body: &str) -> Result<serde_json::Value, String> {
+    let doc = rules::parse(&format!("version: 1\nrules:\n  - match: {{}}\n    respond:\n      status: 200\n      body:\n{body}")).map_err(|e| e.to_string())?;
+    let Action::Respond(r) = &doc.rules[0].action else { panic!("it responds") };
+    Ok(r.answer.body.clone().unwrap_or_default())
+}
+
+#[test]
+fn an_unquoted_value_arrives_as_it_was_written_or_is_refused() {
+    let cases: serde_json::Value = serde_saphyr::from_str(&std::fs::read_to_string("tests/rules-corpus/cases.yaml").unwrap()).unwrap();
+    let mut wrong = Vec::new();
+    for case in cases["spelling"].as_array().unwrap() {
+        for written in case["written"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()) {
+            // The same inside braces, where a comma ends a value.
+            let got = if written.contains(',') { body_of(&format!("        v: {written}\n")) } else { body_of(&format!("        {{ a: 1, v: {written} }}\n")) };
+            let block = body_of(&format!("        v: {written}\n")).map(|b| b["v"].clone());
+            let right = match (case.get("arrives").and_then(|a| a.as_str()), case.get("refused").and_then(|r| r.as_str())) {
+                (Some("text"), _) => block.as_ref().is_ok_and(|v| v == written),
+                (Some("same"), _) => block.as_ref().is_ok_and(|v| !v.is_string() && serde_json::to_string(v).unwrap() == written),
+                (Some("nothing"), _) => block.as_ref().is_ok_and(|v| v.is_null()),
+                _ if case.get("warned").is_some() => {
+                    let sent = written.trim_end_matches('0');
+                    let sent = if sent.ends_with('.') { format!("{sent}0") } else { sent.to_string() };
+                    let said = fault_proxy::yaml::warnings(&format!("a:\n  v: {written}\n"));
+                    block.as_ref().is_ok_and(|v| serde_json::to_string(v).unwrap() == sent) && said == [format!("line 2: {written} is sent as {sent}; for text, put it in quotes")]
+                }
+                (_, Some(why)) => fault_proxy::yaml::warnings(&format!("v: {written}\n")).is_empty() && block.as_ref().is_err_and(|e| e.contains(why)),
+                other => panic!("{other:?}"),
+            };
+            if !right || block.is_ok() != got.is_ok() {
+                wrong.push(format!("{written:?}: {block:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+#[test]
+fn what_is_quoted_a_key_or_json_is_left_alone() {
+    let read = |body: &str| body_of(body).unwrap();
+    assert_eq!(read("        a: \"0x10\"\n        b: '1.50'\n        c: |-\n          1e3\n        d: !!str 0x10\n"), json!({"a": "0x10", "b": "1.50", "c": "1e3", "d": "0x10"}));
+    assert_eq!(read("        no: 1\n        on: 2\n        Null_: 3\n"), json!({"no": 1, "on": 2, "Null_": 3}));
+    // An answer pasted from the API is JSON, and its numbers are JSON's.
+    assert_eq!(read("        {\"price\": 12.50, \"all\": [1.10, 1e3, {\"deep\": 2.00}], \"ok\": true}\n"), json!({"price": 12.5, "all": [1.1, 1000.0, {"deep": 2.0}], "ok": true}));
+    assert!(body_of("        {\"price\": 0x10}\n").unwrap_err().contains("would become 16"), "which JSON doesn't have");
+    let warned = |text: &str| fault_proxy::yaml::warnings(text).len();
+    assert_eq!((warned("a: {\"price\": 12.50}\n"), warned("a: {price: 12.50}\n"), warned("a: '12.50'\n"), warned("12.50: a\n")), (0, 1, 0, 0));
+    // Where zesty reads the number itself, the zero can't matter. The same words in an answer are the app's.
+    assert_eq!(warned("rules: [{ match: {}, pass: true, limits: { probability: 0.50 } }]\n"), 0);
+    assert_eq!(warned("rules: [{ match: {}, respond: { status: 200, body: { limits: { probability: 0.50 } } } }]\n"), 1);
+    assert_eq!(rules::parse("version: 1\nrules: [{ match: {}, pass: true, limits: { probability: 0.50 } }]\n").unwrap().rules[0].limits.probability, Some(0.5));
+    // A whole document in JSON is read as before.
+    for number in ["12.50", "1e3", "1E+2", "0.12345678901234567890"] {
+        let doc = rules::parse(&format!(r#"{{"version": 1, "rules": [{{"match": {{}}, "respond": {{"status": 200, "body": [{number}, "NO", true, null]}}}}]}}"#)).unwrap();
+        let Action::Respond(r) = &doc.rules[0].action else { panic!("it responds") };
+        assert_eq!(r.answer.body, Some(json!([number.parse::<f64>().unwrap(), "NO", true, null])), "{number}");
+    }
+    // Every problem is named, and each once, though an alias repeats it.
+    let why = body_of("        a: &x [0x10, True]\n        b: *x\n        c: 1_000\n").unwrap_err();
+    assert_eq!(why.lines().count(), 3, "{why}");
+    assert!(why.contains("line 7: True would become true: write true, or \"True\" in quotes") && why.contains("line 9: 1_000"), "{why}");
+}
+
+#[test]
+fn a_null_key_or_one_after_an_alias_is_still_a_key() {
+    assert_eq!(body_of("        a: &x hi\n        b: *x\n        True: 1\n").map_err(|e| e.contains("would become")), Err(false), "a key is not a value: the reader says what it thinks of it");
+    let why = body_of("        a: &x hi\n        b: *x\n        c: True\n").unwrap_err();
+    assert!(why.contains("line 9: True would become true"), "{why}");
+}
+
+#[test]
+fn words_reach_every_part_of_a_rule_as_written() {
+    let doc = rules::parse("version: 1\nredact: [no, y]\nrules:\n  - id: off\n    match: { headers: { x: on, y: 0123 }, query: { q: no }, body: [{ pointer: /c, equals: NO }] }\n    respond: { status: 200, headers: { x-a: yes, x-b: 0123 } }\nexpect: [{ name: n, match: {}, count: 0 }]\n").unwrap();
+    let r = serde_json::to_value(&doc.rules[0]).unwrap();
+    assert_eq!((&r["id"], &r["match"]["headers"], &r["match"]["query"]["q"], &r["match"]["body"][0]["equals"]), (&json!("off"), &json!({"x": "on", "y": "0123"}), &json!("no"), &json!("NO")));
+    assert_eq!((&r["respond"]["headers"], &doc.redact, doc.expect[0].name.as_str()), (&json!({"x-a": "yes", "x-b": "0123"}), &vec!["no".to_string(), "y".into()], "n"));
+    let why = rules::parse("version: 1\nrules: [{ match: {}, pass: yes }]\n").unwrap_err().to_string();
+    assert!(why.contains("line 2") && why.contains("bool"), "a yes is no true: {why}");
 }
 
 #[test]

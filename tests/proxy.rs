@@ -4973,3 +4973,15 @@ async fn an_upload_too_big_to_read_gets_an_answer_and_leaves_a_flow() {
     assert_eq!((&v["passed"], &v["requests"]), (&true.into(), &4.into()), "the app did send them: {v}");
     assert_eq!(h.control.ok("POST", "/v1/sessions/default/wait?since=60000", Some(r#"{"match": {"method": "PUT"}, "count": 4}"#)).await.unwrap()["matched"], 4);
 }
+
+#[tokio::test]
+async fn a_number_that_loses_its_last_zero_is_armed_with_a_warning() {
+    let h = harness(TARGET, false).await;
+    let doc = "version: 1\ntargets: [localhost]\nrules:\n  - id: r\n    match: { path: /x }\n    respond: { status: 200, body: { version: 1.10 } }\n";
+    let armed = h.control.ok("POST", "/v1/sessions/default/scenarios", Some(doc)).await.unwrap();
+    assert_eq!(armed["warnings"], serde_json::json!(["line 6: 1.10 is sent as 1.1; for text, put it in quotes"]));
+    let made = h.control.ok("POST", "/v1/sessions", Some(&serde_json::json!({"name": "s", "document": doc}).to_string())).await.unwrap();
+    assert_eq!(made["warnings"], armed["warnings"]);
+    let plain = h.control.ok("POST", "/v1/sessions", Some(&serde_json::json!({"name": "t", "document": doc.replace("1.10", "1.1")}).to_string())).await.unwrap();
+    assert!(plain.get("warnings").is_none(), "{plain}");
+}

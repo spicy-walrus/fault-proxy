@@ -103,6 +103,8 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
    or CONNECT is waited for, up to 30 s, and then closed (`refused`, with the reason).
    Only a session with nothing but a port of its own ends when idle, unless you set a limit: its port closes. Once any other has
    ended, its device's or browser's traffic goes on in `default`: stop the app, or turn the tunnel off, first.
+   A browser sends a request again by itself when a used connection breaks (seen in Chromium). So `fail: { kind: reset }` with `times: 1` is used up
+   without the page noticing, and if `allow_writes` lets the write through, **the second one is real**. Leave out `times` and remove the rule afterwards.
 2. **No blind decryption.** Only `targets` are decrypted. Tunnels to other hosts go to public addresses only
    (never loopback, link-local or private ranges), and resolved addresses are re-checked
    to stop DNS rebinding.

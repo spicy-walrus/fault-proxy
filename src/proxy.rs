@@ -59,6 +59,8 @@ pub struct ProxyConfig {
     pub upstream_proxy: Option<String>,
     /// An extra CA (DER) to trust for upstream TLS: the upstream proxy's own CA when it decrypts too.
     pub upstream_ca: Option<Vec<u8>>,
+    /// Who started the daemon (`--started-by`), as `/v1/health` reports it.
+    pub started_by: String,
 }
 
 impl Default for ProxyConfig {
@@ -70,6 +72,7 @@ impl Default for ProxyConfig {
             bind: std::net::Ipv4Addr::LOCALHOST.into(),
             upstream_proxy: None,
             upstream_ca: None,
+            started_by: "cli".into(),
         }
     }
 }
@@ -108,6 +111,12 @@ impl Shared {
     /// The session instance a client's request belongs to, fixed when it arrives (0 = default).
     pub fn pick(&self, client: &Client, header: Option<&str>) -> u64 {
         self.sessions.lock().map(|s| s.pick_instance(client, header)).unwrap_or(0)
+    }
+
+    /// Marks the client's session as having an open connection until the result is dropped. A connection doesn't know
+    /// the session header its requests may carry, so those count for the session the connection itself lands in.
+    pub fn hold(&self, client: &Client) -> Option<Arc<()>> {
+        self.sessions.lock().ok().and_then(|s| s.get(&s.pick(client, None)).map(|s| s.open.clone()))
     }
 
     /// Decrypt this host? Yes if any session targets it.
@@ -164,6 +173,7 @@ async fn handle_connection(mut sock: TcpStream, client: Client, shared: Arc<Shar
         sock.write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\ncontent-length: 39\r\nconnection: close\r\n\r\nfault-proxy accepts only CONNECT here\r\n").await?;
         return Ok(());
     };
+    let _open = shared.hold(&client);
     let leftover = head[used..].to_vec();
     sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
     if shared.any_targets(&host) {

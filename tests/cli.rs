@@ -187,3 +187,53 @@ fn lint_finds_fixtures_next_to_a_rules_file_named_without_a_folder() {
         assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
     }
 }
+
+/// Starts the real daemon with `args`, returns the health `status` prints, and stops it.
+fn health_of(home: &std::path::Path, args: &[&str]) -> serde_json::Value {
+    use std::io::BufRead as _;
+    let mut daemon = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
+        .args(["serve", "--port", "0", "--control-port", "0"])
+        .args(args)
+        .env("FAULT_PROXY_HOME", home)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("start the daemon");
+    let mut lines = std::io::BufReader::new(daemon.stdout.take().expect("stdout")).lines().map_while(Result::ok);
+    let addr = lines.find_map(|l| l.trim().strip_prefix("control ").and_then(|r| r.split_whitespace().next().map(str::to_string)));
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
+        .arg("status")
+        .env("FAULT_PROXY_HOME", home)
+        .env("FAULT_PROXY_CONTROL", addr.unwrap_or_default())
+        .env_remove("FAULT_PROXY_SECRET")
+        .env_remove("FAULT_PROXY_SESSION")
+        .output();
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    let out = out.expect("run status");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    serde_json::from_slice::<serde_json::Value>(&out.stdout).expect("status prints JSON")["health"].clone()
+}
+
+#[test]
+fn serve_reports_who_started_it_and_refuses_a_bad_label() {
+    let home = std::env::temp_dir().join(format!("fp-cli-label-{}", std::process::id()));
+    let longest = "a".repeat(32);
+    assert_eq!(health_of(&home, &[])["started_by"], "cli");
+    let app = health_of(&home, &["--started-by", "desktop-app"]);
+    assert_eq!(app["started_by"], "desktop-app");
+    assert_eq!(app["active_sessions"], serde_json::json!([]), "`status` only looks");
+    assert_eq!(health_of(&home, &["--started-by", &longest])["started_by"], longest.as_str());
+    for bad in ["", "two words", "a\nb", "caf\u{e9}", &"a".repeat(33)] {
+        // A taken control port, so a label let through by mistake still ends instead of serving forever.
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = taken.local_addr().expect("addr").port().to_string();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
+            .args(["serve", "--port", "0", "--control-port", &port, "--started-by", bad])
+            .env("FAULT_PROXY_HOME", &home)
+            .output()
+            .expect("run fault-proxy");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains("1 to 32 letters"), "{bad:?}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}

@@ -12,7 +12,19 @@ The CLI and the MCP server are clients of this API. They cover most of it, with 
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/health` | `version`, `proxy` (its address), `ca_sha256`, `sessions` (names), `orphaned_flows` (requests and stream completions whose session had ended; recorded nowhere), `features` (e.g. `har_share`: clients check it before ending a session with a share-safe HAR) |
+| GET | `/v1/health` | `version`, `proxy` (its address), `ca_sha256`, `sessions` (names), `orphaned_flows` (requests and stream completions whose session had ended; recorded nowhere), `features` (e.g. `har_share`: clients check it before ending a session with a share-safe HAR), `started_by` (the `serve --started-by` label, `cli` without one), `active_sessions` (names of the sessions in use; empty = idle) |
+
+A session is in `active_sessions` while a proxy connection to it is open, or when its last use is within its ttl (30
+minutes for `default`; with ttl 0, until it is ended). Use is proxied traffic, creating the session, and any other API
+call on it that isn't a GET. Reading isn't use, and `/v1/health` touches no session, so polling it neither makes the
+daemon look busy nor keeps a session alive.
+
+This is what the daemon sees, not who is there: every API client has the same secret, so it can't tell yours from
+another's. Before stopping a daemon you started, leave out the sessions you created (work in your own, not
+`default`); any other name means someone else may need it. It can't see a device that is set to use the proxy but
+has sent nothing lately, or rules loaded with `serve --rules` that no request has reached. An open connection counts for the session its
+port, peer or address picks, whatever `X-Fault-Session` its requests carry. A daemon too old to send the field is
+unknown, not idle.
 
 ## Sessions
 

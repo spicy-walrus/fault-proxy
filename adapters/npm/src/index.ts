@@ -4,8 +4,8 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import type { Flow, FlowsReply, Match, Rule } from "./contract.ts";
-export type { Flow, FlowsReply, Match, Problem, Rule } from "./contract.ts";
+import type { Flow, FlowsReply, HealthReply, Match, Rule } from "./contract.ts";
+export type { Flow, FlowsReply, HealthReply, Match, Problem, Rule } from "./contract.ts";
 
 export interface ConnectOptions {
   /** Control API address, default $FAULT_PROXY_CONTROL or 127.0.0.1:8790. */
@@ -109,7 +109,8 @@ export class FaultProxy {
     return parsed as T;
   }
 
-  health(): Promise<{ version: string; proxy: string; ca_sha256: string; sessions: string[] }> {
+  /** The reply of a daemon this client's age: an older one leaves out the newer fields (read them as unknown, not idle). */
+  health(): Promise<HealthReply> {
     return this.call("GET", "/v1/health");
   }
 

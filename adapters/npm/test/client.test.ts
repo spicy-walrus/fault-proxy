@@ -12,11 +12,12 @@ import { FaultProxy, FaultProxyError, faultProxyFixtures, Session } from "../src
 
 import { Ajv2020 } from "ajv/dist/2020.js";
 import replies from "./replies.json" with { type: "json" };
-import type { FlowsReply, Problem } from "../src/index.ts";
+import type { FlowsReply, HealthReply, Problem } from "../src/index.ts";
 
 const ajv = new Ajv2020({ validateFormats: false });
 const isPage = ajv.compile<FlowsReply>(replies.FlowsReply);
 const isProblem = ajv.compile<Problem>(replies.Problem);
+const isHealth = ajv.compile<HealthReply>(replies.HealthReply);
 
 const BIN = process.env.FAULT_PROXY_BIN ?? resolve(import.meta.dirname, "../../../target/debug/fault-proxy");
 const HOME = mkdtempSync(join(tmpdir(), "fp-npm-"));
@@ -61,6 +62,18 @@ function getVia(proxyPort: number, host: string, path: string): Promise<string> 
 }
 
 const DOC = "version: 1\ntargets: [api.example.test]\nrules:\n  - id: down\n    match: { path: /v1/status }\n    respond: { status: 503 }\n    limits: { times: 1 }\n";
+
+test("health matches its contract and names the sessions in use", async () => {
+  const fp = await FaultProxy.connect();
+  const s = await fp.createSession("npm-health");
+  const health = await fp.health();
+  assert.ok(isHealth(health), ajv.errorsText(isHealth.errors));
+  assert.equal(health.started_by, "cli");
+  assert.ok(health.active_sessions.includes("npm-health"));
+  await s.end();
+  assert.ok(!(await fp.health()).active_sessions.includes("npm-health"));
+  assert.ok(!isHealth({ ...health, active_sessions: true }));
+});
 
 test("a session on its own port answers from its rules, counts, and closes its port when it ends", async () => {
   const fp = await FaultProxy.connect();

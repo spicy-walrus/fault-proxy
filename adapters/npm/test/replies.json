@@ -100,6 +100,64 @@
     "title": "FlowsReply",
     "type": "object"
   },
+  "HealthReply": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "active_sessions": {
+        "description": "The sessions in use, by anyone: a proxy connection is open, or there was traffic or an API call that isn't\nonly a read within the session's ttl (30 minutes for `default`). Empty: idle. The daemon can't tell its API\nclients apart, so leave out the sessions you created yourself.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "ca_sha256": {
+        "type": "string"
+      },
+      "features": {
+        "description": "What a client may need to check before a step it can't undo (ending a session).",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "orphaned_flows": {
+        "description": "Requests and stream completions whose session had ended: recorded nowhere, only counted.",
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "proxy": {
+        "description": "The main proxy listener's address.",
+        "type": "string"
+      },
+      "sessions": {
+        "description": "Every session's name.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "started_by": {
+        "description": "The label `serve --started-by` was given; `cli` without one.",
+        "type": "string"
+      },
+      "version": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "version",
+      "proxy",
+      "ca_sha256",
+      "sessions",
+      "orphaned_flows",
+      "features",
+      "started_by",
+      "active_sessions"
+    ],
+    "title": "HealthReply",
+    "type": "object"
+  },
   "Problem": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "properties": {

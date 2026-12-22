@@ -549,6 +549,66 @@ async fn control_api_needs_the_secret() {
 }
 
 #[tokio::test]
+async fn health_names_the_sessions_in_use_and_looking_is_not_use() {
+    let h = harness(TARGET, true).await;
+    let active = async || h.control.ok("GET", "/v1/health", None).await.unwrap()["active_sessions"].clone();
+    let unuse = |name: &str| h.shared.sessions.lock().unwrap().get_mut(name).unwrap().last_used = None;
+
+    for path in ["/v1/health", "/v1/sessions", "/v1/sessions/default/flows", "/v1/sessions/default/summary"] {
+        h.control.ok("GET", path, None).await.unwrap();
+    }
+    assert_eq!(active().await, serde_json::json!([]), "only looked at: idle");
+
+    h.control.ok("POST", "/v1/sessions", Some(r#"{"name":"lane"}"#)).await.unwrap();
+    let last_active = || h.shared.sessions.lock().unwrap().get("lane").unwrap().last_active;
+    let before = last_active();
+    assert_eq!(active().await, serde_json::json!(["lane"]), "someone made a session");
+    assert_eq!(last_active(), before, "health keeps no session alive");
+    unuse("lane");
+
+    h.control.ok("POST", "/v1/sessions/default/mark", None).await.unwrap();
+    assert_eq!(active().await, serde_json::json!(["default"]), "an API call that isn't a read");
+    unuse("default");
+    https(&h, &h.proxy_ca, &get("/v1/bills")).await.unwrap();
+    // The connection's own hold goes a moment after the client sees it close: wait it out, so only traffic is left.
+    let connected = || Arc::strong_count(&h.shared.sessions.lock().unwrap().get("default").unwrap().open) > 1;
+    let closed = async || {
+        for _ in 0..100 {
+            if !connected() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the closed connection is still counted");
+    };
+    closed().await;
+    assert_eq!(active().await, serde_json::json!(["default"]), "proxied traffic");
+
+    // Connected with nothing recent recorded, decrypted (a target) and tunnelled (not one): both still in use.
+    let decrypted = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap();
+    unuse("default");
+    assert_eq!(active().await, serde_json::json!(["default"]), "an open connection to a target");
+    drop(decrypted);
+    closed().await;
+    assert_eq!(active().await, serde_json::json!([]));
+
+    let mut tunnel = TcpStream::connect(h.proxy).await.unwrap();
+    tunnel.write_all(format!("CONNECT 127.0.0.1:{} HTTP/1.1\r\n\r\n", h.upstream_port).as_bytes()).await.unwrap();
+    for _ in 0..100 {
+        if default_summary(&h).by_outcome.contains_key("tunnelled") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(default_summary(&h).by_outcome.get("tunnelled"), Some(&1));
+    unuse("default");
+    assert_eq!(active().await, serde_json::json!(["default"]), "an open tunnel");
+    drop(tunnel);
+    closed().await;
+    assert_eq!(active().await, serde_json::json!([]), "idle again");
+}
+
+#[tokio::test]
 async fn arm_over_the_api_then_see_it_in_flows_summary_and_wait() {
     // [19, 21] a test step arms a rule, drives the app, waits for the call and checks the evidence
     let h = harness(TARGET, false).await;

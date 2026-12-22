@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,11 @@ pub struct Session {
     /// Ended after this long without traffic or API calls; None = never.
     pub ttl: Option<Duration>,
     pub last_active: Instant,
+    /// The last traffic, or API call that wasn't only a read (creating the session included); None = never used.
+    /// Unlike `last_active`, a viewer polling this session doesn't move it.
+    pub last_used: Option<Instant>,
+    /// Each open proxy connection holds a clone (`Shared::hold`): a count above one means a client is connected.
+    pub open: Arc<()>,
     /// Opt-in body capture for fixtures (None = off, the default).
     pub capture: Option<crate::capture::CaptureConfig>,
     pub captures: crate::capture::Captures,
@@ -81,7 +87,7 @@ impl Sessions {
     pub fn new(default_doc: &Document, seed: u64, now: Instant) -> Result<Self, String> {
         let mut map = BTreeMap::new();
         let engine = Engine::new(default_doc, seed, now)?;
-        map.insert(DEFAULT.into(), Session { name: DEFAULT.into(), client: ClientMatch::default(), engine, flows: FlowLog::default(), listener: None, ttl: None, last_active: now, capture: None, captures: Default::default(), no_cache: false, instance: 0 });
+        map.insert(DEFAULT.into(), Session { name: DEFAULT.into(), client: ClientMatch::default(), engine, flows: FlowLog::default(), listener: None, ttl: None, last_active: now, last_used: None, open: Arc::default(), capture: None, captures: Default::default(), no_cache: false, instance: 0 });
         Ok(Self { map, seed, next_instance: 1, orphaned: 0 })
     }
 
@@ -94,7 +100,7 @@ impl Sessions {
             return Err(format!("session {} already claims that client", other.name));
         }
         let engine = Engine::new(doc, seed.unwrap_or(self.seed), now)?;
-        self.map.insert(name.into(), Session { name: name.into(), client, engine, flows: FlowLog::default(), listener: None, ttl: Some(DEFAULT_TTL), last_active: now, capture: None, captures: Default::default(), no_cache: false, instance: self.next_instance });
+        self.map.insert(name.into(), Session { name: name.into(), client, engine, flows: FlowLog::default(), listener: None, ttl: Some(DEFAULT_TTL), last_active: now, last_used: Some(now), open: Arc::default(), capture: None, captures: Default::default(), no_cache: false, instance: self.next_instance });
         self.next_instance += 1;
         Ok(())
     }
@@ -123,6 +129,20 @@ impl Sessions {
         self.map
             .values()
             .map(|s| SessionInfo { name: s.name.clone(), client: s.client.clone(), rules: s.engine.rules().len(), flows: s.flows.summary().total, ttl_secs: s.ttl.map(|t| t.as_secs()) })
+            .collect()
+    }
+
+    /// The sessions in use: a proxy connection is open, or the last use is within the session's ttl (`default`, which
+    /// has none, gets `DEFAULT_TTL`; a session created to never expire counts until it is ended).
+    pub fn active(&self, now: Instant) -> Vec<String> {
+        self.map
+            .values()
+            .filter(|s| {
+                let window = if s.name == DEFAULT { Some(DEFAULT_TTL) } else { s.ttl };
+                Arc::strong_count(&s.open) > 1
+                    || s.last_used.is_some_and(|t| window.is_none_or(|w| now.saturating_duration_since(t) <= w))
+            })
+            .map(|s| s.name.clone())
             .collect()
     }
 
@@ -161,6 +181,7 @@ impl Sessions {
         match self.by_instance_mut(instance) {
             Some(s) => {
                 s.last_active = started.max(s.last_active);
+                s.last_used = s.last_used.max(Some(started));
                 Some(s.flows.record(flow, started))
             }
             None => {
@@ -276,6 +297,28 @@ mod tests {
         assert_eq!(names, vec!["busy", "default", "forever"]);
         assert!(s.expire(later + DEFAULT_TTL * 2).contains(&"busy".to_string()));
         assert!(s.get(DEFAULT).is_some(), "default never expires");
+    }
+
+    #[test]
+    fn active_means_used_within_the_ttl_or_connected_now_and_reads_do_not_count() {
+        let t0 = Instant::now();
+        let mut s = Sessions::new(&doc(), 1, t0).unwrap();
+        assert!(s.active(t0).is_empty(), "a fresh daemon is idle");
+        s.create("short", ClientMatch::default(), &doc(), None, t0).unwrap();
+        s.get_mut("short").unwrap().ttl = Some(Duration::from_secs(60));
+        s.create("forever", ClientMatch::default(), &doc(), None, t0).unwrap();
+        s.get_mut("forever").unwrap().ttl = None;
+        s.record(0, NewFlow::default(), t0);
+        assert_eq!(s.active(t0 + Duration::from_secs(60)), vec!["default", "forever", "short"]);
+        s.touch("short", t0 + Duration::from_secs(60));
+        assert_eq!(s.active(t0 + Duration::from_secs(61)), vec!["default", "forever"], "a read keeps short alive, not in use");
+        assert_eq!(s.active(t0 + DEFAULT_TTL), vec!["default", "forever"]);
+        let later = t0 + DEFAULT_TTL + Duration::from_secs(1);
+        assert_eq!(s.active(later), vec!["forever"]);
+        let connection = s.get(DEFAULT).unwrap().open.clone();
+        assert_eq!(s.active(later), vec!["default", "forever"], "connected, however long ago it started");
+        drop(connection);
+        assert_eq!(s.active(later), vec!["forever"]);
     }
 
     #[test]

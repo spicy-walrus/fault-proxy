@@ -53,6 +53,9 @@ enum Command {
         /// PEM file of a CA to trust for upstream TLS: the upstream proxy's own CA, if it decrypts too.
         #[arg(long, requires = "upstream_proxy")]
         upstream_ca: Option<PathBuf>,
+        /// Who is starting this daemon, shown in its health: 1 to 32 letters, digits, - or _.
+        #[arg(long, default_value = "cli", value_parser = label)]
+        started_by: String,
     },
     /// Sessions: one per device or test, each with its own rules, counters and flows.
     Session {
@@ -281,6 +284,13 @@ enum PeerAction {
     Rm { name: String },
 }
 
+fn label(s: &str) -> Result<String, String> {
+    if s.len() > 32 || fault_proxy::sessions::check_name(s).is_err() {
+        return Err("use 1 to 32 letters, digits, - or _".into());
+    }
+    Ok(s.into())
+}
+
 fn endpoint(s: &str) -> Result<SocketAddr> {
     let a = match s.parse::<SocketAddr>() {
         Ok(a) => a,
@@ -360,7 +370,7 @@ async fn main() -> Result<()> {
     let dir = client::config_dir();
     let session = format!("/v1/sessions/{}", cli.session);
     match cli.command {
-        Command::Serve { bind, port, control_port, rules: rules_file, seed, wireguard, wg_port, upstream_proxy, upstream_ca } => {
+        Command::Serve { bind, port, control_port, rules: rules_file, seed, wireguard, wg_port, upstream_proxy, upstream_ca, started_by } => {
             let upstream_ca = match upstream_ca {
                 Some(f) => {
                     let pem = std::fs::read_to_string(&f).with_context(|| format!("read {}", f.display()))?;
@@ -375,6 +385,7 @@ async fn main() -> Result<()> {
                 bind: bind.parse().with_context(|| format!("--bind {bind}: not an IP address"))?,
                 upstream_proxy,
                 upstream_ca,
+                started_by,
                 ..Default::default()
             };
             serve(&dir, base, port, control_port, rules_file, seed, wireguard.then_some(wg_port)).await

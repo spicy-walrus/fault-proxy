@@ -439,6 +439,7 @@ async fn route_stream<S>(mut phone: S, mut dst: SocketAddr, shared: Arc<Shared>,
 where
     S: AsyncRead + AsyncWrite + proxy::Linger + Unpin + Send + 'static,
 {
+    let _open = shared.hold(&client);
     // Peek: a CONNECT (a Wi-Fi HTTP proxy still set on the phone) and/or a TLS ClientHello, read until either is
     // whole (a hello split across packets is still read for its name), within a size and time bound.
     let mut head = read_head(&mut phone, Vec::new()).await?;
@@ -578,7 +579,7 @@ mod tests {
         });
         let dst: SocketAddr = "127.0.0.1:443".parse().unwrap();
         let phone = Client { source: "10.66.0.2".parse().unwrap(), wireguard_peer: Some("pixel".into()), port: None };
-        tokio::spawn(route_stream(phone_io, dst, shared, phone, Instant::now()));
+        tokio::spawn(route_stream(phone_io, dst, shared.clone(), phone, Instant::now()));
         let mut roots = rustls::RootCertStore::empty();
         roots.add(ca.cert_der().to_vec().into()).unwrap();
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
@@ -588,7 +589,8 @@ mod tests {
             .with_no_client_auth();
         let handshake = tokio_rustls::TlsConnector::from(Arc::new(config)).connect(ServerName::try_from("api.example.com").unwrap(), client_io);
         let tls = tokio::time::timeout(Duration::from_secs(10), handshake).await.expect("in time");
-        assert!(tls.is_ok(), "decrypted with a leaf for api.example.com: {:?}", tls.err());
+        assert!(tls.is_ok(), "decrypted with a leaf for api.example.com: {:?}", tls.as_ref().err());
+        assert_eq!(shared.sessions.lock().unwrap().active(Instant::now()), ["default"], "a connected phone is use, before any request");
     }
 
     /// The same handshake carried in two TLS records, the first with `first` bytes of it.

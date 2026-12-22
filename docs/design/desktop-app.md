@@ -34,7 +34,8 @@ ids become `{id}`, and the path can be changed. It happens once, or every time u
 
 **Closing undoes it.** Closing the window or choosing Quit takes back every fault this copy of the app armed, and asks first if one is still
 waiting. Closing again while it asks counts as a yes. Quit from the Dock and logging out can't be asked about: they undo it straight away.
-If that isn't possible, because the app crashed or zesty didn't answer, the next opening shows what was left, with Undo.
+If that isn't possible, because the app crashed or zesty didn't answer in time, the next opening shows what was left, with Undo. A fault still
+on its way to zesty is waited for, and one that got no answer stays on the list for a minute, as it may yet be armed.
 
 To know its own faults from anyone else's, each open copy keeps a private list of what it armed (session, rule id, host, method, path) in
 `~/Library/Application Support/dev.zesty.studio/armed`, and holds a lock on it. A list that is locked belongs to a copy that is still open, and

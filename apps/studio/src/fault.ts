@@ -111,6 +111,9 @@ export function served(flow: Flow): string {
 /** `next`, still knowing the served request once the daemon has dropped it. A rule with no hits was reset: it starts again. */
 export const settle = (last: Check | undefined, next: Check): Check => ({ ...next, served: next.served ?? (next.rule?.hits === 0 ? null : (last?.served ?? null)) });
 
+/** `a` after a check. Once its rule was seen, a lost reply no longer matters. */
+export const checked = (a: Armed, check: Check): Armed => ({ ...a, arm: a.arm ?? check.rule?.arm ?? null, check: settle(a.check, check), problem: undefined, undone: a.undone && !(a.arm === null && check.rule) });
+
 export interface Standing {
   /** It can still handle a request. */
   live: boolean;
@@ -132,7 +135,7 @@ export function standing(a: Armed): Standing {
   if (a.undone) return { live, text: done ? `${done} Undone since.` : "Undone. It fails nothing more." };
   if (problem === "ended") return { live, text: done ? `${done} The session has ended since.` : "The session ended before this was served, so it is gone." };
   if (a.arm === null && !done && !rule) return check ? { live, text: "This was not armed: zesty never got it." } : { live, text: "This may be armed: zesty didn’t answer." };
-  if (check && !rule) return { live, text: done ? `${done} It isn’t armed any more.` : "This isn’t armed any more: someone removed it, or the session was started afresh." };
+  if (check && !rule) return { live, text: done ? (w.once ? done : `${done} It isn’t armed any more.`) : "This isn’t armed any more: someone removed it, or the session was started afresh." };
   const text = done
     ? live
       ? `${done} ${rule!.hits} ${rule!.hits === 1 ? "time" : "times"} so far, and still armed.`

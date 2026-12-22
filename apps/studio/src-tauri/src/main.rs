@@ -184,8 +184,12 @@ async fn ask(client: &Client, method: &str, path: &str, body: Option<&str>) -> R
 #[derive(Default)]
 struct Faults {
     journal: Mutex<Journal>,
+    /// Held while one is on its way to the daemon: until it has answered, a rule that isn't there may still come.
+    arming: tokio::sync::Mutex<()>,
     /// The page is asking whether to undo them and close.
     asked: AtomicBool,
+    /// Nothing more may be armed.
+    closing: AtomicBool,
 }
 
 impl Faults {
@@ -199,12 +203,27 @@ impl Faults {
     }
 }
 
+/// Microseconds since 1970.
+fn now() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros()
+}
+
+/// Whether "no such rule" is the last word on it. An arm that got no answer may still be on its way: the daemon can be slow
+/// to read what it was sent. After a minute it is not.
+fn settled(entry: &Entry) -> bool {
+    let sent: u128 = entry.id.strip_prefix(OURS).and_then(|n| n.parse().ok()).unwrap_or_default();
+    entry.arm.is_some() || now().saturating_sub(sent) > 60_000_000
+}
+
 async fn arm_in(client: &Client, faults: &Faults, session: &str, flow: u64, wanted: Wanted) -> Result<Entry, Problem> {
     fault_proxy::sessions::check_name(session).map_err(|_| Problem::Refused)?;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros();
-    let id = format!("{OURS}{now}");
+    let id = format!("{OURS}{}", now());
     let rule = rule(&id, &wanted).ok_or(Problem::Refused)?.to_string();
     let mut entry = Entry { control: client.addr, session: session.into(), id, arm: None, flow, wanted };
+    let _arming = faults.arming.lock().await;
+    if faults.closing.load(Ordering::Relaxed) {
+        return Err(Problem::Refused);
+    }
     // Written down first, for a crash that comes before the answer.
     faults.journal().armed(entry.clone());
     let problem = match ask(client, "POST", &format!("/v1/sessions/{session}/rules"), Some(&rule)).await {
@@ -235,12 +254,15 @@ fn ours(id: &str) -> bool {
 
 /// Take back one of this copy's own faults. There is no way to name another's.
 async fn undo_in(client: &Client, faults: &Faults, id: &str) -> Result<(), Problem> {
-    let Some(Entry { session, arm, .. }) = faults.at(client).into_iter().find(|e| e.id == id) else {
+    let Some(entry) = faults.at(client).into_iter().find(|e| e.id == id) else {
         return Ok(()); // undone already
     };
-    let only = arm.map(|arm| format!("?arm={arm}")).unwrap_or_default();
+    let session = &entry.session;
+    let only = entry.arm.map(|arm| format!("?arm={arm}")).unwrap_or_default();
     match ask(client, "DELETE", &format!("/v1/sessions/{session}/rules/{id}{only}"), None).await?.0 {
-        200 | 404 => faults.journal().gone(id), // gone already is as good
+        200 => faults.journal().gone(id),
+        404 if settled(&entry) => faults.journal().gone(id), // gone already is as good
+        404 => {}
         _ => return Err(Problem::Unsure),
     }
     Ok(())
@@ -254,6 +276,7 @@ async fn undo(id: String, faults: State<'_, Faults>) -> Result<(), Problem> {
 /// Take back all of them. One that can't be undone now stays in the journal, for the next opening.
 async fn undo_all(client: &Client, faults: &Faults, limit: Duration) {
     let all = async {
+        let _none_on_its_way = faults.arming.lock().await;
         for entry in faults.at(client) {
             let _ = undo_in(client, faults, &entry.id).await;
         }
@@ -261,13 +284,22 @@ async fn undo_all(client: &Client, faults: &Faults, limit: Duration) {
     let _ = tokio::time::timeout(limit, all).await;
 }
 
-/// This copy's faults that can still fail a request. One that is used up, or gone with its session, is tidied away.
+/// This copy's faults that can still fail a request. One that is used up, or gone with its session, is tidied away, but not
+/// while the request that used it up is still held.
 async fn waiting(client: &Client, faults: &Faults, limit: Duration) -> Vec<Entry> {
     let mut found = Vec::new();
     let all = async {
-        for entry in faults.at(client) {
+        let _none_on_its_way = faults.arming.lock().await;
+        for mut entry in faults.at(client) {
             match check_in(client, &entry.session, entry.flow, Some(&entry.id)).await {
-                Ok(Check { rule: Some(rule), .. }) if rule["remaining"] != 0 => found.push(entry),
+                Ok(Check { rule: Some(rule), .. }) if rule["remaining"] != 0 => {
+                    if entry.arm.is_none() {
+                        entry.arm = rule["arm"].as_u64();
+                        faults.journal().armed(entry.clone());
+                    }
+                    found.push(entry);
+                }
+                Ok(Check { rule: Some(_), served: None, .. }) => {}
                 Ok(_) | Err(Problem::Ended) => drop(undo_in(client, faults, &entry.id).await),
                 Err(_) => {}
             }
@@ -287,6 +319,7 @@ async fn left(faults: State<'_, Faults>) -> Result<Vec<Entry>, Problem> {
 /// Undo this copy's faults, then close. A daemon that doesn't answer can't keep the app open.
 #[tauri::command]
 async fn close(window: tauri::Window) {
+    window.state::<Faults>().closing.store(true, Ordering::Relaxed);
     undo_all(&client(), &window.state::<Faults>(), Duration::from_secs(3)).await;
     let _ = window.destroy();
 }
@@ -415,6 +448,7 @@ fn main() {
             // Quit from the Dock, or by logging out, comes straight here: too late to ask, not to undo.
             if let tauri::RunEvent::Exit = event {
                 let faults = app.state::<Faults>();
+                faults.closing.store(true, Ordering::Relaxed);
                 tauri::async_runtime::block_on(undo_all(&client(), &faults, Duration::from_secs(2)));
                 drop(std::mem::take(&mut *faults.journal()));
             }
@@ -698,13 +732,89 @@ mod tests {
     }
 
     #[test]
+    fn closing_waits_for_an_arm_that_is_on_its_way() {
+        // The daemon takes 200 ms to arm. An undo that didn't wait would go without the token, or find no rule and forget it.
+        let slow = |limit: u64| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let client = Client::new(listener.local_addr().unwrap(), SECRET.into());
+            let server = std::thread::spawn(move || {
+                let mut asked = Vec::new();
+                for (wait, status, body) in [(200, 201, r#"{"arm":7}"#), (0, 200, "{}")] {
+                    listener.set_nonblocking(false).unwrap();
+                    let (mut sock, _) = listener.accept().unwrap();
+                    let mut request = [0; 4096];
+                    let n = sock.read(&mut request).unwrap();
+                    asked.push(String::from_utf8_lossy(&request[..n]).split(" HTTP").next().unwrap().to_string());
+                    std::thread::sleep(Duration::from_millis(wait));
+                    let _ = write!(sock, "HTTP/1.1 {status} x\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                    if limit < 200 {
+                        break; // nothing more is asked
+                    }
+                }
+                asked
+            });
+            let faults = Faults::default();
+            let kept = tauri::async_runtime::block_on(async {
+                let arming = arm_in(&client, &faults, "phone", 3, wanted(json!({"kind": "no_connection"}), true));
+                let closing = async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    undo_all(&client, &faults, Duration::from_millis(limit)).await;
+                    faults.at(&client)
+                };
+                tokio::join!(arming, closing).1
+            });
+            (kept, server.join().unwrap())
+        };
+        let (kept, asked) = slow(5000);
+        assert_eq!(kept, []);
+        assert!(asked[1].starts_with("DELETE /v1/sessions/phone/rules/studio-") && asked[1].ends_with("?arm=7"), "{asked:?}");
+        // Out of time: it stays on the list, for the next opening.
+        let (kept, asked) = slow(50);
+        assert_eq!((kept.len(), asked.len()), (1, 1));
+    }
+
+    #[test]
+    fn an_arm_that_got_no_answer_is_not_forgotten_while_it_may_still_arrive() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros();
+        let (fresh, old) = (format!("{OURS}{now}"), format!("{OURS}{}", now - 61_000_000));
+        for (id, arm, kept) in [(&fresh, None, 1), (&fresh, Some(7), 0), (&old, None, 0)] {
+            let (left, _) = answered(vec![(404, json!({}))], async |c| {
+                let faults = holding(&c, &[(id, arm)]);
+                undo_in(&c, &faults, id).await.unwrap();
+                faults.at(&c).len()
+            });
+            assert_eq!(left, kept, "{id} {arm:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_armed_once_the_app_is_closing() {
+        let faults = Faults::default();
+        faults.closing.store(true, Ordering::Relaxed);
+        let (armed, requests) = answered(vec![(201, json!({"arm": 7}))], async |c| arm_in(&c, &faults, "phone", 3, wanted(json!({"kind": "no_connection"}), true)).await);
+        assert_eq!((armed, requests.len()), (Err(Problem::Refused), 0));
+        assert_eq!(faults.journal().entries, []);
+    }
+
+    #[test]
+    fn a_rule_found_after_a_lost_reply_is_known_by_its_token_from_then_on() {
+        let (known, _) = answered(vec![(200, json!({"rules": [{"id": "studio-1", "arm": 9, "remaining": 1}]})), (404, json!({})), (404, json!({}))], async |c| {
+            let faults = holding(&c, &[("studio-1", None)]);
+            waiting(&c, &faults, Duration::from_secs(5)).await;
+            faults.at(&c)
+        });
+        assert_eq!(known[0].arm, Some(9));
+    }
+
+    #[test]
     fn only_a_fault_that_can_still_be_met_is_waiting_and_a_spent_one_is_tidied_away() {
         let session = |rules: Value| (200, json!({ "rules": rules }));
         let none = || (404, json!({}));
         for (replies, count, kept) in [
             (vec![session(json!([{"id": "studio-1", "remaining": 1}])), none(), none()], 1, 1),
             (vec![session(json!([{"id": "studio-1", "remaining": null}])), none(), none()], 1, 1),
-            (vec![session(json!([{"id": "studio-1", "remaining": 0}])), none(), none(), (200, json!({}))], 0, 0),
+            (vec![session(json!([{"id": "studio-1", "remaining": 0, "hits": 1}])), none(), none(), (200, json!({}))], 0, 1), // held
+            (vec![session(json!([{"id": "studio-1", "remaining": 0, "hits": 1}])), (200, json!({"flows": [{"id": 5}]})), none(), (200, json!({}))], 0, 0),
             (vec![session(json!([])), none(), none(), none()], 0, 0),
             (vec![none(), none()], 0, 0),
             (vec![(500, json!({}))], 0, 1),

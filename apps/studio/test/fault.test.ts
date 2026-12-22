@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Flow, FlowExplained, RuleStatus } from "../../../adapters/npm/src/contract.ts";
-import { fromStudio, join, promise, served, settle, standing, template, worked, type Armed, type Check, type Wanted } from "../src/fault.ts";
+import { checked, fromStudio, join, promise, served, settle, standing, template, worked, type Armed, type Check, type Wanted } from "../src/fault.ts";
 
 const wanted = (more: Partial<Wanted> = {}): Wanted => ({ host: "api.example.com", method: "GET", path: "/v1/bills/{id}", fault: { kind: "error", status: 503 }, once: true, ...more });
 const slow = { kind: "slow", ms: 5000 } as const;
@@ -94,7 +94,19 @@ test("a lost reply is shown as it is: perhaps armed, then what the check finds",
   assert.equal(lost(undefined, { problem: "unsure" }).live, true);
   assert.match(lost({ rule: rule(0, 1) }).text, /^Armed\. Waiting/);
   assert.deepEqual(lost({}), { live: false, text: "This was not armed: zesty never got it." });
-  assert.equal(lost({ served: flow("served") }).text, "Served: your app got a 503. It isn’t armed any more.");
+  assert.equal(lost({ served: flow("served") }).text, "Served: your app got a 503.");
+});
+
+test("a rule that was seen is never said not to have been armed", () => {
+  const nothing: Check = { explained: null, rule: null, served: null };
+  const lost = armed(undefined, { arm: null });
+  const seen = checked(lost, { ...nothing, rule: rule(0, 1) });
+  assert.equal(seen.arm, 7);
+  assert.match(standing(checked(seen, nothing)).text, /isn’t armed any more/);
+  assert.match(standing(checked(lost, nothing)).text, /was not armed/);
+  // One that arrives after it was undone is armed after all.
+  assert.equal(standing(checked({ ...lost, undone: true }, { ...nothing, rule: rule(0, 1) })).live, true);
+  assert.equal(standing(checked({ ...seen, undone: true }, { ...nothing, rule: rule(0, 1) })).live, false);
 });
 
 test("a fault that is armed and not on screen comes back, once", () => {
@@ -120,7 +132,8 @@ test("undone, removed, ended: it is no longer armed, and says which", () => {
   assert.match(text(armed({ rule: rule(0, 1) }, { undone: true })), /^Undone\. It fails nothing more/);
   assert.match(text(armed({ served: flow("throttled", { status: 200 }) }, { undone: true })), /^Served: .* Undone since/);
   assert.match(text(armed({})), /isn’t armed any more: someone removed it/);
-  assert.match(text(armed({ served: flow("served") })), /^Served: .* It isn’t armed any more/);
+  assert.equal(text(armed({ served: flow("served") })), "Served: your app got a 503.", "once is once");
+  assert.match(text(armed({ served: flow("served") }, { wanted: wanted({ once: false }) })), /^Served: .* It isn’t armed any more/);
   assert.match(text(armed({ rule: rule(0, 1) }, { problem: "ended" })), /session ended before this was served/);
   assert.match(text(armed({ served: flow("served") }, { problem: "ended" })), /^Served: .*session has ended since/);
 });

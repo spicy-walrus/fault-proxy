@@ -5,7 +5,7 @@
   import type { Flow, FlowEvent } from "../../../adapters/npm/src/contract.ts";
   import Detail from "./Detail.svelte";
   import FailNext from "./FailNext.svelte";
-  import { join, settle, standing, type Armed, type Check, type Problem } from "./fault.ts";
+  import { checked, join, standing, type Armed, type Check, type Problem } from "./fault.ts";
   import FlowList from "./FlowList.svelte";
   import { KEEP, find, merge } from "./flows.ts";
   import Panel from "./Panel.svelte";
@@ -81,19 +81,20 @@
   /** Ask how each fault stands. Nothing is guessed from the rows: it may be in a session that isn't on screen. */
   async function look() {
     await Promise.all(faults.map(async asked => {
-      const answer = await invoke<Check>("check", { session: asked.session, flow: asked.flow, id: asked.id }).then(
-        check => ({ check: settle(asked.check, check), problem: undefined }),
-        (problem: Problem) => ({ problem }),
+      const change = await invoke<Check>("check", { session: asked.session, flow: asked.flow, id: asked.id }).then(
+        check => (a: Armed) => checked(a, check),
+        (problem: Problem) => (a: Armed) => ({ ...a, problem }),
       );
-      change(asked.id, answer);
+      faults = faults.map(a => (a.id === asked.id ? change(a) : a));
     }));
   }
   $effect(() => {
-    const timer = setInterval(look, 1000);
-    return () => clearInterval(timer);
+    const timers = [setInterval(look, 1000), setInterval(findLeft, 10_000)];
+    return () => timers.forEach(clearInterval);
   });
 
-  /** What is armed and not on screen: left by a crash, or by a page that was loaded again. */
+  /** What is armed and not on screen: left by a crash or by a page that was loaded again, or armed after all, long after
+   * it was sent. */
   async function findLeft() {
     add(...(await invoke<Armed[]>("left")));
   }

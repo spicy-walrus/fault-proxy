@@ -112,10 +112,13 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
    never matches a request whose body was too big to keep. A HAR is full local evidence (file mode `0600`); `har --share` writes
    one meant to leave the machine: id-like path segments as `{id}`, no bodies, marked `_shared` so clients refuse
    an older daemon's full HAR. Rule names, hosts and word-like path segments remain: review it before sending.
-   A request belongs to the session it arrived under. If that session ends (or is replaced by one of the same
-   name) before the request is decided, a read is forwarded with no rules and a write is blocked; a write held by
-   a rule's delay is refused when its session ended during the delay. Those are recorded nowhere, only counted as
-   `orphaned_flows` in `/v1/health`. A streamed flow still going when its session ends keeps the row the summary
+   Each request uses the session matched when it arrives, so a later request on the same connection can use a replacement session’s write grants.
+   If the original session ends before the decision, a read goes through without rules and a write gets 403.
+   The proxy checks writes again after a rule delay and once the upstream connection is ready, just before dispatch.
+   If the session has ended, the proxy returns 403 without sending the write. It counts the orphan in
+   `orphaned_flows` in `/v1/health`. A write already handed to the connection, such as one waiting for an
+   HTTP/2 stream, can still go out after the session ends. The proxy finishes sending a body already in progress.
+   A streamed flow still going when its session ends keeps the row the summary
    and HAR were built from (`throttled-pending`); its completion, with no session left, is counted there too.
 6. **One CA per home folder**, stored there with `0600` permissions, never in a repository. Its SHA-256
    fingerprint is shown by `fault-proxy ca show` so trust can be checked on each device. Each new CA gets its own

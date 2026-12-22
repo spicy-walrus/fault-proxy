@@ -15,7 +15,7 @@ use anyhow::{Context as _, Result, anyhow};
 use bytes::Bytes;
 use futures_util::stream;
 use rama::{Layer, Service};
-use rama::error::{BoxError, extra::OpaqueError};
+use rama::error::{BoxError, CauseExt, extra::OpaqueError};
 use rama::extensions::{Egress, Extension, Extensions, ExtensionsRef};
 use rama::graceful::WeakScope;
 use rama::http::body::util::BodyExt as _;
@@ -23,7 +23,8 @@ use rama::http::client::{EasyHttpWebClient, HttpConnectorLayer, HttpPooledConnec
 use rama::http::layer::remove_header::{RemoveRequestHeaderLayer, RemoveResponseHeaderLayer};
 use rama::http::server::HttpServer;
 use rama::http::{Body, HeaderName, HeaderValue, Request, Response, StatusCode, Version, header};
-use rama::layer::MapInputLayer;
+use rama::layer::{HijackLayer, MapInputLayer};
+use rama::matcher::match_fn;
 use rama::service::service_fn;
 use rama::net::client::pool::{PoolPartition, ReuseKey};
 use rama::net::client::{ConnectRequest, ProxyRoute};
@@ -115,8 +116,7 @@ impl Shared {
         self.sessions.lock().ok().and_then(|mut s| s.record(instance, flow, started))
     }
 
-    /// Whether session `instance` ended (or was replaced) since a request was decided under it: a write held back by
-    /// a rule's delay must not reach the backend after its policy is gone. Counted as orphaned when it has.
+    /// A write held during a rule delay or connection setup is orphaned if its original session ended.
     pub fn ended_since(&self, instance: u64) -> bool {
         // A poisoned lock can't prove the session is still there: fail closed (the write is not sent).
         self.sessions.lock().map_or(true, |mut s| {
@@ -390,7 +390,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     let bytes = Body::with_limit(body, MAX_BODY).collect().await.map_err(|e| anyhow!("read request body: {e}"))?.to_bytes();
     let json: Option<Value> = serde_json::from_slice(&bytes).ok();
     let write = engine::is_write(&method);
-    // Refused when a delayed write's session ended before it went out (recorded nowhere: the session is gone).
+    // A refused write has no flow to record once its session is gone.
     let ended_reply = || json_response(StatusCode::FORBIDDEN, r#"{"error":"blocked-by-fault-proxy","reason":"the session ended before this write was sent"}"#);
 
     let (decision, no_cache) = {
@@ -425,8 +425,10 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         outcome: outcome.into(),
         rule: rule.map(str::to_string),
     };
-    // The backend couldn't be reached: a 502 and an `upstream-error` flow, whether or not a rule matched.
     let upstream_error = |e: BoxError, rule: Option<&str>| -> Result<Response, BoxError> {
+        if write && e.has_cause::<EndedWrite>() {
+            return Ok(ended_reply());
+        }
         shared.record(session, flow(Some(502), "upstream-error", rule), started);
         eprintln!("upstream {method} {host}: {e}"); // never the path: it can carry account ids
         Ok(json_response(StatusCode::BAD_GATEWAY, UPSTREAM_ERROR))
@@ -449,9 +451,12 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             Request::from_parts(next, Body::from(bytes.clone()))
         };
         let req = request(reuse);
+        if write {
+            req.extensions().insert(WriteSession(session));
+        }
         let probe = reuse.filter(|_| bytes.is_empty()).map(|_| req.extensions().insert_arc(Arc::<Attempt>::default()));
         let result = client.serve(req).await;
-        let mut resp = if probe.is_some_and(|p| p.retry(&result)) { client.serve(request(None)).await } else { result }.map_err(|e| anyhow!("{e}"))?;
+        let mut resp = if probe.is_some_and(|p| p.retry(&result)) { client.serve(request(None)).await } else { result }.map_err(OpaqueError::into_box_error)?;
         // "I also speak HTTP/3": the app would remember that for a day or more, and HTTP/3 goes past an HTTP proxy. (The
         // HTTP/2 frame that says the same never gets here: Rama's client drops it unless an observer asks for it.)
         resp.headers_mut().remove(header::ALT_SVC);
@@ -642,6 +647,14 @@ pub fn respond(answer: &Answer, rules_dir: &Path) -> Result<Response, BoxError> 
     Ok(resp)
 }
 
+#[derive(Debug)]
+struct WriteSession(u64);
+impl Extension for WriteSession {}
+
+#[derive(Debug, thiserror::Error)]
+#[error("write session ended")]
+struct EndedWrite;
+
 // The dial layer runs only on a pool miss. Snapshot plaintext reads just before dispatch.
 #[derive(Debug, Default)]
 struct Attempt(OnceLock<Option<(BytesRWTrackerHandle, usize)>>);
@@ -685,6 +698,15 @@ fn upstream_client(shared: &Arc<Shared>) -> Result<Upstream, BoxError> {
         (Some(ca), true) => TlsClientConfig::default_http().try_with_extra_server_trust_anchors([CertificateDer::from(ca.clone())])?,
         (None, true) => TlsClientConfig::default_http(),
     };
+    // Check after DNS, dial and TLS. An error bypasses response rewrites, faults and flow recording.
+    let owner = Arc::downgrade(shared);
+    let guard = HijackLayer::new(
+        match_fn(move |req: &Request| {
+            req.extensions().get_ref::<WriteSession>()
+                .is_some_and(|session| owner.upgrade().is_none_or(|shared| shared.ended_since(session.0)))
+        }),
+        service_fn(|_: Request| async { Err::<Response, _>(EndedWrite) }),
+    );
     let client = EasyHttpWebClient::connector_builder(shared.scope.clone())
         .with_default_tcp_connector()
         .with_default_dns_connector()
@@ -706,7 +728,7 @@ fn upstream_client(shared: &Arc<Shared>) -> Result<Upstream, BoxError> {
             ..Default::default()
         })
         .build_client()
-        .with_jit_layer(MapInputLayer::new(|req: Request| {
+        .with_jit_layer((guard, MapInputLayer::new(|req: Request| {
             if let Some(p) = req.extensions().get_ref::<Attempt>()
                 && let Some(conn) = req.extensions().get_ref::<Egress<Extensions>>()
                 && let Some(io) = conn.0.get_ref::<BytesRWTrackerHandle>()
@@ -714,7 +736,7 @@ fn upstream_client(shared: &Arc<Shared>) -> Result<Upstream, BoxError> {
                 p.0.get_or_init(|| Some((io.clone(), io.read())));
             }
             req
-        }))
+        })))
         .boxed();
     *slot = Some(client.clone());
     // Rama reaps on checkout. Retire even a completely quiet pool without interrupting active bodies.

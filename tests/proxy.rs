@@ -1357,6 +1357,47 @@ async fn truncate_cuts_a_stream_without_waiting_for_its_end() {
 }
 
 #[tokio::test]
+async fn a_write_checks_its_original_session_after_upstream_tls() {
+    for h2 in [false, true] {
+        let h = harness("version: 1\n", false).await;
+        let (port, hits, _) = upstream(&h._scope, h.connections.clone(), h2).await;
+        let doc = "version: 1\ntargets: [localhost]\nallow_writes: [{ method: POST, path: /check }]\n";
+        let session = serde_json::json!({"name":"lane", "document":doc}).to_string();
+        let create = async || h.control.ok("POST", "/v1/sessions", Some(&session)).await.unwrap();
+        create().await;
+        let post = "POST /check HTTP/1.1\r\nHost: localhost\r\nX-Fault-Session: lane\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        for replace in [false, true] {
+            let gate = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let send = https_to(h.proxy, gate.local_addr().unwrap().port(), &h.proxy_ca, post);
+            let relay = async {
+                let (mut front, _) = gate.accept().await.unwrap();
+                // Hold the ClientHello until the old session's grant is gone.
+                let mut first = [0];
+                front.peek(&mut first).await.unwrap();
+                assert_eq!(first[0], 0x16);
+                if replace {
+                    h.control.ok("DELETE", "/v1/sessions/lane", None).await.unwrap();
+                    create().await;
+                }
+                let mut back = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                tokio::spawn(async move { tokio::io::copy_bidirectional(&mut front, &mut back).await });
+            };
+            let (reply, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(send, relay) }).await.unwrap();
+            let reply = reply.unwrap();
+            if replace {
+                assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("the session ended before this write was sent"), "{reply}");
+                assert_eq!(h.control.ok("GET", "/v1/sessions/lane/flows", None).await.unwrap()["flows"], serde_json::json!([]));
+                assert_eq!(h.control.ok("GET", "/v1/health", None).await.unwrap()["orphaned_flows"], 1);
+            } else {
+                assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+                assert!(reply.contains(if h2 { "x-version: HTTP/2.0" } else { "x-version: HTTP/1.1" }));
+            }
+            assert_eq!(hits.load(Ordering::SeqCst), 1, "only the live write reached the API");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_write_held_by_a_rules_delay_is_not_sent_once_its_session_ends() {
     for action in ["forward: { delay_ms: 400 }", "throttle: { latency_ms: 400 }"] {
         let h = harness("version: 1\n", false).await;

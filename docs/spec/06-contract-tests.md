@@ -93,12 +93,13 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 
 ## Devices and doctor
 
-48. Traffic is shown for a device only while its port is its own: not when two share it, and not from before it was attached
-    or its port was opened.
+48. Traffic is shown for a device only while its port is its own: not when two share it, and not on a
+    connection opened before it was attached or its port was opened.
 49. A client that refuses the certificate shows its TLS alert; one that just hangs up shows none. An unused connection and
     a fault of ours are not failed handshakes.
 50. `doctor` is content with a device in use, and its fix for one left behind detaches that one alone. It offers to run nothing
-    that would change a setting something else made.
+    that would change a setting something else made. No text from a device is put in a command to
+    paste unless it is harmless to a shell.
 51. Serials and peer names are in no flow, HAR, saved run or log line.
 
 ## MCP

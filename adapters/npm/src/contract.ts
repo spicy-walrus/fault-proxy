@@ -282,6 +282,11 @@ export interface DevicesReply {
 }
 export interface Device {
   /**
+   * It was attached before the session on its port began (or before the daemon started, for the main port), so
+   * perhaps by an earlier run that never detached it.
+   */
+  attached_earlier: boolean;
+  /**
    * `device attach --ca` put the CA in the emulator's user store. An app may still not trust it.
    */
   ca_placed: boolean;
@@ -333,9 +338,11 @@ export interface Decrypted {
  */
 export interface HandshakeFailed {
   /**
-   * The TLS alert the client answered with, e.g. `UnknownCA`: the app doesn't trust the CA, or pins its own
-   * certificate. Absent: it ended without one, which some apps do when they refuse a certificate, and any app does
-   * when it cancels a request.
+   * The TLS alert the client answered with. `UnknownCA`, `BadCertificate`, `CertificateUnknown`, `CertificateExpired`,
+   * `CertificateRevoked`, `UnsupportedCertificate` and `AccessDenied` mean the app refused the certificate: it
+   * doesn't trust the CA, or pins its own. Any other means something else went wrong. Absent: the app gave no
+   * reason. Some refuse a certificate that way, any app that cancels a request looks the same, and so does one that
+   * offers no TLS version or cipher we have.
    */
   alert?: string;
   host: string;

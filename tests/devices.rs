@@ -62,8 +62,12 @@ impl Bench {
     }
 
     fn serve(&self) -> Daemon {
+        self.serve_on("0")
+    }
+
+    fn serve_on(&self, port: &str) -> Daemon {
         let log = std::fs::File::create(self.dir.join("log")).unwrap();
-        let mut child = self.command(&["serve", "--port", "0", "--control-port", "0"]).stdout(Stdio::piped()).stderr(log).spawn().unwrap();
+        let mut child = self.command(&["serve", "--port", port, "--control-port", "0"]).stdout(Stdio::piped()).stderr(log).spawn().unwrap();
         let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok);
         let control = lines.find_map(|l| l.trim().strip_prefix("control ").and_then(|r| r.split_whitespace().next().map(str::to_string))).unwrap();
         Daemon { child, _stdout: Box::new(lines), control }
@@ -127,7 +131,7 @@ fn a_device_in_use_is_fine_and_one_left_behind_is_detached_alone() {
     assert!(b.checks(&d, "android_proxy").iter().all(|c| c["status"] == "ok"));
 
     b.ok(&d, &["session", "end", "a"]);
-    let detach = json!(["fault-proxy", "device", "detach", SERIAL]);
+    let detach = json!(["fault-proxy", "device", "detach", "--", SERIAL]);
     let id = format!("android:{SERIAL}");
     let attached = b.checks(&d, "attached_device");
     assert_eq!((&attached[0]["status"], &attached[0]["run"], &attached[0]["device"]), (&json!("warn"), &detach, &json!(id)));
@@ -144,6 +148,87 @@ fn a_device_in_use_is_fine_and_one_left_behind_is_detached_alone() {
     assert_eq!(b.proxy_of(SERIAL), ":0");
     assert!(b.proxy_of("emulator-5554").starts_with("10.0.2.2:"), "still attached");
     assert_eq!(b.checks(&d, "attached_device").len(), 1);
+}
+
+#[test]
+fn a_connection_opened_before_a_device_was_attached_is_never_its_own() {
+    let b = Bench::new("before", &[SERIAL, "emulator-5554"]);
+    let d = b.serve();
+    b.attach(&d, "a", SERIAL);
+    let port = b.devices(&d.control)[0]["port"].clone();
+    // Two requests on one connection, 4 seconds apart; the device changes hands in between.
+    let curl = Command::new("/usr/bin/curl").env_clear().arg("--cacert").arg(b.dir.join("home/ca.pem")).args(["-sS", "--rate", "15/m", "-w", "%{num_connects} ", "--noproxy", "", "--proxy", &format!("http://127.0.0.1:{port}"), "https://api.example.test/x", "https://api.example.test/x"]).stdout(Stdio::piped()).spawn().unwrap();
+    while b.devices(&d.control)[0]["decrypted"].is_null() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    b.ok(&d, &["device", "detach", SERIAL]);
+    b.ok(&d, &["device", "attach", "emulator-5554", "--session", "a"]);
+    let new = b.devices(&d.control).remove(0);
+    assert!(new["id"] == "android:emulator-5554" && new["open_connections"] == 0, "the open connection is not its own: {new}");
+    let connects = String::from_utf8(curl.wait_with_output().unwrap().stdout).unwrap();
+    assert_eq!(connects, "1 0 ", "one connection, used again after the attach");
+    let new = b.devices(&d.control).remove(0);
+    assert!(new["decrypted"].is_null() && new["connected_ms_ago"].is_null(), "nor is its next request: {new}");
+}
+
+#[test]
+fn a_phone_whose_reversed_port_is_gone_and_one_attached_by_an_earlier_run_are_not_passed_as_fine() {
+    let b = Bench::new("gone", &[SERIAL]);
+    let d = b.serve();
+    b.ok(&d, &["device", "attach", SERIAL]);
+    let port = b.devices(&d.control)[0]["port"].to_string();
+    let attached = |d: &Daemon| b.checks(d, "attached_device").remove(0);
+    let before = attached(&d);
+    assert!(before["status"] == "ok" && !before["detail"].as_str().unwrap().contains("earlier run"), "{before}");
+
+    drop(d); // a crash: nothing is detached
+    let d = b.serve_on(&port);
+    let after = attached(&d);
+    assert!(after["status"] == "ok" && after["detail"].as_str().unwrap().contains("earlier run"), "{after}");
+    assert_eq!(b.devices(&d.control)[0]["attached_earlier"], true);
+
+    let state = b.dir.join("bin/adb-state").join(SERIAL);
+    std::fs::rename(&state, b.dir.join("unplugged")).unwrap();
+    let away = attached(&d);
+    assert!(away["status"] == "ok" && away["detail"].as_str().unwrap().contains("wasn't checked"), "{away}");
+    std::fs::remove_file(b.dir.join("bin/adb-reverse").join(SERIAL)).unwrap();
+    std::fs::rename(b.dir.join("unplugged"), &state).unwrap();
+    let back = attached(&d);
+    assert!(back["status"] == "warn" && back["run"] == json!(["fault-proxy", "device", "detach", "--", SERIAL]), "{back}");
+}
+
+#[test]
+fn text_from_a_device_never_ends_up_in_a_command_to_paste() {
+    let (odd, hostile) = ("emulator-5554", "a$(touch P1)");
+    let b = Bench::new("paste", &[odd, hostile]);
+    let state = b.dir.join("bin/adb-state");
+    std::fs::write(state.join(odd), "x;touch${IFS}P2;:80\n").unwrap();
+    std::fs::write(state.join(hostile), "192.0.2.9:9090\n").unwrap();
+    let d = b.serve();
+    let proxies = b.checks(&d, "android_proxy");
+    assert_eq!(proxies.len(), 2);
+    b.ok(&d, &["session", "new", "a", "--port", "0"]);
+    std::fs::write(state.join(hostile), "").unwrap();
+    b.ok(&d, &["device", "attach", hostile, "--session", "a"]);
+    b.ok(&d, &["session", "end", "a"]);
+    let left = b.checks(&d, "attached_device");
+    assert_eq!(left[0]["run"][4], hostile, "a program can still run it, without a shell");
+    for c in proxies.iter().chain(&left) {
+        assert!(!c["fix"].as_str().unwrap().contains("touch") && !c["undo"].as_str().unwrap_or_default().contains("touch"), "{c}");
+    }
+}
+
+#[test]
+fn the_fix_works_for_a_serial_that_looks_like_an_option() {
+    let b = Bench::new("option", &["-h"]);
+    let d = b.serve();
+    b.ok(&d, &["session", "new", "a", "--port", "0"]);
+    b.ok(&d, &["device", "attach", "--session", "a", "--", "-h"]);
+    b.ok(&d, &["session", "end", "a"]);
+    let run: Vec<String> = serde_json::from_value(b.checks(&d, "attached_device")[0]["run"].clone()).unwrap();
+    b.ok(&d, &run[1..].iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(b.proxy_of("-h"), ":0", "really detached");
+    assert!(b.checks(&d, "attached_device").is_empty());
 }
 
 #[test]

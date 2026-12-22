@@ -191,6 +191,28 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
     with a warning. It is the same from the command line
     and through the API. JSON, whole or pasted into a file with its quoted keys, is read as JSON.
 
+## One fault from a few words
+
+104. A failed payment, an ended login and no connection hold until undone, for every method they name, and none of it reaches the API, ahead of any rule
+    that was there. A read fails once.
+105. For a write the session lets through, a number of times is refused unless the caller says that the next one is real.
+106. It still holds with a delay armed after or before it, or a rule by hand: whatever would let a request go on, read or write, goes behind the fault, and the
+    sentence names what stays ahead. Only `position=first` changes that, with a warning.
+107. What is missing is an error that names what it could be. A guess is shown and can't be armed.
+108. The sentence says what the app gets, whether the API is called, how long it holds, and what comes after, other rules included.
+
+## Web pages
+
+109. Our own answers name the page that asked (`Origin`) and allow its cookies, unless the rule names one itself. Real answers, changed ones included, the 502
+    for a server that can't be reached, and requests without an `Origin` get nothing added. The `OPTIONS` a browser sends before a request is answered here if that
+    request would be, and by the server if not. A rule that can run out
+    leaves it to the server. It uses up no rule and counts only where `OPTIONS` is named.
+
+## Phones that come and go
+
+110. A running daemon lets a peer in, and puts a removed one out, within a second. The removed one's open connections end, its keys open nothing, and no new phone gets
+     its address before the others have had their turn. The other phones keep their tunnels, also when a peer file or the folder can't be read.
+
 ## MCP
 
 23. Every tool in [03](03-mcp.md)'s tables (not its planned list) is listed with the documented annotations.

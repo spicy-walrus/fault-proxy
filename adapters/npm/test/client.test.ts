@@ -467,6 +467,27 @@ test("a flow's answer is changed for the app's next request, once", async () => 
   }
 });
 
+test("one word makes a payment or a login fail, until it is disarmed", async () => {
+  const fp = await FaultProxy.connect();
+  const s = await fp.createSession("failing", { port: 0, document: "version: 1\ntargets: [api.example.test]\nrules:\n  - { match: { path: /** }, respond: { status: 204 } }\n" });
+  const ask = (path: string) => getVia(s.port!, "api.example.test", path);
+  assert.equal(await ask("/v1/me"), "HTTP/1.1 204 No Content");
+  const made = await s.fail("login");
+  assert.ok(ajv.validate(replies.FailReply, made), ajv.errorsText());
+  assert.match(made.note, /^Every request to api\.example\.test gets a 401 from zesty\./);
+  for (let i = 0; i < 2; i++) assert.equal(await ask("/v1/me"), "HTTP/1.1 401 Unauthorized");
+  assert.equal((await s.waitForFlow({ rule: made.id, outcome: made.outcome }, { count: 2, timeoutMs: 2000 })).length, 2);
+  await s.disarm(made.id!);
+  assert.equal(await ask("/v1/me"), "HTTP/1.1 204 No Content");
+  await s.fail("error", { method: "GET", path: "/v1/bills", status: 503 });
+  assert.deepEqual([await ask("/v1/bills"), await ask("/v1/bills")], ["HTTP/1.1 503 Service Unavailable", "HTTP/1.1 204 No Content"]);
+  const seen = await s.fail("payment", { path: "/v1/payments", arm: false });
+  assert.ok(ajv.validate(replies.FailReply, seen), ajv.errorsText());
+  assert.deepEqual([seen.id, seen.until_undone], [undefined, true]);
+  await assert.rejects(s.fail("payment"), (e: FaultProxyError) => e.status === 422 && e.message.includes("which path?"));
+  await s.end();
+});
+
 test("verify is no pass without an expectation, also from an older daemon", async () => {
   const fp = await FaultProxy.connect();
   const s = await fp.createSession("verdict");

@@ -67,6 +67,7 @@ The first request failed, the retry worked, and the write was blocked. Newest fi
 ## What it can do
 
 **Make a request fail**
+- One command, no file: `fault-proxy fail GET /v1/bills 503`, `fault-proxy fail payment /v1/payments` or `fault-proxy fail login`.
 - An error, a cut connection, no answer, half an answer or a slow one: once, every time, or by chance. [All the rules](docs/spec/01-rules.md)
 
 **Change an answer**
@@ -92,7 +93,6 @@ The first request failed, the retry worked, and the write was blocked. Newest fi
 
 ## What's to come
 
-- One command for a ready-made fault, without writing a rule.
 - WebSockets on the hosts you name. Today they open and carry nothing.
 - Phones on WireGuard: faster on slow networks first, then a bad connection on purpose.
 - Record a session once and replay it without the API, with hidden values masked, and only if you switch it on.

@@ -13,6 +13,7 @@ pub mod device;
 pub mod devices;
 pub mod doctor;
 pub mod engine;
+pub mod fail;
 pub mod flows;
 pub mod follow;
 pub mod har;

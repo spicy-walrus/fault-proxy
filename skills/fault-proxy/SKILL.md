@@ -5,7 +5,7 @@ description: Make chosen HTTPS requests from a phone, emulator, simulator, brows
 
 # fault-proxy
 
-This describes **0.4.1**: check `fault-proxy --version`. An older one lacks some of it: `fault-proxy --help` says what it has.
+This describes the version after **0.4.1**, the first with `fail`: check `fault-proxy --version`. An older one lacks some of it: `fault-proxy --help` says what it has.
 
 It is a local HTTPS proxy with rules. A device reaches it as its HTTP proxy or over WireGuard. It decrypts only the **target** hosts (the device
 must trust its CA) and passes everything else on unread. Rules belong to a **session**: one per device or test.
@@ -18,15 +18,16 @@ The MCP tool first, then the command. Commands act on `--session S`, MCP tools o
 |---|---|---|
 | Is everything ready? | `doctor` | `fault-proxy doctor` |
 | Start a session, **with its targets** | `session_create` with `port: 0` and a `document` | `fault-proxy session new S --port 0 --rules app.yaml` |
-| An error, once | `fault_status` with `times: 1` | `fault-proxy arm FILE` |
-| Slow | `fault_delay` | the same, with `throttle` or `delay_ms` |
-| No connection | `fault_connection`, kind `reset` | the same, with `fail` |
-| A made-up answer | `mock_response` | the same, with `respond` |
+| An error | `fail` with `what: error` | `fault-proxy fail GET /v1/bills 503` |
+| Slow | `fail` with `what: slow` | `fault-proxy fail GET /v1/bills slow 3` |
+| No connection | `fail` with `what: no-connection` | `fault-proxy fail no-connection` |
+| A failed payment, an ended login, an empty list | `fail` with `what: payment`, `login` or `empty-list` | `fault-proxy fail payment /v1/payments`, `fault-proxy fail login`, `fault-proxy fail empty-list /v1/bills bills` |
+| A made-up answer | `mock_response` | `fault-proxy arm FILE`, with `respond` |
 | Empty a list, or change a value, in the real answer. Wait for `outcome: rewritten`; no copy of the changed answer is kept: the screen and that flow are the proof | `rewrite_response` with `set` | the same: `forward: { rewrite: { set: [{ pointer: /bills, value: [] }] } }` |
 | Edit one real answer you have seen | `flow_get` with `include_body`, edit it, `change_answer` | `fault-proxy fixture from-flow ID --out f.json`, edit it, `fault-proxy change ID --body f.json`. Others in the session? Give it an `id` (`--id NAME`), and nobody's change replaces yours |
 | Keep answers for that, before the app asks | `capture_set` | `fault-proxy capture on` |
 | What did the app ask? | `flows_list` | `fault-proxy flows`, or live: `fault-proxy flows --follow` |
-| Was my fault served? | `wait_for_flow` | `fault-proxy wait-flow --rule ID --status 503` |
+| Was my fault served? | `wait_for_flow` with the `id` and `outcome` that `fail` gave | `fault-proxy wait-flow --rule ID --status 503` |
 | Why did a rule (not) match? | `rules_explain` with `flow` | `fault-proxy rules explain --flow ID` |
 | Undo one, or all | `rule_disarm`, `rule_disarm_all` | `fault-proxy disarm ID`, `fault-proxy disarm --all` |
 | Is a device getting through? | `devices_list` | `fault-proxy device list` |
@@ -38,20 +39,21 @@ The MCP tool first, then the command. Commands act on `--session S`, MCP tools o
 1. **`doctor` first** (the daemon is `fault-proxy serve`). Fix every `fail` before driving a device: a stale proxy setting looks just like a broken app.
 2. **Make the session with its targets. No target, no fault:** `session_create` with `document: "version: 1\ntargets: [api.example.com]"`. When you
    arm something, read the `warnings`: a rule can be armed and never be served. Slow, cut short or rewritten needs the real answer: for a write, only with `allow_writes`.
-3. **Arm the smallest fault:** one method, one path, one host, `times: 1`. To correct a rule, disarm the old id first.
+3. **Arm the smallest fault,** with `fail` if one of its words fits: one method, and the path exactly as the app asks it (with a wrong one, a write that is allowed goes through for real). It says in `note` what will happen and how long it holds: pass that on. **A read fails
+   once. A write, or a fault for the whole host, holds until you undo it,** because the app's next try would be real. Something missing? `guess: true` with `arm: false`
+   shows what it would be: check it, then arm it with every value named. For a rule of your own: `times: 1`, and to correct it, disarm the old id first.
    **If you want a count, add it now, before the app runs:** `expect_add`, or `expect:` in the document. It counts only what comes after it.
    Then drive the app to the screen that makes the call.
-4. **Prove it was served before you look at the screen:** `wait_for_flow` with the rule's id and status. With `match` it only shows that a request came. If
+4. **Prove it was served before you look at the screen:** `wait_for_flow` with the rule's id and outcome (or status). With `match` it only shows that a request came. If
    the fault makes the app wait, ask for `outcome: abandoned`: the app gave up, after `duration_ms`. An app sent to the background reads the same.
    A fault with no served flow did not happen: say so, and don't report the screen as its result.
-5. **Then the recovery.** If the app tries again by itself: `wait_for_flow` with `outcome: forwarded`, `status: 200`. If you tap: `flow_mark` (`fault-proxy mark`, and pass on its `mark` number only) right before the retry, then the same with `after`,
+5. **Then the recovery.** If the app tries again by itself: `wait_for_flow` with `outcome: forwarded`, `status: 200`. If you tap: `flow_mark` (`fault-proxy mark`; `--after` takes what it prints) right before the retry, then the same with `after`,
    the host, method and path. That proves that a request started after the mark, not that your tap sent it. Check the screen too.
 6. **`verify`, then clean up:** disarm or end the session, and detach the device. `verify` without expectations proves nothing (`passed` is null,
    and the command exits 1), nor does a `count: 0` when `requests` is 0. An expectation added after the app ran counts 0. For a count you need afterwards, count the flows.
 
-**Is something sent twice?** Answer the write yourself, so that nothing reaches the API, and count the flows of one tap. Try each kind of trouble: an error answer
-(`respond`), a cut connection (`fail: { kind: reset }`), and no answer (`fail: { kind: hang }`). Apps often retry after the last two only. `truncate` and
-`slow_body` need the real API, so they don't apply to a blocked write. Then check for an idempotency key with a header match.
+**Is something sent twice?** Fail the write yourself, so that nothing reaches the API, and count the flows of one tap. Try each kind of trouble, and undo it before the next:
+an error (`fail` with `what: error`), a cut connection (`what: no-connection`), and no answer (`rule_arm` with `fail: { kind: hang }`). Apps often retry after the last two only. Then check for an idempotency key with a header match.
 
 ## Getting a device into its session
 
@@ -93,10 +95,10 @@ doesn't exist, `times: 0`, a rewrite that changes nothing, a pointer without its
 
 ## Safety
 
-- **Writes to a target get a 403** unless a rule answers them or the session's `allow_writes` lets them through. "Once" is not enough for a write
-  that is allowed: the app's second try is real. Changing a write's answer to an error holds until you undo it.
+- **Writes to a target get a 403** unless a rule answers them or the session's `allow_writes` lets them through. For a write that is
+  allowed, a rule of your own with `times: 1` is not enough: the app's second try is real. `fail` and `change_answer` hold until you undo them.
 - **A browser sends a request again by itself when a used connection breaks** (seen in Chromium). So `fail: { kind: reset }` with `times: 1` is used up without the page
-  noticing, and if `allow_writes` lets the write through, the second one is real. Leave out `times` and remove the rule afterwards.
+  noticing, and if `allow_writes` lets the write through, the second one is real. Leave out `times`, as `fail` does, and undo it afterwards.
 - **Start the session before the app.** A request already under way fails, but a write may have reached the API, and the app may send it again.
 - **`targets` and `allow_writes` are fixed when the session is made.** Arming a document later doesn't change them: read its `warnings`.
 - **A session with only a port ends after 30 idle minutes,** and its port closes. One with a peer or a source stays until you end it. Stop the app first:

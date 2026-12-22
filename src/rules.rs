@@ -861,6 +861,9 @@ impl PathPattern {
         let Some(stripped) = pattern.strip_prefix('/') else {
             return Err(format!("path must start with /: {pattern}"));
         };
+        if pattern.contains(['?', '#']) {
+            return Err(format!("path is without ? and #, which no request's path holds (a rule's `query` looks at what follows a ?): {pattern}"));
+        }
         let parts: Vec<&str> = if stripped.is_empty() { vec![] } else { stripped.split('/').collect() };
         let mut segments = Vec::new();
         let mut rest = false;

@@ -331,13 +331,13 @@ pub async fn list(shared: &Shared, main: SocketAddr, now: Instant) -> Result<Vec
     let mut out: Vec<Device> = Vec::new();
     for p in &peers {
         let device = Device::new(wireguard_id(&p.name), DeviceKind::Wireguard, None);
-        let Some(handshake) = shared.devices.wireguard.get().and_then(|core| core.handshake(p)) else {
-            out.push(device); // added since the daemon started, or it runs without WireGuard
+        let Some((since, handshake)) = shared.devices.wireguard.get().and_then(|core| core.handshake(p)) else {
+            out.push(device); // it runs without WireGuard, or hasn't read the file yet
             continue;
         };
         let session = sessions.pick(&Client { source: p.address.into(), wireguard_peer: Some(p.name.clone()), port: None }, None);
         let handshake_ms_ago = handshake.map(|t| ms(now.saturating_duration_since(t)));
-        out.push(Device { session: Some(session), handshake_ms_ago, ..device.saw(rows.get(&Way::Peer(p.name.clone())), None, now) });
+        out.push(Device { session: Some(session), handshake_ms_ago, ..device.saw(rows.get(&Way::Peer(p.name.clone())), Some(since), now) });
     }
     let ports: Vec<Option<u16>> = owners.iter().map(|(d, ..)| d.port).collect();
     for (device, since, attached) in owners {

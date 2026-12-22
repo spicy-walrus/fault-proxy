@@ -496,9 +496,15 @@ where
         service_fn(move |req: Request| {
             visit.decrypted(&host);
             let (host, shared, abort, client) = (host.clone(), shared.clone(), abort.clone(), client.clone());
+            let page = req.headers().get(header::ORIGIN).cloned();
             async move {
                 match handle(req, host, port, shared, client, abort.clone()).await {
-                    Ok(resp) => Ok::<_, Infallible>(resp),
+                    Ok(mut resp) => {
+                        if let Some(page) = page.filter(|_| resp.extensions().contains::<Ours>()) {
+                            readable_by(page, resp.headers_mut());
+                        }
+                        Ok::<_, Infallible>(resp)
+                    }
                     Err(e) => {
                         // Drop the connection: the wrapper refuses the response bytes, so the client gets nothing.
                         let reset = e.downcast_ref::<DropConnection>().is_some_and(|d| d.reset);
@@ -525,8 +531,32 @@ where
     served.map_err(|e| anyhow!("{e}"))
 }
 
+/// Marks an answer made here on purpose. Not the 502 for a server that can't be reached: a page sees a network error then.
+#[derive(Debug)]
+struct Ours;
+impl Extension for Ours {}
+
+fn our_response(body: impl Into<Body>) -> Response {
+    let resp = Response::new(body.into());
+    resp.extensions().insert(Ours);
+    resp
+}
+
+/// Lets a web page of another address read our answer, as it could read the server's. The browser would report a network
+/// error instead. With cookies it takes no `*`. A rule that names an origin itself is left alone.
+fn readable_by(page: HeaderValue, headers: &mut HeaderMap) {
+    if !headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN) {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, page);
+        headers.entry(header::ACCESS_CONTROL_ALLOW_CREDENTIALS).or_insert(HeaderValue::from_static("true"));
+        headers.append(header::VARY, HeaderValue::from_static("Origin"));
+    }
+}
+
 fn json_response(status: StatusCode, body: &str) -> Response {
-    let mut resp = Response::new(Body::from(body.to_string()));
+    as_json(status, our_response(body.to_string()))
+}
+
+fn as_json(status: StatusCode, mut resp: Response) -> Response {
     *resp.status_mut() = status;
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
     resp
@@ -607,7 +637,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             Some(s) if s.engine.is_target(&host) => (s.engine.decide(&req, started), s.no_cache, s.capturing()),
             // Decrypted because another session targets this host: this one's rules don't apply, but the write block
             // does. A device whose own session has ended lands here while other tests still run.
-            Some(s) if s.engine.may_send(&req) => (Decision::Forward, false, s.capturing()),
+            Some(s) if s.engine.may_send(&req) => (s.engine.unjudged(&req), false, s.capturing()),
             Some(_) => (Decision::Blocked, false, false),
             // The session ended (or was replaced) while this request was arriving: never send a write on without the
             // policy it came in under, and never judge it by another session's rules.
@@ -675,7 +705,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         }
         shared.record(session, flow(Some(502), "upstream-error", rule), started);
         crate::log::err(format!("upstream {method} {host}{}: {e}", to.as_ref().map(|to| format!(" (sent to {to})")).unwrap_or_default())); // never the path: it can carry account ids
-        Ok(json_response(StatusCode::BAD_GATEWAY, UPSTREAM_ERROR))
+        Ok(as_json(StatusCode::BAD_GATEWAY, Response::new(Body::from(UPSTREAM_ERROR))))
     };
     let reusable = (!upgrade && matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS")).then_some(session);
     let forward = async |reuse: Option<u64>| -> Result<Response, BoxError> {
@@ -735,6 +765,19 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             shared.record(session, NewFlow { write_refused: true, ..flow(Some(403), "blocked", Some(&rule_id)) }, started);
             let reason = format!("rule {rule_id} sends this to {there}, and no allow_writes entry names that host for this write. Add one with host: {there}, this method and this path to the document the session is created with. It was not sent anywhere.");
             Ok(json_response(StatusCode::FORBIDDEN, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": reason}).to_string()))
+        }
+        Decision::Question { method: asked } => {
+            let reason = format!("a browser asks this before a {asked}, which would be answered here: so is this, and no server was asked");
+            shared.record(session, NewFlow { reason: Some(reason), ..flow(Some(204), "served", None) }, started);
+            let mut resp = our_response(Body::empty());
+            *resp.status_mut() = StatusCode::NO_CONTENT;
+            let given = resp.headers_mut();
+            given.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_str(&asked)?);
+            if let Some(names) = parts.headers.get(header::ACCESS_CONTROL_REQUEST_HEADERS) {
+                given.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, names.clone());
+            }
+            given.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("0")); // the rule may be gone the next time
+            Ok(resp)
         }
         Decision::Forward | Decision::Rule { action: Action::Pass(_), .. } => {
             let rule = if let Decision::Rule { rule_id, .. } = &decision { Some(rule_id.clone()) } else { None };
@@ -919,7 +962,7 @@ pub fn respond(answer: &Answer, rules_dir: &Path) -> Result<Response> {
     } else {
         (Bytes::new(), "application/json")
     };
-    let mut resp = Response::new(Body::from(body));
+    let mut resp = our_response(body);
     *resp.status_mut() = StatusCode::from_u16(answer.status.unwrap_or(200))?;
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(default_type));
     for (k, v) in &answer.headers {
@@ -1237,7 +1280,7 @@ async fn fail(f: &Fail, real: Option<Response>, head: bool) -> Result<(Response,
             Err(Box::new(DropConnection { reset: false }))
         }
         FailKind::Malformed => {
-            let mut resp = Response::new(Body::from(f.body_text.clone().unwrap_or_else(|| r#"{"data": [1, 2, "#.into())));
+            let mut resp = our_response(f.body_text.clone().unwrap_or_else(|| r#"{"data": [1, 2, "#.into()));
             resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
             Ok((resp, None))
         }

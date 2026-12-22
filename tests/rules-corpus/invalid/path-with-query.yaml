@@ -1,0 +1,5 @@
+# rejects: path is without ? and #
+version: 1
+rules:
+  - match: { path: "/v1/bills?page=2" }
+    block: {}

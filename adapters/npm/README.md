@@ -25,9 +25,9 @@ test("bills fail once, then recover", async ({ browser, faultSession }) => {
   // The browser must trust the fault-proxy CA.
   const context = await browser.newContext({ proxy: { server: faultSession.proxy } });
   const page = await context.newPage();
-  await faultSession.arm({ id: "bills-503", match: { host: "api.example.com", path: "/v2/bills" }, respond: { status: 503 }, limits: { times: 1 } });
+  const fault = await faultSession.fail("error", { method: "GET", path: "/v2/bills", status: 503 }); // once
   await page.goto("https://app.example.com/bills");
-  await faultSession.waitForFlow({ rule: "bills-503", status: 503 }); // the fault was served
+  await faultSession.waitForFlow({ rule: fault.id, outcome: fault.outcome }); // it was served
   // ...check the error state, retry, check recovery
 });
 ```

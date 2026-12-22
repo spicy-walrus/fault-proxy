@@ -108,6 +108,8 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 2. **No blind decryption.** Only `targets` are decrypted. Tunnels to other hosts go to public addresses only
    (never loopback, link-local or private ranges, nor a public address of this machine itself), and resolved addresses are re-checked
    to stop DNS rebinding.
+   Any page open in a browser that goes through fault-proxy can read [fault-proxy's own answers](01-rules.md#respond--answer-locally-never-contact-the-backend), a rule's
+   fixture and the session's name in a 403 included. Use a browser of its own for tests.
 3. **Loopback-only control.** The control API binds to `127.0.0.1` and needs a bearer
    secret from a `0600` file. The proxy listener binds to loopback unless a LAN or WireGuard mode is chosen.
 4. **Device changes are journaled.** Anything changed on a device (proxy setting, `adb reverse`, installed CA)
@@ -158,4 +160,4 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 5. Adapters: npm package with a Mobilewright/Playwright fixture, Maestro snippets.
 6. iOS Simulator: a scoped PAC (built: `simulator attach`), or Proxyman chaining.
 7. **Agent skills** (built: `skills/fault-proxy/SKILL.md`): packaged instructions (Claude Code / Codex `SKILL.md`) that teach an agent the loop: start the
-   daemon, one session per device, arm with `times: 1`, drive the app, `wait_for_flow`, check the UI, `verify`, clean up.
+   daemon, one session per device, `fail`, drive the app, `wait_for_flow`, check the UI, `verify`, clean up.

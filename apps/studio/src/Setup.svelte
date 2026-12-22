@@ -12,16 +12,16 @@
 <section>
   <h2>Nothing has reached zesty yet</h2>
   <p class="quiet">What are you testing? This changes to the list as soon as the first request arrives.</p>
-  {#each ways(session, proxy, about) as { name, does, command, then } (name)}
+  {#each ways(session, proxy, about) as { name, does, command, trust, then } (name)}
     <div class="card">
       <h3>{name}</h3>
       <p class="quiet">{does}</p>
-      {#if command}
+      {#each [command, trust].filter((c) => c !== undefined) as line (line)}
         <div class="line">
-          <code>{command}</code>
-          <button onclick={() => copy(command)} aria-label="Copy: {command}">{copied === command ? "Copied" : "Copy"}</button>
+          <code>{line}</code>
+          <button onclick={() => copy(line)} aria-label="Copy: {line}">{copied === line ? "Copied" : "Copy"}</button>
         </div>
-      {/if}
+      {/each}
       {#if then}<p class="quiet small">{then}</p>{/if}
     </div>
   {/each}

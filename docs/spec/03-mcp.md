@@ -27,7 +27,7 @@ Client config example (Claude Code / Codex):
   local daemon, and `doctor` to local tools).
 - **Arguments** a tool doesn't have, and those that exclude each other, are refused, and nothing is done: a misspelt `times` would arm a fault that never stops.
 - **Errors** are the tool's own answer (`isError`), always `{detail, status?}`: `detail` says why, `status` is the control API's.
-- **Gone since 0.3.0**: `wait_for` and `session_summary`. A call to one is an error that names the tool to use instead.
+- **Gone**: `wait_for`, `session_summary`, `fault_status`, `fault_delay` and `fault_connection`. A call to one is an error that names the tool to use instead.
 - **Undo**: rule tools return the rule `id`, for `rule_disarm`, the `session` it is armed in, and `warnings` when it will never be served there. `session_create` says the same of its document, and, like
   `status`, when the daemon is of another version than this server.
 - **Paging**: `flows_list` takes `limit` (default 20, max 1000) and `since` (a flow id) to page.
@@ -78,9 +78,7 @@ segment, a trailing `**`), and optionally `method`, `host` and `times`; probabil
 
 | Tool | Purpose |
 |---|---|
-| `fault_status` | Answer with a status code and optional body: `{status, body?}` |
-| `fault_delay` | Hold the request or response: `{ms, phase: request\|response}` |
-| `fault_connection` | `{kind: reset\|close\|hang\|truncate\|slow_body\|malformed\|tls_alert\|h2_rst_stream, ...}` |
+| `fail` | [One fault from a few words](02-control-api.md#one-fault-from-a-few-words): `{what: error\|slow\|no-connection\|payment\|login\|empty-list, method?, path?, status?, seconds?, list?, ...}` → `note`, `until_undone`, `outcome`, the `id` that undoes it. `arm: false` only says what would happen; with `guess: true` also what is missing |
 | `fault_flaky` | Random failures, reproducible with the session's seed: `{probability, kind\|status}` |
 | `mock_response` | Local answer from JSON: `{status?, body?, sequence?}` |
 | `rewrite_response` | Forward, then merge-patch or set JSON Pointer values in the real response |

@@ -150,6 +150,12 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 81. A `truncate` that cut nothing leaves one row when the app leaves meanwhile: `forwarded` with a `reason`, or `abandoned`.
 82. A request made while a change is being compared came before it: a wait doesn't count it.
 
+## Late first bytes over WireGuard
+
+87. A phone that says nothing for a while, or stops half-way through a TLS hello or a CONNECT, has a target recognised as if it had come at once:
+    decrypted, or closed when it is plain `http`. The server gets none of it. Half of one is closed after 30 s, with the reason.
+88. A server that speaks first is heard, and what the phone then says is still looked at. A slow connection to any other host arrives whole.
+
 ## MCP
 
 23. Every tool in [03](03-mcp.md)'s tables (not its planned list) is listed with the documented annotations.

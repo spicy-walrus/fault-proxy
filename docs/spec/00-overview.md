@@ -98,6 +98,8 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
    Over WireGuard, a target's plain `http` is closed (`refused`, with the reason), also when a later request on the same connection names it, and DNS gives phones no IPv6 addresses and
    no keys for Encrypted Client Hello, which would hide the name. An app that looks names up itself over HTTPS can still get
    such keys: its connections then show the provider's name, such as `cloudflare-ech.com`, and pass unread.
+   However late a phone's first bytes come over WireGuard, none goes on before they are read for a target's name. Half a TLS hello
+   or CONNECT is waited for, up to 30 s, and then closed (`refused`, with the reason).
    Only a session with nothing but a port of its own ends when idle, unless you set a limit: its port closes. Once any other has
    ended, its device's or browser's traffic goes on in `default`: stop the app, or turn the tunnel off, first.
 2. **No blind decryption.** Only `targets` are decrypted. Tunnels to other hosts go to public addresses only

@@ -80,6 +80,27 @@ fn reply(status: StatusCode, body: Value) -> Response {
 const MAX_JSON_INTEGER: u64 = (1 << 53) - 1;
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct HealthReply {
+    version: String,
+    /// The main proxy listener's address.
+    proxy: String,
+    ca_sha256: String,
+    /// Every session's name.
+    sessions: Vec<String>,
+    /// Requests and stream completions whose session had ended: recorded nowhere, only counted.
+    orphaned_flows: u64,
+    /// What a client may need to check before a step it can't undo (ending a session).
+    features: Vec<String>,
+    /// The label `serve --started-by` was given; `cli` without one.
+    started_by: String,
+    /// Proxy connections open now, including any whose session has ended.
+    open_connections: usize,
+    /// The sessions used within their ttl (30 minutes for `default`), by anyone: proxied traffic, or an API call that
+    /// isn't only a read. Empty doesn't mean nobody needs the daemon.
+    active_sessions: Vec<String>,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct FlowsReply {
     flows: Vec<crate::flows::Flow>,
 }
@@ -172,19 +193,32 @@ async fn route(req: Request, c: &Control) -> Response {
         && let Ok(mut s) = shared.sessions.lock()
     {
         s.touch(name, now);
+        // Looking isn't using: a viewer polling flows must not make the daemon look busy.
+        if method != Method::GET
+            && let Some(s) = s.get_mut(name)
+        {
+            s.last_used = s.last_used.max(Some(now));
+        }
     }
 
     match (&method, segments.as_slice()) {
         (&Method::GET, ["v1", "health"]) => {
-            let (names, orphaned) = {
+            let (sessions, orphaned_flows, active_sessions, open_connections) = {
                 let g = sessions!();
-                (g.list().into_iter().map(|s| s.name).collect::<Vec<String>>(), g.orphaned)
+                // Counted under the lock: a request is recorded before its connection closes, so it shows as one or both.
+                (g.list().into_iter().map(|s| s.name).collect(), g.orphaned, g.active(now), shared.open_connections())
             };
-            reply(
-                StatusCode::OK,
-                // `features`: what a client may need to check before a step it can't undo (ending a session).
-                json!({"version": env!("CARGO_PKG_VERSION"), "proxy": c.proxy_addr.to_string(), "ca_sha256": fingerprint(shared.ca.cert_der()), "sessions": names, "orphaned_flows": orphaned, "features": ["har_share"]}),
-            )
+            reply(StatusCode::OK, json!(HealthReply {
+                version: env!("CARGO_PKG_VERSION").into(),
+                proxy: c.proxy_addr.to_string(),
+                ca_sha256: fingerprint(shared.ca.cert_der()),
+                sessions,
+                orphaned_flows,
+                features: vec!["har_share".into()],
+                started_by: shared.config.started_by.clone(),
+                open_connections,
+                active_sessions,
+            }))
         }
         (&Method::GET, ["v1", "ca"]) => reply(StatusCode::OK, json!({"sha256": fingerprint(shared.ca.cert_der()), "der_base64": base64::engine::general_purpose::STANDARD.encode(shared.ca.cert_der())})),
         (&Method::POST, ["v1", "lint"]) => match parse_doc(&body) {

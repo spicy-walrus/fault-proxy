@@ -34,11 +34,11 @@ leaves verifying it to whoever ends the lane.
 
 ### Types
 
-`Rule`, `Match`, `Flow`, `FlowsReply` and `Problem` are generated from the daemon's Rust types. They used to be loose
-records, so existing code may need a change:
+`Rule`, `Match`, `Flow`, `FlowsReply`, `HealthReply` and `Problem` are generated from the daemon's Rust types. `Rule`, `Match`
+and what `flows()` returns used to be loose records, so existing code may need a change:
 
 - Build a rule in a variable with `satisfies Rule`; otherwise TypeScript widens `kind: "reset"` to `string`.
-- A rule has exactly one action, and unknown keys are errors.
+- A rule has exactly one action, and unknown keys are errors where the rule is written out (or checked with `satisfies`).
 - `session.flows()` returns `Flow[]`, not `Record<string, unknown>[]`.
 
 ### Checking the contract

@@ -549,6 +549,78 @@ async fn control_api_needs_the_secret() {
 }
 
 #[tokio::test]
+async fn health_names_the_sessions_in_use_and_looking_is_not_use() {
+    let h = harness(TARGET, true).await;
+    let active = async || h.control.ok("GET", "/v1/health", None).await.unwrap()["active_sessions"].clone();
+    let unuse = |name: &str| h.shared.sessions.lock().unwrap().get_mut(name).unwrap().last_used = None;
+
+    for path in ["/v1/health", "/v1/sessions", "/v1/sessions/default/flows", "/v1/sessions/default/summary"] {
+        h.control.ok("GET", path, None).await.unwrap();
+    }
+    assert_eq!(active().await, serde_json::json!([]), "only looked at: idle");
+
+    h.control.ok("POST", "/v1/sessions", Some(r#"{"name":"lane"}"#)).await.unwrap();
+    let last_active = || h.shared.sessions.lock().unwrap().get("lane").unwrap().last_active;
+    let before = last_active();
+    assert_eq!(active().await, serde_json::json!(["lane"]), "someone made a session");
+    assert_eq!(last_active(), before, "health keeps no session alive");
+    unuse("lane");
+
+    h.control.ok("POST", "/v1/sessions/default/mark", None).await.unwrap();
+    assert_eq!(active().await, serde_json::json!(["default"]), "an API call that isn't a read");
+    unuse("default");
+    https(&h, &h.proxy_ca, &get("/v1/bills")).await.unwrap();
+    // A connection is counted until the daemon sees it close, a moment after the client does.
+    let closed = async || {
+        for _ in 0..100 {
+            if h.shared.open_connections() == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the closed connection is still counted");
+    };
+    closed().await;
+    assert_eq!(active().await, serde_json::json!(["default"]), "proxied traffic");
+
+    unuse("default");
+    assert_eq!(active().await, serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn health_counts_every_open_connection_even_after_its_session_ends() {
+    let h = harness(TARGET, true).await;
+    let open = async || h.control.ok("GET", "/v1/health", None).await.unwrap()["open_connections"].as_u64().unwrap();
+    let becomes = async |n: u64| {
+        for _ in 0..100 {
+            if open().await == n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("open_connections is {}, not {n}", open().await);
+    };
+    assert_eq!(open().await, 0);
+
+    let unfinished = TcpStream::connect(h.proxy).await.unwrap();
+    becomes(1).await; // connected, nothing sent yet
+    drop(unfinished);
+    becomes(0).await;
+
+    let lane = serde_json::json!({"name": "lane", "client": {"port": 0}, "document": TARGET}).to_string();
+    let port = h.control.ok("POST", "/v1/sessions", Some(&lane)).await.unwrap()["port"].as_u64().unwrap() as u16;
+    let mut tls = tls_via(([127, 0, 0, 1], port).into(), h.upstream_port, &h.proxy_ca).await.unwrap();
+    h.control.ok("DELETE", "/v1/sessions/lane", None).await.unwrap();
+    assert_eq!(open().await, 1, "its session has ended, its connection hasn't");
+    tls.write_all(get("/v1/bills").as_bytes()).await.unwrap();
+    let mut first = [0; 12];
+    tls.read_exact(&mut first).await.unwrap();
+    assert_eq!(&first, b"HTTP/1.1 200", "still served");
+    drop(tls);
+    becomes(0).await;
+}
+
+#[tokio::test]
 async fn arm_over_the_api_then_see_it_in_flows_summary_and_wait() {
     // [19, 21] a test step arms a rule, drives the app, waits for the call and checks the evidence
     let h = harness(TARGET, false).await;

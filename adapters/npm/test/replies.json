@@ -100,6 +100,71 @@
     "title": "FlowsReply",
     "type": "object"
   },
+  "HealthReply": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "active_sessions": {
+        "description": "The sessions used within their ttl (30 minutes for `default`), by anyone: proxied traffic, or an API call that\nisn't only a read. Empty doesn't mean nobody needs the daemon.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "ca_sha256": {
+        "type": "string"
+      },
+      "features": {
+        "description": "What a client may need to check before a step it can't undo (ending a session).",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "open_connections": {
+        "description": "Proxy connections open now, including any whose session has ended.",
+        "format": "uint",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "orphaned_flows": {
+        "description": "Requests and stream completions whose session had ended: recorded nowhere, only counted.",
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "proxy": {
+        "description": "The main proxy listener's address.",
+        "type": "string"
+      },
+      "sessions": {
+        "description": "Every session's name.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "started_by": {
+        "description": "The label `serve --started-by` was given; `cli` without one.",
+        "type": "string"
+      },
+      "version": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "version",
+      "proxy",
+      "ca_sha256",
+      "sessions",
+      "orphaned_flows",
+      "features",
+      "started_by",
+      "open_connections",
+      "active_sessions"
+    ],
+    "title": "HealthReply",
+    "type": "object"
+  },
   "Problem": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "properties": {

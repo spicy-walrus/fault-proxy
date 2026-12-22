@@ -59,6 +59,8 @@ pub struct ProxyConfig {
     pub upstream_proxy: Option<String>,
     /// An extra CA (DER) to trust for upstream TLS: the upstream proxy's own CA when it decrypts too.
     pub upstream_ca: Option<Vec<u8>>,
+    /// Who started the daemon (`--started-by`), as `/v1/health` reports it.
+    pub started_by: String,
 }
 
 impl Default for ProxyConfig {
@@ -70,6 +72,7 @@ impl Default for ProxyConfig {
             bind: std::net::Ipv4Addr::LOCALHOST.into(),
             upstream_proxy: None,
             upstream_ca: None,
+            started_by: "cli".into(),
         }
     }
 }
@@ -80,11 +83,13 @@ pub struct Shared {
     pub ca: Arc<Ca>,
     pub config: ProxyConfig,
     pub scope: WeakScope,
+    /// Each open proxy connection holds a clone from its first byte to its last, even after its session has ended.
+    open: Arc<()>,
 }
 
 impl Shared {
     pub fn new(sessions: Sessions, ca: Arc<Ca>, config: ProxyConfig, scope: WeakScope) -> Self {
-        Self { sessions: Mutex::new(sessions), ca, config, scope }
+        Self { sessions: Mutex::new(sessions), ca, config, scope, open: Arc::default() }
     }
 
     /// Record a flow in the session instance it arrived under (None if that instance has gone).
@@ -108,6 +113,16 @@ impl Shared {
     /// The session instance a client's request belongs to, fixed when it arrives (0 = default).
     pub fn pick(&self, client: &Client, header: Option<&str>) -> u64 {
         self.sessions.lock().map(|s| s.pick_instance(client, header)).unwrap_or(0)
+    }
+
+    /// Counts a proxy connection as open until the result is dropped.
+    pub fn hold(&self) -> Arc<()> {
+        self.open.clone()
+    }
+
+    /// Proxy connections open now, in any session or one that has ended.
+    pub fn open_connections(&self) -> usize {
+        Arc::strong_count(&self.open) - 1
     }
 
     /// Decrypt this host? Yes if any session targets it.
@@ -143,6 +158,7 @@ pub fn parse_connect(head: &[u8]) -> Option<(String, u16, usize)> {
 }
 
 async fn handle_connection(mut sock: TcpStream, client: Client, shared: Arc<Shared>) -> Result<()> {
+    let _open = shared.hold();
     let started = Instant::now();
     let mut head = Vec::with_capacity(1024);
     let mut buf = [0u8; 2048];

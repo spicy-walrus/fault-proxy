@@ -1,5 +1,5 @@
 use fault_proxy::{
-    control::{FlowsReply, Problem},
+    control::{FlowsReply, HealthReply, Problem},
     rules::Rule,
 };
 use schemars::{JsonSchema, generate::SchemaSettings};
@@ -31,7 +31,7 @@ fn main() {
         "{}",
         serde_json::json!({
             "rule": schemars::schema_for!(Rule),
-            "replies": { "FlowsReply": output::<FlowsReply>(), "Problem": output::<Problem>() },
+            "replies": { "FlowsReply": output::<FlowsReply>(), "Problem": output::<Problem>(), "HealthReply": output::<HealthReply>() },
         })
     );
 }

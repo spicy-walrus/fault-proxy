@@ -196,6 +196,40 @@ export interface Flow {
   status: number | null;
 }
 
+export interface HealthReply {
+  /**
+   * The sessions used within their ttl (30 minutes for `default`), by anyone: proxied traffic, or an API call that
+   * isn't only a read. Empty doesn't mean nobody needs the daemon.
+   */
+  active_sessions: string[];
+  ca_sha256: string;
+  /**
+   * What a client may need to check before a step it can't undo (ending a session).
+   */
+  features: string[];
+  /**
+   * Proxy connections open now, including any whose session has ended.
+   */
+  open_connections: number;
+  /**
+   * Requests and stream completions whose session had ended: recorded nowhere, only counted.
+   */
+  orphaned_flows: number;
+  /**
+   * The main proxy listener's address.
+   */
+  proxy: string;
+  /**
+   * Every session's name.
+   */
+  sessions: string[];
+  /**
+   * The label `serve --started-by` was given; `cli` without one.
+   */
+  started_by: string;
+  version: string;
+}
+
 export interface Problem {
   detail: string;
   status: number;

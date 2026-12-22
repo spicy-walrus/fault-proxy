@@ -186,7 +186,8 @@ impl Mac {
     }
 
     fn changes(&self) -> usize {
-        std::fs::read_to_string(self.bin().join("changes")).map_or(0, |n| n.trim().parse().unwrap())
+        // Empty for an instant while the stand-in rewrites it: not counted yet.
+        std::fs::read_to_string(self.bin().join("changes")).ok().and_then(|n| n.trim().parse().ok()).unwrap_or(0)
     }
 
     fn assert_as_before(&self, what: &str) {

@@ -1,5 +1,5 @@
 import type { Flow, FlowExplained, RuleStatus } from "../../../adapters/npm/src/contract.ts";
-import { took } from "./flows.ts";
+import { took, unreachable } from "./flows.ts";
 
 // `Fault`, `Wanted`, `Check` and `Problem` in src-tauri/src/main.rs.
 export type Fault = { kind: "error"; status: number } | { kind: "slow"; ms: number } | { kind: "no_connection" } | { kind: "answer"; edits: number; status: number | null; instead: boolean };
@@ -133,7 +133,7 @@ export function served(flow: Flow, fault?: Fault): string {
   if (flow.outcome.startsWith("failed:")) return "Served: your app’s connection was cut.";
   if (flow.outcome === "throttled") return `Served: your app waited ${took(flow.duration_ms)} for the real answer (${flow.status}).`;
   if (flow.outcome === "abandoned") return `Served: your app gave up after ${took(flow.duration_ms)}.`;
-  if (flow.outcome === "upstream-error") return "It was slowed, but then the real API could not be reached.";
+  if (flow.outcome === "upstream-error") return `Your app got a ${flow.status}. ${unreachable(flow)}`;
   return `Your fault handled it. zesty’s word for it: ${flow.outcome}.`;
 }
 

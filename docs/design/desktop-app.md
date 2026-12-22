@@ -280,11 +280,11 @@ text colour, so it stands out on any background. An outcome the app doesn't know
 | rerouted | `rerouted` | A rule sent it to another server instead of the real API | Turning arrow | `--srv` |
 | slowed | `throttled` | A real answer, sent slowly | Drop | `--thr` |
 | slowing | `throttled-pending` | A real answer, being sent slowly now | Drop, dripping | `--thr` |
-| slowed, cut short | `throttled-incomplete` | The slow answer ended early: the app left, or the real API broke off | Drop, sliced off above a dotted outline | `--thr` |
+| slowed, cut short | `throttled-incomplete` | The slow answer ended early: the app left, or the server broke off | Drop, sliced off above a dotted outline | `--thr` |
 | blocked | `blocked` | zesty refused to send it on | Stop sign with a bar | `--blk` |
 | refused | `refused` | zesty would not connect to that address | Shield with a cross | `--blk` |
 | failed | `failed:<kind>` | zesty broke this one on purpose | Diamond, cracked in two | `--fal` |
-| API error | `upstream-error` | The real API could not be reached | Warning triangle, outline | `--muted` |
+| API error | `upstream-error` | The real API could not be reached, or the server that a rule sends it to: then that one is named | Warning triangle, outline | `--muted` |
 | tunnelled | `tunnelled` | Not a host this session tests, so it passed by unread | Pipe, outline | `--muted` |
 | tunnel closed | `tunnelled-closed` | zesty cut an unread connection, so that it can read the next one | Capped pipe | `--muted` |
 | app gave up | `abandoned` | The app stopped waiting before it had an answer | Hourglass, outline | `--muted` |

@@ -55,7 +55,7 @@ const OUTCOMES: Record<string, Outcome> = {
   rewritten: { word: "rewritten", means: "A real answer, changed on the way back.", shape: "halves" },
   throttled: { word: "slowed", means: "A real answer, sent slowly.", shape: "drop" },
   "throttled-pending": { word: "slowing", means: "A real answer, being sent slowly now.", shape: "drop" },
-  "throttled-incomplete": { word: "slowed, cut short", means: "The slow answer ended early: the app left, or the real API broke off.", shape: "sliced" },
+  "throttled-incomplete": { word: "slowed, cut short", means: "The slow answer ended early: the app left, or the server broke off.", shape: "sliced" },
   blocked: { word: "blocked", means: "zesty refused to send it on.", shape: "stop" },
   "upstream-error": { word: "API error", means: "The real API could not be reached. zesty did not cause this.", shape: "warning" },
   tunnelled: { word: "tunnelled", means: "Not a host this session tests, so it passed by unread.", shape: "pipe" },
@@ -75,3 +75,9 @@ export function outcome(name: string): Outcome {
   }
   return Object.hasOwn(OUTCOMES, name) ? OUTCOMES[name]! : { word: name };
 }
+
+/** Which server an `upstream-error` was about. `names`: with the address in a rule that somebody wrote. */
+export const unreachable = (f: Flow, names = true) => `${f.to ? `${names ? f.to : "Another server"}, where a rule sends it,` : "The real API"} could not be reached.`;
+
+/** What happened to `f`, for someone new to its word. */
+export const means = (f: Flow) => (f.outcome === "upstream-error" && f.to ? unreachable(f) : outcome(f.outcome).means);

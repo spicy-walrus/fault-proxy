@@ -56,6 +56,9 @@ test("whatever the next request got has its own words", () => {
   assert.deepEqual(second(real({ outcome: "failed:reset", rule: "r1", status: null })), ["was cut off", "From zesty again: the rule r1."]);
   assert.deepEqual(second(real({ outcome: "abandoned", status: null, duration_ms: 1500 }))[0], "gave up after 1.5 s");
   assert.deepEqual(second(real({ outcome: "upstream-error", status: 502 })), ["got a 502", "The real API could not be reached."]);
+  const down = real({ outcome: "upstream-error", status: 502, rule: "dev", to: "http://localhost:3000" });
+  assert.equal(second(down)[1], "http://localhost:3000, where a rule sends it, could not be reached.");
+  assert.equal(second(down, false)[1], "Another server, where a rule sends it, could not be reached.");
   assert.deepEqual(second(real({ outcome: "blocked", status: 403 }))[1], "zesty stopped it: this session doesn’t let it through.");
   assert.deepEqual(second(real({ outcome: "rerouted", rule: "dev", to: "http://localhost:3000" })), ["got a 200", "From http://localhost:3000, where a rule sends it."]);
   assert.ok(!second(real({ outcome: "rerouted", to: "http://localhost:3000" }), false)[1]!.includes("localhost"));

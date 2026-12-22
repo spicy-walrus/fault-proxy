@@ -875,8 +875,12 @@ impl PathPattern {
                 rest = true;
             } else if part.contains('*') {
                 return Err(format!("* is only allowed as a whole ** segment at the end: {pattern}"));
-            } else if part.starts_with('{') && part.ends_with('}') && part.len() > 2 {
+            } else if part.strip_prefix('{').and_then(|p| p.strip_suffix('}')).is_some_and(|name| !name.is_empty() && !name.contains(['{', '}'])) {
                 segments.push(Segment::Any);
+            } else if part.contains(['{', '}']) {
+                return Err(format!("{{name}} stands for everything between two slashes: for a part of that, use path_regex, as in /items/[^/]+\\.json: {pattern}"));
+            } else if as_sent(part) != *part {
+                return Err(format!("no request has this path: write {}, as it is sent: {pattern}", parts.iter().map(|p| if p.starts_with('{') { p.to_string() } else { as_sent(p) }).fold(String::new(), |all, p| all + "/" + &p)));
             } else {
                 segments.push(Segment::Exact((*part).to_string()));
             }
@@ -902,6 +906,14 @@ impl PathPattern {
             Segment::Any => !part.is_empty(),
         })
     }
+}
+
+/// Text of a path as a request has it: whatever a client sends raw, HTTP reads as its `%` form.
+fn as_sent(text: &str) -> String {
+    let b = text.as_bytes();
+    let escape = |i: usize| b.get(i + 1..i + 3).is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit));
+    let plain = |i: usize| b[i].is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&b[i]) || b[i] == b'%' && escape(i);
+    (0..b.len()).map(|i| if plain(i) { char::from(b[i]).to_string() } else { format!("%{:02X}", b[i]) }).collect()
 }
 
 /// Whether a server could read `path` as a different one: a `.` or `..` segment, also percent-encoded, behind an

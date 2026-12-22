@@ -83,8 +83,8 @@
     },
     "path": {
       "type": "string",
-      "pattern": "^(?=/)[^*?#]*(/\\*\\*)?$",
-      "description": "Exact path; {name} matches one segment; ** only at the end"
+      "pattern": "^(?=/)(/(\\{[^{}/*?#]+\\}|([A-Za-z0-9._~!$&'()+,;=:@-]|%[0-9A-Fa-f]{2})*))*(/\\*\\*)?$",
+      "description": "Exact path, as it is sent (/a%20b); {name} matches one whole segment; ** only at the end"
     },
     "pointer": {
       "type": "string",

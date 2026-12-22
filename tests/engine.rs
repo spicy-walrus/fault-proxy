@@ -452,8 +452,7 @@ fn mutation_survivors_validation_and_counts() {
     assert_eq!(Count::Range { min: Some(1), max: None }.describe(), "1..");
 
     // Only a whole {name} segment is a placeholder.
-    assert!(!PathPattern::parse("/a/{}").unwrap().matches("/a/x"));
-    assert!(!PathPattern::parse("/a/{x").unwrap().matches("/a/y"));
+    assert!(PathPattern::parse("/a/{}").is_err() && PathPattern::parse("/a/{x").is_err() && PathPattern::parse("/a/x}").is_err());
     assert!(PathPattern::parse("/a/{x}").unwrap().matches("/a/y"));
     assert!(!PathPattern::parse("/a/b/**").unwrap().matches("/a"), "a shorter path never matches");
 }
@@ -1271,5 +1270,19 @@ fn a_query_is_compared_as_the_app_meant_it() {
     }
     for (query, sent) in [("q: hello world", "q=hello"), ("q: \"1\"", "q=2&q=1"), ("q: { absent: true }", "%71=1"), ("q: a b", "q=a%252Bb")] {
         assert!(!matches(query, sent), "{query} is not {sent}");
+    }
+}
+
+#[test]
+fn a_path_that_no_request_can_have_is_refused() {
+    let read = |path: &str| rules::parse(&format!("version: 1\nrules:\n  - {{ match: {{ path: \"{path}\" }}, pass: true }}\n")).map(|_| ()).map_err(|e| e.to_string());
+    for (path, says) in [
+        ("/items/{id}.json", "path_regex"), ("/items/{id}:cancel", "path_regex"), ("/v{n}/x", "path_regex"), ("/items/{}", "path_regex"), ("/a}", "path_regex"),
+        ("/a b", "write /a%20b"), ("/müller/{id}", "write /m%C3%BCller/{id}"),
+    ] {
+        assert!(read(path).as_ref().is_err_and(|e| e.contains(says)), "{path}: {:?}", read(path));
+    }
+    for path in ["/items/{id}", "/items/{item id}", "/a%20b", "/a-b_c.~!$&'()+,;=:@", "/", "/**"] {
+        assert_eq!(read(path), Ok(()), "{path}");
     }
 }

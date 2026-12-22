@@ -8,6 +8,7 @@ valid:
   - rule: { match: { method: [PURGE, mkcalendar, Get, M-SEARCH] }, pass: true }
   - rule: { match: {}, pass: true }
   - rule: { match: { method: get, path: "/a/{id}/**", query: { a: x, b: { present: false } }, headers: { X-App: "1" }, body: [] }, block: { status: 451 } }
+  - rule: { match: { path: "/a.b_c~!$&'()+,;=:@-/%C3%A9/{item id}//x" }, pass: true }
   - rule: { match: { method: PROPFIND, body: [{ pointer: "", exists: true }, { pointer: /a~1b/~0, equals: 1, exists: true }] }, respond: { sequence: [{ status: 503 }, { body: null }] } }
   - rule: { match: { body: [{ pointer: /a, fields: 3 }, { pointer: /a, fields: 0, exists: true }, { pointer: /b, equals: null }] }, pass: true }
   - rule: { match: {}, forward: { delay_ms: 600000, rewrite: { merge: [1], only_status: [200, 404] } } }
@@ -68,6 +69,13 @@ invalid:
   - { rejects: "fail.error_code", rule: { match: {}, fail: { kind: h2_rst_stream, error_code: nope } } }
   - { rejects: "fail.dns_answer", rule: { match: {}, fail: { kind: dns_fail, dns_answer: nope } } }
   # A value that makes the rule do nothing, or something else than it says.
+  - { rejects: "use path_regex", rule: { match: { path: "/items/{id}.json" }, pass: true } }
+  - { rejects: "use path_regex", rule: { match: { path: "/items/{a}-{b}" }, pass: true } }
+  - { rejects: "use path_regex", rule: { match: { path: "/items/{}" }, pass: true } }
+  - { rejects: "write /a%20b/{id}/**, as it is sent", rule: { match: { path: "/a b/{id}/**" }, pass: true } }
+  - { rejects: "write /m%C3%BCller", rule: { match: { path: "/m\u00fcller" }, pass: true } }
+  - { rejects: "write /100%25", rule: { match: { path: "/100%" }, pass: true } }
+  - { rejects: "allow_writes[0]: no request has this path: write /a%7Cb", doc: { version: 1, allow_writes: [{ method: POST, path: "/a|b" }] } }
   - { rejects: "a pointer starts with /", rule: { match: { body: [{ pointer: a/b, exists: true }] }, pass: true } }
   - { rejects: "a pointer starts with /", rule: { match: { body: [{ pointer: /a~2, exists: true }] }, pass: true } }
   - { rejects: "a pointer starts with /", rule: { match: {}, forward: { rewrite: { set: [{ pointer: a, value: 1 }] } } } }

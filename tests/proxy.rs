@@ -4382,3 +4382,19 @@ async fn a_target_that_is_no_host_name_is_refused_before_anything_can_reach_the_
     let lane = h.control.ok("GET", "/v1/sessions/lane", None).await.unwrap();
     assert_eq!((&lane["rules"], &lane["expectations"]), (&serde_json::json!([]), &serde_json::json!([])), "nothing was armed");
 }
+
+#[tokio::test]
+async fn a_wait_that_could_not_fail_or_was_mistyped_is_refused() {
+    // [89]
+    let h = harness(TARGET, false).await;
+    https(&h, &h.proxy_ca, &get("/bills")).await.unwrap();
+    for (query, body, says) in [
+        ("", r#"{"match": {}, "count": 0}"#, "count must be at least 1"),
+        ("", r#"{"match": {}, "counts": 99}"#, "counts"),
+        ("?since=abc", r#"{"match": {}}"#, "since must be a whole number of milliseconds, got abc"),
+    ] {
+        let (status, refused) = h.control.call("POST", &format!("/v1/sessions/default/wait{query}"), Some(body)).await.unwrap();
+        assert!(status == 400 && refused["detail"].as_str().unwrap().contains(says), "{query} {body}: {status} {refused}");
+    }
+    assert_eq!(h.control.ok("POST", "/v1/sessions/default/wait?since=60000", Some(r#"{"match": {}, "count": 1}"#)).await.unwrap()["matched"], 1);
+}

@@ -255,6 +255,7 @@ fn problem(status: StatusCode, detail: impl Into<String>) -> Response {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WaitBody {
     #[serde(rename = "match")]
     matcher: Match,
@@ -884,10 +885,17 @@ async fn route(req: Request, c: &Control) -> Response {
             if !problems.is_empty() {
                 return problem(StatusCode::UNPROCESSABLE_ENTITY, problems.join("; "));
             }
+            if w.count == 0 {
+                return problem(StatusCode::BAD_REQUEST, "count must be at least 1: a wait can't show that no request came. Add an expectation with count 0 and verify it");
+            }
             let deadline = now + Duration::from_millis(w.timeout_ms.min(120_000));
             // Count from the last arm (or reset) unless `?since=<ms>` reaches back: a request the app made before the
             // test armed its fault must not end the wait.
-            let back = query_param(&query, "since").and_then(|v| v.parse::<u64>().ok()).and_then(|ms| now.checked_sub(Duration::from_millis(ms)));
+            let back = match query_param(&query, "since").map(|v| v.parse::<u64>().map_err(|_| v)) {
+                Some(Err(v)) => return problem(StatusCode::BAD_REQUEST, format!("since must be a whole number of milliseconds, got {v}")),
+                Some(Ok(ms)) => now.checked_sub(Duration::from_millis(ms)),
+                None => None,
+            };
             // The wait belongs to this session instance: if it ends (or another of the same name replaces it) while
             // waiting, the wait ends too, and never counts the replacement's requests.
             let (instance, resets, since) = {

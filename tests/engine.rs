@@ -1008,8 +1008,8 @@ fn an_address_written_another_way_is_refused_as_hosts_are_compared_as_text() {
         assert!(why.contains(&format!("write {right}, without")), "{typed}: {why}");
     }
     assert!(rules::parse("version: 1\ntargets: ['2001:DB8::1']\n").is_ok(), "case doesn't matter");
-    let secret = rules::parse("version: 1\ntargets: ['https://user:hunter2@api.example.com:443/x?y']\n").unwrap_err().to_string();
-    assert!(secret.contains("write api.example.com, without") && !secret.contains("hunter2"), "{secret}");
+    let said = rules::parse("version: 1\ntargets: ['https://user:hunter2@api.example.com:443/x?y']\n").unwrap_err().to_string();
+    assert!(said.contains("write api.example.com, without") && !said.contains("hunter2"), "{said}");
     assert!(rules::parse(&format!("version: 1\ntargets: ['{}.com', '{}']\n", "a".repeat(63), vec!["a".repeat(49); 5].join("."))).is_ok());
     assert!(rules::parse(&format!("version: 1\ntargets: ['{}.com']\n", "a".repeat(64))).is_err());
     assert!(rules::parse(&format!("version: 1\ntargets: ['{}']\n", vec!["a".repeat(50); 5].join("."))).is_err());

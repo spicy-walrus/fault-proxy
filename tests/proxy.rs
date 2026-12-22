@@ -1493,17 +1493,30 @@ async fn truncate_cuts_a_stream_without_waiting_for_its_end() {
 
 #[tokio::test]
 async fn a_write_checks_its_original_session_after_upstream_tls() {
+    check_write_after_tls(false).await;
+}
+
+#[tokio::test]
+async fn a_rerouted_write_checks_its_original_session_after_upstream_tls() {
+    check_write_after_tls(true).await;
+}
+
+async fn check_write_after_tls(reroute: bool) {
     for h2 in [false, true] {
         let h = harness("version: 1\n", false).await;
         let (port, hits, _) = upstream(&h._scope, h.connections.clone(), h2).await;
-        let doc = "version: 1\ntargets: [localhost]\nallow_writes: [{ method: POST, path: /check }]\n";
+        let gate = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let via = gate.local_addr().unwrap().port();
+        let mut doc = "version: 1\ntargets: [localhost]\nallow_writes: [{ host: localhost, method: POST, path: /check }]\n".to_string();
+        if reroute {
+            doc.push_str(&format!("rules:\n  - {{ id: dev, match: {{}}, forward: {{ to: 'https://localhost:{via}' }} }}\n"));
+        }
         let session = serde_json::json!({"name":"lane", "document":doc}).to_string();
         let create = async || h.control.ok("POST", "/v1/sessions", Some(&session)).await.unwrap();
         create().await;
         let post = "POST /check HTTP/1.1\r\nHost: localhost\r\nX-Fault-Session: lane\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
         for replace in [false, true] {
-            let gate = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let send = https_to(h.proxy, gate.local_addr().unwrap().port(), &h.proxy_ca, post);
+            let send = https_to(h.proxy, if reroute { h.upstream_port } else { via }, &h.proxy_ca, post);
             let relay = async {
                 let (mut front, _) = gate.accept().await.unwrap();
                 // Hold the ClientHello until the old session's grant is gone.
@@ -1525,8 +1538,10 @@ async fn a_write_checks_its_original_session_after_upstream_tls() {
                 assert_eq!(h.control.ok("GET", "/v1/health", None).await.unwrap()["orphaned_flows"], 1);
             } else {
                 assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+                assert!(!reply.to_ascii_lowercase().contains("alt-svc"));
                 assert!(reply.contains(if h2 { "x-version: HTTP/2.0" } else { "x-version: HTTP/1.1" }));
             }
+            assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0, "no fallback to the original server");
             assert_eq!(hits.load(Ordering::SeqCst), 1, "only the live write reached the API");
         }
     }
@@ -3346,4 +3361,52 @@ async fn a_rewrite_that_is_skipped_says_why() {
         assert_eq!((flow["outcome"].as_str().unwrap(), flow["reason"].as_str().unwrap_or_default()), (outcome, reason), "{path}");
         assert_eq!(flow.get("reason").is_some(), !reason.is_empty(), "left out when there is none");
     }
+}
+
+#[tokio::test]
+async fn a_port_session_explains_a_reroute_without_repeating_it_or_saving_the_address() {
+    let h = harness("version: 1\n", false).await;
+    let dev = other(&h, "127.0.0.1:0", false).await;
+    let to = format!("http://localhost:{}", dev.port);
+    let doc = format!("version: 1\ntargets: [localhost]\nrules:\n  - {{ id: dev, match: {{}}, forward: {{ to: '{to}' }} }}\n");
+    let create = serde_json::json!({"name":"lane", "client":{"port":0}, "document":doc, "save_run":true});
+    let made = h.control.ok("POST", "/v1/sessions", Some(&create.to_string())).await.unwrap();
+    let port = SocketAddr::from(([127, 0, 0, 1], made["port"].as_u64().unwrap() as u16));
+    assert!(https_via(&h, port, &h.proxy_ca, &get("/orders")).await.unwrap().contains("other"));
+    let devices = h.control.ok("GET", "/v1/devices", None).await.unwrap()["devices"].clone();
+    let device = devices.as_array().unwrap().iter().find(|d| d["port"] == port.port()).unwrap_or_else(|| panic!("{devices}")).clone();
+    assert_eq!((&device["session"], &device["decrypted"]["host"]), (&"lane".into(), &"localhost".into()), "{device}");
+    let x = h.control.ok("GET", "/v1/sessions/lane/flows/1/explain", None).await.unwrap();
+    assert_eq!(x["result"], "handled by dev");
+    assert_eq!(x["rules"][0]["verdict"], format!("matches (sends it to {to})"));
+    let sessions = h.control.ok("GET", "/v1/sessions", None).await.unwrap();
+    let lane = sessions["sessions"].as_array().unwrap().iter().find(|s| s["name"] == "lane").unwrap();
+    assert_eq!(lane["faults_served"], 0);
+    let id = made["run_id"].as_str().unwrap();
+    h.control.ok("DELETE", &format!("/v1/sessions/lane?run_id={id}"), None).await.unwrap();
+    let run = h.control.ok("GET", &format!("/v1/runs/{id}"), None).await.unwrap();
+    assert_eq!(run["flows"].as_array().unwrap().len(), 1);
+    assert_eq!(run["flows"][0]["outcome"], "rerouted");
+    assert!(!run.to_string().contains(&to));
+    assert_eq!((dev.log().len(), h.upstream_hits.load(Ordering::SeqCst)), (1, 0));
+}
+
+#[tokio::test]
+async fn a_compressed_reply_of_another_server_is_rewritten_and_told_on_one_flow() {
+    let h = harness(TARGET, false).await;
+    let to = format!("https://localhost:{}", h.upstream_port);
+    let arm = serde_json::json!({"id": "dev", "match": {"path": "/coded/**"}, "forward": {"to": to, "rewrite": {"merge": {"data": {"balance": 0}}}}});
+    h.control.ok("POST", "/v1/sessions/default/rules", Some(&arm.to_string())).await.unwrap();
+    for (coding, _) in CODED {
+        let (head, body) = get_coded(&h, "--http2", &format!("/coded/asked/{coding}"), coding).await;
+        assert!(String::from_utf8_lossy(&body).contains(r#""balance":0"#) && head.contains("x-asked: identity") && !head.contains("alt-svc"), "{coding}: {head}");
+        let flow = newest(&h).await;
+        assert_eq!((&flow["outcome"], &flow["to"], flow.get("reason")), (&"rewritten".into(), &to.clone().into(), None), "{flow}");
+        get_coded(&h, "--http2", &format!("/coded/always/{coding}"), coding).await;
+        let flow = newest(&h).await;
+        assert_eq!((&flow["outcome"], &flow["to"]), (&"rewrite-skipped".into(), &to.clone().into()));
+        assert!(flow["reason"].as_str().unwrap().contains(coding), "{flow}");
+    }
+    let list = h.control.ok("GET", "/v1/sessions", None).await.unwrap();
+    assert_eq!(list["sessions"][0]["faults_served"], 4, "the four rewritten ones");
 }

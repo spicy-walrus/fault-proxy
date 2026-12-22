@@ -607,6 +607,15 @@ fn text(v: &Value) -> &str {
     v.as_str().unwrap_or("?")
 }
 
+/// A rules file for the daemon. It gets JSON, so what only the file shows is said here.
+fn read_rules(file: &std::path::Path) -> Result<String> {
+    let document = client::read_document(file)?;
+    for w in fault_proxy::yaml::warnings(&std::fs::read_to_string(file)?) {
+        eprintln!("WARNING: {}: {w}", file.display());
+    }
+    Ok(document)
+}
+
 fn print(v: &Value) {
     println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
 }
@@ -810,7 +819,7 @@ async fn main() -> Result<()> {
             match action {
                 SessionAction::New { name, peer, source, port, rules: file, seed, ttl, capture_bodies, no_cache, save_run, label } => {
                     anyhow::ensure!(!save_run || client::supports(&c, "saved_runs_v1").await?, "daemon does not support saved runs");
-                    let document = file.map(|f| client::read_document(&f)).transpose()?;
+                    let document = file.map(|f| read_rules(&f)).transpose()?;
                     let body = json!({"name": name, "save_run": save_run, "label": label, "client": {"wireguard_peer": peer, "source": source, "port": port}, "seed": seed, "document": document, "ttl_secs": ttl, "capture_bodies": capture_bodies, "no_cache": no_cache});
                     print(&c.ok("POST", "/v1/sessions", Some(&body.to_string())).await?);
                 }
@@ -859,13 +868,13 @@ async fn main() -> Result<()> {
         }
         Command::Rules { action: RulesAction::Explain { file, method, url, headers, body, flow: None } } => {
             let (Some(file), Some(method), Some(url)) = (file, method, url) else { anyhow::bail!("needs FILE METHOD URL, or --flow ID") };
-            let doc = rules::parse(&client::read_document(&file)?).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+            let doc = rules::parse(&read_rules(&file)?).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
             print(&fault_proxy::engine::explain_request(&doc, &method, &url, &headers, body.as_deref()).map_err(anyhow::Error::msg)?);
             Ok(())
         }
         Command::Lint { file } => {
             // The same reading as arm and session new: fixtures included, so a missing one fails here first.
-            let text = client::read_document(&file)?;
+            let text = read_rules(&file)?;
             match rules::parse(&text) {
                 Ok(doc) => {
                     println!("{}: valid, {} rules, {} expectations", file.display(), doc.rules.len(), doc.expect.len());
@@ -911,7 +920,7 @@ async fn main() -> Result<()> {
                     print(&json!({"health": health, "summary": summary}));
                 }
                 Command::Arm { file } => {
-                    let text = client::read_document(&file)?;
+                    let text = read_rules(&file)?;
                     print(&c.ok("POST", &format!("{session}/scenarios"), Some(&text)).await?);
                 }
                 Command::Disarm { id, all } => match (id, all) {
@@ -1062,6 +1071,9 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port
     let (doc, rules_dir) = match &rules_file {
         Some(f) => {
             let text = std::fs::read_to_string(f).with_context(|| format!("read {}", f.display()))?;
+            for w in fault_proxy::yaml::warnings(&text) {
+                log::err(format!("WARNING: {}: {w}", f.display()));
+            }
             (rules::parse(&text).map_err(|e| anyhow::anyhow!("{}:\n{e}", f.display()))?, f.parent().map(PathBuf::from).unwrap_or_default())
         }
         None => (rules::Document { version: 1, ..Default::default() }, PathBuf::from(".")),

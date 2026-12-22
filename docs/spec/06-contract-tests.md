@@ -181,6 +181,12 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
     comes late, or inside another, is closed at once, with the reason.
 92. A server that speaks first is heard, and what the phone then says is still looked at. A slow connection to any other host arrives whole.
 
+## Rules files as written
+
+101. An unquoted value in a YAML rules file reaches the app as it was written, or the file is refused with its line. One that only loses zeros at its end is sent,
+    with a warning. It is the same from the command line
+    and through the API. JSON, whole or pasted into a file with its quoted keys, is read as JSON.
+
 ## MCP
 
 23. Every tool in [03](03-mcp.md)'s tables (not its planned list) is listed with the documented annotations.

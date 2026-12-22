@@ -28,3 +28,4 @@ pub mod shown;
 pub mod sniff;
 pub mod upstream;
 pub mod wireguard;
+pub mod yaml;

@@ -2623,6 +2623,13 @@
         "type": [
           "string"
         ]
+      },
+      "warnings": {
+        "description": "About the document: numbers that are sent without their last zeros.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
       }
     },
     "required": [

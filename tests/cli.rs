@@ -595,3 +595,37 @@ fn the_help_says_how_to_reach_a_daemon_that_is_not_at_the_usual_place() {
         assert!(names.iter().all(|n| text.contains(n)), "{args:?}: {text}");
     }
 }
+
+#[test]
+fn a_word_in_a_rules_file_reaches_the_app_as_it_was_written() {
+    let tmp = tempfile::tempdir().expect("home");
+    let home = tmp.path().canonicalize().expect("path");
+    let file = |name: &str, text: &str| {
+        std::fs::write(home.join(name), text).expect("write");
+        home.join(name).to_str().expect("utf-8").to_string()
+    };
+    let good = file("good.yaml", "version: 1\nexpect: [{ name: n, match: {}, count: 0 }]\nrules:\n  - id: r\n    match: { path: /x }\n    respond: { status: 200, body: { country: NO, code: 0123, light: on } }\n");
+    let bad = file("bad.yaml", "version: 1\nrules:\n  - match: { path: /x }\n    respond: { status: 200, body: { price: 0x10 } }\n");
+    with_daemon(&home, &[], |run| {
+        let ok = run(&["session", "new", "s", "--rules", &good]);
+        assert!(ok.status.success(), "{ok:?}");
+        let said = String::from_utf8(run(&["--session", "s", "verify"]).stdout).expect("utf-8");
+        assert!(said.contains("\"n\"") || said.contains("n:") || said.contains(" n "), "the expectation keeps its name: {said}");
+        let big = file("big.yaml", "version: 1\nrules:\n  - match: { path: /x }\n    respond: { status: 200, body: { id: 18446744073709551616 } }\n");
+        let out = run(&["session", "new", "t", "--rules", &big]);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("line 4: 18446744073709551616 is no number an answer can hold: put it in quotes"), "{out:?}");
+        // A last zero is no reason to refuse a file, but it is said, on stderr: stdout stays as it was.
+        let zero = file("zero.yaml", "version: 1\nrules:\n  - id: z\n    match: { path: /x }\n    respond: { status: 200, body: { version: 1.10 } }\n");
+        for args in [["lint", zero.as_str()].as_slice(), &["arm", &zero], &["session", "new", "z", "--rules", &zero]] {
+            let out = run(args);
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            assert_eq!(String::from_utf8_lossy(&out.stderr), format!("WARNING: {zero}: line 5: 1.10 is sent as 1.1; for text, put it in quotes\n"), "{args:?}");
+        }
+        for args in [["lint", bad.as_str()].as_slice(), &["session", "new", "t", "--rules", &bad]] {
+            let out = run(args);
+            let all = [out.stdout, out.stderr].concat();
+            let all = String::from_utf8_lossy(&all);
+            assert!(!out.status.success() && all.contains("bad.yaml") && all.contains("line 4: 0x10 would become 16: write 16, or \"0x10\" in quotes"), "{args:?}: {all}");
+        }
+    });
+}

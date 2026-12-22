@@ -647,6 +647,10 @@ export interface SessionCreated {
   name: string;
   port: number | null;
   run_id?: string;
+  /**
+   * About the document: numbers that are sent without their last zeros.
+   */
+  warnings?: string[];
 }
 export interface SessionEnded {
   ended: string;

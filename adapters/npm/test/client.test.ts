@@ -475,3 +475,16 @@ test("verify is no pass without an expectation, also from an older daemon", asyn
   const old = new Session({ call: async () => ({ passed: true, expectations: [] }) } as unknown as FaultProxy, "old", undefined);
   assert.equal((await old.verify()).passed, null);
 });
+
+test("a number that loses its last zero is said, for a session and for a document armed later", async () => {
+  const fp = await FaultProxy.connect();
+  const yaml = (n: string) => `version: 1\nrules:\n  - match: { path: /x }\n    respond: { status: 200, body: { version: ${n} } }\n`;
+  const s = await fp.createSession("zeros", { document: yaml("1.10") });
+  const said = ["line 4: 1.10 is sent as 1.1; for text, put it in quotes"];
+  assert.deepEqual(s.warnings, said);
+  assert.ok((await s.armDocument(yaml("1.10"))).warnings.includes(said[0]));
+  await s.end();
+  const plain = await fp.createSession("no-zeros", { document: yaml('"1.10"') });
+  assert.deepEqual(plain.warnings, []);
+  await plain.end();
+});

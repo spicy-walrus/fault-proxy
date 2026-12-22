@@ -171,7 +171,7 @@ fn dechunk(mut data: &[u8]) -> Result<Vec<u8>> {
 /// folder, so documents sent over the API carry their fixtures with them.
 pub fn read_document(path: &Path) -> Result<String> {
     let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    let mut doc: serde_json::Value = serde_saphyr::from_str(&text).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    let mut doc: serde_json::Value = crate::yaml::read(&text).map_err(|e| anyhow!("{}: {e}", path.display()))?;
     let base = path.parent().unwrap_or(Path::new("."));
     inline_body_files(&mut doc, base)?;
     // Here, where a mistake still has its place in the file: what is sent is one line of JSON.

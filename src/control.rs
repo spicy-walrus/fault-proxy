@@ -109,6 +109,9 @@ pub struct SessionCreated {
     port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     run_id: Option<String>,
+    /// About the document: numbers that are sent without their last zeros.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
@@ -528,7 +531,7 @@ async fn route(req: Request, c: &Control) -> Response {
                     s.listener = Some(tokio::spawn(crate::proxy::serve(l, shared.clone())).abort_handle());
                 }
             }
-            reply(StatusCode::CREATED, json!(SessionCreated { name: req.name, port, run_id }))
+            reply(StatusCode::CREATED, json!(SessionCreated { name: req.name, port, run_id, warnings: req.document.as_deref().map(crate::yaml::warnings).unwrap_or_default() }))
         }
         (&Method::DELETE, ["v1", "sessions", name]) => {
             let ended = {
@@ -641,7 +644,8 @@ async fn route(req: Request, c: &Control) -> Response {
             Ok(doc) => {
                 let mut g = sessions!();
                 let s = session!(g, name);
-                let warnings = s.engine.arm_warnings(&doc);
+                let mut warnings = s.engine.arm_warnings(&doc);
+                warnings.extend(std::str::from_utf8(&body).map(crate::yaml::warnings).unwrap_or_default());
                 match s.engine.arm_all(doc.rules, doc.expect, now) {
                     Ok(ids) => {
                         shared.retarget();

@@ -433,7 +433,11 @@ async fn non_targets_tunnel_unread_but_never_to_private_addresses_by_default() {
 
 /// A plain CONNECT-only upstream proxy (Proxyman's role): logs each request line, then relays.
 async fn connect_proxy() -> (SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    connect_proxy_on("127.0.0.1:0".parse().unwrap()).await
+}
+
+async fn connect_proxy_on(addr: SocketAddr) -> (SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind(addr).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = log.clone();
@@ -483,6 +487,16 @@ async fn an_upstream_proxy_carries_forwarded_requests_and_tunnels() {
     let h = harness_via("version: 1\ntargets: [api.example.com]\n", true, Some("127.0.0.1:1".into())).await;
     assert!(https(&h, &h.upstream_ca, &get("/hello")).await.is_err());
     assert_eq!(default_summary(&h).by_outcome.get("upstream-error"), Some(&1));
+}
+
+#[tokio::test]
+async fn an_upstream_proxy_that_comes_back_is_used_at_once() {
+    let gone = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let h = harness_via("version: 1\ntargets: [localhost]\n", true, Some(gone.to_string())).await;
+    assert!(https(&h, &h.proxy_ca, &get("/a")).await.unwrap().starts_with("HTTP/1.1 502"));
+    connect_proxy_on(gone).await;
+    let resp = https(&h, &h.proxy_ca, &get("/b")).await.unwrap();
+    assert!(resp.contains(r#""path":"/b""#), "the next request, not one in a minute: {resp}");
 }
 
 #[tokio::test]

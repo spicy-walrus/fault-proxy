@@ -498,7 +498,12 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         req.extensions().insert_arc(progress.clone());
         let probe = reuse.filter(|_| bytes.is_empty()).map(|_| req.extensions().insert_arc(Arc::<Attempt>::default()));
         let result = client.serve(req).await;
-        let mut resp = if probe.is_some_and(|p| p.retry(&result)) { client.serve(request(None)).await } else { result }.map_err(OpaqueError::into_box_error)?;
+        let result = if probe.is_some_and(|p| p.retry(&result)) { client.serve(request(None)).await } else { result };
+        if result.is_err() && shared.config.upstream_proxy.is_some() {
+            // Rama remembers a proxy it couldn't reach for a minute, and refuses it: a new client asks again.
+            shared.upstream.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+        let mut resp = result.map_err(OpaqueError::into_box_error)?;
         progress.0.store(ANSWERED, Ordering::Relaxed);
         // "I also speak HTTP/3": the app would remember that for a day or more, and HTTP/3 goes past an HTTP proxy. (The
         // HTTP/2 frame that says the same never gets here: Rama's client drops it unless an observer asks for it.)

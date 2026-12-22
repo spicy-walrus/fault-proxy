@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::rules::{
-    Action, Answer, Count, Document, Expectation, HeaderMatch, Match, PathPattern, QueryMatch, Rule, WriteAllowance, host_matches,
+    Action, Answer, Count, Document, Expectation, HeaderMatch, Match, PathPattern, QueryMatch, Rule, WriteAllowance, climbs, host_matches,
 };
 
 /// What the proxy knows about a request when it asks the engine.
@@ -322,7 +322,7 @@ impl Engine {
                     out.push(format!("{at}: names no host, and neither the session's targets nor any rule does, so it will never see a request (add match.host)"))
                 }
                 Some(h) if !self.targets.is_empty() && !self.targets.iter().any(|t| host_matches(t, h) || host_matches(h, t)) => {
-                    out.push(format!("{at}: host {h} isn't one of this session's targets, so it is never decrypted"))
+                    out.push(format!("{at}: host {h} isn't one of this session's targets, so this rule never applies to it"))
                 }
                 _ => {}
             }
@@ -341,7 +341,8 @@ impl Engine {
     pub fn may_send(&self, req: &Request<'_>) -> bool {
         !self.write_block
             || !is_write(req.method)
-            || self.allow_writes.iter().any(|(a, pattern)| {
+            // A path that climbs (`/pay/../admin`) could match an entry here and be another path to the server.
+            || !climbs(req.path) && self.allow_writes.iter().any(|(a, pattern)| {
                 a.host.as_deref().is_none_or(|h| host_matches(h, req.host)) && a.method.contains(req.method) && pattern.matches(req.path)
             })
     }
@@ -469,7 +470,7 @@ impl Engine {
             })
             .collect();
         let result = if !decrypted {
-            "tunnelled unread: the host is not a target, so no rule sees it".to_string()
+            "tunnelled unread: the host is not a target, so no rule sees it (unless another session targets it: then it is forwarded, and a write needs this session's allow_writes)".to_string()
         } else {
             match self.decide(req, now) {
                 Decision::Rule { rule_id, .. } => format!("handled by {rule_id}"),

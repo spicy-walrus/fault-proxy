@@ -47,7 +47,7 @@ sequenceDiagram
 ### First, is it decrypted?
 
 Only hosts that a session targets are decrypted. A session that doesn't target the host has no rules for it, but the write
-block still applies. `refused`, `upstream-error`, `tunnelled` and `forwarded` are outcomes in the
+block still applies. What is tunnelled is passed on unread, writes included. `refused`, `upstream-error`, `tunnelled` and `forwarded` are outcomes in the
 flow log.
 
 ```mermaid

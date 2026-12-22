@@ -167,6 +167,29 @@ fn a_rule_that_would_send_a_write_upstream_obeys_the_write_block_and_local_answe
 }
 
 #[test]
+fn a_trailing_dot_names_the_same_host() {
+    for (pattern, host, same) in [("a.example.com", "A.example.com.", true), ("*.example.com", "a.example.com.", true), ("*.example.com", "example.com.", false), ("a.example.com", "a.example.com..", false)] {
+        assert_eq!(rules::host_matches(pattern, host), same, "{pattern} {host}");
+    }
+}
+
+#[test]
+fn an_allowed_path_never_covers_one_that_climbs_out_of_it() {
+    let doc = rules::parse("version: 1\ntargets: [api.example.com]\nallow_writes:\n  - { method: [POST], path: /pay/** }\n  - { method: [POST], path: \"/x/{id}\" }\n").unwrap();
+    let mut e = Engine::new(&doc, 1, Instant::now()).unwrap();
+    let mut post = |path: &str| {
+        let req = Request { host: "api.example.com", method: "POST", path, query: None, headers: &[], body: None, body_len: 0 };
+        matches!(e.decide(&req, Instant::now()), Decision::Forward)
+    };
+    for sent in ["/pay/1", "/pay/a..b", "/pay/.well-known", "/pay/...", "/pay/1%2f2", "/pay/100%25", "/x/7"] {
+        assert!(post(sent), "{sent}");
+    }
+    for held in ["/pay/../admin", "/pay/./1", "/pay/%2e%2E/admin", "/pay/.%2e/a", "/pay/..%2fadmin", "/pay/..%5Cadmin", "/pay/..\\admin", "/pay/..;x/a", "/pay/..%3Bx/a", "/pay/%252e%252e/a", "/x/..", "/x/..%2f..%2fadmin"] {
+        assert!(!post(held), "{held}");
+    }
+}
+
+#[test]
 fn writes_to_targets_are_blocked_unless_answered_or_allowed() {
     // [14]
     let (mut e, now) = engine(
@@ -474,7 +497,7 @@ rules:
     match: { host: \"*.example.com\", path: /a }
     block: {}
 ").unwrap();
-    assert!(e.arm_warnings(&under, true).iter().all(|w| !w.contains("never decrypted")), "a wildcard rule over a target");
+    assert!(e.arm_warnings(&under, true).iter().all(|w| !w.contains("never applies")), "a wildcard rule over a target");
 }
 
 #[test]

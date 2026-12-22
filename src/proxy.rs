@@ -344,7 +344,14 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     match decision {
         Decision::Blocked => {
             shared.record(session, flow(Some(403), "blocked", None), started);
-            Ok(json_response(StatusCode::FORBIDDEN, r#"{"error":"blocked-by-fault-proxy","reason":"writes to a host any session targets are blocked, unless a rule of this session answers them or its allow_writes lets them through"}"#))
+            let (name, targets) = shared.sessions.lock().ok().and_then(|mut s| s.by_instance_mut(session).map(|s| (s.name.clone(), s.engine.is_target(&host)))).unwrap_or_default();
+            let fix = if targets {
+                "answer it with a rule, or list it under allow_writes in the document the session is created with"
+            } else {
+                "the session doesn't target this host, but another one does: send the write through a session that lists it under allow_writes"
+            };
+            let reason = format!("session {name:?} doesn't allow this write: {fix}");
+            Ok(json_response(StatusCode::FORBIDDEN, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": reason}).to_string()))
         }
         Decision::Forward | Decision::Rule { action: Action::Pass(_), .. } => {
             let rule = if let Decision::Rule { rule_id, .. } = &decision { Some(rule_id.clone()) } else { None };

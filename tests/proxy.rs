@@ -828,7 +828,11 @@ async fn a_write_to_a_host_another_session_targets_is_blocked_until_its_own_sess
         }
     }
     assert!(https(&h, &h.proxy_ca, &send("PUT", "payer")).await.unwrap().starts_with("HTTP/1.1 403"), "only what payer allows");
-    assert_eq!(default_summary(&h).by_outcome.get("blocked"), Some(&1), "recorded where it arrived");
+    for (session, says) in [("lane", "answer it with a rule"), ("default", "another one does")] {
+        let out = https(&h, &h.proxy_ca, &send("PUT", session)).await.unwrap();
+        assert!(out.contains(&format!("session \\\"{session}\\\" doesn't allow this write")) && out.contains(says), "{out}");
+    }
+    assert_eq!(default_summary(&h).by_outcome.get("blocked"), Some(&2), "recorded where it arrived");
 
     // The device's own session ends mid-connection: it lands in `default`, and its write still stays here.
     let port = create(serde_json::json!({"name": "phone", "client": {"port": 0}, "document": TARGET})).await["port"].as_u64().unwrap() as u16;

@@ -542,9 +542,21 @@ impl PathPattern {
     }
 }
 
-/// `*.example.com` matches subdomains only; anything else matches exactly. Case-insensitive.
+/// Whether a server could read `path` as a different one: a `.` or `..` segment, plain or percent-encoded (more than
+/// once, too), also behind an encoded slash, a backslash or path parameters (`..;x`).
+pub fn climbs(path: &str) -> bool {
+    let mut path = path.to_ascii_lowercase();
+    while path.contains("%25") {
+        path = path.replace("%25", "%");
+    }
+    let path = path.replace("%2e", ".").replace("%2f", "/").replace("%5c", "/").replace("%3b", ";");
+    path.split(['/', '\\']).any(|s| matches!(s.split(';').next(), Some("." | "..")))
+}
+
+/// `*.example.com` matches subdomains only; anything else matches exactly. Case-insensitive, and `example.com.` is
+/// `example.com`: a trailing dot names the same host.
 pub fn host_matches(pattern: &str, host: &str) -> bool {
-    let (pattern, host) = (pattern.to_ascii_lowercase(), host.to_ascii_lowercase());
+    let (pattern, host) = (pattern.to_ascii_lowercase(), host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase());
     match pattern.strip_prefix("*.") {
         Some(base) => host.ends_with(&format!(".{base}")),
         None => pattern == host,

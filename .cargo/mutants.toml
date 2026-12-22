@@ -6,6 +6,8 @@ examine_globs = [
   "src/engine.rs",
   "src/rules.rs",
   "src/sessions.rs",
+  "src/runs.rs",
+  "src/control.rs",
   "src/capture.rs",
   "src/doctor.rs",
   "src/client.rs",

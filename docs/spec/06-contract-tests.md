@@ -63,6 +63,14 @@ src/, and adapters/npm/test. A case marked **planned** describes something not b
     in use in health.
 33. Under steady traffic, a stream sends at most one event per `batch_ms`.
 
+## Saved runs
+
+34. A run holds what the tester named (rule ids, check names, patterns, label), and real traffic only behind aliases.
+35. Each flow points at the arming that answered it, also after the same rule id is armed again.
+36. Saving is opt-in and never for `default`; the verdict comes from the final expectations, null without any.
+37. A busy, unsafe or replaced store is refused with the reason, and leaves no half-made session.
+38. A save that fails still returns the end summary, with `failed`.
+
 ## MCP
 
 23. Every tool in [03](03-mcp.md)'s tables (not its planned list) is listed with the documented annotations.

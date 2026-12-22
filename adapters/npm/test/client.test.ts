@@ -1,7 +1,7 @@
 // End to end against the real daemon: build it first (`cargo build`), or set FAULT_PROXY_BIN.
 import assert from "node:assert/strict";
-import { spawnSync, spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, renameSync, writeFileSync, unlinkSync, readdirSync, statSync } from "node:fs";
+import { spawn, type ChildProcess } from "node:child_process";
+import { mkdtempSync, readFileSync, realpathSync, readdirSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { connect as netConnect, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -292,30 +292,21 @@ test("the fixture uses the lane's session when the runner set one, otherwise a p
 
 const runs = join(HOME, process.platform === "darwin" ? "Library/Application Support" : ".local/share", "zesty/runs");
 
-test("reading empty history leaves no folders", async () => {
-  const fp = await FaultProxy.connect();
-  assert.deepEqual(await fp.call("GET", "/v1/runs"), { runs: [], skipped: 0 });
-  assert.equal(existsSync(runs), false);
-});
-
-test("labels require opt-in and a short single line", async () => {
-  const fp = await FaultProxy.connect();
-  for (const [save_run, label] of [[false, "test"], [true, ""], [true, "a".repeat(81)], [true, "a\nb"]])
-    await assert.rejects(fp.call("POST", "/v1/sessions", { name: "bad", save_run, label }), (e: FaultProxyError) => e.status === 400);
-});
-
 test("saved runs require opt-in, the original id and explicit end", async () => {
   const fp = await FaultProxy.connect();
   const plain = await fp.createSession("ordinary");
   await plain.reset();
   assert.equal((await plain.end()).run, undefined);
   await assert.rejects(fp.createSession("default", { saveRun: true }));
+  const raw = await fp.call("POST", "/v1/sessions", { name: "raw", save_run: true });
+  assert.ok(ajv.validate(replies.SessionCreated, raw), ajv.errorsText());
+  assert.equal((await fp.call("DELETE", "/v1/sessions/raw?run_id=" + raw.run_id)).run.state, "saved");
+  await fp.call("DELETE", "/v1/runs/" + raw.run_id);
   const s = await fp.createSession("recording", { saveRun: true });
   assert.match(s.runId!, /^[a-f0-9]{32}$/);
   assert.equal((await fp.call("GET", "/v1/sessions/recording")).run_id, s.runId);
   await assert.rejects(s.reset(), (e: FaultProxyError) => e.status === 409);
   await assert.rejects(fp.call("DELETE", "/v1/sessions/recording"), (e: FaultProxyError) => e.status === 409);
-  assert.deepEqual(await fp.call("GET", "/v1/runs"), { runs: [], skipped: 0 });
   await assert.rejects(fp.call("DELETE", "/v1/sessions/recording?run_id=" + s.runId + "&run_id=" + s.runId), (e: FaultProxyError) => e.status === 400);
   const ended = await s.end();
   assert.ok(ajv.validate(replies.SessionEnded, ended), ajv.errorsText());
@@ -329,23 +320,6 @@ test("saved runs require opt-in, the original id and explicit end", async () => 
   assert.equal(failed.run?.verdict, "fail");
   assert.equal(failed.expectations[0].passed, false);
   for (const id of [s.runId, replacement.runId]) await fp.call("DELETE", "/v1/runs/" + id);
-});
-
-test("saved rules preserve priority despite a damaged neighbour", async () => {
-  const fp = await FaultProxy.connect();
-  const s = await fp.createSession("priority", { saveRun: true, document: DOC });
-  await s.arm({ id: "first", match: { path: "/v1/status" }, respond: { status: 200 } });
-  const bad = join(runs, "0".repeat(32) + ".json");
-  writeFileSync(bad, "{", { mode: 0o600 });
-  try {
-    assert.equal((await s.end()).run?.state, "saved");
-    const path = "/v1/runs/" + s.runId;
-    assert.deepEqual((await fp.call("GET", path)).rules.map((r: { id: string }) => r.id), ["first", "down"]);
-    assert.equal((await fp.call("GET", "/v1/runs")).skipped, 1);
-    await fp.call("DELETE", path);
-  } finally {
-    unlinkSync(bad);
-  }
 });
 
 test("saved evidence separates authored patterns from traffic and distinguishes re-arming", async () => {
@@ -384,7 +358,9 @@ test("saved evidence separates authored patterns from traffic and distinguishes 
   assert.equal(run.checks[0].passed, true);
   assert.deepEqual(run.checks[1], { name: "window", count: 0, passed: true, expected: { min: 0, max: 1 }, within_ms: 5000,
     match: { host: "example.test", path: null, path_regex: "^/orders", methods: ["GET", "HEAD"], headers: true, query: true, body: true } });
-  assert.equal((await fp.call("GET", "/v1/runs")).runs[0].id, s.runId);
+  const list = await fp.call("GET", "/v1/runs");
+  assert.ok(ajv.validate(replies.RunsReply, list), ajv.errorsText());
+  assert.equal(list.runs[0].id, s.runId);
   assert.deepEqual(readdirSync(runs), [s.runId + ".json"]);
   const file = join(runs, s.runId + ".json");
   assert.equal(statSync(runs).mode & 0o777, 0o700);
@@ -395,45 +371,4 @@ test("saved evidence separates authored patterns from traffic and distinguishes 
   assert.ok(ajv.validate(replies.DeletedRun, await fp.call("DELETE", path)));
   await assert.rejects(fp.call("GET", path), (e: FaultProxyError) => e.status === 404);
   assert.deepEqual(readdirSync(runs), []);
-});
-
-test("store failure after create preserves the end summary and older file", async () => {
-  const fp = await FaultProxy.connect();
-  const old = await fp.createSession("older", { saveRun: true });
-  await old.end();
-  const file = old.runId + ".json";
-  const original = readFileSync(join(runs, file));
-  const s = await fp.createSession("disk", { saveRun: true });
-  await s.expect([{ name: "missing", match: {}, count: 1 }]);
-  renameSync(runs, runs + ".hold");
-  writeFileSync(runs, "unavailable");
-  try {
-    await assert.rejects(fp.call("GET", "/v1/runs"), /503 saved runs require real directories without links/);
-    const ended = await s.end();
-    assert.equal(ended.run?.state, "failed");
-    assert.equal(ended.expectations[0].passed, false);
-    await assert.rejects(fp.session(s.name));
-    assert.deepEqual(readFileSync(join(runs + ".hold", file)), original);
-  } finally {
-    renameSync(runs, runs + ".obstacle");
-    renameSync(runs + ".hold", runs);
-  }
-});
-
-test("CLI guards a stale run id and preserves failed checks in its receipt", async () => {
-  const cli = (...args: string[]) => spawnSync(BIN, args, { encoding: "utf8", env: { ...process.env, HOME: realpathSync(HOME) } });
-  const created = JSON.parse(cli("session", "new", "cli", "--save-run", "--label", "Build 42").stdout);
-  assert.ok(ajv.validate(replies.SessionCreated, created));
-  const id = created.run_id!;
-  const fp = await FaultProxy.connect();
-  await (await fp.session("cli")).expect([{ name: "missing", match: {}, count: 1 }]);
-  assert.equal(cli("session", "end", "cli", "--run-id", "0".repeat(32)).status, 1);
-  const result = cli("session", "end", "cli", "--run-id", id);
-  assert.equal(result.status, 1);
-  assert.deepEqual(JSON.parse(result.stdout).run, { id, state: "saved", verdict: "fail" });
-  assert.ok(ajv.validate(replies.RunsReply, JSON.parse(cli("runs", "list").stdout)));
-  assert.equal(JSON.parse(cli("runs", "show", id).stdout).header.label, "Build 42");
-  assert.equal(cli("runs", "delete", "../bad").status, 1);
-  assert.equal(cli("runs", "delete", id).status, 0);
-  assert.equal(cli("runs", "show", id).status, 1);
 });

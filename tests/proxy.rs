@@ -35,6 +35,8 @@ struct Harness {
     proxy_ca: Vec<u8>,
     upstream_ca: Vec<u8>,
     shared: Arc<Shared>,
+    /// The home saved runs go to: never the real one.
+    home: tempfile::TempDir,
     _scope: rama::graceful::Scope,
 }
 
@@ -162,7 +164,9 @@ async fn harness_full(yaml: &str, allow_private_tunnels: bool, upstream_proxy: O
     let ca = Arc::new(Ca::from_pem(&ca::generate_pem("fault-proxy test CA").unwrap()).unwrap());
     let proxy_ca = ca.cert_der().to_vec();
     let doc = rules::parse(yaml).unwrap();
+    let home = tempfile::tempdir().unwrap();
     let config = ProxyConfig {
+        home: home.path().canonicalize().unwrap(),
         rules_dir: "examples".into(),
         allow_private_tunnels,
         verify_upstream: !matches!(verify, Verify::Off),
@@ -182,7 +186,7 @@ async fn harness_full(yaml: &str, allow_private_tunnels: bool, upstream_proxy: O
     let control_addr = control_listener.local_addr().unwrap();
     let secret = "test-secret".to_string();
     tokio::spawn(control::serve(control_listener, Arc::new(Control { shared: shared.clone(), secret: secret.clone(), proxy_addr: proxy })));
-    Harness { proxy, control: Client::new(control_addr, secret), control_addr, upstream_port, upstream_hits, proxy_ca, upstream_ca, shared, _scope: scope }
+    Harness { proxy, control: Client::new(control_addr, secret), control_addr, upstream_port, upstream_hits, proxy_ca, upstream_ca, shared, home, _scope: scope }
 }
 
 /// CONNECT through the proxy, then TLS trusting `root`, then send `request`; returns what came back (or the error).
@@ -1755,4 +1759,140 @@ async fn a_flow_stream_needs_the_secret_and_refuses_what_it_does_not_know() {
     assert_eq!(status(stream, &format!("{auth}Last-Event-ID: \r\n")).await, "200", "empty: no event seen yet");
     let health = h.control.ok("GET", "/v1/health", None).await.unwrap();
     assert!(health["features"].as_array().unwrap().contains(&"flow_stream".into()), "{health}");
+}
+
+// ---- saved runs [34-38] ----
+
+const SAVED: &str = "version: 1
+targets: [localhost]
+rules:
+  - id: slow-bills
+    match: { host: localhost, path: '/bills/{id}', method: GET, query: { hidden: hidden } }
+    respond: { status: 503, body: { hidden: hidden } }
+    limits: { times: 1 }
+  - id: by-header
+    match: { path_regex: '^/orders', method: [GET, HEAD], headers: { hidden: hidden } }
+    block: { status: 418 }
+expect:
+  - { name: bills twice, match: { path: '/bills/{id}' }, count: 2 }
+  - { name: no writes, match: { path: /writes, body: [{ pointer: /hidden, equals: hidden }] }, count: { max: 0 }, within_ms: 60000 }
+  - { name: keys, match: { path: /none }, count: 0, body_keys: [hidden] }
+";
+
+/// Where this home's runs are.
+fn runs_dir(h: &Harness) -> std::path::PathBuf {
+    h.home.path().canonicalize().unwrap().join(if cfg!(target_os = "macos") { "Library/Application Support" } else { ".local/share" }).join("zesty/runs")
+}
+
+#[tokio::test]
+async fn a_saved_run_from_creation_to_deletion() {
+    // [34] [35]
+    let h = harness("version: 1\n", false).await;
+    let call = async |method: &str, path: &str, body: Option<&str>| h.control.call(method, path, body).await.unwrap();
+    assert_eq!(call("GET", "/v1/runs", None).await, (200, serde_json::json!({"runs": [], "skipped": 0})));
+    assert!(!runs_dir(&h).exists(), "looking makes no folder");
+
+    let create = serde_json::json!({"name": "lane", "client": {"port": 0}, "document": SAVED, "save_run": true, "label": "Retry build 42"}).to_string();
+    let (status, made) = call("POST", "/v1/sessions", Some(&create)).await;
+    assert_eq!(status, 201, "{made}");
+    let id = made["run_id"].as_str().unwrap();
+    let port = SocketAddr::from(([127, 0, 0, 1], made["port"].as_u64().unwrap() as u16));
+    assert_eq!(call("GET", "/v1/sessions/lane", None).await.1["run_id"], id, "a lost reply can be recovered");
+    assert_eq!(call("POST", "/v1/sessions/lane/reset", None).await.0, 409);
+
+    let send = async |request: &str| https_via(&h, port, &h.proxy_ca, request).await.unwrap();
+    assert!(send(&get("/bills/hidden-7?hidden=hidden")).await.starts_with("HTTP/1.1 503"));
+    // The same id armed again, on top: earlier flows still belong to the first arming.
+    call("DELETE", "/v1/sessions/lane/rules/slow-bills", None).await;
+    call("POST", "/v1/sessions/lane/rules", Some(r#"{"id":"slow-bills","match":{"path":"/bills/{id}"},"respond":{"status":200}}"#)).await;
+    assert!(send(&get("/bills/hidden-7")).await.starts_with("HTTP/1.1 200"));
+    assert!(send("HIDDEN /hidden HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.starts_with("HTTP/1.1 "));
+
+    let end = "/v1/sessions/lane";
+    let other = format!("{end}?run_id={}", "0".repeat(32));
+    for wrong in [end, other.as_str()] {
+        assert_eq!(call("DELETE", wrong, None).await.0, 409, "{wrong}");
+    }
+    let (status, ended) = call("DELETE", &format!("{end}?run_id={id}"), None).await;
+    assert_eq!((status, &ended["run"]), (200, &serde_json::json!({"id": id, "state": "saved", "verdict": "pass"})), "{ended}");
+    assert_eq!(call("DELETE", &format!("{end}?run_id={id}"), None).await.0, 404, "ended already");
+
+    let path = format!("/v1/runs/{id}");
+    let (_, run) = call("GET", &path, None).await;
+    let text = std::fs::read_to_string(runs_dir(&h).join(format!("{id}.json"))).unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap(), run);
+    assert!(!text.to_lowercase().contains("hidden"), "only what the tester named, with real traffic behind aliases: {text}");
+    let header = &run["header"];
+    assert_eq!((header["label"].as_str(), header["total"].as_u64(), header["ordinal"].as_u64()), (Some("Retry build 42"), Some(3), Some(1)));
+    assert!(header["started_ms"].as_u64().unwrap() > 1_700_000_000_000 && header["saved_ms"].as_u64() >= header["started_ms"].as_u64());
+    let matcher = |host: Option<&str>, path: Option<&str>, regex: Option<&str>, methods: &[&str], headers: bool, query: bool, body: bool| {
+        serde_json::json!({"host": host, "path": path, "path_regex": regex, "methods": methods, "headers": headers, "query": query, "body": body})
+    };
+    let rules: Vec<_> = run["rules"].as_array().unwrap().iter().map(|r| (r["id"].as_str().unwrap(), r["action"].as_str().unwrap(), r["status"].as_u64(), r["hits"].as_u64(), r["disarmed"].as_bool().unwrap())).collect();
+    assert_eq!(rules, [("slow-bills", "respond", Some(200), Some(1), false), ("by-header", "block", Some(418), Some(0), false), ("slow-bills", "respond", Some(503), Some(1), true)], "in the order they applied, disarmed ones last");
+    assert_eq!(run["rules"][1]["match"], matcher(None, None, Some("^/orders"), &["GET", "HEAD"], true, false, false));
+    assert_eq!(run["rules"][2]["match"], matcher(Some("localhost"), Some("/bills/{id}"), None, &["GET"], false, true, false));
+    let flows: Vec<_> = run["flows"].as_array().unwrap().iter().map(|f| (f["host"].as_str().unwrap(), f["method"].as_str().unwrap(), f["path"].as_str().unwrap(), f["rule"].as_u64())).collect();
+    assert_eq!(flows, [("h1.invalid", "GET", "/p1", Some(3)), ("h1.invalid", "GET", "/p1", Some(1)), ("h1.invalid", "OTHER", "/p2", None)]);
+    let checks: Vec<_> = run["checks"].as_array().unwrap().iter().map(|c| (c["name"].as_str().unwrap(), c["expected"].clone(), c["count"].as_u64(), c["match"]["body"].as_bool().unwrap(), c["within_ms"].as_u64())).collect();
+    assert_eq!(checks, [("bills twice", serde_json::json!(2), Some(2), false, None), ("no writes", serde_json::json!({"min": null, "max": 0}), Some(0), true, Some(60000)), ("keys", serde_json::json!(0), Some(0), true, None)]);
+
+    assert_eq!(call("GET", "/v1/runs", None).await.1, serde_json::json!({"runs": [header], "skipped": 0}));
+    assert_eq!(call("GET", "/v1/runs/..%2fx", None).await.0, 400);
+    assert_eq!(call("DELETE", &path, None).await, (200, serde_json::json!({"deleted": id})));
+    for method in ["GET", "DELETE"] {
+        assert_eq!(call(method, &path, None).await.0, 404);
+    }
+}
+
+#[tokio::test]
+async fn saving_is_asked_for_and_the_verdict_comes_from_the_expectations_alone() {
+    // [36]
+    let h = harness("version: 1\n", false).await;
+    let create = async |body: serde_json::Value| h.control.call("POST", "/v1/sessions", Some(&body.to_string())).await.unwrap();
+    assert_eq!(create(serde_json::json!({"name": "default", "save_run": true})).await.0, 409);
+    let long = |n: usize| "\u{e9}".repeat(n);
+    for label in [long(81), String::new(), "  ".into(), "two\nlines".into()] {
+        assert_eq!(create(serde_json::json!({"name": "s", "save_run": true, "label": label})).await.0, 400, "{label:?}");
+    }
+    assert_eq!(create(serde_json::json!({"name": "s", "label": "x"})).await.0, 400, "a label is for a saved run");
+    let (_, plain) = create(serde_json::json!({"name": "s"})).await;
+    assert_eq!(plain, serde_json::json!({"name": "s", "port": null}));
+    assert_eq!(h.control.call("DELETE", &format!("/v1/sessions/s?run_id={}", "0".repeat(32)), None).await.unwrap().0, 409);
+    assert!(h.control.ok("DELETE", "/v1/sessions/s", None).await.unwrap().get("run").is_none());
+
+    for (expect, verdict) in [("", serde_json::Value::Null), ("expect:\n  - { name: a, match: {}, count: 0 }\n  - { name: b, match: {}, count: 1 }\n", "fail".into())] {
+        let (_, made) = create(serde_json::json!({"name": "s", "save_run": true, "label": long(80), "document": format!("version: 1\n{expect}")})).await;
+        let ended = h.control.ok("DELETE", &format!("/v1/sessions/s?run_id={}", made["run_id"].as_str().unwrap()), None).await.unwrap();
+        assert_eq!((&ended["run"]["state"], &ended["run"]["verdict"]), (&"saved".into(), &verdict));
+    }
+}
+
+#[tokio::test]
+async fn an_unusable_store_says_why_and_never_hides_the_end_of_a_session() {
+    // [37] [38]
+    use std::os::unix::fs::PermissionsExt as _;
+    let h = harness("version: 1\n", false).await;
+    let new = async |name: &str| h.control.call("POST", "/v1/sessions", Some(&serde_json::json!({"name": name, "save_run": true}).to_string())).await.unwrap();
+    let run_id = new("s").await.1["run_id"].as_str().unwrap().to_string();
+    let dir = runs_dir(&h);
+    let refused = async |why: &str| {
+        for (status, body) in [h.control.call("GET", "/v1/runs", None).await.unwrap(), new("t").await] {
+            assert_eq!(status, 503);
+            assert!(body["detail"].as_str().unwrap().contains(why), "{body}");
+        }
+        assert_eq!(h.control.call("GET", "/v1/sessions/t", None).await.unwrap().0, 404, "nothing half-made");
+    };
+    let held = std::fs::File::open(&dir).unwrap();
+    held.lock().unwrap();
+    refused("busy").await;
+    drop(held);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    refused("permissions").await;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let ended = h.control.ok("DELETE", &format!("/v1/sessions/s?run_id={run_id}"), None).await.unwrap();
+    assert_eq!((&ended["ended"], &ended["run"]["state"]), (&"s".into(), &"failed".into()));
+    std::fs::remove_dir(&dir).unwrap();
+    std::fs::write(&dir, "").unwrap();
+    refused("real directories").await;
 }

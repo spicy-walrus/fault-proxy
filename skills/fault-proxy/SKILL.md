@@ -17,13 +17,14 @@ The MCP tool first, then the command. Commands act on `--session S`, MCP tools o
 | Job | MCP | Command |
 |---|---|---|
 | Is everything ready? | `doctor` | `fault-proxy doctor` |
-| Start | `session_create` with a `document` | `fault-proxy session new S --port 0 --rules app.yaml` |
+| Start a session, **with its targets** | `session_create` with `port: 0` and a `document` | `fault-proxy session new S --port 0 --rules app.yaml` |
 | An error, once | `fault_status` with `times: 1` | `fault-proxy arm FILE` |
 | Slow | `fault_delay` | the same, with `throttle` or `delay_ms` |
 | No connection | `fault_connection`, kind `reset` | the same, with `fail` |
 | A made-up answer | `mock_response` | the same, with `respond` |
-| Change one real answer | `flow_get` with `include_body`, edit it, `change_answer` | `fault-proxy fixture from-flow ID --out f.json`, edit it, `fault-proxy change ID --body f.json` |
-| Keep answers for that | `capture_set` | `fault-proxy capture on` |
+| Empty a list, or change a value, in the real answer | `rewrite_response` with `set` | the same: `forward: { rewrite: { set: [{ pointer: /bills, value: [] }] } }` |
+| Edit one real answer you have seen | `flow_get` with `include_body`, edit it, `change_answer` | `fault-proxy fixture from-flow ID --out f.json`, edit it, `fault-proxy change ID --body f.json` |
+| Keep answers for that, before the app asks | `capture_set` | `fault-proxy capture on` |
 | What did the app ask? | `flows_list` | `fault-proxy flows`, or live: `fault-proxy flows --follow` |
 | Was my fault served? | `wait_for_flow` | `fault-proxy wait-flow --rule ID --status 503` |
 | Why did a rule (not) match? | `rules_explain` with `flow` | `fault-proxy rules explain --flow ID` |
@@ -34,14 +35,17 @@ The MCP tool first, then the command. Commands act on `--session S`, MCP tools o
 
 ## The loop
 
-1. **`doctor` first.** Fix every `fail` before driving a device: a stale proxy setting looks just like a broken app.
-2. **Arm the smallest fault:** one method, one path, one host, `times: 1`. Then drive the app to the screen that makes the call.
-3. **Prove it was served before you look at the screen:** `wait_for_flow` with the rule's id and status. `wait_for` only shows that a request came. If
+1. **`doctor` first** (the daemon is `fault-proxy serve`). Fix every `fail` before driving a device: a stale proxy setting looks just like a broken app.
+2. **Make the session with its targets. No target, no fault:** `session_create` with `document: "version: 1\ntargets: [api.example.com]"`. When you
+   arm something, read the `warnings`: a rule can be armed and never see a request.
+3. **Arm the smallest fault:** one method, one path, one host, `times: 1`. Then drive the app to the screen that makes the call.
+   To correct a rule, disarm the old id first.
+4. **Prove it was served before you look at the screen:** `wait_for_flow` with the rule's id and status. `wait_for` only shows that a request came. If
    the fault makes the app wait, ask for `outcome: abandoned`: the app gave up, after `duration_ms`. An app sent to the background reads the same.
    A fault with no served flow did not happen: say so, and don't report the screen as its result.
-4. **Then the recovery:** `flow_mark` (`fault-proxy mark`) right before the retry, then `wait_for_flow` with `after`, the host, method and path,
-   `outcome: forwarded`, `status: 200`. It proves that a request started after the mark, not that your tap sent it. Check the screen too.
-5. **`verify`, then clean up:** disarm or end the session, and detach the device. `verify` without expectations proves nothing (`passed` is null,
+5. **Then the recovery.** If the app tries again by itself: `wait_for_flow` with `outcome: forwarded`, `status: 200`. If you tap: `flow_mark` (`fault-proxy mark`) right before the retry, then the same with `after`,
+   the host, method and path. That proves that a request started after the mark, not that your tap sent it. Check the screen too.
+6. **`verify`, then clean up:** disarm or end the session, and detach the device. `verify` without expectations proves nothing (`passed` is null,
    and the command exits 1), nor does a `count: 0` when `requests` is 0. Add one with `expect_add`, such as "the bills call was made twice".
 
 ## Getting a device into its session
@@ -92,6 +96,6 @@ doesn't exist, `times: 0`, a rewrite that changes nothing, a pointer without its
 
 ## When nothing arrives
 
-Run `doctor`, then `devices_list`. Is the proxy or tunnel on? Is the host a target (`flows_list` shows `tunnelled` if not)? Did it land in another session
-(`session_list`)? A refused certificate: the device or the app doesn't trust the CA, or the app pins its own, and then it can't be read. Over
+Run `doctor`, then `devices_list`. Is the proxy or tunnel on? Is the host a target? If not, `flows_list` shows `tunnelled`, or
+`refused` for one on this machine or a private network, and `rules_explain` can't say more. Did it land in another session (`session_list`)? A refused certificate: the device or the app doesn't trust the CA, or the app pins its own, and then it can't be read. Over
 WireGuard, plain `http` to a target is closed. WebSockets on a target don't work yet.

@@ -597,11 +597,13 @@ async fn route(req: Request, c: &Control) -> Response {
             };
             let first = !query.contains("position=last");
             let mut g = sessions!();
-            match session!(g, name).engine.arm(rule, first, now) {
+            let engine = &mut session!(g, name).engine;
+            let warnings = engine.arm_warnings(&rules::Document { rules: vec![rule.clone()], ..Default::default() });
+            match engine.arm(rule, first, now) {
                 Ok(id) => {
                     shared.retarget();
-                    let arm = session!(g, name).engine.arm_of(&id);
-                    reply(StatusCode::CREATED, json!({"id": id, "arm": arm}))
+                    let arm = engine.arm_of(&id);
+                    reply(StatusCode::CREATED, json!({"id": id, "arm": arm, "warnings": warnings}))
                 }
                 Err(e) => problem(StatusCode::CONFLICT, e),
             }

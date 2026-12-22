@@ -20,13 +20,15 @@ Client config example (Claude Code / Codex):
 
 ## Conventions
 
-- **Names** are `snake_case`, grouped by prefix. Every tool returns `structuredContent`, and the same JSON as
-  text for clients that read only that. Every tool's text is sent to the agent in every session, so it is kept short.
+- **Names** are `snake_case`, grouped by prefix. Every tool returns `structuredContent`, and one line
+  of text with its short values, the length of its lists and any warnings, not the same JSON again. Every tool's text is sent to the agent in every session, so it is kept short.
 - **Annotations**: `read_only_hint` on every read; `destructive_hint` on tools that end a session, disarm everything or drop kept
   answers; `idempotent_hint` where repeating is harmless; `open_world_hint: false` throughout (the server only talks to the
   local daemon, and `doctor` to local tools).
-- **Undo**: rule tools return the rule `id`, for `rule_disarm`.
-- **Paging**: `flows_list` takes `limit` (default 50, max 1000) and `since` (a flow id) to page.
+- **Arguments** a tool doesn't have are refused, and nothing is done: a misspelt `times` would arm a fault that never stops.
+- **Errors** are the tool's own answer (`isError`), always `{detail, status?}`: `detail` says why, `status` is the control API's.
+- **Undo**: rule tools return the rule `id`, for `rule_disarm`, the `session` it is armed in, and `warnings` when it will never see a request there.
+- **Paging**: `flows_list` takes `limit` (default 20, max 1000) and `since` (a flow id) to page.
 - **Redaction**: outputs never contain the control secret or the CA private key. Arming returns a summary of the
   rule (match host, method and path; header and query names; the action and its status; limits), never header
   values or bodies, and an error returns the daemon's reason without the rule. Response bodies only appear when the session keeps answers, masked by name, through
@@ -52,7 +54,7 @@ Client config example (Claude Code / Codex):
 | `session_list` | read-only | Sessions with rule and flow counts, and which one this connection uses |
 | `session_summary` | read-only | Counts per rule and outcome, expectation results, blocked writes |
 | `session_reset` | idempotent | Clear counters and flows, keep rules |
-| `session_end` | destructive | Disarm everything in it and return the final summary; `har_path` (+ `har_share`) also writes its HAR to a new file, and a failed write keeps the summary with `har_error`. A session that records a [saved run](02-control-api.md#saved-runs) needs its `run_id`; `run` then says whether it was saved |
+| `session_end` | destructive | Disarm everything in it and return the final summary; `har_path` (+ `har_share`) also writes its HAR to a new file, and a failed write keeps the summary with `detail` saying why. A session that records a [saved run](02-control-api.md#saved-runs) needs its `run_id`; `run` then says whether it was saved |
 | `runs_list` | read-only | Saved runs on this machine, newest first: `{limit?: 20}` → `{runs, skipped, left_out}` |
 | `run_get` | read-only | One saved run: header, rules and checks. `flows: N` adds its newest N; `flows_left_out` counts the rest |
 
@@ -86,7 +88,7 @@ segment, a trailing `**`), and optionally `method`, `host` and `times`; probabil
 
 | Tool | Hints | Purpose |
 |---|---|---|
-| `flows_list` | read-only | Filter by host, path, method, status, outcome, rule, since; `limit` 50 by default (max 1000); with `since`, the oldest page after it |
+| `flows_list` | read-only | Filter by host, path, method, status, outcome, rule, since; `limit` 20 by default (max 1000), empty fields left out; with `since`, the oldest page after it |
 | `flow_get` | read-only | One flow and a cURL command for its method and URL (no headers, body or query are kept). `include_body` adds `answer: {status, body, redacted}`, or null and `no_answer` with the reason |
 | `capture_set` | destructive, idempotent | `{on}`: keep the session's JSON answers from now on, or stop and drop them |
 | `change_answer` | — | `{flow, body?, status?, arm?: true}`: [change that flow's answer](02-control-api.md#changing-an-answer) for the app's next request like it → `how`, `until_undone`, `note`, the `id` that undoes it and a summary of the rule. `arm: false` returns the rule itself, to keep |
@@ -113,7 +115,7 @@ segment, a trailing `**`), and optionally `method`, `host` and `times`; probabil
 | Tool | Hints | Purpose |
 |---|---|---|
 | `devices_list` | read-only | [The devices](02-control-api.md#devices) the daemon knows, and what their traffic has shown. It holds serials, peer names and addresses |
-| `ca_info` | read-only | The CA's SHA-256 fingerprint and certificate (DER, base64) |
+| `ca_info` | read-only | The CA's SHA-256 fingerprint. The certificate itself is at `http://fault-proxy.test/` through the proxy, or `fault-proxy ca export` |
 
 ## Trust boundary
 

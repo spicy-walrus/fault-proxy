@@ -4447,7 +4447,8 @@ async fn a_followed_websocket_says_why_it_carries_nothing() {
     let h = harness("version: 1\ntargets: [localhost]\n", true).await;
     let mut follow = Follow::start(h.control_addr, "default", &["--json", "--status", "502"]);
     let ask = "GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
-    let _ = https(&h, &h.proxy_ca, ask).await;
+    let mut app = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap(); // stays open after the reply
+    app.write_all(ask.as_bytes()).await.unwrap();
     let line = follow.json().await;
     assert!(line["outcome"] == "upstream-error" && line["reason"].as_str().unwrap().contains("WebSocket"), "{line}");
 }

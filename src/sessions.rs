@@ -141,7 +141,7 @@ impl Sessions {
     /// End a session (not `default`), returning its final flow summary and expectation results.
     pub fn end(&mut self, name: &str) -> Result<Session, String> {
         if name == DEFAULT {
-            return Err("the default session can't be ended; reset it instead".into());
+            return Err("the default session can't be ended: disarm its rules instead (`fault-proxy disarm --all`)".into());
         }
         let s = self.map.remove(name).ok_or_else(|| format!("no session {name}"))?;
         if let Some(l) = &s.listener {

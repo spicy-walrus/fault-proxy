@@ -264,8 +264,8 @@ enum Command {
         #[arg(long)]
         since: Option<u64>,
         /// Only requests that started after this mark (`fault-proxy mark`, taken right before the action you're
-        /// checking): a background request already in flight can't stand in for it.
-        #[arg(long)]
+        /// checking): a background request already in flight can't stand in for it. The number, or all that `mark` printed.
+        #[arg(long, value_parser = mark)]
         after: Option<u64>,
         /// How many flows to wait for.
         #[arg(long, default_value_t = 1)]
@@ -459,6 +459,12 @@ fn label(s: &str) -> Result<String, String> {
         return Err("use 1 to 32 letters, digits, - or _".into());
     }
     Ok(s.into())
+}
+
+/// A mark: its number, or the JSON `fault-proxy mark` prints.
+fn mark(s: &str) -> Result<u64, String> {
+    let v: Value = serde_json::from_str(s).unwrap_or_default();
+    v.as_u64().or_else(|| v["mark"].as_u64()).ok_or_else(|| "use what `fault-proxy mark` printed, or the number in it".into())
 }
 
 fn run_id(s: &str) -> Result<String, String> {

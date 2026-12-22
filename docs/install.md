@@ -1,0 +1,34 @@
+# Installing
+
+| | Works on |
+|---|---|
+| Homebrew, or a download | Apple silicon Macs with macOS 11 or later. x86_64 Linux with glibc 2.39 or later, such as Ubuntu 24.04 or Debian 13 |
+| [Docker](containers.md) | x86_64 and arm64 Linux, an older one too |
+| From source | The same systems, with Rust and CMake. Linux needs libclang too |
+
+Use the whole name with Homebrew, `spicy-walrus/tap/fault-proxy`. If you have a copy of your own, remove it: whichever comes first in your `PATH` is
+the one that runs.
+
+## By hand
+
+```sh
+v=v0.4.0; n=fault-proxy-$v-aarch64-apple-darwin    # on Linux: n=fault-proxy-$v-x86_64-unknown-linux-gnu
+u=https://github.com/spicy-walrus/zesty-fault-proxy/releases/download/$v/$n.tar.gz
+curl -fsSLO $u -O $u.sha256
+shasum -a 256 -c $n.tar.gz.sha256 && tar -xzf $n.tar.gz
+```
+
+Then put `$n/fault-proxy` in a folder on your `PATH`. macOS stops a copy downloaded with a browser, because the program isn't signed. This way it runs.
+[All releases](https://github.com/spicy-walrus/zesty-fault-proxy/releases)
+
+## From source
+
+In a checkout:
+
+```sh
+cargo install --locked --path .
+```
+
+## From 0.3.0
+
+[Five steps](releases/0.4.0.md), and what changed.

@@ -41,6 +41,14 @@ debug-only override (it does nothing in release builds):
 <application android:networkSecurityConfig="@xml/network_security_config" ...>
 ```
 
+```sh
+fault-proxy session new app --port 0 --rules app.yaml --no-cache     # app.yaml has a rule with the id bills-503
+fault-proxy device attach SERIAL --session app --ca                  # a phone on USB: without --ca
+# drive the app, then:
+fault-proxy --session app wait-flow --rule bills-503 --status 503    # the fault was really served
+fault-proxy device detach SERIAL && fault-proxy session end app      # detach first: the device keeps the port
+```
+
 - **Emulator:** `fault-proxy device attach SERIAL --session S --ca` sets the proxy and installs the CA (it needs
   a rooted image, such as Google APIs, not Google Play). `device detach` or `restore` undoes both. A Chrome that has already refused
   fault-proxy's certificate goes on refusing it until you close Chrome fully and open it again.
@@ -113,6 +121,11 @@ fault-proxy; everything else goes direct ([0006](decisions/0006-scoped-pac-for-t
 - **If fault-proxy itself can't put things back,** do it by hand: `networksetup -setautoproxystate "Wi-Fi" off` (your
   service's name), or System Settings > Network > Details > Proxies. What was there before is in
   `~/.config/fault-proxy/simulator-journal.json`; delete that file afterwards.
+
+## WebSockets
+
+They don't work on a target yet: the connection opens and carries nothing, and the flow says so. An app that needs its WebSocket needs that
+host left out of `targets`. **Its writes to that host then pass unread to the real API.**
 
 ## Certificate pinning
 

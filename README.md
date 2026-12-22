@@ -5,135 +5,117 @@
   <img src="docs/assets/mark-listening.svg" alt="The zesty mark: half an orange, half a network, in an orange ring" width="128" align="right">
 </picture>
 
-Make the first HTTPS request fail and the retry succeed. `fault-proxy` lets you test how a browser or mobile app handles errors, slow connections and unexpected responses. It runs on its own. Each test can have its own proxy port, rules and request log.
+Make the first HTTPS request fail and the retry succeed: `fault-proxy` shows you how a browser or mobile app handles errors, slow connections and unexpected answers.
 
-[Download a release](https://github.com/spicy-walrus/zesty-fault-proxy/releases) for Apple silicon macOS or x86_64 Linux (glibc 2.39 or later, such as Ubuntu 24.04 or Debian 13), or build from a checkout with Rust and CMake (on Linux, libclang too) using `cargo install --locked --path .`. For CI and services in containers, there is an image, `ghcr.io/spicy-walrus/zesty-fault-proxy:0.4.0`: see [the Docker guide](docs/containers.md).
+- **Who drives it:** you, your tests, or an AI agent.
+- **It reads only the hosts you name.** Everything else passes through unread.
+- **It blocks writes to those hosts,** such as a POST, unless you allow them.
 
-With Homebrew:
-
-```sh
-brew install spicy-walrus/tap/fault-proxy
-```
-
-Or by hand, on a Mac:
+## Install
 
 ```sh
-v=v0.4.0; n=fault-proxy-$v-aarch64-apple-darwin
-u=https://github.com/spicy-walrus/zesty-fault-proxy/releases/download/$v/$n.tar.gz
-curl -fsSLO $u -O $u.sha256
-shasum -a 256 -c $n.tar.gz.sha256 && tar -xzf $n.tar.gz
+brew install spicy-walrus/tap/fault-proxy                   # Apple silicon Mac, or x86_64 Linux
+docker pull ghcr.io/spicy-walrus/zesty-fault-proxy:0.4.0    # or in containers and CI
 ```
 
-Then put `$n/fault-proxy` in a folder on your `PATH`. On Linux, use `n=fault-proxy-$v-x86_64-unknown-linux-gnu`. macOS stops a copy downloaded with a
-browser, because the program isn't signed.
+[By hand, from source, or from an older version](docs/install.md) · [The Docker guide](docs/containers.md)
 
-Coming from 0.3.0? [Five steps](docs/releases/0.4.0.md), and what changed.
+## Try it
 
-## Try a retry
-
-In one terminal, start the proxy. Leave it running.
+This needs only curl. Every answer comes from `fault-proxy`, so no API is called. Start it, and leave it running:
 
 ```sh
 fault-proxy serve
 ```
 
-In a second terminal, use an empty directory. This example needs curl and a free port 8901. Both responses come from the proxy, so you can try it without a backend or a device.
+In a second terminal, in an empty folder:
 
 ```sh
-cat > retry.yaml <<'YAML'
+cat > app.yaml <<'YAML'
 version: 1
-targets: [api.example.test]
+targets: [api.example.test]       # the hosts to read
 rules:
-  - id: retry
+  - id: fails-once
     match: { method: GET, path: /status }
     respond:
       sequence:
-        - { status: 503 }
-        - { status: 200 }
+        - { status: 503 }         # the first request
+        - { status: 200 }         # every one after it
 YAML
 
-fault-proxy session new demo --port 8901 --rules retry.yaml
+fault-proxy session new demo --port 8901 --rules app.yaml
 fault-proxy ca export --pem demo-ca.pem
 
-for attempt in 1 2
-do
-  curl --noproxy '' --proxy http://127.0.0.1:8901 --cacert demo-ca.pem \
-    -sS -o /dev/null -w '%{http_code}\n' https://api.example.test/status
+for method in GET GET POST; do
+  curl --noproxy '' --proxy http://127.0.0.1:8901 --cacert demo-ca.pem -sS -o /dev/null -X $method https://api.example.test/status
 done
+fault-proxy --session demo flows
 ```
 
-Expect `503` followed by `200`. Only these curl calls use the exported test certificate. Inspect the failed request, then close the session and export a shared HAR.
+The first request failed, the retry worked, and the write was blocked. Newest first:
 
-```sh
-fault-proxy --session demo wait-flow --rule retry --status 200   # the retry was answered too
-fault-proxy --session demo flows --status 503
-fault-proxy --session demo flow 1 --curl
-fault-proxy session end demo --har retry.har --share
+```
+    3  blocked              POST    403       0 ms  api.example.test/status
+    2  served               GET     200       0 ms  api.example.test/status
+    1  served               GET     503       0 ms  api.example.test/status
 ```
 
-The cURL command shows the method and URL without the query, headers or body. Use `fault-proxy --session demo har --share --out snapshot.har` **before ending** if you want to keep testing. Stop the server with Ctrl+C when done.
+`fault-proxy session end demo` cleans up. For your own app, put your API's host in `targets`, then send the app through the session:
+[an Android emulator or phone](docs/testable-apps.md#android), [an iPhone or the iOS Simulator](docs/testable-apps.md#ios),
+[any phone on Wi-Fi](docs/testable-apps.md#wireguard-a-phone-on-wi-fi) or [a browser test](adapters/npm/).
 
-## Test your app
+## What it can do
 
-Put your API hosts in `targets`, then add [rules](docs/spec/01-rules.md): return fixtures, reset connections,
-slow a real response with `throttle: { down_kbps: 256 }`, or send requests to a server you are developing with
-`forward: { to: "http://localhost:3000" }`. See the [examples](examples/). `fault-proxy lint
-app.yaml` checks a file; `fault-proxy rules explain app.yaml GET https://api.example.com/v2/bills` says which rule
-would handle a request and why the others don't. `fault-proxy rules explain --flow 42` asks the same about a request
-already seen, by the rules armed now. It sends nothing.
+**Make a request fail**
+- An error, a cut connection, no answer, half an answer or a slow one: once, every time, or by chance. [All the rules](docs/spec/01-rules.md)
 
-**An Android emulator or a USB phone** (`app.yaml` with your API host in `targets` and a rule, say `id: bills-503`)
+**Change an answer**
+- Answer with your own data, or change one value in the real answer.
+- [Edit an answer you have seen](docs/spec/02-control-api.md#changing-an-answer), and the app gets your version next time.
+- [Send requests to a server you are developing](docs/spec/01-rules.md#to--another-server) instead.
 
-```sh
-fault-proxy session new app --port 0 --rules app.yaml --no-cache
-fault-proxy device attach SERIAL --session app --ca   # an emulator (SERIAL like emulator-5554): proxy and CA
-# or, a USB phone: fault-proxy device attach SERIAL --session app   (proxy only; install the CA by hand)
-# drive the app, then:
-fault-proxy --session app wait-flow --rule bills-503 --status 503   # the fault was really served
-fault-proxy device detach SERIAL && fault-proxy session end app       # detach first: the device keeps the port
-```
+**Use real phones and simulators**
+- Android, iPhone, the iOS Simulator and browsers, [with small changes to some apps](docs/testable-apps.md). Each device or test has its own rules and its own list of requests.
 
-**A phone on Wi-Fi** (any app, even ones that ignore the proxy): WireGuard, with the session bound to the
-phone's peer instead of a port. Start the daemon with `fault-proxy serve --wireguard`. [Step by step](docs/testable-apps.md#wireguard-a-phone-on-wi-fi).
+**See what happened**
+- Watch requests as they happen: `fault-proxy flows --follow`. Ask why a rule did or didn't fire: `fault-proxy rules explain --flow 1`.
+- Keep [a private record of a run](docs/spec/02-control-api.md#saved-runs), or export a HAR file with ids and bodies left out.
 
-**A browser**: the [TypeScript client and Playwright fixture](adapters/npm/) give each test its own session and
-port, and fail the test on unmet expectations.
+**Prove it in a test**
+- Wait until the fault was really served, count requests, and fail the test if the count is wrong: from [Playwright](adapters/npm/), [Maestro](adapters/maestro/example-flow.yaml) or any script.
 
-On the device, trust the CA: open `http://fault-proxy.test/` through the proxy and compare the fingerprint with
-`fault-proxy ca show` ([per platform](docs/testable-apps.md)). Certificate pinning still applies. Failed
-expectations make `session end` exit 1. Maestro: [example flow](adapters/maestro/example-flow.yaml). Agents: run
-`fault-proxy mcp` with the daemon running ([agent guide](skills/fault-proxy/SKILL.md)). An
-[upstream proxy](docs/spec/04-cli.md) is optional: chain to Proxyman or Charles for a traffic UI (with
-`--upstream-ca`, its CA is trusted for every forwarded TLS connection). [Passive security checks with ZAP](docs/zap.md) work the same way.
+**Let an agent do it**
+- `fault-proxy mcp` gives it [the tools](docs/spec/03-mcp.md), and [the skill](skills/fault-proxy/SKILL.md) tells it how to go about a test.
 
-A [desktop app for macOS](docs/design/desktop-app.md) that lists a session's requests as they happen, can make the next one fail and can change a real answer, is being built.
+**Click instead of type**
+- [A desktop app for macOS](docs/design/desktop-app.md) lists requests, makes the next one fail and changes a real answer. It is not released: for now you build it from source.
 
-Planned, not built: lost and late packets for phones on WireGuard (with a plain proxy setting, `limits.probability` fails a share of requests), and
-recording a session once to replay it without the API, with hidden values masked. Raw recording isn't planned: it would keep logins and personal
-details in a file that is easily shared.
+## What's to come
 
-## Saved runs
+- One command for a ready-made fault, without writing a rule.
+- WebSockets on the hosts you name. Today they open and carry nothing.
+- Phones on WireGuard: faster on slow networks first, then a bad connection on purpose.
+- Record a session once and replay it without the API, with hidden values masked, and only if you switch it on.
 
-For a private record, use `fault-proxy session new demo --port 0 --rules retry.yaml --save-run --label "Retry build 42"`.
-Keep the returned `run_id` and use `fault-proxy session end demo --run-id ID` after the test.
-Check `run.state` in the end summary. A verdict covers final proxy expectations only. With no
-expectations the verdict is null, even when the command succeeds.
+Not planned: raw recording, which would keep logins and personal details in a file that is easily shared, and load testing, as `fault-proxy` is
+about how one app behaves, not how much a server can take.
 
-Use `fault-proxy runs list`, `fault-proxy runs show ID` and `fault-proxy runs delete ID`.
-The daemon stores rule IDs, check names, host and path patterns and labels as written. Keep
-secrets out of them, and replace ids in a rule made with `fixture from-flow`: it holds the real path.
-Traffic uses host and path aliases. Bodies and screenshots stay out of the file.
-Only explicitly ended sessions are saved. Idle expiry, shutdown and crashes before publication
-leave no saved run. On each save the daemon prunes runs at 30 days, 2 GB or 1,000 runs, oldest first.
-Nothing can be pinned yet. See [storage, privacy and failure states](docs/spec/02-control-api.md#saved-runs).
+## Before you use a real API
 
-## Before using real traffic
+Use test accounts. These are the ways a write can still reach it:
 
-- Use test accounts. On decrypted connections, each session blocks methods other than GET, HEAD and OPTIONS unless it answers locally or grants `allow_writes`. Unread tunnels can carry writes.
-- WebSockets don't work on a target yet: the connection opens and carries nothing. The flow says so.
-- Start the session before the app when you can. Targeting a host closes its open tunnels. A request under way fails, but a write may already have reached the API and the app may send it again.
-- Keep the CA private key, control secret and WireGuard keys private. The [control API](docs/spec/02-control-api.md) listens on loopback port 8790.
-- `wait` uses recent requests held in memory, including queries, header values and JSON bodies (credential-like headers, by name, keep only that they were sent: `Authorization`, `Cookie`, and names with `auth`, `token`, `key`, `secret`, `session` and the like; a custom name outside that list keeps its value); that history rolls over at 10,000 requests or roughly 8 MiB per session. Expectations (`verify`) count each request as it happens, so nothing rolls out of them.
-- Regular HAR files include literal paths and can include captured JSON when `--capture-bodies` is enabled. Redaction masks matching keys. `--share` omits bodies and masks likely IDs in paths. Review names, paths and rule IDs before sharing.
+- **A host you didn't name,** or an app that connects to an IP address: it passes unread. See your app's requests in `flows` before you trust a test.
+- **The app started before the session.** Naming a host closes its open connections, but a write on one may already have arrived, and the app may send it again.
+- **The session ended while the app still runs.** Stop the app, or turn the phone's tunnel off, first.
+- **On the iOS Simulator,** if `fault-proxy` stops, or if a web page goes [past it over HTTP/3](docs/testable-apps.md#the-simulators-route).
+- **You allowed the write** and made it fail once: the app's second try is real.
 
-[How it works, in diagrams](docs/flows.md) · [Device results](docs/verification.md) · [Security](SECURITY.md) · [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option. Contributions use the same terms.
+[How safety works](docs/spec/00-overview.md#safety-model), and what is kept and masked.
+
+## More
+
+[How it works, in diagrams](docs/flows.md) · [Commands](docs/spec/04-cli.md), also for a chain with Proxyman or Charles · [Examples](examples/) ·
+[Control API](docs/spec/02-control-api.md) · [Security checks with ZAP](docs/zap.md) · [Tried on real devices](docs/verification.md) ·
+[Report a security problem](SECURITY.md)
+
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), as you like. Contributions use the same terms.

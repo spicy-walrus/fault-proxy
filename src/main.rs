@@ -1255,10 +1255,12 @@ mod tests {
     }
 
     #[test]
-    fn the_skill_and_the_mcp_page_name_only_what_exists() {
+    fn the_skill_the_readme_and_the_mcp_page_name_only_what_exists() {
         let skill = include_str!("../skills/fault-proxy/SKILL.md");
         let page = include_str!("../docs/spec/03-mcp.md");
+        let (readme, install) = (include_str!("../README.md"), include_str!("../docs/install.md"));
         assert!(skill.contains(concat!("**", env!("CARGO_PKG_VERSION"), "**")), "the skill says which version it describes: check it against this one");
+        assert!(readme.contains(concat!("zesty-fault-proxy:", env!("CARGO_PKG_VERSION"), " ")) && install.contains(concat!("v=v", env!("CARGO_PKG_VERSION"), ";")), "the README's image and the download in docs/install.md are of another version");
         assert_eq!([wrong("fault-proxy flows --follow"), wrong("x"), wrong("fault-proxy --session S mark  # now")], [None, None, None]);
         assert!(wrong("fault-proxy flow --follow").is_some() && wrong("fault-proxy session begin x").is_some() && wrong("fault-proxy --session S marks").is_some());
 
@@ -1269,7 +1271,7 @@ mod tests {
         let names = |text: &str| code(text).iter().flat_map(|c| c.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')).filter(|w| w.contains('_') && w.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')).map(str::to_string).collect::<std::collections::BTreeSet<_>>();
         let unknown: Vec<_> = names(skill).into_iter().filter(|n| !tools.iter().any(|t| t.name == *n) && !words.iter().any(|w| w.contains(&format!("\"{n}\"")))).collect();
         assert!(unknown.is_empty(), "the skill names a tool or a field that doesn't exist: {unknown:?}");
-        let broken: Vec<_> = code(skill).iter().chain(&code(page)).filter_map(|l| wrong(l)).collect();
+        let broken: Vec<_> = [skill, page, readme, install].iter().flat_map(|text| code(text)).filter_map(|l| wrong(&l)).collect();
         assert!(broken.is_empty(), "{broken:#?}");
         // A command without `fault-proxy` in front wouldn't be checked.
         let bare: Vec<_> = code(skill).into_iter().filter(|l| l.split_once(' ').is_some_and(|(first, rest)| Cli::command().get_subcommands().any(|c| c.get_name() == first) && (rest.contains("--") || rest.split(' ').next().is_some_and(|w| w.chars().all(char::is_alphabetic))))).collect();

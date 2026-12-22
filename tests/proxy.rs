@@ -67,6 +67,7 @@ async fn upstream(scope: &rama::graceful::Scope, connections: Arc<AtomicUsize>, 
     let hits = Arc::new(AtomicUsize::new(0));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    scripted().lock().unwrap().remove(&port); // left by an earlier test whose port this was
     let weak = scope.clone_weak();
     let counter = hits.clone();
     tokio::spawn(async move {

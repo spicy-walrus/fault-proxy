@@ -1,7 +1,13 @@
 # In containers
 
-For CI jobs and services that run in containers. Nothing is published: build the image from a checkout with
-`docker build -t fault-proxy .`. It holds one binary, runs as a non-root user (uid 65532) and has no shell.
+For CI jobs and services that run in containers. Each release has an image, for x86_64 and arm64:
+
+```sh
+docker pull ghcr.io/spicy-walrus/zesty-fault-proxy:0.4.0
+```
+
+Name the version: `latest` moves with each release. The image holds one binary, runs as a non-root user (uid 65532) and has no
+shell. To build it yourself, run `docker build -t fault-proxy .` in a checkout.
 
 **See it work:** [`examples/docker/run.sh`](../examples/docker/) runs Playwright beside fault-proxy against a private
 HTTPS server, then removes everything it made. It needs only Docker with Compose.
@@ -23,7 +29,7 @@ the same place in both and nothing is opened to other containers:
 ```yaml
 services:
   zesty:
-    build: path/to/zesty-fault-proxy
+    image: ghcr.io/spicy-walrus/zesty-fault-proxy:0.4.0
     volumes: ["zesty:/data"]
   tests:
     image: your-tests

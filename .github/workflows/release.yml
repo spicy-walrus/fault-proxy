@@ -1,6 +1,7 @@
 name: Release
 # Push a tag like v0.2.0: builds fault-proxy for macOS (Apple silicon) and Linux (x86_64) and attaches the archives
-# and their SHA-256 sums to a GitHub release. Only GitHub's own actions; the token can only write releases.
+# and their SHA-256 sums to a GitHub release, then a Docker image for both kinds of Linux to ghcr.io. Only GitHub's own actions. Each
+# job's token can do one thing: the release job writes releases, the image jobs write packages, the build only reads.
 # Before the tag, when the version in Cargo.toml goes up: run `cargo update fault-proxy` in apps/studio/src-tauri too, or the
 # app's check refuses its old Cargo.lock.
 on:
@@ -41,4 +42,53 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { merge-multiple: true }
       - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes fault-proxy-*
+        env: { GH_TOKEN: "${{ github.token }}" }
+  # The Docker image, after the release: if it fails, the release stands, and these jobs can be run again on their own.
+  image:
+    needs: release # no image of a version whose tests or release failed
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, arch: amd64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 } # a native build: emulated, the crypto library takes far longer
+    runs-on: ${{ matrix.os }}
+    permissions: { contents: read, packages: write }
+    env: { IMAGE: "ghcr.io/${{ github.repository }}", ARCH: "${{ matrix.arch }}" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Build
+        run: |
+          docker buildx build --load --platform "linux/$ARCH" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.version=${GITHUB_REF_NAME#v}" \
+            --label "org.opencontainers.image.licenses=MIT OR Apache-2.0" \
+            -t "$IMAGE:${GITHUB_REF_NAME#v}-$ARCH" .
+      - name: It starts, is healthy and has the tag's version
+        run: |
+          image="$IMAGE:${GITHUB_REF_NAME#v}-$ARCH"
+          test "$(docker run --rm "$image" --version)" = "fault-proxy ${GITHUB_REF_NAME#v}"
+          docker run -d --name try "$image"
+          for _ in $(seq 30); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' try)" = healthy ] && exit 0
+            sleep 1
+          done
+          docker logs try; exit 1
+      - name: Push
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:${GITHUB_REF_NAME#v}-$ARCH"
+        env: { GH_TOKEN: "${{ github.token }}" }
+  image-tags:
+    # One name for both: `docker pull` then takes the right one.
+    needs: image
+    runs-on: ubuntu-latest
+    permissions: { packages: write }
+    steps:
+      - run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          image="ghcr.io/$GITHUB_REPOSITORY"; v="${GITHUB_REF_NAME#v}"
+          docker buildx imagetools create -t "$image:$v" -t "$image:latest" "$image:$v-amd64" "$image:$v-arm64"
+          docker buildx imagetools inspect "$image:$v"
         env: { GH_TOKEN: "${{ github.token }}" }

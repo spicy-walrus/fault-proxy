@@ -187,6 +187,7 @@ fn rule_summary(rule: &Value) -> Value {
         "action": action,
         "status": action.and_then(|a| rule[a].get("status")).cloned(),
         "kind": rule["fail"].get("kind").cloned(),
+        "to": rule["forward"].get("to").cloned(),
         "limits": rule.get("limits").cloned(),
     });
     // Only what is set, so it reads like the rule did.
@@ -405,7 +406,7 @@ impl FaultProxyMcp {
     async fn doctor(&self) -> Result<CallToolResult, McpError> {
         let binary = std::env::current_exe().unwrap_or_default();
         let checks = crate::doctor::run(&crate::client::config_dir(), Some(&self.client), &binary).await;
-        Ok(CallToolResult::structured(crate::doctor::as_json(&checks)))
+        Ok(CallToolResult::structured(crate::doctor::as_json(checks)))
     }
 
     #[tool(description = "One flow by id, with a cURL command for its method and path (the query, headers and body are never kept, so add what the API needs).", annotations(read_only_hint = true, open_world_hint = false))]
@@ -460,7 +461,12 @@ impl FaultProxyMcp {
 
     #[tool(description = "Armed rules with match counts, hits and remaining limits.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn rule_list(&self) -> Result<CallToolResult, McpError> {
-        self.api("GET", &format!("{}/rules", self.s()), None).await
+        // From the session's own reply: `/rules` also holds each rule, whose fixtures don't belong in an agent's context.
+        match self.client.call("GET", &self.s(), None).await {
+            Ok((200, session)) => Ok(CallToolResult::structured(json!({"rules": session["rules"]}))),
+            Ok((_, value)) => Ok(CallToolResult::structured_error(value)),
+            Err(e) => Err(McpError::internal_error(format!("{e:#}"), None)),
+        }
     }
 
     #[tool(description = "Disarm one rule by id.", annotations(idempotent_hint = true, open_world_hint = false))]
@@ -695,6 +701,14 @@ mod tests {
         assert!(no_path.is_err(), "har_share without har_path is refused before anything is asked");
     }
 
+    #[tokio::test]
+    async fn listing_rules_never_asks_for_the_rules_themselves() {
+        let (addr, seen) = old_daemon().await;
+        let out = FaultProxyMcp::new(Client::new(addr, "x".into()), "lane").rule_list().await.unwrap();
+        assert_eq!(out.structured_content.unwrap().as_object().unwrap().keys().collect::<Vec<_>>(), ["rules"], "nothing else of the session");
+        assert_eq!(*seen.lock().unwrap(), ["GET /v1/sessions/lane HTTP/1.1"], "`/rules` holds each rule, fixtures included");
+    }
+
     #[test]
     fn an_armed_rule_comes_back_without_header_values_or_bodies() {
         let rule = json!({
@@ -703,6 +717,7 @@ mod tests {
             "respond": {"status": 503, "body": {"accountNumber": "12345678"}},
             "limits": {"times": 1}
         });
+        assert_eq!(rule_summary(&json!({"match": {"path": "/a"}, "forward": {"to": "http://localhost:3000"}})), json!({"match": {"path": "/a"}, "action": "forward", "to": "http://localhost:3000"}));
         let s = rule_summary(&rule);
         let text = s.to_string();
         for sample in ["SECRET", "T0K", "4111", "12345678"] {

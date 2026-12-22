@@ -2,6 +2,7 @@
 //! and expectations. No I/O: the proxy asks, the engine answers.
 
 use std::collections::VecDeque;
+use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
@@ -9,7 +10,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::rules::{
-    Action, Answer, Count, Document, Expectation, HeaderMatch, Match, PathPattern, QueryMatch, Rule, WriteAllowance, climbs, host_matches,
+    Action, Answer, Count, Destination, Document, Expectation, HeaderMatch, Match, PathPattern, QueryMatch, Rule, WriteAllowance, climbs, host_matches,
 };
 
 /// What the proxy knows about a request when it asks the engine.
@@ -35,6 +36,9 @@ pub enum Decision {
     Rule { arm: u64, rule_id: String, action: Action, answer: Option<Answer> },
     /// No rule: forward unchanged.
     Forward,
+    /// A write that a rule would send to another server (`forward.to`), which no `allow_writes` entry names. It stops
+    /// here: moving on to the next rule could send it to the real backend instead.
+    NotAllowedThere { arm: u64, rule_id: String, host: String },
     /// A write (POST, PUT, PATCH, DELETE) to a target host that no rule answers and nothing allows.
     Blocked,
 }
@@ -92,6 +96,27 @@ struct Armed {
     hits: u64,
 }
 
+/// Why an armed rule passes over a request that matches it.
+enum Skip {
+    Expired,
+    UsedUp,
+    After,
+}
+
+impl Armed {
+    /// The limit that makes this rule pass over the next match, if any. `probability` is not one: it is a draw.
+    fn skip(&self, now: Instant) -> Option<Skip> {
+        let l = &self.rule.limits;
+        if l.window_ms.is_some_and(|w| now.duration_since(self.armed_at) > Duration::from_millis(w)) {
+            Some(Skip::Expired)
+        } else if l.times.is_some_and(|t| self.hits >= t) {
+            Some(Skip::UsedUp)
+        } else {
+            (self.matches < l.after).then_some(Skip::After)
+        }
+    }
+}
+
 /// One recorded request, for `wait`: what matchers read (headers and the JSON body included).
 /// Kept in memory only, never returned by the API.
 #[derive(Debug, Clone)]
@@ -114,6 +139,32 @@ struct Seen {
     at: Instant,
     /// Approximate bytes held, for the budget.
     size: usize,
+}
+
+impl Seen {
+    fn request(&self) -> Request<'_> {
+        Request { host: &self.host, method: &self.method, path: &self.path, query: self.query.as_deref(), headers: &self.headers, body: self.body.as_ref(), body_len: 0 }
+    }
+}
+
+/// What the armed rules would do with a request. No header value or body is in it.
+#[derive(Debug, Clone, Serialize, PartialEq, schemars::JsonSchema)]
+pub struct Explained {
+    /// Whether this session targets the host now.
+    pub decrypted: bool,
+    /// Whether the write block stops this request from reaching the API.
+    pub write_blocked: bool,
+    /// Every armed rule, in order.
+    pub rules: Vec<RuleVerdict>,
+    /// The outcome, including `blocked by ID` for a refused destination write. If the outcome depends on
+    /// missing data it contains `can't tell`, possibly after a rule that fires by chance.
+    pub result: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, schemars::JsonSchema)]
+pub struct RuleVerdict {
+    pub id: String,
+    pub verdict: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, schemars::JsonSchema)]
@@ -179,7 +230,8 @@ fn kept_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
         .iter()
         .map(|(k, v)| {
             let k = k.to_ascii_lowercase();
-            let v = if crate::rules::secret_header(&k) { NOT_KEPT.to_string() } else { v.clone() };
+            // An empty value holds no secret, and must not pass for one.
+            let v = if crate::rules::secret_header(&k) && !v.is_empty() { NOT_KEPT.to_string() } else { v.clone() };
             (k, v)
         })
         .collect()
@@ -208,6 +260,12 @@ fn contacts_backend(action: &Action) -> bool {
         Action::Fail(f) => matches!(f.kind, crate::rules::FailKind::Truncate | crate::rules::FailKind::SlowBody),
         Action::Forward(_) | Action::Throttle(_) | Action::Pass(_) => true,
     }
+}
+
+/// The other server a rule sends to, if it does.
+fn reroute(action: &Action) -> Option<Destination> {
+    let Action::Forward(fw) = action else { return None };
+    fw.to.as_deref().and_then(|to| crate::rules::destination(to).ok())
 }
 
 impl Engine {
@@ -317,9 +375,19 @@ impl Engine {
             .collect()
     }
 
+    /// The rules as armed, with where each stands.
+    pub fn armed_rules(&self) -> Vec<(RuleStatus, Rule)> {
+        self.rules().into_iter().zip(self.rules.iter().map(|r| r.rule.clone())).collect()
+    }
+
+    /// How many rules can still handle a request.
+    pub fn armed(&self, now: Instant) -> usize {
+        self.rules.iter().filter(|r| matches!(r.skip(now), None | Some(Skip::After))).count()
+    }
+
     /// What arming `doc` into this running session would not do, in words: the session keeps its own targets and
     /// write allowances (they are set when it is created), and a rule this session will never see is no fault.
-    pub fn arm_warnings(&self, doc: &crate::rules::Document, capturing: bool) -> Vec<String> {
+    pub fn arm_warnings(&self, doc: &crate::rules::Document) -> Vec<String> {
         let mut out = Vec::new();
         let new_targets: Vec<&String> = doc.targets.iter().filter(|t| !self.targets.iter().any(|x| x.eq_ignore_ascii_case(t))).collect();
         if !new_targets.is_empty() {
@@ -327,9 +395,6 @@ impl Engine {
         }
         if !doc.allow_writes.is_empty() {
             out.push("allow_writes not applied (a running session keeps its write allowances; create the session with this document to use them)".into());
-        }
-        if !doc.redact.is_empty() && !capturing {
-            out.push("redact has no effect: this session doesn't capture bodies".into());
         }
         // With no targets, a host is decrypted when any rule names it: a path-only rule then sees those hosts.
         let some_host = self.rules.iter().any(|r| r.rule.matcher.host.is_some()) || doc.rules.iter().any(|r| r.matcher.host.is_some());
@@ -357,21 +422,33 @@ impl Engine {
     /// Whether `req` may go on to its real backend: anything but a write, or a write an `allow_writes` entry lets
     /// through. The host needn't be a target of this session: another one may have had it decrypted.
     pub fn may_send(&self, req: &Request<'_>) -> bool {
-        !self.write_block
-            || !is_write(req.method)
-            // A path that climbs (`/pay/../admin`) could match an entry here and be another path to the server.
-            || self.allow_writes.iter().any(|(a, pattern)| {
-                a.host.as_deref().is_none_or(|h| host_matches(h, req.host)) && a.method.contains(req.method) && pattern.matches(req.path)
-            }) && !climbs(req.path) && !names_another_host(req)
+        !self.write_block || !is_write(req.method) || self.granted(req, |host| host.is_none_or(|h| host_matches(h, req.host))) && !names_another_host(req)
+    }
+
+    /// Whether a rule may send `req` to `to` instead: a write needs an entry with that host written out. One for the real
+    /// host, for any, or with a wildcard was not written with this server in mind, and a rule can be armed long after the entry.
+    fn may_send_to(&self, req: &Request<'_>, to: &Destination) -> bool {
+        !self.write_block || !is_write(req.method) || self.granted(req, |host| host.is_some_and(|h| !h.starts_with("*.") && host_matches(h, &to.host)))
+    }
+
+    fn granted(&self, req: &Request<'_>, host: impl Fn(Option<&str>) -> bool) -> bool {
+        // A path that climbs (`/pay/../admin`) could match an entry here and be another path to the server.
+        self.allow_writes.iter().any(|(a, pattern)| host(a.host.as_deref()) && a.method.contains(req.method) && pattern.matches(req.path)) && !climbs(req.path)
     }
 
     /// Is this host one we decrypt? With no targets listed, any host a rule names counts.
     pub fn is_target(&self, host: &str) -> bool {
-        if self.targets.is_empty() {
-            self.rules.iter().any(|r| r.rule.matcher.host.as_deref().is_some_and(|h| host_matches(h, host)))
-        } else {
-            self.targets.iter().any(|t| host_matches(t, host))
-        }
+        self.target_patterns().any(|t| host_matches(t, host))
+    }
+
+    /// The hosts we decrypt, as patterns for `host_matches`, each once.
+    pub fn hosts(&self) -> Vec<String> {
+        self.target_patterns().collect::<std::collections::BTreeSet<_>>().into_iter().map(str::to_string).collect()
+    }
+
+    fn target_patterns(&self) -> impl Iterator<Item = &str> {
+        let named = self.rules.iter().filter(|_| self.targets.is_empty()).filter_map(|r| r.rule.matcher.host.as_deref());
+        self.targets.iter().map(String::as_str).chain(named)
     }
 
     /// Decide what happens to `req`, and record it for expectations.
@@ -417,24 +494,27 @@ impl Engine {
         let write_blocked = self.write_blocked(req);
         for i in 0..self.rules.len() {
             let r = &self.rules[i];
-            if !matches(&r.rule.matcher, &r.compiled, req) || (write_blocked && contacts_backend(&r.rule.action)) {
+            let to = reroute(&r.rule.action);
+            if !matches(&r.rule.matcher, &r.compiled, req) || (write_blocked && to.is_none() && contacts_backend(&r.rule.action)) {
                 continue;
             }
-            let limits = r.rule.limits.clone();
-            if limits.window_ms.is_some_and(|w| now.duration_since(r.armed_at) > Duration::from_millis(w)) {
-                continue;
+            let probability = r.rule.limits.probability;
+            match r.skip(now) {
+                Some(Skip::Expired | Skip::UsedUp) => continue, // evaluation moves on
+                Some(Skip::After) => {
+                    self.rules[i].matches += 1;
+                    continue;
+                }
+                None => self.rules[i].matches += 1,
             }
-            if limits.times.is_some_and(|t| r.hits >= t) {
-                continue; // exhausted: evaluation moves on
-            }
-            self.rules[i].matches += 1;
-            if self.rules[i].matches <= limits.after {
-                continue;
-            }
-            if let Some(p) = limits.probability
+            if let Some(p) = probability
                 && self.rng.next_f64() >= p
             {
                 continue;
+            }
+            if let Some(to) = to.filter(|to| !self.may_send_to(req, to)) {
+                let r = &self.rules[i];
+                return Decision::NotAllowedThere { arm: r.arm, rule_id: r.id.clone(), host: to.host };
             }
             let r = &mut self.rules[i];
             r.hits += 1;
@@ -454,49 +534,99 @@ impl Engine {
         Decision::Forward
     }
 
+    /// `explained` for a request that is known in full (`rules explain`).
+    pub fn explain(&self, req: &Request<'_>, now: Instant) -> Value {
+        json!(self.explained(req, false, now))
+    }
+
+    /// `explained` for the request behind flow `f` of this session, as the history kept it. Nothing is sent, counted
+    /// or recorded.
+    pub fn explain_flow(&self, f: &crate::flows::Flow, now: Instant) -> Result<Explained, String> {
+        let (Some(method), Some(path)) = (&f.method, &f.path) else {
+            return Err(format!("flow {} was not decrypted, so its request was never read", f.id));
+        };
+        // The history and the flow row share the request's exact start.
+        let mut kept = self.seen.iter().filter(|s| Some(s.at) == f.started && s.host.eq_ignore_ascii_case(&f.host) && s.method.eq_ignore_ascii_case(method) && s.path == *path);
+        let (Some(s), None) = (kept.next(), kept.next()) else {
+            return Err(format!("the request of flow {} is not kept: it is too old (the newest 10,000 or about 8 MB stay), or this session didn't target its host then", f.id));
+        };
+        Ok(self.explained(&s.request(), s.body_dropped, now))
+    }
+
     /// What this engine would do with `req`, and why: whether its host is decrypted, whether the write block
     /// applies, each rule's verdict (which part of its `match` failed, or which limit makes it skip), and the
-    /// result. For a fresh engine built from a file (`fault-proxy rules explain`): it runs the real decision, so
-    /// counters move; never call it on a live session's engine.
-    pub fn explain(&mut self, req: &Request<'_>, now: Instant) -> Value {
+    /// result. Changes nothing. What the request no longer has (a secret header's value, or its body if
+    /// `body_dropped`) is never guessed: a result that depends on it reads "can't tell".
+    fn explained(&self, req: &Request<'_>, body_dropped: bool, now: Instant) -> Explained {
         let decrypted = self.is_target(req.host);
         let write_blocked = self.write_blocked(req);
-        let rules: Vec<Value> = self
-            .rules
-            .iter()
-            .map(|r| {
-                let failed: Vec<String> = field_mismatches(&r.rule.matcher, req);
-                let verdict = if !failed.is_empty() {
-                    format!("no match: {}", failed.join(", "))
-                } else if write_blocked && contacts_backend(&r.rule.action) {
-                    "matches, but would send a write to the backend that allow_writes doesn't allow: skipped".into()
-                } else {
-                    let l = &r.rule.limits;
-                    let mut notes = Vec::new();
-                    if l.after > 0 {
-                        notes.push(format!("skips its first {} matches", l.after));
-                    }
-                    if let Some(p) = l.probability {
+        let mut chances = Vec::new();
+        let mut result = None;
+        let mut rules = Vec::new();
+        for r in &self.rules {
+            let (known, not_kept) = split_known(&r.rule.matcher, req, body_dropped);
+            let mut failed = Vec::new();
+            let _ = check_fields(&known, &r.compiled, req, |field| {
+                failed.push(field);
+                ControlFlow::Continue(())
+            });
+            failed.sort_unstable();
+            let l = &r.rule.limits;
+            let to = reroute(&r.rule.action);
+            let verdict = if !failed.is_empty() {
+                format!("no match: {}", failed.join(", "))
+            } else if write_blocked && to.is_none() && contacts_backend(&r.rule.action) {
+                "matches, but would send a write to the backend that allow_writes doesn't allow: skipped".into()
+            } else if let Some(skip) = r.skip(now) {
+                match skip {
+                    Skip::Expired => "passed over: its window_ms is over".into(),
+                    Skip::UsedUp => format!("passed over: used up ({} of {})", r.hits, l.times.unwrap_or_default()),
+                    Skip::After if let Some(to) = to.as_ref().filter(|to| !self.may_send_to(req, to)) =>
+                        format!("matches (skips its first {} matches, {} so far): once it applies, a write is blocked here (403), as no allow_writes entry names {}", l.after, r.matches, to.host),
+                    Skip::After => format!("passed over: skips its first {} matches ({} so far)", l.after, r.matches),
+                }
+            } else if !not_kept.is_empty() {
+                let why = format!("can't tell: it matches on {}, which is not kept", not_kept.join(", "));
+                result.get_or_insert_with(|| format!("can't tell: rule {} could handle it, but matches on {}, which is not kept", r.id, not_kept.join(", ")));
+                why
+            } else {
+                let mut notes: Vec<String> = to.iter().map(|to| format!("sends it to {to}")).collect();
+                let blocked = to.filter(|to| !self.may_send_to(req, to));
+                let outcome = if blocked.is_some() { "blocked" } else { "handled" };
+                match l.probability {
+                    Some(p) if p < 1.0 => {
                         notes.push(format!("fires with probability {p} (seeded)"));
+                        if result.is_none() {
+                            chances.push(format!("{outcome} by {}", r.id));
+                        }
                     }
-                    if let Some(t) = l.times {
-                        notes.push(format!("at most {t} times"));
+                    _ => {
+                        result.get_or_insert_with(|| format!("{outcome} by {}", r.id));
                     }
-                    if notes.is_empty() { "matches".into() } else { format!("matches ({})", notes.join("; ")) }
-                };
-                json!({"id": r.id, "verdict": verdict})
-            })
-            .collect();
+                }
+                if let Some(t) = l.times {
+                    notes.push(format!("at most {t} times"));
+                }
+                if let Some(to) = blocked {
+                    notes.push(format!("no allow_writes entry names {} for this write, so the rule blocks it (403) if it fires", to.host));
+                }
+                if notes.is_empty() { "matches".into() } else { format!("matches ({})", notes.join("; ")) }
+            };
+            rules.push(RuleVerdict { id: r.id.clone(), verdict });
+        }
         let result = if !decrypted {
             "tunnelled unread: the host is not a target, so no rule sees it (unless another session targets it: then it is forwarded, and a write needs this session's allow_writes)".to_string()
         } else {
-            match self.decide(req, now) {
-                Decision::Rule { rule_id, .. } => format!("handled by {rule_id}"),
-                Decision::Blocked => "blocked: a write to a target that no rule answers and allow_writes doesn't allow (403)".into(),
-                Decision::Forward => "forwarded unchanged: no rule handles it".into(),
-            }
+            let sure = result.unwrap_or_else(|| {
+                if write_blocked {
+                    "blocked: a write to a target that no rule answers and allow_writes doesn't allow (403)".into()
+                } else {
+                    "forwarded unchanged: no rule handles it".into()
+                }
+            });
+            if chances.is_empty() { sure } else { format!("may be {} (by chance); otherwise {sure}", chances.join(" or ")) }
         };
-        json!({"decrypted": decrypted, "write_blocked": write_blocked, "rules": rules, "result": result})
+        Explained { decrypted, write_blocked, rules, result }
     }
 
     /// Every expectation, with its count since it was armed (or the last reset).
@@ -521,8 +651,7 @@ impl Engine {
             .filter(|s| s.at >= since)
             .filter(|s| !(s.body_dropped && !m.body.is_empty()))
             .filter(|s| {
-                let req = Request { host: &s.host, method: &s.method, path: &s.path, query: s.query.as_deref(), headers: &s.headers, body: s.body.as_ref(), body_len: 0 };
-                matches(m, &compiled, &req)
+                matches(m, &compiled, &s.request())
             })
             .count() as u64)
     }
@@ -584,28 +713,40 @@ pub fn explain_request(doc: &crate::rules::Document, method: &str, url: &str, he
     Ok(Engine::new(doc, 1, now)?.explain(&req, now))
 }
 
-/// Which parts of `m` don't match `req` (`host`, `path`, ...): each part tested on its own, with the same matcher.
-fn field_mismatches(m: &Match, req: &Request<'_>) -> Vec<String> {
-    let Ok(Value::Object(fields)) = serde_json::to_value(m) else { return Vec::new() };
-    fields
-        .into_iter()
-        .filter(|(key, value)| {
-            let one: Option<Match> = serde_json::from_value(json!({ key.as_str(): value })).ok();
-            one.and_then(|one| Compiled::new(&one).ok().map(|c| !matches(&one, &c, req))).unwrap_or(true)
-        })
-        .map(|(key, _)| key)
-        .collect()
+/// `m` without the parts `req` can't answer any more, and the names of those parts.
+fn split_known(m: &Match, req: &Request<'_>, body_dropped: bool) -> (Match, Vec<String>) {
+    let (mut known, mut not_kept) = (m.clone(), Vec::new());
+    known.headers.retain(|name, h| {
+        let hidden = crate::rules::needs_value(name, h) && req.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case(name) && v == NOT_KEPT);
+        if hidden {
+            not_kept.push(format!("header {name}"));
+        }
+        !hidden
+    });
+    if body_dropped && !known.body.is_empty() {
+        known.body.clear();
+        not_kept.push("the body".into());
+    }
+    (known, not_kept)
 }
 
 fn matches(m: &Match, c: &Compiled, req: &Request<'_>) -> bool {
+    check_fields(m, c, req, |_| ControlFlow::Break(())).is_continue()
+}
+
+// Decisions stop at the first mismatch. Explanations collect all of them with the same compiled patterns.
+fn check_fields(m: &Match, c: &Compiled, req: &Request<'_>, mut failed: impl FnMut(&'static str) -> ControlFlow<()>) -> ControlFlow<()> {
     if m.host.as_deref().is_some_and(|h| !host_matches(h, req.host)) {
-        return false;
+        failed("host")?;
     }
     if m.method.as_ref().is_some_and(|ms| !ms.contains(req.method)) {
-        return false;
+        failed("method")?;
     }
-    if c.path.as_ref().is_some_and(|p| !p.matches(req.path)) || c.path_regex.as_ref().is_some_and(|r| !r.is_match(req.path)) {
-        return false;
+    if c.path.as_ref().is_some_and(|p| !p.matches(req.path)) {
+        failed("path")?;
+    }
+    if c.path_regex.as_ref().is_some_and(|r| !r.is_match(req.path)) {
+        failed("path_regex")?;
     }
     if !m.query.is_empty() {
         let pairs: Vec<(&str, &str)> = req
@@ -623,7 +764,8 @@ fn matches(m: &Match, c: &Compiled, req: &Request<'_>) -> bool {
                 QueryMatch::Absent { absent } => value(name).is_none() == *absent,
             };
             if !ok {
-                return false;
+                failed("query")?;
+                break;
             }
         }
     }
@@ -637,16 +779,18 @@ fn matches(m: &Match, c: &Compiled, req: &Request<'_>) -> bool {
             }
         };
         if !ok {
-            return false;
+            failed("headers")?;
+            break;
         }
     }
     for check in &m.body {
         let found = req.body.and_then(|b| b.pointer(&check.pointer));
         if check.exists.is_some_and(|e| found.is_some() != e) || check.equals.as_ref().is_some_and(|want| found != Some(want)) {
-            return false;
+            failed("body")?;
+            break;
         }
     }
-    true
+    ControlFlow::Continue(())
 }
 
 impl Count {

@@ -10,10 +10,9 @@
 4. One **declarative rule format** (YAML or JSON) shared by every client, validated by a JSON Schema.
 5. **Evidence**: a machine-readable summary per run (matches, serves, pass-throughs, blocked writes,
    expectation results), plus optional HAR capture.
-6. **Safe defaults**: block writes to target hosts unless allowed; never decrypt non-target hosts; never
-   change Mac-wide network settings (a scoped exception for the Simulator is decided, not built:
-   [0006](../decisions/0006-scoped-pac-for-the-simulator.md)); restore any device setting it changed, even after a
-   crash.
+6. **Safe defaults**: block writes to target hosts unless allowed; never decrypt non-target hosts; change
+   Mac-wide network settings only for the Simulator, only when asked, and only for the target hosts
+   ([0006](../decisions/0006-scoped-pac-for-the-simulator.md)); restore any setting it changed, even after a crash.
 
 ## Non-goals
 
@@ -31,7 +30,8 @@ How a device's traffic gets through:
 flowchart TD
   D1[Emulator, phone<br/>or browser] -->|proxy setting| P
   D2[iPhone or<br/>Android phone] -->|WireGuard| P
-  S[iOS Simulator] --> X[Proxyman] -->|External Proxy| P
+  S[iOS Simulator] -->|PAC on the Mac| P
+  S --> X[Proxyman] -->|External Proxy| P
   P[fault-proxy<br/>serve] --> U[Real API]
   P -.->|optional| V[Another proxy,<br/>such as Proxyman] -.-> U
 ```
@@ -89,6 +89,8 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
    holds in every session, each with its own `allow_writes`. An entry never matches a path with a `.` or `..` segment,
    encoded or not, nor a request whose `Host` names another host. There is no switch to turn the block off, and a
    blocked write is in the flow log as `blocked`.
+   A rule that sends requests to another server (`forward.to`) needs an entry with that server's host written out,
+   not a wildcard, for a write. Without one the write stops there with a 403.
    **Start the session before the app when you can.** Targeting a host closes existing unread tunnels to it.
    A request under way fails, but a write may already have reached the API and the app may send it again.
    A later 403 only describes that attempt. If no data has passed yet, the proxy decrypts the connection instead.
@@ -101,21 +103,25 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 4. **Device changes are journaled.** Anything changed on a device (proxy setting, `adb reverse`, installed CA)
    is written to a journal before it happens. `fault-proxy restore` replays the journal after a crash.
 5. **Redaction.** Flow logs keep method, host, path (as sent), status and outcome: never the query, header values
-   or request bodies. Response bodies are only stored when capture is turned on for that session, with keys on
-   the redaction list masked (at capture and again when read or exported). Expectations are counted as each
+   or request bodies. Response bodies are only stored when capture is turned on for that session, with
+   credentials, personal data and the session's own keys [masked by name](02-control-api.md#what-is-masked) (at capture and again when read or exported). Expectations are counted as each
    request is decided, so nothing they saw can be lost. For `wait`, a targeted session keeps its newest decrypted
    requests in memory (at most 10,000 and about 8 MB of raw request bytes, oldest dropped first; a body over 1 MB
    is kept without its body), and nothing is written out. Credential headers keep only that they were sent, never
-   their value: `Authorization`, `Cookie`, `Set-Cookie`, `Proxy-Authorization`, and any whose name contains `auth`,
-   `token`, `secret`, `password`, `key`, `session`, `signature` or `credential`. A `wait` can only ask that such a
+   their value: any whose name contains `auth` (as in `Authorization`), `cookie`, `token`, `secret`, `password`, `passwd`,
+   `passcode`, `pwd`, `otp`, `key`, `session`, `signature`, `credential`, `jwt`, `csrf` or `bearer`. It goes by name: a
+   secret under any other name is kept. A `wait` can only ask that such a
    header was sent (`{ regex: ".+" }`); any other value or pattern on it is refused. A body check in a `wait`
    never matches a request whose body was too big to keep. A HAR is full local evidence (file mode `0600`); `har --share` writes
    one meant to leave the machine: id-like path segments as `{id}`, no bodies, marked `_shared` so clients refuse
    an older daemon's full HAR. Rule names, hosts and word-like path segments remain: review it before sending.
-   A request belongs to the session it arrived under. If that session ends (or is replaced by one of the same
-   name) before the request is decided, a read is forwarded with no rules and a write is blocked; a write held by
-   a rule's delay is refused when its session ended during the delay. Those are recorded nowhere, only counted as
-   `orphaned_flows` in `/v1/health`. A streamed flow still going when its session ends keeps the row the summary
+   Each request uses the session matched when it arrives, so a later request on the same connection can use a replacement session’s write grants.
+   If the original session ends before the decision, a read goes through without rules and a write gets 403.
+   The proxy checks writes again after a rule delay and once the upstream connection is ready, just before dispatch.
+   If the session has ended, the proxy returns 403 without sending the write. It counts the orphan in
+   `orphaned_flows` in `/v1/health`. A write already handed to the connection, such as one waiting for an
+   HTTP/2 stream, can still go out after the session ends. The proxy finishes sending a body already in progress.
+   A streamed flow still going when its session ends keeps the row the summary
    and HAR were built from (`throttled-pending`); its completion, with no session left, is counted there too.
 6. **One CA per home folder**, stored there with `0600` permissions, never in a repository. Its SHA-256
    fingerprint is shown by `fault-proxy ca show` so trust can be checked on each device. Each new CA gets its own
@@ -140,6 +146,6 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 3. **WireGuard mode** (after the [spike](05-wireguard-spike.md)).
 4. Throttling, random faults with seeds, HTTP/2 and HTTP/3 specifics, HAR record/replay.
 5. Adapters: npm package with a Mobilewright/Playwright fixture, Maestro snippets.
-6. iOS Simulator via Proxyman chaining, documented and covered by `doctor`.
+6. iOS Simulator: a scoped PAC (built: `simulator attach`), or Proxyman chaining.
 7. **Agent skills** (built: `skills/fault-proxy/SKILL.md`): packaged instructions (Claude Code / Codex `SKILL.md`) that teach an agent the loop: start the
    daemon, one session per device, arm with `times: 1`, drive the app, `wait_for`, check the UI, `verify`, clean up.

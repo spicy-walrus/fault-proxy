@@ -2,6 +2,7 @@
 //! alone can't express.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -154,6 +155,9 @@ pub struct Respond {
 #[derive(schemars::JsonSchema, Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Forward {
+    /// Send it to this server instead of the real one: `http://localhost:3000`. Scheme, host and port only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
     #[serde(default)]
     pub delay_ms: u64,
     #[serde(default)]
@@ -185,6 +189,13 @@ pub struct Rewrite {
     pub headers: BTreeMap<String, Option<String>>,
     #[serde(default = "only_200")]
     pub only_status: Vec<u16>,
+}
+
+impl Rewrite {
+    /// Whether it changes the body, not only the status and headers.
+    pub fn changes_body(&self) -> bool {
+        self.merge.is_some() || !self.set.is_empty()
+    }
 }
 
 fn only_200() -> Vec<u16> {
@@ -364,6 +375,9 @@ pub fn validate(doc: &Document) -> Vec<String> {
                 }
             }
             Action::Forward(fw) => {
+                if let Some(Err(p)) = fw.to.as_deref().map(destination) {
+                    out.push(format!("{at}: {p}"));
+                }
                 // Framing belongs to the proxy: a rewritten length or encoding would no longer match the body sent.
                 for h in fw.rewrite.iter().flat_map(|rw| rw.headers.keys()) {
                     if ["content-length", "transfer-encoding"].contains(&h.to_ascii_lowercase().as_str()) {
@@ -397,12 +411,124 @@ pub fn validate(doc: &Document) -> Vec<String> {
     out
 }
 
-/// Whether the request history keeps only that this header was sent, never its value: the credential headers, and
-/// any whose name says it carries one (`X-API-Key`, `X-Auth-Token`, `X-Session-Id`, ...).
+/// The server a `forward` with `to` sends to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Destination {
+    pub https: bool,
+    /// Lower case; an IPv6 address without its brackets.
+    pub host: String,
+    pub port: u16,
+}
+
+impl Destination {
+    /// `host:port` as a `Host` header has it: the scheme's own port left out.
+    pub fn authority(&self) -> String {
+        let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
+        if self.port == default_port(self.https) { host } else { format!("{host}:{}", self.port) }
+    }
+
+    /// This machine: the only place an app's credentials are sent on to.
+    pub fn is_loopback(&self) -> bool {
+        self.host == "localhost" || self.host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    }
+}
+
+impl std::fmt::Display for Destination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}://{}", if self.https { "https" } else { "http" }, self.authority())
+    }
+}
+
+fn default_port(https: bool) -> u16 {
+    if https { 443 } else { 80 }
+}
+
+/// Reads `to`. The value is not echoed back: a mistyped one can hold credentials (`http://user:pass@host`).
+pub fn destination(to: &str) -> Result<Destination, String> {
+    let bad = || "forward.to: expected http://host:port or https://host, with no path, e.g. http://localhost:3000".to_string();
+    let (https, authority) = match to.split_once("://") {
+        Some(("https", a)) => (true, a),
+        Some(("http", a)) => (false, a),
+        _ => return Err(bad()),
+    };
+    let named_port = authority.rsplit(']').next().is_some_and(|end| end.contains(':'));
+    let full = if named_port { authority.to_string() } else { format!("{authority}:{}", default_port(https)) };
+    crate::upstream::check_address(&full).map_err(|_| bad())?;
+    let (host, port) = full.rsplit_once(':').ok_or_else(bad)?;
+    let to = Destination { https, host: host.trim_matches(['[', ']']).to_ascii_lowercase(), port: port.parse().map_err(|_| bad())? };
+    let private = match to.host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => ip.is_private(),
+        Ok(IpAddr::V6(ip)) => ip.is_unique_local(),
+        Err(_) => false,
+    };
+    if !https && !private && !to.is_loopback() {
+        return Err("forward.to: http only to localhost or a loopback or private IP address; use https for any other host".into());
+    }
+    Ok(to)
+}
+
+/// What makes the name of a header or query field say it holds a credential: `X-API-Key`, `X-Auth-Token`, ... Matched
+/// anywhere in it. JSON has ordinary names too, so `secret_field` is stricter.
+const SECRET_NAMES: [&str; 16] = [
+    "auth", "token", "secret", "password", "passwd", "passcode", "pwd", "otp", "key", "session", "cookie", "signature", "credential", "jwt", "csrf", "bearer",
+];
+
+/// Whether a header or query field looks like it holds a credential. The request history keeps only that such a header
+/// was sent, never its value.
 pub fn secret_header(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    ["authorization", "cookie", "set-cookie", "proxy-authorization"].contains(&name.as_str())
-        || ["auth", "token", "secret", "password", "passwd", "key", "session", "signature", "credential"].iter().any(|w| name.contains(w))
+    let name = joined(name);
+    SECRET_NAMES.iter().any(|w| name.contains(w))
+}
+
+/// `name` in lower case without its marks: `Pass-Word` is still a password.
+fn joined(name: &str) -> String {
+    name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// Whether a JSON field looks like it holds a credential, going by the words of its name: `auth_token` and `authToken`
+/// do, `author` doesn't. A `key` does only with a word that says what it opens (`api_key`, not `sort_key`).
+pub fn secret_field(name: &str) -> bool {
+    /// No ordinary name holds these, even across its words (`passWord`, `pass_word`).
+    const ANYWHERE: [&str; 11] = ["password", "passwd", "passcode", "credential", "signature", "cookie", "jwt", "csrf", "bearer", "authorization", "authentication"];
+    /// Nor these, once the ordinary words that do are taken out.
+    const EXCEPT_IN: [&str; 3] = ["token", "secret", "session"];
+    const ORDINARY: [&str; 4] = ["secretary", "secretarie", "secretaria", "tokeniz"];
+    /// These are part of ordinary words (`author`, `hotpink`), so a word must end with one: `oauth`, `totp`.
+    const ENDING: [&str; 3] = ["auth", "otp", "pwd"];
+    const OPENS: [&str; 14] = ["api", "access", "private", "secret", "signing", "encryption", "client", "session", "auth", "master", "shared", "hmac", "ssh", "webhook"];
+    let whole = joined(name);
+    let left = ORDINARY.iter().fold(name.to_lowercase(), |left, word| left.replace(word, " "));
+    if ANYWHERE.iter().any(|t| whole.contains(t)) || EXCEPT_IN.iter().any(|t| left.contains(t)) {
+        return true;
+    }
+    let mut opens = false;
+    words(name).iter().any(|word| {
+        // `apikeys2` and `authid` are still `apikey` and `auth`.
+        let w = word.trim_end_matches(|c: char| c.is_ascii_digit());
+        let w = w.strip_suffix('s').unwrap_or(w);
+        let w = ["id", "value", "code", "hash"].iter().find_map(|tail| w.strip_suffix(tail)).unwrap_or(w);
+        let key = w.strip_suffix("key").is_some_and(|what| if what.is_empty() { opens } else { OPENS.iter().any(|o| what.ends_with(o)) });
+        opens |= OPENS.iter().any(|o| word.ends_with(o));
+        key || ENDING.iter().any(|t| w.ends_with(t))
+    })
+}
+
+/// The words of a JSON name, in lower case: split at anything but letters and digits, and at capitals (`APIKey`: `api`, `key`).
+fn words(name: &str) -> Vec<String> {
+    let c: Vec<char> = name.chars().collect();
+    let mut out = vec![String::new()];
+    for i in 0..c.len() {
+        let starts = c[i].is_uppercase() && i > 0 && (!c[i - 1].is_uppercase() || c.get(i + 1).is_some_and(|n| n.is_lowercase()));
+        if starts || !c[i].is_alphanumeric() {
+            out.push(String::new());
+        }
+        if c[i].is_alphanumeric()
+            && let Some(word) = out.last_mut()
+        {
+            word.extend(c[i].to_lowercase());
+        }
+    }
+    out
 }
 
 /// A rule id: 1-64 letters, digits, `.`, `-` and `_`, starting with a letter or digit. Ids go into URLs as they are
@@ -417,11 +543,15 @@ pub fn valid_id(id: &str) -> bool {
 /// would never match, so it is refused instead of timing out. Rules and expectations match live requests.
 pub fn history_match_problem(m: &Match) -> Option<String> {
     m.headers.iter().find_map(|(name, h)| {
-        // Only "it was sent" can be asked of a value that isn't kept: any other pattern would test the placeholder.
-        let presence = matches!(h, HeaderMatch::Regex { regex } if [".+", ".*", "^.+$", "^.*$"].contains(&regex.as_str()));
-        (secret_header(name) && !presence)
-            .then(|| format!("header {name}: its value is not kept for wait; match that it was sent with {{ regex: \".+\" }}"))
+        needs_value(name, h).then(|| format!("header {name}: its value is not kept for wait; match that it was sent with {{ regex: \".+\" }}"))
     })
+}
+
+/// Whether `h` asks for the value of a header whose value is not kept. Only "it was sent" can be asked of one: any
+/// other pattern would test the placeholder.
+pub(crate) fn needs_value(name: &str, h: &HeaderMatch) -> bool {
+    let presence = matches!(h, HeaderMatch::Regex { regex } if [".+", ".*", "^.+$", "^.*$"].contains(&regex.as_str()));
+    secret_header(name) && !presence
 }
 
 /// The most `fail: truncate` can send before cutting (what the proxy reads of a body at most).
@@ -582,5 +712,59 @@ pub fn host_matches(pattern: &str, host: &str) -> bool {
     match pattern.strip_prefix("*.") {
         Some(base) => host.ends_with(&format!(".{base}")),
         None => pattern == host,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_json_name_is_secret_by_its_words() {
+        for name in [
+            "auth", "auth_token", "authToken", "basicAuth", "oauth", "OAuth2", "authorization", "authentication", "token", "tokens", "token2", "access-token", "accesstoken", "tokenid", "IDToken", "tokenType", "secret",
+            "client.secret", "clientsecret", "secretAnswer", "secret_answer", "SECRET", "session", "sessionId", "sessionid", "user session", "otp", "totp", "otpcode", "pwd", "userPwd", "password", "newPasswordAgain", "passwordhash", "Pass-Word", "pass_word", "passWord", "pass_code", "csrf_middleware",
+            "passwd", "passcode", "credentials", "signature", "setCookie", "jwt", "csrfToken", "bearer",
+            "apiKey", "api_key", "APIKey", "API_KEY", "apikey", "apikeys", "x-api-key", "xapikey", "api_test_key", "accessKeyId", "accesskeyid", "privateKey", "secret_key", "secretkey", "signingKey", "encryption-key",
+            "sessiondata", "tokenstring", "SESSIONDATA", "tokeninfo", "tokenissuer", "secretarray", "secretaryToken", "tokenizer_secret",
+            "clientKey", "session_key", "authkey", "masterKey", "sharedKey", "hmacKey", "sshKey", "webhook_key", "keySecret",
+        ] {
+            assert!(secret_field(name), "{name}");
+        }
+        for name in [
+            "", "author", "authority", "authorId", "authorized", "keyboard", "monkey", "keyword", "keywords", "hotpink", "hot_pink", "primary_key", "tokenized_name", "tokenizer", "secretary", "secretariat", "key", "keys", "key_id", "sort_key", "primaryKey", "publicKey", "client_monkey",
+            "api", "access", "accessible", "client", "private", "id", "hash", "status_code", "desktop", "option", "name", "value", "2",
+        ] {
+            assert!(!secret_field(name), "{name}");
+        }
+        for name in ["author", "monkey", "sort_key", "hotpink", "Pass-Word", "pass_word"] {
+            assert!(secret_header(name), "a header or query field matches anywhere: {name}");
+        }
+        for name in ["accept", "content-type", "user-agent", "x-request-id", "host", "page"] {
+            assert!(!secret_header(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn whatever_0_3_0_masked_by_name_still_is_except_two_ordinary_words() {
+        let then = |name: &str| ["password", "token", "secret", "authorization", "cookie", "session"].iter().any(|t| name.to_lowercase().contains(t));
+        let parts = ["", "x", "my_", "Is", "data", "info", "Id", "_2", "array", "issuer", "izmir", "password", "Token", "secret", "SESSION", "session", "cookie", "authorization"];
+        for a in parts {
+            for b in parts {
+                for c in parts {
+                    let name = [a, b, c].concat();
+                    // `tokenizmir`: read as `tokenized` and the like.
+                    assert!(!then(&name) || secret_field(&name) || name.to_lowercase().contains("tokeniz"), "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_splits_at_marks_and_capitals() {
+        let split = |name: &str| words(name).into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+        for (name, want) in [("authToken", "auth token"), ("APIKey", "api key"), ("API_KEY", "api key"), ("x-api.key id", "x api key id"), ("OAuth2Token", "o auth2 token"), ("sessionID", "session id"), ("_Key_", "key")] {
+            assert_eq!(split(name), want, "{name}");
+        }
     }
 }

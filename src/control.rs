@@ -1,5 +1,5 @@
 //! The control API (docs/spec/02-control-api.md): JSON over HTTP on loopback, bearer secret from a 0600 file.
-//! Every route but health, CA, lint and saved runs acts on one session: `/v1/sessions/{name}/…`.
+//! Every route but health, CA, lint, saved runs and the Simulator's acts on one session: `/v1/sessions/{name}/…`.
 
 use std::convert::Infallible;
 use std::io::Read as _;
@@ -23,6 +23,7 @@ use crate::proxy::{PrefixedIo, Shared};
 use crate::rules::{self, Expectation, Match, Rule};
 use crate::sessions::ClientMatch;
 use crate::runs::{Recording, RunReceipt, Store};
+use crate::simulator;
 
 pub use crate::sessions::DEFAULT as SESSION;
 
@@ -52,6 +53,7 @@ pub struct Control {
     pub shared: Arc<Shared>,
     pub secret: String,
     pub proxy_addr: std::net::SocketAddr,
+    pub control_addr: std::net::SocketAddr,
 }
 
 /// Serve the control API until the listener fails.
@@ -63,7 +65,7 @@ pub async fn serve(listener: TcpListener, control: Arc<Control>) -> Result<()> {
             let scope = control.shared.scope.clone();
             let svc = service_fn(move |req: Request| {
                 let control = control.clone();
-                async move { Ok::<_, Infallible>(route(req, &control).await) }
+                async move { Ok::<_, Infallible>(answer(req, control).await) }
             });
             let _ = HttpServer::auto(scope).service(svc).serve(PrefixedIo::new(sock, Vec::new())).await;
         });
@@ -120,6 +122,47 @@ pub struct SessionEnded {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "RunReceipt")]
     run: Option<RunReceipt>,
+}
+
+/// What the rules armed now would do with a flow's request (`flows/{flow}/explain`).
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+pub struct FlowExplained {
+    pub flow: u64,
+    #[serde(flatten)]
+    pub explained: crate::engine::Explained,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct SessionsReply {
+    sessions: Vec<crate::sessions::SessionInfo>,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct SessionReply {
+    name: String,
+    client: crate::sessions::ClientMatch,
+    /// When the session started, in milliseconds since the Unix epoch. A flow's or mark's `at_ms` counts from here.
+    started_ms: u64,
+    rules: Vec<crate::engine::RuleStatus>,
+    expectations: Vec<crate::engine::ExpectationResult>,
+    write_block: bool,
+    no_cache: bool,
+    capture_bodies: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_id: Option<String>,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct RulesReply {
+    rules: Vec<crate::shown::ArmedRule>,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct MarkReply {
+    /// For `flows/wait?after=`: the same in every session.
+    mark: u64,
+    /// The same moment on the clock of this session's flows: milliseconds since its `started_ms`.
+    at_ms: u64,
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
@@ -212,6 +255,32 @@ async fn run_reply<T: serde::Serialize>(shared: &Shared, op: impl FnOnce(Store) 
     }
 }
 
+async fn answer(req: Request, c: Arc<Control>) -> Response {
+    // macOS fetches the PAC and can't send the secret. It holds the attached session's targets and nothing else, and
+    // no web page may learn them: not by loading it as a script, nor under a name of its own that points here.
+    if req.method() == Method::GET && req.uri().path_or_root() == simulator::PAC_PATH {
+        if req.headers().get(header::HOST).is_none_or(|h| h.as_bytes() != c.control_addr.to_string().as_bytes()) {
+            return problem(StatusCode::NOT_FOUND, "ask for it by this daemon's own address");
+        }
+        let mut resp = Response::new(Body::from(c.shared.simulator.script()));
+        resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/x-ns-proxy-autoconfig"));
+        resp.headers_mut().insert("cross-origin-resource-policy", HeaderValue::from_static("same-origin"));
+        return resp;
+    }
+    let looks = req.method() == Method::GET;
+    let resp = route(req, &c).await;
+    if !looks {
+        // This call may have ended the attached session, or changed its targets.
+        whole(async move { simulator::sync(&c.shared).await }).await;
+    }
+    resp
+}
+
+/// Runs to the end even if the client gives up waiting: the Mac's settings must not be left half changed.
+async fn whole<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> Option<T> {
+    tokio::spawn(work).await.ok()
+}
+
 async fn route(req: Request, c: &Control) -> Response {
     let authorised = req
         .headers()
@@ -292,7 +361,7 @@ async fn route(req: Request, c: &Control) -> Response {
             let (sessions, orphaned_flows, active_sessions, open_connections) = {
                 let g = sessions!();
                 // Counted under the lock: a request is recorded before its connection closes, so it shows as one or both.
-                (g.list().into_iter().map(|s| s.name).collect(), g.orphaned, g.active(now), shared.open_connections())
+                (g.list(now).into_iter().map(|s| s.name).collect(), g.orphaned, g.active(now), shared.open_connections())
             };
             reply(StatusCode::OK, json!(HealthReply {
                 version: env!("CARGO_PKG_VERSION").into(),
@@ -300,18 +369,43 @@ async fn route(req: Request, c: &Control) -> Response {
                 ca_sha256: fingerprint(shared.ca.cert_der()),
                 sessions,
                 orphaned_flows,
-                features: vec!["har_share".into(), "flow_stream".into(), "saved_runs_v1".into()],
+                features: vec!["har_share".into(), "flow_stream".into(), "saved_runs_v1".into(), "devices".into()],
                 started_by: shared.config.started_by.clone(),
                 open_connections,
                 active_sessions,
             }))
+        }
+        (&Method::GET, ["v1", "devices"]) => match crate::devices::list(shared, c.proxy_addr, now).await {
+            Ok(devices) => reply(StatusCode::OK, json!(crate::devices::DevicesReply { devices })),
+            Err(e) => problem(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+        },
+        (&Method::POST, ["v1", "simulator"]) => {
+            let req: AttachSimulator = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => return problem(StatusCode::BAD_REQUEST, format!("expected {{session, replace?}}: {e}")),
+            };
+            let (shared, main, control) = (shared.clone(), c.proxy_addr, c.control_addr);
+            match whole(async move { simulator::attach(&shared, main, control, req.session, req.replace).await }).await {
+                Some(Ok(r)) => reply(StatusCode::CREATED, json!(r)),
+                Some(Err(e)) => problem(StatusCode::CONFLICT, format!("{e:#}")),
+                None => problem(StatusCode::INTERNAL_SERVER_ERROR, "attaching the Simulator stopped part way: fault-proxy restore"),
+            }
+        }
+        (&Method::DELETE, ["v1", "simulator"]) => {
+            let shared = shared.clone();
+            match whole(async move { simulator::detach(&shared).await }).await {
+                Some(Ok(Some(u))) => reply(StatusCode::OK, json!(u)),
+                Some(Ok(None)) => problem(StatusCode::NOT_FOUND, "the Simulator is not attached"),
+                Some(Err(e)) => problem(StatusCode::CONFLICT, format!("{e:#}")),
+                None => problem(StatusCode::INTERNAL_SERVER_ERROR, "detaching the Simulator stopped part way: fault-proxy restore"),
+            }
         }
         (&Method::GET, ["v1", "ca"]) => reply(StatusCode::OK, json!({"sha256": fingerprint(shared.ca.cert_der()), "der_base64": base64::engine::general_purpose::STANDARD.encode(shared.ca.cert_der())})),
         (&Method::POST, ["v1", "lint"]) => match parse_doc(&body) {
             Ok(doc) => reply(StatusCode::OK, json!({"valid": true, "rules": doc.rules.len(), "expectations": doc.expect.len()})),
             Err(e) => reply(StatusCode::OK, json!({"valid": false, "problems": e.lines().collect::<Vec<_>>()})),
         },
-        (&Method::GET, ["v1", "sessions"]) => reply(StatusCode::OK, json!({"sessions": sessions!().list()})),
+        (&Method::GET, ["v1", "sessions"]) => reply(StatusCode::OK, json!(SessionsReply { sessions: sessions!().list(now) })),
         (&Method::POST, ["v1", "sessions"]) => {
             let req: CreateSession = match serde_json::from_slice(&body) {
                 Ok(r) => r,
@@ -348,6 +442,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 Some(p) => match tokio::net::TcpListener::bind((shared.config.bind, p)).await {
                     Ok(l) => {
                         client.port = l.local_addr().ok().map(|a| a.port());
+                        client.port.iter().for_each(|p| shared.devices.forget_port(*p));
                         Some(l)
                     }
                     Err(e) => return problem(StatusCode::CONFLICT, format!("can't listen on {}:{p}: {e}", shared.config.bind)),
@@ -362,13 +457,8 @@ async fn route(req: Request, c: &Control) -> Response {
             shared.retarget();
             if let Some(s) = g.get_mut(&req.name) {
                 s.engine.recording = recording;
-                if req.capture_bodies == Some(true) {
-                    let mut c = crate::capture::CaptureConfig::default();
-                    // Added to the defaults, never in place of them: asking for one more key must not unmask emails.
-                    crate::capture::add_keys(&mut c.redact, req.redact.unwrap_or_default());
-                    crate::capture::add_keys(&mut c.redact, doc.redact.iter().cloned()); // the document's own keys
-                    s.capture = Some(c);
-                }
+                s.capture = req.capture_bodies == Some(true);
+                crate::capture::add_keys(&mut s.redact, req.redact.unwrap_or_default());
                 if let Some(ttl) = req.ttl_secs {
                     s.ttl = (ttl > 0).then(|| Duration::from_secs(ttl));
                 }
@@ -399,9 +489,8 @@ async fn route(req: Request, c: &Control) -> Response {
                     har: None, run: None,
                 };
                 if query_param(&query, "har").as_deref() == Some("1") {
-                    let keys = s.capture.as_ref().map(|c| c.redact.clone()).unwrap_or_default();
                     let share = query_param(&query, "share").as_deref() == Some("1");
-                    out.har = Some(crate::har::build(&s.flows.list(), s.flows.started_unix_ms(), &s.captures, &keys, share));
+                    out.har = Some(crate::har::build(&s.flows.list(), s.flows.started_unix_ms(), &s.captures, &s.redact, share));
                 }
                 s.engine.snapshot_rules(false, None);
                 if let Some(recording) = s.engine.recording.take() {
@@ -417,15 +506,26 @@ async fn route(req: Request, c: &Control) -> Response {
         (&Method::GET, ["v1", "sessions", name]) => {
             let mut g = sessions!();
             let s = session!(g, name);
-            let mut info = json!({"name": s.name, "client": s.client, "rules": s.engine.rules(), "expectations": s.engine.verify(), "write_block": s.engine.write_block, "no_cache": s.no_cache, "capture_bodies": s.capture.is_some()});
-            if let Some(r) = &s.engine.recording {
-                info["run_id"] = json!(r.id);
-            }
-            reply(StatusCode::OK, info)
+            reply(StatusCode::OK, json!(SessionReply {
+                name: s.name.clone(),
+                client: s.client.clone(),
+                started_ms: s.flows.started_unix_ms(),
+                rules: s.engine.rules(),
+                expectations: s.engine.verify(),
+                write_block: s.engine.write_block,
+                no_cache: s.no_cache,
+                capture_bodies: s.capture,
+                run_id: s.engine.recording.as_ref().map(|r| r.id.clone()),
+            }))
         }
         (&Method::GET, ["v1", "sessions", name, "rules"]) => {
-            let mut g = sessions!();
-            reply(StatusCode::OK, json!({"rules": session!(g, name).engine.rules()}))
+            // Copied out under the lock, checked after it: every proxied request needs this lock.
+            let (rules, keys) = {
+                let mut g = sessions!();
+                let s = session!(g, name);
+                (s.engine.armed_rules(), s.redact.clone())
+            };
+            reply(StatusCode::OK, json!(RulesReply { rules: crate::shown::rules(rules, &keys) }))
         }
         (&Method::POST, ["v1", "sessions", name, "rules"]) => {
             let raw: Value = match serde_json::from_slice(&body) {
@@ -482,14 +582,11 @@ async fn route(req: Request, c: &Control) -> Response {
             Ok(doc) => {
                 let mut g = sessions!();
                 let s = session!(g, name);
-                let warnings = s.engine.arm_warnings(&doc, s.capture.is_some());
+                let warnings = s.engine.arm_warnings(&doc);
                 match s.engine.arm_all(doc.rules, doc.expect, now) {
                     Ok(ids) => {
                         shared.retarget();
-                        // A scenario's `redact` keys apply to what this session captures from now on.
-                        if let Some(c) = &mut s.capture {
-                            crate::capture::add_keys(&mut c.redact, doc.redact);
-                        }
+                        crate::capture::add_keys(&mut s.redact, doc.redact);
                         let arms: Vec<Option<u64>> = ids.iter().map(|id| s.engine.arm_of(id)).collect();
                         reply(StatusCode::CREATED, json!({"armed": ids, "arms": arms, "warnings": warnings}))
                     }
@@ -575,12 +672,23 @@ async fn route(req: Request, c: &Control) -> Response {
             let (found, capturing, keys) = {
                 let mut g = sessions!();
                 let s = session!(g, name);
-                (id.parse::<u64>().ok().and_then(|id| s.captures.get(id).cloned()), s.capture.is_some(), s.capture.as_ref().map(|c| c.redact.clone()).unwrap_or_default())
+                (id.parse::<u64>().ok().and_then(|id| s.captures.get(id).cloned()), s.capture, s.redact.clone())
             };
             match found {
                 Some(c) => reply(StatusCode::OK, serde_json::to_value(c.redacted_again(&keys)).unwrap_or_default()),
                 None if !capturing => problem(StatusCode::NOT_FOUND, format!("session {name} doesn't capture bodies: create it with capture_bodies")),
                 None => problem(StatusCode::NOT_FOUND, format!("no captured body for flow {id}: only forwarded JSON responses up to 256 KB, last 50 kept")),
+            }
+        }
+        (&Method::GET, ["v1", "sessions", name, "flows", id, "explain"]) => {
+            let mut g = sessions!();
+            let s = session!(g, name);
+            match id.parse::<u64>().ok().and_then(|id| s.flows.get(id)) {
+                Some(f) => match s.engine.explain_flow(&f, now) {
+                    Ok(explained) => reply(StatusCode::OK, json!(FlowExplained { flow: f.id, explained })),
+                    Err(e) => problem(StatusCode::NOT_FOUND, e),
+                },
+                None => problem(StatusCode::NOT_FOUND, format!("no flow {id} in session {name} (the newest 10000 are kept)")),
             }
         }
         (&Method::GET, ["v1", "sessions", name, "har"]) => {
@@ -591,7 +699,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 let s = session!(g, name);
                 // A shared HAR has no bodies: don't copy them.
                 let captures = if share { Default::default() } else { s.captures.clone() };
-                (s.flows.list(), s.flows.started_unix_ms(), captures, s.capture.as_ref().map(|c| c.redact.clone()).unwrap_or_default())
+                (s.flows.list(), s.flows.started_unix_ms(), captures, s.redact.clone())
             };
             reply(StatusCode::OK, crate::har::build(&flows, started, &captures, &keys, share))
         }
@@ -604,7 +712,8 @@ async fn route(req: Request, c: &Control) -> Response {
             // Take this right before an action; `flows/wait?after=MARK` then counts only requests started after it.
             let mut g = sessions!();
             let s = session!(g, name);
-            reply(StatusCode::OK, json!({"mark": s.flows.mark(Instant::now())}))
+            let t = Instant::now();
+            reply(StatusCode::OK, json!(MarkReply { mark: s.flows.mark(t), at_ms: s.flows.at_ms(t) }))
         }
         (&Method::POST, ["v1", "sessions", name, "flows", "wait"]) => {
             // Until `count` flows match the filter with a final outcome (a paced one still pending doesn't count):
@@ -767,6 +876,15 @@ fn flow_events(shared: Arc<Shared>, instance: u64, cursor: Option<u64>, batch: D
     }))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachSimulator {
+    session: String,
+    /// Switch off a proxy or PAC something else turned on, for as long as the Simulator is attached.
+    #[serde(default)]
+    replace: bool,
+}
+
 type FlowsChanged = tokio::sync::watch::Receiver<Option<Arc<crate::flows::Kept>>>;
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -786,7 +904,7 @@ pub struct CreateSession {
     capture_bodies: Option<bool>,
     /// Stop the app caching target responses, so every request reaches the rules. Off by default.
     no_cache: Option<bool>,
-    /// Additional keys to redact in captured bodies.
+    /// Additional keys to redact, in captured bodies and in rules read back.
     redact: Option<Vec<String>>,
 }
 

@@ -1,0 +1,5 @@
+version: 1
+targets: [api.example.com]
+rules:
+  - match: { path: /v2/bills }
+    forward: { to: "http://localhost:3000" }

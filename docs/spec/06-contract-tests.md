@@ -24,8 +24,8 @@ src/, and adapters/npm/test. A case marked **planned** describes something not b
 8. `limits.times: 1` serves once, then the next rule (or forward) applies.
 9. `sequence` answers in order and repeats the last entry.
 10. `probability` with the same seed gives the same hit pattern.
-11. `rewrite` with an unparseable body passes the original through and marks `rewrite-skipped`;
-    with `on_error: fail` it returns 502.
+11. A body rewrite works whatever encoding the app asked for. With an unparseable body it passes the original through and marks
+    `rewrite-skipped`, with the reason; with `on_error: fail` it returns 502.
 
 ## Faults
 
@@ -42,7 +42,8 @@ src/, and adapters/npm/test. A case marked **planned** describes something not b
 17. The control API refuses requests without the secret and is not reachable on non-loopback addresses.
 18. Every device change is journaled before it happens; `restore` undoes it and reads back the result. Tested
     without a device where it can be (journal, owner records, slot decisions, the slot shell against real folders);
-    the adb steps on an emulator, by hand ([verification](../verification.md)). A fake `adb` is planned.
+    the adb steps on an emulator, by hand ([verification](../verification.md)). tests/devices.rs has a fake `adb` for the proxy
+    setting; the CA steps have none yet.
 
 ## Evidence
 
@@ -71,6 +72,56 @@ src/, and adapters/npm/test. A case marked **planned** describes something not b
 37. A store that is busy or unsafe, or has a file in its place, is refused with the reason and leaves no half-made
     session. One moved away during the wait is not written to: the run goes to the new folder.
 38. A save that fails still returns the end summary, with `failed`.
+
+## The Simulator's route
+
+Against a stand-in `networksetup`; the real one is out of the tests' reach.
+
+39. From every starting point (nothing, an address stored, a PAC or proxies on), detaching puts the settings back exactly.
+40. A step that fails, or that macOS silently ignores, is undone at once while attaching, and can be retried while detaching.
+41. A crash at any step is undone by the next start, or by `restore`. A route a running daemon holds is not, nor one
+    attached in another network location: the journal stays.
+42. A clean exit, or the end of the session, detaches.
+43. A setting that something else changed meanwhile is left alone and reported. A proxy that is gone or was pointed
+    elsewhere is not switched on again.
+44. The PAC sends exactly the hosts the engine would decrypt, and shows them to no web page.
+45. A `networksetup` that hangs holds up neither the PAC nor the daemon's exit, and one that outlives a killed daemon is
+    undone too.
+46. Attaching names the apps in running Simulators whose web pages remember an HTTP/3 route to a target, and says when it can't look.
+    `doctor` also warns until the session has seen a decrypted request since attaching.
+47. A forwarded reply never carries the backend's `Alt-Svc`, whatever a rule does with it; one a rule sets itself stays.
+
+## Devices and doctor
+
+48. Traffic is shown for a device only while its port is its own: not when two share it, and not on a
+    connection opened before it was attached or its port was opened.
+49. A client that refuses the certificate shows its TLS alert; one that just hangs up shows none. An unused connection and
+    a fault of ours are not failed handshakes.
+50. `doctor` is content with a device in use, and its fix for one left behind detaches that one alone. It offers to run nothing
+    that would change a setting something else made. No text from a device is put in a command to
+    paste unless it is harmless to a shell.
+51. Serials and peer names are in no flow, HAR, saved run or log line.
+
+## Another server (`forward.to`)
+
+52. A matching request reaches that server with its path, query and body as sent and the server's own `Host`, over HTTP/1.1
+    and HTTP/2 from the app; the real host sees nothing. Loopback and private addresses are allowed.
+53. A write reaches it only with an `allow_writes` entry that names its host: not one for the real host, nor one without a host
+    or with a wildcard.
+54. A write without that entry stops at the rule with a 403 and reaches neither server.
+55. Credential headers go to a loopback address and to no other host, and not there through an upstream proxy elsewhere.
+56. Its certificate is checked against its own name, and an upstream proxy carries these requests too.
+57. A redirect to it names the real host instead; other redirects and its cookies are passed on.
+58. When it is down the app gets a 502; the request never goes to the real host instead.
+59. Each request uses a connection of its own, through an upstream proxy too.
+60. The flow, summary and HAR say `rerouted` and where to. A saved run and a share-safe HAR leave the address out.
+
+## A reply cut short, or not rewritten
+
+61. `truncate` gives the client the headers and exactly `after_bytes` before the reply breaks off, over HTTP/1.1 and HTTP/2, also to a
+    slow reader and beside other streams. A reply that ends before the cut arrives whole and is `forwarded`, with a `reason`.
+62. A `reason` never holds text from the backend: an encoding is named only if it is a well-known one.
+63. A HEAD or a `Range` request is not asked for differently because of a rule that works on the body.
 
 ## MCP
 

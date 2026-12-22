@@ -133,6 +133,10 @@ export interface Forward {
   on_error?: "pass" | "fail";
   response_delay_ms?: number;
   rewrite?: Rewrite | null;
+  /**
+   * Send it to this server instead of the real one: `http://localhost:3000`. Scheme, host and port only.
+   */
+  to?: string | null;
 }
 export interface Rewrite {
   headers?: {
@@ -186,7 +190,7 @@ export interface CreateSession {
    */
   no_cache?: boolean | null;
   /**
-   * Additional keys to redact in captured bodies.
+   * Additional keys to redact, in captured bodies and in rules read back.
    */
   redact?: string[] | null;
   save_run?: boolean;
@@ -208,6 +212,27 @@ export interface ClientMatch {
   wireguard_peer?: string | null;
 }
 
+export type DeviceKind = ("wireguard" | "android" | "simulator") | "address" | "port";
+/**
+ * What a check is about: fixed words, for a program to tell checks apart by.
+ */
+export type CheckKind =
+  | "daemon"
+  | "ca"
+  | "control_secret"
+  | "ca_expiry"
+  | "mac_proxy"
+  | "firewall"
+  | "android_proxy"
+  | "attached_device"
+  | "device_journal"
+  | "wireguard_endpoint"
+  | "wireguard_peer"
+  | "tls_handshake"
+  | "simulator_route"
+  | "simulator_traffic"
+  | "simulator_http3";
+export type CheckStatus = "ok" | "warn" | "fail";
 /**
  * One event of `flows/stream`: `event` is the SSE event name and `data` its JSON.
  */
@@ -239,24 +264,142 @@ export type SaveState = "saved" | "failed" | "uncertain";
 
 export interface ControlReplies {
   DeletedRun?: DeletedRun;
+  DevicesReply?: DevicesReply;
+  DoctorReply?: DoctorReply;
   FlowEvent?: FlowEvent;
+  FlowExplained?: FlowExplained;
   FlowsReply?: FlowsReply;
   HealthReply?: HealthReply;
+  MarkReply?: MarkReply;
   Problem?: Problem;
+  RulesReply?: RulesReply;
   RunsReply?: RunsReply;
   SavedRun?: SavedRun;
   SessionCreated?: SessionCreated;
   SessionEnded?: SessionEnded;
+  SessionReply?: SessionReply;
+  SessionsReply?: SessionsReply;
+  SimulatorDetached?: SimulatorDetached;
+  SimulatorReply?: SimulatorReply;
 }
 export interface DeletedRun {
   deleted: string;
+}
+export interface DevicesReply {
+  devices: Device[];
+}
+export interface Device {
+  /**
+   * It was attached before the session on its port began (or before the daemon started, for the main port), so
+   * perhaps by an earlier run that never detached it.
+   */
+  attached_earlier: boolean;
+  /**
+   * `device attach --ca` put the CA in the emulator's user store. An app may still not trust it.
+   */
+  ca_placed: boolean;
+  /**
+   * When its newest connection was opened.
+   */
+  connected_ms_ago?: number;
+  /**
+   * The newest one.
+   */
+  decrypted?: Decrypted | null;
+  /**
+   * The newest one.
+   */
+  handshake_failed?: HandshakeFailed | null;
+  /**
+   * The last WireGuard handshake, if any since the daemon started.
+   */
+  handshake_ms_ago?: number;
+  /**
+   * `wireguard:NAME`, `android:SERIAL`, `simulator`, `address:IP:PORT` or `port:PORT`.
+   */
+  id: string;
+  kind: DeviceKind;
+  open_connections: number;
+  /**
+   * The proxy port it uses; absent over WireGuard.
+   */
+  port?: number;
+  /**
+   * The session its next connection goes to. Absent: nothing receives it (its port is closed, or the running daemon
+   * doesn't serve this peer).
+   */
+  session?: string;
+  /**
+   * Another device here uses the same port. What was seen there could be either's, so neither row shows it.
+   */
+  shared: boolean;
+}
+/**
+ * A request that was read inside TLS: the app that sent it accepted our certificate for this host.
+ */
+export interface Decrypted {
+  host: string;
+  ms_ago: number;
+}
+/**
+ * A TLS connection that ended before the client sent anything in it: during the handshake, or right after.
+ */
+export interface HandshakeFailed {
+  /**
+   * The TLS alert the client answered with. `UnknownCA`, `BadCertificate`, `CertificateUnknown`, `CertificateExpired`,
+   * `CertificateRevoked`, `UnsupportedCertificate` and `AccessDenied` mean the app refused the certificate: it
+   * doesn't trust the CA, or pins its own. Any other means something else went wrong. Absent: the app gave no
+   * reason. Some refuse a certificate that way, often those that pin their own. An app that cancels a request, never
+   * uses a connection it opened, or offers no TLS version or cipher we have looks the same. So such an end never
+   * takes the place of an alert for the same host.
+   */
+  alert?: string;
+  host: string;
+  ms_ago: number;
+}
+export interface DoctorReply {
+  checks: DoctorCheck[];
+  /**
+   * The worst of the checks.
+   */
+  status: "ok" | "warn" | "fail";
+}
+export interface DoctorCheck {
+  /**
+   * The evidence.
+   */
+  detail: string;
+  /**
+   * The `id` in `/v1/devices` of the device it is about.
+   */
+  device?: string;
+  /**
+   * What to do, for a person to read. Never run this text.
+   */
+  fix?: string;
+  kind: CheckKind;
+  name: string;
+  /**
+   * What is wrong, in a sentence; absent when `status` is `ok`.
+   */
+  problem?: string;
+  /**
+   * The fix as a program's arguments, when it only undoes a change of fault-proxy's own. Run it without a shell, and
+   * only when a person asks.
+   */
+  run?: string[];
+  status: CheckStatus;
+  /**
+   * How to reverse the fix, when it can be.
+   */
+  undo?: string;
 }
 export interface FlowsReply {
   flows: Flow[];
 }
 export interface Flow {
   /**
-   * Milliseconds since the proxy started.
+   * When the request started, in milliseconds since the session did (its `started_ms`).
    */
   at_ms: number;
   duration_ms: number;
@@ -264,8 +407,8 @@ export interface Flow {
   id: number;
   method: string | null;
   /**
-   * `served`, `forwarded`, `rewritten`, `rewrite-skipped`, `failed:<kind>`, `blocked`, `tunnelled`, `refused`,
-   * `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.
+   * `served`, `forwarded` (to the real host), `rerouted` (to `to`), `rewritten`, `rewrite-skipped`, `failed:<kind>`,
+   * `blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.
    * A tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.
    */
   outcome: string;
@@ -275,11 +418,46 @@ export interface Flow {
    */
   port?: number;
   /**
+   * Why a rewrite was skipped or failed.
+   */
+  reason?: string;
+  /**
    * For a streamed body: the milliseconds spent sending it, after the headers (the rest of `duration_ms`).
    */
   receive_ms?: number;
   rule: string | null;
   status: number | null;
+  /**
+   * The server a rule sent this to instead of `host` (`forward.to`).
+   */
+  to?: string;
+}
+/**
+ * What the rules armed now would do with a flow's request (`flows/{flow}/explain`).
+ */
+export interface FlowExplained {
+  /**
+   * Whether this session targets the host now.
+   */
+  decrypted: boolean;
+  flow: number;
+  /**
+   * The outcome, including `blocked by ID` for a refused destination write. If the outcome depends on
+   * missing data it contains `can't tell`, possibly after a rule that fires by chance.
+   */
+  result: string;
+  /**
+   * Every armed rule, in order.
+   */
+  rules: RuleVerdict[];
+  /**
+   * Whether the write block stops this request from reaching the API.
+   */
+  write_blocked: boolean;
+}
+export interface RuleVerdict {
+  id: string;
+  verdict: string;
 }
 export interface HealthReply {
   /**
@@ -314,10 +492,40 @@ export interface HealthReply {
   started_by: string;
   version: string;
 }
+export interface MarkReply {
+  /**
+   * The same moment on the clock of this session's flows: milliseconds since its `started_ms`.
+   */
+  at_ms: number;
+  /**
+   * For `flows/wait?after=`: the same in every session.
+   */
+  mark: number;
+}
 export interface Problem {
   detail: string;
   status: number;
   title: string;
+}
+export interface RulesReply {
+  rules: ArmedRule[];
+}
+export interface ArmedRule {
+  arm: number;
+  hits: number;
+  id: string;
+  matches: number;
+  remaining: number | null;
+  /**
+   * The rule as it was armed, except the values `withheld` points at. `body_file` is the path, never its contents.
+   * Absent when it is too large for this reply (`withheld` is then `[""]`, the whole rule).
+   */
+  rule?: Rule | null;
+  /**
+   * JSON Pointers into `rule`: values replaced by a note, because they may be private, are text, or are too large.
+   * Arm the rule again only when this is empty.
+   */
+  withheld: string[];
 }
 export interface RunsReply {
   runs: RunHeader[];
@@ -426,4 +634,73 @@ export interface RunReceipt {
   id: string;
   state: SaveState;
   verdict: Verdict | null;
+}
+export interface SessionReply {
+  capture_bodies: boolean;
+  client: ClientMatch;
+  expectations: ExpectationResult[];
+  name: string;
+  no_cache: boolean;
+  rules: RuleStatus[];
+  run_id?: string;
+  /**
+   * When the session started, in milliseconds since the Unix epoch. A flow's or mark's `at_ms` counts from here.
+   */
+  started_ms: number;
+  write_block: boolean;
+}
+export interface SessionsReply {
+  sessions: SessionInfo[];
+}
+export interface SessionInfo {
+  /**
+   * The rules that can still handle a request: neither their `times` nor their `window_ms` has run out.
+   */
+  armed: number;
+  client: ClientMatch;
+  /**
+   * Requests a rule answered, changed, slowed or failed since the session was created or last reset.
+   */
+  faults_served: number;
+  flows: number;
+  name: string;
+  /**
+   * Every rule in the session, used-up ones included.
+   */
+  rules: number;
+  /**
+   * The run being recorded: ending the session needs it.
+   */
+  run_id?: string;
+  /**
+   * When the session started, in milliseconds since the Unix epoch. A flow's or mark's `at_ms` counts from here.
+   */
+  started_ms: number;
+  ttl_secs?: number;
+}
+/**
+ * What undoing did: the service, and what a person should know (a setting left as it is, or an address that stays).
+ */
+export interface SimulatorDetached {
+  notes: string[];
+  service: string;
+}
+export interface SimulatorReply {
+  /**
+   * The session's targets, as rules write them (`*.example.com` is subdomains only).
+   */
+  hosts: string[];
+  /**
+   * Where the PAC sends the hosts.
+   */
+  proxy: string;
+  /**
+   * The network service that was changed, e.g. `Wi-Fi`.
+   */
+  service: string;
+  session: string;
+  /**
+   * Apps whose web pages may go straight to a target, past the faults and the write block.
+   */
+  warnings: string[];
 }

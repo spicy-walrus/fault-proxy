@@ -156,6 +156,8 @@ struct PeerState {
     public: PublicKey,
     tunn: Mutex<Tunn>,
     endpoint: Mutex<Option<SocketAddr>>,
+    /// The last handshake. Kept here because the tunnel forgets it once the session has expired.
+    handshake: Mutex<Option<Instant>>,
 }
 
 /// The WireGuard side without sockets: route datagrams to peers, decrypt, and encrypt replies by tunnel address.
@@ -181,7 +183,7 @@ impl WgCore {
             let peer_public = PublicKey::from(unb64_key(&p.public_key)?);
             // Index i+1: boringtun puts it in the top 24 bits of our session indexes, so data packets name their peer.
             let tunn = Tunn::new(secret.clone(), peer_public, None, None, (i + 1) as u32, None);
-            states.push(PeerState { name: p.name.clone(), address: p.address, public: peer_public, tunn: Mutex::new(tunn), endpoint: Mutex::new(None) });
+            states.push(PeerState { name: p.name.clone(), address: p.address, public: peer_public, tunn: Mutex::new(tunn), endpoint: Mutex::new(None), handshake: Mutex::new(None) });
         }
         Ok(Self { secret, public, peers: states })
     }
@@ -229,6 +231,9 @@ impl WgCore {
                 }
             }
         });
+        if authentic && let (Some(age), Ok(mut at)) = (tunn.time_since_last_handshake(), peer.handshake.lock()) {
+            *at = Instant::now().checked_sub(age);
+        }
         drop(tunn);
         // Roaming: the peer's latest address wins, but only for a packet made with its keys. The session index in a
         // data packet is guessable, so a forged one must not redirect the phone's replies.
@@ -253,6 +258,12 @@ impl WgCore {
     /// The peer that owns a tunnel address.
     pub fn peer_name(&self, address: std::net::IpAddr) -> Option<String> {
         self.peers.iter().find(|p| std::net::IpAddr::V4(p.address) == address).map(|p| p.name.clone())
+    }
+
+    /// A peer's last handshake (Some(None): none yet). None: this daemon doesn't serve it, under that name and key.
+    pub fn handshake(&self, peer: &PeerFile) -> Option<Option<Instant>> {
+        let served = self.peers.iter().find(|p| p.name == peer.name && b64(p.public.as_bytes()) == peer.public_key)?;
+        Some(served.handshake.lock().map_or(None, |at| *at))
     }
 
     /// Keepalives and handshake retries, for every peer.
@@ -309,6 +320,7 @@ impl Linger for ipstack::IpStackTcpStream {}
 /// Run WireGuard mode on `socket` until it fails.
 pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) -> Result<()> {
     let socket = Arc::new(socket);
+    let _ = shared.devices.wireguard.set(core.clone()); // one per daemon
     let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(1024);
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let mut config = IpStackConfig::default();
@@ -439,6 +451,7 @@ where
     S: AsyncRead + AsyncWrite + proxy::Linger + Unpin + Send + 'static,
 {
     let _open = shared.hold();
+    let visit = shared.devices.visit(&client);
     // Peek: a CONNECT (a Wi-Fi HTTP proxy still set on the phone) and/or a TLS ClientHello, read until either is
     // whole (a hello split across packets is still read for its name), within a size and time bound.
     let mut head = read_head(&mut phone, Vec::new()).await?;
@@ -454,7 +467,7 @@ where
         Some(sni) => (sni, host),
         None => (host.unwrap_or_else(|| dst.ip().to_string()), None),
     };
-    Tunnel { host, connect, port: dst.port(), started }.route(phone, head, Some(dst), shared, client).await
+    Tunnel { host, connect, port: dst.port(), started }.route(phone, head, Some(dst), shared, client, visit).await
 }
 
 /// The most read before deciding how to route a connection, and for how long.

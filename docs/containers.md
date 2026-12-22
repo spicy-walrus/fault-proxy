@@ -52,8 +52,7 @@ docker compose exec -T zesty fault-proxy session new ci --port 8901 --rules /dev
 docker compose exec -T zesty fault-proxy session end ci   # exits 1 if an expectation failed
 ```
 
-The image stops on SIGINT, which `docker stop` sends. A runner that sends SIGTERM instead waits out its grace period and
-then kills it: as a container's first process, fault-proxy ignores that signal.
+The proxy shuts down on SIGINT (sent by `docker stop`) or SIGTERM.
 
 ## Trust the CA
 
@@ -110,17 +109,6 @@ export HTTPS_PROXY=http://127.0.0.1:8901
 export SSL_CERT_FILE=/tmp/bundle.pem       # urllib and httpx
 export REQUESTS_CA_BUNDLE=/tmp/bundle.pem  # requests
 python app.py
-```
-
-**Python 3.13 and later** also check certificates strictly, and refuse fault-proxy's with `Missing Authority Key
-Identifier`. Turn that one check off in the test's client (`requests` takes no context, so use Python 3.12 with it):
-
-```python
-import ssl, urllib.request, httpx
-context = ssl.create_default_context()  # reads SSL_CERT_FILE
-context.verify_flags &= ~ssl.VERIFY_X509_STRICT
-urllib.request.urlopen(url, context=context)
-httpx.get(url, verify=context)
 ```
 
 ### Java

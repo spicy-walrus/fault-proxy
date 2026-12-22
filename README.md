@@ -9,6 +9,8 @@ Make the first HTTPS request fail and the retry succeed. `fault-proxy` lets you 
 
 [Download a release](https://github.com/spicy-walrus/zesty-fault-proxy/releases) for Apple silicon macOS or x86_64 Linux, or build from a checkout with Rust and CMake (on Linux, libclang too) using `cargo install --locked --path .`. For CI and services in containers, see [the Docker guide](docs/containers.md).
 
+This page describes 0.4.0, which is **not released yet**. For now, build it from a checkout; the latest release is 0.3.0.
+
 ## Try a retry
 
 In one terminal, start the proxy. Leave it running.
@@ -56,9 +58,11 @@ The cURL command shows the method and URL without the query, headers or body. Us
 ## Test your app
 
 Put your API hosts in `targets`, then add [rules](docs/spec/01-rules.md): return fixtures, reset connections,
-or slow a real response with `throttle: { down_kbps: 256 }`. See the [examples](examples/). `fault-proxy lint
+slow a real response with `throttle: { down_kbps: 256 }`, or send requests to a server you are developing with
+`forward: { to: "http://localhost:3000" }`. See the [examples](examples/). `fault-proxy lint
 app.yaml` checks a file; `fault-proxy rules explain app.yaml GET https://api.example.com/v2/bills` says which rule
-would handle a request and why the others don't.
+would handle a request and why the others don't. `fault-proxy rules explain --flow 42` asks the same about a request
+already seen, by the rules armed now. It sends nothing.
 
 **An Android emulator or a USB phone** (`app.yaml` with your API host in `targets` and a rule, say `id: bills-503`)
 
@@ -85,7 +89,7 @@ On the device, trust the CA: open `http://fault-proxy.test/` through the proxy a
 expectations make `session end` exit 1. Maestro: [example flow](adapters/maestro/example-flow.yaml). Agents: run
 `fault-proxy mcp` with the daemon running ([agent guide](skills/fault-proxy/SKILL.md)). An
 [upstream proxy](docs/spec/04-cli.md) is optional: chain to Proxyman or Charles for a traffic UI (with
-`--upstream-ca`, its CA is trusted for every forwarded TLS connection).
+`--upstream-ca`, its CA is trusted for every forwarded TLS connection). [Passive security checks with ZAP](docs/zap.md) work the same way.
 
 Not built, on purpose: a traffic-inspection UI, persistent raw recording, and packet loss (a proxy sees requests,
 not packets: use `limits.probability` for a share of failed requests).

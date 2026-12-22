@@ -1,7 +1,10 @@
 use fault_proxy::{
-    control::{CreateSession, FlowEvent, HealthReply, FlowsReply, Problem, SessionCreated, SessionEnded},
+    control::{CreateSession, FlowEvent, FlowExplained, HealthReply, FlowsReply, MarkReply, Problem, RulesReply, SessionCreated, SessionEnded, SessionReply, SessionsReply},
     runs::{DeletedRun, RunsReply, SavedRun},
+    devices::DevicesReply,
+    doctor::DoctorReply,
     rules::Rule,
+    simulator::{SimulatorReply, Undone},
 };
 use schemars::{JsonSchema, generate::SchemaSettings};
 
@@ -35,11 +38,17 @@ fn main() {
             "createSession": schemars::schema_for!(CreateSession),
             "replies": {
                 "FlowsReply": output::<FlowsReply>(),
+                "SessionsReply": output::<SessionsReply>(), "SessionReply": output::<SessionReply>(),
+                "RulesReply": output::<RulesReply>(), "MarkReply": output::<MarkReply>(),
                 "Problem": output::<Problem>(),
                 "HealthReply": output::<HealthReply>(),
-                "FlowEvent": output::<FlowEvent>(),
+                "FlowEvent": output::<FlowEvent>(), "FlowExplained": output::<FlowExplained>(),
                 "SessionCreated": output::<SessionCreated>(), "SessionEnded": output::<SessionEnded>(),
                 "DeletedRun": output::<DeletedRun>(), "RunsReply": output::<RunsReply>(), "SavedRun": output::<SavedRun>(),
+                "DevicesReply": output::<DevicesReply>(),
+                "DoctorReply": output::<DoctorReply>(),
+                "SimulatorReply": output::<SimulatorReply>(),
+                "SimulatorDetached": output::<Undone>(),
             },
         })
     );

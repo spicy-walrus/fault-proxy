@@ -6,7 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -15,19 +15,20 @@ use anyhow::{Context as _, Result, anyhow};
 use bytes::Bytes;
 use futures_util::stream;
 use rama::{Layer, Service};
-use rama::error::{BoxError, extra::OpaqueError};
+use rama::error::{BoxError, CauseExt, extra::OpaqueError};
 use rama::extensions::{Egress, Extension, Extensions, ExtensionsRef};
 use rama::graceful::WeakScope;
 use rama::http::body::util::BodyExt as _;
 use rama::http::client::{EasyHttpWebClient, HttpConnectorLayer, HttpPooledConnectorConfig};
 use rama::http::layer::remove_header::{RemoveRequestHeaderLayer, RemoveResponseHeaderLayer};
 use rama::http::server::HttpServer;
-use rama::http::{Body, HeaderName, HeaderValue, Request, Response, StatusCode, Version, header};
-use rama::layer::MapInputLayer;
+use rama::http::{Body, HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Version, header};
+use rama::layer::{HijackLayer, MapInputLayer};
+use rama::matcher::match_fn;
 use rama::service::service_fn;
 use rama::net::client::pool::{PoolPartition, ReuseKey};
 use rama::net::client::{ConnectRequest, ProxyRoute};
-use rama::net::stream::layer::{BytesRWTrackerHandle, OutgoingBytesTrackerLayer};
+use rama::net::stream::layer::{BytesRWTracker, BytesRWTrackerHandle, OutgoingBytesTrackerLayer};
 use rama::tls::client::{ServerVerifyMode, TlsClientConfig, TlsPoolId};
 use rama::tls::rustls::dep::rustls::pki_types::CertificateDer;
 use rama::tls::rustls::server::{RustlsServerConfigExt, TlsAcceptorLayer};
@@ -38,10 +39,11 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::body::{Read, REWRITE_READ_LIMIT, pace, read_up_to, tee};
 use crate::ca::Ca;
+use crate::devices::{Hello, Visit};
 use crate::engine::{self, Decision};
 use crate::flows::NewFlow;
 use crate::sessions::{Client, HEADER, Sessions};
-use crate::rules::{Action, Answer, Fail, FailKind, Forward, OnError, Rewrite};
+use crate::rules::{Action, Answer, Destination, Fail, FailKind, Forward, OnError, Rewrite, destination, secret_header};
 
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 8 * 1024 * 1024;
@@ -65,6 +67,8 @@ pub struct ProxyConfig {
     pub home: PathBuf,
     /// Who started the daemon (`--started-by`), as `/v1/health` reports it.
     pub started_by: String,
+    /// fault-proxy's own folder, where changes to this Mac are journaled.
+    pub config_dir: PathBuf,
 }
 
 impl Default for ProxyConfig {
@@ -78,6 +82,7 @@ impl Default for ProxyConfig {
             upstream_ca: None,
             home: std::env::var_os("HOME").unwrap_or_default().into(),
             started_by: "cli".into(),
+            config_dir: PathBuf::from("."),
         }
     }
 }
@@ -95,11 +100,15 @@ pub struct Shared {
     upstream: Mutex<Option<Upstream>>,
     /// Told whenever a session may have a new target, for the tunnels that are open (`until_targeted`).
     retargeted: tokio::sync::watch::Sender<()>,
+    /// The iOS Simulator's route.
+    pub simulator: crate::simulator::Route,
+    /// What each device's traffic has shown.
+    pub devices: crate::devices::Seen,
 }
 
 impl Shared {
     pub fn new(sessions: Sessions, ca: Arc<Ca>, config: ProxyConfig, scope: WeakScope) -> Self {
-        Self { sessions: Mutex::new(sessions), ca, config, scope, open: Arc::default(), upstream: Mutex::default(), retargeted: Default::default() }
+        Self { sessions: Mutex::new(sessions), ca, config, scope, open: Arc::default(), upstream: Mutex::default(), retargeted: Default::default(), simulator: Default::default(), devices: Default::default() }
     }
 
     /// Record a flow in the session instance it arrived under (None if that instance has gone).
@@ -107,8 +116,7 @@ impl Shared {
         self.sessions.lock().ok().and_then(|mut s| s.record(instance, flow, started))
     }
 
-    /// Whether session `instance` ended (or was replaced) since a request was decided under it: a write held back by
-    /// a rule's delay must not reach the backend after its policy is gone. Counted as orphaned when it has.
+    /// A write held during a rule delay or connection setup is orphaned if its original session ended.
     pub fn ended_since(&self, instance: u64) -> bool {
         // A poisoned lock can't prove the session is still there: fail closed (the write is not sent).
         self.sessions.lock().map_or(true, |mut s| {
@@ -174,6 +182,7 @@ pub fn parse_connect(head: &[u8]) -> Option<(String, u16, usize)> {
 
 async fn handle_connection(mut sock: TcpStream, client: Client, shared: Arc<Shared>) -> Result<()> {
     let _open = shared.hold();
+    let visit = shared.devices.visit(&client);
     let started = Instant::now();
     let mut head = Vec::with_capacity(1024);
     let mut buf = [0u8; 2048];
@@ -197,7 +206,7 @@ async fn handle_connection(mut sock: TcpStream, client: Client, shared: Arc<Shar
     };
     let leftover = head[used..].to_vec();
     sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
-    Tunnel { host, connect: None, port, started }.route(sock, leftover, None, shared, client).await
+    Tunnel { host, connect: None, port, started }.route(sock, leftover, None, shared, client, visit).await
 }
 
 /// Addresses a tunnel may reach: public unicast only (no loopback, private, link-local, CGNAT or multicast).
@@ -240,7 +249,7 @@ impl Tunnel {
         }
     }
 
-    pub async fn route<S>(self, mut io: S, mut head: Vec<u8>, dst: Option<SocketAddr>, shared: Arc<Shared>, client: Client) -> Result<()>
+    pub async fn route<S>(self, mut io: S, mut head: Vec<u8>, dst: Option<SocketAddr>, shared: Arc<Shared>, client: Client, visit: Visit) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Linger + Unpin + Send + 'static,
     {
@@ -285,7 +294,7 @@ impl Tunnel {
         };
         // An ended session can leave a relay without a flow id. Never replay its bytes.
         let Some(id) = relayed else {
-            return intercept(PrefixedIo::new(io, head), target, self.port, shared, client).await;
+            return intercept(PrefixedIo::new(io, head), target, self.port, shared, client, visit).await;
         };
         if let Some(id) = id && let Ok(mut sessions) = shared.sessions.lock() {
             sessions.finish(session, id, self.started, "tunnelled", "tunnelled-closed");
@@ -294,19 +303,39 @@ impl Tunnel {
     }
 }
 
-pub async fn intercept<S>(io: PrefixedIo<S>, host: String, port: u16, shared: Arc<Shared>, client: Client) -> Result<()>
+/// Counts what the client sends once the TLS handshake is over.
+struct Shaken<S> {
+    http: S,
+    sent: Arc<OnceLock<BytesRWTrackerHandle>>,
+}
+
+impl<S: Service<BytesRWTracker<IO>>, IO: ExtensionsRef + Send + 'static> Service<IO> for Shaken<S> {
+    type Output = S::Output;
+    type Error = S::Error;
+
+    fn serve(&self, io: IO) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
+        let io = BytesRWTracker::new(io);
+        let _ = self.sent.set(io.handle());
+        self.http.serve(io)
+    }
+}
+
+pub async fn intercept<S>(io: PrefixedIo<S>, host: String, port: u16, shared: Arc<Shared>, client: Client, visit: Visit) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Linger + Unpin + Send + 'static,
 {
     let abort = io.abort.clone();
-    let resolver = shared.ca.clone();
+    let visit = Arc::new(visit);
+    let (hello, sent) = (Arc::new(AtomicBool::new(false)), Arc::new(OnceLock::new()));
+    let resolver = Arc::new(Hello { ca: shared.ca.clone(), came: hello.clone() });
     let tls = TlsServerConfig::new().with_alpn_http_auto().with_modify_rustls_config(move |mut config| {
         config.cert_resolver = resolver.clone();
         Ok(config)
     });
     let handler = {
-        let shared = shared.clone();
+        let (shared, visit, host) = (shared.clone(), visit.clone(), host.clone());
         service_fn(move |req: Request| {
+            visit.decrypted(&host);
             let (host, shared, abort, client) = (host.clone(), shared.clone(), abort.clone(), client.clone());
             async move {
                 match handle(req, host, port, shared, client).await {
@@ -326,8 +355,14 @@ where
     };
     let http = HttpServer::auto(shared.scope.clone())
         .service((RemoveRequestHeaderLayer::hop_by_hop(), RemoveResponseHeaderLayer::hop_by_hop()).into_layer(handler));
-    TlsAcceptorLayer::new(tls).into_layer(http).serve(io).await.map_err(|e| anyhow!("{e}"))?;
-    Ok(())
+    let http = Shaken { http, sent: sent.clone() };
+    let served = TlsAcceptorLayer::new(tls).into_layer(http).serve(io).await;
+    // A client can also refuse the certificate once the handshake is over (OkHttp's pins, newer curl): it leaves unheard.
+    // No error, so no line in the log: a browser's spare connections end like this too.
+    if hello.load(Ordering::Relaxed) && sent.get().is_none_or(|sent| sent.read() == 0) {
+        visit.handshake_failed(&host, served.as_ref().err().map(|e| &**e as _));
+    }
+    served.map_err(|e| anyhow!("{e}"))
 }
 
 fn json_response(status: StatusCode, body: &str) -> Response {
@@ -357,7 +392,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     let bytes = Body::with_limit(body, MAX_BODY).collect().await.map_err(|e| anyhow!("read request body: {e}"))?.to_bytes();
     let json: Option<Value> = serde_json::from_slice(&bytes).ok();
     let write = engine::is_write(&method);
-    // Refused when a delayed write's session ended before it went out (recorded nowhere: the session is gone).
+    // A refused write has no flow to record once its session is gone.
     let ended_reply = || json_response(StatusCode::FORBIDDEN, r#"{"error":"blocked-by-fault-proxy","reason":"the session ended before this write was sent"}"#);
 
     let (decision, no_cache) = {
@@ -378,10 +413,22 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     if no_cache {
         crate::nocache::request(&method, &mut parts.headers);
     }
+    // A HEAD has no body to work on. A range is part of the file as it was first sent: the app would join two different ones.
+    let head = method == "HEAD";
+    let plain = !head && !parts.headers.contains_key(header::RANGE) && matches!(&decision, Decision::Rule { action, .. } if works_on_text(action));
+    if plain {
+        parts.headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+    }
     let arm = match &decision {
-        Decision::Rule { arm, .. } => Some(*arm),
+        Decision::Rule { arm, .. } | Decision::NotAllowedThere { arm, .. } => Some(*arm),
         _ => None,
     };
+    // The server a rule sends this request to instead of the real one.
+    let to = match &decision {
+        Decision::Rule { action: Action::Forward(Forward { to: Some(to), .. }), .. } => Some(destination(to).map_err(anyhow::Error::msg)?),
+        _ => None,
+    };
+    let real = format!("https://{host}{}", if port == 443 { String::new() } else { format!(":{port}") });
     let flow = |status: Option<u16>, outcome: &str, rule: Option<&str>| NewFlow {
         arm,
         host: host.clone(),
@@ -391,19 +438,27 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         status,
         outcome: outcome.into(),
         rule: rule.map(str::to_string),
+        to: to.as_ref().map(ToString::to_string),
+        delayed: false,
+        write_refused: false,
+        reason: None,
     };
-    // The backend couldn't be reached: a 502 and an `upstream-error` flow, whether or not a rule matched.
     let upstream_error = |e: BoxError, rule: Option<&str>| -> Result<Response, BoxError> {
+        if write && e.has_cause::<EndedWrite>() {
+            return Ok(ended_reply());
+        }
         shared.record(session, flow(Some(502), "upstream-error", rule), started);
-        eprintln!("upstream {method} {host}: {e}"); // never the path: it can carry account ids
+        eprintln!("upstream {method} {host}{}: {e}", to.as_ref().map(|to| format!(" (sent to {to})")).unwrap_or_default()); // never the path: it can carry account ids
         Ok(json_response(StatusCode::BAD_GATEWAY, UPSTREAM_ERROR))
     };
     let reusable = (!upgrade && matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS")).then_some(session);
     let forward = async |reuse: Option<u64>| -> Result<Response, BoxError> {
         let client = upstream_client(&shared)?;
-        let authority = if port == 443 { host.clone() } else { format!("{host}:{port}") };
         let mut head = parts.clone();
-        head.uri = format!("https://{authority}{target}").parse().map_err(|e| anyhow!("upstream uri: {e}"))?;
+        head.uri = format!("{}{target}", to.as_ref().map_or(real.clone(), ToString::to_string)).parse().map_err(|e| anyhow!("upstream uri: {e}"))?;
+        if let Some(to) = &to {
+            address_to(to, shared.config.upstream_proxy.as_deref(), &mut head)?;
+        }
         // Downstream ConnectionClose is hop-local. Upgrades need the protocol metadata.
         if !upgrade { head.extensions = Extensions::default(); }
         if let Some(proxy) = &shared.config.upstream_proxy {
@@ -416,13 +471,16 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             Request::from_parts(next, Body::from(bytes.clone()))
         };
         let req = request(reuse);
+        if write {
+            req.extensions().insert(WriteSession(session));
+        }
         let probe = reuse.filter(|_| bytes.is_empty()).map(|_| req.extensions().insert_arc(Arc::<Attempt>::default()));
         let result = client.serve(req).await;
-        if probe.is_some_and(|p| p.retry(&result)) {
-            client.serve(request(None)).await
-        } else {
-            result
-        }.map_err(|e| anyhow!("{e}").into())
+        let mut resp = if probe.is_some_and(|p| p.retry(&result)) { client.serve(request(None)).await } else { result }.map_err(OpaqueError::into_box_error)?;
+        // "I also speak HTTP/3": the app would remember that for a day or more, and HTTP/3 goes past an HTTP proxy. (The
+        // HTTP/2 frame that says the same never gets here: Rama's client drops it unless an observer asks for it.)
+        resp.headers_mut().remove(header::ALT_SVC);
+        Ok(resp)
     };
 
     let result: Result<Response, BoxError> = async {
@@ -440,14 +498,19 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             let reason = format!("session {name:?} doesn't allow this write: {fix}. No entry covers a path with a . or .. segment or encoded several times, or a Host header that names another host.");
             Ok(json_response(StatusCode::FORBIDDEN, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": reason}).to_string()))
         }
+        Decision::NotAllowedThere { rule_id, host: there, .. } => {
+            shared.record(session, NewFlow { write_refused: true, ..flow(Some(403), "blocked", Some(&rule_id)) }, started);
+            let reason = format!("rule {rule_id} sends this to {there}, and no allow_writes entry names that host for this write. Add one with host: {there}, this method and this path to the document the session is created with. It was not sent anywhere.");
+            Ok(json_response(StatusCode::FORBIDDEN, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": reason}).to_string()))
+        }
         Decision::Forward | Decision::Rule { action: Action::Pass(_), .. } => {
             let rule = if let Decision::Rule { rule_id, .. } = &decision { Some(rule_id.clone()) } else { None };
             let resp = forward(reusable).await;
             match resp {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
-                    let capture = shared.sessions.lock().ok().and_then(|mut s| s.by_instance_mut(session).and_then(|s| s.capture.clone()));
-                    if capture.is_none() || !crate::capture::worth_buffering(resp.headers()) {
+                    let capture = shared.sessions.lock().is_ok_and(|mut s| s.by_instance_mut(session).is_some_and(|s| s.capture));
+                    if !capture || !crate::capture::worth_buffering(resp.headers()) {
                         shared.record(session, flow(Some(status), "forwarded", rule.as_deref()), started);
                         return Ok(resp);
                     }
@@ -460,7 +523,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                     let (shared, host, method, path) = (shared.clone(), host.clone(), method.clone(), path.clone());
                     let store = move |bytes: Bytes| {
                         // Keys read under the lock, redaction done outside it (every proxied request needs that lock).
-                        let keys = shared.sessions.lock().ok().and_then(|mut s| s.by_instance_mut(session)?.capture.as_ref().map(|c| c.redact.clone()));
+                        let keys = shared.sessions.lock().ok().and_then(|mut s| Some(s.by_instance_mut(session)?.redact.clone()));
                         let Some(keys) = keys else { return };
                         let Some(first) = crate::capture::redact_json(&bytes, &keys) else { return };
                         if let Ok(mut s) = shared.sessions.lock()
@@ -468,8 +531,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                             && s.flows.get(id).is_some()
                         {
                             // Keys added while this ran (a scenario armed): redact again with them, rarely, under the lock.
-                            let current = s.capture.as_ref().map(|c| c.redact.clone()).unwrap_or_default();
-                            let (json, redacted) = if current == keys { Some(first) } else { crate::capture::redact_json(&bytes, &current) }.unwrap_or_default();
+                            let (json, redacted) = if s.redact == keys { Some(first) } else { crate::capture::redact_json(&bytes, &s.redact) }.unwrap_or_default();
                             s.captures.push(crate::capture::Captured { flow: id, host, method, path, status, body: json, redacted });
                         }
                     };
@@ -535,13 +597,20 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 if write && shared.ended_since(session) {
                     return Ok(ended_reply());
                 }
-                let resp = match forward(reusable.filter(|_| fw == Forward::default())).await {
+                let mut resp = match forward(reusable.filter(|_| fw == Forward::default())).await {
                     Ok(r) => r,
                     Err(e) => return upstream_error(e, Some(&rule_id)),
                 };
                 tokio::time::sleep(Duration::from_millis(fw.response_delay_ms)).await;
-                let (resp, outcome) = rewrite_response(resp, &fw).await?;
-                shared.record(session, flow(Some(resp.status().as_u16()), outcome, Some(&rule_id)), started);
+                if let Some(to) = &to {
+                    name_real_host(resp.headers_mut(), to, &real);
+                }
+                let refused = plain && resp.status() == StatusCode::NOT_ACCEPTABLE;
+                let (resp, outcome, reason) = rewrite_response(resp, &fw, head).await?;
+                let reason = reason.or_else(|| refused.then(|| REFUSED_PLAIN.into()));
+                let outcome = if to.is_some() && outcome == "forwarded" { "rerouted" } else { outcome };
+                let delayed = fw.delay_ms > 0 || fw.response_delay_ms > 0;
+                shared.record(session, NewFlow { delayed, reason, ..flow(Some(resp.status().as_u16()), outcome, Some(&rule_id)) }, started);
                 Ok(resp)
             }
             Action::Fail(f) => {
@@ -555,9 +624,16 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 } else {
                     None
                 };
-                let result = fail(&f, real).await;
+                let refused = plain && real.as_ref().is_some_and(|r| r.status() == StatusCode::NOT_ACCEPTABLE);
+                let (result, uncut) = match fail(&f, real, head).await {
+                    Ok((resp, uncut)) => (Ok(resp), uncut),
+                    Err(e) => (Err(e), None),
+                };
                 let status = result.as_ref().ok().map(|r| r.status().as_u16());
-                shared.record(session, flow(status, &outcome, Some(&rule_id)), started);
+                // Nothing was cut: the app has the real reply, and no fault was served.
+                let outcome = if uncut.is_some() { "forwarded" } else { &outcome };
+                let reason = uncut.or_else(|| refused.then(|| REFUSED_PLAIN.into()));
+                shared.record(session, NewFlow { reason, ..flow(status, outcome, Some(&rule_id)) }, started);
                 result
             }
             Action::Pass(_) => unreachable!("handled above"),
@@ -609,6 +685,14 @@ pub fn respond(answer: &Answer, rules_dir: &Path) -> Result<Response, BoxError> 
     Ok(resp)
 }
 
+#[derive(Debug)]
+struct WriteSession(u64);
+impl Extension for WriteSession {}
+
+#[derive(Debug, thiserror::Error)]
+#[error("write session ended")]
+struct EndedWrite;
+
 // The dial layer runs only on a pool miss. Snapshot plaintext reads just before dispatch.
 #[derive(Debug, Default)]
 struct Attempt(OnceLock<Option<(BytesRWTrackerHandle, usize)>>);
@@ -637,7 +721,10 @@ fn set_reuse(ext: &Extensions, version: Version, reuse: Option<u64>) {
     if let Some(instance) = reuse {
         ext.insert(PoolPartition::new(ReuseKey::new((instance, version))));
     } else {
+        // The first covers TLS only; plain http to an upstream proxy needs a partition of its own.
+        static ONCE: AtomicU64 = AtomicU64::new(0);
         ext.insert(TlsPoolId::non_reusable());
+        ext.insert(PoolPartition::new(ReuseKey::new(("once", ONCE.fetch_add(1, Ordering::Relaxed)))));
     }
 }
 
@@ -652,6 +739,15 @@ fn upstream_client(shared: &Arc<Shared>) -> Result<Upstream, BoxError> {
         (Some(ca), true) => TlsClientConfig::default_http().try_with_extra_server_trust_anchors([CertificateDer::from(ca.clone())])?,
         (None, true) => TlsClientConfig::default_http(),
     };
+    // Check after DNS, dial and TLS. An error bypasses response rewrites, faults and flow recording.
+    let owner = Arc::downgrade(shared);
+    let guard = HijackLayer::new(
+        match_fn(move |req: &Request| {
+            req.extensions().get_ref::<WriteSession>()
+                .is_some_and(|session| owner.upgrade().is_none_or(|shared| shared.ended_since(session.0)))
+        }),
+        service_fn(|_: Request| async { Err::<Response, _>(EndedWrite) }),
+    );
     let client = EasyHttpWebClient::connector_builder(shared.scope.clone())
         .with_default_tcp_connector()
         .with_default_dns_connector()
@@ -673,7 +769,7 @@ fn upstream_client(shared: &Arc<Shared>) -> Result<Upstream, BoxError> {
             ..Default::default()
         })
         .build_client()
-        .with_jit_layer(MapInputLayer::new(|req: Request| {
+        .with_jit_layer((guard, MapInputLayer::new(|req: Request| {
             if let Some(p) = req.extensions().get_ref::<Attempt>()
                 && let Some(conn) = req.extensions().get_ref::<Egress<Extensions>>()
                 && let Some(io) = conn.0.get_ref::<BytesRWTrackerHandle>()
@@ -681,7 +777,7 @@ fn upstream_client(shared: &Arc<Shared>) -> Result<Upstream, BoxError> {
                 p.0.get_or_init(|| Some((io.clone(), io.read())));
             }
             req
-        }))
+        })))
         .boxed();
     *slot = Some(client.clone());
     // Rama reaps on checkout. Retire even a completely quiet pool without interrupting active bodies.
@@ -695,11 +791,56 @@ fn upstream_client(shared: &Arc<Shared>) -> Result<Upstream, BoxError> {
     Ok(client)
 }
 
-/// A `forward` rule's rewrite, applied to the real response.
-async fn rewrite_response(resp: Response, fw: &Forward) -> Result<(Response, &'static str), BoxError> {
-    let Some(rw) = &fw.rewrite else { return Ok((resp, "forwarded")) };
+/// Addresses a request to the server a rule names instead of the real one.
+fn address_to(to: &Destination, upstream_proxy: Option<&str>, head: &mut rama::http::request::Parts) -> Result<(), BoxError> {
+    head.headers.insert(header::HOST, HeaderValue::from_str(&to.authority())?);
+    // Through an upstream proxy on another machine, `localhost` is that machine.
+    let proxy_here = upstream_proxy.is_none_or(|p| destination(&format!("https://{p}")).is_ok_and(|p| p.is_loopback()));
+    if !(to.is_loopback() && proxy_here) {
+        // The user signed in to the real host, not to this one.
+        let secret: Vec<HeaderName> = head.headers.keys().filter(|k| secret_header(k.as_str())).cloned().collect();
+        for name in secret {
+            head.headers.remove(name);
+        }
+    }
+    Ok(())
+}
+
+/// A redirect to the server that answered names the real host again: the app can't reach the other one (on a phone,
+/// `localhost` is the phone), and the next request comes back through the rules.
+fn name_real_host(headers: &mut HeaderMap, to: &Destination, real: &str) {
+    let Some(location) = headers.get(header::LOCATION).and_then(|v| v.to_str().ok()) else { return };
+    let Some((scheme, rest)) = location.split_once("//") else { return };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let scheme = if scheme.is_empty() { if to.https { "https:" } else { "http:" } } else { scheme };
+    if destination(&format!("{}//{}", scheme.to_ascii_lowercase(), &rest[..end])).as_ref() == Ok(to)
+        && let Ok(location) = HeaderValue::from_str(&format!("{real}{}", &rest[end..]))
+    {
+        headers.insert(header::LOCATION, location);
+    }
+}
+
+/// Whether an action needs the real body as text: to change it, or to cut it at a byte the tester counted. The backend
+/// is then asked not to compress. Throttling is about the network, so it counts what is really sent.
+fn works_on_text(action: &Action) -> bool {
+    match action {
+        Action::Forward(fw) => fw.rewrite.as_ref().is_some_and(Rewrite::changes_body),
+        Action::Fail(f) => f.kind == FailKind::Truncate,
+        _ => false,
+    }
+}
+
+const REFUSED_PLAIN: &str = "the backend answered 406, perhaps because the rule had it asked for an uncompressed reply";
+
+/// The encodings a reason may name. Any other text in that header is the backend's own, and stays out of the evidence.
+const ENCODINGS: [&str; 6] = ["gzip", "x-gzip", "deflate", "br", "zstd", "compress"];
+
+/// A `forward` rule's rewrite, applied to the real response (`head`: to a HEAD): the outcome, and why the body was not
+/// rewritten.
+async fn rewrite_response(resp: Response, fw: &Forward, head: bool) -> Result<(Response, &'static str, Option<String>), BoxError> {
+    let Some(rw) = &fw.rewrite else { return Ok((resp, "forwarded", None)) };
     if !rw.only_status.contains(&resp.status().as_u16()) {
-        return Ok((resp, "forwarded"));
+        return Ok((resp, "forwarded", None));
     }
     let (mut parts, body) = resp.into_parts();
     let apply_head = |parts: &mut rama::http::response::Parts| -> Result<(), BoxError> {
@@ -716,32 +857,42 @@ async fn rewrite_response(resp: Response, fw: &Forward) -> Result<(Response, &'s
         Ok(())
     };
     // Status and headers only: the body streams through untouched, however big or long-lived.
-    if rw.merge.is_none() && rw.set.is_empty() {
+    if !rw.changes_body() || head {
+        let changed = !rw.changes_body() || rw.status.is_some() || !rw.headers.is_empty();
         apply_head(&mut parts)?;
-        return Ok((Response::from_parts(parts, body), "rewritten"));
+        return Ok((Response::from_parts(parts, body), if changed { "rewritten" } else { "forwarded" }, None));
     }
     // A body rewrite needs the whole body: at most MAX_BODY of it, within REWRITE_READ_LIMIT. Too big (declared or
     // read), too slow, or an error: a rewrite that can't be done, handled like any other (`on_error`), with the body
     // passed on unchanged: what was read first, then the rest, then its trailers.
     let declared = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
     let read = if declared.is_some_and(|n| n > MAX_BODY) { Read { data: Bytes::new(), trailers: None, rest: Some(body), whole: false } } else { read_up_to(body, MAX_BODY, REWRITE_READ_LIMIT).await };
-    let rewritten = if read.whole { rewrite_body(&read.data, rw).ok() } else { None };
+    let rewritten = if read.whole { rewrite_body(&read.data, rw) } else { Err(anyhow!("the reply is over 8 MB, broke off, or took over 30 seconds")) };
     match rewritten {
-        Some(new_body) => {
+        Ok(new_body) => {
             apply_head(&mut parts)?;
             parts.headers.remove(header::CONTENT_LENGTH);
             // Trailers describe the original body (a checksum, say): not sent with a rewritten one.
-            Ok((Response::from_parts(parts, Body::from(new_body)), "rewritten"))
+            Ok((Response::from_parts(parts, Body::from(new_body)), "rewritten", None))
         }
-        None if fw.on_error == OnError::Fail => Ok((json_response(StatusCode::BAD_GATEWAY, r#"{"error":"rewrite-failed","by":"fault-proxy"}"#), "rewrite-failed")),
-        None => Ok((Response::from_parts(parts, read.into_body()), "rewrite-skipped")),
+        Err(e) => {
+            let coding = parts.headers.get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).filter(|c| read.whole && !c.eq_ignore_ascii_case("identity"));
+            let why = Some(coding.map_or_else(|| e.to_string(), |c| {
+                let name = ENCODINGS.iter().find(|known| known.eq_ignore_ascii_case(c)).unwrap_or(&"another encoding");
+                format!("the backend compressed its reply ({name}), so its body can't be changed")
+            }));
+            if fw.on_error == OnError::Fail {
+                return Ok((json_response(StatusCode::BAD_GATEWAY, r#"{"error":"rewrite-failed","by":"fault-proxy"}"#), "rewrite-failed", why));
+            }
+            Ok((Response::from_parts(parts, read.into_body()), "rewrite-skipped", why))
+        }
     }
 }
 
 
 /// Apply a JSON merge patch (RFC 7386) and JSON Pointer sets to a JSON body.
 pub fn rewrite_body(body: &[u8], rw: &Rewrite) -> Result<Vec<u8>> {
-    if rw.merge.is_none() && rw.set.is_empty() {
+    if !rw.changes_body() {
         return Ok(body.to_vec());
     }
     let mut doc: Value = serde_json::from_slice(body).context("upstream body is not JSON")?;
@@ -774,8 +925,21 @@ fn merge_patch(target: &mut Value, patch: &Value) {
     }
 }
 
-/// `real` is the backend's response, for the faults that spoil one (truncate, slow_body).
-async fn fail(f: &Fail, real: Option<Response>) -> Result<Response, BoxError> {
+/// `data`, and a receiver that ends once nobody holds it any more: the server has written it out, or given up on it.
+fn until_gone(data: Vec<u8>) -> (Bytes, tokio::sync::oneshot::Receiver<()>) {
+    struct Held(Vec<u8>, #[expect(dead_code, reason = "dropped with the data")] tokio::sync::oneshot::Sender<()>);
+    impl AsRef<[u8]> for Held {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+    let (held, gone) = tokio::sync::oneshot::channel();
+    (Bytes::from_owner(Held(data, held)), gone)
+}
+
+/// The response a fault gives, if any, and why it is the real one after all. `real` is the backend's response, for the faults that
+/// spoil one (truncate, slow_body).
+async fn fail(f: &Fail, real: Option<Response>, head: bool) -> Result<(Response, Option<String>), BoxError> {
     match f.kind {
         // No response at all: the server drops the connection.
         // Explicit mode can't send a TLS alert, an HTTP/2 stream reset or a DNS failure yet: those drop the connection.
@@ -788,16 +952,19 @@ async fn fail(f: &Fail, real: Option<Response>) -> Result<Response, BoxError> {
         FailKind::Malformed => {
             let mut resp = Response::new(Body::from(f.body_text.clone().unwrap_or_else(|| r#"{"data": [1, 2, "#.into())));
             resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            Ok(resp)
+            Ok((resp, None))
         }
         FailKind::SlowBody => {
             // A drip, streamed: 100 ms before the first slice, then the rate (even below 10 bytes a second).
             let resp = real.ok_or_else(|| anyhow!("slow_body needs the real response"))?;
             let (parts, body) = resp.into_parts();
-            Ok(Response::from_parts(parts, pace(body, f.bytes_per_sec.unwrap_or(1), Duration::from_millis(100), None, |_| {})))
+            Ok((Response::from_parts(parts, pace(body, f.bytes_per_sec.unwrap_or(1), Duration::from_millis(100), None, |_| {})), None))
         }
         FailKind::Truncate => {
             let resp = real.ok_or_else(|| anyhow!("truncate needs the real response"))?;
+            if head {
+                return Ok((resp, Some("a HEAD reply has no body to cut".into())));
+            }
             let (mut parts, body) = resp.into_parts();
             // Read only past the cut, so a large download or an endless stream is cut too, not waited for.
             let after = (f.after_bytes.unwrap_or(0) as usize).min(MAX_BODY);
@@ -818,13 +985,24 @@ async fn fail(f: &Fail, real: Option<Response>) -> Result<Response, BoxError> {
                     }
                 }
             }
+            if ended {
+                let why = format!("the reply ended after {} bytes, before the cut at {after}", read.len());
+                return Ok((Response::from_parts(parts, Body::from(read)), Some(why)));
+            }
             // Promise more than is sent, send `after_bytes`, then error the stream: the client sees a cut-off body.
-            // The promise: the whole body when it ended, else the upstream's length, else one byte past the cut.
+            // The promise: the upstream's length, else one byte past the cut.
             let declared = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
-            let promised = if ended { read.len() } else { declared.filter(|n| *n > after).unwrap_or(after + 1) };
-            parts.headers.insert(header::CONTENT_LENGTH, HeaderValue::from(promised));
-            let cut = Bytes::from(read).slice(..after.min(promised));
-            Ok(Response::from_parts(parts, Body::from_stream(stream::iter([Ok::<Bytes, BoxError>(cut), Err(anyhow!("fault: truncate").into())]))))
+            let promised = declared.filter(|n| *n > after).unwrap_or(after + 1).to_string();
+            // An error resets an HTTP/2 stream, and that throws away what is still queued on it, headers included. So it waits
+            // until the last thing sent has left the queue.
+            let (last, gone) = until_gone(if after == 0 { promised.clone().into() } else { read });
+            let (length, cut) = if after == 0 { (last, None) } else { (promised.into(), Some(Ok::<Bytes, BoxError>(last))) };
+            parts.headers.insert(header::CONTENT_LENGTH, HeaderValue::from_maybe_shared(length)?);
+            let error = stream::once(async move {
+                gone.await.ok();
+                Err(anyhow!("fault: truncate").into())
+            });
+            Ok((Response::from_parts(parts, Body::from_stream(futures_util::StreamExt::chain(stream::iter(cut), error))), None))
         }
     }
 }

@@ -32,6 +32,12 @@ The daemon must be running (`fault-proxy serve`); the client reads its secret fr
 `FAULT_PROXY_SECRET`. With `FAULT_PROXY_SESSION` set (a lane a runner created), the fixture uses that session and
 leaves verifying it to whoever ends the lane.
 
+### Dry run
+
+`(await session.explain(flow.id)).result` says what the rules armed now would do with a flow from `session.flows()`. Nothing is
+sent or counted. It starts with "can't tell" when it depends on something that is
+[not kept](../../docs/spec/02-control-api.md#dry-run-of-a-flow).
+
 ### Saved runs
 
 Use `const session = await fp.createSession("demo", { port: 0, saveRun: true, label: "Retry build 42" })` and keep
@@ -42,7 +48,7 @@ save still returns the end summary. Labels, rule IDs, check names and patterns a
 
 ### Types
 
-`Rule`, `Match`, `Flow`, `FlowsReply`, `FlowEvent`, `HealthReply` and `Problem` are generated from the daemon's Rust types. `Rule`, `Match`
+`Rule`, `Match`, `Flow`, `FlowsReply`, `FlowEvent`, `FlowExplained`, `SessionsReply`, `SessionReply`, `RulesReply`, `MarkReply`, `HealthReply` and `Problem` are generated from the daemon's Rust types. `Rule`, `Match`
 and what `flows()` returns used to be loose records, so existing code may need a change:
 
 - Build a rule in a variable with `satisfies Rule`; otherwise TypeScript widens `kind: "reset"` to `string`.

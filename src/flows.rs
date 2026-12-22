@@ -15,7 +15,7 @@ pub struct Flow {
     #[serde(skip)]
     pub arm: Option<u64>,
     pub id: u64,
-    /// Milliseconds since the proxy started.
+    /// When the request started, in milliseconds since the session did (its `started_ms`).
     pub at_ms: u64,
     pub host: String,
     /// The port, when it isn't 443.
@@ -24,11 +24,17 @@ pub struct Flow {
     pub method: Option<String>,
     pub path: Option<String>,
     pub status: Option<u16>,
-    /// `served`, `forwarded`, `rewritten`, `rewrite-skipped`, `failed:<kind>`, `blocked`, `tunnelled`, `refused`,
-    /// `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.
+    /// `served`, `forwarded` (to the real host), `rerouted` (to `to`), `rewritten`, `rewrite-skipped`, `failed:<kind>`,
+    /// `blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.
     /// A tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.
     pub outcome: String,
+    /// Why a rewrite was skipped or failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub rule: Option<String>,
+    /// The server a rule sent this to instead of `host` (`forward.to`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
     pub duration_ms: u64,
     /// When the request started, exactly (not shown): which run a flow belongs to is decided on this, never on
     /// the rounded `at_ms`.
@@ -59,6 +65,7 @@ pub struct FlowLog {
     cleared_below: u64,
     kept: Kept,
     summary: Summary,
+    faults_served: u64,
     /// Wakes the streams reading this log. Holds nothing until the session ends, then the rows as they were, so a
     /// stream can still send what was recorded just before the end.
     changed: tokio::sync::watch::Sender<Option<Arc<Kept>>>,
@@ -128,7 +135,7 @@ impl Default for FlowLog {
         epoch();
         let started_unix_ms =
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-        Self { started: Instant::now(), started_unix_ms, next_id: 1, cleared_below: 1, kept: Kept::new(), summary: Summary::default(), changed: tokio::sync::watch::Sender::new(None) }
+        Self { started: Instant::now(), started_unix_ms, next_id: 1, cleared_below: 1, kept: Kept::new(), summary: Summary::default(), faults_served: 0, changed: tokio::sync::watch::Sender::new(None) }
     }
 }
 
@@ -144,6 +151,12 @@ pub struct NewFlow {
     pub status: Option<u16>,
     pub outcome: String,
     pub rule: Option<String>,
+    pub to: Option<String>,
+    /// A missing destination grant can name a rule without that rule serving a fault.
+    pub write_refused: bool,
+    /// A rule held this request back.
+    pub delayed: bool,
+    pub reason: Option<String>,
 }
 
 /// The daemon's time origin for marks: set when the first flow log is made (before any flow can be recorded), so
@@ -162,11 +175,14 @@ impl FlowLog {
         if let Some(r) = &f.rule {
             *self.summary.by_rule.entry(r.clone()).or_default() += 1;
         }
+        // A rule that only passed the request on, or whose backend failed by itself, served no fault.
+        let unchanged = matches!(f.outcome.as_str(), "forwarded" | "rerouted" | "rewrite-skipped" | "upstream-error");
+        self.faults_served += u64::from(f.rule.is_some() && !f.write_refused && (f.delayed || !unchanged));
         self.kept.last = next_change();
         self.kept.rows.push_back(Flow {
             arm: f.arm,
             id,
-            at_ms: started.duration_since(self.started).as_millis() as u64,
+            at_ms: self.at_ms(started),
             host: f.host,
             port: f.port,
             method: f.method,
@@ -174,6 +190,8 @@ impl FlowLog {
             status: f.status,
             outcome: f.outcome,
             rule: f.rule,
+            to: f.to,
+            reason: f.reason,
             duration_ms: started.elapsed().as_millis() as u64,
             started: Some(started),
             receive_ms: None,
@@ -197,6 +215,16 @@ impl FlowLog {
         self.summary.clone()
     }
 
+    /// Requests a rule answered, changed, slowed or failed since the session was created or last reset.
+    pub fn faults_served(&self) -> u64 {
+        self.faults_served
+    }
+
+    /// `t` on the clock of a flow's `at_ms`: milliseconds since the session started.
+    pub fn at_ms(&self, t: Instant) -> u64 {
+        t.duration_since(self.started).as_millis() as u64
+    }
+
     pub fn started_unix_ms(&self) -> u64 {
         self.started_unix_ms
     }
@@ -204,6 +232,7 @@ impl FlowLog {
     pub fn clear(&mut self) {
         self.kept = Kept { losses: self.kept.losses, ..Kept::new() };
         self.summary = Summary::default();
+        self.faults_served = 0;
         self.cleared_below = self.next_id;
         self.changed.send_replace(None);
     }
@@ -409,6 +438,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_fault_is_a_request_a_rule_changed_not_one_it_let_through() {
+        let mut log = FlowLog::default();
+        let mut record = |outcome: &str, rule: Option<&str>, delayed| {
+            log.record(NewFlow { outcome: outcome.into(), rule: rule.map(str::to_string), delayed, ..Default::default() }, Instant::now());
+            log.faults_served()
+        };
+        for (outcome, rule, delayed) in [("forwarded", None, false), ("blocked", None, false), ("tunnelled", None, false), ("forwarded", Some("pass"), false), ("rewrite-skipped", Some("r"), false), ("upstream-error", Some("r"), false)] {
+            assert_eq!(record(outcome, rule, delayed), 0, "{outcome} {rule:?}");
+        }
+        for (i, outcome) in ["served", "rewritten", "rewrite-failed", "throttled-pending", "failed:reset", "blocked"].into_iter().enumerate() {
+            assert_eq!(record(outcome, Some("r"), false), i as u64 + 1, "{outcome}");
+        }
+        assert_eq!(record("forwarded", Some("slow"), true), 7, "held back, then forwarded");
+        assert_eq!(record("rerouted", Some("dev"), false), 7);
+        assert_eq!(record("rerouted", Some("slow"), true), 8);
+        log.clear();
+        assert_eq!(log.faults_served(), 0, "a reset starts again");
+    }
+
+    #[test]
     fn ids_count_up_the_log_keeps_the_newest_and_clear_resets() {
         let mut log = FlowLog::default();
         let flow = || NewFlow { host: "h".into(), outcome: "served".into(), rule: Some("r".into()), ..Default::default() };
@@ -596,8 +645,10 @@ mod tests {
             status: Some(503),
             outcome: "served".into(),
             rule: Some("bills-down".into()),
+            to: None,
             duration_ms: 1,
             arm: None,
+            reason: None,
             started: None,
             receive_ms: None,
             change: 0,

@@ -4,8 +4,8 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import type { CreateSession, HealthReply, Flow, FlowsReply, Match, Rule, SessionCreated, SessionEnded } from "./contract.ts";
-export type { CreateSession, HealthReply, FlowEvent, Flow, FlowsReply, Match, Problem, Rule, SessionCreated, SessionEnded, RunReceipt, SavedRun, RunsReply, DeletedRun } from "./contract.ts";
+import type { CreateSession, HealthReply, Flow, FlowExplained, FlowsReply, Match, Rule, SessionCreated, SessionEnded } from "./contract.ts";
+export type { ArmedRule, CreateSession, HealthReply, FlowEvent, Flow, FlowExplained, FlowsReply, MarkReply, Match, Problem, Rule, RulesReply, SessionCreated, SessionEnded, SessionInfo, SessionReply, SessionsReply, RunReceipt, SavedRun, RunsReply, DeletedRun, SimulatorDetached, SimulatorReply, Device, DevicesReply, DoctorCheck, DoctorReply } from "./contract.ts";
 
 type InEveryVersion = "version" | "proxy" | "ca_sha256" | "sessions";
 export type Health = Pick<HealthReply, InEveryVersion> & Partial<HealthReply>;
@@ -34,7 +34,7 @@ export interface SessionOptions {
   ttlSecs?: number;
   /** Keep redacted copies of forwarded JSON response bodies (for fixtures and HAR content). */
   captureBodies?: boolean;
-  /** Extra keys to redact in captured bodies, added to the defaults. */
+  /** Extra keys to redact in captured bodies and in rules read back, added to the defaults. */
   redact?: string[];
   /** Stop the app caching target responses, so every request reaches the rules. */
   noCache?: boolean;
@@ -264,6 +264,14 @@ export class Session {
   async flows(filter: FlowFilter = {}): Promise<Flow[]> {
     const q = new URLSearchParams(Object.entries(filter).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v)]));
     return (await this.#fp.call<FlowsReply>("GET", this.#path(`/flows?${q}`))).flows;
+  }
+
+  /**
+   * What the rules armed now would do with the request of flow `id`. Nothing is sent, counted or recorded. `result`
+   * contains "can't tell" when it depends on something that is not kept, such as a sign-in header's value.
+   */
+  explain(id: number): Promise<FlowExplained> {
+    return this.#fp.call("GET", this.#path(`/flows/${id}/explain`), undefined, "explain");
   }
 
   /**

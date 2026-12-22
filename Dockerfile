@@ -12,7 +12,6 @@ COPY --from=build /src/target/release/fault-proxy /usr/local/bin/
 COPY --from=build --chown=nonroot:nonroot --chmod=700 /data /data
 ENV FAULT_PROXY_HOME=/data
 VOLUME /data
-# serve stops on SIGINT only; as PID 1 it would ignore Docker's SIGTERM and be killed after 10 s.
 STOPSIGNAL SIGINT
 HEALTHCHECK --interval=2s --timeout=5s --retries=15 CMD ["fault-proxy", "status"]
 ENTRYPOINT ["fault-proxy"]

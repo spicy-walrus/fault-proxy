@@ -52,6 +52,7 @@ debug-only override (it does nothing in release builds):
 For a real phone that should send everything (even apps that ignore the Wi-Fi proxy) through fault-proxy:
 
 1. `fault-proxy wg peer add pixel --endpoint <this Mac's LAN IP>` prints a QR code and writes a `.conf`.
+   One peer per phone: two phones on one config can't be told apart.
 2. Import it into the phone's WireGuard app (scan the QR), and start `fault-proxy serve --wireguard`.
 3. `fault-proxy session new pixel --peer pixel --rules app.yaml`: the session follows the peer, not a port.
 4. Turn the tunnel on, open `http://10.66.0.1/ca.crt` to get the CA, and trust it (Android above, iOS below).
@@ -63,10 +64,45 @@ For a real phone that should send everything (even apps that ignore the Wi-Fi pr
   then turn on full trust under Settings > General > About > Certificate Trust Settings. Apps that ignore the
   Wi-Fi proxy still come through WireGuard mode.
 - **Simulator:** `xcrun simctl keychain booted add-root-cert <ca.pem>` trusts the CA. The Simulator uses the
-  Mac's network, so route it with a proxy that captures it (Proxyman's Network Extension, with its External
-  Proxy set to fault-proxy's port) or the Mac's own proxy setting. fault-proxy never changes Mac-wide settings
-  today; a scoped route for the Simulator is decided but not built
-  ([0006](decisions/0006-scoped-pac-for-the-simulator.md)).
+  Mac's network, so route it with `simulator attach` (below), or with a proxy that captures it (Proxyman's Network
+  Extension, with its External Proxy set to fault-proxy's port).
+
+### The Simulator's route
+
+```sh
+fault-proxy session new sim --port 0 --rules app.yaml   # app.yaml lists your API hosts in targets
+fault-proxy --session sim simulator attach
+# start the app, test, stop the app, then:
+fault-proxy simulator detach
+```
+
+`attach` sets an automatic proxy (PAC) on the Mac's primary network service. Only the session's target hosts go to
+fault-proxy; everything else goes direct ([0006](decisions/0006-scoped-pac-for-the-simulator.md)).
+
+- **If the daemon dies, macOS sends the target hosts straight to the real API: no faults, and no write block.** Stop the
+  app under test when that happens, and before you detach. Use this route only against a backend where such a write is
+  acceptable. A fault counts only once `wait-flow` has shown it was served.
+- **Safari can go past the PAC over HTTP/3, without a word,** and web views inside apps may too. On macOS 27.3 Safari in a
+  Simulator loaded the real page of a target it had visited directly before, while attached. A program using URLSession, as
+  most native code does, was caught there. fault-proxy can't carry HTTP/3, and Apple documents no way to switch it off. So
+  see one of the app's requests in `flows` before you trust a test: `doctor` warns until the session has seen a decrypted
+  one since you attached. `attach` and `doctor` also name the apps whose web pages remember an HTTP/3 route to a target; that is a sign, not a
+  proof either way. The remedy is a new Simulator, or deleting the app and installing it again.
+- The Mac's own apps follow the PAC too, so a browser calling a target host shows up in the session, and can use up a
+  rule. It can't open a target over plain `http://` meanwhile: fault-proxy answers only HTTPS there.
+- One session at a time, whichever Simulator the traffic comes from. The route stays on the network service that was
+  primary when you attached: detach and attach again after changing networks. In another network *location* (System Settings keeps separate
+  settings for each), nothing can be put back: `detach` names the one to switch back to.
+- If a proxy or PAC is already on, `attach` stops and says so. `--replace` switches it off and puts it back afterwards,
+  except a proxy that would cut the Mac off: one on this Mac that no longer answers, or one whose address was changed
+  meanwhile, stays off, and `detach` names it. With proxy auto-discovery on, `attach` always stops: switch that off first.
+- The settings are put back by `detach`, when the session ends or expires, when the daemon stops (Ctrl+C, SIGTERM, or
+  its terminal window closing), and after a crash by the next `serve` or by `fault-proxy restore`.
+- A setting you change yourself meanwhile is left as you set it. If no PAC address was stored before, macOS can only
+  switch it off: fault-proxy's address stays in the settings, unused, and `doctor` mentions it.
+- **If fault-proxy itself can't put things back,** do it by hand: `networksetup -setautoproxystate "Wi-Fi" off` (your
+  service's name), or System Settings > Network > Details > Proxies. What was there before is in
+  `~/.config/fault-proxy/simulator-journal.json`; delete that file afterwards.
 
 ## Certificate pinning
 

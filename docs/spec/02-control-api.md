@@ -1,6 +1,6 @@
 # 02 · Control API
 
-A JSON HTTP API on `127.0.0.1:<control-port>` (default `8790`), versioned under `/v1`. Every request needs
+A JSON HTTP API on `127.0.0.1:<control-port>` (default `8790`), versioned under `/v1`. Every request but the PAC below needs
 `Authorization: Bearer <secret>`; the secret is generated at first start into
 `~/.config/fault-proxy/control-secret` (mode `0600`). Clients read it from that file or from
 `FAULT_PROXY_SECRET`. Errors use `application/problem+json` (RFC 9457).
@@ -12,7 +12,7 @@ The CLI and the MCP server are clients of this API. They cover most of it, with 
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/health` | `version`, `proxy` (its address), `ca_sha256`, `sessions` (names), `orphaned_flows` (requests and stream completions whose session had ended; recorded nowhere), `features` (what this daemon can do, for clients that must check first: `har_share`, before ending a session with a share-safe HAR; `flow_stream`, the [flow stream](#following-flows)), `started_by` (the `serve --started-by` label, `cli` without one), `open_connections` (proxy connections open now), `active_sessions` (names of the sessions used lately) |
+| GET | `/v1/health` | `version`, `proxy` (its address), `ca_sha256`, `sessions` (names), `orphaned_flows` (requests and stream completions whose session had ended; recorded nowhere), `features` (what this daemon can do, for clients that must check first: `har_share`, before ending a session with a share-safe HAR; `flow_stream`, the [flow stream](#following-flows); `devices`, the [devices](#devices)), `started_by` (the `serve --started-by` label, `cli` without one), `open_connections` (proxy connections open now), `active_sessions` (names of the sessions used lately) |
 
 `active_sessions` lists the sessions used within their ttl (30 minutes for `default`; with ttl 0, until ended). Use is
 creating the session, any API call on it that isn't a GET, or a recorded request, timed from when the request began.
@@ -25,13 +25,57 @@ and ask its user if `open_connections` isn't 0, `active_sessions` isn't empty, o
 Even with none of those, someone may be only watching, or a device may be set to use the proxy and quiet for now: these
 fields give reasons to ask, never proof that it is safe. A daemon too old to send them is unknown, not idle.
 
+## The Simulator's route
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/v1/simulator` | Attach the iOS Simulator to a session: `{session, replace?}` → `{service, session, proxy, hosts, warnings}` (`warnings`: apps in running Simulators whose web pages may skip the PAC over HTTP/3). Sets a PAC on this Mac's primary network service. 409 with the reason if it can't: another session is attached, the session has no port or no targets, or a proxy is already on and `replace` isn't true, or proxy auto-discovery is on |
+| DELETE | `/v1/simulator` | Put the settings back → `{service, notes}` (a note says what was left as it is). 404 if not attached; 409 if it failed: the change stays journaled, so try again |
+| GET | `/fault-proxy.pac` | The PAC. The one route that needs no secret, since macOS can't send it: it shows the attached session's target hosts and port to any program on this Mac, but not to a web page: it answers only a `Host` that is the control address itself. All `DIRECT` when nothing is attached |
+
+Ending the attached session, or its expiry, detaches it. When its targets change (rules name them, if the session lists
+none), the PAC gets a new `?v=`, because macOS caches the script by address. If macOS refuses it, the daemon tries again on the next
+call and every 30 seconds.
+
+## Devices
+
+`GET /v1/devices` → `{devices: [...]}`: every way in the daemon can tell apart, and what its traffic has proved. A device
+here is a way in, not a piece of hardware.
+
+| `id` | Listed | Its traffic is recognised by |
+|---|---|---|
+| `wireguard:NAME` | Until the peer is removed | Its key |
+| `android:SERIAL` | From `device attach` to `detach`, even if unplugged | Its proxy port, which anything on this machine could use |
+| `simulator` | While attached | Its proxy port, which every Simulator and Mac app shares |
+| `address:IP:PORT` | Until 30 minutes after its last connection closed, or its port closed | Its address, which may be another device's tomorrow |
+| `port:PORT` | The same | Its proxy port: a browser, a test or a tunnel on this machine |
+
+| Field | Meaning |
+|---|---|
+| `kind`, `port` | `wireguard`, `android`, `simulator`, `address` or `port`; the proxy port it uses (absent over WireGuard) |
+| `session` | Where its next connection goes. Absent: nothing receives it, because its port is closed or the daemon doesn't serve the peer (added since it started, or no `--wireguard`) |
+| `shared` | Another device uses the same port. What was seen there could be either's, so neither shows it: give each a session with a port of its own |
+| `ca_placed` | `device attach --ca` put the CA in the emulator's user store |
+| `attached_earlier` | It was attached before the session on its port began, or before the daemon started for the main port: perhaps left by an earlier run |
+| `open_connections`, `connected_ms_ago` | Connections open now, and when the newest was opened. This shows the route works, not that the app under test uses it |
+| `handshake_ms_ago` | The last WireGuard handshake |
+| `decrypted` | The newest request read inside TLS, `{host, ms_ago}`: the app that sent it accepted the certificate |
+| `handshake_failed` | The newest TLS connection that ended before the client sent anything in it, during the handshake or right after, `{host, ms_ago, alert?}`. The `alert` is what the app answered. `UnknownCA`, `BadCertificate`, `CertificateUnknown`, `CertificateExpired`, `CertificateRevoked`, `UnsupportedCertificate` and `AccessDenied` mean it refused the certificate: it doesn't trust the CA, or pins its own. Any other alert means something else went wrong. Without one the reason is unknown: some apps refuse that way, often those that pin their own certificate, and an app that cancels a request, never uses a connection it opened, or offers no TLS version or cipher the daemon has looks the same. So an end without an alert never takes the place of an alert for the same host, and `doctor` doesn't warn about it when the newest request read was for the same host: an app that pins its certificate, beside one that works with that host, gets no warning |
+
+For an attached device and the Simulator, only connections opened after it was attached count, however recently an older one was used.
+
+Nothing here says "this device trusts the CA": on Android each app decides that. What was seen is held in memory for the
+newest 256 ways in and forgotten when the daemon stops. With more than 256 in use at once, a device that is connected can show nothing until it
+opens a new connection. A field with nothing to show is absent. A journal or peer file that can't be
+read is a 500 with the reason, never an empty list. The list holds serials, peer names and addresses; flows, HAR files, saved runs and the daemon's log don't.
+
 ## Sessions
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/sessions` | List: name, client, rule count, flow count, `run_id` when recording |
+| GET | `/v1/sessions` | List: `name`, `client`, `rules` (all of them, used-up ones too), `armed` (those that can still handle a request), `flows`, [`faults_served`](#counts-and-clocks), [`started_ms`](#counts-and-clocks), `ttl_secs`, `run_id` when recording. Reading it keeps no session alive |
 | POST | `/v1/sessions` | Create `{name, client?: {wireguard_peer?, source?, port?}, seed?, document?, save_run?, label?}`; `port` opens a proxy listener for the session (0 = any free port, returned), closed when it ends; `seed` is at most 2^53 - 1, so every JSON client sends it exactly; 409 if the name, client or port is taken |
-| GET | `/v1/sessions/{id}` | Rules, expectation status, `run_id` when recording, `write_block`, `no_cache`, `capture_bodies` |
+| GET | `/v1/sessions/{id}` | Rule counts, expectation status, `started_ms`, `run_id` when recording, `write_block`, `no_cache`, `capture_bodies` |
 | DELETE | `/v1/sessions/{id}` | End: returns the session summary, disarms its rules. `?har=1` adds `har`, built in the same step from the same flow log: the summary counts every flow since the session was created or last reset, the HAR holds the request flows still kept (the newest 10,000; connection-only ones have no request line). `&share=1` makes it share-safe as for `/har`. A paced flow still streaming at the end shows as `throttled-pending` |
 | POST | `/v1/sessions/{id}/reset` | Clear counters and flows, keep rules |
 
@@ -39,6 +83,16 @@ A default session (`default`) always exists for clients that never create one, a
 port, then WireGuard peer, then source address; an `X-Fault-Session: NAME` request header naming an existing session wins (browsers) and
 is stripped before forwarding. A host is decrypted if any session targets it; a session that doesn't target it
 forwards the request unchanged, unless it is a write: those need that session's own `allow_writes`.
+
+### Counts and clocks
+
+- **`armed`** leaves out a rule whose `times` are used up or whose `window_ms` has passed. A reset arms it again.
+- **`faults_served`** counts the requests a rule answered, changed, slowed or failed since the session was created or
+  last reset. A block rule counts. A missing write grant, a plain pass-through, a reroute on its own or a backend
+  failure does not count. A delayed reroute counts because the rule slowed it down.
+- **`started_ms`** is when the session started, in milliseconds since the Unix epoch. `at_ms` in a flow and in a mark
+  counts from it, so `started_ms + at_ms` is the clock time. A reset doesn't move it. shortcut: `at_ms` follows the
+  machine's steady clock, so after a sleep or a clock change the sum can be off by that much; compare `at_ms` values.
 
 ## Saved runs
 
@@ -100,11 +154,46 @@ saved to. Skipped files stay on disk outside these limits. Nothing can be pinned
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `/v1/sessions/{id}/rules` | Arm one rule (body = a rule from [01](01-rules.md)); `?position=first\|last` → `{id, arm}` (`arm`: this arming's token, for `DELETE ...?arm=`) |
-| GET | `/v1/sessions/{id}/rules` | List with hit counts and remaining limits |
+| GET | `/v1/sessions/{id}/rules` | List with hit counts, remaining limits and [the rule itself](#reading-a-rule-back) |
 | DELETE | `/v1/sessions/{id}/rules/{rule}` | Disarm one. `?arm=N` (the token arming returned): only that arming, so a rule someone re-armed since under the same id is left alone (404) |
 | DELETE | `/v1/sessions/{id}/rules` | Disarm all |
 | POST | `/v1/sessions/{id}/scenarios` | Arm a rules document (its rules, expectations and redact keys) → `{armed: [ids], arms: [tokens], warnings: [...]}` (`arms[i]` is `armed[i]`'s token, for `DELETE ...?arm=`): what it won't do in a running session (its targets and allow_writes stay as the session was created; a rule that will never see a request) |
 | POST | `/v1/lint` | Validate a rules document without arming it |
+
+### Reading a rule back
+
+Each entry of `GET .../rules` has the `rule` as it was armed, to show, copy or arm again, and `withheld`: JSON Pointers to
+the values in it that a note replaces. **Arm it again only when `withheld` is empty**, or the note is what gets served.
+Anyone with the control secret can read this, so these stay in the daemon:
+
+| Withheld | Why |
+|---|---|
+| The value of a header, a query field or a JSON field, wherever it is in the rule, whose name looks like a credential or is a redaction key | It may be a real token, or personal data |
+| Text: `body_text`, and a string given as a whole `body`, `merge`, `set` value or body check | Text can't be checked |
+| JSON too large for the reply | Below |
+
+[What is masked by name](#what-is-masked) is the same as in captured bodies. Names, paths, patterns and descriptions are
+returned as written: keep secrets out of them.
+
+**One reply holds at most 64 KB of rules.** They are filled in from the first. A body that doesn't fit is withheld; if the rest of
+its rule doesn't fit either, `rule` is absent and `withheld` is `[""]`, the whole rule. Its id and counts are always there.
+
+A generated `id` is beside the rule, not in it. `body_file` is the path as written, never the file's contents. The rule is in no
+other reply: not the summary, a HAR, a saved run or [an MCP tool's](03-mcp.md).
+
+### What is masked
+
+In rules read back and in captured bodies, and so in a HAR with bodies and in a fixture made from a flow. **It goes by name.**
+
+| Name of | Masked when |
+|---|---|
+| A header or query field | It contains `auth`, `token`, `secret`, `password`, `passwd`, `passcode`, `pwd`, `otp`, `key`, `session`, `cookie`, `signature`, `credential`, `jwt`, `csrf` or `bearer` anywhere, even in `author`. Marks don't count: `Pass-Word` is masked |
+| A JSON field | It contains `token`, `secret` or `session` anywhere, except in `secretary`, `tokenized` and words like them. Or one of its words says so, split at marks and capitals: `basicAuth` and `otp_code` are masked, `author` and `hotpink` are not. `pass_word` counts too |
+| A JSON field with `key` | It also says what the key opens: `api`, `access`, `private`, `secret`, `signing`, `encryption`, `client`, `session`, `auth`, `master`, `shared`, `hmac`, `ssh` or `webhook`. So `api_key`, `apikey` and `privateKey` are masked; `key`, `sort_key` and `publicKey` are not |
+| Any of these | It contains `email`, `phone`, `address`, `birth`, `dob`, `account_number`, `accountnumber`, `card`, `iban` or `sort_code`, or one of the session's own `redact` keys, whether or not the session captures bodies |
+
+A secret under any other name stays visible. So does one inside a longer string, or in a pair such as
+`{name: password, value: ...}`. Add a name to `redact` to mask it. Captured bodies have no headers or query.
 
 ## Flows and evidence
 
@@ -113,9 +202,10 @@ saved to. Skipped files stay on disk outside these limits. Nothing can be pinned
 | GET | `/v1/sessions/{id}/flows` | Newest first. `limit` (default 100, max 1000), `host`, `outcome`, `path` (rules path syntax), `method`, `status`, `rule`, `since` (flow id, exclusive). With `since`, the page is the oldest `limit` matches after it, so polling with the newest id seen skips nothing among the flows still kept (the newest 10,000 per session). Values are percent-decoded, `+` as a space (send a literal plus as `%2B`); a bad value is a 400. A paced flow changes outcome in place (`throttled-pending` to `throttled` or `throttled-incomplete`): a `since` cursor passes it while pending, so re-read pending ids by id, or follow the stream below |
 | GET | `/v1/sessions/{id}/flows/stream` | The same flows as they happen, including paced completions and tunnel closures, as server-sent events: see [Following flows](#following-flows) |
 | GET | `/v1/sessions/{id}/flows/{flow}` | One flow, plus `curl`: a cURL command for its method and URL (null for a connection-only flow) |
-| GET | `/v1/sessions/{id}/flows/{flow}/body` | The captured, redacted JSON body of a forwarded flow (sessions created with `capture_bodies: true`, optional `redact` key list). The body streams to the client unchanged while a copy is kept: JSON up to 256 KB, the last 50 per session |
+| GET | `/v1/sessions/{id}/flows/{flow}/explain` | What the rules armed now would do with that request: see [Dry run of a flow](#dry-run-of-a-flow) |
+| GET | `/v1/sessions/{id}/flows/{flow}/body` | The captured JSON body of a forwarded flow, [masked by name](#what-is-masked) (sessions created with `capture_bodies: true`, optional `redact` key list). The body streams to the client unchanged while a copy is kept: JSON up to 256 KB, the last 50 per session |
 | — | `http://fault-proxy.test/` through the proxy | The CA certificate as a download, for a device whose proxy is set to fault-proxy (`.test` never resolves elsewhere). Over WireGuard, `http://<gateway>/` or `/ca.crt` (GET or HEAD; anything else there is a 404) |
-| GET | `/v1/sessions/{id}/har` | HAR 1.2 export: method, URL (path only, never the query), status, timing (a throttled flow's time runs to the end of its paced body), `_outcome` and `_rule` per request (connection-only flows left out); response content only for captured bodies (already redacted); no header values or request bodies. `?share=1`: id-like path segments (all digits, a UUID, or 16+ letters-and-digits with a digit) become `{id}` and no bodies are included |
+| GET | `/v1/sessions/{id}/har` | HAR 1.2 export: method, URL (path only, never the query), status, timing (a throttled flow's time runs to the end of its paced body), `_outcome` and `_rule` per request, and `_to` when a rule sent it to another server (connection-only flows left out); response content only for captured bodies (already redacted); no header values or request bodies. `?share=1`: id-like path segments (all digits, a UUID, or 16+ letters-and-digits with a digit) become `{id}`, and no bodies or `_to` are included |
 | GET | `/v1/sessions/{id}/summary` | Counts per rule and outcome, expectation results |
 
 When a session targets a host, the proxy closes existing unread tunnels to it. On WireGuard either
@@ -155,6 +245,22 @@ Flow and HAR timings include any retry in the same request. An ordinary forward 
 through receipt of the response headers. Reuse saves TCP and TLS setup, so a warm request can appear
 faster even when the backend takes just as long. Paced downloads still run through body completion.
 
+### Dry run of a flow
+
+`GET /v1/sessions/{id}/flows/{flow}/explain` answers "what would the rules armed now do with this request?" without
+driving the app again. Nothing is sent, counted or recorded: rule limits, expectations, `wait`, the summary, the HAR and
+a saved run stay as they were. The reply is `{flow, decrypted, write_blocked, rules: [{id, verdict}], result}`, with no
+header value or body in it. `result` says which rule would handle the request, whether the proxy would forward
+it unchanged, block it or tunnel it unread. A write refused at a rule's `forward.to` destination reads `blocked by ID`.
+
+If the outcome depends on a sign-in header's value or a body over 1 MB, `result` contains `can't tell`. This can come
+after a rule that fires by chance, as in `may be handled by ID (by chance); otherwise can't tell: ...`. The proxy
+remembers whether a sign-in header was present.
+
+Rules are judged with their counts and windows as they are now. The request comes from the history that `wait` reads (the
+newest 10,000 requests, about 8 MB). 404 if it is no longer there, if the connection was tunnelled, or if the session did
+not target the host at the time.
+
 ### Following flows
 
 `GET /v1/sessions/{id}/flows/stream` stays open and sends every change in the session: first what is still kept, then
@@ -186,7 +292,7 @@ each flow as it is recorded and again when a paced body finishes or a tunnel clo
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/v1/sessions/{id}/mark` | `{mark}`: a point in the session's time. Take it right before an action; `flows/wait?after=MARK` then counts only requests that started after it, so a request already in flight (a background refresh) can't stand in, however late it finishes. It shows a request started after the mark, not that the action sent it. A mark is daemon time, not tied to one session: hold the same session from the mark to the wait (a replacement started in between isn't refused until the wait begins). Arming tokens likewise hold for one daemon's life |
+| POST | `/v1/sessions/{id}/mark` | `{mark, at_ms}`: a point in the session's time (`at_ms`: the same moment as a flow's `at_ms` counts it). Take it right before an action; `flows/wait?after=MARK` then counts only requests that started after it, so a request already in flight (a background refresh) can't stand in, however late it finishes. It shows a request started after the mark, not that the action sent it. A mark is daemon time, not tied to one session: hold the same session from the mark to the wait (a replacement started in between isn't refused until the wait begins). Arming tokens likewise hold for one daemon's life |
 | POST | `/v1/sessions/{id}/flows/wait` | Block until `count` (default 1, at least 1) flows with a final outcome match the flow filters (`rule`, `status`, `outcome`, `path`, `method`, `host`; query string) → `{matched, flows: [ids]}`, or 408; `timeout_ms` (default 5000, max 120000). Only flows of this run: requests that started at or after the last arm or reset (exact times) and, with `since`, after that flow id too (a log position); with `after`, only requests started after that mark (see `mark`). 409 if the session ends, is replaced or is reset meanwhile. "The fault was served", where `wait` is "a request arrived" |
 | POST | `/v1/sessions/{id}/wait` | Block until `count` requests match: `{match, count?: 1, timeout_ms?: 5000}` (max 120000) → `{matched}`, or 408. Counts requests since the session's last arm or reset; `?since=<ms>` reaches that far back instead |
 | POST | `/v1/sessions/{id}/expect` | Add expectations |
@@ -236,7 +342,7 @@ expect(ended.expectations.every((e) => e.passed)).toBe(true);
 
 ## Planned (not built yet)
 
-Device routing, fixtures and restore exist in the CLI (`device`, `fixture`, `restore`), not as routes yet.
+Attaching devices, fixtures and restore exist in the CLI (`device`, `fixture`, `restore`), not as routes yet.
 
 - `GET /v1/state`: Targets, sessions, armed rules, counters
 - More events on the [flow stream](#following-flows): `rule-exhausted`, `expectation`, `device`
@@ -244,7 +350,6 @@ Device routing, fixtures and restore exist in the CLI (`device`, `fixture`, `res
 - `DELETE /v1/sessions/{id}/record`: Stop; returns the files written
 - `POST /v1/fixtures/from-flow`: Turn a captured flow into a `respond` rule + fixture file, with redaction applied
 - `POST /v1/fixtures/shape`: Structure-only copy of a captured body (keys and types, no values)
-- `GET /v1/devices`: Known devices (adb, simctl, WireGuard peers) and their proxy/CA/tunnel state
 - `POST /v1/devices/{id}/attach`: Route a device: `{route: adb-proxy \
 - `POST /v1/devices/{id}/detach`: Undo what attach did, then read back and report
 - `GET /v1/wireguard/peers/{name}/config`: Client config and QR (PNG) for one peer

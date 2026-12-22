@@ -1,0 +1,413 @@
+//! Devices and doctor, through the real binary with a stand-in `adb` (`fake-adb.sh`) and `networksetup`. The binary's
+//! PATH holds neither real one: no test can reach a device or this machine's settings.
+#![allow(clippy::unwrap_used)]
+
+use std::io::{BufRead as _, Read as _, Write as _};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use tokio_rustls::rustls::{self, pki_types::pem::PemObject as _};
+
+const RULES: &str = "version: 1\ntargets: [api.example.test]\nrules:\n  - id: r\n    match: { path: /x }\n    respond: { status: 200 }\n";
+const SERIAL: &str = "PRIVATESERIAL1";
+
+struct Bench {
+    dir: PathBuf,
+}
+
+struct Daemon {
+    child: Child,
+    _stdout: Box<dyn Iterator<Item = String>>,
+    control: String,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Bench {
+    fn new(tag: &str, serials: &[&str]) -> Self {
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("fp-devices-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(bin.join("adb-state")).unwrap();
+        for serial in serials {
+            std::fs::write(bin.join("adb-state").join(serial), "").unwrap();
+        }
+        for (name, text) in [("adb", include_str!("fake-adb.sh")), ("networksetup", "#!/bin/sh\nexit 4\n"), ("route", "#!/bin/sh\nexit 1\n")] {
+            std::fs::write(bin.join(name), text).unwrap();
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(dir.join("rules.yaml"), RULES).unwrap();
+        Self { dir }
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        for real in ["adb", "networksetup"] {
+            assert!(!Path::new("/usr/bin").join(real).exists() && !Path::new("/bin").join(real).exists(), "the real {real} must be out of reach");
+        }
+        let mut c = Command::new(env!("CARGO_BIN_EXE_fault-proxy"));
+        c.args(args).env_clear().env("PATH", format!("{}:/usr/bin:/bin", self.dir.join("bin").display())).env("HOME", &self.dir).env("FAULT_PROXY_HOME", self.dir.join("home"));
+        c
+    }
+
+    fn serve(&self) -> Daemon {
+        self.serve_on("0")
+    }
+
+    fn serve_on(&self, port: &str) -> Daemon {
+        self.serve_with(port, std::fs::File::create(self.dir.join("log")).unwrap().into())
+    }
+
+    fn serve_with(&self, port: &str, stderr: Stdio) -> Daemon {
+        let mut child = self.command(&["serve", "--port", port, "--control-port", "0"]).stdout(Stdio::piped()).stderr(stderr).spawn().unwrap();
+        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok);
+        let control = lines.find_map(|l| l.trim().strip_prefix("control ").and_then(|r| r.split_whitespace().next().map(str::to_string))).unwrap();
+        Daemon { child, _stdout: Box::new(lines), control }
+    }
+
+    fn run(&self, control: &str, args: &[&str]) -> Output {
+        self.command(args).env("FAULT_PROXY_CONTROL", control).output().unwrap()
+    }
+
+    fn ok(&self, d: &Daemon, args: &[&str]) -> String {
+        let out = self.run(&d.control, args);
+        assert!(out.status.success(), "{args:?}: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// Session `name` on a port of its own, with `serial` attached to it.
+    fn attach(&self, d: &Daemon, name: &str, serial: &str) {
+        self.ok(d, &["session", "new", name, "--port", "0", "--rules", self.dir.join("rules.yaml").to_str().unwrap()]);
+        self.ok(d, &["device", "attach", serial, "--session", name]);
+    }
+
+    fn devices(&self, control: &str) -> Vec<Value> {
+        let out = self.run(control, &["device", "list"]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["devices"].as_array().unwrap().clone()
+    }
+
+    fn checks(&self, d: &Daemon, kind: &str) -> Vec<Value> {
+        let out = self.run(&d.control, &["doctor", "--json"]);
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        for c in v["checks"].as_array().unwrap() {
+            assert_eq!(c["status"] == "ok", c["problem"].is_null(), "a problem is said exactly when there is one: {c}");
+            assert_eq!(c["status"] == "ok", c["fix"].is_null(), "{c}");
+        }
+        v["checks"].as_array().unwrap().iter().filter(|c| c["kind"] == kind).cloned().collect()
+    }
+
+    fn proxy_of(&self, serial: &str) -> String {
+        std::fs::read_to_string(self.dir.join("bin/adb-state").join(serial)).unwrap().trim().to_string()
+    }
+
+    /// A TLS client's settings, trusting the CA.
+    fn trusting(&self) -> Arc<rustls::ClientConfig> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(rustls::pki_types::CertificateDer::from_pem_file(self.dir.join("home/ca.pem")).unwrap()).unwrap();
+        trusting(roots)
+    }
+
+    /// GET https://api.example.test/x by the session's port, trusting the CA.
+    fn curl(&self, port: &Value) -> bool {
+        Command::new("/usr/bin/curl").env_clear().arg("--cacert").arg(self.dir.join("home/ca.pem")).args(["-sS", "-m", "10", "-o", "/dev/null", "--noproxy", "", "--proxy", &format!("http://127.0.0.1:{port}"), "https://api.example.test/x"]).output().unwrap().status.success()
+    }
+}
+
+/// Finishes a TLS handshake and leaves without a byte, as a browser's spare connection does. An error: what went wrong.
+fn handshake(port: &Value, config: &Arc<rustls::ClientConfig>) -> std::io::Result<()> {
+    let mut sock = std::net::TcpStream::connect(format!("127.0.0.1:{port}"))?;
+    sock.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+    sock.write_all(b"CONNECT api.example.test:443 HTTP/1.1\r\n\r\n")?;
+    sock.read_exact(&mut [0; 39])?;
+    let mut tls = rustls::ClientConnection::new(config.clone(), "api.example.test".try_into().unwrap()).unwrap();
+    let done = tls.complete_io(&mut sock).map(drop);
+    sock.shutdown(std::net::Shutdown::Write)?;
+    let _ = sock.read_to_end(&mut Vec::new()); // until the daemon has read it
+    done
+}
+
+fn trusting(roots: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
+    Arc::new(rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider())).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth())
+}
+
+/// An app that trusts no CA of ours, and says so. Not curl: whether that sends an alert depends on its version.
+fn refuse(port: &Value) {
+    let refused = handshake(port, &trusting(rustls::RootCertStore::empty())).unwrap_err();
+    assert!(refused.to_string().contains("UnknownIssuer"), "{refused}");
+}
+
+#[test]
+fn spare_connections_never_fill_a_log_nobody_reads() {
+    let b = Bench::new("spares", &[]);
+    let d = b.serve_with("0", Stdio::piped()); // never read
+    let made: Value = serde_json::from_str(&b.ok(&d, &["session", "new", "a", "--port", "0", "--rules", b.dir.join("rules.yaml").to_str().unwrap()])).unwrap();
+    let port = &made["port"];
+    assert!(port.is_u64(), "{made}");
+    let config = b.trusting();
+    // One line each would fill the pipe before the 900th.
+    std::thread::scope(|s| {
+        for _ in 0..10 {
+            s.spawn(|| (0..150).try_for_each(|_| handshake(port, &config)).unwrap());
+        }
+    });
+    assert!(b.curl(port), "still answering");
+    assert_eq!(b.devices(&d.control)[0]["handshake_failed"]["host"], "api.example.test", "and they were seen");
+}
+
+#[test]
+fn a_spare_connection_hides_no_refusal_and_is_no_problem_beside_a_request_that_was_read() {
+    let b = Bench::new("spare", &[SERIAL, "emulator-5554"]);
+    let d = b.serve();
+    b.attach(&d, "a", SERIAL);
+    let port = b.devices(&d.control)[0]["port"].clone();
+    let spare = || handshake(&port, &b.trusting()).unwrap();
+    let problem = || b.checks(&d, "tls_handshake").first().map(|c| c["problem"].as_str().unwrap().to_string());
+    let alert = || b.devices(&d.control)[0]["handshake_failed"]["alert"].clone();
+    const REFUSED: &str = "An app refused our certificate.";
+
+    refuse(&port);
+    spare();
+    assert_eq!((problem().as_deref(), alert()), (Some(REFUSED), json!("UnknownCA")));
+
+    // The next device's own spare: the refusal before it was attached is not its own.
+    b.ok(&d, &["device", "detach", SERIAL]);
+    b.ok(&d, &["device", "attach", "emulator-5554", "--session", "a"]);
+    assert_eq!(problem(), None);
+    spare();
+    assert_eq!((problem().as_deref(), alert()), (Some("A TLS connection ended before the app sent a request."), Value::Null));
+
+    assert!(b.curl(&port));
+    spare();
+    assert_eq!(problem(), None, "an app that works leaves spares behind too");
+    let seen = b.devices(&d.control).remove(0);
+    assert!(seen["handshake_failed"]["ms_ago"].as_u64() < seen["decrypted"]["ms_ago"].as_u64(), "the row still shows it: {seen}");
+    refuse(&port);
+    assert_eq!(problem().as_deref(), Some(REFUSED), "a refusal is said all the same");
+}
+
+#[test]
+fn a_device_in_use_is_fine_and_one_left_behind_is_detached_alone() {
+    let b = Bench::new("left", &[SERIAL, "emulator-5554"]);
+    let d = b.serve();
+    b.attach(&d, "a", SERIAL);
+    b.attach(&d, "b", "emulator-5554");
+    let attached = b.checks(&d, "attached_device");
+    assert_eq!(attached.iter().map(|c| c["status"].as_str().unwrap()).collect::<Vec<_>>(), ["ok", "ok"], "{attached:?}");
+    assert!(b.checks(&d, "android_proxy").iter().all(|c| c["status"] == "ok"));
+
+    b.ok(&d, &["session", "end", "a"]);
+    let detach = json!(["fault-proxy", "device", "detach", "--", SERIAL]);
+    let id = format!("android:{SERIAL}");
+    let attached = b.checks(&d, "attached_device");
+    assert_eq!((&attached[0]["status"], &attached[0]["run"], &attached[0]["device"]), (&json!("warn"), &detach, &json!(id)));
+    assert_eq!(attached[1]["status"], "ok", "the other one is still in use");
+    assert!(attached[1]["run"].is_null());
+    let proxy = b.checks(&d, "android_proxy");
+    let left = proxy.iter().find(|c| c["device"] == json!(id)).unwrap();
+    assert_eq!((&left["status"], &left["run"]), (&json!("fail"), &detach), "undone by detaching, not by a bare adb command");
+    assert!(left["undo"].is_null(), "detaching is the undo: {left}");
+    assert!(b.devices(&d.control).iter().find(|x| x["id"] == json!(id)).unwrap()["session"].is_null(), "nothing listens there");
+
+    // The fix as doctor gives it.
+    b.ok(&d, &["device", "detach", SERIAL]);
+    assert_eq!(b.proxy_of(SERIAL), ":0");
+    assert!(b.proxy_of("emulator-5554").starts_with("10.0.2.2:"), "still attached");
+    assert_eq!(b.checks(&d, "attached_device").len(), 1);
+}
+
+#[test]
+fn a_connection_opened_before_a_device_was_attached_is_never_its_own() {
+    let b = Bench::new("before", &[SERIAL, "emulator-5554"]);
+    let d = b.serve();
+    b.attach(&d, "a", SERIAL);
+    let port = b.devices(&d.control)[0]["port"].clone();
+    // Two requests on one connection, 4 seconds apart; the device changes hands in between.
+    let curl = Command::new("/usr/bin/curl").env_clear().arg("--cacert").arg(b.dir.join("home/ca.pem")).args(["-sS", "--rate", "15/m", "-w", "%{num_connects} ", "--noproxy", "", "--proxy", &format!("http://127.0.0.1:{port}"), "https://api.example.test/x", "https://api.example.test/x"]).stdout(Stdio::piped()).spawn().unwrap();
+    while b.devices(&d.control)[0]["decrypted"].is_null() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    b.ok(&d, &["device", "detach", SERIAL]);
+    b.ok(&d, &["device", "attach", "emulator-5554", "--session", "a"]);
+    let new = b.devices(&d.control).remove(0);
+    assert!(new["id"] == "android:emulator-5554" && new["open_connections"] == 0, "the open connection is not its own: {new}");
+    let connects = String::from_utf8(curl.wait_with_output().unwrap().stdout).unwrap();
+    assert_eq!(connects, "1 0 ", "one connection, used again after the attach");
+    let new = b.devices(&d.control).remove(0);
+    assert!(new["decrypted"].is_null() && new["connected_ms_ago"].is_null(), "nor is its next request: {new}");
+}
+
+#[test]
+fn a_phone_whose_reversed_port_is_gone_and_one_attached_by_an_earlier_run_are_not_passed_as_fine() {
+    let b = Bench::new("gone", &[SERIAL]);
+    let d = b.serve();
+    b.ok(&d, &["device", "attach", SERIAL]);
+    let port = b.devices(&d.control)[0]["port"].to_string();
+    let attached = |d: &Daemon| b.checks(d, "attached_device").remove(0);
+    let before = attached(&d);
+    assert!(before["status"] == "ok" && !before["detail"].as_str().unwrap().contains("earlier run"), "{before}");
+
+    drop(d); // a crash: nothing is detached
+    let d = b.serve_on(&port);
+    let after = attached(&d);
+    assert!(after["status"] == "ok" && after["detail"].as_str().unwrap().contains("earlier run"), "{after}");
+    assert_eq!(b.devices(&d.control)[0]["attached_earlier"], true);
+    // The very moment the session began is not before it.
+    let sessions: Value = serde_json::from_str(&b.ok(&d, &["session", "list"])).unwrap();
+    let journal = b.dir.join("home/device-journal.json");
+    let text = std::fs::read_to_string(&journal).unwrap();
+    let mut entries: Value = serde_json::from_str(&text).unwrap();
+    entries[0]["attached_unix_ms"] = sessions["sessions"][0]["started_ms"].clone();
+    assert!(entries[0]["attached_unix_ms"].is_u64(), "{sessions}");
+    std::fs::write(&journal, entries.to_string()).unwrap();
+    assert_eq!(b.devices(&d.control)[0]["attached_earlier"], false);
+    std::fs::write(&journal, text).unwrap();
+
+    let state = b.dir.join("bin/adb-state").join(SERIAL);
+    std::fs::rename(&state, b.dir.join("unplugged")).unwrap();
+    let away = attached(&d);
+    assert!(away["status"] == "ok" && away["detail"].as_str().unwrap().contains("wasn't checked"), "{away}");
+    std::fs::remove_file(b.dir.join("bin/adb-reverse").join(SERIAL)).unwrap();
+    std::fs::rename(b.dir.join("unplugged"), &state).unwrap();
+    let back = attached(&d);
+    assert!(back["status"] == "warn" && back["run"] == json!(["fault-proxy", "device", "detach", "--", SERIAL]), "{back}");
+}
+
+#[test]
+fn text_from_a_device_never_ends_up_in_a_command_to_paste() {
+    let (odd, hostile) = ("emulator-5554", "a$(touch P1)");
+    let b = Bench::new("paste", &[odd, hostile]);
+    let state = b.dir.join("bin/adb-state");
+    std::fs::write(state.join(odd), "x;touch${IFS}P2;:80\n").unwrap();
+    std::fs::write(state.join(hostile), "192.0.2.9:9090\n").unwrap();
+    let d = b.serve();
+    let proxies = b.checks(&d, "android_proxy");
+    assert_eq!(proxies.len(), 2);
+    b.ok(&d, &["session", "new", "a", "--port", "0"]);
+    std::fs::write(state.join(hostile), "").unwrap();
+    b.ok(&d, &["device", "attach", hostile, "--session", "a"]);
+    b.ok(&d, &["session", "end", "a"]);
+    let left = b.checks(&d, "attached_device");
+    assert_eq!(left[0]["run"][4], hostile, "a program can still run it, without a shell");
+    for c in proxies.iter().chain(&left) {
+        assert!(!c["fix"].as_str().unwrap().contains("touch") && !c["undo"].as_str().unwrap_or_default().contains("touch"), "{c}");
+    }
+}
+
+#[test]
+fn the_fix_works_for_a_serial_that_looks_like_an_option() {
+    let b = Bench::new("option", &["-h"]);
+    let d = b.serve();
+    b.ok(&d, &["session", "new", "a", "--port", "0"]);
+    b.ok(&d, &["device", "attach", "--session", "a", "--", "-h"]);
+    b.ok(&d, &["session", "end", "a"]);
+    let run: Vec<String> = serde_json::from_value(b.checks(&d, "attached_device")[0]["run"].clone()).unwrap();
+    b.ok(&d, &run[1..].iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(b.proxy_of("-h"), ":0", "really detached");
+    assert!(b.checks(&d, "attached_device").is_empty());
+}
+
+#[test]
+fn a_proxy_someone_else_set_is_explained_and_never_offered_as_ours_to_run() {
+    let b = Bench::new("foreign", &[SERIAL]);
+    std::fs::write(b.dir.join("bin/adb-state").join(SERIAL), "192.0.2.9:9090\n").unwrap();
+    let d = b.serve();
+    let c = &b.checks(&d, "android_proxy")[0];
+    assert!(c["status"] == "fail" && c["run"].is_null(), "{c}");
+    assert!(c["undo"].as_str().unwrap().ends_with("http_proxy 192.0.2.9:9090"), "{c}");
+    assert_eq!(b.proxy_of(SERIAL), "192.0.2.9:9090", "doctor changed nothing");
+}
+
+#[test]
+fn traffic_is_a_devices_only_while_its_port_is_its_own() {
+    let b = Bench::new("shared", &[SERIAL, "emulator-5554"]);
+    let d = b.serve();
+    b.attach(&d, "a", SERIAL);
+    let one = b.devices(&d.control).remove(0);
+    assert_eq!((&one["id"], &one["kind"], &one["session"], &one["shared"], &one["ca_placed"]), (&json!(format!("android:{SERIAL}")), &json!("android"), &json!("a"), &json!(false), &json!(false)));
+    assert!(one["decrypted"].is_null() && one["connected_ms_ago"].is_null(), "attached is no proof of traffic: {one}");
+
+    refuse(&one["port"]);
+    let refused = &b.checks(&d, "tls_handshake")[0];
+    assert!(refused["problem"] == "An app refused our certificate." && refused["detail"].as_str().unwrap().contains("UnknownCA"), "{refused}");
+    assert!(b.curl(&one["port"]));
+    assert_eq!(b.checks(&d, "tls_handshake"), Vec::<Value>::new(), "a newer request was read");
+    let all = b.devices(&d.control);
+    assert!(all.len() == 1 && all[0]["decrypted"]["host"] == "api.example.test", "one row, not another for its port: {all:?}");
+
+    // A second device on the same port: what was seen there could be either's.
+    b.ok(&d, &["device", "attach", "emulator-5554", "--session", "a"]);
+    let both = b.devices(&d.control);
+    assert_eq!(both.len(), 2, "{both:?}");
+    for one in &both {
+        assert!(one["shared"] == true && one["decrypted"].is_null() && one["handshake_failed"].is_null() && one["connected_ms_ago"].is_null(), "{one}");
+    }
+
+    // The first one leaves: what came before the other was attached is not the other's.
+    b.ok(&d, &["device", "detach", SERIAL]);
+    let left = b.devices(&d.control).remove(0);
+    assert!(left["shared"] == false && left["decrypted"].is_null(), "{left}");
+    assert!(b.curl(&left["port"]));
+    assert_eq!(b.devices(&d.control)[0]["decrypted"]["host"], "api.example.test");
+}
+
+#[test]
+fn without_a_daemon_the_attached_devices_are_still_listed_and_a_broken_journal_is_an_error() {
+    let b = Bench::new("down", &[SERIAL]);
+    let d = b.serve();
+    b.attach(&d, "a", SERIAL);
+    let control = d.control.clone();
+    drop(d);
+    let listed = b.devices(&control);
+    assert!(listed.len() == 1 && listed[0]["id"] == json!(format!("android:{SERIAL}")) && listed[0]["session"].is_null(), "{listed:?}");
+    std::fs::write(b.dir.join("home/device-journal.json"), "{").unwrap();
+    let d = b.serve();
+    for control in [&d.control, &control] {
+        let out = b.run(control, &["device", "list"]);
+        assert!(!out.status.success() && out.stdout.is_empty(), "never an empty list");
+    }
+    assert_eq!(b.checks(&d, "device_journal")[0]["status"], "fail");
+}
+
+#[test]
+fn a_devices_name_stays_out_of_the_log_the_har_and_the_saved_run() {
+    let b = Bench::new("private", &[SERIAL]);
+    b.command(&["wg", "peer", "add", "privatepeer", "--endpoint", "192.0.2.1"]).output().unwrap();
+    let d = b.serve();
+    let rules = b.dir.join("rules.yaml");
+    let made = b.ok(&d, &["session", "new", "a", "--port", "0", "--save-run", "--rules", rules.to_str().unwrap()]);
+    b.ok(&d, &["device", "attach", SERIAL, "--session", "a"]);
+    let listed = b.devices(&d.control);
+    assert!(listed.iter().any(|x| x["id"] == "wireguard:privatepeer" && x["session"].is_null()), "{listed:?}");
+    let peer = &b.checks(&d, "wireguard_peer")[0];
+    assert!(peer["status"] == "warn" && peer["device"] == "wireguard:privatepeer", "{peer}");
+    let port = listed.iter().find(|x| x["kind"] == "android").unwrap()["port"].clone();
+    refuse(&port);
+    assert!(b.curl(&port));
+    let har = b.ok(&d, &["--session", "a", "har"]) + &b.ok(&d, &["--session", "a", "flows"]);
+    assert!(har.contains("api.example.test"), "{har}");
+    let log = std::fs::read_to_string(b.dir.join("log")).unwrap();
+    assert!(log.contains("UnknownCA"), "the refusal is logged: {log}");
+    let run = serde_json::from_str::<Value>(&made).unwrap()["run_id"].as_str().unwrap().to_string();
+    b.ok(&d, &["session", "end", "a", "--run-id", &run]);
+    // The file itself, not only what `runs show` prints of it.
+    let file = Command::new("find").arg(&b.dir).args(["-name", &format!("{run}*")]).output().unwrap().stdout;
+    let saved = std::fs::read_to_string(String::from_utf8(file).unwrap().trim()).unwrap();
+    assert!(serde_json::from_str::<Value>(&saved).unwrap()["flows"].as_array().unwrap().len() == 1, "{saved}");
+    for text in [&har, &log, &saved] {
+        assert!(!text.contains(SERIAL) && !text.contains("privatepeer"), "{text}");
+    }
+}

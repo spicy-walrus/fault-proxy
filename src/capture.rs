@@ -3,30 +3,22 @@
 
 use std::collections::VecDeque;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 
-/// Keys whose values are replaced, matched case-insensitively as substrings of the key.
+/// Personal data masked in every session, beside the credentials `secret_field` recognises. Matched case-insensitively
+/// anywhere in the name, like the keys a session adds.
 pub const DEFAULT_REDACT: &[&str] =
-    &["password", "token", "secret", "authorization", "cookie", "session", "email", "phone", "address", "birth", "dob", "account_number", "accountnumber", "card", "iban", "sort_code"];
+    &["email", "phone", "address", "birth", "dob", "account_number", "accountnumber", "card", "iban", "sort_code"];
 pub const MAX_BODY_BYTES: usize = 256 * 1024;
 const MAX_BODIES: usize = 50;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct CaptureConfig {
-    /// Keys to redact; defaults to DEFAULT_REDACT.
-    #[serde(default = "default_redact")]
-    pub redact: Vec<String>,
-}
-
-fn default_redact() -> Vec<String> {
-    DEFAULT_REDACT.iter().map(|s| s.to_string()).collect()
-}
-
-impl Default for CaptureConfig {
-    fn default() -> Self {
-        Self { redact: default_redact() }
-    }
+/// The keys a session redacts: the defaults and `more`, never `more` in their place (asking for one more key must not
+/// unmask emails).
+pub fn redact_keys(more: &[String]) -> Vec<String> {
+    let mut keys = DEFAULT_REDACT.iter().map(|s| s.to_string()).collect();
+    add_keys(&mut keys, more.iter().cloned());
+    keys
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -75,7 +67,7 @@ pub fn redact_json(bytes: &[u8], keys: &[String]) -> Option<(Value, Vec<String>)
     Some(redact_value(serde_json::from_slice(bytes).ok()?, keys))
 }
 
-/// Redact an already-parsed body: the keys hit, sorted and once each.
+/// Redact an already-parsed body, by name: credentials always, and `keys`. Returns the names hit, sorted and once each.
 pub fn redact_value(mut v: Value, keys: &[String]) -> (Value, Vec<String>) {
     let mut hit = Vec::new();
     walk(&mut v, &keys.iter().map(|k| k.to_ascii_lowercase()).collect::<Vec<_>>(), &mut hit);
@@ -110,7 +102,7 @@ fn walk(v: &mut Value, keys: &[String], hit: &mut Vec<String>) {
         Value::Object(map) => {
             for (k, val) in map.iter_mut() {
                 let lk = k.to_ascii_lowercase();
-                if keys.iter().any(|r| lk.contains(r.as_str())) {
+                if crate::rules::secret_field(k) || keys.iter().any(|r| lk.contains(r.as_str())) {
                     *val = Value::String("[redacted]".into());
                     hit.push(k.clone());
                 } else {
@@ -131,13 +123,16 @@ mod tests {
     #[test]
     fn redacts_nested_keys_case_insensitively_and_refuses_non_json() {
         let body = br#"{"accounts":[{"id":7,"Email":"a@b.c","balance":12.5,"contact":{"mobilePhone":"021"}}],"accessToken":"x"}"#;
-        let (v, hit) = redact_json(body, &default_redact()).unwrap();
+        let (v, hit) = redact_json(body, &redact_keys(&[])).unwrap();
         assert_eq!(v["accounts"][0]["Email"], "[redacted]");
         assert_eq!(v["accounts"][0]["contact"]["mobilePhone"], "[redacted]");
         assert_eq!(v["accessToken"], "[redacted]");
         assert_eq!(v["accounts"][0]["balance"], 12.5, "ordinary values stay");
         assert_eq!(hit, vec!["Email", "accessToken", "mobilePhone"]);
-        assert!(redact_json(b"plain text with an email a@b.c", &default_redact()).is_none());
+        let (v, hit) = redact_json(br#"{"api_key":"x","sessionid":1,"author":"Kim","key":"sort","secretary":"Lee"}"#, &[]).unwrap();
+        assert_eq!((v["author"].as_str(), v["key"].as_str(), v["secretary"].as_str()), (Some("Kim"), Some("sort"), Some("Lee")), "ordinary names stay");
+        assert_eq!(hit, vec!["api_key", "sessionid"], "credentials are masked whatever the session's keys");
+        assert!(redact_json(b"plain text with an email a@b.c", &redact_keys(&[])).is_none());
     }
 
     #[test]

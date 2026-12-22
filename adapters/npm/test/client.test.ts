@@ -1,6 +1,6 @@
 // End to end against the real daemon: build it first (`cargo build`), or set FAULT_PROXY_BIN.
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { mkdtempSync, readFileSync, realpathSync, readdirSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { connect as netConnect, type AddressInfo } from "node:net";
@@ -12,12 +12,15 @@ import { FaultProxy, FaultProxyError, faultProxyFixtures, Session } from "../src
 
 import { Ajv2020 } from "ajv/dist/2020.js";
 import replies from "./replies.json" with { type: "json" };
-import type { FlowEvent, FlowsReply, HealthReply, Problem } from "../src/index.ts";
+import type { DevicesReply, DoctorReply, FlowEvent, FlowExplained, FlowsReply, HealthReply, MarkReply, Problem, RulesReply, SessionReply, SessionsReply } from "../src/index.ts";
 
 const ajv = new Ajv2020({ validateFormats: false });
 const isPage = ajv.compile<FlowsReply>(replies.FlowsReply);
 const isProblem = ajv.compile<Problem>(replies.Problem);
 const isHealth = ajv.compile<HealthReply>(replies.HealthReply);
+const isDevices = ajv.compile<DevicesReply>(replies.DevicesReply);
+const isDoctor = ajv.compile<DoctorReply>(replies.DoctorReply);
+const isExplained = ajv.compile<FlowExplained>(replies.FlowExplained);
 const isFlowEvent = ajv.compile<FlowEvent>(replies.FlowEvent);
 
 const BIN = process.env.FAULT_PROXY_BIN ?? resolve(import.meta.dirname, "../../../target/debug/fault-proxy");
@@ -77,6 +80,26 @@ test("health matches its contract and names the sessions in use", async () => {
   assert.ok(!isHealth({ ...health, active_sessions: true }));
 });
 
+test("devices and doctor match their contracts", async () => {
+  const fp = await FaultProxy.connect();
+  const s = await fp.createSession("npm-devices", { port: 0, document: DOC });
+  await getVia(s.port!, "api.example.test", "/v1/status");
+  const secret = readFileSync(join(HOME, "control-secret"), "utf8").trim();
+  const reply = await (await fetch(`http://${control}/v1/devices`, { headers: { Authorization: `Bearer ${secret}` } })).json();
+  assert.ok(isDevices(reply), ajv.errorsText(isDevices.errors));
+  const mine = reply.devices.find((d) => d.port === s.port)!;
+  assert.deepEqual([mine.kind, mine.session, mine.decrypted?.host], ["port", "npm-devices", "api.example.test"]);
+  assert.ok(!isDevices({ devices: [{ ...mine, kind: "phone" }] }));
+  await s.end();
+
+  // No adb or networksetup on this PATH.
+  const { stdout } = spawnSync(BIN, ["doctor", "--json"], { env: { ...process.env, PATH: "/usr/bin:/bin" }, encoding: "utf8" });
+  const doctor = JSON.parse(stdout);
+  assert.ok(isDoctor(doctor), ajv.errorsText(isDoctor.errors));
+  assert.equal(doctor.checks.find((c) => c.kind === "daemon")?.status, "ok");
+  assert.ok(!isDoctor({ ...doctor, status: "fine" }));
+});
+
 test("a session on its own port answers from its rules, counts, and closes its port when it ends", async () => {
   const fp = await FaultProxy.connect();
   const s = await fp.createSession("npm-a", { port: 0, document: DOC });
@@ -119,6 +142,24 @@ test("the new session options, flow filters and end({ har }) reach the daemon", 
   assert.equal(ended.har?.log.entries.length, 2, "the HAR comes back with the end");
   assert.equal(ended.harError, undefined);
   await assert.rejects(fp.createSession("npm-c", { port: 0, redact: "x" as unknown as string[] }), FaultProxyError, "the daemon checks types");
+});
+
+test("explain says what the armed rules would do with a flow, and counts nothing", async () => {
+  const fp = await FaultProxy.connect();
+  const s = await fp.createSession("npm-explain", { port: 0, document: DOC });
+  await getVia(s.port!, "api.example.test", "/v1/status");
+  const [flow] = await s.flows();
+  const before = await s.summary();
+  const explained = await s.explain(flow.id);
+  assert.ok(isExplained(explained), ajv.errorsText(isExplained.errors));
+  assert.equal(explained.flow, flow.id);
+  assert.equal(explained.rules[0].verdict, "passed over: used up (1 of 1)");
+  assert.match(explained.result, /^forwarded unchanged/);
+  assert.deepEqual(await s.summary(), before);
+  await s.arm({ id: "again", match: { path: "/v1/status" }, respond: { status: 500 } });
+  assert.equal((await s.explain(flow.id)).result, "handled by again");
+  await assert.rejects(s.explain(flow.id + 1), (e: unknown) => e instanceof FaultProxyError && e.status === 404);
+  await s.end();
 });
 
 test("a share-safe HAR hides ids, and one from a daemon that ignored share is never handed over", async () => {
@@ -288,6 +329,26 @@ test("the fixture uses the lane's session when the runner set one, otherwise a p
     faultProxyFixtures.faultSession({}, async (s) => s.expect([{ name: "bills twice", match: { path: "/v2/bills" }, count: 2 }]), { testId: "t-4" }),
     /unmet expectations: bills twice \(seen 0\)/,
   );
+});
+
+test("the list, the session, its rules and a mark match their schemas", async () => {
+  const fp = await FaultProxy.connect();
+  const s = await fp.createSession("details", { port: 0, document: DOC });
+  const at = "/v1/sessions/" + s.name;
+  const replied: [keyof typeof replies, unknown][] = [
+    ["SessionsReply", await fp.call<SessionsReply>("GET", "/v1/sessions")],
+    ["SessionReply", await fp.call<SessionReply>("GET", at)],
+    ["RulesReply", await fp.call<RulesReply>("GET", at + "/rules")],
+    ["MarkReply", await fp.call<MarkReply>("POST", at + "/mark")],
+  ];
+  for (const [name, reply] of replied) assert.ok(ajv.validate(replies[name], reply), `${name}: ${ajv.errorsText()}`);
+  // A rule with nothing withheld goes back as it came: that is what "arm again" does.
+  const { rules: [{ id, rule, withheld }] } = await fp.call<RulesReply>("GET", at + "/rules");
+  assert.deepEqual(withheld, []);
+  await s.disarm(id);
+  await s.arm(rule!);
+  assert.deepEqual((await fp.call<RulesReply>("GET", at + "/rules")).rules[0].rule, rule);
+  await s.end();
 });
 
 const runs = join(HOME, process.platform === "darwin" ? "Library/Application Support" : ".local/share", "zesty/runs");

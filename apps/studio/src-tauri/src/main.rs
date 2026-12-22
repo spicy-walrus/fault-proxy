@@ -156,7 +156,8 @@ fn rule(id: &str, wanted: &Wanted) -> Option<Value> {
     let (action, how) = match wanted.fault {
         Fault::Error { status } if (400..600).contains(&status) => ("respond", json!({ "status": status })),
         Fault::Slow { ms } if (1..=60_000).contains(&ms) => ("throttle", json!({ "latency_ms": ms })),
-        Fault::NoConnection => ("fail", json!({ "kind": "reset" })),
+        // A browser sends a request again by itself when its connection breaks. For a write that one would be real.
+        Fault::NoConnection if !(wanted.once && fault_proxy::engine::is_write(&wanted.method)) => ("fail", json!({ "kind": "reset" })),
         _ => return None,
     };
     let limits = if wanted.once { json!({ "times": 1 }) } else { json!({}) };
@@ -620,6 +621,16 @@ mod tests {
             let document = fault_proxy::rules::Document { version: 1, rules: vec![serde_json::from_value(made).unwrap()], ..Default::default() };
             assert_eq!(fault_proxy::rules::validate(&document), Vec::<String>::new());
         }
+    }
+
+    #[test]
+    fn a_write_is_never_cut_off_just_once() {
+        // The browser sends it again by itself, and that one would be real.
+        for (method, once, made) in [("POST", true, false), ("POST", false, true), ("delete", true, false), ("GET", true, true), ("HEAD", true, true)] {
+            let cut = Wanted { method: method.into(), ..wanted(json!({"kind": "no_connection"}), once) };
+            assert_eq!(rule("studio-1", &cut).is_some(), made, "{method} {once}");
+        }
+        assert!(rule("studio-1", &Wanted { method: "POST".into(), ..wanted(json!({"kind": "error", "status": 503}), true) }).is_some());
     }
 
     #[test]

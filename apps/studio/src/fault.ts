@@ -61,6 +61,12 @@ const short = (path: string) => (path.length > 90 ? `${path.slice(0, 50)}…${pa
 const seconds = (ms: number) => `${ms / 1000} seconds`;
 const isWrite = (method: string) => !["GET", "HEAD", "OPTIONS"].includes(method.toUpperCase());
 
+/** Whether this fault has to go on until it is undone. A write that is sent again for real is what a tester must not cause:
+ * a browser repeats one by itself when its connection breaks, and a tap on Try again repeats one that got an error. That is
+ * only safe where the session is known to stop it. */
+export const holds = (w: Pick<Wanted, "method" | "fault">, now: FlowExplained | null, edited: boolean) =>
+  isWrite(w.method) && (w.fault.kind === "no_connection" || (w.fault.kind === "error" && (edited || !now?.write_blocked)));
+
 /** What arming `w` will do, in words, given what the rules do `now` with the request it was made from (null: zesty
  * can't say). With `edited`, the path may match others, of which nothing is known. `possible` is false when it would do
  * nothing. */

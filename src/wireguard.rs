@@ -619,6 +619,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_connect_that_comes_late_or_inside_another_is_closed_and_says_why() {
+        let hello = tls_hello("api.example.com");
+        let connect = |to: &str, more: &str| format!("CONNECT {to}:443 HTTP/1.1\r\n{more}\r\n").into_bytes();
+        for (silence, first, connect) in [
+            (3.5, None, connect("api.example.com", "")),
+            (3.5, None, connect("192.0.2.1", "")),
+            (3.5, None, connect("api.example.com", "Host: api.example.com:443\r\n")),
+            (0.0, Some(()), connect("api.example.com", "")),
+        ] {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let to = backend.local_addr().unwrap();
+            let (mut client, shared, routed) = phone_to(to, TARGET);
+            later(silence).await;
+            if first.is_some() {
+                client.write_all(format!("CONNECT {to} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+                later(0.0).await;
+            }
+            client.write_all(&connect).await.unwrap();
+            let _ = client.write_all(&hello).await;
+            timeout(Duration::from_secs(1), routed).await.expect("closed").unwrap().unwrap();
+            assert!(received(&backend).await.unwrap_or_default().is_empty(), "{}", String::from_utf8_lossy(&connect));
+            let flow = only_flow(&shared);
+            assert!(flow.outcome == "refused" && flow.reason.as_deref().unwrap().contains("CONNECT"), "{flow:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn half_a_hello_or_connect_is_waited_for_and_never_passed_on() {
         let hello = tls_hello("api.example.com");
         for silence in [0.0, 3.5] {

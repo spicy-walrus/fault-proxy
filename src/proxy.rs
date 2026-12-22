@@ -299,6 +299,11 @@ impl Tunnel {
                 refuse(&self.host, "only half of a TLS hello or a CONNECT came, which can't be read, so it is closed");
                 break None;
             }
+            if dst.is_some() && head.starts_with(b"CONNECT ") {
+                // One that comes at once is followed before this. Here the connection to the server may already be open.
+                refuse(&self.host, "a CONNECT that comes late, or inside another, isn't followed, so it is closed: try again");
+                break None;
+            }
             let mut watch = self.plain.then(crate::sniff::HostWatch::default);
             let mut named = None;
             let mut spoke = false;

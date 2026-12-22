@@ -8,7 +8,8 @@ process.chdir(fileURLToPath(new URL(".", import.meta.url)));
 rmSync("dist", { recursive: true, force: true });
 const options = ["--strict", "--declaration", "--rewriteRelativeImportExtensions", "--module", "nodenext", "--target", "es2022", "--types", "node", "--rootDir", "src", "--outDir", "dist"];
 execFileSync("node_modules/.bin/tsc", [...options, "src/index.ts"], { stdio: "inherit" });
-const { scripts, devDependencies, ...published } = JSON.parse(readFileSync("package.json", "utf8"));
+// "private" stays in this folder, so that only dist/ can be published.
+const { private: _, scripts, devDependencies, ...published } = JSON.parse(readFileSync("package.json", "utf8"));
 writeFileSync("dist/package.json", JSON.stringify({
   ...published,
   engines: { node: ">=22.12" }, // the first where a project without "type": "module" can load it, as Playwright does

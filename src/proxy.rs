@@ -320,7 +320,12 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     if no_cache {
         crate::nocache::request(&method, &mut parts.headers);
     }
+    let arm = match &decision {
+        Decision::Rule { arm, .. } => Some(*arm),
+        _ => None,
+    };
     let flow = |status: Option<u16>, outcome: &str, rule: Option<&str>| NewFlow {
+        arm,
         host: host.clone(),
         port: (port != 443).then_some(port),
         method: Some(method.clone()),
@@ -396,7 +401,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 Err(e) => upstream_error(e, rule.as_deref()),
             }
         }
-        Decision::Rule { rule_id, action, answer } => match action {
+        Decision::Rule { rule_id, action, answer, .. } => match action {
             Action::Respond(_) => {
                 let answer = answer.unwrap_or_default();
                 if let Some(ms) = answer.delay_ms {

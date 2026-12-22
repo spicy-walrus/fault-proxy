@@ -30,7 +30,7 @@ fields give reasons to ask, never proof that it is safe. A daemon too old to sen
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/v1/sessions` | List: name, client, rule count, flow count |
-| POST | `/v1/sessions` | Create `{name, client?: {wireguard_peer?, source?, port?}, seed?, document?}`; `port` opens a proxy listener for the session (0 = any free port, returned), closed when it ends; `seed` is at most 2^53 - 1, so every JSON client sends it exactly; 409 if the name, client or port is taken |
+| POST | `/v1/sessions` | Create `{name, client?: {wireguard_peer?, source?, port?}, seed?, document?, save_run?}`; `port` opens a proxy listener for the session (0 = any free port, returned), closed when it ends; `seed` is at most 2^53 - 1, so every JSON client sends it exactly; 409 if the name, client or port is taken |
 | GET | `/v1/sessions/{id}` | Rules, expectation status, `write_block`, `no_cache`, `capture_bodies` |
 | DELETE | `/v1/sessions/{id}` | End: returns the session summary, disarms its rules. `?har=1` adds `har`, built in the same step from the same flow log: the summary counts every flow since the session was created or last reset, the HAR holds the request flows still kept (the newest 10,000; connection-only ones have no request line). `&share=1` makes it share-safe as for `/har`. A paced flow still streaming at the end shows as `throttled-pending` |
 | POST | `/v1/sessions/{id}/reset` | Clear counters and flows, keep rules |
@@ -39,6 +39,46 @@ A default session (`default`) always exists for clients that never create one, a
 port, then WireGuard peer, then source address; an `X-Fault-Session: NAME` request header naming an existing session wins (browsers) and
 is stripped before forwarding. A host is decrypted if any session targets it; a session that doesn't target it
 forwards the request unchanged, unless it is a write: those need that session's own `allow_writes`.
+
+## Saved runs
+
+Check health for `saved_runs_v1` before opting in. Set `save_run: true` at creation and keep the
+`run_id` returned alongside `name` and `port`. Only the creator receives it. End with
+`DELETE /v1/sessions/{id}?run_id=ID`. The ID is 32 lowercase hexadecimal digits. A missing or
+mismatched ID on a recording session, or an ID for an ordinary session, conflicts before ending.
+Recording sessions cannot reset. End and create another instead. The default session cannot
+record. A session that never ends explicitly is never saved, including on idle expiry or shutdown.
+
+The usual end summary includes `run` with `id`, `state` and `verdict` for recording sessions.
+States are `saved`, `failed` before publication, `uncertain` when durability cannot be confirmed
+and `retention_pending` when published but pruning failed. In each case the session ended.
+After a lost response check the ID. Do not retry by session name. Final expectations alone determine
+`pass` or `fail`. No expectations gives JSON null. Live summaries and optional explicit HAR exports
+retain their existing behavior and may contain more detail than a saved run.
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/v1/runs` | `{runs: [...headers]}`, newest commit first |
+| GET | `/v1/runs/{run_id}` | The complete saved record |
+| DELETE | `/v1/runs/{run_id}` | Remove that one record and return `{deleted: run_id}` |
+
+The daemon stores one private JSON file per run under `~/Library/Application Support/zesty/runs`
+on macOS or `~/.local/share/zesty/runs` on Linux, independent of the configuration directory.
+All daemons of the same OS user share this history. A control bearer grants read and delete
+access. Keep it private. Directories for zesty and runs are 0700, files 0600. Linked paths and Git
+worktrees are refused. Publication is atomic. After a crash only complete published records are
+visible. Each successful save checks a 30-day age limit and 2,000,000,000 bytes of published files,
+oldest first. Nothing can be pinned yet.
+
+The versioned header records the save time in Unix milliseconds, commit order, verdict and total.
+Rules use local arming labels with action, matcher field names, limits and final counters, including
+disarmed rules. Marks are decimal strings of daemon nanoseconds. Checks keep counts and results in
+expectation order. Flows retain the newest 10,000 at the end boundary, including unfinished streams.
+Host and path aliases are consistent within the run. The shared HAR uses those same flows, omitting
+connections without a request. No original names, matcher values, headers, queries, bodies, fixture
+data or screenshots are written, even with body capture enabled. The omissions record counts
+evicted flows, connections excluded from HAR and overflow beyond 10,000 marks or 10,000 rule
+projections. These records are for inspection, not replay.
 
 ## Rules and scenarios
 

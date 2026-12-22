@@ -1,5 +1,6 @@
 use fault_proxy::{
-    control::{FlowEvent, FlowsReply, HealthReply, Problem},
+    control::{CreateSession, FlowEvent, HealthReply, FlowsReply, Problem, SessionCreated, SessionEnded},
+    runs::{DeletedRun, RunsReply, SavedRun},
     rules::Rule,
 };
 use schemars::{JsonSchema, generate::SchemaSettings};
@@ -31,11 +32,14 @@ fn main() {
         "{}",
         serde_json::json!({
             "rule": schemars::schema_for!(Rule),
+            "createSession": schemars::schema_for!(CreateSession),
             "replies": {
                 "FlowsReply": output::<FlowsReply>(),
                 "Problem": output::<Problem>(),
                 "HealthReply": output::<HealthReply>(),
                 "FlowEvent": output::<FlowEvent>(),
+                "SessionCreated": output::<SessionCreated>(), "SessionEnded": output::<SessionEnded>(),
+                "DeletedRun": output::<DeletedRun>(), "RunsReply": output::<RunsReply>(), "SavedRun": output::<SavedRun>(),
             },
         })
     );

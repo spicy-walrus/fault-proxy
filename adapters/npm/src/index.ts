@@ -4,8 +4,8 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import type { Flow, FlowsReply, HealthReply, Match, Rule } from "./contract.ts";
-export type { Flow, FlowEvent, FlowsReply, HealthReply, Match, Problem, Rule } from "./contract.ts";
+import type { CreateSession, HealthReply, Flow, FlowsReply, Match, Rule, SessionCreated, SessionEnded } from "./contract.ts";
+export type { CreateSession, HealthReply, FlowEvent, Flow, FlowsReply, Match, Problem, Rule, SessionCreated, SessionEnded, RunReceipt, SavedRun, RunsReply, DeletedRun } from "./contract.ts";
 
 type InEveryVersion = "version" | "proxy" | "ca_sha256" | "sessions";
 export type Health = Pick<HealthReply, InEveryVersion> & Partial<HealthReply>;
@@ -18,6 +18,8 @@ export interface ConnectOptions {
 }
 
 export interface SessionOptions {
+  /** Save a private, projected run on explicit end. */
+  saveRun?: boolean;
   /** A proxy port of its own (0 = any free port): isolates a device or browser context behind a shared address. */
   port?: number;
   wireguardPeer?: string;
@@ -122,22 +124,27 @@ export class FaultProxy {
     // JSON turns NaN into null, which the daemon reads as "no seed given".
     if (options.seed !== undefined && !(Number.isSafeInteger(options.seed) && options.seed >= 0))
       throw new RangeError(`seed must be a whole number from 0 to ${Number.MAX_SAFE_INTEGER}, got ${options.seed}`);
-    const created = await this.call<{ name: string; port: number | null }>(
+    if (options.saveRun && !(await this.health()).features?.includes("saved_runs_v1"))
+      throw new FaultProxyError(200, "daemon does not support saved runs", "create session");
+    const created = await this.call<SessionCreated>(
       "POST",
       "/v1/sessions",
       {
         name,
         client: { port: options.port, wireguard_peer: options.wireguardPeer, source: options.source },
+        save_run: options.saveRun,
         seed: options.seed,
         document: options.document,
         ttl_secs: options.ttlSecs,
         capture_bodies: options.captureBodies,
         redact: options.redact,
         no_cache: options.noCache,
-      },
+      } satisfies CreateSession,
       `create session ${name}`,
     );
-    return new Session(this, name, created.port ?? undefined);
+    if (options.saveRun && (typeof created.run_id !== "string" || !/^[0-9a-f]{32}$/.test(created.run_id)))
+      throw new FaultProxyError(200, "missing run id, session may have started", "create session");
+    return new Session(this, name, created.port ?? undefined, options.saveRun ? created.run_id : undefined);
   }
 
   /** An existing session (`default`, or one a runner created for this lane), with its own port if it has one. */
@@ -150,10 +157,16 @@ export class FaultProxy {
 /** A rule id as the daemon checks it: "." or ".." in a URL would be read as the rules list, or the session itself. */
 const RULE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
+type EndResult = Omit<SessionEnded, "har"> & {
+  har?: { log: { entries: unknown[]; _shared?: boolean } };
+  harError?: string;
+};
+
 export class Session {
   readonly name: string;
   /** This session's own proxy port, when it has one. */
   readonly port: number | undefined;
+  readonly runId?: string;
   readonly #fp: FaultProxy;
   /**
    * Rules armed through this object (and not disarmed since), with each one's arming token: `disarmOwned` removes
@@ -162,7 +175,8 @@ export class Session {
   readonly #owned = new Map<string, number | undefined>();
 
   /** @internal */
-  constructor(fp: FaultProxy, name: string, port: number | undefined) {
+  constructor(fp: FaultProxy, name: string, port: number | undefined, runId?: string) {
+    this.runId = runId;
     this.#fp = fp;
     this.name = name;
     this.port = port;
@@ -294,16 +308,19 @@ export class Session {
    * share-safe (id-like path segments as `{id}`, no bodies). A HAR the daemon did not make share-safe is dropped
    * from the result, with `harError` saying why (the session has ended either way).
    */
-  async end(options: { har?: boolean; share?: boolean } = {}): Promise<{ flows: unknown; rules: unknown[]; expectations: { passed: boolean }[]; har?: { log: { entries: unknown[] } }; harError?: string }> {
+  async end(options: { har?: boolean; share?: boolean } = {}): Promise<EndResult> {
     if (options.har && options.share) {
       // Checked before ending: an older daemon would end the session and hand back a full HAR.
       const health = await this.#fp.call<{ features?: string[] }>("GET", "/v1/health");
       if (!health.features?.includes("har_share")) throw new FaultProxyError(200, "this daemon can't make a share-safe HAR (it is older than this client); the session was not ended", "end");
     }
-    const result = await this.#fp.call<{ flows: unknown; rules: unknown[]; expectations: { passed: boolean }[]; har?: { log: { entries: unknown[]; _shared?: boolean } }; harError?: string }>(
-      "DELETE",
-      this.#path(options.har ? (options.share ? "?har=1&share=1" : "?har=1") : ""),
-    );
+    const query = new URLSearchParams();
+    if (options.har) query.set("har", "1");
+    if (options.har && options.share) query.set("share", "1");
+    if (this.runId) query.set("run_id", this.runId);
+    const result = await this.#fp.call<EndResult>("DELETE", this.#path(query.size ? "?" + query : ""));
+    if (this.runId && (result.run?.id !== this.runId || !["saved", "failed", "uncertain", "retention_pending"].includes(result.run.state)))
+      result.run = { id: this.runId, state: "uncertain", verdict: null };
     if (options.har && options.share && result.har?.log?._shared !== true) {
       delete result.har;
       result.harError = "the daemon ignored share (is it older than this client?)";

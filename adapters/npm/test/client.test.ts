@@ -1,7 +1,7 @@
 // End to end against the real daemon: build it first (`cargo build`), or set FAULT_PROXY_BIN.
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { spawnSync, spawn, type ChildProcess } from "node:child_process";
+import { mkdtempSync, readFileSync, realpathSync, renameSync, writeFileSync, readdirSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { connect as netConnect, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -26,7 +26,7 @@ let daemon: ChildProcess;
 let control = "";
 
 before(async () => {
-  daemon = spawn(BIN, ["serve", "--port", "0", "--control-port", "0"], { env: { ...process.env, FAULT_PROXY_HOME: HOME } });
+  daemon = spawn(BIN, ["serve", "--port", "0", "--control-port", "0"], { env: { ...process.env, HOME: realpathSync(HOME), FAULT_PROXY_HOME: HOME } });
   control = await new Promise<string>((ok, fail) => {
     let out = "";
     daemon.stdout!.on("data", (b: Buffer) => {
@@ -142,6 +142,7 @@ test("a share-safe HAR hides ids, and one from a daemon that ignored share is ne
   await new Promise<void>((r) => stub.listen(0, "127.0.0.1", r));
   try {
     const old = await FaultProxy.connect({ control: `127.0.0.1:${(stub.address() as AddressInfo).port}`, secret: "x" });
+    await assert.rejects(old.createSession("old", { saveRun: true }), /does not support saved runs/);
     const os = await old.session("old");
     await assert.rejects(os.har({ share: true }), /ignored share/);
     await assert.rejects(os.end({ har: true, share: true }), /share-safe/, "refused before ending");
@@ -287,4 +288,109 @@ test("the fixture uses the lane's session when the runner set one, otherwise a p
     faultProxyFixtures.faultSession({}, async (s) => s.expect([{ name: "bills twice", match: { path: "/v2/bills" }, count: 2 }]), { testId: "t-4" }),
     /unmet expectations: bills twice \(seen 0\)/,
   );
+});
+
+const runs = join(HOME, process.platform === "darwin" ? "Library/Application Support" : ".local/share", "zesty/runs");
+
+test("saved runs require opt-in, the original id and explicit end", async () => {
+  const fp = await FaultProxy.connect();
+  const plain = await fp.createSession("ordinary");
+  await plain.reset();
+  assert.equal((await plain.end()).run, undefined);
+  await assert.rejects(fp.createSession("default", { saveRun: true }));
+  const s = await fp.createSession("recording", { saveRun: true });
+  assert.match(s.runId!, /^[a-f0-9]{32}$/);
+  await assert.rejects(s.reset(), (e: FaultProxyError) => e.status === 409);
+  await assert.rejects(fp.call("DELETE", "/v1/sessions/recording"), (e: FaultProxyError) => e.status === 409);
+  assert.deepEqual(await fp.call("GET", "/v1/runs"), { runs: [] });
+  await assert.rejects(fp.call("DELETE", "/v1/sessions/recording?run_id=" + s.runId + "&run_id=" + s.runId), (e: FaultProxyError) => e.status === 400);
+  const ended = await s.end();
+  assert.ok(ajv.validate(replies.SessionEnded, ended), ajv.errorsText());
+  assert.equal(ended.run?.verdict, null);
+  assert.equal(ended.run?.state, "saved");
+  const replacement = await fp.createSession(s.name, { saveRun: true });
+  await assert.rejects(s.end(), (e: FaultProxyError) => e.status === 409);
+  await replacement.expect([{ name: "missing", match: { path: "/" }, count: 1 }]);
+  const failed = await replacement.end();
+  assert.equal(failed.run?.verdict, "fail");
+  assert.equal(failed.expectations[0].passed, false);
+  for (const id of [s.runId, replacement.runId]) await fp.call("DELETE", "/v1/runs/" + id);
+});
+
+test("private file and shared HAR use the same projected snapshot, even after re-arm", async () => {
+  const fp = await FaultProxy.connect();
+  const s = await fp.createSession("canary", { saveRun: true, captureBodies: true, port: 0,
+    document: DOC.replace("down", "canary").replace("api.example.test", "canary.example.test").replace("/v1/status", "/canary") });
+  await s.expect([{ name: "canary", match: { path: "/canary" }, count: 1 }]);
+  const mark = await s.mark();
+  assert.equal(await getVia(s.port!, "canary.example.test", "/canary?canary"), "HTTP/1.1 503 Service Unavailable");
+  await s.disarm("canary");
+  await s.arm({ id: "canary", match: { path: "/canary" }, respond: { status: 200, body: { value: "canary" } } });
+  const ended = await s.end({ har: true });
+  assert.equal(ended.run?.verdict, "pass");
+  const path = "/v1/runs/" + s.runId;
+  await assert.rejects(fp.call("DELETE", path + "%2fother"), (e: FaultProxyError) => e.status === 400);
+  const run = await fp.call("GET", path);
+  assert.ok(ajv.validate(replies.SavedRun, run), ajv.errorsText());
+  assert.equal(run.rules.length, 2);
+  assert.equal(run.rules[0].hits, 1);
+  assert.equal(run.flows[0].rule, run.rules[0].id);
+  assert.notEqual(run.rules[0].id, run.rules[1].id);
+  assert.deepEqual(run.marks, [String(mark)]);
+  assert.equal(run.har.log._shared, true);
+  assert.equal(run.har.log.entries[0].response.content.text, undefined);
+  assert.equal(run.har.log.entries[0].response.status, 503);
+  assert.equal(run.har.log.entries[0]._rule, run.flows[0].rule);
+  assert.equal(run.checks[0].passed, true);
+  assert.equal((await fp.call("GET", "/v1/runs")).runs[0].id, s.runId);
+  assert.deepEqual(readdirSync(runs), [s.runId + ".json"]);
+  const file = join(runs, s.runId + ".json");
+  assert.equal(statSync(runs).mode & 0o777, 0o700);
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  const text = readFileSync(file, "utf8");
+  assert.doesNotMatch(text, /canary/);
+  assert.deepEqual(JSON.parse(text), run);
+  assert.ok(ajv.validate(replies.DeletedRun, await fp.call("DELETE", path)));
+  await assert.rejects(fp.call("GET", path), (e: FaultProxyError) => e.status === 404);
+  assert.deepEqual(readdirSync(runs), []);
+});
+
+test("store failure after create preserves the end summary and older file", async () => {
+  const fp = await FaultProxy.connect();
+  const old = await fp.createSession("older", { saveRun: true });
+  await old.end();
+  const file = old.runId + ".json";
+  const original = readFileSync(join(runs, file));
+  const s = await fp.createSession("disk", { saveRun: true });
+  await s.expect([{ name: "missing", match: {}, count: 1 }]);
+  renameSync(runs, runs + ".hold");
+  writeFileSync(runs, "unavailable");
+  try {
+    const ended = await s.end();
+    assert.equal(ended.run?.state, "failed");
+    assert.equal(ended.expectations[0].passed, false);
+    await assert.rejects(fp.session(s.name));
+    assert.deepEqual(readFileSync(join(runs + ".hold", file)), original);
+  } finally {
+    renameSync(runs, runs + ".obstacle");
+    renameSync(runs + ".hold", runs);
+  }
+});
+
+test("CLI guards a stale run id and preserves failed checks in its receipt", async () => {
+  const cli = (...args: string[]) => spawnSync(BIN, args, { encoding: "utf8", env: { ...process.env, HOME: realpathSync(HOME) } });
+  const created = JSON.parse(cli("session", "new", "cli", "--save-run").stdout);
+  assert.ok(ajv.validate(replies.SessionCreated, created));
+  const id = created.run_id!;
+  const fp = await FaultProxy.connect();
+  await (await fp.session("cli")).expect([{ name: "missing", match: {}, count: 1 }]);
+  assert.equal(cli("session", "end", "cli", "--run-id", "0".repeat(32)).status, 1);
+  const result = cli("session", "end", "cli", "--run-id", id);
+  assert.equal(result.status, 1);
+  assert.deepEqual(JSON.parse(result.stdout).run, { id, state: "saved", verdict: "fail" });
+  assert.ok(ajv.validate(replies.RunsReply, JSON.parse(cli("runs", "list").stdout)));
+  assert.equal(JSON.parse(cli("runs", "show", id).stdout).header.id, id);
+  assert.equal(cli("runs", "delete", "../bad").status, 1);
+  assert.equal(cli("runs", "delete", id).status, 0);
+  assert.equal(cli("runs", "show", id).status, 1);
 });

@@ -1,5 +1,5 @@
 //! The control API (docs/spec/02-control-api.md): JSON over HTTP on loopback, bearer secret from a 0600 file.
-//! Every route but health, CA and lint acts on one session: `/v1/sessions/{name}/…`.
+//! Session routes live under `/v1/sessions/{name}/…`.
 
 use std::convert::Infallible;
 use std::io::Read as _;
@@ -22,6 +22,7 @@ use tokio::net::TcpListener;
 use crate::proxy::{PrefixedIo, Shared};
 use crate::rules::{self, Expectation, Match, Rule};
 use crate::sessions::ClientMatch;
+use crate::runs::{Recording, RunReceipt, Store};
 
 pub use crate::sessions::DEFAULT as SESSION;
 
@@ -101,6 +102,27 @@ pub struct HealthReply {
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct SessionCreated {
+    name: String,
+    port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_id: Option<String>,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct SessionEnded {
+    ended: String,
+    flows: crate::flows::Summary,
+    rules: Vec<crate::engine::RuleStatus>,
+    expectations: Vec<crate::engine::ExpectationResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    har: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "RunReceipt")]
+    run: Option<RunReceipt>,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct FlowsReply {
     flows: Vec<crate::flows::Flow>,
 }
@@ -165,6 +187,14 @@ fn five_seconds() -> u64 {
     5000
 }
 
+async fn run_reply<T: serde::Serialize>(op: impl FnOnce(Store) -> std::io::Result<T> + Send + 'static) -> Response {
+    match tokio::task::spawn_blocking(move || Store::current().and_then(op).map(|value| json!(value))).await {
+        Ok(Ok(value)) => reply(StatusCode::OK, value),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => problem(StatusCode::NOT_FOUND, "no such run"),
+        _ => problem(StatusCode::SERVICE_UNAVAILABLE, "saved runs unavailable"),
+    }
+}
+
 async fn route(req: Request, c: &Control) -> Response {
     let authorised = req
         .headers()
@@ -227,6 +257,18 @@ async fn route(req: Request, c: &Control) -> Response {
     }
 
     match (&method, segments.as_slice()) {
+        (&Method::GET, ["v1", "runs"]) => run_reply(|store| store.list()).await,
+        (&Method::GET | &Method::DELETE, ["v1", "runs", id]) => {
+            if !crate::runs::valid_id(id) {
+                return problem(StatusCode::BAD_REQUEST, "invalid run id");
+            }
+            let id = id.to_string();
+            if method == Method::GET {
+                run_reply(move |store| store.show(&id)).await
+            } else {
+                run_reply(move |store| store.delete(&id)).await
+            }
+        }
         (&Method::GET, ["v1", "health"]) => {
             let (sessions, orphaned_flows, active_sessions, open_connections) = {
                 let g = sessions!();
@@ -239,7 +281,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 ca_sha256: fingerprint(shared.ca.cert_der()),
                 sessions,
                 orphaned_flows,
-                features: vec!["har_share".into(), "flow_stream".into()],
+                features: vec!["har_share".into(), "flow_stream".into(), "saved_runs_v1".into()],
                 started_by: shared.config.started_by.clone(),
                 open_connections,
                 active_sessions,
@@ -263,6 +305,18 @@ async fn route(req: Request, c: &Control) -> Response {
                 Ok(d) => d.unwrap_or(rules::Document { version: 1, ..Default::default() }),
                 Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e),
             };
+            let recording = if req.save_run {
+                if req.name == SESSION {
+                    return problem(StatusCode::CONFLICT, "default cannot be saved");
+                }
+                match tokio::task::spawn_blocking(Recording::start).await {
+                    Ok(Ok(r)) => Some(r),
+                    _ => return problem(StatusCode::SERVICE_UNAVAILABLE, "saved runs unavailable"),
+                }
+            } else {
+                None
+            };
+            let run_id = recording.as_ref().map(|r| r.id.clone());
             let mut client = req.client.unwrap_or_default();
             // A port of its own: bind before creating, so a taken port leaves no half-made session. 0 = any free port.
             let listener = match client.port {
@@ -281,6 +335,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 return problem(StatusCode::CONFLICT, e);
             }
             if let Some(s) = g.get_mut(&req.name) {
+                s.engine.recording = recording;
                 if req.capture_bodies == Some(true) {
                     let mut c = crate::capture::CaptureConfig::default();
                     // Added to the defaults, never in place of them: asking for one more key must not unmask emails.
@@ -296,21 +351,35 @@ async fn route(req: Request, c: &Control) -> Response {
                     s.listener = Some(tokio::spawn(crate::proxy::serve(l, shared.clone())).abort_handle());
                 }
             }
-            reply(StatusCode::CREATED, json!({"name": req.name, "port": port}))
+            reply(StatusCode::CREATED, json!(SessionCreated { name: req.name, port, run_id }))
         }
         (&Method::DELETE, ["v1", "sessions", name]) => {
-            let ended = sessions!().end(name); // the lock is released here, before any export below
+            let ended = {
+                let mut g = sessions!();
+                let requested = query_param(&query, "run_id");
+                if g.get(name).and_then(|s| s.engine.recording.as_ref()).map(|r| &r.id) != requested.as_ref() {
+                    return problem(StatusCode::CONFLICT, "run_id must match the recording session");
+                }
+                g.end(name)
+            };
             match ended {
-            Ok(s) => {
-                let mut out = json!({"ended": name, "flows": s.flows.summary(), "rules": s.engine.rules(), "expectations": s.engine.verify()});
-                // ?har=1: the HAR from the same flow log as this summary (the session is already out of the map, so
-                // nothing more can be recorded against it).
+            Ok(mut s) => {
+                let mut out = SessionEnded {
+                    ended: name.to_string(), flows: s.flows.summary(), rules: s.engine.rules(), expectations: s.engine.verify(),
+                    har: None, run: None,
+                };
                 if query_param(&query, "har").as_deref() == Some("1") {
                     let keys = s.capture.as_ref().map(|c| c.redact.clone()).unwrap_or_default();
                     let share = query_param(&query, "share").as_deref() == Some("1");
-                    out["har"] = crate::har::build(&s.flows.list(), s.flows.started_unix_ms(), &s.captures, &keys, share);
+                    out.har = Some(crate::har::build(&s.flows.list(), s.flows.started_unix_ms(), &s.captures, &keys, share));
                 }
-                reply(StatusCode::OK, out)
+                s.engine.snapshot_rules(false, None);
+                if let Some(recording) = s.engine.recording.take() {
+                    let id = recording.id.clone();
+                    out.run = Some(tokio::task::spawn_blocking(move || recording.finish(&s).save()).await
+                        .unwrap_or(RunReceipt { id, state: crate::runs::SaveState::Uncertain, verdict: None }));
+                }
+                reply(StatusCode::OK, json!(out))
             }
             Err(e) => problem(if e.starts_with("no session") { StatusCode::NOT_FOUND } else { StatusCode::CONFLICT }, e),
             }
@@ -417,6 +486,9 @@ async fn route(req: Request, c: &Control) -> Response {
         (&Method::POST, ["v1", "sessions", name, "reset"]) => {
             let mut g = sessions!();
             let s = session!(g, name);
+            if s.engine.recording.is_some() {
+                return problem(StatusCode::CONFLICT, "end the saved run before starting a new one");
+            }
             s.engine.reset(now);
             s.flows.clear();
             s.captures.clear();
@@ -499,7 +571,11 @@ async fn route(req: Request, c: &Control) -> Response {
             // Take this right before an action; `flows/wait?after=MARK` then counts only requests started after it.
             let mut g = sessions!();
             let s = session!(g, name);
-            reply(StatusCode::OK, json!({"mark": s.flows.mark(Instant::now())}))
+            let mark = s.flows.mark(Instant::now());
+            if let Some(r) = &mut s.engine.recording {
+                r.mark(mark);
+            }
+            reply(StatusCode::OK, json!({"mark": mark}))
         }
         (&Method::POST, ["v1", "sessions", name, "flows", "wait"]) => {
             // Until `count` flows match the filter with a final outcome (a paced one still pending doesn't count):
@@ -664,8 +740,10 @@ fn flow_events(shared: Arc<Shared>, instance: u64, cursor: Option<u64>, batch: D
 
 type FlowsChanged = tokio::sync::watch::Receiver<Option<Arc<crate::flows::Kept>>>;
 
-#[derive(Deserialize)]
-struct CreateSession {
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct CreateSession {
+    #[serde(default)]
+    save_run: bool,
     name: String,
     client: Option<ClientMatch>,
     seed: Option<u64>,
@@ -677,7 +755,7 @@ struct CreateSession {
     capture_bodies: Option<bool>,
     /// Stop the app caching target responses, so every request reaches the rules. Off by default.
     no_cache: Option<bool>,
-    /// Keys to redact in captured bodies (replaces the default list).
+    /// Additional keys to redact in captured bodies.
     redact: Option<Vec<String>>,
 }
 
@@ -690,7 +768,7 @@ fn parse_doc(body: &[u8]) -> Result<rules::Document, String> {
 fn check_query(method: &Method, segments: &[&str], query: &str) -> Result<(), String> {
     const FILTERS: [&str; 8] = ["host", "outcome", "path", "method", "status", "rule", "since", "limit"];
     let allowed: &[&str] = match (method, segments) {
-        (&Method::DELETE, ["v1", "sessions", _]) => &["har", "share"],
+        (&Method::DELETE, ["v1", "sessions", _]) => &["har", "share", "run_id"],
         (&Method::GET, ["v1", "sessions", _, "har"]) => &["share"],
         (&Method::GET, ["v1", "sessions", _, "flows"]) => &FILTERS,
         (&Method::GET, ["v1", "sessions", _, "flows", "stream"]) => &["since", "batch_ms"],
@@ -707,6 +785,9 @@ fn check_query(method: &Method, segments: &[&str], query: &str) -> Result<(), St
         // without its export.
         if matches!(key, "har" | "share") && value != "1" {
             return Err(format!("{key} is a switch: {key}=1 (got {value:?})"));
+        }
+        if key == "run_id" && !crate::runs::valid_id(value) {
+            return Err("invalid run_id".into());
         }
         if !allowed.contains(&key) {
             return Err(if allowed.is_empty() { format!("this route takes no query (got {key:?})") } else { format!("unknown query key {key:?} (this route takes: {})", allowed.join(", ")) });

@@ -32,6 +32,14 @@ The daemon must be running (`fault-proxy serve`); the client reads its secret fr
 `FAULT_PROXY_SECRET`. With `FAULT_PROXY_SESSION` set (a lane a runner created), the fixture uses that session and
 leaves verifying it to whoever ends the lane.
 
+### Saved runs
+
+Use `const session = await fp.createSession("demo", { port: 0, saveRun: true })` and keep
+`session.runId`. End through that same object. Inspect `(await session.end()).run` for the
+save state and expectation verdict. A null verdict means no expectations. An unsuccessful
+save still returns the end summary. The fixture does not opt in. See the
+[saved-run API](../../docs/spec/02-control-api.md#saved-runs) for privacy and retention.
+
 ### Types
 
 `Rule`, `Match`, `Flow`, `FlowsReply`, `FlowEvent`, `HealthReply` and `Problem` are generated from the daemon's Rust types. `Rule`, `Match`

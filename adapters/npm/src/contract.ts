@@ -166,6 +166,44 @@ export interface Block {
   status?: number | null;
 }
 
+export interface CreateSession {
+  /**
+   * Keep redacted JSON response bodies of forwarded requests, for `fixture from-flow`. Off by default.
+   */
+  capture_bodies?: boolean | null;
+  client?: ClientMatch | null;
+  /**
+   * A rules document (YAML or JSON) to start the session with.
+   */
+  document?: string | null;
+  name: string;
+  /**
+   * Stop the app caching target responses, so every request reaches the rules. Off by default.
+   */
+  no_cache?: boolean | null;
+  /**
+   * Additional keys to redact in captured bodies.
+   */
+  redact?: string[] | null;
+  save_run?: boolean;
+  seed?: number | null;
+  /**
+   * End the session after this long idle (no traffic, no API calls). Default 1800; 0 = never.
+   */
+  ttl_secs?: number | null;
+}
+/**
+ * Which clients a session claims. Empty: only reachable by name (the header) or as `default`.
+ */
+export interface ClientMatch {
+  /**
+   * A proxy port of its own: tells apart devices behind one address (emulators, cloud-farm tunnels).
+   */
+  port?: number | null;
+  source?: string | null;
+  wireguard_peer?: string | null;
+}
+
 /**
  * One event of `flows/stream`: `event` is the SSE event name and `data` its JSON.
  */
@@ -186,7 +224,23 @@ export type FlowEvent =
       data: {};
       event: "end";
     };
+export type Verdict = "pass" | "fail";
+export type SaveState = "saved" | "failed" | "uncertain" | "retention_pending";
 
+export interface ControlReplies {
+  DeletedRun?: DeletedRun;
+  FlowEvent?: FlowEvent;
+  FlowsReply?: FlowsReply;
+  HealthReply?: HealthReply;
+  Problem?: Problem;
+  RunsReply?: RunsReply;
+  SavedRun?: SavedRun;
+  SessionCreated?: SessionCreated;
+  SessionEnded?: SessionEnded;
+}
+export interface DeletedRun {
+  deleted: string;
+}
 export interface FlowsReply {
   flows: Flow[];
 }
@@ -216,7 +270,6 @@ export interface Flow {
   rule: string | null;
   status: number | null;
 }
-
 export interface HealthReply {
   /**
    * The sessions used within their ttl (30 minutes for `default`), by anyone: proxied traffic, or an API call that
@@ -250,9 +303,91 @@ export interface HealthReply {
   started_by: string;
   version: string;
 }
-
 export interface Problem {
   detail: string;
   status: number;
   title: string;
+}
+export interface RunsReply {
+  runs: RunHeader[];
+}
+export interface RunHeader {
+  id: string;
+  ordinal: number;
+  saved_ms: number;
+  total: number;
+  verdict: Verdict | null;
+  version: number;
+}
+export interface SavedRun {
+  checks: SavedCheck[];
+  flows: Flow[];
+  har: unknown;
+  header: RunHeader;
+  marks: string[];
+  omitted: Omitted;
+  rules: SavedRule[];
+}
+export interface SavedCheck {
+  count: number;
+  passed: boolean;
+}
+export interface Omitted {
+  bodies: boolean;
+  connection_only: number;
+  evicted_flows: number;
+  identifiers: boolean;
+  rules_and_marks: number;
+}
+export interface SavedRule {
+  action: string;
+  after: number;
+  disarmed: boolean;
+  hits: number;
+  id: string;
+  match_fields: string[];
+  matches: number;
+  probability: number | null;
+  status: number | null;
+  times: number | null;
+  window_ms: number | null;
+}
+export interface SessionCreated {
+  name: string;
+  port: number | null;
+  run_id?: string;
+}
+export interface SessionEnded {
+  ended: string;
+  expectations: ExpectationResult[];
+  flows: Summary;
+  har?: unknown;
+  rules: RuleStatus[];
+  run?: RunReceipt;
+}
+export interface ExpectationResult {
+  count: number;
+  name: string;
+  passed: boolean;
+}
+export interface Summary {
+  by_outcome: {
+    [k: string]: number;
+  };
+  by_rule: {
+    [k: string]: number;
+  };
+  total: number;
+}
+export interface RuleStatus {
+  arm: number;
+  hits: number;
+  id: string;
+  matches: number;
+  remaining: number | null;
+}
+export interface RunReceipt {
+  id: string;
+  state: SaveState;
+  verdict: Verdict | null;
 }

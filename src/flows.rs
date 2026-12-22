@@ -10,8 +10,10 @@ use serde::Serialize;
 
 const KEEP: usize = 10_000;
 
-#[derive(schemars::JsonSchema, Debug, Clone, Serialize, PartialEq)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, serde::Deserialize, PartialEq)]
 pub struct Flow {
+    #[serde(skip)]
+    pub arm: Option<u64>,
     pub id: u64,
     /// Milliseconds since the proxy started.
     pub at_ms: u64,
@@ -39,7 +41,7 @@ pub struct Flow {
     pub change: u64,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, PartialEq, Default, schemars::JsonSchema)]
 pub struct Summary {
     pub total: u64,
     pub by_outcome: BTreeMap<String, u64>,
@@ -132,6 +134,7 @@ impl Default for FlowLog {
 /// A flow being built: fill in what's known, then `record` it.
 #[derive(Debug, Clone, Default)]
 pub struct NewFlow {
+    pub arm: Option<u64>,
     pub host: String,
     /// The port, when it isn't 443.
     pub port: Option<u16>,
@@ -160,6 +163,7 @@ impl FlowLog {
         }
         self.kept.last = next_change();
         self.kept.rows.push_back(Flow {
+            arm: f.arm,
             id,
             at_ms: started.duration_since(self.started).as_millis() as u64,
             host: f.host,
@@ -593,6 +597,7 @@ mod tests {
             outcome: "served".into(),
             rule: Some("bills-down".into()),
             duration_ms: 1,
+            arm: None,
             started: None,
             receive_ms: None,
             change: 0,

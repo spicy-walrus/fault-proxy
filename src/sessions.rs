@@ -27,7 +27,7 @@ pub struct Client {
 }
 
 /// Which clients a session claims. Empty: only reachable by name (the header) or as `default`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ClientMatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -5,7 +5,7 @@
 1. Fault and mock the HTTPS traffic of **real, unmodified app builds** on Android emulators, real Android
    phones, real iPhones, the iOS Simulator and browsers.
 2. Let tests **arm and disarm faults per step** through a local API, and let AI agents do the same over MCP.
-3. Support **connection-level faults** (reset, hang, truncate, slow drip, TLS failure, HTTP/2 stream reset),
+3. Support **connection-level faults** (reset, close, hang, truncate, slow drip),
    not just status codes.
 4. One **declarative rule format** (YAML or JSON) shared by every client, validated by a JSON Schema.
 5. **Evidence**: a machine-readable summary per run (matches, serves, pass-throughs, blocked writes,

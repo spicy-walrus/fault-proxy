@@ -330,6 +330,7 @@ pub struct Engine {
     recorded: u64,
     /// Bytes held by `seen` (approximate), kept under SEEN_BUDGET.
     seen_bytes: usize,
+    seed: u64,
     rng: SplitMix64,
     pub write_block: bool,
     next_id: u64,
@@ -436,6 +437,7 @@ impl Engine {
             resets: 0,
             reset_at: None,
             requests: 0,
+            seed,
             rng: SplitMix64(seed),
             write_block: true,
             next_id: 1,
@@ -544,6 +546,13 @@ impl Engine {
     /// Disarm rule `id` only if it is still the arming `arm` (see `arm_of`): a rule re-armed since is left alone.
     pub fn disarm_arm(&mut self, id: &str, arm: u64) -> bool {
         self.arm_of(id) == Some(arm) && self.disarm(id)
+    }
+
+    /// A change got an answer of another status, to a request that `started` then: it waits for the next.
+    pub fn give_back(&mut self, arm: u64, started: Instant) {
+        if !self.before_reset(started) && let Some(r) = self.rules.iter_mut().find(|r| r.arm == arm) {
+            r.hits = r.hits.saturating_sub(1);
+        }
     }
 
     /// The arming token of armed rule `id`.
@@ -999,6 +1008,7 @@ impl Engine {
         self.resets += 1;
         self.reset_at = Some(now);
         self.requests = 0;
+        self.rng = SplitMix64(self.seed);
         self.seen.clear();
         self.seen_bytes = 0;
         self.last_armed = now;
@@ -1111,10 +1121,12 @@ fn check_fields(m: &Match, c: &Compiled, req: &Request<'_>, mut failed: impl FnM
             .filter(|p| !p.is_empty())
             .map(|p| p.split_once('=').unwrap_or((p, "")))
             .collect();
-        let value = |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| *v);
+        // As the app meant it (`hello world` is sent as `hello%20world` or `hello+world`), or written just as it is sent.
+        let is = |sent: &str, want: &str| sent == want || crate::flows::percent_decode(sent).is_ok_and(|sent| sent == want);
+        let value = |name: &str| pairs.iter().find(|(k, _)| is(k, name)).map(|(_, v)| *v);
         for (name, q) in &m.query {
             let ok = match q {
-                QueryMatch::Equals(want) => value(name) == Some(want.as_str()),
+                QueryMatch::Equals(want) => value(name).is_some_and(|v| is(v, want)),
                 QueryMatch::Present { present } => value(name).is_some() == *present,
                 QueryMatch::Absent { absent } => value(name).is_none() == *absent,
             };

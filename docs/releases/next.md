@@ -2,9 +2,19 @@
 
 **Make one request fail with one command,** no rules file. Phones come and go without a restart, and web pages can read the answers fault-proxy makes.
 
+## Before you update: rule files that are now refused
+
+`fault-proxy lint app.yaml` finds each of these and says what to write. `serve --rules` doesn't start with such a file.
+
+- **`fail` with `tls_alert`, `h2_rst_stream` or `dns_fail`:** write `close`. They only ever closed the connection, though the results said something else. Their options
+  `alert`, `error_code` and `dns_answer` never did anything: take them out.
+- **An option that its `kind` doesn't use,** such as `reset` with `after_bytes`.
+- **A path that no request can have:** `/items/{id}.json` or `/x/{a}-{b}` (use `path_regex`), `/a b` or `/müller` (write `/a%20b`, `/m%C3%BCller`).
+- **A limit left empty,** such as `times:`. It meant no limit, so a fault meant for once went on. In JSON, `"times": null` is refused too.
+
 ## Upgrading
 
-From 0.4.0 or 0.4.1: end your sessions, stop the daemon, [replace the program](../install.md#updating) and start it with the same options. Restart any agent
+From 0.4.0 or 0.4.1: check your rule files as above, then end your sessions, stop the daemon, [replace the program](../install.md#updating) and start it with the same options. Restart any agent
 that uses `fault-proxy mcp`: [three of its tools have a new name](#what-changed).
 
 ## New
@@ -26,6 +36,9 @@ that uses `fault-proxy mcp`: [three of its tools have a new name](#what-changed)
 - **A rule by hand that lets requests go on** is placed behind a `fail` for the same requests, unless `position` is `first` (in the API and the MCP tools). The reply says so.
 - **A browser's question before a request** (`OPTIONS`) uses up no rule and counts for no expectation or `wait`, except those that name `OPTIONS`.
 - **A removed phone's address** in the tunnel goes to another only after all the others have had their turn.
+- **`probability` starts again after a `reset`,** so a run can be repeated. A script that resets to get other draws gets the same ones now: give the session another `seed`.
+- **`query`** compares what the app meant: `hello world` matches `hello%20world` and `hello+world`. A value written as it is sent still matches. Names are read the same way, so
+  `q: { absent: true }` doesn't match a request with `%71=1` any more.
 - **A phone or a proxy port with a session of its own can't use another session.** A request there whose `X-Fault-Session` header names a different one gets a 403, isn't sent,
   and is `blocked` with the reason in `flows`. It used to run under the other session's rules and `allow_writes`. Browsers that share the main port still pick by the header.
 - **`truncate` when the API breaks off first** is `upstream-error`, and the app gets a 502. It used to read `failed:truncate`, a fault that was never served.
@@ -43,4 +56,8 @@ that uses `fault-proxy mcp`: [three of its tools have a new name](#what-changed)
 - **On a Mac, `wg peer rm phone`** no longer removes `Phone`.
 - **A target can be an IP address,** IPv4 or IPv6. No such target worked before.
 - **A phone's DNS question** is answered only by the resolver that was asked.
+- **A change to an answer waits** when the next answer has another status, such as a 401 before a new token, and the row in `flows` says why. It used to be used up. Another page of
+  the same list still uses it up: the query doesn't count.
+- **`equals: 10`** matches `10.0`. Long ids are still compared exactly.
+- **`flows --host`** no longer minds capitals and takes `*.example.com`, as in rules.
 <!-- list B: one line for each branch as it is merged -->

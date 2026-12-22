@@ -417,7 +417,7 @@ impl FlowFilter {
     }
 
     pub fn matches(&self, flow: &Flow) -> bool {
-        self.host.as_deref().is_none_or(|h| flow.host == h)
+        self.host.as_deref().is_none_or(|h| crate::rules::host_matches(h, &flow.host))
             && self.outcome.as_deref().is_none_or(|o| flow.outcome == o)
             && self.path.as_ref().is_none_or(|p| flow.path.as_deref().is_some_and(|fp| p.matches(fp)))
             && self.method.as_deref().is_none_or(|m| flow.method.as_deref().is_some_and(|fm| fm.eq_ignore_ascii_case(m)))
@@ -428,7 +428,7 @@ impl FlowFilter {
 }
 
 /// Decode `%XX` escapes and `+` as a space (form encoding, as URLSearchParams sends); a literal plus is `%2B`.
-fn percent_decode(s: &str) -> Result<String, String> {
+pub(crate) fn percent_decode(s: &str) -> Result<String, String> {
     let bad = || format!("bad escape in {s}");
     let mut out = Vec::with_capacity(s.len());
     let mut rest = s.as_bytes();
@@ -680,6 +680,7 @@ mod tests {
         assert!(f(""), "no filter matches everything");
         assert!(f("host=api.example.com&outcome=served&method=post&status=503&rule=bills-down&since=6"));
         assert!(f("path=%2Fv1%2Fbills%2F%7Bid%7D") && f("path=/v1/**"));
+        assert!(f("host=API.Example.com") && f("host=*.example.com"), "a host is written as in rules");
         for miss in ["host=other", "outcome=forwarded", "path=/v1/accounts/{id}", "method=GET", "status=200", "rule=other", "since=7"] {
             assert!(!f(miss), "{miss} should not match");
         }

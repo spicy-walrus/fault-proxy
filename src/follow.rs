@@ -244,12 +244,12 @@ mod tests {
 
     #[test]
     fn a_line_has_straight_columns_and_cannot_steer_the_terminal() {
-        let tunnel = json!({"id": 12345, "at_ms": 5, "host": "h\u{1b}[2J", "port": 8443, "method": null, "path": null, "status": null, "outcome": "failed:h2_rst_stream", "rule": null, "duration_ms": 61000});
+        let tunnel = json!({"id": 12345, "at_ms": 5, "host": "h\u{1b}[2J", "port": 8443, "method": null, "path": null, "status": null, "outcome": "failed:reset", "rule": null, "duration_ms": 61000});
         let other = json!({"id": 8, "at_ms": 5, "host": "h", "method": "GET", "path": "/caf\u{e9}\u{9b}2J\n", "status": 200, "outcome": "forwarded", "rule": null, "duration_ms": 3});
         assert_eq!(
             printed("", false, &[("flows", json!({"flows": [row(7, 503), tunnel, other]}))]).0,
             "    7  served               GET     503      12 ms  api.example.com/v1/bills\n\
-             12345  failed:h2_rst_stream -         -   61000 ms  h\\u{1b}[2J:8443\n    \
+             12345  failed:reset         -         -   61000 ms  h\\u{1b}[2J:8443\n    \
              8  forwarded            GET     200       3 ms  h/caf\u{e9}\\u{9b}2J\\u{a}\n"
         );
     }

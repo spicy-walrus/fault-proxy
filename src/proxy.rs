@@ -821,7 +821,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 Err(e) => upstream_error(e, rule.as_deref()),
             }
         }
-        Decision::Rule { rule_id, action, answer, .. } => match action {
+        Decision::Rule { arm, rule_id, action, answer, from_flow } => match action {
             Action::Respond(_) => {
                 let answer = answer.unwrap_or_default();
                 if let Some(ms) = answer.delay_ms {
@@ -895,7 +895,14 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 }
                 let refused = plain && resp.status() == StatusCode::NOT_ACCEPTABLE;
                 let (resp, outcome, reason) = rewrite_response(resp, &fw, head).await?;
-                let reason = reason.or_else(|| refused.then(|| REFUSED_PLAIN.into()));
+                // Another status than the changed answer had, such as a 401 before a retry.
+                if from_flow
+                    && outcome == "forwarded"
+                    && let Some(s) = shared.sessions.lock().ok().as_mut().and_then(|s| s.by_instance_mut(session))
+                {
+                    s.engine.give_back(arm, started);
+                }
+                let reason = refused.then(|| REFUSED_PLAIN.into()).or(reason);
                 let outcome = if to.is_some() && outcome == "forwarded" { "rerouted" } else { outcome };
                 let delayed = fw.delay_ms > 0 || fw.response_delay_ms > 0;
                 let flow = flow(Some(resp.status().as_u16()), outcome, Some(&rule_id));
@@ -949,9 +956,6 @@ fn fail_name(kind: FailKind) -> &'static str {
         FailKind::Truncate => "truncate",
         FailKind::SlowBody => "slow_body",
         FailKind::Malformed => "malformed",
-        FailKind::TlsAlert => "tls_alert",
-        FailKind::H2RstStream => "h2_rst_stream",
-        FailKind::DnsFail => "dns_fail",
     }
 }
 
@@ -1172,7 +1176,9 @@ const ENCODINGS: [&str; 6] = ["gzip", "x-gzip", "deflate", "br", "zstd", "compre
 async fn rewrite_response(resp: Response, fw: &Forward, head: bool) -> Result<(Response, &'static str, Option<String>), BoxError> {
     let Some(rw) = &fw.rewrite else { return Ok((resp, "forwarded", None)) };
     if !rw.only_status.contains(&resp.status().as_u16()) {
-        return Ok((resp, "forwarded", None));
+        let only = rw.only_status.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
+        let why = format!("the answer's status is {}, and the rule changes only {only}: passed on as it came", resp.status().as_u16());
+        return Ok((resp, "forwarded", Some(why)));
     }
     let (mut parts, body) = resp.into_parts();
     let apply_head = |parts: &mut rama::http::response::Parts| -> Result<(), BoxError> {
@@ -1277,9 +1283,8 @@ fn until_gone(data: Vec<u8>) -> (Bytes, tokio::sync::oneshot::Receiver<()>) {
 async fn fail(f: &Fail, real: Option<Response>, head: bool) -> Result<(Response, Option<String>), BoxError> {
     match f.kind {
         // No response at all: the server drops the connection.
-        // Explicit mode can't send a TLS alert, an HTTP/2 stream reset or a DNS failure yet: those drop the connection.
         FailKind::Reset => Err(Box::new(DropConnection { reset: true })),
-        FailKind::Close | FailKind::TlsAlert | FailKind::H2RstStream | FailKind::DnsFail => Err(Box::new(DropConnection { reset: false })),
+        FailKind::Close => Err(Box::new(DropConnection { reset: false })),
         FailKind::Hang => {
             tokio::time::sleep(Duration::from_millis(f.for_ms.unwrap_or(10 * 60 * 1000))).await;
             Err(Box::new(DropConnection { reset: false }))

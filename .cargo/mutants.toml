@@ -4,6 +4,7 @@
 # body streaming they use (pacing, capture copy, bounded reads) lives in body.rs, tested with paused time, and is.
 examine_globs = [
   "src/engine.rs",
+  "src/fail.rs",
   "src/rules.rs",
   "src/yaml.rs",
   "src/sessions.rs",

@@ -1,4 +1,4 @@
-//! Reading just enough of a connection or packet to route it: TLS SNI, DNS question names.
+//! Reading just enough of a connection or packet to route it: TLS SNI, a plain request's host, DNS questions.
 
 /// The handshake bytes carried by the TLS records at the start of `data` (consecutive records of type 22,
 /// payloads joined), and whether the first handshake message is complete in them. A ClientHello may span records.
@@ -56,6 +56,11 @@ pub fn tls_sni(data: &[u8]) -> Option<String> {
 
 /// First question name of a DNS message.
 pub fn dns_qname(msg: &[u8]) -> Option<String> {
+    dns_question(msg).map(|(name, _)| name)
+}
+
+/// The first question's name, and where it ends: its type and class follow.
+fn dns_question(msg: &[u8]) -> Option<(String, usize)> {
     let mut at = 12;
     let mut labels = Vec::new();
     loop {
@@ -69,18 +74,93 @@ pub fn dns_qname(msg: &[u8]) -> Option<String> {
         labels.push(String::from_utf8_lossy(msg.get(at + 1..at + 1 + len)?).to_ascii_lowercase());
         at += 1 + len;
     }
-    (!labels.is_empty()).then(|| labels.join("."))
+    (!labels.is_empty()).then(|| (labels.join("."), at + 1))
 }
 
-/// An NXDOMAIN answer to `query` (same id and question). Used for `_dns.resolver.arpa`, so phones don't
-/// discover an encrypted resolver and keep using plain DNS through the tunnel.
-pub fn dns_nxdomain(query: &[u8]) -> Option<Vec<u8>> {
-    if query.len() < 12 {
-        return None;
-    }
-    let mut answer = query.to_vec();
-    answer[2] = 0x80 | (query[2] & 0x01); // QR = response, keep RD
-    answer[3] = 0x80 | 0x03; // RA, RCODE = NXDOMAIN
-    answer[6..12].fill(0); // no answer, authority or additional records
+/// Our own answer to a phone's DNS question, for those that would take it past the proxy. None: the resolver's to answer.
+/// - `_dns.resolver.arpa` doesn't exist: the phone doesn't discover an encrypted resolver and keeps using this one.
+/// - AAAA (28) has no records: the tunnel carries IPv4 only, so an IPv6 connection would go around it or nowhere.
+/// - SVCB (64) and HTTPS (65) have none: they carry the keys for Encrypted Client Hello, which hides a target's name.
+pub fn dns_own_answer(query: &[u8]) -> Option<Vec<u8>> {
+    let (name, end) = dns_question(query)?;
+    let kind = query.get(end..end + 4)?;
+    let code = match kind {
+        _ if name == "_dns.resolver.arpa" => 3, // NXDOMAIN
+        [0, 28 | 64 | 65, _, _] => 0,
+        _ => return None,
+    };
+    let mut answer = query[..end + 4].to_vec(); // without what followed the question (EDNS): it isn't counted below
+    answer[2] = 0x80 | (query[2] & 0x79); // a response, to the same kind of query, keeping RD
+    answer[3] = 0x80 | code; // RA
+    answer[4..12].copy_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]); // the question, and no records
     Some(answer)
+}
+
+/// What the start of a plain HTTP/1 request says about its host.
+#[derive(Debug, PartialEq)]
+pub enum PlainHttp {
+    No,
+    /// It is, or may be, one whose host is still to come.
+    Unfinished,
+    /// The host in its request line, else its `Host` header, else "".
+    Host(String),
+}
+
+pub fn plain_http(data: &[u8]) -> PlainHttp {
+    let method = data.iter().take_while(|b| b.is_ascii_uppercase() || **b == b'-').count();
+    if method == 0 || method > 32 || data.get(method).is_some_and(|b| *b != b' ') {
+        return PlainHttp::No;
+    }
+    let text = String::from_utf8_lossy(data);
+    let mut lines = text.split_inclusive('\n').filter(|l| l.ends_with('\n')).map(str::trim_end); // whole lines only
+    let Some(first) = lines.next() else { return PlainHttp::Unfinished };
+    let [_, target, "HTTP/1.1" | "HTTP/1.0"] = first.split_whitespace().collect::<Vec<_>>()[..] else { return PlainHttp::No };
+    let mut authority = target.split_once("://").map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or_default());
+    while authority.is_none() {
+        match lines.next() {
+            None => return PlainHttp::Unfinished,
+            Some("") => authority = Some(""),
+            Some(line) => authority = line.split_once(':').filter(|(name, _)| name.trim().eq_ignore_ascii_case("host")).map(|(_, value)| value.trim()),
+        }
+    }
+    let host = authority.unwrap_or_default();
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    let host = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next(),
+        None => host.split(':').next(),
+    };
+    PlainHttp::Host(host.unwrap_or_default().to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plain_requests_host_is_known_as_soon_as_it_is_whole() {
+        let host = |h: &str| PlainHttp::Host(h.into());
+        for (sent, is) in [
+            ("GET / HTTP/1.1\r\nHost: API.example.com:8080\r\n", host("api.example.com")),
+            ("GET / HTTP/1.1\nx: Host: no\nHOST :api.example.com\n", host("api.example.com")),
+            ("GET http://user:pw@api.example.com:80/x?u=http://b/ HTTP/1.1\r\n", host("api.example.com")),
+            ("GET http://api.example.com HTTP/1.0\r\n", host("api.example.com")),
+            ("GET / HTTP/1.1\r\nHost: [2001:DB8::1]:80\r\n", host("2001:db8::1")),
+            ("M-SEARCH * HTTP/1.1\r\nHost: a\r\n", host("a")),
+            ("GET / HTTP/1.0\r\n\r\nHost: body\r\n", host("")),
+            ("GET / HTTP/1.1\r\nHost: api.exam", PlainHttp::Unfinished),
+            ("GET / HTTP/1.1\r\nAccept: */*\r\n", PlainHttp::Unfinished),
+            ("GET / HT", PlainHttp::Unfinished),
+            ("PO", PlainHttp::Unfinished),
+            ("", PlainHttp::No),
+            ("get / HTTP/1.1\r\n", PlainHttp::No),
+            ("SSH-2.0-OpenSSH_10\r\n", PlainHttp::No),
+            ("NICK someone\r\n", PlainHttp::No),
+            ("PRI * HTTP/2.0\r\n\r\n", PlainHttp::No),
+            ("\u{16}\u{3}\u{1}", PlainHttp::No),
+        ] {
+            assert_eq!(plain_http(sent.as_bytes()), is, "{sent:?}");
+        }
+        assert_eq!(plain_http(&[b'A'; 32]), PlainHttp::Unfinished);
+        assert_eq!(plain_http(&[b'A'; 33]), PlainHttp::No);
+    }
 }

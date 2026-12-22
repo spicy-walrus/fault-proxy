@@ -11,7 +11,7 @@ use fault_proxy::ca::{self, Ca};
 use fault_proxy::proxy::{ProxyConfig, Shared};
 use fault_proxy::rules;
 use fault_proxy::sessions::Sessions;
-use fault_proxy::sniff::{dns_nxdomain, dns_qname, tls_sni};
+use fault_proxy::sniff::{dns_own_answer, dns_qname, tls_sni};
 use fault_proxy::wireguard::{self, PeerFile, SERVER_IP, WgCore};
 
 fn temp_config(tag: &str) -> std::path::PathBuf {
@@ -110,8 +110,24 @@ fn sniffing_helpers() {
     assert_eq!(tls_sni(b"GET / HTTP/1.1\r\n"), None);
     let q = dns_query("_dns.resolver.arpa");
     assert_eq!(dns_qname(&q).as_deref(), Some("_dns.resolver.arpa"));
-    let a = dns_nxdomain(&q).unwrap();
+    let a = dns_own_answer(&q).unwrap();
     assert_eq!((a[2] & 0x80, a[3] & 0x0f), (0x80, 3));
+    // Questions whose answer would take a phone past the proxy have no records; every other goes to the resolver.
+    for (kind, ours) in [(1u8, false), (5, false), (15, false), (16, false), (28, true), (64, true), (65, true), (255, false)] {
+        let mut q = dns_query("API.example.com");
+        let end = q.len();
+        q[end - 3] = kind;
+        let question = q.clone();
+        q[11] = 1; // and an EDNS record, as phones send
+        q.extend([0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0]);
+        let answer = dns_own_answer(&q);
+        assert_eq!(answer.is_some(), ours, "type {kind}");
+        let Some(a) = answer else { continue };
+        assert_eq!(a[..2], q[..2], "the same id");
+        assert_eq!(a[2..12], [0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0], "no error, one question, no records");
+        assert_eq!(a[12..], question[12..], "nothing after the question");
+    }
+    assert_eq!(dns_own_answer(&dns_query("example.com")[..20]), None, "cut short");
 }
 
 #[test]
@@ -121,6 +137,8 @@ fn peers_get_their_own_keys_and_addresses() {
     let b = wireguard::add_peer(&dir, "samsung").unwrap();
     assert_eq!((a.address, b.address), (Ipv4Addr::new(10, 66, 0, 2), Ipv4Addr::new(10, 66, 0, 3)));
     assert_ne!(a.public_key, b.public_key);
+    let config = wireguard::client_config(&b, &PublicKey::from(&wireguard::server_secret(&dir).unwrap()), "192.0.2.1:51820".parse().unwrap());
+    assert!(config.contains("Address = 10.66.0.3/32, fd10:6600::3/128\n") && config.contains("AllowedIPs = 0.0.0.0/0, ::/0\n"), "no way around the tunnel: {config}");
     assert!(wireguard::add_peer(&dir, "iphone").is_err(), "names are unique");
     assert!(wireguard::add_peer(&dir, "../evil").is_err(), "names can't escape the folder");
     use std::os::unix::fs::PermissionsExt as _;

@@ -112,6 +112,7 @@ Nothing can be pinned yet. See [storage, privacy and failure states](docs/spec/0
 ## Before using real traffic
 
 - Use test accounts. On decrypted connections, each session blocks methods other than GET, HEAD and OPTIONS unless it answers locally or grants `allow_writes`. Unread tunnels can carry writes.
+- WebSockets don't work on a target yet: the connection opens and carries nothing. The flow says so.
 - Start the session before the app when you can. Targeting a host closes its open tunnels. A request under way fails, but a write may already have reached the API and the app may send it again.
 - Keep the CA private key, control secret and WireGuard keys private. The [control API](docs/spec/02-control-api.md) listens on loopback port 8790.
 - `wait` uses recent requests held in memory, including queries, header values and JSON bodies (credential-like headers, by name, keep only that they were sent: `Authorization`, `Cookie`, and names with `auth`, `token`, `key`, `secret`, `session` and the like; a custom name outside that list keeps its value); that history rolls over at 10,000 requests or roughly 8 MiB per session. Expectations (`verify`) count each request as it happens, so nothing rolls out of them.

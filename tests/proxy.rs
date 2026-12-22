@@ -98,6 +98,13 @@ async fn upstream(scope: &rama::graceful::Scope, connections: Arc<AtomicUsize>, 
                             lost.notify_one();
                             return std::future::pending().await;
                         }
+                        if req.uri().request_target().starts_with("/ws") {
+                            let mut resp = Response::new(Body::empty());
+                            *resp.status_mut() = rama::http::StatusCode::SWITCHING_PROTOCOLS;
+                            resp.headers_mut().insert("connection", "Upgrade".parse().unwrap());
+                            resp.headers_mut().insert("upgrade", "websocket".parse().unwrap());
+                            return Ok::<_, Infallible>(resp);
+                        }
                         if req.uri().request_target() == "/huge" {
                             // About 9 MB of JSON: over the 8 MB a body rewrite reads.
                             let chunks = std::iter::once(rama::bytes::Bytes::from_static(b"{\"blob\": \""))
@@ -433,7 +440,11 @@ async fn non_targets_tunnel_unread_but_never_to_private_addresses_by_default() {
 
 /// A plain CONNECT-only upstream proxy (Proxyman's role): logs each request line, then relays.
 async fn connect_proxy() -> (SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    connect_proxy_on("127.0.0.1:0".parse().unwrap()).await
+}
+
+async fn connect_proxy_on(addr: SocketAddr) -> (SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind(addr).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = log.clone();
@@ -483,6 +494,50 @@ async fn an_upstream_proxy_carries_forwarded_requests_and_tunnels() {
     let h = harness_via("version: 1\ntargets: [api.example.com]\n", true, Some("127.0.0.1:1".into())).await;
     assert!(https(&h, &h.upstream_ca, &get("/hello")).await.is_err());
     assert_eq!(default_summary(&h).by_outcome.get("upstream-error"), Some(&1));
+}
+
+#[tokio::test]
+async fn an_upstream_proxy_that_comes_back_is_used_at_once() {
+    let gone = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let h = harness_via("version: 1\ntargets: [localhost]\n", true, Some(gone.to_string())).await;
+    assert!(https(&h, &h.proxy_ca, &get("/a")).await.unwrap().starts_with("HTTP/1.1 502"));
+    connect_proxy_on(gone).await;
+    let resp = https(&h, &h.proxy_ca, &get("/b")).await.unwrap();
+    assert!(resp.contains(r#""path":"/b""#), "the next request, not one in a minute: {resp}");
+}
+
+#[tokio::test]
+async fn a_phone_left_alone_keeps_its_session_and_its_write_block() {
+    let h = harness("version: 1\n", true).await;
+    let lane = |more: &str| format!(r#"{{"name": "phone", "client": {{"source": "127.0.0.1"}}, "document": "version: 1\ntargets: [localhost]\n"{more}}}"#);
+    let pay = "POST /v1/pay HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let days = Instant::now() + Duration::from_secs(3 * 24 * 60 * 60);
+    h.control.ok("POST", "/v1/sessions", Some(&lane(""))).await.unwrap();
+    assert!(h.shared.sessions.lock().unwrap().expire(days).is_empty(), "nothing takes its traffic when it ends");
+    assert!(https(&h, &h.proxy_ca, pay).await.unwrap().starts_with("HTTP/1.1 403"));
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0);
+    h.control.ok("DELETE", "/v1/sessions/phone", None).await.unwrap();
+    h.control.ok("POST", "/v1/sessions", Some(&lane(r#", "ttl_secs": 60"#))).await.unwrap();
+    assert_eq!(h.shared.sessions.lock().unwrap().expire(days), ["phone"], "an idle limit that was asked for is kept");
+}
+
+#[tokio::test]
+async fn a_websocket_says_why_it_closes() {
+    let h = harness("version: 1\ntargets: [localhost]\nrules:\n  - match: { query: { ruled: '1' } }\n    forward: {}\n", true).await;
+    let (h1, ..) = upstream(&h._scope, Arc::default(), false).await;
+    // Over HTTP/2 the server can't answer an upgrade at all.
+    for (path, port, status) in [("/ws", h1, 101), ("/ws?ruled=1", h1, 101), ("/ws", h.upstream_port, 502)] {
+        let ask = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+        let mut tls = tls_via(h.proxy, port, &h.proxy_ca).await.unwrap();
+        tls.write_all(ask.as_bytes()).await.unwrap();
+        let mut head = [0; 12];
+        tls.read_exact(&mut head).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&head), format!("HTTP/1.1 {status}"));
+        let flow = h.control.ok("GET", "/v1/sessions/default/flows?limit=1", None).await.unwrap()["flows"][0].clone();
+        assert!(flow["status"] == status && flow["reason"].as_str().is_some_and(|r| r.contains("WebSocket")), "{flow}");
+    }
+    https(&h, &h.proxy_ca, &get("/plain")).await.unwrap();
+    assert!(h.control.ok("GET", "/v1/sessions/default/flows?limit=1", None).await.unwrap()["flows"][0]["reason"].is_null());
 }
 
 #[tokio::test]

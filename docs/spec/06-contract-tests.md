@@ -189,6 +189,14 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
     with a warning. It is the same from the command line
     and through the API. JSON, whole or pasted into a file with its quoted keys, is read as JSON.
 
+## One fault from a few words
+
+107. A failed payment, an ended login and no connection hold until undone, for every method they name, and none of it reaches the API, ahead of any rule
+    that was there. A read fails once.
+107. For a write the session lets through, a number of times is refused unless the caller says that the next one is real.
+107. What is missing is an error that names what it could be. A guess is shown and can't be armed.
+107. The sentence says what the app gets, whether the API is called, how long it holds, and what comes after, other rules included.
+
 ## MCP
 
 23. Every tool in [03](03-mcp.md)'s tables (not its planned list) is listed with the documented annotations.

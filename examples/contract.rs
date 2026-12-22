@@ -3,6 +3,7 @@ use fault_proxy::{
     runs::{DeletedRun, RunsReply, SavedRun},
     devices::DevicesReply,
     doctor::DoctorReply,
+    fail::{Ask, FailReply},
     rules::Rule,
     simulator::{SimulatorReply, Undone},
 };
@@ -36,8 +37,10 @@ fn main() {
         serde_json::json!({
             "rule": schemars::schema_for!(Rule),
             "createSession": schemars::schema_for!(CreateSession),
+            "fail": schemars::schema_for!(Ask),
             "replies": {
                 "FlowsReply": output::<FlowsReply>(), "ChangeReply": output::<ChangeReply>(), "CaptureReply": output::<CaptureReply>(),
+                "FailReply": output::<FailReply>(),
                 "SessionsReply": output::<SessionsReply>(), "SessionReply": output::<SessionReply>(),
                 "RulesReply": output::<RulesReply>(), "MarkReply": output::<MarkReply>(),
                 "Problem": output::<Problem>(),

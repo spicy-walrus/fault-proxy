@@ -1064,6 +1064,70 @@ async fn mcp_lists_annotated_tools_and_a_shortcut_arms_exactly_what_it_returns()
     assert_eq!(reply(&mut lines, 8).await["result"]["structuredContent"]["current"], "agent-1");
 }
 
+#[tokio::test]
+async fn a_failed_payment_never_reaches_the_api_until_it_is_undone_and_one_word_ends_a_login() {
+    use serde_json::json;
+    let h = harness(&format!("{TARGET}allow_writes: [{{ method: POST, path: \"/**\" }}]\n"), false).await;
+    let fail = async |v: serde_json::Value| h.control.call("POST", "/v1/sessions/default/fail", Some(&v.to_string())).await.unwrap();
+    let post = |path: &str| format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+    let hits = || h.upstream_hits.load(Ordering::SeqCst);
+
+    let (status, seen) = fail(json!({"what": "payment", "path": "/v1/pay", "arm": false})).await;
+    assert!(status == 200 && seen.get("id").is_none() && seen.get("arm").is_none(), "{seen}");
+    assert!(https(&h, &h.proxy_ca, &post("/v1/pay")).await.unwrap().starts_with("HTTP/1.1 200"), "only looked at");
+    // Ahead of a rule that was there.
+    h.control.ok("POST", "/v1/sessions/default/rules", Some(r#"{"id": "older", "match": {"path": "/v1/pay"}, "pass": true}"#)).await.unwrap();
+    let before = hits();
+    let (status, made) = fail(json!({"what": "payment", "path": "/v1/pay"})).await;
+    assert_eq!((status, &made["id"], &made["until_undone"], &made["outcome"]), (201, &json!("fail-1"), &json!(true), &json!("served")), "{made}");
+    for _ in 0..3 {
+        let refused = https(&h, &h.proxy_ca, &post("/v1/pay")).await.unwrap();
+        assert!(refused.starts_with("HTTP/1.1 402") && refused.contains(r#""error":"Payment Required""#), "{refused}");
+    }
+    assert_eq!(hits(), before, "none was real");
+    h.control.ok("DELETE", &format!("/v1/sessions/default/rules/fail-1?arm={}", made["arm"]), None).await.unwrap();
+    assert!(https(&h, &h.proxy_ca, &post("/v1/pay")).await.unwrap().starts_with("HTTP/1.1 200"), "undone");
+
+    // Every method, so the refresh is refused too, with the header a 401 must have.
+    let before = hits();
+    let (_, made) = fail(json!({"what": "login"})).await;
+    assert_eq!(made["id"], "fail-2", "an id is not used again");
+    for request in [get("/v1/me"), post("/v1/refresh")] {
+        let refused = https(&h, &h.proxy_ca, &request).await.unwrap().to_ascii_lowercase();
+        assert!(refused.starts_with("http/1.1 401") && refused.contains("www-authenticate: bearer"), "{refused}");
+    }
+    h.control.ok("DELETE", "/v1/sessions/default/rules/fail-2", None).await.unwrap();
+    let (_, made) = fail(json!({"what": "no-connection"})).await;
+    for request in [get("/v1/me"), post("/v1/pay")] {
+        assert!(https(&h, &h.proxy_ca, &request).await.is_err());
+    }
+    assert_eq!(hits(), before);
+    let flows = h.control.ok("GET", "/v1/sessions/default/flows?rule=fail-3", None).await.unwrap();
+    assert!(flows["flows"].as_array().unwrap().iter().all(|f| f["outcome"] == made["outcome"]) && flows["flows"].as_array().unwrap().len() == 2, "{flows}");
+    h.control.ok("DELETE", "/v1/sessions/default/rules/fail-3", None).await.unwrap();
+
+    // The two that need the real answer, and what the reply says to wait for.
+    h.control.ok("POST", "/v1/sessions/default/capture", Some(r#"{"on": true}"#)).await.unwrap();
+    https(&h, &h.proxy_ca, &get("/v1/json")).await.unwrap();
+    let (_, made) = fail(json!({"what": "empty-list", "path": "/v1/json", "list": "items", "id": "mine"})).await;
+    assert_eq!(made["id"], "mine", "{made}");
+    assert!(https(&h, &h.proxy_ca, &get("/v1/json")).await.unwrap().contains(r#""items":[]"#));
+    assert!(https(&h, &h.proxy_ca, &get("/v1/json")).await.unwrap().contains(r#""items":[1,2,3]"#), "once");
+    let (_, slow) = fail(json!({"what": "slow", "method": "GET", "path": "/v1/json", "seconds": 0.4})).await;
+    let from = std::time::Instant::now();
+    https(&h, &h.proxy_ca, &get("/v1/json")).await.unwrap();
+    assert!(from.elapsed() >= Duration::from_millis(400));
+    for (id, reply) in [("mine", &made), (slow["id"].as_str().unwrap(), &slow)] {
+        let flows = h.control.ok("GET", &format!("/v1/sessions/default/flows?rule={id}"), None).await.unwrap();
+        assert_eq!(flows["flows"][0]["outcome"], reply["outcome"], "{flows}");
+    }
+
+    for (v, status) in [(json!({"what": "nothing"}), 400), (json!({"what": "login", "path2": "/x"}), 400), (json!({"what": "payment"}), 422), (json!({"what": "login", "id": "a b"}), 422), (json!({"what": "login", "id": "mine"}), 409), (json!({"what": "error", "method": "GTE", "path": "/x", "status": 500}), 422)] {
+        let (got, why) = fail(v.clone()).await;
+        assert_eq!(got, status, "{v}: {why}");
+    }
+}
+
 /// An agent's connection to `fault-proxy mcp`.
 struct Agent {
     _child: tokio::process::Child,

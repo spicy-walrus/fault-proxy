@@ -274,6 +274,7 @@ pub struct Engine {
     rng: SplitMix64,
     pub write_block: bool,
     next_id: u64,
+    fails: u64,
     /// When a rule was last armed, or the engine reset: `wait` counts requests from here by default.
     pub last_armed: Instant,
     /// How many times the session was reset: a wait that started before a reset belongs to the run before it.
@@ -364,6 +365,7 @@ impl Engine {
             rng: SplitMix64(seed),
             write_block: true,
             next_id: 1,
+            fails: 0,
             last_armed: now,
         };
         for a in &doc.allow_writes {
@@ -543,22 +545,62 @@ impl Engine {
 
     /// Whether some request that `r` matches could pass the write block, if its action needs that. Sure only when it says no.
     fn may_ever_send(&self, r: &Rule) -> bool {
-        let methods = match &r.matcher.method {
-            Some(crate::rules::Methods::One(m)) => std::slice::from_ref(m),
-            Some(crate::rules::Methods::Many(m)) => m,
-            None => return true,
+        let reads = match &r.matcher.method {
+            Some(crate::rules::Methods::One(m)) => !is_write(m),
+            Some(crate::rules::Methods::Many(m)) => m.iter().any(|m| !is_write(m)),
+            None => true,
         };
-        if !self.write_block || !contacts_backend(&r.action) || methods.iter().any(|m| !is_write(m)) {
-            return true;
-        }
-        let to = reroute(&r.action);
-        let host = |entry: Option<&str>| match (&to, entry, &r.matcher.host) {
+        reads || !contacts_backend(&r.action) || self.write_may_go(&r.matcher, reroute(&r.action).as_ref())
+    }
+
+    /// Whether the session might let a write that `m` matches through to its real backend. Sure only when it says no.
+    pub fn write_may_pass(&self, m: &Match) -> bool {
+        self.write_may_go(m, None)
+    }
+
+    fn write_may_go(&self, m: &Match, to: Option<&Destination>) -> bool {
+        let host = |entry: Option<&str>| match (to, entry, &m.host) {
             (Some(to), entry, _) => names_server(entry, to),
             (None, Some(entry), Some(host)) => host_matches(entry, host) || host_matches(host, entry),
             _ => true,
         };
-        let path = r.matcher.path.as_deref().and_then(|p| crate::rules::PathPattern::parse(p).ok());
-        self.allow_writes.iter().any(|(a, pattern)| host(a.host.as_deref()) && methods.iter().any(|m| a.method.contains(m)) && path.as_ref().is_none_or(|p| p.overlaps(pattern)))
+        let method = |entry: &crate::rules::Methods| match &m.method {
+            None => true,
+            Some(crate::rules::Methods::One(m)) => entry.contains(m),
+            Some(crate::rules::Methods::Many(m)) => m.iter().any(|m| is_write(m) && entry.contains(m)),
+        };
+        let path = m.path.as_deref().and_then(|p| PathPattern::parse(p).ok());
+        !self.write_block || self.allow_writes.iter().any(|(a, pattern)| host(a.host.as_deref()) && method(&a.method) && path.as_ref().is_none_or(|p| p.overlaps(pattern)))
+    }
+
+    /// Whether an armed rule that can still act might be for a request that `m` matches.
+    pub fn another_rule_for(&self, m: &Match, now: Instant) -> bool {
+        let path = m.path.as_deref().and_then(|p| PathPattern::parse(p).ok());
+        let method = |other: &Option<crate::rules::Methods>| match (&m.method, other) {
+            (Some(crate::rules::Methods::One(m)), Some(other)) => other.contains(m),
+            _ => true,
+        };
+        self.rules.iter().filter(|r| matches!(r.skip(now), None | Some(Skip::After))).any(|r| {
+            let o = &r.rule.matcher;
+            let host = o.host.as_deref().zip(m.host.as_deref()).is_none_or(|(a, b)| host_matches(a, b) || host_matches(b, a));
+            host && method(&o.method) && r.compiled.path.as_ref().zip(path.as_ref()).is_none_or(|(a, b)| a.overlaps(b))
+        })
+    }
+
+    /// The session's own list of targets, not the hosts that rules name.
+    pub fn targets(&self) -> &[String] {
+        &self.targets
+    }
+
+    /// An id for the next `fail`, never given before in this session.
+    pub fn fail_id(&mut self) -> String {
+        loop {
+            self.fails += 1;
+            let id = format!("fail-{}", self.fails);
+            if !self.rules.iter().any(|r| r.id == id) {
+                return id;
+            }
+        }
     }
 
     /// Whether the write block stops `req` from reaching the backend. The one place this is decided for a target

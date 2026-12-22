@@ -443,7 +443,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 ca_sha256: fingerprint(shared.ca.cert_der()),
                 sessions,
                 orphaned_flows,
-                features: vec!["har_share".into(), "flow_stream".into(), "saved_runs_v1".into(), "devices".into(), "change_answer".into()],
+                features: vec!["har_share".into(), "flow_stream".into(), "saved_runs_v1".into(), "devices".into(), "change_answer".into(), "fail".into()],
                 started_by: shared.config.started_by.clone(),
                 open_connections,
                 active_sessions,
@@ -823,6 +823,36 @@ async fn route(req: Request, c: &Control) -> Response {
                     out.id = out.rule.id.clone();
                     out.arm = out.id.as_deref().and_then(|id| s.engine.arm_of(id));
                     out.replaced = replaced;
+                    shared.retarget();
+                    reply(StatusCode::CREATED, json!(out))
+                }
+                Err(e) => problem(StatusCode::CONFLICT, e),
+            }
+        }
+        (&Method::POST, ["v1", "sessions", name, "fail"]) => {
+            let ask: crate::fail::Ask = match serde_json::from_slice(&body) {
+                Ok(a) => a,
+                Err(e) => return problem(StatusCode::BAD_REQUEST, format!("expected {{what, method?, path?, host?, status?, seconds?, list?, times?, until_undone?, then_real?, id?, guess?, arm?}}: {e}")),
+            };
+            let mut g = sessions!();
+            let s = session!(g, name);
+            let mut out = match crate::fail::plan(&ask, s) {
+                Ok(p) => p,
+                Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e),
+            };
+            // As strict as for a rule that somebody wrote.
+            if let Err(e) = rules::parse_rule(json!(out.rule)) {
+                return problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string());
+            }
+            if !ask.arm {
+                return reply(StatusCode::OK, json!(out));
+            }
+            let id = ask.id.unwrap_or_else(|| s.engine.fail_id());
+            out.rule.id = Some(id.clone());
+            match s.engine.arm(out.rule.clone(), true, now) {
+                Ok(id) => {
+                    out.arm = s.engine.arm_of(&id);
+                    out.id = Some(id);
                     shared.retarget();
                     reply(StatusCode::CREATED, json!(out))
                 }

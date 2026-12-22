@@ -10,6 +10,9 @@ npm install --save-dev @spicy-walrus/fault-proxy
 It runs on Node 22.12 and later, from JavaScript or TypeScript, and has no dependencies. It is the client only: the
 [fault-proxy daemon](https://github.com/spicy-walrus/zesty-fault-proxy#readme) is a program of its own. Use the same version of both.
 
+It is an ES module. In a TypeScript project without `"type": "module"`, use `module: nodenext` with TypeScript 5.9, or `moduleResolution: bundler`:
+TypeScript 5.5, and `module: node16`, refuse the import.
+
 ```ts
 import { test as base } from "@playwright/test";
 import { faultProxyFixtures } from "@spicy-walrus/fault-proxy";

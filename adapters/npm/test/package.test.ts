@@ -12,7 +12,8 @@ const read = (...path: string[]) => readFileSync(join(here, ...path), "utf8");
 test("the package has the daemon's version", () => {
   const daemon = /^version = "(.*)"$/m.exec(read("..", "..", "Cargo.toml"))?.[1];
   const lock = JSON.parse(read("package-lock.json"));
-  assert.deepEqual([JSON.parse(read("package.json")).version, lock.version, lock.packages[""].version], [daemon, daemon, daemon]);
+  assert.deepEqual([JSON.parse(read("package.json")).version, lock.version, lock.packages[""].version], [daemon, daemon, daemon],
+    `in adapters/npm, run: npm version ${daemon} --no-git-tag-version`);
 });
 
 test("the built package holds only what is needed, and works once installed", () => {

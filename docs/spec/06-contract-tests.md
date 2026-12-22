@@ -199,6 +199,13 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 107. What is missing is an error that names what it could be. A guess is shown and can't be armed.
 108. The sentence says what the app gets, whether the API is called, how long it holds, and what comes after, other rules included.
 
+## Web pages
+
+109. Our own answers name the page that asked (`Origin`) and allow its cookies, unless the rule names one itself. Real answers, changed ones included, the 502
+    for a server that can't be reached, and requests without an `Origin` get nothing added. The `OPTIONS` a browser sends before a request is answered here if that
+    request would be, and by the server if not. A rule that can run out
+    leaves it to the server. It uses up no rule and counts only where `OPTIONS` is named.
+
 ## MCP
 
 23. Every tool in [03](03-mcp.md)'s tables (not its planned list) is listed with the documented annotations.

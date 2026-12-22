@@ -108,6 +108,8 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 2. **No blind decryption.** Only `targets` are decrypted. Tunnels to other hosts go to public addresses only
    (never loopback, link-local or private ranges), and resolved addresses are re-checked
    to stop DNS rebinding.
+   Any page open in a browser that goes through fault-proxy can read [fault-proxy's own answers](01-rules.md#respond--answer-locally-never-contact-the-backend), a rule's
+   fixture and the session's name in a 403 included. Use a browser of its own for tests.
 3. **Loopback-only control.** The control API binds to `127.0.0.1` and needs a bearer
    secret from a `0600` file. The proxy listener binds to loopback unless a LAN or WireGuard mode is chosen.
 4. **Device changes are journaled.** Anything changed on a device (proxy setting, `adb reverse`, installed CA)

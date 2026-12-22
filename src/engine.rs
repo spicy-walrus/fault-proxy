@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::rules::{
-    Action, Answer, BodyCheck, Count, Destination, Document, Expectation, HeaderMatch, Match, PathPattern, QueryMatch, Rule, WriteAllowance, climbs, host_matches,
+    Action, Answer, BodyCheck, Count, Destination, Document, Expectation, Forward, HeaderMatch, Match, PathPattern, QueryMatch, Rule, WriteAllowance, climbs, host_matches,
 };
 
 /// What the proxy knows about a request when it asks the engine.
@@ -29,6 +29,19 @@ pub struct Request<'a> {
     pub body_len: usize,
 }
 
+impl Request<'_> {
+    /// The method of the request a browser asks about first, if this is that question (a CORS preflight).
+    fn asks_for(&self) -> Option<&str> {
+        let header = |name: &str| self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+        header("access-control-request-method").filter(|_| self.method.eq_ignore_ascii_case("OPTIONS") && header("origin").is_some())
+    }
+}
+
+/// Whether `m` is meant for `req`. A browser's question is not the app's own request: only what names OPTIONS means it.
+fn meant_for(m: &Match, req: &Request<'_>) -> bool {
+    req.asks_for().is_none() || m.method.as_ref().is_some_and(|ms| ms.contains("OPTIONS"))
+}
+
 /// The engine's answer.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)] // one per request, never stored in bulk
@@ -43,6 +56,9 @@ pub enum Decision {
     NotAllowedThere { arm: u64, rule_id: String, host: String },
     /// A write (POST, PUT, PATCH, DELETE) to a target host that no rule answers and nothing allows.
     Blocked,
+    /// A browser asks whether a page may send a request with this method, and that one would be answered here: so is this,
+    /// with a yes. It is no request of the app's.
+    Question { method: String },
 }
 
 /// Small, seedable, dependency-free PRNG (SplitMix64) so `probability` limits are reproducible.
@@ -222,7 +238,7 @@ impl Counter {
     /// Take in what `engine` has recorded since the last look. Quick: the engine is locked meanwhile.
     pub fn look(&mut self, engine: &Engine) {
         let first = engine.recorded - engine.seen.len() as u64;
-        for s in engine.seen.iter().skip(self.next.saturating_sub(first) as usize).filter(|s| s.at >= self.since && matches(&self.matcher, &self.compiled, &s.request())) {
+        for s in engine.seen.iter().skip(self.next.saturating_sub(first) as usize).filter(|s| s.at >= self.since && meant_for(&self.matcher, &s.request()) && matches(&self.matcher, &self.compiled, &s.request())) {
             if self.body.is_empty() {
                 self.matched += 1;
             } else if !s.body_dropped {
@@ -718,7 +734,7 @@ impl Engine {
             let Some(after) = now.checked_duration_since(x.since) else { continue };
             let in_window = x.e.within_ms.is_none_or(|w| after <= Duration::from_millis(w));
             let has_keys = x.e.body_keys.is_empty() || req.body.and_then(Value::as_object).is_some_and(|o| x.e.body_keys.iter().all(|k| o.contains_key(k)));
-            if in_window && has_keys && matches(&x.e.matcher, &x.compiled, req) {
+            if in_window && has_keys && meant_for(&x.e.matcher, req) && matches(&x.e.matcher, &x.compiled, req) {
                 x.count += 1;
             }
         }
@@ -761,7 +777,7 @@ impl Engine {
         for i in 0..self.rules.len() {
             let r = &self.rules[i];
             let to = reroute(&r.rule.action);
-            if !matches(&r.rule.matcher, &r.compiled, req) || (write_blocked && to.is_none() && contacts_backend(&r.rule.action)) {
+            if !meant_for(&r.rule.matcher, req) || !matches(&r.rule.matcher, &r.compiled, req) || (write_blocked && to.is_none() && contacts_backend(&r.rule.action)) {
                 continue;
             }
             let probability = r.rule.limits.probability;
@@ -797,7 +813,46 @@ impl Engine {
         if write_blocked {
             return Decision::Blocked;
         }
-        Decision::Forward
+        req.asks_for().map_or(Decision::Forward, |method| self.answer_question(req, method, now))
+    }
+
+    /// What happens to a request that this session's rules don't judge, as another session had its host decrypted.
+    pub fn unjudged(&self, req: &Request<'_>) -> Decision {
+        match req.asks_for() {
+            Some(method) if !self.may_send(&Request { method, ..req.clone() }) => Decision::Question { method: method.into() },
+            _ => Decision::Forward,
+        }
+    }
+
+    /// Answers a browser's question where the request it asks about would be answered, and uses nothing up. The question
+    /// doesn't show that request's headers and body, nor does anyone know a chance beforehand: unless it ends here either way,
+    /// the server is asked.
+    pub fn answer_question(&self, question: &Request<'_>, method: &str, now: Instant) -> Decision {
+        let req = Request { method, ..question.clone() };
+        let write_blocked = !self.may_send(&req);
+        let (mut ends_here, mut may_go) = (false, false);
+        for r in &self.rules {
+            let mut seen = r.rule.matcher.clone();
+            seen.headers.clear();
+            seen.body.clear();
+            let to = reroute(&r.rule.action);
+            if !matches(&seen, &r.compiled, &req) || (write_blocked && to.is_none() && contacts_backend(&r.rule.action)) || r.skip(now).is_some() {
+                continue;
+            }
+            let here = to.as_ref().map_or(!contacts_backend(&r.rule.action), |to| !self.may_send_to(&req, to));
+            // One that can run out may be gone when the request comes, and that would then be real without the server's word.
+            let limits = &r.rule.limits;
+            let sure = seen == r.rule.matcher && limits.probability.is_none_or(|p| p >= 1.0) && limits.times.is_none() && limits.window_ms.is_none();
+            if sure && !here && !ends_here && let Some(to) = to {
+                let action = Action::Forward(Forward { to: Some(to.to_string()), ..Default::default() });
+                return Decision::Rule { arm: r.arm, rule_id: r.id.clone(), action, answer: None, from_flow: false };
+            }
+            (ends_here, may_go) = (ends_here || here, may_go || !here);
+            if sure {
+                return if may_go { Decision::Forward } else { Decision::Question { method: method.into() } };
+            }
+        }
+        if write_blocked && !may_go { Decision::Question { method: method.into() } } else { Decision::Forward }
     }
 
     /// `explained` for a request that is known in full (`rules explain`).
@@ -850,7 +905,9 @@ impl Engine {
             failed.sort_unstable();
             let l = &r.rule.limits;
             let to = reroute(&r.rule.action);
-            let verdict = if !failed.is_empty() {
+            let verdict = if !meant_for(&r.rule.matcher, req) {
+                "not asked: a browser's question meets only rules that name OPTIONS".into()
+            } else if !failed.is_empty() {
                 format!("no match: {}", failed.iter().map(|field| mismatch(field, &r.rule.matcher, req)).collect::<Vec<_>>().join(", "))
             } else if write_blocked && to.is_none() && contacts_backend(&r.rule.action) {
                 "matches, but would send a write to the backend that allow_writes doesn't allow: skipped".into()
@@ -897,6 +954,12 @@ impl Engine {
             let sure = result.unwrap_or_else(|| {
                 if write_blocked {
                     "blocked: a write to a target that no rule answers and allow_writes doesn't allow (403)".into()
+                } else if let Some(asked) = req.asks_for() {
+                    let answer = match self.answer_question(req, asked, now) {
+                        Decision::Question { .. } => format!("answered here with a yes, as the {asked} itself would be answered here"),
+                        _ => format!("it goes to the server the {asked} would go to"),
+                    };
+                    format!("a browser's question before a {asked}: {answer}")
                 } else {
                     "forwarded unchanged: no rule handles it".into()
                 }

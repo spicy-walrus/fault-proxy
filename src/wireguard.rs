@@ -513,7 +513,8 @@ async fn dns(mut udp: impl AsyncRead + AsyncWrite + Unpin, resolver: impl Fn() -
 
 async fn ask(query: &[u8], resolver: SocketAddr) -> Option<Vec<u8>> {
     let upstream = UdpSocket::bind(if resolver.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await.ok()?;
-    upstream.send_to(query, resolver).await.ok()?;
+    upstream.connect(resolver).await.ok()?; // only its answers are heard
+    upstream.send(query).await.ok()?;
     let mut answer = vec![0u8; 4096];
     let n = timeout(Duration::from_secs(3), upstream.recv(&mut answer)).await.ok()?.ok()?;
     answer.truncate(n);
@@ -1049,6 +1050,8 @@ mod tests {
             let mut got = [0; 512];
             let (n, from) = timeout(Duration::from_secs(5), server.recv_from(&mut got)).await.expect("the resolver of now is asked").unwrap();
             assert_eq!(got[..n], query);
+            // Somebody else is quicker: only the one that was asked is heard.
+            UdpSocket::bind("127.0.0.1:0").await.unwrap().send_to(&[66; 40], from).await.unwrap();
             server.send_to(&[answer; 40], from).await.unwrap();
             let n = timeout(Duration::from_secs(5), phone.read(&mut got)).await.expect("answered").unwrap();
             assert_eq!(got[..n], [answer; 40]);

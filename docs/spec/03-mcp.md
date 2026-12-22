@@ -27,6 +27,7 @@ Client config example (Claude Code / Codex):
   local daemon, and `doctor` to local tools).
 - **Arguments** a tool doesn't have, and those that exclude each other, are refused, and nothing is done: a misspelt `times` would arm a fault that never stops.
 - **Errors** are the tool's own answer (`isError`), always `{detail, status?}`: `detail` says why, `status` is the control API's.
+- **Gone since 0.3.0**: `wait_for` and `session_summary`. A call to one is an error that names the tool to use instead.
 - **Undo**: rule tools return the rule `id`, for `rule_disarm`, the `session` it is armed in, and `warnings` when it will never be served there. `session_create` says the same of its document, and, like
   `status`, when the daemon is of another version than this server.
 - **Paging**: `flows_list` takes `limit` (default 20, max 1000) and `since` (a flow id) to page.
@@ -43,7 +44,7 @@ Client config example (Claude Code / Codex):
 
 | Tool | Hints | Purpose |
 |---|---|---|
-| `status` | read-only | The daemon's health (version, proxy address, CA fingerprint, sessions) and this session's summary |
+| `status` | read-only | The daemon's health (version, proxy address, CA fingerprint, sessions) and this session's `summary`: counts per rule and outcome, expectation results, blocked writes |
 | `doctor` | read-only | Every check from `fault-proxy doctor`, each with its `status`, the `problem`, the evidence (`detail`) and a `fix` hint |
 
 ### Sessions
@@ -53,7 +54,6 @@ Client config example (Claude Code / Codex):
 | `session_create` | — | `{name, wireguard_peer?, source?, port?, document?, ttl_secs?, capture_bodies?, no_cache?, save_run?, label?, use?: true}`; switches to it unless `use: false`. With `save_run`, keep the `run_id` it returns |
 | `session_use` | idempotent | Make every other tool act on this session |
 | `session_list` | read-only | Sessions with rule and flow counts, and which one this connection uses |
-| `session_summary` | read-only | Counts per rule and outcome, expectation results, blocked writes |
 | `session_reset` | idempotent | Clear counters and flows, keep rules |
 | `session_end` | destructive | Disarm everything in it and return the final summary; `har_path` (+ `har_share`) also writes its HAR to a new file, and a failed write keeps the summary with `detail` saying why. A session that records a [saved run](02-control-api.md#saved-runs) needs its `run_id`; `run` then says whether it was saved |
 | `runs_list` | read-only | Saved runs on this machine, newest first: `{limit?: 20}` → `{runs, skipped, left_out}` |
@@ -100,8 +100,7 @@ segment, a trailing `**`), and optionally `method`, `host` and `times`; probabil
 | Tool | Hints | Purpose |
 |---|---|---|
 | `flow_mark` | read-only | A mark in the session's time: take it right before an action, then pass it as `after` to `wait_for_flow` |
-| `wait_for_flow` | read-only | Block until flows with a final outcome match `{rule?, host?, status?, outcome?, path?, method?, since?, after?, count?, timeout_ms?}` (`after`: only requests started after a `flow_mark`): the fault was served by that rule, or the retry forwarded. Counts from the last arm or reset. Prefer it to `wait_for` before describing the UI |
-| `wait_for` | read-only | Block until `count` requests arrive that match, or time out (max 120 s). Only arrival: use `wait_for_flow` to know what they got |
+| `wait_for_flow` | read-only | Block until flows with a final outcome match `{rule?, host?, status?, outcome?, path?, method?, since?, after?, count?, timeout_ms?}` (`after`: only requests started after a `flow_mark`): the fault was served by that rule, or the retry forwarded. Counts from the last arm or reset. Do this before describing the UI. With `{match, count?, timeout_ms?}` instead: until such requests have arrived, also ones still held or unanswered; `match` is as in [rules](01-rules.md#match), so it can look at headers, query and body |
 | `expect_add` | — | Add expectations ([01 Rules](01-rules.md#expectations)) |
 | `verify` | read-only | Check expectations now; counts and pass/fail only. `passed` is null without any |
 

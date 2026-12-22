@@ -172,17 +172,6 @@ pub struct FlowsQuery {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct WaitFor {
-    /// A match: `{"path": "/v1/bills", "method"?: "GET", "host"?: ...}`.
-    #[serde(rename = "match")]
-    pub matcher: Value,
-    /// How many matching requests to wait for (default 1).
-    pub count: Option<u64>,
-    /// Give up after this long (default 10000, max 120000).
-    pub timeout_ms: Option<u64>,
-}
-
-#[derive(Deserialize, JsonSchema)]
 pub struct RulesExplain {
     /// A flow already seen, judged by the rules armed now. Give this, or `document`, `method` and `url`.
     pub flow: Option<u64>,
@@ -200,6 +189,10 @@ pub struct RulesExplain {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct WaitForFlow {
+    /// Only that requests arrived, also ones still held or unanswered; takes `count` and `timeout_ms` only. A match as in rules, with
+    /// headers, query and body: `{"path": "/v1/bills", "headers"?: {...}}`.
+    #[serde(rename = "match")]
+    pub matcher: Option<Value>,
     /// The rule that should have handled it (its id).
     pub rule: Option<String>,
     /// The API host (in a session with several targets, the same path on another host doesn't count).
@@ -215,7 +208,7 @@ pub struct WaitForFlow {
     /// Only requests that started after this mark (`flow_mark`, taken right before the action you're checking):
     /// a background request already in flight can't stand in for it.
     pub after: Option<u64>,
-    /// How many flows to wait for (default 1).
+    /// How many to wait for (default 1).
     pub count: Option<u64>,
     /// Give up after this long (default 10000, max 120000).
     pub timeout_ms: Option<u64>,
@@ -611,12 +604,15 @@ impl FaultProxyMcp {
         }
     }
 
-    #[tool(description = "Daemon health (version, proxy address, CA fingerprint) and the session summary.", annotations(read_only_hint = true, open_world_hint = false))]
+    #[tool(description = "Daemon health (version, proxy address, CA fingerprint), and this session's `summary`: counts per outcome and rule, rule hits, and expectation results.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn status(&self) -> Result<CallToolResult, McpError> {
         let health = self.client.ok("GET", "/v1/health", None).await.map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
-        let summary = self.client.ok("GET", &format!("{}/summary", self.s()), None).await.map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
+        let summary = self.api("GET", &format!("{}/summary", self.s()), None).await?;
+        if summary.is_error == Some(true) {
+            return Ok(summary);
+        }
         let other = other_version(&health);
-        let mut out = json!({"health": health, "summary": summary});
+        let mut out = json!({"health": health, "summary": summary.structured_content});
         other.into_iter().for_each(|o| warn(&mut out, o));
         Ok(CallToolResult::structured(out))
     }
@@ -669,11 +665,6 @@ impl FaultProxyMcp {
         Ok(result)
     }
 
-    #[tool(description = "Counts per outcome and rule, rule hits, and expectation results.", annotations(read_only_hint = true, open_world_hint = false))]
-    async fn session_summary(&self) -> Result<CallToolResult, McpError> {
-        self.api("GET", &format!("{}/summary", self.s()), None).await
-    }
-
     #[tool(description = "Clear recorded flows and counters; keep the rules.", annotations(idempotent_hint = true, open_world_hint = false))]
     async fn session_reset(&self) -> Result<CallToolResult, McpError> {
         self.api("POST", &format!("{}/reset", self.s()), None).await
@@ -698,14 +689,16 @@ impl FaultProxyMcp {
         Ok(result)
     }
 
-    #[tool(description = "Block until `count` requests match (or time out). Use it to sync with the app before checking the UI.", annotations(read_only_hint = true, open_world_hint = false))]
-    async fn wait_for(&self, Parameters(p): Parameters<WaitFor>) -> Result<CallToolResult, McpError> {
-        let body = json!({"match": p.matcher, "count": p.count.unwrap_or(1), "timeout_ms": p.timeout_ms.unwrap_or(10_000).min(120_000)});
-        self.api("POST", &format!("{}/wait", self.s()), Some(body.to_string())).await
-    }
-
-    #[tool(description = "Block until flows with a final outcome match (rule, status, outcome, path, method): proof the fault you armed was served, or that the retry was forwarded. Counts from the last arm or reset. Prefer it to wait_for before claiming the UI shows a fault.", annotations(read_only_hint = true, open_world_hint = false))]
+    #[tool(description = "Block until flows with a final outcome match (rule, status, outcome, path, method): proof the fault you armed was served, or that the retry was forwarded. Counts from the last arm or reset. Do this before claiming the UI shows a fault. With `match`: until such requests have arrived, whatever they get.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn wait_for_flow(&self, Parameters(p): Parameters<WaitForFlow>) -> Result<CallToolResult, McpError> {
+        let (count, timeout_ms) = (p.count.unwrap_or(1), p.timeout_ms.unwrap_or(10_000).min(120_000));
+        if let Some(matcher) = p.matcher {
+            if p.rule.is_some() || p.host.is_some() || p.status.is_some() || p.outcome.is_some() || p.path.is_some() || p.method.is_some() || p.since.is_some() || p.after.is_some() {
+                return Err(McpError::invalid_params("`match` takes only `count` and `timeout_ms` beside it: host, method and path go inside it, and an arrival has no rule, status or outcome yet", None));
+            }
+            let body = json!({"match": matcher, "count": count, "timeout_ms": timeout_ms});
+            return self.api("POST", &format!("{}/wait", self.s()), Some(body.to_string())).await;
+        }
         let q = crate::client::query(&[
             ("host", p.host),
             ("since", p.since.map(|s| s.to_string())),
@@ -715,8 +708,8 @@ impl FaultProxyMcp {
             ("outcome", p.outcome),
             ("path", p.path),
             ("method", p.method),
-            ("count", Some(p.count.unwrap_or(1).to_string())),
-            ("timeout_ms", Some(p.timeout_ms.unwrap_or(10_000).min(120_000).to_string())),
+            ("count", Some(count.to_string())),
+            ("timeout_ms", Some(timeout_ms.to_string())),
         ]);
         self.api("POST", &format!("{}/flows/wait?{q}", self.s()), None).await
     }
@@ -856,13 +849,14 @@ fn once(mut result: CallToolResult) -> CallToolResult {
         if result.is_error == Some(true) {
             v.as_object_mut().map(|o| o.remove("title"));
         }
-        result.content = vec![ContentBlock::text(v["detail"].as_str().filter(|_| result.is_error == Some(true)).map_or_else(|| line(v), str::to_string))];
+        result.content = vec![ContentBlock::text(v["detail"].as_str().filter(|_| result.is_error == Some(true)).map_or_else(|| line(v, true), str::to_string))];
     }
     result
 }
 
-/// The short values of a reply, how many are in its lists, and its warnings whole.
-fn line(v: &Value) -> String {
+/// The short values of a reply, how many are in its lists, and its warnings whole. `deep`: also those of what it holds, but not of
+/// what that holds (an answer's body).
+fn line(v: &Value, deep: bool) -> String {
     let short = |v: &Value| match v {
         Value::String(s) => s.clone(),
         v => v.to_string(),
@@ -870,7 +864,7 @@ fn line(v: &Value) -> String {
     let part = |(k, v): (&String, &Value)| match v {
         Value::Array(a) if k == "warnings" => Some(format!("{k}: {}", a.iter().map(short).collect::<Vec<_>>().join("; "))),
         Value::Array(a) => Some(format!("{k}: {}", a.len())),
-        Value::Object(_) => None,
+        Value::Object(_) => deep.then(|| format!("{k}: ({})", line(v, false))),
         v => Some(format!("{k}: {}", short(v))),
     };
     v.as_object().map_or_else(|| short(v), |o| o.iter().filter_map(part).collect::<Vec<_>>().join(", "))
@@ -906,7 +900,13 @@ impl ServerHandler for FaultProxyMcp {
     async fn call_tool(&self, request: CallToolRequestParams, context: rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<CallToolResponse, McpError> {
         let router = Self::tool_router();
         let Some(tool) = router.get(&request.name) else {
-            return Err(McpError::invalid_params(format!("no tool {}", request.name), None));
+            // Tools of 0.3.0, which a prompt may still name.
+            let now = match &*request.name {
+                "wait_for" => ": use wait_for_flow with the same `match`, `count` and `timeout_ms`",
+                "session_summary" => ": use status, its `summary`",
+                _ => return Err(McpError::invalid_params(format!("no tool {}", request.name), None)),
+            };
+            return Ok(CallToolResponse::Complete(once(CallToolResult::structured_error(json!({"detail": format!("{} is gone{now}", request.name)})))));
         };
         let reply = match request.arguments.as_ref().and_then(|a| unknown_argument(tool, a)) {
             Some(why) => Err(McpError::invalid_params(why, None)),

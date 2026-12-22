@@ -41,7 +41,7 @@ The MCP tool first, then the command. Commands act on `--session S`, MCP tools o
 3. **Arm the smallest fault:** one method, one path, one host, `times: 1`. To correct a rule, disarm the old id first.
    **If you want a count, add it now, before the app runs:** `expect_add`, or `expect:` in the document. It counts only what comes after it.
    Then drive the app to the screen that makes the call.
-4. **Prove it was served before you look at the screen:** `wait_for_flow` with the rule's id and status. `wait_for` only shows that a request came. If
+4. **Prove it was served before you look at the screen:** `wait_for_flow` with the rule's id and status. With `match` it only shows that a request came. If
    the fault makes the app wait, ask for `outcome: abandoned`: the app gave up, after `duration_ms`. An app sent to the background reads the same.
    A fault with no served flow did not happen: say so, and don't report the screen as its result.
 5. **Then the recovery.** If the app tries again by itself: `wait_for_flow` with `outcome: forwarded`, `status: 200`. If you tap: `flow_mark` (`fault-proxy mark`, and pass on its `mark` number only) right before the retry, then the same with `after`,

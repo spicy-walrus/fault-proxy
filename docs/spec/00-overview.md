@@ -156,4 +156,4 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 5. Adapters: npm package with a Mobilewright/Playwright fixture, Maestro snippets.
 6. iOS Simulator: a scoped PAC (built: `simulator attach`), or Proxyman chaining.
 7. **Agent skills** (built: `skills/fault-proxy/SKILL.md`): packaged instructions (Claude Code / Codex `SKILL.md`) that teach an agent the loop: start the
-   daemon, one session per device, arm with `times: 1`, drive the app, `wait_for`, check the UI, `verify`, clean up.
+   daemon, one session per device, arm with `times: 1`, drive the app, `wait_for_flow`, check the UI, `verify`, clean up.

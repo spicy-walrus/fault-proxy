@@ -386,7 +386,6 @@ fn following_an_older_daemon_is_refused_and_a_page_size_makes_no_sense() {
     assert!(run(&["--follow"]).contains("too old for --follow"));
     assert!(run(&["--follow", "--path", "bills"]).contains("path"), "a bad filter is refused before the daemon is asked");
     assert!(run(&["--follow", "--limit", "5"]).contains("cannot be used with"));
-    assert!(run(&["--json"]).contains("--follow"));
     assert_eq!(*seen.lock().expect("log"), ["GET /v1/health"]);
 }
 
@@ -530,10 +529,32 @@ fn an_empty_list_of_flows_names_the_session() {
     with_daemon(home.path(), &[], |run| {
         let none = run(&["flows"]);
         assert_eq!((none.status.code(), stderr(&none).as_str()), (Some(0), "session default has no such request\n"));
-        assert_eq!(printed(&none), serde_json::json!({"flows": []}), "stdout stays as it was");
+        assert!(none.stdout.is_empty());
+        let json = run(&["flows", "--json"]);
+        assert_eq!((printed(&json), stderr(&json).as_str()), (serde_json::json!({"flows": []}), "session default has no such request\n"));
     });
-    let (addr, _) = stub_daemon(|_, _| r#"{"flows":[{"id":1}]}"#.into());
-    assert_eq!(stderr(&against(&addr, home.path(), &["flows"])), "");
+}
+
+#[test]
+fn flows_are_a_line_each_or_json_when_asked() {
+    const ROWS: &str = r#"{"flows":[{"id":2,"at_ms":9,"duration_ms":3,"host":"api.example.com","method":"GET","outcome":"forwarded","path":"/bills","rule":null,"status":200},{"id":1,"at_ms":5,"duration_ms":0,"host":"api.example.com","method":"GET","outcome":"served","path":"/bills","rule":"down","status":503}]}"#;
+    let (addr, _) = stub_daemon(|_, _| ROWS.into());
+    let home = tempfile::tempdir().expect("home");
+    let run = |more: &[&str]| against(&addr, home.path(), &[&["flows"], more].concat());
+    let lines = run(&[]);
+    let text = String::from_utf8_lossy(&lines.stdout).into_owned();
+    let words: Vec<Vec<&str>> = text.lines().map(|l| l.split_whitespace().collect()).collect();
+    assert_eq!(words, [["2", "forwarded", "GET", "200", "3", "ms", "api.example.com/bills"], ["1", "served", "GET", "503", "0", "ms", "api.example.com/bills"]]);
+    assert_eq!(stderr(&lines), "", "fewer than the limit: that is all of them");
+    assert_eq!(printed(&run(&["--json"])), serde_json::from_str::<serde_json::Value>(ROWS).expect("JSON"));
+    let (many, _) = stub_daemon(|_, _| {
+        let row = &ROWS[r#"{"flows":["#.len()..ROWS.len() - "]}".len()];
+        format!(r#"{{"flows":[{}]}}"#, vec![row; 500].join(","))
+    });
+    assert_eq!(stderr(&against(&many, home.path(), &["flows", "--limit", "5000"])), "1000 shown, and there may be more: see --limit\n", "the most a reply holds");
+    for more in [&["--limit", "2"][..], &["--limit", "2", "--json"]] {
+        assert_eq!(stderr(&run(more)), "2 shown, and there may be more: see --limit\n");
+    }
 }
 
 #[test]

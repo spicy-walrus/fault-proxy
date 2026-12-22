@@ -141,7 +141,7 @@ enum Command {
         #[command(subcommand)]
         action: RulesAction,
     },
-    /// Recent flows, newest first. Every filter given must match.
+    /// Recent flows, a line each, newest first. Every filter given must match.
     Flows {
         /// How many, at most 1000.
         #[arg(long, default_value_t = 50)]
@@ -170,8 +170,8 @@ enum Command {
         /// Print a line for each request as it happens, after those still kept, until the session ends or Ctrl+C.
         #[arg(long, conflicts_with = "limit")]
         follow: bool,
-        /// With `--follow`: each line is a flow as JSON, or `{"event": "gap" | "reset" | "end"}`.
-        #[arg(long, requires = "follow")]
+        /// JSON instead of lines. With `--follow`, each line is a flow, or `{"event": "gap" | "reset" | "end"}`.
+        #[arg(long)]
         json: bool,
     },
     /// One flow by id; `--curl` prints a cURL command for its method and path (no query, headers or body are kept).
@@ -959,9 +959,16 @@ async fn main() -> Result<()> {
                         return fault_proxy::follow::print(&c, &cli.session, filter, json, std::io::stdout(), std::io::stderr()).await;
                     }
                     let v = c.ok("GET", &format!("{session}/flows?{q}"), None).await?;
-                    print(&v);
-                    if v["flows"].as_array().is_some_and(Vec::is_empty) {
+                    let flows: Vec<fault_proxy::flows::Flow> = serde_json::from_value(v["flows"].clone())?;
+                    if json {
+                        print(&v);
+                    } else {
+                        flows.iter().for_each(|f| println!("{}", fault_proxy::follow::line(f)));
+                    }
+                    if flows.is_empty() {
                         eprintln!("session {} has no such request", cli.session);
+                    } else if flows.len() >= limit.min(1000) {
+                        eprintln!("{} shown, and there may be more: see --limit", flows.len());
                     }
                 }
                 Command::Flow { id, curl } => {

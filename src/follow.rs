@@ -149,7 +149,7 @@ impl<O: Write, N: Write> Printer<'_, O, N> {
 }
 
 /// Id, outcome, method, status, time taken, address. The address is last, as its length varies.
-fn line(f: &Flow) -> String {
+pub fn line(f: &Flow) -> String {
     let status = f.status.map_or("-".into(), |s| s.to_string());
     let port = f.port.map(|p| format!(":{p}")).unwrap_or_default();
     let text = format!("{:>5}  {:<20} {:<7} {status:>3} {:>7} ms  {}{port}{}", f.id, f.outcome, f.method.as_deref().unwrap_or("-"), f.duration_ms, f.host, f.path.as_deref().unwrap_or_default());

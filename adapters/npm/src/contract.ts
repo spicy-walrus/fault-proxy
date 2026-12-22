@@ -402,6 +402,10 @@ export interface Flow {
    */
   port?: number;
   /**
+   * Why a rewrite was skipped or failed.
+   */
+  reason?: string;
+  /**
    * For a streamed body: the milliseconds spent sending it, after the headers (the rest of `duration_ms`).
    */
   receive_ms?: number;

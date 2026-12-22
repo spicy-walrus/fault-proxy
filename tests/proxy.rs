@@ -42,6 +42,18 @@ struct Harness {
     _scope: rama::graceful::Scope,
 }
 
+/// `coded_plain`, compressed four ways.
+const CODED: [(&str, &str); 4] = [
+    ("gzip", "1f8b08000000000002ffab564a492c4954b2aa564a4acc49cc4b4e55b232afd551cacb2f01b2942a860950aa05001b384dbde8000000"),
+    ("deflate", "789cab564a492c4954b2aa564a4acc49cc4b4e55b232afd551cacb2f01b2942a860950aa0500ad4267e8"),
+    ("br", "1be700201c077673d6c722489e75b68352e466af58f04aa70f1c72c07ac9db0123d4c071c87427facaf5e20cc1ca27f48051"),
+    ("zstd", "28b52ffd20e84d010014027b2264617461223a7b2262616c616e6365223a377d2c226e6f7465223a2278227d01001329e004"),
+];
+
+fn coded_plain() -> Vec<u8> {
+    format!(r#"{{"data":{{"balance":7}},"note":"{}"}}"#, "x".repeat(200)).into_bytes()
+}
+
 /// An HTTPS echo server on localhost with a certificate from its own CA: `{"path": ..., "method": ...}`.
 async fn upstream(scope: &rama::graceful::Scope, connections: Arc<AtomicUsize>, h2: bool) -> (u16, Arc<AtomicUsize>, Vec<u8>) {
     let ca = Arc::new(Ca::from_pem(&ca::generate_pem("upstream test CA").unwrap()).unwrap());
@@ -83,6 +95,20 @@ async fn upstream(scope: &rama::graceful::Scope, connections: Arc<AtomicUsize>, 
                                 .chain(std::iter::once(rama::bytes::Bytes::from_static(b"\"}")))
                                 .map(Ok::<_, Infallible>);
                             return Ok::<_, Infallible>(Response::new(Body::from_stream(futures_util::stream::iter(chunks))));
+                        }
+                        if let Some((forced, coding)) = req.uri().request_target().strip_prefix("/coded/").and_then(|t| t.split_once('/')) {
+                            // Compresses when asked, as most APIs do, or whatever was asked.
+                            let asked = req.headers().get("accept-encoding").map(|v| v.to_str().unwrap().to_string());
+                            let body = CODED.iter().find(|(c, _)| *c == coding && (forced == "always" || asked.as_deref().unwrap_or_default().contains(c)));
+                            let bytes = body.map_or_else(coded_plain, |(_, hex)| hex::decode(hex).unwrap());
+                            let mut resp = Response::new(Body::from(bytes));
+                            for (name, value) in [("content-type", "application/json"), ("vary", "Accept-Encoding"), ("etag", "\"v1\""), ("x-asked", asked.as_deref().unwrap_or("nothing"))] {
+                                resp.headers_mut().insert(name, value.parse().unwrap());
+                            }
+                            if let Some((coding, _)) = body {
+                                resp.headers_mut().insert("content-encoding", coding.parse().unwrap());
+                            }
+                            return Ok::<_, Infallible>(resp);
                         }
                         if req.uri().request_target() == "/big" {
                             // About 300 KB of JSON in chunks, with no Content-Length: over the capture cap.
@@ -2729,4 +2755,95 @@ async fn a_dry_run_of_a_flow_leaves_no_trace_even_in_a_saved_run() {
     let hits: Vec<_> = run["rules"].as_array().unwrap().iter().map(|r| (r["id"].as_str().unwrap(), r["matches"].as_u64(), r["hits"].as_u64())).collect();
     assert_eq!(hits, [("paid", Some(0), Some(0)), ("once", Some(1), Some(1))]);
     assert_eq!((run["flows"].as_array().unwrap().len(), run["checks"][0]["count"].as_u64()), (2, Some(1)));
+}
+
+/// A GET as an app sends it, asking for `coding`: the head, lower-cased, and the body as it came.
+async fn get_coded(h: &Harness, version: &str, path: &str, coding: &str) -> (String, Vec<u8>) {
+    let out = tokio::process::Command::new("curl")
+        .args(["-sk", "-m", "10", version, "--raw", "--noproxy", "", "--suppress-connect-headers", "-i", "-H", &format!("Accept-Encoding: {coding}"), "--proxy", &format!("http://{}", h.proxy), &format!("https://localhost:{}{path}", h.upstream_port)])
+        .output()
+        .await
+        .unwrap();
+    let at = out.stdout.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    (String::from_utf8_lossy(&out.stdout[..at]).to_ascii_lowercase(), out.stdout[at + 4..].to_vec())
+}
+
+async fn newest(h: &Harness) -> serde_json::Value {
+    h.control.ok("GET", "/v1/sessions/default/flows?limit=1", None).await.unwrap()["flows"][0].clone()
+}
+
+#[tokio::test]
+async fn a_body_is_rewritten_although_the_app_asked_for_a_compressed_one() {
+    let rules = "rules:
+  - { id: merge, match: { path: /coded/asked/** }, forward: { rewrite: { merge: { data: { balance: 0 } } } } }
+  - { id: set, match: { path: /coded/set/** }, forward: { rewrite: { set: [{ pointer: /data/balance, value: 0 }] } } }
+  - { id: head-only, match: { path: /coded/head/** }, forward: { rewrite: { status: 202 } } }
+";
+    let h = harness(&format!("{TARGET}{rules}"), false).await;
+    for version in ["--http1.1", "--http2"] {
+        for (coding, compressed) in CODED {
+            for way in ["asked", "set"] {
+                let (head, body) = get_coded(&h, version, &format!("/coded/{way}/{coding}"), &format!("{coding}, *;q=0.1")).await;
+                assert_eq!(newest(&h).await["outcome"], "rewritten", "{version} {coding}: {head}");
+                assert!(String::from_utf8_lossy(&body).contains(r#""balance":0"#), "{version} {coding}");
+                assert!(head.contains("x-asked: identity") && !head.contains("content-encoding"), "{head}");
+                let length = head.lines().find_map(|l| l.strip_prefix("content-length: ")).map(|n| n.parse::<usize>().unwrap());
+                assert!(length.is_none_or(|n| n == body.len()), "{head}");
+            }
+            // A rule that leaves the body alone, and no rule at all: the app's own wish, and the bytes as they came.
+            for way in ["head", "none"] {
+                let (head, body) = get_coded(&h, version, &format!("/coded/{way}/{coding}"), coding).await;
+                assert!(head.contains(&format!("x-asked: {coding}")) && head.contains(&format!("content-encoding: {coding}")), "{version} {way}: {head}");
+                assert!(hex::encode(&body).contains(compressed), "{version} {way} {coding}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_cut_counts_the_bytes_of_the_text_and_a_throttle_those_that_are_sent() {
+    let rules = "rules:
+  - { match: { path: /coded/cut/** }, fail: { kind: truncate, after_bytes: 60 } }
+  - { match: { path: /coded/slow/** }, throttle: { down_kbps: 640 } }
+  - { match: { path: /coded/drip/** }, fail: { kind: slow_body, bytes_per_sec: 100000 } }
+";
+    let h = harness(&format!("{TARGET}{rules}"), false).await;
+    for (coding, compressed) in CODED {
+        // Compressed it would be shorter than the cut, and arrive whole.
+        let (head, body) = get_coded(&h, "--http1.1", &format!("/coded/cut/{coding}"), coding).await;
+        assert!(head.contains("content-length: 232") && body == coded_plain()[..60], "{coding}: {head}");
+        for way in ["slow", "drip"] {
+            let (head, body) = get_coded(&h, "--http1.1", &format!("/coded/{way}/{coding}"), coding).await;
+            assert!(head.contains(&format!("x-asked: {coding}")) && hex::encode(&body).contains(compressed), "{way} {coding}: {head}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_rewrite_that_is_skipped_says_why() {
+    let rules = "rules:
+  - { match: { path: /coded/always/** }, forward: { rewrite: { merge: { a: 1 } } } }
+  - { match: { path: /coded/missing/** }, forward: { on_error: fail, rewrite: { set: [{ pointer: /no/such, value: 1 }] } } }
+  - { match: { path: /stream }, forward: { rewrite: { merge: { a: 1 } } } }
+  - { match: { path: /huge }, forward: { rewrite: { merge: { a: 1 } } } }
+";
+    let h = harness(&format!("{TARGET}{rules}"), false).await;
+    for (coding, compressed) in CODED {
+        let (head, body) = get_coded(&h, "--http1.1", &format!("/coded/always/{coding}"), coding).await;
+        assert!(head.starts_with("http/1.1 200") && head.contains(&format!("content-encoding: {coding}")), "{head}");
+        assert!(hex::encode(&body).contains(compressed), "passed on as it came");
+        let flow = newest(&h).await;
+        assert_eq!((&flow["outcome"], &flow["reason"]), (&"rewrite-skipped".into(), &format!("the backend compressed its reply ({coding}) although it was asked not to").into()));
+    }
+    for (path, outcome, reason) in [
+        ("/coded/missing/gzip", "rewrite-failed", "pointer /no/such not found"),
+        ("/stream", "rewrite-skipped", "upstream body is not JSON"),
+        ("/huge", "rewrite-skipped", "the reply is over 8 MB, broke off, or took over 30 seconds"),
+        ("/plain", "forwarded", ""),
+    ] {
+        get_coded(&h, "--http1.1", path, "gzip").await;
+        let flow = newest(&h).await;
+        assert_eq!((flow["outcome"].as_str().unwrap(), flow["reason"].as_str().unwrap_or_default()), (outcome, reason), "{path}");
+        assert_eq!(flow.get("reason").is_some(), !reason.is_empty(), "left out when there is none");
+    }
 }

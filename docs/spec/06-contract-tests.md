@@ -24,8 +24,8 @@ src/, and adapters/npm/test. A case marked **planned** describes something not b
 8. `limits.times: 1` serves once, then the next rule (or forward) applies.
 9. `sequence` answers in order and repeats the last entry.
 10. `probability` with the same seed gives the same hit pattern.
-11. `rewrite` with an unparseable body passes the original through and marks `rewrite-skipped`;
-    with `on_error: fail` it returns 502.
+11. A body rewrite works whatever encoding the app asked for. With an unparseable body it passes the original through and marks
+    `rewrite-skipped`, with the reason; with `on_error: fail` it returns 502.
 
 ## Faults
 

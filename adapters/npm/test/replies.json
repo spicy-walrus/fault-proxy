@@ -336,6 +336,12 @@
               "integer"
             ]
           },
+          "reason": {
+            "description": "Why a rewrite was skipped or failed.",
+            "type": [
+              "string"
+            ]
+          },
           "receive_ms": {
             "description": "For a streamed body: the milliseconds spent sending it, after the headers (the rest of `duration_ms`).",
             "format": "uint64",
@@ -564,6 +570,12 @@
             "minimum": 0,
             "type": [
               "integer"
+            ]
+          },
+          "reason": {
+            "description": "Why a rewrite was skipped or failed.",
+            "type": [
+              "string"
             ]
           },
           "receive_ms": {

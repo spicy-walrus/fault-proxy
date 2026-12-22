@@ -10,6 +10,7 @@
   import { called, type Place } from "./devices.ts";
   import FailNext from "./FailNext.svelte";
   import { checked, join, standing, type Armed, type Check, type Problem } from "./fault.ts";
+  import Icon from "./Icon.svelte";
   import FlowList from "./FlowList.svelte";
   import { KEEP, find, merge } from "./flows.ts";
   import { matches, unread, words, type Kind } from "./list.ts";
@@ -258,7 +259,7 @@
     </select>
   </label>
   <input type="search" bind:value={query} placeholder="Find a path, status or outcome" aria-label="Find a request" spellcheck="false" autocomplete="off" autocapitalize="off" />
-  <button aria-pressed={!follow} onclick={() => (follow ? list.hold() : (follow = true))}>{follow ? "Pause" : "Follow the newest"}</button>
+  <button aria-pressed={!follow} onclick={() => (follow ? list.hold() : (follow = true))}><Icon name={follow ? "pause" : "play"} />{follow ? "Pause" : "Follow"}</button>
   <span class="count">{searching ? `${shown.length.toLocaleString("en")} of ` : ""}{plural(read.length, "request")}</span>
 </div>
 {#if rows.length}
@@ -307,7 +308,7 @@
         <Standing fault={last} onundo={() => undo(last.id)} ondone={() => { dismiss(last.id); void close(); }} focus />
       {/if}
       {#if last.flow !== selected?.id && standing(last).live}<p class="one">One at a time: undo this one to arm another.</p>{/if}
-      {#if selected && last.check?.served?.outcome === "rewrite-skipped"}<p class="one"><button class="main" onclick={() => newerThan(last)}>Edit a newer answer…</button></p>{/if}
+      {#if selected && last.check?.served?.outcome === "rewrite-skipped"}<p class="one"><button class="main" onclick={() => newerThan(last)}><Icon name="pen" />Edit a newer answer</button></p>{/if}
     </Panel>
   {:else if panel === "fail" && selected}
     <Panel title="Fail this next time" onclose={close}>
@@ -371,7 +372,7 @@
   input {
     flex: 1 1 200px;
     min-width: 0;
-    min-height: 30px;
+    min-height: 36px;
     border: 1px solid var(--line);
     border-radius: 8px;
     padding: 0 12px;
@@ -388,14 +389,17 @@
     padding: 7px 14px;
   }
   .kinds > button {
-    min-height: 24px;
-    border-radius: 12px;
+    min-height: 28px;
+    border-radius: 14px;
     padding: 0 12px;
-    color: var(--muted);
+    font-size: 13px;
   }
   .kinds > button[aria-pressed="true"] {
-    border-color: var(--text);
-    color: var(--text);
+    border-color: var(--accent);
+    background: var(--accent);
+  }
+  .kinds > button[aria-pressed="true"]:not(:hover) {
+    color: var(--on);
   }
   .unread {
     margin-left: auto;
@@ -406,7 +410,14 @@
     padding: 0;
     background: none;
     color: #7fe3d4;
+    font: inherit;
     text-decoration: underline;
+  }
+  .link::before {
+    content: none;
+  }
+  .link:not(:disabled):hover {
+    color: var(--text);
   }
   .cover {
     position: absolute;

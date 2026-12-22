@@ -80,7 +80,11 @@
     --sel: #1b2531;
     --accent: #fff5d8;
     --on: #182c42;
+    /* Words on orange. */
+    --ink: #1a1206;
     --brand: #ff9f1c;
+    --raise: #1f2732;
+    --teal: #30c9b3;
   }
   :global(body) {
     margin: 0;
@@ -151,27 +155,135 @@
   :global(code) {
     white-space: nowrap;
   }
+  /* Every button: orange rises from below under the pointer, and it gives when pressed. */
   :global(button) {
-    min-height: 30px;
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    isolation: isolate;
+    overflow: hidden;
+    min-height: 36px;
     border: 1px solid var(--line);
-    border-radius: 8px;
+    border-radius: 9px;
     padding: 0 14px;
     background: var(--panel);
     color: var(--text);
-    font: 500 13px Inter, system-ui, sans-serif;
+    font: 600 14px/1 Inter, system-ui, sans-serif;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: transform 0.16s cubic-bezier(0.3, 1.6, 0.5, 1), border-color 0.16s, color 0.16s;
+  }
+  :global(button::before) {
+    position: absolute;
+    z-index: -1;
+    right: -10%;
+    bottom: -12%;
+    left: -10%;
+    height: 124%;
+    border-radius: 50% 50% 0 0 / 26% 26% 0 0;
+    background: var(--brand);
+    content: "";
+    transform: translateY(102%);
+    transition: transform 0.32s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
   :global(button.main) {
     border-color: var(--accent);
     background: var(--accent);
     color: var(--on);
   }
-  :global(button:disabled) {
-    opacity: 0.5;
+  :global(button.copied) {
+    border-color: var(--teal);
+    color: var(--teal);
   }
+  :global(button:not(:disabled):hover) {
+    border-color: var(--brand);
+    color: var(--ink);
+  }
+  :global(button:not(:disabled):hover::before) {
+    transform: none;
+  }
+  :global(button:not(:disabled):active) {
+    transform: scale(1.03, 0.92);
+  }
+  :global(button:disabled) {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+  :global(button.bare) {
+    width: 36px;
+    padding: 0;
+  }
+  :global(.icon) {
+    flex: none;
+    width: 17px;
+    height: 17px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    transition: transform 0.28s cubic-bezier(0.3, 1.6, 0.5, 1);
+  }
+  /* Each icon has one small move of its own. */
+  :global(button:not(:disabled):hover .i-undo) {
+    transform: rotate(-35deg);
+  }
+  :global(button:not(:disabled):hover :is(.i-again, .i-x)) {
+    transform: rotate(90deg);
+  }
+  :global(button:not(:disabled):hover .i-bolt) {
+    transform: translateY(-1px) scale(1.18);
+  }
+  :global(button:not(:disabled):hover .i-pen) {
+    transform: rotate(-12deg) translate(1px, -1px);
+  }
+  :global(button:not(:disabled):hover .i-copy) {
+    transform: translate(1px, -1px);
+  }
+  :global(button:not(:disabled):hover .i-pause) {
+    transform: scaleY(1.15);
+  }
+  :global(button:not(:disabled):hover .i-ticket) {
+    transform: rotate(-8deg);
+  }
+  /* The same for a list to pick from, which can't have a layer of its own. The two small triangles are its arrow. */
   :global(select) {
+    appearance: none;
     max-width: 260px;
-    min-height: 30px;
-    font: inherit;
+    min-height: 36px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    padding: 0 30px 0 12px;
+    background:
+      linear-gradient(45deg, transparent 50%, currentColor 50%) right 17px center / 5px 5px no-repeat,
+      linear-gradient(-45deg, transparent 50%, currentColor 50%) right 12px center / 5px 5px no-repeat,
+      linear-gradient(var(--brand), var(--brand)) bottom / 100% 0 no-repeat,
+      var(--panel);
+    color: var(--text);
+    font: 600 14px Inter, system-ui, sans-serif;
+    text-overflow: ellipsis;
+    cursor: pointer;
+    transition: background-size 0.24s cubic-bezier(0.2, 0.8, 0.2, 1), border-color 0.16s, color 0.16s;
+  }
+  :global(select:hover) {
+    border-color: var(--brand);
+    background-size: 5px 5px, 5px 5px, 100% 100%, auto;
+    color: var(--ink);
+  }
+  :global(option) {
+    background: var(--panel);
+    color: var(--text);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    :global(*),
+    :global(*::before) {
+      transition: none !important;
+    }
+    :global(:is(button, .icon, label)) {
+      transform: none !important;
+    }
   }
   :global(:is(button, select, input):focus-visible) {
     outline: 3px solid var(--brand);

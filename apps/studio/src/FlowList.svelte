@@ -230,7 +230,12 @@
   .number {
     text-align: right;
   }
-  .row[aria-selected="true"] {
+  /* Its ground and nothing else: this list takes 200 requests a second. */
+  .row:not(.head):hover {
+    background: #19212b;
+  }
+  .row[aria-selected="true"],
+  .row[aria-selected="true"]:hover {
     background: var(--sel);
     box-shadow: inset 3px 0 var(--brand);
   }

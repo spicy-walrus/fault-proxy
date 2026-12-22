@@ -1,6 +1,9 @@
 # zesty-fault-proxy
 
-<img src="docs/assets/trickle.svg" alt="Trickle: an hourglass with an orange slice on top, letting the juice through one drop at a time" width="128" align="right">
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/mark.svg">
+  <img src="docs/assets/mark-listening.svg" alt="The zesty mark: half an orange, half a network, in an orange ring" width="128" align="right">
+</picture>
 
 Make the first HTTPS request fail and the retry succeed. `fault-proxy` lets you test how a browser or mobile app handles errors, slow connections and unexpected responses. It runs on its own. Each test can have its own proxy port, rules and request log.
 

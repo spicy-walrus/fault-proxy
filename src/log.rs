@@ -9,7 +9,11 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 /// Text kept for a slow reader, in bytes.
-const KEPT: usize = 256 * 1024;
+const KEPT: usize = 262_144;
+
+/// Text kept when the daemon stops. A full pipe has only the room its reader makes in LAST_WAIT: this much gets through
+/// at 8 KB a second.
+const KEPT_AT_THE_END: usize = 8_192;
 
 /// How long a stopping daemon waits for a reader, for each stream.
 const LAST_WAIT: Duration = Duration::from_secs(1);
@@ -52,6 +56,16 @@ struct State {
     writing: bool,
 }
 
+impl State {
+    /// Only the newest `kept` bytes stay: whoever reads again wants the last words. The last line always does.
+    fn cut(&mut self, kept: usize) {
+        while self.bytes > kept && self.lines.len() > 1 {
+            self.bytes -= self.lines.pop_front().map_or(0, |l| l.len());
+            self.dropped += 1;
+        }
+    }
+}
+
 struct Queue(Arc<(Mutex<State>, Condvar)>);
 
 impl Queue {
@@ -67,17 +81,15 @@ impl Queue {
         let mut s = lock(&self.0.0);
         s.bytes += line.len();
         s.lines.push_back(line);
-        // The oldest go: whoever reads again after stopping the daemon wants its last words.
-        while s.bytes > KEPT && s.lines.len() > 1 {
-            s.bytes -= s.lines.pop_front().map_or(0, |l| l.len());
-            s.dropped += 1;
-        }
+        s.cut(KEPT);
         self.0.1.notify_all();
     }
 
-    /// Wait until everything is written, for `limit` at most.
+    /// Wait until the last lines are written, for `limit` at most.
     fn finish(&self, limit: Duration) {
-        let _ = self.0.1.wait_timeout_while(lock(&self.0.0), limit, |s| s.writing || !s.lines.is_empty());
+        let mut s = lock(&self.0.0);
+        s.cut(KEPT_AT_THE_END);
+        let _ = self.0.1.wait_timeout_while(s, limit, |s| s.writing || !s.lines.is_empty());
     }
 }
 
@@ -86,6 +98,7 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
 }
 
 fn write((state, changed): &(Mutex<State>, Condvar), mut to: impl Write) {
+    let mut half = false; // a failed write left a line unfinished
     let mut s = lock(state);
     loop {
         let Some(line) = s.lines.pop_front() else {
@@ -96,15 +109,40 @@ fn write((state, changed): &(Mutex<State>, Condvar), mut to: impl Write) {
         s.writing = true;
         let dropped = std::mem::take(&mut s.dropped);
         drop(s); // never held while writing
-        let gap = if dropped > 0 { format!("({dropped} line(s) dropped: nobody read this output in time)\n") } else { String::new() };
-        let written = to.write_all(format!("{gap}{line}\n").as_bytes()).and_then(|()| to.flush());
+        let mut text = if half { "\n".to_string() } else { String::new() };
+        if dropped > 0 {
+            text += &format!("({dropped} line(s) dropped: not read in time, or not writable)\n");
+        }
+        let told = text.len();
+        text += &line;
+        text.push('\n');
+        let written = put(&mut to, text.as_bytes());
+        if let Some(last) = text.as_bytes()[..written].last() {
+            half = *last != b'\n';
+        }
         s = lock(state);
-        if written.is_err() {
-            s.dropped += dropped + 1; // a closed terminal or a full disk: say so if it works again
+        if written < text.len() {
+            // A closed terminal or a full disk: say so if it works again.
+            s.dropped += 1 + if written < told { dropped } else { 0 };
         }
         s.writing = false;
         changed.notify_all();
     }
+}
+
+/// Write what can be written: how many bytes that was.
+fn put(to: &mut impl Write, text: &[u8]) -> usize {
+    let mut written = 0;
+    while written < text.len() {
+        match to.write(&text[written..]) {
+            Ok(0) => break,
+            Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    let _ = to.flush(); // what stdout couldn't pass on it keeps, and tries again first
+    written
 }
 
 #[cfg(test)]
@@ -113,13 +151,15 @@ mod tests {
     use super::*;
     use std::sync::mpsc::{Receiver, Sender, channel};
 
-    /// Hands over each write, then waits to be told whether it worked.
-    struct Reader(Sender<String>, Receiver<bool>);
+    /// Hands over each write, then waits to be told how much of it worked.
+    struct Reader(Sender<String>, Receiver<std::io::Result<usize>>);
+    const ALL: std::io::Result<usize> = Ok(usize::MAX);
+    const FULL: std::io::Result<usize> = Ok(0); // no room
 
     impl Write for Reader {
         fn write(&mut self, text: &[u8]) -> std::io::Result<usize> {
             self.0.send(String::from_utf8(text.to_vec()).unwrap()).unwrap();
-            if self.1.recv().unwrap_or(true) { Ok(text.len()) } else { Err(std::io::ErrorKind::StorageFull.into()) }
+            self.1.recv().unwrap_or(ALL).map(|n| n.min(text.len()))
         }
 
         fn flush(&mut self) -> std::io::Result<()> {
@@ -127,7 +167,7 @@ mod tests {
         }
     }
 
-    fn queue() -> (Queue, Receiver<String>, Sender<bool>) {
+    fn queue() -> (Queue, Receiver<String>, Sender<std::io::Result<usize>>) {
         let ((said, reads), (works, worked)) = (channel(), channel());
         (Queue::new(Reader(said, worked)), reads, works)
     }
@@ -146,16 +186,16 @@ mod tests {
             q.say(format!("{n}{long}"));
         }
         assert_eq!(lock(&q.0.0).bytes, KEPT, "full, and no fuller");
-        works.send(true).unwrap();
-        assert_eq!(next(&reads), format!("(3 line(s) dropped: nobody read this output in time)\n3{long}\n"));
+        works.send(ALL).unwrap();
+        assert_eq!(next(&reads), format!("(3 line(s) dropped: not read in time, or not writable)\n3{long}\n"));
         for n in 4..7 {
-            works.send(true).unwrap();
+            works.send(ALL).unwrap();
             assert_eq!(next(&reads), format!("{n}{long}\n"), "in order, and the gap is told once");
         }
         q.say("y".repeat(KEPT + 1));
-        works.send(true).unwrap();
+        works.send(ALL).unwrap();
         assert_eq!(next(&reads).len(), KEPT + 2, "a line longer than the queue is still said");
-        works.send(true).unwrap();
+        works.send(ALL).unwrap();
         q.finish(Duration::from_secs(10));
         assert_eq!(lock(&q.0.0).bytes, 0);
     }
@@ -163,11 +203,49 @@ mod tests {
     #[test]
     fn lines_that_could_not_be_written_are_counted_once_it_works_again() {
         let (q, reads, works) = queue();
-        for (line, ok, said) in [("a", false, "a\n"), ("b", false, "(1 line(s) dropped: nobody read this output in time)\nb\n"), ("c", true, "(2 line(s) dropped: nobody read this output in time)\nc\n"), ("d", true, "d\n")] {
+        for (line, works_or_not, said) in [("a", FULL, "a\n"), ("b", FULL, "(1 line(s) dropped: not read in time, or not writable)\nb\n"), ("c", ALL, "(2 line(s) dropped: not read in time, or not writable)\nc\n"), ("d", ALL, "d\n")] {
             q.say(line.into());
             assert_eq!(next(&reads), said);
-            works.send(ok).unwrap();
+            works.send(works_or_not).unwrap();
         }
+    }
+
+    #[test]
+    fn a_line_after_a_half_written_one_starts_on_its_own() {
+        let (q, reads, works) = queue();
+        let marker = |n: u32| format!("({n} line(s) dropped: not read in time, or not writable)\n");
+        let interrupted = Err(std::io::ErrorKind::Interrupted.into());
+        // Each line, and what happens to it: what is offered, how much of that is taken.
+        let story = [
+            ("first", vec![("first\n".into(), Ok(2)), ("rst\n".into(), FULL)]),
+            ("second", vec![(format!("\n{}second\n", marker(1)), Err(std::io::ErrorKind::StorageFull.into()))]),
+            ("third", vec![(format!("\n{}third\n", marker(2)), Ok(1 + marker(2).len())), ("third\n".into(), Ok(0))]),
+            ("fourth", vec![(format!("{}fourth\n", marker(1)), interrupted), (format!("{}fourth\n", marker(1)), Ok(4)), (format!("{}fourth\n", &marker(1)[4..]), ALL)]),
+            ("fifth", vec![("fifth\n".into(), ALL)]),
+        ];
+        for (line, writes) in story {
+            q.say(line.into());
+            for (offered, taken) in writes {
+                assert_eq!(next(&reads), offered);
+                works.send(taken).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn stopping_keeps_only_the_last_lines() {
+        let (q, reads, works) = queue();
+        q.say("old".into());
+        next(&reads);
+        let long = "x".repeat(KEPT_AT_THE_END / 2 - 1);
+        for n in 0..5 {
+            q.say(format!("{n}{long}"));
+        }
+        q.finish(Duration::ZERO);
+        works.send(ALL).unwrap();
+        assert_eq!(next(&reads), format!("(3 line(s) dropped: not read in time, or not writable)\n3{long}\n"));
+        works.send(ALL).unwrap();
+        assert_eq!(next(&reads), format!("4{long}\n"));
     }
 
     #[test]
@@ -199,7 +277,7 @@ mod tests {
         assert!(t.elapsed() >= Duration::from_millis(200), "still being written");
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
-            works.send(true).unwrap();
+            works.send(ALL).unwrap();
             std::mem::forget(works);
         });
         q.finish(Duration::from_secs(60));

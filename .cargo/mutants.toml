@@ -15,6 +15,7 @@ examine_globs = [
   "src/device.rs",
   "src/devices.rs",
   "src/flows.rs",
+  "src/log.rs",
   "src/har.rs",
   "src/ca_page.rs",
   "src/nocache.rs",

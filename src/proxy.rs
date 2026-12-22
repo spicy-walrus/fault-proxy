@@ -140,14 +140,6 @@ impl Shared {
         self.retargeted.send_replace(());
     }
 
-    /// Waits until a session targets `host`. A tunnel to it must end then: what it carries is unread, so neither the
-    /// write block nor a rule applies to it. The app's next connection is decrypted.
-    pub async fn until_targeted(&self, host: &str) {
-        let mut changed = self.retargeted.subscribe(); // before looking, so that a change in between is not missed
-        while !self.any_targets(host) && changed.changed().await.is_ok() {}
-        eprintln!("closed a connection to {host} that was open before a session targeted it");
-    }
-
     /// Decrypt this host? Yes if any session targets it.
     pub fn any_targets(&self, host: &str) -> bool {
         self.sessions.lock().map(|s| s.any_targets(host)).unwrap_or(false)
@@ -205,11 +197,7 @@ async fn handle_connection(mut sock: TcpStream, client: Client, shared: Arc<Shar
     };
     let leftover = head[used..].to_vec();
     sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
-    if shared.any_targets(&host) {
-        intercept(PrefixedIo::new(sock, leftover), host, port, shared, client).await
-    } else {
-        tunnel(sock, leftover, &host, port, &shared, &client, started).await
-    }
+    Tunnel { host, connect: None, port, started }.route(sock, leftover, None, shared, client).await
 }
 
 /// Addresses a tunnel may reach: public unicast only (no loopback, private, link-local, CGNAT or multicast).
@@ -233,36 +221,77 @@ pub fn is_public(ip: IpAddr) -> bool {
     }
 }
 
-async fn tunnel(mut sock: TcpStream, leftover: Vec<u8>, host: &str, port: u16, shared: &Shared, client: &Client, started: Instant) -> Result<()> {
-    let session = shared.pick(client, None);
-    // Resolve once and connect to a checked address, so a rebinding DNS answer can't sneak a private target in.
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await.map(Iterator::collect).unwrap_or_default();
-    let allowed: Vec<SocketAddr> = addrs.into_iter().filter(|a| shared.config.allow_private_tunnels || is_public(a.ip())).collect();
-    let flow = |outcome: &str| NewFlow { host: host.to_string(), port: (port != 443).then_some(port), outcome: outcome.into(), ..Default::default() };
-    if allowed.is_empty() {
-        shared.record(session, flow("refused"), started);
-        return Ok(()); // dropping the socket closes the tunnel
-    }
-    let mut upstream = None;
-    for addr in &allowed {
-        if let Ok(s) = crate::upstream::dial(shared.config.upstream_proxy.as_deref(), *addr).await {
-            upstream = Some(s);
-            break;
+/// Prefer the TLS name, but a WireGuard CONNECT can name a second host to watch.
+pub(crate) struct Tunnel {
+    pub host: String,
+    pub connect: Option<String>,
+    pub port: u16,
+    pub started: Instant,
+}
+
+impl Tunnel {
+    async fn until_targeted(&self, shared: &Shared) -> String {
+        let mut changed = shared.retargeted.subscribe(); // subscribe before checking
+        loop {
+            if let Some(name) = std::iter::once(&self.host).chain(&self.connect).find(|name| shared.any_targets(name)) {
+                return name.clone();
+            }
+            let _ = changed.changed().await; // shared owns the sender throughout
         }
     }
-    let Some(mut upstream) = upstream else {
-        shared.record(session, flow("upstream-error"), started);
-        return Ok(());
-    };
-    tokio::select! {
-        biased;
-        () = shared.until_targeted(host) => Ok(()),
-        sent = async {
-            upstream.write_all(&leftover).await?;
-            shared.record(session, flow("tunnelled"), started);
-            let _ = tokio::io::copy_bidirectional(&mut sock, &mut upstream).await;
-            Ok(())
-        } => sent,
+
+    pub async fn route<S>(self, mut io: S, mut head: Vec<u8>, dst: Option<SocketAddr>, shared: Arc<Shared>, client: Client) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Linger + Unpin + Send + 'static,
+    {
+        let session = shared.pick(&client, None);
+        let record = |outcome: &str| shared.record(session, NewFlow {
+            host: self.host.clone(), port: (self.port != 443).then_some(self.port), outcome: outcome.into(), ..Default::default()
+        }, self.started);
+        let mut relayed = None;
+        let target = tokio::select! {
+            biased;
+            name = self.until_targeted(&shared) => name,
+            result = async {
+                // Use the phone's destination or resolve once. Only dial a checked address.
+                let addrs: Vec<_> = match dst {
+                    Some(addr) => vec![addr],
+                    None => tokio::net::lookup_host((self.host.as_str(), self.port)).await.map(Iterator::collect).unwrap_or_default(),
+                };
+                let mut failure = "refused";
+                for addr in addrs {
+                    if !shared.config.allow_private_tunnels && !is_public(addr.ip()) { continue; }
+                    failure = "upstream-error";
+                    let Ok(mut upstream) = crate::upstream::dial(shared.config.upstream_proxy.as_deref(), addr).await else { continue };
+
+                    // CONNECT can arrive alone. Wait for either peer, including a server greeting.
+                    if head.is_empty() {
+                        let mut greeting = [0];
+                        let n = tokio::select! {
+                            n = io.read_buf(&mut head) => n?,
+                            n = upstream.peek(&mut greeting) => n?,
+                        };
+                        if n == 0 { return Ok(()); }
+                    }
+                    // A cancelled write_all could already have sent part of the hello. Track the first write.
+                    let sent = if head.is_empty() { 0 } else { upstream.write(&head).await? };
+                    relayed = Some(record("tunnelled"));
+                    upstream.write_all(&head[sent..]).await?;
+                    let _ = tokio::io::copy_bidirectional(&mut io, &mut upstream).await;
+                    return Ok(());
+                }
+                record(failure);
+                Ok(())
+            } => return result,
+        };
+        // An ended session can leave a relay without a flow id. Never replay its bytes.
+        let Some(id) = relayed else {
+            return intercept(PrefixedIo::new(io, head), target, self.port, shared, client).await;
+        };
+        if let Some(id) = id && let Ok(mut sessions) = shared.sessions.lock() {
+            sessions.finish(session, id, self.started, "tunnelled", "tunnelled-closed");
+        }
+        Ok(())
     }
 }
 

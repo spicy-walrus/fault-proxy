@@ -21,8 +21,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use crate::flows::NewFlow;
-use crate::proxy::{self, Linger, PrefixedIo, Shared, is_public, parse_connect};
+use crate::proxy::{self, Linger, Shared, Tunnel, parse_connect};
 use crate::sessions::Client;
 use crate::sniff::{dns_nxdomain, dns_qname, tls_sni};
 
@@ -451,38 +450,11 @@ where
         head.drain(..used);
         head = read_head(&mut phone, head).await?;
     }
-    let targeted = |h: &Option<String>| h.as_deref().is_some_and(|h| shared.any_targets(h));
-    // The TLS name says which host it is, unless the CONNECT asked for a target under another name.
-    if let Some(sni) = tls_sni(&head).map(Some).filter(|sni| targeted(sni) || !targeted(&host)) {
-        host = sni;
-    }
-    let target = targeted(&host);
-    // A target is never passed on unread, even without a TLS name after its CONNECT: `intercept` refuses that.
-    if target {
-        let host = host.unwrap_or_default();
-        return proxy::intercept(PrefixedIo::new(phone, head), host, dst.port(), shared, client).await;
-    }
-    let label = host.unwrap_or_else(|| dst.ip().to_string());
-    let session = shared.pick(&client, None);
-    let flow = |outcome: &str| NewFlow { host: label.clone(), port: (dst.port() != 443).then_some(dst.port()), outcome: outcome.into(), ..Default::default() };
-    if !shared.config.allow_private_tunnels && !is_public(dst.ip()) {
-        shared.record(session, flow("refused"), started);
-        return Ok(());
-    }
-    let Ok(mut upstream) = crate::upstream::dial(shared.config.upstream_proxy.as_deref(), dst).await else {
-        shared.record(session, flow("upstream-error"), started);
-        return Ok(());
+    let (host, connect) = match tls_sni(&head) {
+        Some(sni) => (sni, host),
+        None => (host.unwrap_or_else(|| dst.ip().to_string()), None),
     };
-    tokio::select! {
-        biased;
-        () = shared.until_targeted(&label) => Ok(()),
-        sent = async {
-            upstream.write_all(&head).await?;
-            shared.record(session, flow("tunnelled"), started);
-            let _ = tokio::io::copy_bidirectional(&mut phone, &mut upstream).await;
-            Ok(())
-        } => sent,
-    }
+    Tunnel { host, connect, port: dst.port(), started }.route(phone, head, Some(dst), shared, client).await
 }
 
 /// The most read before deciding how to route a connection, and for how long.
@@ -572,10 +544,18 @@ mod tests {
         }
     }
 
-    /// A real TLS client whose bytes reach the router in 20-byte pieces, 10 ms apart, as a phone's split packets
-    /// would: the handshake completes only if the router read the whole hello, found the name and decrypted.
     #[tokio::test]
     async fn an_unread_connection_is_closed_when_a_session_targets_its_host() {
+        for (sent, target) in [
+            (tls_hello("other.example"), "127.0.0.1"),
+            (b"GET / HTTP/1.1\r\n\r\n".to_vec(), "127.0.0.1"),
+            (tls_hello("other.example"), "other.example"),
+        ] {
+            check_tunnel_close(sent, target).await;
+        }
+    }
+
+    async fn check_tunnel_close(sent: Vec<u8>, target: &str) {
         let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = backend.local_addr().unwrap().port();
         let parse = |doc: &str| crate::rules::parse(doc).unwrap();
@@ -587,19 +567,64 @@ mod tests {
         let phone = Client { source: "10.66.0.2".parse().unwrap(), wireguard_peer: Some("pixel".into()), port: None };
         let routed = tokio::spawn(route_stream(phone_io, "127.0.0.1:443".parse().unwrap(), shared.clone(), phone, Instant::now()));
         client.write_all(format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
-        client.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        client.write_all(&sent).await.unwrap();
         let (mut upstream, _) = backend.accept().await.unwrap();
-        let mut got = [0; 3];
+        let mut got = vec![0; sent.len()];
         upstream.read_exact(&mut got).await.unwrap();
-        assert_eq!(&got, b"GET", "passed on unread");
-        shared.sessions.lock().unwrap().create("lane", Default::default(), &parse("version: 1\ntargets: [127.0.0.1]\n"), None, Instant::now()).unwrap();
+        assert_eq!(got, sent, "passed on unread");
+        shared.sessions.lock().unwrap().create("lane", Default::default(), &parse(&format!("version: 1\ntargets: [{target}]\n")), None, Instant::now()).unwrap();
         shared.retarget();
-        tokio::time::timeout(Duration::from_secs(5), routed).await.expect("closed").unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), routed).await.expect("closed").unwrap().unwrap();
+        let flows = shared.sessions.lock().unwrap().get("default").unwrap().flows.list();
+        assert_eq!(flows.len(), 1);
+        assert_eq!(flows[0].outcome, "tunnelled-closed");
     }
 
     #[tokio::test]
-    async fn a_target_whose_hello_arrives_in_pieces_is_still_decrypted() {
+    async fn retarget_during_wireguard_dial_replays_the_hello_into_intercept() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = proxy::ProxyConfig { allow_private_tunnels: true, upstream_proxy: Some(listener.local_addr().unwrap().to_string()), ..Default::default() };
+        let scope = rama::graceful::Scope::new();
+        let ca = Arc::new(crate::ca::Ca::from_pem(&crate::ca::generate_pem("wg dial test CA").unwrap()).unwrap());
+        let doc = crate::rules::parse("version: 1\n").unwrap();
+        let shared = Arc::new(Shared::new(crate::sessions::Sessions::new(&doc, 1, Instant::now()).unwrap(), ca.clone(), config, scope.clone_weak()));
+        let (client, phone_io) = tokio::io::duplex(64 * 1024);
+        let phone = Client { source: "10.66.0.2".parse().unwrap(), wireguard_peer: Some("pixel".into()), port: None };
+        tokio::spawn(route_stream(phone_io, "127.0.0.1:443".parse().unwrap(), shared.clone(), phone, Instant::now()));
+        let hold = async {
+            let (mut upstream, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") { head.push(upstream.read_u8().await.unwrap()); }
+            let lane = crate::rules::parse("version: 1\ntargets: [api.example.com]\n").unwrap();
+            shared.sessions.lock().unwrap().create("lane", Default::default(), &lane, None, Instant::now()).unwrap();
+            shared.retarget();
+            let _ = upstream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+            assert!(upstream.read_u8().await.is_err(), "ClientHello escaped");
+        };
+        let (tls, ()) = timeout(Duration::from_secs(5), async { tokio::join!(handshake(&ca, client), hold) }).await.unwrap();
+        let mut tls = tls.unwrap();
+        tls.write_all(b"POST /pay HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        let mut reply = [0; 12];
+        tls.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"HTTP/1.1 403");
+    }
+
+    async fn handshake(ca: &crate::ca::Ca, client_io: tokio::io::DuplexStream) -> std::io::Result<tokio_rustls::client::TlsStream<tokio::io::DuplexStream>> {
         use tokio_rustls::rustls::{self, pki_types::ServerName};
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.cert_der().to_vec().into()).unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tokio_rustls::TlsConnector::from(Arc::new(config)).connect(ServerName::try_from("api.example.com").unwrap(), client_io).await
+    }
+
+    /// A real TLS client whose bytes reach the router in 20-byte pieces, 10 ms apart, as a phone's split packets
+    /// would: the handshake completes only if the router read the whole hello, found the name and decrypted.
+    #[tokio::test]
+    async fn a_target_whose_hello_arrives_in_pieces_is_still_decrypted() {
         let doc = crate::rules::parse("version: 1\ntargets: [api.example.com]\n").unwrap();
         let ca = Arc::new(crate::ca::Ca::from_pem(&crate::ca::generate_pem("wg split test CA").unwrap()).unwrap());
         let scope = rama::graceful::Scope::new();
@@ -630,14 +655,7 @@ mod tests {
         let dst: SocketAddr = "127.0.0.1:443".parse().unwrap();
         let phone = Client { source: "10.66.0.2".parse().unwrap(), wireguard_peer: Some("pixel".into()), port: None };
         tokio::spawn(route_stream(phone_io, dst, shared.clone(), phone, Instant::now()));
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(ca.cert_der().to_vec().into()).unwrap();
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        let handshake = tokio_rustls::TlsConnector::from(Arc::new(config)).connect(ServerName::try_from("api.example.com").unwrap(), client_io);
+        let handshake = handshake(&ca, client_io);
         let tls = tokio::time::timeout(Duration::from_secs(10), handshake).await.expect("in time");
         assert!(tls.is_ok(), "decrypted with a leaf for api.example.com: {:?}", tls.as_ref().err());
         assert_eq!(shared.open_connections(), 1, "a connected phone counts before any request");

@@ -246,6 +246,10 @@ async fn tls_via(proxy: SocketAddr, port: u16, root: &[u8]) -> Result<tokio_rust
     let mut reply = [0u8; 39];
     sock.read_exact(&mut reply).await.map_err(|e| format!("connect reply: {e}"))?;
     assert!(reply.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&reply));
+    tls_on(sock, root).await
+}
+
+async fn tls_on(sock: TcpStream, root: &[u8]) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(root.to_vec().into()).unwrap();
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
@@ -2382,4 +2386,69 @@ async fn pool_http2_fresh_refusal_is_final() {
     let reply = https_to(h.proxy, port, &h.proxy_ca, &get("/ok")).await.unwrap();
     assert!(reply.starts_with("HTTP/1.1 502"));
     assert_eq!(h.connections.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn retarget_finishes_the_tunnel_in_place_and_keeps_it_out_of_har() {
+    let h = harness("version: 1\n", true).await;
+    let mut stream = Stream::open(&h, "default", "", "").await;
+    let mut open = tls_via(h.proxy, h.upstream_port, &h.upstream_ca).await.unwrap();
+    let (before, cursor) = stream.flows(1).await;
+    assert_eq!(before, [(1, "tunnelled".into())]);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    h.control.ok("POST", "/v1/sessions", Some(&serde_json::json!({"name":"lane","document":TARGET}).to_string())).await.unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(3), open.read_u8()).await.unwrap();
+    assert!(closed.is_err());
+    let summary = default_summary(&h);
+    assert_eq!(summary.total, 1);
+    assert_eq!(summary.by_outcome.get("tunnelled-closed"), Some(&1));
+    assert!(!summary.by_outcome.contains_key("tunnelled"));
+    let (event, next, data) = stream.event().await;
+    assert_eq!(event, "flows");
+    assert_ne!(next, cursor);
+    let row = &data["flows"][0];
+    assert_eq!(row["id"], 1);
+    assert_eq!(row["outcome"], "tunnelled-closed");
+    assert!(row["duration_ms"].as_u64().unwrap() >= 40);
+    assert!(row.get("receive_ms").is_none(), "a tunnel has no response body");
+    for suffix in ["", "?share=1"] {
+        let har = h.control.ok("GET", &format!("/v1/sessions/default/har{suffix}"), None).await.unwrap();
+        assert_eq!(har["log"]["entries"], serde_json::json!([]));
+    }
+}
+
+#[tokio::test]
+async fn retarget_during_connect_decrypts_the_first_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h = harness_via("version: 1\n", true, Some(listener.local_addr().unwrap().to_string())).await;
+    let hold = async {
+        let (mut upstream, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") { head.push(upstream.read_u8().await.unwrap()); }
+        h.control.ok("POST", "/v1/sessions", Some(&serde_json::json!({"name":"lane","document":TARGET}).to_string())).await.unwrap();
+        let _ = upstream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+        assert!(upstream.read_u8().await.is_err(), "no tunnel bytes may escape");
+    };
+    let post = "POST /pay HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(https(&h, &h.proxy_ca, post), hold)
+    }).await.unwrap();
+    assert!(response.unwrap().starts_with("HTTP/1.1 403"));
+    assert_eq!(default_summary(&h).total, 1);
+    assert_eq!(default_summary(&h).by_outcome.get("blocked"), Some(&1));
+}
+
+#[tokio::test]
+async fn retarget_after_dial_before_the_first_byte_still_decrypts() {
+    let h = harness("version: 1\n", true).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut client = TcpStream::connect(h.proxy).await.unwrap();
+    client.write_all(format!("CONNECT localhost:{port} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+    client.read_exact(&mut [0; 39]).await.unwrap();
+    let (mut upstream, _) = listener.accept().await.unwrap();
+    h.control.ok("POST", "/v1/sessions", Some(&serde_json::json!({"name":"lane","document":TARGET}).to_string())).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(2), upstream.read_u8()).await.unwrap().is_err());
+    let _tls = tls_on(client, &h.proxy_ca).await.unwrap();
+    assert_eq!(default_summary(&h).total, 0, "nothing tunnelled");
 }

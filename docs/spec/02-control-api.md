@@ -111,12 +111,18 @@ saved to. Skipped files stay on disk outside these limits. Nothing can be pinned
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/v1/sessions/{id}/flows` | Newest first. `limit` (default 100, max 1000), `host`, `outcome`, `path` (rules path syntax), `method`, `status`, `rule`, `since` (flow id, exclusive). With `since`, the page is the oldest `limit` matches after it, so polling with the newest id seen skips nothing among the flows still kept (the newest 10,000 per session). Values are percent-decoded, `+` as a space (send a literal plus as `%2B`); a bad value is a 400. A paced flow changes outcome in place (`throttled-pending` to `throttled` or `throttled-incomplete`): a `since` cursor passes it while pending, so re-read pending ids by id, or follow the stream below |
-| GET | `/v1/sessions/{id}/flows/stream` | The same flows as they happen, finishes of paced ones included, as server-sent events: see [Following flows](#following-flows) |
+| GET | `/v1/sessions/{id}/flows/stream` | The same flows as they happen, including paced completions and tunnel closures, as server-sent events: see [Following flows](#following-flows) |
 | GET | `/v1/sessions/{id}/flows/{flow}` | One flow, plus `curl`: a cURL command for its method and URL (null for a connection-only flow) |
 | GET | `/v1/sessions/{id}/flows/{flow}/body` | The captured, redacted JSON body of a forwarded flow (sessions created with `capture_bodies: true`, optional `redact` key list). The body streams to the client unchanged while a copy is kept: JSON up to 256 KB, the last 50 per session |
 | — | `http://fault-proxy.test/` through the proxy | The CA certificate as a download, for a device whose proxy is set to fault-proxy (`.test` never resolves elsewhere). Over WireGuard, `http://<gateway>/` or `/ca.crt` (GET or HEAD; anything else there is a 404) |
 | GET | `/v1/sessions/{id}/har` | HAR 1.2 export: method, URL (path only, never the query), status, timing (a throttled flow's time runs to the end of its paced body), `_outcome` and `_rule` per request (connection-only flows left out); response content only for captured bodies (already redacted); no header values or request bodies. `?share=1`: id-like path segments (all digits, a UUID, or 16+ letters-and-digits with a digit) become `{id}` and no bodies are included |
 | GET | `/v1/sessions/{id}/summary` | Counts per rule and outcome, expectation results |
+
+When a session targets a host, the proxy closes existing unread tunnels to it. On WireGuard either
+the CONNECT name or the TLS name can trigger this. The original session’s row changes from `tunnelled`
+to `tunnelled-closed` with the same id and the full `duration_ms`. Its summary count moves with it.
+Re-read the row by id or follow the stream. A `since` cursor past the id skips updates. Neither outcome
+has a request line, so both are omitted from HAR. If no data has passed, the proxy decrypts instead.
 
 ### Forwarding and timings
 
@@ -151,7 +157,7 @@ faster even when the backend takes just as long. Paced downloads still run throu
 ### Following flows
 
 `GET /v1/sessions/{id}/flows/stream` stays open and sends every change in the session: first what is still kept, then
-each flow as it is recorded and again when a paced one finishes. Each event's `data` is JSON.
+each flow as it is recorded and again when a paced body finishes or a tunnel closes because its host became a target. Each event's `data` is JSON.
 
 | Event | `data` | Meaning |
 |---|---|---|

@@ -25,7 +25,8 @@ pub struct Flow {
     pub path: Option<String>,
     pub status: Option<u16>,
     /// `served`, `forwarded`, `rewritten`, `rewrite-skipped`, `failed:<kind>`, `blocked`, `tunnelled`, `refused`,
-    /// `upstream-error`, `throttled`; a paced body reads `throttled-pending` until it ends (re-read it by id).
+    /// `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.
+    /// A tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.
     pub outcome: String,
     pub rule: Option<String>,
     pub duration_ms: u64,
@@ -233,9 +234,8 @@ impl FlowLog {
         (self.cleared_below..self.next_id).contains(&id)
     }
 
-    /// A flow whose body was still streaming when it was recorded has finished after `ms`, its outcome going `from`
-    /// -> `to`. The summary moves even when the row itself has been dropped from the log (it counts every flow); the
-    /// row, if still kept, gets the new outcome and its receive time. A flow cleared by a reset is left alone.
+    /// Finish a paced body or a tunnel after `ms`. Update the summary even for an evicted row.
+    /// A reset clears the flow and its counts, so a late finish has no effect.
     pub fn finish(&mut self, id: u64, ms: u64, from: &str, to: &str) {
         if !self.live(id) {
             return;
@@ -251,7 +251,7 @@ impl FlowLog {
         }
         self.kept.last = next_change();
         if let Some(f) = self.kept.rows.iter_mut().rev().find(|f| f.id == id) {
-            f.receive_ms = Some(ms.saturating_sub(f.duration_ms));
+            f.receive_ms = (from != "tunnelled").then_some(ms.saturating_sub(f.duration_ms));
             f.duration_ms = ms;
             f.outcome = to.to_string();
             f.change = self.kept.last;

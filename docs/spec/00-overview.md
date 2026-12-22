@@ -89,10 +89,10 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
    holds in every session, each with its own `allow_writes`. An entry never matches a path with a `.` or `..` segment,
    encoded or not, nor a request whose `Host` names another host. There is no switch to turn the block off, and a
    blocked write is in the flow log as `blocked`.
-   **It covers only what is decrypted.** A connection that was open before a session targeted its host is closed when
-   one does, so that the app's next one is decrypted. A write still gets through unread on a new connection once no
-   session targets the host (its session ended, or, in a session without a `targets` list, the last rule naming the
-   host was disarmed), and when the app calls the host by its IP address.
+   **Start the session before the app when you can.** Targeting a host closes existing unread tunnels to it.
+   A request under way fails, but a write may already have reached the API and the app may send it again.
+   A later 403 only describes that attempt. If no data has passed yet, the proxy decrypts the connection instead.
+   A new connection can still carry writes unread if no session targets its host or the app uses an untargeted IP address.
 2. **No blind decryption.** Only `targets` are decrypted. Tunnels to other hosts go to public addresses only
    (never loopback, link-local or private ranges), and resolved addresses are re-checked
    to stop DNS rebinding.

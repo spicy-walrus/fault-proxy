@@ -46,9 +46,9 @@ sequenceDiagram
 
 ### First, is it decrypted?
 
-Only hosts that a session targets are decrypted. A session that doesn't target the host has no rules for it, but the write
-block still applies. What is tunnelled is passed on unread, writes included. `refused`, `upstream-error`, `tunnelled` and `forwarded` are outcomes in the
-flow log.
+A session can only apply rules to its own targets. The write block applies to every decrypted request.
+An unread tunnel can carry writes. If a session later targets its host, the flow changes to
+`tunnelled-closed` with the elapsed time. A write may already have reached the API.
 
 ```mermaid
 flowchart TD
@@ -57,7 +57,10 @@ flowchart TD
   P -->|no| R[refused]
   P -->|yes| U{{Can it be<br/>reached?}}
   U -->|no| X[upstream-error]
-  U -->|yes| N[tunnelled,<br/>unread]
+  U -->|yes| A{{Targeted before<br/>data passes?}}
+  A -->|yes| D
+  A -->|no| N[tunnelled,<br/>unread]
+  N -->|host targeted later| Z[tunnelled-closed]
   T -->|yes| D[Decrypt it and<br/>find the session]
   D --> S{{Does this session<br/>target the host?}}
   S -->|yes| E[Try its rules]

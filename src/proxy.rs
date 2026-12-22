@@ -2,7 +2,7 @@
 //! the CA) and every request goes through the engine; other hosts are tunnelled unread, to public addresses only.
 
 use std::convert::Infallible;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -249,9 +249,25 @@ pub fn is_public(ip: IpAddr) -> bool {
         IpAddr::V6(v6) => {
             let s = v6.segments();
             !(v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80)
-                && v6.to_ipv4_mapped().is_none_or(|v4| is_public(IpAddr::V4(v4)))
+                && embedded(s).is_none_or(|v4| is_public(IpAddr::V4(v4)))
         }
     }
+}
+
+/// The IPv4 address an IPv6 one stands for: mapped, compatible, translated (NAT64) or 6to4.
+fn embedded(v6: [u16; 8]) -> Option<Ipv4Addr> {
+    let (a, b) = match v6 {
+        [0, 0, 0, 0, 0, 0 | 0xffff, a, b] | [0x64, 0xff9b, 0, 0, 0, 0, a, b] | [0x2002, a, b, ..] => (a, b),
+        _ => return None,
+    };
+    Some(Ipv4Addr::from(u32::from(a) << 16 | u32::from(b)))
+}
+
+/// Whether an address is one of this machine's, public ones too. Nothing is sent: the system only picks the address that it
+/// would send from, and to its own that is the same one.
+fn is_ours(ip: IpAddr) -> bool {
+    let any: IpAddr = if ip.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
+    std::net::UdpSocket::bind((any, 0)).and_then(|s| s.connect((ip, 9)).and_then(|()| s.local_addr())).is_ok_and(|a| a.ip() == ip)
 }
 
 /// Prefer the TLS name, but a WireGuard CONNECT can name a second host to watch.
@@ -382,7 +398,7 @@ async fn dial(host: &str, port: u16, dst: Option<SocketAddr>, shared: &Shared) -
     };
     let mut failure = "refused";
     for addr in addrs {
-        if !shared.config.allow_private_tunnels && !is_public(addr.ip()) { continue; }
+        if !shared.config.allow_private_tunnels && (!is_public(addr.ip()) || is_ours(addr.ip())) { continue; }
         failure = "upstream-error";
         if let Ok(upstream) = crate::upstream::dial(shared.config.upstream_proxy.as_deref(), addr).await { return Ok(upstream) }
     }
@@ -1373,6 +1389,14 @@ async fn a_client_that_sends_no_whole_head_is_let_go() {
     let (mut client, mut io) = duplex(64 * 1024);
     client.write_all(&[b'x'; MAX_HEAD + 1]).await.unwrap();
     assert!(request_head(&mut io).await.unwrap().is_some(), "answered with an error, not waited for");
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn this_machines_own_addresses_are_known() {
+    for (ip, ours) in [("127.0.0.1", true), ("::1", true), ("192.0.2.1", false), ("2001:db8::1", false)] {
+        assert_eq!(is_ours(ip.parse().unwrap()), ours, "{ip}");
+    }
 }
 
 #[test]

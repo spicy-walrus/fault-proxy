@@ -106,7 +106,7 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
    A browser sends a request again by itself when a used connection breaks (seen in Chromium). So `fail: { kind: reset }` with `times: 1` is used up
    without the page noticing, and if `allow_writes` lets the write through, **the second one is real**. Leave out `times` and remove the rule afterwards.
 2. **No blind decryption.** Only `targets` are decrypted. Tunnels to other hosts go to public addresses only
-   (never loopback, link-local or private ranges), and resolved addresses are re-checked
+   (never loopback, link-local or private ranges, nor a public address of this machine itself), and resolved addresses are re-checked
    to stop DNS rebinding.
 3. **Loopback-only control.** The control API binds to `127.0.0.1` and needs a bearer
    secret from a `0600` file. The proxy listener binds to loopback unless a LAN or WireGuard mode is chosen.

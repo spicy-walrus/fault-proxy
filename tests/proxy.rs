@@ -677,10 +677,10 @@ async fn plain_http_that_is_not_connect_gets_400() {
 #[test]
 fn public_address_check() {
     use fault_proxy::proxy::is_public;
-    for private in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.1.1", "100.64.0.1", "::1", "fc00::1", "fe80::1", "::ffff:10.0.0.1"] {
+    for private in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.1.1", "100.64.0.1", "::1", "fc00::1", "fe80::1", "::ffff:10.0.0.1", "64:ff9b::a00:1", "2002:c0a8:101::1", "::10.0.0.1"] {
         assert!(!is_public(private.parse().unwrap()), "{private}");
     }
-    for public in ["1.1.1.1", "104.18.8.84", "2606:4700::1111"] {
+    for public in ["1.1.1.1", "104.18.8.84", "2606:4700::1111", "64:ff9b::101:101", "2002:101:101::1"] {
         assert!(is_public(public.parse().unwrap()), "{public}");
     }
 }
@@ -5048,4 +5048,25 @@ async fn after_a_crash_that_breaks_the_sessions_nothing_is_passed_on_unread() {
         https(&h, root, post).await.unwrap_err();
     }
     assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+/// This machine's own public address, if it has one. Nothing is sent: the system only picks what it would send from.
+fn own_public_address() -> Option<std::net::IpAddr> {
+    [("0.0.0.0:0", "192.0.2.1:9"), ("[::]:0", "[2001:db8::1]:9")].into_iter().find_map(|(from, to)| {
+        let s = std::net::UdpSocket::bind(from).ok()?;
+        s.connect(to).ok()?;
+        s.local_addr().ok().map(|a| a.ip()).filter(|ip| fault_proxy::proxy::is_public(*ip))
+    })
+}
+
+#[tokio::test]
+async fn a_tunnel_does_not_reach_this_machine_by_its_public_address() {
+    let Some(ip) = own_public_address() else { return }; // most build machines have none: see `is_ours` in the unit tests
+    let service = TcpListener::bind((ip, 0)).await.unwrap();
+    let h = harness(TARGET, false).await;
+    let mut sock = TcpStream::connect(h.proxy).await.unwrap();
+    sock.write_all(format!("CONNECT {} HTTP/1.1\r\n\r\nhello", service.local_addr().unwrap()).as_bytes()).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(500), service.accept()).await.is_err(), "it was reached");
+    let flows = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap();
+    assert_eq!(flows["flows"][0]["outcome"], "refused");
 }

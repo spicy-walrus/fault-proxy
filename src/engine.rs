@@ -616,11 +616,7 @@ impl Engine {
 
     /// Whether some request that `r` matches could pass the write block, if its action needs that. Sure only when it says no.
     fn may_ever_send(&self, r: &Rule) -> bool {
-        let reads = match &r.matcher.method {
-            Some(crate::rules::Methods::One(m)) => !is_write(m),
-            Some(crate::rules::Methods::Many(m)) => m.iter().any(|m| !is_write(m)),
-            None => true,
-        };
+        let reads = r.matcher.method.as_ref().is_none_or(|m| methods(m).iter().any(|m| !is_write(m)));
         reads || !contacts_backend(&r.action) || self.write_may_go(&r.matcher, reroute(&r.action).as_ref())
     }
 
@@ -635,11 +631,7 @@ impl Engine {
             (None, Some(entry), Some(host)) => host_matches(entry, host) || host_matches(host, entry),
             _ => true,
         };
-        let method = |entry: &crate::rules::Methods| match &m.method {
-            None => true,
-            Some(crate::rules::Methods::One(m)) => entry.contains(m),
-            Some(crate::rules::Methods::Many(m)) => m.iter().any(|m| is_write(m) && entry.contains(m)),
-        };
+        let method = |entry: &crate::rules::Methods| m.method.as_ref().is_none_or(|m| methods(m).iter().any(|m| entry.contains(m)));
         let path = m.path.as_deref().and_then(|p| PathPattern::parse(p).ok());
         !self.write_block || self.allow_writes.iter().any(|(a, pattern)| host(a.host.as_deref()) && method(&a.method) && path.as_ref().is_none_or(|p| p.overlaps(pattern)))
     }
@@ -660,7 +652,7 @@ impl Engine {
         let ahead: Vec<&Armed> = self.rules[..place.min(self.rules.len())].iter().filter(|r| r.may_share(m, now)).collect();
         let all = |r: &&Armed| {
             let o = &r.rule.matcher;
-            o.method.is_none() && o.path.as_deref() == Some("/**") && o.headers.is_empty() && o.query.is_empty() && o.body.is_empty() && r.rule.limits == Default::default()
+            *o == Match { host: o.host.clone(), path: Some("/**".into()), ..Default::default() } && r.rule.limits == Default::default()
                 && o.host.as_deref().is_none_or(|h| m.host.as_deref().is_some_and(|x| host_matches(h, x)))
         };
         (ahead.iter().map(|r| r.stays()).collect(), ahead.iter().any(all))

@@ -643,12 +643,13 @@ fn a_fault_that_needs_the_backend_warns_when_its_write_may_never_go_there() {
         assert!(!warned(base, "method: POST, path: /pay", action), "answered here: {action}");
     }
     let slow = "forward: { delay_ms: 10 }";
+    assert!(warned(base, "method: [PUT, POST], path: /pay", slow), "a list of writes only");
     assert!(!warned(base, "path: /pay", slow) && !warned(base, "method: [GET, POST], path: /pay", slow), "it can still see a read");
     let allowed = format!("version: 1\ntargets: [api.example.com, other.example.com]\n{allow}");
     for (matcher, warns) in [
         ("method: POST, path: /v1/7/pay", false), ("method: [PUT, POST], path: \"/v1/**\"", false), ("method: POST, path_regex: \"/v1/.*\"", false), ("method: POST, path: \"/{a}/{b}/{c}\"", false),
         ("host: \"*.example.com\", method: POST, path: /v1/7/pay", false),
-        ("method: PUT, path: /v1/7/pay", true), ("method: POST, path: /v2/7/pay", true), ("method: POST, path: /v1/7", true), ("method: POST, path: /v1/7/pay/now", true), ("method: POST, path: \"/v2/**\"", true),
+        ("method: PUT, path: /v1/7/pay", true), ("method: [PUT, DELETE], path: /v1/7/pay", true), ("method: POST, path: /v2/7/pay", true), ("method: POST, path: /v1/7", true), ("method: POST, path: /v1/7/pay/now", true), ("method: POST, path: \"/v2/**\"", true),
         ("host: other.example.com, method: POST, path: /v1/7/pay", true),
     ] {
         assert_eq!(warned(&allowed, matcher, slow), warns, "{matcher}");
@@ -1186,6 +1187,22 @@ fn a_question_goes_to_the_server_its_request_would_go_to() {
     let Decision::Rule { rule_id, action: Action::Forward(fw), .. } = e.decide(&question("/x", &asking("POST")), now) else { panic!("it is sent on") };
     assert_eq!((rule_id.as_str(), fw.to.as_deref(), fw.delay_ms), ("dev", Some("http://localhost:3000"), 0));
     assert_eq!(e.rules()[0].hits, 0);
+}
+
+#[test]
+fn an_earlier_rule_that_may_answer_sends_the_question_to_the_real_server() {
+    let dev = "{ id: dev, match: { path: /x }, forward: { to: 'http://localhost:3000' } }";
+    let (mut e, now) = engine(&format!("{API}allow_writes: [{{ method: POST, path: /x }}, {{ host: localhost, method: POST, path: /x }}]\nrules: [{{ id: maybe, match: {{ path: /x, headers: {{ a: b }} }}, respond: {{ status: 401 }} }}, {dev}]\n"));
+    assert_eq!(e.decide(&question("/x", &asking("POST")), now), Decision::Forward);
+}
+
+#[test]
+fn a_question_about_a_host_another_session_targets_is_answered_only_for_what_this_one_stops() {
+    let (e, _) = engine("version: 1\ntargets: [other.example.com]\nallow_writes: [{ host: api.example.com, method: POST, path: /ok }]\n");
+    for (path, method, expected) in [("/x", "POST", Decision::Question { method: "POST".into() }), ("/ok", "POST", Decision::Forward), ("/x", "GET", Decision::Forward)] {
+        assert_eq!(e.unjudged(&question(path, &asking(method))), expected, "{method} {path}");
+    }
+    assert_eq!(e.unjudged(&question("/x", &[])), Decision::Forward, "no question");
 }
 
 #[test]

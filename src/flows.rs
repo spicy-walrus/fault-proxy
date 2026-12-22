@@ -117,7 +117,7 @@ fn next_change() -> u64 {
     static LAST: std::sync::LazyLock<AtomicU64> = std::sync::LazyLock::new(|| {
         AtomicU64::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64))
     });
-    LAST.fetch_add(1, Ordering::Relaxed) + 1
+    LAST.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Default for FlowLog {
@@ -219,7 +219,7 @@ impl FlowLog {
 
     /// The session ended: leave its rows to the streams still reading them.
     pub fn close(&self) {
-        if self.streams() > 0 {
+        if !self.changed.is_closed() {
             self.changed.send_replace(Some(Arc::new(self.kept.clone())));
         }
     }
@@ -479,6 +479,19 @@ mod tests {
         assert_eq!(ids(&two), vec![c, a], "the page starts where the last one ended, and the finished row comes again, last");
         assert_eq!(two.flows[1].outcome, "throttled");
         assert!(ids(&log.changes(Some(two.cursor), 2)).is_empty());
+    }
+
+    #[test]
+    fn a_page_exactly_full_leaves_nothing_behind_it() {
+        let mut log = FlowLog::default();
+        for _ in 0..=KEEP {
+            log.record(NewFlow { outcome: "throttled-pending".into(), ..Default::default() }, Instant::now());
+        }
+        log.finish(1, 5, "throttled-pending", "throttled"); // its row has gone, so the newest change has none
+        let page = log.changes(None, KEEP);
+        assert_eq!((page.flows.len(), page.cursor), (KEEP, log.kept.last));
+        assert_eq!(log.changes(Some(page.cursor), KEEP).lost, None, "already told");
+        assert_eq!(log.changes(None, KEEP - 1).cursor, log.kept.rows[KEEP - 2].change, "one row left to read");
     }
 
     #[test]

@@ -499,11 +499,12 @@ impl Engine {
         json!({"decrypted": decrypted, "write_blocked": write_blocked, "rules": rules, "result": result})
     }
 
-    /// Every expectation's count since it was armed (or the last reset), and whether it passes.
+    /// Every expectation, with its count since it was armed (or the last reset).
     pub(crate) fn checks(&self) -> impl Iterator<Item = (&Expectation, u64)> {
         self.expectations.iter().map(|x| (&x.e, x.count))
     }
 
+    /// Every expectation's count, and whether it passes.
     pub fn verify(&self) -> Vec<ExpectationResult> {
         self.checks().map(|(e, count)| ExpectationResult { name: e.name.clone(), count, passed: e.count.accepts(count) }).collect()
     }

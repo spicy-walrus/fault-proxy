@@ -99,7 +99,8 @@ expectations the verdict is null, even when the command succeeds.
 
 Use `fault-proxy runs list`, `fault-proxy runs show ID` and `fault-proxy runs delete ID`.
 The daemon stores rule IDs, check names, host and path patterns and labels as written. Keep
-secrets out of them. Traffic uses host and path aliases. Bodies and screenshots stay out of the file.
+secrets out of them, and replace ids in a rule made with `fixture from-flow`: it holds the real path.
+Traffic uses host and path aliases. Bodies and screenshots stay out of the file.
 Only explicitly ended sessions are saved. Idle expiry, shutdown and crashes before publication
 leave no saved run. On each save the daemon prunes runs at 30 days, 2 GB or 1,000 runs, oldest first.
 Nothing can be pinned yet. See [storage, privacy and failure states](docs/spec/02-control-api.md#saved-runs).

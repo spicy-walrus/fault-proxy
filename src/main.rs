@@ -490,7 +490,7 @@ async fn main() -> Result<()> {
             std::fs::write(&out, serde_json::to_string_pretty(&cap["body"])? + "\n").with_context(|| format!("write {}", out.display()))?;
             let redacted: Vec<&str> = cap["redacted"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect();
             println!(
-                "# {} written{}\n- id: fixture-{id}\n  match: {{ host: {}, method: {}, path: {} }}\n  respond: {{ status: {}, body_file: {} }}",
+                "# {} written{}\n# The match holds the real host and path: put {{id}} in place of an id before arming this in a session you save.\n- id: fixture-{id}\n  match: {{ host: {}, method: {}, path: {} }}\n  respond: {{ status: {}, body_file: {} }}",
                 out.display(),
                 if redacted.is_empty() { String::new() } else { format!("; redacted: {}", redacted.join(", ")) },
                 // JSON strings are valid YAML, quoted and escaped whatever the path holds.

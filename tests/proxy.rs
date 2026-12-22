@@ -1811,8 +1811,12 @@ async fn a_saved_run_from_creation_to_deletion() {
     let end = "/v1/sessions/lane";
     let other = format!("{end}?run_id={}", "0".repeat(32));
     for wrong in [end, other.as_str()] {
-        assert_eq!(call("DELETE", wrong, None).await.0, 409, "{wrong}");
+        let (status, body) = call("DELETE", wrong, None).await;
+        assert!(status == 409 && body["detail"].as_str().unwrap().contains(id), "says which id ends it: {body}");
     }
+    let (_, list) = call("GET", "/v1/sessions", None).await;
+    let recording: Vec<_> = list["sessions"].as_array().unwrap().iter().map(|s| (s["name"].as_str().unwrap(), s.get("run_id").cloned())).collect();
+    assert_eq!(recording, [("default", None), ("lane", Some(id.into()))]);
     let (status, ended) = call("DELETE", &format!("{end}?run_id={id}"), None).await;
     assert_eq!((status, &ended["run"]), (200, &serde_json::json!({"id": id, "state": "saved", "verdict": "pass"})), "{ended}");
     assert_eq!(call("DELETE", &format!("{end}?run_id={id}"), None).await.0, 404, "ended already");
@@ -1858,7 +1862,8 @@ async fn saving_is_asked_for_and_the_verdict_comes_from_the_expectations_alone()
     assert_eq!(create(serde_json::json!({"name": "s", "label": "x"})).await.0, 400, "a label is for a saved run");
     let (_, plain) = create(serde_json::json!({"name": "s"})).await;
     assert_eq!(plain, serde_json::json!({"name": "s", "port": null}));
-    assert_eq!(h.control.call("DELETE", &format!("/v1/sessions/s?run_id={}", "0".repeat(32)), None).await.unwrap().0, 409);
+    let (status, body) = h.control.call("DELETE", &format!("/v1/sessions/s?run_id={}", "0".repeat(32)), None).await.unwrap();
+    assert!(status == 409 && body["detail"].as_str().unwrap().contains("not recording"), "{body}");
     assert!(h.control.ok("DELETE", "/v1/sessions/s", None).await.unwrap().get("run").is_none());
 
     for (expect, verdict) in [("", serde_json::Value::Null), ("expect:\n  - { name: a, match: {}, count: 0 }\n  - { name: b, match: {}, count: 1 }\n", "fail".into())] {

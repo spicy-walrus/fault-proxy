@@ -284,3 +284,39 @@ fn serve_reports_who_started_it_and_refuses_a_bad_label() {
     }
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn a_rule_made_from_a_flow_warns_that_it_holds_the_real_path() {
+    let (addr, _) = stub_daemon(|_, _| r#"{"host":"api.example.com","method":"GET","path":"/accounts/123456","status":200,"body":{},"redacted":[]}"#.into());
+    let dir = tempfile::tempdir().expect("dir");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
+        .args(["fixture", "from-flow", "1", "--out"])
+        .arg(dir.path().join("f.json"))
+        .env("FAULT_PROXY_CONTROL", &addr)
+        .env("FAULT_PROXY_SECRET", "x")
+        .output()
+        .expect("run fault-proxy");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let warning = text.lines().find(|l| l.contains("real host and path")).expect(&text);
+    assert!(warning.starts_with("# ") && warning.contains("{id}"), "still YAML: {text}");
+}
+
+#[test]
+fn a_daemon_stopped_before_it_answers_is_named_as_the_reason() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr").to_string();
+    std::thread::spawn(move || {
+        use std::io::Read as _;
+        for mut conn in listener.incoming().flatten() {
+            let _ = conn.read(&mut [0; 4096]);
+        }
+    });
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
+        .args(["session", "end", "s", "--run-id", &"a".repeat(32)])
+        .env("FAULT_PROXY_CONTROL", &addr)
+        .env("FAULT_PROXY_SECRET", "x")
+        .output()
+        .expect("run fault-proxy");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("the daemon stopped") && err.contains("runs list"), "{err}");
+}

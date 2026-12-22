@@ -29,7 +29,7 @@ fields give reasons to ask, never proof that it is safe. A daemon too old to sen
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/sessions` | List: name, client, rule count, flow count |
+| GET | `/v1/sessions` | List: name, client, rule count, flow count, `run_id` when recording |
 | POST | `/v1/sessions` | Create `{name, client?: {wireguard_peer?, source?, port?}, seed?, document?, save_run?, label?}`; `port` opens a proxy listener for the session (0 = any free port, returned), closed when it ends; `seed` is at most 2^53 - 1, so every JSON client sends it exactly; 409 if the name, client or port is taken |
 | GET | `/v1/sessions/{id}` | Rules, expectation status, `run_id` when recording, `write_block`, `no_cache`, `capture_bodies` |
 | DELETE | `/v1/sessions/{id}` | End: returns the session summary, disarms its rules. `?har=1` adds `har`, built in the same step from the same flow log: the summary counts every flow since the session was created or last reset, the HAR holds the request flows still kept (the newest 10,000; connection-only ones have no request line). `&share=1` makes it share-safe as for `/har`. A paced flow still streaming at the end shows as `throttled-pending` |
@@ -43,8 +43,8 @@ forwards the request unchanged, unless it is a write: those need that session's 
 ## Saved runs
 
 Check health for `saved_runs_v1` before opting in. Set `save_run: true` at creation and keep the
-`run_id` returned alongside `name` and `port`. If you lost the create reply, recover the ID with
-`GET /v1/sessions/{id}`. Check that this is still your session before ending it with
+`run_id` returned alongside `name` and `port`. If you lost the create reply, find the ID in
+`GET /v1/sessions` (CLI: `session list`). Check that this is still your session before ending it with
 `DELETE /v1/sessions/{id}?run_id=ID`. The ID is 32 lowercase hexadecimal digits. A missing or
 mismatched ID on a recording session, or an ID for an ordinary session, returns 409 before ending. A missing session returns 404.
 Recording sessions cannot reset. End and create another instead. The default session cannot
@@ -74,6 +74,8 @@ already gone, then returns `failed` alongside its summary.
 **Whatever you put in rule IDs, check names, match patterns or the optional label is stored as written.**
 Keep secrets out of them. Set `label` at creation only with `save_run: true` (1–80 characters,
 nonblank, no control characters). Host, path, path regex and methods come from the tester.
+A rule made from a captured flow
+(`fixture from-flow`) holds that request's real host and path: put `{id}` in place of an id before arming it.
 Header, query and body conditions are flags only. Their keys and values stay out of the file.
 
 The header includes daemon version, session start and save times in Unix milliseconds, commit

@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Component, Path};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags};
 use schemars::JsonSchema;
@@ -291,16 +291,28 @@ fn invalid() -> io::Error {
 
 impl Store {
     pub fn open(home: &Path, create: bool, wait: Duration) -> io::Result<Self> {
-        let dir = Self::locate(home, create)?;
-        let pause = Duration::from_millis(20);
-        for _ in 0..=wait.as_millis() / pause.as_millis() {
+        Self::open_pausing(home, create, wait, || std::thread::sleep(Duration::from_millis(20)))
+    }
+
+    fn open_pausing(home: &Path, create: bool, wait: Duration, mut pause: impl FnMut()) -> io::Result<Self> {
+        let start = Instant::now();
+        let mut dir = Self::locate(home, create)?;
+        loop {
             match dir.try_lock() {
-                Ok(()) => return Ok(Self(dir)),
+                Ok(()) => {
+                    // Moved away while we waited: a run written there would not be in the history. Start over.
+                    let current = Self::locate(home, create)?;
+                    let place = |d: &File| d.metadata().map(|m| (m.dev(), m.ino()));
+                    if place(&dir)? == place(&current)? {
+                        return Ok(Self(dir));
+                    }
+                    dir = current;
+                }
                 Err(std::fs::TryLockError::Error(e)) => return Err(e),
-                Err(_) => std::thread::sleep(pause),
+                Err(_) if start.elapsed() >= wait => return Err(io::ErrorKind::TimedOut.into()),
+                Err(_) => pause(),
             }
         }
-        Err(io::ErrorKind::TimedOut.into())
     }
 
     fn locate(home: &Path, create: bool) -> io::Result<File> {
@@ -327,9 +339,9 @@ impl Store {
                 }
             }
             dir = fs::openat(&dir, name, flags, Mode::empty())?.into();
+            // Only our own two: the ones above are as the system made them (a umask of 002 is common on Linux).
             let m = dir.metadata()?;
-            let forbidden = if matches!(name, "zesty" | "runs") { 0o077 } else { 0o022 };
-            if m.uid() != uid || m.mode() & forbidden != 0 {
+            if matches!(name, "zesty" | "runs") && (m.uid() != uid || m.mode() & 0o077 != 0) {
                 return Err(invalid());
             }
         }
@@ -357,7 +369,8 @@ impl Store {
         let len = file.metadata()?.len();
         let mut end = [0; 2];
         file.read_exact_at(&mut end, len - 2)?;
-        if header.id != id || header.version != 1 || &end != b"]}" {
+        // No run can follow the largest ordinal: one damaged number must not spoil the order of all the others.
+        if header.id != id || header.version != 1 || header.ordinal == u64::MAX || &end != b"]}" {
             return Err(invalid());
         }
         Ok((header, len))
@@ -417,7 +430,7 @@ impl Store {
 
     fn publish(&self, run: &mut SavedRun, now: u64, limit: u64) -> io::Result<SaveState> {
         let (entries, _) = self.entries()?;
-        run.header.ordinal = entries.last().map_or(0, |(h, _)| h.ordinal).saturating_add(1);
+        run.header.ordinal = entries.last().map_or(0, |(h, _)| h.ordinal) + 1;
         run.header.saved_ms = now;
         let bytes = serde_json::to_vec(run)?;
         let name = format!("{}.json", run.header.id);
@@ -453,7 +466,6 @@ mod tests {
     use std::fs as disk;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
-    use std::time::Instant;
 
     fn run() -> SavedRun {
         let mut sessions = crate::sessions::Sessions::new(&Default::default(), 1, Instant::now()).unwrap();
@@ -535,7 +547,7 @@ mod tests {
         let bad = "0".repeat(32);
         let path = dir.join(format!("{bad}.json"));
         let named = whole.replace(&good, &bad);
-        for text in ["{", "", &whole, &named.replace("\"version\":1", "\"version\":2"), &named[..named.len() - 1]] {
+        for text in ["{", "", &whole, &named.replace("\"version\":1", "\"version\":2"), &named.replace("\"ordinal\":1", &format!("\"ordinal\":{}", u64::MAX)), &named[..named.len() - 1]] {
             write(&path, text.as_bytes());
             let list = store.list().unwrap();
             assert_eq!((list.runs.len(), list.skipped), (1, 1), "{text}");
@@ -572,11 +584,13 @@ mod tests {
         drop(store);
         let open = |home: &Path| Store::open(home, true, WAIT).err().map(|e| e.kind());
         shared(&home.join("outside"));
-        for (folder, mode) in [(dir.as_path(), 0o755), (dir.ancestors().nth(2).unwrap(), 0o775)] {
-            disk::set_permissions(folder, disk::Permissions::from_mode(mode)).unwrap();
+        for folder in [dir.as_path(), dir.parent().unwrap()] {
+            disk::set_permissions(folder, disk::Permissions::from_mode(0o750)).unwrap();
             assert_eq!(open(&home), Some(io::ErrorKind::InvalidData), "{}", folder.display());
             disk::set_permissions(folder, disk::Permissions::from_mode(0o700)).unwrap();
         }
+        // What the system's umask made of the folders above is not ours to judge.
+        disk::set_permissions(dir.ancestors().nth(2).unwrap(), disk::Permissions::from_mode(0o775)).unwrap();
         assert_eq!(open(&home), None);
         assert_eq!(open(Path::new("relative")), Some(io::ErrorKind::InvalidData));
         assert_eq!(open(&home.join("../x")), Some(io::ErrorKind::InvalidData));
@@ -611,12 +625,35 @@ mod tests {
     }
 
     #[test]
+    fn a_run_is_saved_where_the_history_is_when_the_folder_was_moved_during_the_wait() {
+        let (_t, home, held, dir) = store();
+        let old = save(&held, 1, LIMIT);
+        let mut held = Some(held);
+        let away = home.join("away");
+        let moved = Store::open_pausing(&home, true, END_WAIT, || {
+            // Once only: a process another test starts can hold a copy of the lock a moment longer.
+            if let Some(held) = held.take() {
+                disk::rename(&dir, &away).unwrap();
+                drop(held);
+            }
+        });
+        let new = save(&moved.unwrap(), 1, LIMIT);
+        assert!(dir.join(format!("{new}.json")).is_file());
+        assert_eq!(disk::read_dir(&away).unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>(), [format!("{old}.json").as_str()]);
+    }
+
+    #[test]
     fn one_at_a_time_and_a_busy_store_is_given_up_on() {
         let (_t, home, store, _) = store();
         let short = Duration::from_millis(200);
+        let mut pauses = 0;
         let start = Instant::now();
-        assert_eq!(Store::open(&home, true, short).err().map(|e| e.kind()), Some(io::ErrorKind::TimedOut));
-        assert!(start.elapsed() >= short);
+        let slow = || {
+            pauses += 1;
+            std::thread::sleep(short / 2);
+        };
+        assert_eq!(Store::open_pausing(&home, true, short, slow).err().map(|e| e.kind()), Some(io::ErrorKind::TimedOut));
+        assert!(start.elapsed() >= short && pauses <= 2, "by the clock, however long each pause takes: {pauses}");
         std::thread::scope(|scope| {
             let waiting: Vec<_> = (0..2).map(|_| scope.spawn(|| save(&Store::open(&home, true, END_WAIT).unwrap(), 1, LIMIT))).collect();
             std::thread::sleep(short);

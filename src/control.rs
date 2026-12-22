@@ -382,8 +382,12 @@ async fn route(req: Request, c: &Control) -> Response {
             let ended = {
                 let mut g = sessions!();
                 let requested = query_param(&query, "run_id");
-                if session!(g, name).engine.recording.as_ref().map(|r| &r.id) != requested.as_ref() {
-                    return problem(StatusCode::CONFLICT, "run_id must match the recording session");
+                let recording = session!(g, name).engine.recording.as_ref().map(|r| &r.id);
+                if recording != requested.as_ref() {
+                    return problem(StatusCode::CONFLICT, match recording {
+                        Some(id) => format!("session {name} is recording run {id}: end it with that run_id (CLI: --run-id)"),
+                        None => format!("session {name} is not recording a run: end it without a run_id"),
+                    });
                 }
                 g.end(name)
             };

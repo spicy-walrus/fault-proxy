@@ -78,6 +78,9 @@ pub struct SessionInfo {
     pub flows: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ttl_secs: Option<u64>,
+    /// The run being recorded: ending the session needs it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
 }
 
 impl Sessions {
@@ -126,7 +129,7 @@ impl Sessions {
     pub fn list(&self) -> Vec<SessionInfo> {
         self.map
             .values()
-            .map(|s| SessionInfo { name: s.name.clone(), client: s.client.clone(), rules: s.engine.rules().len(), flows: s.flows.summary().total, ttl_secs: s.ttl.map(|t| t.as_secs()) })
+            .map(|s| SessionInfo { name: s.name.clone(), client: s.client.clone(), rules: s.engine.rules().len(), flows: s.flows.summary().total, ttl_secs: s.ttl.map(|t| t.as_secs()), run_id: s.engine.recording.as_ref().map(|r| r.id.clone()) })
             .collect()
     }
 

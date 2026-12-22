@@ -411,9 +411,10 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     if no_cache {
         crate::nocache::request(&method, &mut parts.headers);
     }
-    if let Decision::Rule { action, .. } = &decision
-        && works_on_text(action)
-    {
+    // A HEAD has no body to work on. A range is part of the file as it was first sent: the app would join two different ones.
+    let head = method == "HEAD";
+    let plain = !head && !parts.headers.contains_key(header::RANGE) && matches!(&decision, Decision::Rule { action, .. } if works_on_text(action));
+    if plain {
         parts.headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
     }
     let arm = match &decision {
@@ -602,7 +603,9 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 if let Some(to) = &to {
                     name_real_host(resp.headers_mut(), to, &real);
                 }
-                let (resp, outcome, reason) = rewrite_response(resp, &fw).await?;
+                let refused = plain && resp.status() == StatusCode::NOT_ACCEPTABLE;
+                let (resp, outcome, reason) = rewrite_response(resp, &fw, head).await?;
+                let reason = reason.or_else(|| refused.then(|| REFUSED_PLAIN.into()));
                 let outcome = if to.is_some() && outcome == "forwarded" { "rerouted" } else { outcome };
                 let delayed = fw.delay_ms > 0 || fw.response_delay_ms > 0;
                 shared.record(session, NewFlow { delayed, reason, ..flow(Some(resp.status().as_u16()), outcome, Some(&rule_id)) }, started);
@@ -619,9 +622,16 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 } else {
                     None
                 };
-                let result = fail(&f, real).await;
+                let refused = plain && real.as_ref().is_some_and(|r| r.status() == StatusCode::NOT_ACCEPTABLE);
+                let (result, uncut) = match fail(&f, real, head).await {
+                    Ok((resp, uncut)) => (Ok(resp), uncut),
+                    Err(e) => (Err(e), None),
+                };
                 let status = result.as_ref().ok().map(|r| r.status().as_u16());
-                shared.record(session, flow(status, &outcome, Some(&rule_id)), started);
+                // Nothing was cut: the app has the real reply, and no fault was served.
+                let outcome = if uncut.is_some() { "forwarded" } else { &outcome };
+                let reason = uncut.or_else(|| refused.then(|| REFUSED_PLAIN.into()));
+                shared.record(session, NewFlow { reason, ..flow(status, outcome, Some(&rule_id)) }, started);
                 result
             }
             Action::Pass(_) => unreachable!("handled above"),
@@ -818,8 +828,14 @@ fn works_on_text(action: &Action) -> bool {
     }
 }
 
-/// A `forward` rule's rewrite, applied to the real response: the outcome, and why the body was not rewritten.
-async fn rewrite_response(resp: Response, fw: &Forward) -> Result<(Response, &'static str, Option<String>), BoxError> {
+const REFUSED_PLAIN: &str = "the backend answered 406, perhaps because the rule had it asked for an uncompressed reply";
+
+/// The encodings a reason may name. Any other text in that header is the backend's own, and stays out of the evidence.
+const ENCODINGS: [&str; 6] = ["gzip", "x-gzip", "deflate", "br", "zstd", "compress"];
+
+/// A `forward` rule's rewrite, applied to the real response (`head`: to a HEAD): the outcome, and why the body was not
+/// rewritten.
+async fn rewrite_response(resp: Response, fw: &Forward, head: bool) -> Result<(Response, &'static str, Option<String>), BoxError> {
     let Some(rw) = &fw.rewrite else { return Ok((resp, "forwarded", None)) };
     if !rw.only_status.contains(&resp.status().as_u16()) {
         return Ok((resp, "forwarded", None));
@@ -839,9 +855,10 @@ async fn rewrite_response(resp: Response, fw: &Forward) -> Result<(Response, &'s
         Ok(())
     };
     // Status and headers only: the body streams through untouched, however big or long-lived.
-    if !rw.changes_body() {
+    if !rw.changes_body() || head {
+        let changed = !rw.changes_body() || rw.status.is_some() || !rw.headers.is_empty();
         apply_head(&mut parts)?;
-        return Ok((Response::from_parts(parts, body), "rewritten", None));
+        return Ok((Response::from_parts(parts, body), if changed { "rewritten" } else { "forwarded" }, None));
     }
     // A body rewrite needs the whole body: at most MAX_BODY of it, within REWRITE_READ_LIMIT. Too big (declared or
     // read), too slow, or an error: a rewrite that can't be done, handled like any other (`on_error`), with the body
@@ -858,7 +875,10 @@ async fn rewrite_response(resp: Response, fw: &Forward) -> Result<(Response, &'s
         }
         Err(e) => {
             let coding = parts.headers.get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).filter(|c| read.whole && !c.eq_ignore_ascii_case("identity"));
-            let why = Some(coding.map_or_else(|| e.to_string(), |c| format!("the backend compressed its reply ({c}) although it was asked not to")));
+            let why = Some(coding.map_or_else(|| e.to_string(), |c| {
+                let name = ENCODINGS.iter().find(|known| known.eq_ignore_ascii_case(c)).unwrap_or(&"another encoding");
+                format!("the backend compressed its reply ({name}), so its body can't be changed")
+            }));
             if fw.on_error == OnError::Fail {
                 return Ok((json_response(StatusCode::BAD_GATEWAY, r#"{"error":"rewrite-failed","by":"fault-proxy"}"#), "rewrite-failed", why));
             }
@@ -903,8 +923,21 @@ fn merge_patch(target: &mut Value, patch: &Value) {
     }
 }
 
-/// `real` is the backend's response, for the faults that spoil one (truncate, slow_body).
-async fn fail(f: &Fail, real: Option<Response>) -> Result<Response, BoxError> {
+/// `data`, and a receiver that ends once nobody holds it any more: the server has written it out, or given up on it.
+fn until_gone(data: Vec<u8>) -> (Bytes, tokio::sync::oneshot::Receiver<()>) {
+    struct Held(Vec<u8>, #[expect(dead_code, reason = "dropped with the data")] tokio::sync::oneshot::Sender<()>);
+    impl AsRef<[u8]> for Held {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+    let (held, gone) = tokio::sync::oneshot::channel();
+    (Bytes::from_owner(Held(data, held)), gone)
+}
+
+/// The response a fault gives, if any, and why it is the real one after all. `real` is the backend's response, for the faults that
+/// spoil one (truncate, slow_body).
+async fn fail(f: &Fail, real: Option<Response>, head: bool) -> Result<(Response, Option<String>), BoxError> {
     match f.kind {
         // No response at all: the server drops the connection.
         // Explicit mode can't send a TLS alert, an HTTP/2 stream reset or a DNS failure yet: those drop the connection.
@@ -917,16 +950,19 @@ async fn fail(f: &Fail, real: Option<Response>) -> Result<Response, BoxError> {
         FailKind::Malformed => {
             let mut resp = Response::new(Body::from(f.body_text.clone().unwrap_or_else(|| r#"{"data": [1, 2, "#.into())));
             resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            Ok(resp)
+            Ok((resp, None))
         }
         FailKind::SlowBody => {
             // A drip, streamed: 100 ms before the first slice, then the rate (even below 10 bytes a second).
             let resp = real.ok_or_else(|| anyhow!("slow_body needs the real response"))?;
             let (parts, body) = resp.into_parts();
-            Ok(Response::from_parts(parts, pace(body, f.bytes_per_sec.unwrap_or(1), Duration::from_millis(100), None, |_| {})))
+            Ok((Response::from_parts(parts, pace(body, f.bytes_per_sec.unwrap_or(1), Duration::from_millis(100), None, |_| {})), None))
         }
         FailKind::Truncate => {
             let resp = real.ok_or_else(|| anyhow!("truncate needs the real response"))?;
+            if head {
+                return Ok((resp, Some("a HEAD reply has no body to cut".into())));
+            }
             let (mut parts, body) = resp.into_parts();
             // Read only past the cut, so a large download or an endless stream is cut too, not waited for.
             let after = (f.after_bytes.unwrap_or(0) as usize).min(MAX_BODY);
@@ -947,13 +983,24 @@ async fn fail(f: &Fail, real: Option<Response>) -> Result<Response, BoxError> {
                     }
                 }
             }
+            if ended {
+                let why = format!("the reply ended after {} bytes, before the cut at {after}", read.len());
+                return Ok((Response::from_parts(parts, Body::from(read)), Some(why)));
+            }
             // Promise more than is sent, send `after_bytes`, then error the stream: the client sees a cut-off body.
-            // The promise: the whole body when it ended, else the upstream's length, else one byte past the cut.
+            // The promise: the upstream's length, else one byte past the cut.
             let declared = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
-            let promised = if ended { read.len() } else { declared.filter(|n| *n > after).unwrap_or(after + 1) };
-            parts.headers.insert(header::CONTENT_LENGTH, HeaderValue::from(promised));
-            let cut = Bytes::from(read).slice(..after.min(promised));
-            Ok(Response::from_parts(parts, Body::from_stream(stream::iter([Ok::<Bytes, BoxError>(cut), Err(anyhow!("fault: truncate").into())]))))
+            let promised = declared.filter(|n| *n > after).unwrap_or(after + 1).to_string();
+            // An error resets an HTTP/2 stream, and that throws away what is still queued on it, headers included. So it waits
+            // until the last thing sent has left the queue.
+            let (last, gone) = until_gone(if after == 0 { promised.clone().into() } else { read });
+            let (length, cut) = if after == 0 { (last, None) } else { (promised.into(), Some(Ok::<Bytes, BoxError>(last))) };
+            parts.headers.insert(header::CONTENT_LENGTH, HeaderValue::from_maybe_shared(length)?);
+            let error = stream::once(async move {
+                gone.await.ok();
+                Err(anyhow!("fault: truncate").into())
+            });
+            Ok((Response::from_parts(parts, Body::from_stream(futures_util::StreamExt::chain(stream::iter(cut), error))), None))
         }
     }
 }

@@ -82,6 +82,8 @@ pointer is missing, the body is over 8 MB or ends with an error), the original i
 first, then the rest) and the flow is marked `rewrite-skipped`; the rule's `on_error: fail` turns that into a 502.
 The flow's `reason` says why. For a `merge` or `set`, the backend is asked for an uncompressed reply
 (`Accept-Encoding: identity`), whatever the app asked for. If it compresses anyway, the rewrite can't be done.
+A request with a `Range` keeps the app's own `Accept-Encoding`, or a resumed download would join two different files. A HEAD
+reply has no body, so only `status` and `headers` apply.
 
 Every reply passed on from a backend, with a rule or without, loses its `Alt-Svc` header: it invites the app to HTTP/3,
 which goes past the proxy. One that a rule sets stays.
@@ -120,7 +122,7 @@ and a port; the path and query stay as the app sent them. `delay_ms`, `response_
 | `reset` | TCP RST right after the request arrives (or after `after_bytes` of response) |
 | `close` | Clean close with no response |
 | `hang` | Accept and never answer; `for_ms` bounds it (default: until the client gives up) |
-| `truncate` | Send headers and `after_bytes` (at most 8 MB) of the real or fixture body, then close. Reads only up to the cut, so a large or endless body is cut at once; promises the upstream's length, or one byte past the cut. The backend is asked for an uncompressed reply, so `after_bytes` counts bytes of the text |
+| `truncate` | Send headers and `after_bytes` (at most 8 MB) of the real or fixture body, then close. Reads only up to the cut, so a large or endless body is cut at once; promises the upstream's length, or one byte past the cut. The app has the headers and those bytes before the reply breaks off (over HTTP/2, a stream error). The backend is asked for an uncompressed reply, so `after_bytes` counts bytes of the text (not for a `Range`). A reply that ends before the cut, or to a HEAD, arrives whole: the outcome is `forwarded`, with a `reason` |
 | `slow_body` | Drip the body at `bytes_per_sec` |
 | `malformed` | Valid headers, body replaced with invalid JSON (or `body_text`) |
 | `tls_alert` | Close the connection (shortcut: no real TLS alert record is sent yet, so a client sees a closed connection) |

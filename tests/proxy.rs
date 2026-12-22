@@ -1008,7 +1008,7 @@ async fn mcp_lists_annotated_tools_and_a_shortcut_arms_exactly_what_it_returns()
 
     send(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}})).await;
     let init = reply(&mut lines, 1).await;
-    assert!(init["result"]["instructions"].as_str().unwrap().contains("wait_for"), "{init}");
+    assert!(init["result"]["instructions"].as_str().unwrap().contains("wait_for_flow"), "{init}");
     send(serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await;
 
     send(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
@@ -1027,8 +1027,8 @@ async fn mcp_lists_annotated_tools_and_a_shortcut_arms_exactly_what_it_returns()
     assert!(https(&h, &h.proxy_ca, &get("/v1/bills")).await.unwrap().starts_with("HTTP/1.1 503"));
     assert!(https(&h, &h.proxy_ca, &get("/v1/bills")).await.unwrap().starts_with("HTTP/1.1 200"));
 
-    send(serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"session_summary","arguments":{}}})).await;
-    let summary = reply(&mut lines, 4).await["result"]["structuredContent"].clone();
+    send(serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"status","arguments":{}}})).await;
+    let summary = reply(&mut lines, 4).await["result"]["structuredContent"]["summary"].clone();
     assert_eq!(summary["flows"]["by_rule"][&id], 1, "{summary}");
 
     send(serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"rule_arm","arguments":{"rule":{"match":{"path":"/a/**/b"},"respond":{"status":503}}}}})).await;
@@ -1117,6 +1117,8 @@ async fn an_agent_keeps_an_answer_reads_it_and_changes_the_next_one() {
     assert_eq!(flow["answer"]["status"], 200, "{flow}");
     let mut body = flow["answer"]["body"].clone();
     assert!(body["leaked"].is_boolean(), "{flow}");
+    let text = agent.ask("tools/call", json!({"name": "flow_get", "arguments": {"flow": id, "include_body": true}})).await["result"]["content"][0]["text"].take();
+    assert!(text.as_str().unwrap().contains("outcome: forwarded") && !text.as_str().unwrap().contains("leaked"), "never the body: {text}");
     body["leaked"] = json!("CHANGED");
 
     // One to keep: the rule itself, and nothing armed.
@@ -1228,6 +1230,8 @@ async fn an_agent_gets_each_reply_once_and_every_error_in_one_shape() {
     assert!(flows.iter().all(|f| f.as_object().unwrap().values().all(|v| !v.is_null()) && f["path"] == "/v1/json"), "{}", flows[0]);
     let checked = agent.ask("tools/call", json!({"name": "verify", "arguments": {}})).await["result"].take();
     assert!(checked["structuredContent"]["passed"].is_null() && checked["content"][0]["text"].as_str().unwrap().contains("passed: null"), "nothing was checked: {checked}");
+    let status = agent.ask("tools/call", json!({"name": "status", "arguments": {}})).await["result"]["content"][0]["text"].take();
+    assert!(status.as_str().unwrap().contains("version: ") && status.as_str().unwrap().contains("summary: ("), "{status}");
     let ca = agent.call("ca_info", json!({})).await.unwrap();
     assert_eq!(ca.as_object().unwrap().keys().collect::<Vec<_>>(), ["sha256"]);
 
@@ -1238,6 +1242,8 @@ async fn an_agent_gets_each_reply_once_and_every_error_in_one_shape() {
         ("rule_disarm", json!({"id": "no-such"})),
         ("rule_disarm", json!({"id": "a b"})),
         ("run_get", json!({"id": "0".repeat(32)})),
+        ("wait_for", json!({})),
+        ("session_summary", json!({})),
         ("rules_lint", json!({})),
         ("fault_status", json!({"path": "/x", "status": 503, "time": 1})),
         ("session_end", json!({"name": "lane", "har_share": true})),
@@ -1249,6 +1255,53 @@ async fn an_agent_gets_each_reply_once_and_every_error_in_one_shape() {
         assert_eq!(raw["result"]["content"][0]["text"], error["detail"], "the reason, as text too");
         assert!(error.as_object().unwrap().keys().all(|k| ["detail", "status"].contains(&k.as_str())), "{tool}: {error}");
     }
+}
+
+#[tokio::test]
+async fn an_agent_waits_for_an_arrival_and_sees_the_counts_with_the_tools_that_are_left() {
+    use serde_json::json;
+    let h = harness(TARGET, false).await;
+    let mut agent = Agent::new(&h).await;
+    let tools = agent.ask("tools/list", json!({})).await["result"]["tools"].as_array().unwrap().clone();
+    assert!(tools.iter().all(|t| !["wait_for", "session_summary"].contains(&t["name"].as_str().unwrap())));
+
+    for (gone, now) in [("wait_for", "wait_for_flow"), ("session_summary", "status")] {
+        let no = agent.call(gone, json!({"match": {"path": "/x"}})).await.unwrap_err();
+        assert!(no.contains(&format!("{gone} is gone")) && no.contains(&format!("use {now}")) && no.contains("structuredContent"), "{no}");
+    }
+    assert!(agent.call("no_such", json!({})).await.unwrap_err().contains("no tool no_such"));
+
+    // A request that is still held has arrived, told from others by its header, and has no outcome yet.
+    let held = agent.call("fault_delay", json!({"path": "/v1/json", "ms": 3000})).await.unwrap()["id"].clone();
+    let request = get("/v1/json").replace("Connection:", "X-Try: 2\r\nConnection:");
+    let (here, _) = tokio::join!(
+        async {
+            let here = agent.call("wait_for_flow", json!({"match": {"path": "/v1/json", "headers": {"x-try": "2"}}, "timeout_ms": 2000})).await;
+            let done = agent.call("wait_for_flow", json!({"path": "/v1/json", "timeout_ms": 100})).await;
+            let other = agent.call("wait_for_flow", json!({"match": {"path": "/v1/json", "headers": {"x-try": "3"}}, "timeout_ms": 100})).await;
+            let twice = agent.call("wait_for_flow", json!({"match": {"path": "/v1/json"}, "count": 2, "timeout_ms": 100})).await;
+            assert!(done.is_err() && other.is_err() && twice.is_err(), "{done:?} {other:?} {twice:?}");
+            here
+        },
+        https(&h, &h.proxy_ca, &request),
+    );
+    assert_eq!(here.unwrap()["matched"], 1);
+    assert_eq!(agent.call("wait_for_flow", json!({"rule": held, "status": 200})).await.unwrap()["matched"], 1);
+    for also in [json!({"rule": "x"}), json!({"host": "x"}), json!({"status": 200}), json!({"outcome": "served"}), json!({"path": "/x"}), json!({"method": "GET"}), json!({"since": 1}), json!({"after": 1})] {
+        let mut args = json!({"match": {"path": "/v1/json"}, "timeout_ms": 100});
+        args.as_object_mut().unwrap().extend(also.as_object().unwrap().clone());
+        assert!(agent.call("wait_for_flow", args).await.unwrap_err().contains("`match`"), "{also}");
+    }
+
+    agent.call("expect_add", json!({"expectations": [{"name": "asked", "match": {"path": "/v1/json"}, "count": 1}]})).await.unwrap();
+    let summary = agent.call("status", json!({})).await.unwrap()["summary"].clone();
+    assert_eq!((&summary["flows"]["by_rule"][held.as_str().unwrap()], &summary["expectations"][0]["name"]), (&json!(1), &json!("asked")), "{summary}");
+
+    // The session is gone: said as the daemon says it.
+    agent.call("session_create", json!({"name": "gone"})).await.unwrap();
+    h.control.ok("DELETE", "/v1/sessions/gone", None).await.unwrap();
+    let no = agent.ask("tools/call", json!({"name": "status", "arguments": {}})).await["result"].take();
+    assert_eq!((&no["isError"], &no["structuredContent"]["status"]), (&json!(true), &json!(404)), "{no}");
 }
 
 #[tokio::test]

@@ -53,7 +53,7 @@ pub struct HandshakeFailed {
     /// doesn't trust the CA, or pins its own. Any other means something else went wrong. Absent: the app gave no
     /// reason. Some refuse a certificate that way, often those that pin their own. An app that cancels a request, soon
     /// closes a connection it didn't use, or offers no TLS version or cipher we have looks the same. So such an end never
-    /// takes the place of an alert for the same host. A connection kept open unused for 5 seconds is no failure, and isn't here.
+    /// takes the place of an alert for the same host. A connection kept open unused for 5 seconds that ends without an alert is no failure, and isn't here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alert: Option<String>,
 }
@@ -174,9 +174,9 @@ impl Visit {
         }
     }
 
-    pub fn handshake_failed(&self, host: &str, error: Option<&(dyn Error + 'static)>) {
+    pub fn handshake_failed(&self, host: &str, alert: Option<String>) {
         if let Ok(mut f) = self.row.lock() {
-            note(&mut f.failed, Fact { opened: self.opened, at: Instant::now(), host: host.into(), alert: error.and_then(alert) });
+            note(&mut f.failed, Fact { opened: self.opened, at: Instant::now(), host: host.into(), alert });
         }
     }
 }
@@ -192,14 +192,17 @@ impl Drop for Visit {
     }
 }
 
-/// The TLS alert the client sent, if that is what ended the handshake.
-fn alert(error: &(dyn Error + 'static)) -> Option<String> {
-    // The TLS library wraps its error in an io::Error, whose `source` skips the error it holds.
-    let inner = error.downcast_ref::<std::io::Error>().and_then(|e| e.get_ref()).and_then(|e| e.downcast_ref());
-    match inner {
-        Some(rustls::Error::AlertReceived(a)) => Some(format!("{a:?}")),
-        _ => None,
-    }
+/// The TLS alert the client sent, if that is what ended the connection.
+pub fn alert(error: &(dyn Error + 'static)) -> Option<String> {
+    use std::io;
+    // The TLS library puts its error in an io::Error. After the handshake that comes with context, and boxed twice by the HTTP server.
+    rama::error::error_chain(error).find_map(|e| {
+        let e = e.downcast_ref::<io::Error>().or_else(|| e.downcast_ref::<Box<io::Error>>().map(|e| &**e))?;
+        match e.get_ref()?.downcast_ref()? {
+            rustls::Error::AlertReceived(a) => Some(format!("{a:?}")),
+            _ => None,
+        }
+    })
 }
 
 /// Notes whether the client got as far as its hello: a connection opened and dropped unused is no failed handshake.

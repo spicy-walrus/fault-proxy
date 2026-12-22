@@ -381,7 +381,7 @@ export interface HandshakeFailed {
    * doesn't trust the CA, or pins its own. Any other means something else went wrong. Absent: the app gave no
    * reason. Some refuse a certificate that way, often those that pin their own. An app that cancels a request, soon
    * closes a connection it didn't use, or offers no TLS version or cipher we have looks the same. So such an end never
-   * takes the place of an alert for the same host. A connection kept open unused for 5 seconds is no failure, and isn't here.
+   * takes the place of an alert for the same host. A connection kept open unused for 5 seconds that ends without an alert is no failure, and isn't here.
    */
   alert?: string;
   host: string;

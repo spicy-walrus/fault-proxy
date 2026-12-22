@@ -238,11 +238,7 @@ fn attach_locked(devices: &Path, dir: &Path, serial: &str, port: u16, ca_pem: Op
         let mine = entries.iter_mut().find(|x| x.serial == serial).context("the journal entry just written")?;
         if placed {
             mine.ca_placed = true; // our link went in: confirmed
-        } else if matches!(read_slot(serial, target).map(|read| ca_slot(&read, pem)), Ok(Slot::Free)) {
-            // Confirmed empty: nothing to remember. Anything else (something there that our link can't be shown to
-            // have put, or no answer): kept as claimed only, reported on undo, never deleted.
-            (mine.ca_file, mine.ca_cert) = (None, None);
-        }
+        } // Else it stays claimed only: undo removes what we pushed beside the slot, and never what is in the slot.
         save(dir, &entries)?;
         result?;
     }
@@ -295,6 +291,8 @@ fn undo(e: &Entry) -> Result<Option<String>> {
     }
     let mut note = None;
     if let Some(f) = &e.ca_file {
+        // What an attach cut off before its link left. Android's own files have no such name.
+        adb(&e.serial, &["shell", &format!("rm -f {f}{STAGED}*")])?;
         let read = read_slot(&e.serial, f)?;
         let check = |why: &str| format!("{f} left in place ({why}); the device may still trust it. To see whose it is: adb -s {s} shell cat {f} | openssl x509 -noout -subject -fingerprint -sha256", s = e.serial);
         note = if !e.ca_placed && ca_slot(&read, "") != Slot::Free {
@@ -505,12 +503,15 @@ pub fn cert_only(pem: &str) -> Result<String> {
     crate::ca::pem_certificate(pem).context("the CA file has no certificate")
 }
 
+/// What the name of a certificate pushed beside its slot has after the slot's.
+const STAGED: &str = ".fault-proxy-new-";
+
 /// Called after `ensure_root` (attach checks the slot first), so root is already in effect. Pushed beside the slot
 /// under a name of its own, then hard-linked into it: the link fails if anything took the slot since it was
 /// checked, so nothing is replaced. Says whether our file was placed, with the outcome.
 fn install_ca(serial: &str, pem: &str, target: &str) -> (bool, Result<()>) {
     let unique = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
-    let staged = format!("{target}.fault-proxy-new-{unique}");
+    let staged = format!("{target}{STAGED}{unique}");
     let pushed = (|| {
         let cert = cert_only(pem)?;
         let local = std::env::temp_dir().join(format!("fault-proxy-ca-{unique}.0"));

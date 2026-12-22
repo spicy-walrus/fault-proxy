@@ -10,7 +10,8 @@ New, empty emulators (Google APIs, arm64): Android 13 with Chrome 109, 15 with C
   removed both. Before, `adb push` made it 1771 `system:misc` on 15 and 17, which Chrome can't list, so it refused the CA. Such a folder is
   repaired;
 - a Chrome that had refused the certificate before the CA was there went on refusing it until closed fully (15 and 17; not tried on 13);
-- `doctor` found a stale global proxy. Android 13 and 15 have no global proxy in `dumpsys connectivity`, 17 has. A Wi-Fi proxy was
+- `doctor` found a stale global proxy. On 15 one removed with `settings delete global http_proxy` stayed in effect, also after a restart,
+  and `settings put global http_proxy :0` cleared it. Android 13 and 15 have no global proxy in `dumpsys connectivity`, 17 has. A Wi-Fi proxy was
   found in the entry of the network in use, on 15;
 - an OkHttp app that pins its certificate left without an alert, and was reported. A connection Chrome opened to another host and never
   used was not.

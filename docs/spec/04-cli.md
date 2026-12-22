@@ -54,7 +54,8 @@ failed. **Deferred:** 5, 6, 8, 12.
 
 `device attach SERIAL [--session S] [--ca]` sets an Android device's global proxy to a session's port (emulators via
 `10.0.2.2`, USB phones via `adb reverse`), and `--ca` adds the CA to an emulator's user store. If that folder is missing it is made as Android makes it, and removed again
-on detach unless another CA is in it. One an earlier version left, which Chrome can't read, is repaired for good. Each change is journaled
+on detach unless another CA is in it. One an earlier version left, which Chrome can't read, is repaired
+for good, so Chrome then sees any CA another tool put in it as well. Each change is journaled
 in `<config>/device-journal.json` before it is made; `device detach SERIAL` and `restore` put things back and flush.
 
 `simulator attach` asks the daemon, which journals the settings in `<config>/simulator-journal.json`, changes them, and

@@ -7,10 +7,14 @@ echo "$*" >> "$d/../adb-calls"
 if [ "$1" = devices ]; then echo "List of devices attached"; for f in "$d"/*; do printf '%s\tdevice\n' "$(basename "$f")"; done; exit; fi
 [ "$1" = -s ] && [ -f "$d/$2" ] || { echo "error: device '$2' not found" >&2; exit 1; }
 n=$2; s="$d/$2"; r="$d/../adb-reverse/$2"; shift 2
+case "$*" in "shell ln "*) if [ -f "$d/../adb-ln-fails" ]; then [ "$(cat "$d/../adb-ln-fails")" = dead ] && : > "$d/../adb-dead"; echo "error: closed" >&2; exit 1; fi ;; esac
+if [ -f "$d/../adb-dead" ]; then echo "error: device offline" >&2; exit 1; fi
 case "$*" in
   "shell settings get global http_proxy") cat "$s" ;;
   "shell settings put global http_proxy "*) shift 5; echo "$1" > "$s" ;;
-  "shell dumpsys connectivity") [ -f "$d/../adb-dump/$n" ] && exec cat "$d/../adb-dump/$n"; p=$(cat "$s"); case "$p" in ""|:0) echo "  Global proxy: none" ;; *) echo "  Global proxy: [${p%:*}] ${p##*:} xl=" ;; esac ;;
+  "shell dumpsys connectivity") [ -f "$d/../adb-dump/$n" ] && exec cat "$d/../adb-dump/$n"; p=$(cat "$s"); case "$p" in ""|:0) echo "  Global proxy: none" ;; *) echo "  Global proxy: [${p%:*}] ${p##*:} xl=" ;; esac; echo "  Default proxy: none" ;;
+  # The proxy in effect (host, port), which `settings delete` leaves behind, then the setting: adb-effect holds the first two.
+  "shell for k in "*) p=$(cat "$s"); if [ -f "$d/../adb-effect" ]; then cat "$d/../adb-effect"; else case "$p" in ""|null|:0) printf '\n0\n' ;; *) printf '%s\n%s\n' "${p%:*}" "${p##*:}" ;; esac; fi; echo "$p" ;;
   "reverse --list") cat "$r" 2>/dev/null || true ;;
   "reverse --remove "*) rm -f "$r" ;;
   "reverse "*) mkdir -p "$d/../adb-reverse"; echo "UsbFfs $2 $3" > "$r" ;;

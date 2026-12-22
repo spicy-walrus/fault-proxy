@@ -32,6 +32,8 @@ test("bills fail once, then recover", async ({ browser, faultSession }) => {
 });
 ```
 
+If a wait runs out, look at `session.warnings`: it says which rule can never be served there, and why.
+
 The daemon must be running (`fault-proxy serve`); the client reads its secret from the config folder, or
 `FAULT_PROXY_SECRET`.
 

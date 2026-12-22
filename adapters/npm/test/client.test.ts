@@ -510,6 +510,18 @@ test("verify is no pass without an expectation, also from an older daemon", asyn
   assert.equal((await old.verify()).passed, null);
 });
 
+test("a rule that will never be served says so, on the session it was armed in", async () => {
+  const fp = await FaultProxy.connect();
+  const s = await fp.createSession("warned", { document: "version: 1\ntargets: [api.example.com]\n" });
+  assert.deepEqual(s.warnings, []);
+  await s.arm({ id: "fine", match: { path: "/x" }, respond: { status: 503 } });
+  assert.deepEqual(s.warnings, []);
+  await s.arm({ id: "never", match: { host: "other.example.com", path: "/x" }, respond: { status: 503 } });
+  assert.equal(s.warnings.length, 1);
+  assert.match(s.warnings[0], /never.*other\.example\.com/);
+  await s.end();
+});
+
 test("a number that loses its last zero is said, for a session and for a document armed later", async () => {
   const fp = await FaultProxy.connect();
   const yaml = (n: string) => `version: 1\ntargets: [api.example.com]\nrules:\n  - match: { path: /x }\n    respond: { status: 200, body: { version: ${n} } }\n`;

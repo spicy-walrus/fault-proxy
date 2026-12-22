@@ -168,7 +168,7 @@ export class Session {
   /** This session's own proxy port, when it has one. */
   readonly port: number | undefined;
   readonly runId?: string;
-  /** About the document it was created with, such as a number that is sent without its last zeros. */
+  /** What the daemon said about its document and the rules armed one by one, such as one that will never be served, and why. */
   readonly warnings: string[];
   readonly #fp: FaultProxy;
   /**
@@ -198,8 +198,9 @@ export class Session {
   /** Arm one rule (first by default); returns its id, to disarm. */
   async arm(rule: Rule, position?: "first" | "last"): Promise<string> {
     const q = position ? `?position=${position}` : "";
-    const r = await this.#fp.call<{ id: string; arm?: number }>("POST", this.#path(`/rules${q}`), rule, "arm");
+    const r = await this.#fp.call<{ id: string; arm?: number; warnings?: string[] }>("POST", this.#path(`/rules${q}`), rule, "arm");
     this.#owned.set(r.id, r.arm);
+    this.warnings.push(...(r.warnings ?? []));
     return r.id;
   }
 

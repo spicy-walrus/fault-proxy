@@ -1,4 +1,617 @@
 {
+  "ChangeReply": {
+    "$defs": {
+      "Answer": {
+        "additionalProperties": false,
+        "properties": {
+          "body": true,
+          "body_file": {
+            "type": [
+              "string"
+            ]
+          },
+          "body_text": {
+            "type": [
+              "string"
+            ]
+          },
+          "delay_ms": {
+            "description": "Wait this long before answering (a slow backend that still answers from the fixture).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer"
+            ]
+          },
+          "headers": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "status": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "Block": {
+        "additionalProperties": false,
+        "properties": {
+          "status": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "BodyCheck": {
+        "additionalProperties": false,
+        "properties": {
+          "equals": true,
+          "exists": {
+            "type": [
+              "boolean"
+            ]
+          },
+          "pointer": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "pointer"
+        ],
+        "type": "object"
+      },
+      "Fail": {
+        "additionalProperties": false,
+        "properties": {
+          "after_bytes": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer"
+            ]
+          },
+          "alert": {
+            "type": [
+              "string"
+            ]
+          },
+          "body_text": {
+            "type": [
+              "string"
+            ]
+          },
+          "bytes_per_sec": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer"
+            ]
+          },
+          "dns_answer": {
+            "type": [
+              "string"
+            ]
+          },
+          "error_code": {
+            "type": [
+              "string"
+            ]
+          },
+          "for_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer"
+            ]
+          },
+          "kind": {
+            "$ref": "#/$defs/FailKind"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      "FailKind": {
+        "enum": [
+          "reset",
+          "close",
+          "hang",
+          "truncate",
+          "slow_body",
+          "malformed",
+          "tls_alert",
+          "h2_rst_stream",
+          "dns_fail"
+        ],
+        "type": "string"
+      },
+      "Forward": {
+        "additionalProperties": false,
+        "properties": {
+          "delay_ms": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "on_error": {
+            "$ref": "#/$defs/OnError",
+            "default": "pass"
+          },
+          "response_delay_ms": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rewrite": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Rewrite"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "to": {
+            "description": "Send it to this server instead of the real one: `http://localhost:3000`. Scheme, host and port only.",
+            "type": [
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "delay_ms",
+          "response_delay_ms",
+          "on_error"
+        ],
+        "type": "object"
+      },
+      "HeaderMatch": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "properties": {
+              "regex": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "regex"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Limits": {
+        "additionalProperties": false,
+        "properties": {
+          "after": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "probability": {
+            "format": "double",
+            "type": [
+              "number"
+            ]
+          },
+          "times": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer"
+            ]
+          },
+          "window_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer"
+            ]
+          }
+        },
+        "required": [
+          "after"
+        ],
+        "type": "object"
+      },
+      "Match": {
+        "additionalProperties": false,
+        "properties": {
+          "body": {
+            "items": {
+              "$ref": "#/$defs/BodyCheck"
+            },
+            "type": "array"
+          },
+          "headers": {
+            "additionalProperties": {
+              "$ref": "#/$defs/HeaderMatch"
+            },
+            "type": "object"
+          },
+          "host": {
+            "type": [
+              "string"
+            ]
+          },
+          "method": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Methods"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "path": {
+            "type": [
+              "string"
+            ]
+          },
+          "path_regex": {
+            "type": [
+              "string"
+            ]
+          },
+          "query": {
+            "additionalProperties": {
+              "$ref": "#/$defs/QueryMatch"
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "Methods": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        ],
+        "description": "One method or a list of them."
+      },
+      "OnError": {
+        "enum": [
+          "pass",
+          "fail"
+        ],
+        "type": "string"
+      },
+      "PointerSet": {
+        "additionalProperties": false,
+        "properties": {
+          "pointer": {
+            "type": "string"
+          },
+          "value": true
+        },
+        "required": [
+          "pointer",
+          "value"
+        ],
+        "type": "object"
+      },
+      "QueryMatch": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "properties": {
+              "present": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "present"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "absent": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "absent"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Respond": {
+        "additionalProperties": false,
+        "properties": {
+          "body": true,
+          "body_file": {
+            "type": [
+              "string"
+            ]
+          },
+          "body_text": {
+            "type": [
+              "string"
+            ]
+          },
+          "delay_ms": {
+            "description": "Wait this long before answering (a slow backend that still answers from the fixture).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer"
+            ]
+          },
+          "headers": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "sequence": {
+            "items": {
+              "$ref": "#/$defs/Answer"
+            },
+            "type": "array"
+          },
+          "status": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "Rewrite": {
+        "additionalProperties": false,
+        "properties": {
+          "headers": {
+            "additionalProperties": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": "object"
+          },
+          "merge": true,
+          "only_if": {
+            "description": "Only when the real body passes all of these; otherwise it is passed on as it came.",
+            "items": {
+              "$ref": "#/$defs/BodyCheck"
+            },
+            "type": "array"
+          },
+          "only_status": {
+            "default": [
+              200
+            ],
+            "items": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "set": {
+            "items": {
+              "$ref": "#/$defs/PointerSet"
+            },
+            "type": "array"
+          },
+          "status": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer"
+            ]
+          }
+        },
+        "required": [
+          "only_status"
+        ],
+        "type": "object"
+      },
+      "Rule": {
+        "description": "Exactly one action per rule; the key names it (`respond:`, `forward:`, …).",
+        "oneOf": [
+          {
+            "properties": {
+              "respond": {
+                "$ref": "#/$defs/Respond"
+              }
+            },
+            "required": [
+              "respond"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "forward": {
+                "$ref": "#/$defs/Forward"
+              }
+            },
+            "required": [
+              "forward"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "fail": {
+                "$ref": "#/$defs/Fail"
+              }
+            },
+            "required": [
+              "fail"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "throttle": {
+                "$ref": "#/$defs/Throttle"
+              }
+            },
+            "required": [
+              "throttle"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "block": {
+                "$ref": "#/$defs/Block"
+              }
+            },
+            "required": [
+              "block"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "pass": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "pass"
+            ],
+            "type": "object"
+          }
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string"
+            ]
+          },
+          "id": {
+            "type": [
+              "string"
+            ]
+          },
+          "limits": {
+            "$ref": "#/$defs/Limits",
+            "default": {
+              "after": 0
+            }
+          },
+          "match": {
+            "$ref": "#/$defs/Match"
+          }
+        },
+        "required": [
+          "match",
+          "limits"
+        ],
+        "type": "object"
+      },
+      "Throttle": {
+        "additionalProperties": false,
+        "properties": {
+          "down_kbps": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer"
+            ]
+          },
+          "latency_ms": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "up_kbps": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer"
+            ]
+          }
+        },
+        "required": [
+          "latency_ms"
+        ],
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "arm": {
+        "format": "uint64",
+        "minimum": 0,
+        "type": [
+          "integer"
+        ]
+      },
+      "how": {
+        "description": "`next_answer`: the API's next answer is changed on its way to the app. `instead`: a write is answered with this and\nnot sent.",
+        "type": "string"
+      },
+      "id": {
+        "description": "To disarm it: `DELETE .../rules/{id}?arm=`. Absent when it was not armed.",
+        "type": [
+          "string"
+        ]
+      },
+      "note": {
+        "description": "What happens next, for the person.",
+        "type": "string"
+      },
+      "rule": {
+        "$ref": "#/$defs/Rule"
+      },
+      "until_undone": {
+        "description": "It answers every later request like it too, not only the next: a write changed to an error, which an app may retry.",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "how",
+      "until_undone",
+      "note",
+      "rule"
+    ],
+    "title": "ChangeReply",
+    "type": "object"
+  },
   "DeletedRun": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "properties": {
@@ -324,7 +937,7 @@
             ]
           },
           "outcome": {
-            "description": "`served`, `forwarded` (to the real host), `rerouted` (to `to`), `rewritten`, `rewrite-skipped`, `failed:<kind>`,\n`blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.\nA tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.",
+            "description": "`served`, `forwarded` (to the real host), `rerouted` (to `to`), `rewritten`, `rewrite-skipped`, `failed:<kind>`,\n`blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.\nA tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.\n`abandoned`: the app left before it had an answer (its own time-out, or it cancelled), `duration_ms` after it asked.\n`dropped`: a fault on another request closed the connection the two shared.",
             "type": "string"
           },
           "path": {
@@ -341,6 +954,17 @@
             "type": [
               "integer"
             ]
+          },
+          "reached": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Reached"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For `abandoned` and `dropped`: how far the request had got."
           },
           "reason": {
             "description": "Why a rewrite was skipped or failed.",
@@ -404,6 +1028,26 @@
           "flows"
         ],
         "type": "object"
+      },
+      "Reached": {
+        "description": "How far a request with no answer got.",
+        "oneOf": [
+          {
+            "const": "not_sent",
+            "description": "It was sent to no server.",
+            "type": "string"
+          },
+          {
+            "const": "sent",
+            "description": "It was handed to a connection to the server, which may or may not have received it and acted on it.",
+            "type": "string"
+          },
+          {
+            "const": "answered",
+            "description": "The server had answered: it did receive it. The app never saw that answer.",
+            "type": "string"
+          }
+        ]
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -566,7 +1210,7 @@
             ]
           },
           "outcome": {
-            "description": "`served`, `forwarded` (to the real host), `rerouted` (to `to`), `rewritten`, `rewrite-skipped`, `failed:<kind>`,\n`blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.\nA tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.",
+            "description": "`served`, `forwarded` (to the real host), `rerouted` (to `to`), `rewritten`, `rewrite-skipped`, `failed:<kind>`,\n`blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.\nA tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.\n`abandoned`: the app left before it had an answer (its own time-out, or it cancelled), `duration_ms` after it asked.\n`dropped`: a fault on another request closed the connection the two shared.",
             "type": "string"
           },
           "path": {
@@ -583,6 +1227,17 @@
             "type": [
               "integer"
             ]
+          },
+          "reached": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Reached"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For `abandoned` and `dropped`: how far the request had got."
           },
           "reason": {
             "description": "Why a rewrite was skipped or failed.",
@@ -632,6 +1287,26 @@
           "duration_ms"
         ],
         "type": "object"
+      },
+      "Reached": {
+        "description": "How far a request with no answer got.",
+        "oneOf": [
+          {
+            "const": "not_sent",
+            "description": "It was sent to no server.",
+            "type": "string"
+          },
+          {
+            "const": "sent",
+            "description": "It was handed to a connection to the server, which may or may not have received it and acted on it.",
+            "type": "string"
+          },
+          {
+            "const": "answered",
+            "description": "The server had answered: it did receive it. The app never saw that answer.",
+            "type": "string"
+          }
+        ]
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1225,6 +1900,13 @@
             "type": "object"
           },
           "merge": true,
+          "only_if": {
+            "description": "Only when the real body passes all of these; otherwise it is passed on as it came.",
+            "items": {
+              "$ref": "#/$defs/BodyCheck"
+            },
+            "type": "array"
+          },
           "only_status": {
             "default": [
               200
@@ -1532,6 +2214,26 @@
           }
         ]
       },
+      "Reached": {
+        "description": "How far a request with no answer got.",
+        "oneOf": [
+          {
+            "const": "not_sent",
+            "description": "It was sent to no server.",
+            "type": "string"
+          },
+          {
+            "const": "sent",
+            "description": "It was handed to a connection to the server, which may or may not have received it and acted on it.",
+            "type": "string"
+          },
+          {
+            "const": "answered",
+            "description": "The server had answered: it did receive it. The app never saw that answer.",
+            "type": "string"
+          }
+        ]
+      },
       "RunHeader": {
         "properties": {
           "daemon_version": {
@@ -1677,6 +2379,17 @@
               "integer",
               "null"
             ]
+          },
+          "reached": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Reached"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How far a request the app didn't wait for had got."
           },
           "rule": {
             "description": "One-based position in rules, distinguishing re-armed IDs.",

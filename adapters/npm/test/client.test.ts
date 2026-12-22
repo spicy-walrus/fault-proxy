@@ -433,3 +433,26 @@ test("saved evidence separates authored patterns from traffic and distinguishes 
   await assert.rejects(fp.call("GET", path), (e: FaultProxyError) => e.status === 404);
   assert.deepEqual(readdirSync(runs), []);
 });
+
+test("a flow's answer is changed for the app's next request, once", async () => {
+  const api = createServer((_, res) => res.end("{}")).listen(0, "127.0.0.1");
+  await new Promise((ok) => api.once("listening", ok));
+  try {
+    const to = `http://127.0.0.1:${(api.address() as AddressInfo).port}`;
+    const fp = await FaultProxy.connect();
+    const s = await fp.createSession("changing", { port: 0, document: `version: 1\ntargets: [api.example.test]\nrules:\n  - { id: dev, match: { path: /real }, forward: { to: "${to}" } }\n  - { id: own, match: { path: /own }, respond: { status: 503 } }\n` });
+    await s.captureBodies(true);
+    assert.equal((await fp.call("GET", "/v1/sessions/changing")).capture_bodies, true);
+    for (const path of ["/real", "/own"]) await getVia(s.port!, "api.example.test", path);
+    const made = await s.changeAnswer(1, { status: 500 });
+    assert.ok(ajv.validate(replies.ChangeReply, made), ajv.errorsText());
+    assert.equal(made.how, "next_answer");
+    assert.equal(await getVia(s.port!, "api.example.test", "/real"), "HTTP/1.1 500 Internal Server Error");
+    assert.equal(await getVia(s.port!, "api.example.test", "/real"), "HTTP/1.1 200 OK");
+    assert.equal((await s.changeAnswer(1, { status: 404, arm: false })).id, undefined);
+    await assert.rejects(s.changeAnswer(2, { status: 500 }), /the API didn't give this answer/);
+    await s.end();
+  } finally {
+    api.close();
+  }
+});

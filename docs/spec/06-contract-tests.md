@@ -123,6 +123,33 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 62. A `reason` never holds text from the backend: an encoding is named only if it is a well-known one.
 63. A HEAD or a `Range` request is not asked for differently because of a rule that works on the body.
 
+## Changing an answer
+
+64. An edited answer reaches the app once, on the API's next answer. The one after it is untouched, and so is another path's.
+65. Values masked in the kept copy stay real in the app, and are never in the rule.
+66. A changed write is answered here and does not reach the API. A copy with a masked value left in it is refused.
+67. A change can be returned as a rule to keep, with `{id}` in its path and nothing armed. The two can be armed side by side.
+68. A saved run holds neither the host nor the path of a change.
+69. A session that keeps answers asks for uncompressed ones and keeps them, whatever the app asked for. Others ask as the app did.
+70. An edit in a list lands on the item that was edited, or the answer passes unchanged with a reason. Rows with hidden values
+    can't be reordered.
+71. Numbers that an editor in JavaScript rounds are not edits, and reach the app as the API sent them.
+72. An app that revalidates gets the change, not a 304. A request for a range keeps its `Accept-Encoding`.
+73. A write changed to a status of 400 or more is never sent, however often the app retries, until it is undone.
+74. A change that no rule of its session could make is refused.
+75. A later change for the same request replaces the earlier one. A new field whose parent is gone is not added.
+
+## Requests the app gives up on
+
+76. An app that leaves before its answer leaves one `abandoned` flow, over HTTP/1.1 and HTTP/2, with how long it waited and whether
+    the request was sent, may have been received, or was answered.
+77. It uses up the rule, counts for expectations as any request does, and ends a wait that doesn't ask for a status.
+78. An unused connection or a cancelled upload leaves none. A connection closed by a fault on another request is `dropped`, never `abandoned`.
+79. A changed answer the app gave up on is used up. Its row reads `abandoned` and names the change, and the next answer is unchanged.
+80. A write changed to an error stays changed when the app leaves, and none is sent.
+81. A `truncate` that cut nothing leaves one row when the app leaves meanwhile: `forwarded` with a `reason`, or `abandoned`.
+82. A request made while a change is being compared came before it: a wait doesn't count it.
+
 ## MCP
 
 23. Every tool in [03](03-mcp.md)'s tables (not its planned list) is listed with the documented annotations.

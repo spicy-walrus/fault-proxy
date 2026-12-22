@@ -33,7 +33,8 @@ pub struct Request<'a> {
 #[allow(clippy::large_enum_variant)] // one per request, never stored in bulk
 pub enum Decision {
     /// A rule handles it. For `respond`, `answer` is the one to send (sequences already advanced).
-    Rule { arm: u64, rule_id: String, action: Action, answer: Option<Answer> },
+    /// `from_flow`: it was made from an answer, to change the next one.
+    Rule { arm: u64, rule_id: String, action: Action, answer: Option<Answer>, from_flow: bool },
     /// No rule: forward unchanged.
     Forward,
     /// A write that a rule would send to another server (`forward.to`), which no `allow_writes` entry names. It stops
@@ -90,6 +91,8 @@ struct Armed {
     /// armed the first can't remove the second by its id alone.
     arm: u64,
     rule: Rule,
+    /// Made from a flow: its host and path are real traffic, not what the tester wrote.
+    from_flow: bool,
     compiled: Compiled,
     armed_at: Instant,
     matches: u64,
@@ -301,6 +304,22 @@ impl Engine {
         Ok(id)
     }
 
+    /// Whether a rule for `host` would see its requests here. Without a list of targets, the rule makes it one.
+    pub fn can_target(&self, host: &str) -> bool {
+        self.targets.is_empty() || self.is_target(host)
+    }
+
+    /// Arm a rule made from a flow ahead of everything, in place of an earlier one for the same request.
+    pub fn arm_from_flow(&mut self, rule: Rule, now: Instant) -> Result<String, String> {
+        let earlier: Vec<String> = self.rules.iter().filter(|r| r.from_flow && r.rule.matcher == rule.matcher).map(|r| r.id.clone()).collect();
+        for id in earlier {
+            self.disarm(&id);
+        }
+        let id = self.arm(rule, true, now)?;
+        self.rules[0].from_flow = true;
+        Ok(id)
+    }
+
     /// Arm rules (after the ones already armed) and expectations, all or nothing. Returns the rule ids.
     pub fn arm_all(&mut self, rules: Vec<Rule>, expect: Vec<Expectation>, now: Instant) -> Result<Vec<String>, String> {
         let mut ids: Vec<String> = self.rules.iter().map(|r| r.id.clone()).collect();
@@ -320,7 +339,7 @@ impl Engine {
                 }
             };
             ids.push(id.clone());
-            armed.push(Armed { id, arm: next_arm(), rule, compiled, armed_at: now, matches: 0, hits: 0 });
+            armed.push(Armed { id, arm: next_arm(), rule, from_flow: false, compiled, armed_at: now, matches: 0, hits: 0 });
         }
         let expect = expect.into_iter().map(|e| Compiled::new(&e.matcher).map(|compiled| ArmedExpectation { e, compiled, since: now, count: 0 })).collect::<Result<Vec<_>, _>>()?;
         // Everything checked: now change the engine.
@@ -335,7 +354,11 @@ impl Engine {
     pub(crate) fn snapshot_rules(&mut self, removing: bool, id: Option<&str>) {
         if let Some(recording) = &mut self.recording {
             for r in self.rules.iter().filter(|r| id.is_none_or(|id| r.id == id)) {
-                recording.rule(r.arm, &r.id, &r.rule, r.matches, r.hits, removing);
+                let mut rule = r.rule.clone();
+                if r.from_flow {
+                    (rule.matcher.host, rule.matcher.path, rule.matcher.path_regex) = (None, None, None);
+                }
+                recording.rule(r.arm, &r.id, &rule, r.matches, r.hits, removing);
             }
         }
     }
@@ -526,7 +549,7 @@ impl Engine {
                 Action::Respond(resp) => Some(resp.answer.clone()),
                 _ => None,
             };
-            return Decision::Rule { arm: r.arm, rule_id: r.id.clone(), action: r.rule.action.clone(), answer };
+            return Decision::Rule { arm: r.arm, rule_id: r.id.clone(), action: r.rule.action.clone(), answer, from_flow: r.from_flow };
         }
         if write_blocked {
             return Decision::Blocked;
@@ -783,12 +806,8 @@ fn check_fields(m: &Match, c: &Compiled, req: &Request<'_>, mut failed: impl FnM
             break;
         }
     }
-    for check in &m.body {
-        let found = req.body.and_then(|b| b.pointer(&check.pointer));
-        if check.exists.is_some_and(|e| found.is_some() != e) || check.equals.as_ref().is_some_and(|want| found != Some(want)) {
-            failed("body")?;
-            break;
-        }
+    if m.body.iter().any(|check| !check.holds(req.body)) {
+        failed("body")?;
     }
     ControlFlow::Continue(())
 }

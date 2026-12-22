@@ -143,6 +143,10 @@ export interface Rewrite {
     [k: string]: string | null;
   };
   merge?: unknown;
+  /**
+   * Only when the real body passes all of these; otherwise it is passed on as it came.
+   */
+  only_if?: BodyCheck[];
   only_status?: number[];
   set?: PointerSet[];
   status?: number | null;
@@ -253,6 +257,10 @@ export type FlowEvent =
       data: {};
       event: "end";
     };
+/**
+ * How far a request with no answer got.
+ */
+export type Reached = "not_sent" | "sent" | "answered";
 export type Verdict = "pass" | "fail";
 export type Count =
   | number
@@ -263,6 +271,7 @@ export type Count =
 export type SaveState = "saved" | "failed" | "uncertain";
 
 export interface ControlReplies {
+  ChangeReply?: ChangeReply;
   DeletedRun?: DeletedRun;
   DevicesReply?: DevicesReply;
   DoctorReply?: DoctorReply;
@@ -281,6 +290,27 @@ export interface ControlReplies {
   SessionsReply?: SessionsReply;
   SimulatorDetached?: SimulatorDetached;
   SimulatorReply?: SimulatorReply;
+}
+export interface ChangeReply {
+  arm?: number;
+  /**
+   * `next_answer`: the API's next answer is changed on its way to the app. `instead`: a write is answered with this and
+   * not sent.
+   */
+  how: string;
+  /**
+   * To disarm it: `DELETE .../rules/{id}?arm=`. Absent when it was not armed.
+   */
+  id?: string;
+  /**
+   * What happens next, for the person.
+   */
+  note: string;
+  rule: Rule;
+  /**
+   * It answers every later request like it too, not only the next: a write changed to an error, which an app may retry.
+   */
+  until_undone: boolean;
 }
 export interface DeletedRun {
   deleted: string;
@@ -410,6 +440,8 @@ export interface Flow {
    * `served`, `forwarded` (to the real host), `rerouted` (to `to`), `rewritten`, `rewrite-skipped`, `failed:<kind>`,
    * `blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.
    * A tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.
+   * `abandoned`: the app left before it had an answer (its own time-out, or it cancelled), `duration_ms` after it asked.
+   * `dropped`: a fault on another request closed the connection the two shared.
    */
   outcome: string;
   path: string | null;
@@ -417,6 +449,10 @@ export interface Flow {
    * The port, when it isn't 443.
    */
   port?: number;
+  /**
+   * For `abandoned` and `dropped`: how far the request had got.
+   */
+  reached?: Reached | null;
   /**
    * Why a rewrite was skipped or failed.
    */
@@ -577,6 +613,10 @@ export interface SavedFlow {
   outcome: string;
   path: string | null;
   port: number | null;
+  /**
+   * How far a request the app didn't wait for had got.
+   */
+  reached?: Reached | null;
   /**
    * One-based position in rules, distinguishing re-armed IDs.
    */

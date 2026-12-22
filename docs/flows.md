@@ -92,6 +92,7 @@ flowchart TD
 
 ### Last, what does the rule do?
 
+If the app leaves before it has an answer, the outcome is [`abandoned`](spec/01-rules.md#identity-and-evidence), whatever the rule.
 If the real API is needed but can't be reached, the app gets a 502 and the outcome is `upstream-error` instead. The faults
 `truncate` and `slow_body` need it too, because they spoil a real response.
 

@@ -54,6 +54,12 @@ fn coded_plain() -> Vec<u8> {
     format!(r#"{{"data":{{"balance":7}},"note":"{}"}}"#, "x".repeat(200)).into_bytes()
 }
 
+/// What the echo server on a port answers to everything, once a test has set it.
+fn scripted() -> &'static std::sync::Mutex<std::collections::HashMap<u16, String>> {
+    static ANSWERS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u16, String>>> = std::sync::OnceLock::new();
+    ANSWERS.get_or_init(Default::default)
+}
+
 /// An HTTPS echo server on localhost with a certificate from its own CA: `{"path": ..., "method": ...}`.
 async fn upstream(scope: &rama::graceful::Scope, connections: Arc<AtomicUsize>, h2: bool) -> (u16, Arc<AtomicUsize>, Vec<u8>) {
     let ca = Arc::new(Ca::from_pem(&ca::generate_pem("upstream test CA").unwrap()).unwrap());
@@ -61,6 +67,7 @@ async fn upstream(scope: &rama::graceful::Scope, connections: Arc<AtomicUsize>, 
     let hits = Arc::new(AtomicUsize::new(0));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    scripted().lock().unwrap().remove(&port); // left by an earlier test whose port this was
     let weak = scope.clone_weak();
     let counter = hits.clone();
     tokio::spawn(async move {
@@ -83,6 +90,9 @@ async fn upstream(scope: &rama::graceful::Scope, connections: Arc<AtomicUsize>, 
                     let lost = lost.clone();
                     async move {
                         counter.fetch_add(1, Ordering::SeqCst);
+                        if req.uri().request_target().starts_with("/never") {
+                            std::future::pending::<()>().await; // it has the request, and no answer comes
+                        }
                         if req.uri().request_target() == "/lost" {
                             req.into_body().collect().await.unwrap();
                             lost.notify_one();
@@ -168,6 +178,22 @@ async fn upstream(scope: &rama::graceful::Scope, connections: Arc<AtomicUsize>, 
                                 }
                             });
                             return Ok::<_, Infallible>(Response::new(Body::from_stream(frames)));
+                        }
+                        let answer = scripted().lock().unwrap().get(&port).cloned();
+                        if let Some(answer) = answer {
+                            // What a test says the API answers now ("never": not at all), and a 304 to an app that revalidates.
+                            if answer == "never" {
+                                std::future::pending::<()>().await;
+                            }
+                            let asked = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("none").to_string();
+                            let fresh = req.headers().contains_key("if-none-match") || req.headers().contains_key("if-modified-since");
+                            let mut resp = Response::new(Body::from(if fresh { String::new() } else { answer }));
+                            if fresh {
+                                *resp.status_mut() = rama::http::StatusCode::NOT_MODIFIED;
+                            }
+                            resp.headers_mut().insert("content-type", "application/json".parse().unwrap());
+                            resp.headers_mut().insert("x-asked", asked("accept-encoding").parse().unwrap());
+                            return Ok::<_, Infallible>(resp);
                         }
                         let leaked = req.headers().contains_key("x-fault-session");
                         let conditional = req.headers().contains_key("if-none-match");
@@ -277,6 +303,7 @@ async fn https_to(proxy: SocketAddr, port: u16, root: &[u8], request: &str) -> R
 /// CONNECT through `proxy` to localhost:`port`, then a TLS session trusting `root`.
 async fn tls_via(proxy: SocketAddr, port: u16, root: &[u8]) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
     let mut sock = TcpStream::connect(proxy).await.unwrap();
+    sock.set_nodelay(true).unwrap(); // as real clients do: on Linux the request would else wait 40 ms for an acknowledgement
     sock.write_all(format!("CONNECT localhost:{port} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n").as_bytes()).await.unwrap();
     let mut reply = [0u8; 39];
     sock.read_exact(&mut reply).await.map_err(|e| format!("connect reply: {e}"))?;
@@ -3552,4 +3579,620 @@ async fn what_the_backend_did_with_an_uncompressed_wish_is_told_in_our_words_onl
     };
     assert_eq!(told().await.1, "rewrite-failed", "{head}");
     assert!(told().await.2.contains("(gzip)"), "asked as the app asked");
+}
+
+// ---- change this answer [64-69] ----
+
+fn body_of(resp: &str) -> serde_json::Value {
+    serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+}
+
+/// A session of its own port; its first flow is a GET of `/v1/accounts/123456` that the API answered.
+async fn changing(h: &Harness, more: serde_json::Value) -> (SocketAddr, serde_json::Value) {
+    let mut create = serde_json::json!({"name": "lane", "client": {"port": 0}, "document": format!("{}rules:\n  - {{ id: other, match: {{ path: /v1/none }}, respond: {{ status: 503 }} }}\n", allowing("{ method: POST, path: /v1/orders }"))});
+    create.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    let made = h.control.ok("POST", "/v1/sessions", Some(&create.to_string())).await.unwrap();
+    let port = SocketAddr::from(([127, 0, 0, 1], made["port"].as_u64().unwrap() as u16));
+    https_via(h, port, &h.proxy_ca, &get("/v1/accounts/123456")).await.unwrap();
+    (port, made)
+}
+
+#[tokio::test]
+async fn an_edited_answer_reaches_the_app_once_and_hidden_values_stay_real() {
+    // [64] [65]
+    let h = harness("version: 1\n", false).await;
+    let (port, _) = changing(&h, serde_json::json!({})).await;
+    let call = async |method: &str, path: &str, body: serde_json::Value| h.control.call(method, &format!("/v1/sessions/lane{path}"), Some(&body.to_string())).await.unwrap();
+    let ask = async || body_of(&https_via(&h, port, &h.proxy_ca, &get("/v1/accounts/123456")).await.unwrap());
+    let (status, refused) = call("POST", "/flows/1/change", serde_json::json!({"body": {}})).await;
+    assert!(status == 409 && refused["detail"].as_str().unwrap().contains("capture on"), "{refused}");
+
+    assert_eq!(call("POST", "/capture", serde_json::json!({"on": true})).await, (200, serde_json::json!({"capture_bodies": true})));
+    let real = ask().await;
+    let mut edited = h.control.ok("GET", "/v1/sessions/lane/flows/2/body", None).await.unwrap()["body"].clone();
+    assert_eq!((&edited["customerEmail"], &real["customerEmail"]), (&"[redacted]".into(), &"someone@example.com".into()));
+    edited["items"] = serde_json::json!([]);
+    edited["leaked"] = serde_json::Value::Null;
+    // A rule already armed for the same request: the change comes before it.
+    assert_eq!(call("POST", "/rules", serde_json::json!({"id": "earlier", "match": {"path": "/v1/accounts/{id}"}, "pass": true})).await.0, 201);
+    let (status, made) = call("POST", "/flows/2/change", serde_json::json!({"body": edited})).await;
+    assert_eq!((status, &made["how"], &made["id"]), (201, &"next_answer".into(), &"change-flow-2".into()), "{made}");
+    assert!(!made.to_string().contains("redacted") && !made.to_string().contains("someone@"), "{made}");
+    let hits = h.upstream_hits.load(Ordering::SeqCst);
+    let mut want = real.clone();
+    (want["items"], want["leaked"]) = (serde_json::json!([]), serde_json::Value::Null);
+    assert_eq!(ask().await, want, "only the edit differs");
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), hits + 1, "changed on its way from the API");
+    assert_eq!(ask().await, real, "once");
+
+    // Another item's request leaves it waiting. Undone, it changes nothing.
+    let (_, made) = call("POST", "/flows/2/change", serde_json::json!({"status": 500})).await;
+    assert!(https_via(&h, port, &h.proxy_ca, &get("/v1/accounts/999999")).await.unwrap().starts_with("HTTP/1.1 200"));
+    let (_, again) = call("POST", "/flows/2/change", serde_json::json!({"status": 404})).await;
+    assert_ne!(made["arm"], again["arm"], "a second change replaces the first");
+    assert!(https_via(&h, port, &h.proxy_ca, &get("/v1/accounts/123456")).await.unwrap().starts_with("HTTP/1.1 404"));
+    let (_, last) = call("POST", "/flows/2/change", serde_json::json!({"status": 500})).await;
+    h.control.ok("DELETE", &format!("/v1/sessions/lane/rules/change-flow-2?arm={}", last["arm"]), None).await.unwrap();
+    assert_eq!(ask().await, real);
+
+    assert_eq!(call("POST", "/capture", serde_json::json!({"on": false})).await.0, 200);
+    assert_eq!(h.control.call("GET", "/v1/sessions/lane/flows/2/body", None).await.unwrap().0, 404, "off drops what was kept");
+}
+
+#[tokio::test]
+async fn a_changed_write_is_answered_and_not_sent_again() {
+    // [66]
+    let h = harness("version: 1\n", false).await;
+    let (port, _) = changing(&h, serde_json::json!({"capture_bodies": true})).await;
+    let post = async || https_via(&h, port, &h.proxy_ca, "POST /v1/orders HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+    post().await;
+    let change = async |body: serde_json::Value| h.control.call("POST", "/v1/sessions/lane/flows/2/change", Some(&body.to_string())).await.unwrap();
+    let mut edited = h.control.ok("GET", "/v1/sessions/lane/flows/2/body", None).await.unwrap()["body"].clone();
+    edited["items"] = serde_json::json!(["mine"]);
+    let (status, refused) = change(serde_json::json!({"body": edited})).await;
+    assert!(status == 422 && refused["detail"].as_str().unwrap().contains("/apiKey, /customerEmail"), "it would be served as it is: {refused}");
+    (edited["customerEmail"], edited["apiKey"]) = ("typed@example.com".into(), "typed".into());
+    let (status, made) = change(serde_json::json!({"body": edited, "status": 202})).await;
+    assert_eq!((status, &made["how"]), (201, &"instead".into()));
+    let hits = h.upstream_hits.load(Ordering::SeqCst);
+    let resp = post().await;
+    assert!(resp.starts_with("HTTP/1.1 202"), "{resp}");
+    assert_eq!(body_of(&resp), edited);
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), hits, "the API saw no second order");
+}
+
+#[tokio::test]
+async fn a_change_can_be_kept_as_a_rule_and_no_run_holds_its_real_path() {
+    // [67] [68]
+    let h = harness("version: 1\n", false).await;
+    let (port, made) = changing(&h, serde_json::json!({"save_run": true})).await;
+    let change = async |flow: &str, body: serde_json::Value| h.control.call("POST", &format!("/v1/sessions/lane/flows/{flow}/change"), Some(&body.to_string())).await.unwrap();
+    let (status, kept) = change("1", serde_json::json!({"status": 500, "arm": false})).await;
+    assert_eq!((status, &kept["rule"]["match"]["path"], &kept["rule"]["limits"]["times"]), (200, &"/v1/accounts/{id}".into(), &serde_json::Value::Null));
+    assert!(kept.get("id").is_none());
+    assert_eq!(h.control.ok("GET", "/v1/sessions/lane", None).await.unwrap()["rules"].as_array().unwrap().len(), 1, "nothing was armed");
+    for (flow, body, want) in [("1", serde_json::json!({}), 422), ("1", serde_json::json!({"status": 99}), 400), ("1", serde_json::json!({"status": 600}), 400), ("1", serde_json::json!({"stauts": 500}), 400), ("7", serde_json::json!({"status": 500}), 404), ("x", serde_json::json!({"status": 500}), 404)] {
+        assert_eq!(change(flow, body.clone()).await.0, want, "{flow} {body}");
+    }
+
+    change("1", serde_json::json!({"status": 500})).await;
+    assert!(https_via(&h, port, &h.proxy_ca, &get("/v1/accounts/123456")).await.unwrap().starts_with("HTTP/1.1 500"));
+    let id = made["run_id"].as_str().unwrap();
+    h.control.ok("DELETE", &format!("/v1/sessions/lane?run_id={id}"), None).await.unwrap();
+    let run = h.control.ok("GET", &format!("/v1/runs/{id}"), None).await.unwrap();
+    assert!(!run.to_string().contains("123456") && !run.to_string().contains("localhost"), "{run}");
+    assert_eq!((&run["rules"][0]["id"], &run["rules"][0]["hits"], &run["flows"][1]["rule"]), (&"change-flow-1".into(), &1.into(), &1.into()));
+    assert_eq!(run["rules"][1]["match"]["path"], "/v1/none", "what the tester wrote is still there");
+}
+
+#[tokio::test]
+async fn a_session_that_keeps_answers_asks_for_them_uncompressed() {
+    // [69] The app asks for a compressed answer, as most do. Nothing changes for a session that keeps none.
+    let h = harness(&format!("{TARGET}rules:\n  - {{ match: {{ path: /coded/pass/** }}, pass: true }}\n  - {{ match: {{ path: /coded/slow/** }}, throttle: {{ latency_ms: 1 }} }}\n"), false).await;
+    let kept = async || {
+        let id = newest(&h).await["id"].clone();
+        h.control.call("GET", &format!("/v1/sessions/default/flows/{id}/body"), None).await.unwrap()
+    };
+    for on in [false, true] {
+        h.control.ok("POST", "/v1/sessions/default/capture", Some(&serde_json::json!({"on": on}).to_string())).await.unwrap();
+        for version in ["--http1.1", "--http2"] {
+            for (coding, _) in CODED {
+                for way in ["none", "pass"] {
+                    let (head, _) = get_coded(&h, version, &format!("/coded/{way}/{coding}"), coding).await;
+                    assert!(head.contains(&format!("x-asked: {}", if on { "identity" } else { coding })), "{on} {way}: {head}");
+                    let (status, body) = kept().await;
+                    assert_eq!(status, if on { 200 } else { 404 }, "{version} {way} {coding}: {body}");
+                    assert!(!on || body["body"] == serde_json::from_slice::<serde_json::Value>(&coded_plain()).unwrap(), "{body}");
+                }
+            }
+        }
+        let (head, _) = get_coded(&h, "--http1.1", "/coded/slow/gzip", "gzip").await;
+        assert!(head.contains("x-asked: gzip"), "its answers are not kept: {head}");
+        let (head, _) = get_coded(&h, "--http1.1", "/coded/always/gzip", "gzip").await;
+        assert!(head.contains("content-encoding: gzip"), "passed on all the same");
+        assert_eq!(kept().await.0, 404);
+    }
+}
+
+/// The API answers `text` from now on.
+fn answers(h: &Harness, text: &str) {
+    scripted().lock().unwrap().insert(h.upstream_port, text.into());
+}
+
+/// An app that asks for one path of a session that keeps answers, and a person who edits them.
+struct Editing<'a>(&'a Harness, SocketAddr);
+
+impl<'a> Editing<'a> {
+    async fn new(h: &'a Harness, answer: &str) -> Self {
+        answers(h, answer);
+        Self(h, changing(h, serde_json::json!({"capture_bodies": true})).await.0)
+    }
+
+    async fn ask(&self, headers: &str) -> String {
+        https_via(self.0, self.1, &self.0.proxy_ca, &format!("GET /v1/accounts/123456 HTTP/1.1\r\nHost: localhost\r\n{headers}Connection: close\r\n\r\n")).await.unwrap()
+    }
+
+    async fn call(&self, path: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
+        self.0.control.call("POST", &format!("/v1/sessions/lane{path}"), Some(&body.to_string())).await.unwrap()
+    }
+
+    /// Edits the kept copy of flow `id`, as an editor in JavaScript would hand it back.
+    async fn edit(&self, id: u64, edit: impl Fn(&mut serde_json::Value)) -> (u16, serde_json::Value) {
+        let mut body = self.0.control.ok("GET", &format!("/v1/sessions/lane/flows/{id}/body"), None).await.unwrap()["body"].clone();
+        edit(&mut body);
+        self.call(&format!("/flows/{id}/change"), serde_json::json!({"body": body})).await
+    }
+
+    async fn flow(&self) -> serde_json::Value {
+        self.0.control.ok("GET", "/v1/sessions/lane/flows?limit=1", None).await.unwrap()["flows"][0].clone()
+    }
+}
+
+#[tokio::test]
+async fn an_edit_in_a_list_lands_on_that_item_or_not_at_all() {
+    // [70] The API adds an order on top before the tap: the first one is no longer the one that was edited.
+    let h = harness("version: 1\n", false).await;
+    let one = r#"{"orders":[{"id":1,"state":"paid"},{"id":2,"state":"paid"}]}"#;
+    let e = Editing::new(&h, one).await;
+    for (next, applies) in [
+        (one, true),
+        (r#"{"orders":[{"id":9,"state":"paid"},{"id":1,"state":"paid"},{"id":2,"state":"paid"}]}"#, false),
+        (r#"{"orders":[{"id":9,"state":"paid"},{"id":1,"state":"paid"}]}"#, false),
+        (r#"{"orders":[{"id":1,"state":"paid"},{"id":3,"state":"new"}]}"#, true),
+        (r#"{"orders":[{"id":1,"state":"paid"}]}"#, false),
+    ] {
+        assert_eq!(e.edit(1, |b| b["orders"][0]["state"] = "failed".into()).await.0, 201);
+        answers(&h, next);
+        let got = body_of(&e.ask("").await);
+        let flow = e.flow().await;
+        if applies {
+            assert_eq!((&got["orders"][0], &flow["outcome"]), (&serde_json::json!({"id": 1, "state": "failed"}), &"rewritten".into()), "{next}");
+        } else {
+            assert_eq!(got, serde_json::from_str::<serde_json::Value>(next).unwrap(), "unchanged");
+            assert!(flow["outcome"] == "rewrite-skipped" && flow["reason"].as_str().unwrap().contains("/orders/"), "{flow}");
+        }
+    }
+    let rows = r#"{"people":[{"name":"Ann","email":"ann@example.test"},{"name":"Bob","email":"bob@example.test"}]}"#;
+    answers(&h, rows);
+    e.ask("").await;
+    let id = e.flow().await["id"].as_u64().unwrap();
+    let (status, refused) = e.edit(id, |b| b["people"].as_array_mut().unwrap().swap(0, 1)).await;
+    assert!(status == 422 && refused["detail"].as_str().unwrap().contains("can't be reordered"), "Bob would get Ann's email: {refused}");
+}
+
+#[tokio::test]
+async fn rows_that_differ_only_where_edited_or_hidden_are_told_apart() {
+    // [70] No id to see: the old value of what was edited tells the rows apart.
+    let h = harness("version: 1\n", false).await;
+    let e = Editing::new(&h, "{}").await;
+    for (kept, next, field) in [
+        (r#"[{"type":"order","amount":5},{"type":"order","amount":7}]"#, r#"[{"type":"order","amount":7},{"type":"order","amount":5}]"#, "amount"),
+        (r#"[{"card":"1","s":"active","kind":"debit"},{"card":"2","s":"active","kind":"debit"}]"#, r#"[{"card":"3","s":"expired","kind":"debit"},{"card":"1","s":"active","kind":"debit"}]"#, "s"),
+    ] {
+        answers(&h, kept);
+        e.ask("").await;
+        let id = e.flow().await["id"].as_u64().unwrap();
+        for (now, outcome) in [(kept, "rewritten"), (next, "rewrite-skipped")] {
+            answers(&h, now);
+            assert_eq!(e.edit(id, |b| b[0][field] = "edited".into()).await.0, 201);
+            assert_eq!(body_of(&e.ask("").await)[0][field] == "edited", outcome == "rewritten", "{now}");
+            assert_eq!(e.flow().await["outcome"], outcome, "{now}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_daemon_answers_while_it_compares_a_long_list() {
+    let h = harness("version: 1\n", false).await;
+    let rows: Vec<_> = (0..1000).map(|n| serde_json::json!({"n": n, "email": "a@example.test"})).collect();
+    let e = Editing::new(&h, &serde_json::json!(rows).to_string()).await;
+    let began = std::time::Instant::now();
+    let change = async {
+        let made = e.edit(1, |b| b.as_array_mut().unwrap().iter_mut().for_each(|r| r["n"] = (r["n"].as_u64().unwrap() + 5000).into())).await;
+        (made.0, began.elapsed())
+    };
+    tokio::pin!(change);
+    let (mut last, mut longest) = (began, Duration::ZERO);
+    let (status, took) = loop {
+        tokio::select! {
+            done = &mut change => break done,
+            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+        longest = longest.max(last.elapsed());
+        last = std::time::Instant::now();
+    };
+    longest = longest.max(last.elapsed());
+    assert_eq!(status, 201);
+    assert!(longest < took / 2, "nothing else ran for {longest:?} of {took:?}");
+}
+
+#[tokio::test]
+async fn numbers_a_javascript_editor_rounds_are_not_edits() {
+    // [71]
+    let h = harness("version: 1\n", false).await;
+    let e = Editing::new(&h, r#"{"id":9007199254740993,"rate":10.0,"n":1}"#).await;
+    let (status, made) = e.edit(1, |b| *b = serde_json::json!({"id": 9007199254740992u64, "rate": 10, "n": 2})).await;
+    assert_eq!((status, &made["rule"]["forward"]["rewrite"]["set"]), (201, &serde_json::json!([{"pointer": "/n", "value": 2}])));
+    assert!(e.ask("").await.ends_with(r#"{"id":9007199254740993,"n":2,"rate":10.0}"#));
+}
+
+#[tokio::test]
+async fn capture_off_also_drops_the_answer_that_is_on_its_way() {
+    let h = harness("version: 1\n", false).await;
+    let (port, _) = changing(&h, serde_json::json!({"capture_bodies": true})).await;
+    let slow = get("/json-stream");
+    let (_, ()) = tokio::join!(https_via(&h, port, &h.proxy_ca, &slow), async {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        h.control.ok("POST", "/v1/sessions/lane/capture", Some(r#"{"on":false}"#)).await.unwrap();
+    });
+    assert_eq!(h.control.call("GET", "/v1/sessions/lane/flows/2/body", None).await.unwrap().0, 404);
+}
+
+#[tokio::test]
+async fn an_app_that_revalidates_still_gets_the_change() {
+    // [72] And a range keeps the encoding it was asked for: another one would be other bytes.
+    let h = harness("version: 1\n", false).await;
+    let e = Editing::new(&h, r#"{"n":1}"#).await;
+    e.edit(1, |b| b["n"] = 2.into()).await;
+    let cached = "If-None-Match: \"v1\"\r\nIf-Modified-Since: Tue, 01 Dec 2026 00:00:00 GMT\r\n";
+    assert_eq!(body_of(&e.ask(cached).await)["n"], 2);
+    assert!(e.ask(cached).await.starts_with("HTTP/1.1 304"), "only for the change's own request");
+    let ranged = "Accept-Encoding: gzip\r\nRange: bytes=0-9\r\n";
+    assert!(e.ask(ranged).await.to_lowercase().contains("x-asked: gzip"));
+    assert!(e.ask("Accept-Encoding: gzip\r\n").await.to_lowercase().contains("x-asked: identity"));
+    e.edit(1, |b| b["n"] = 2.into()).await;
+    assert!(e.ask(ranged).await.to_lowercase().contains("x-asked: gzip"), "for a rewrite as well");
+}
+
+#[tokio::test]
+async fn a_write_changed_to_an_error_is_not_sent_by_the_apps_own_retry() {
+    // [73]
+    let h = harness("version: 1\n", false).await;
+    let (port, _) = changing(&h, serde_json::json!({"capture_bodies": true})).await;
+    let post = async || https_via(&h, port, &h.proxy_ca, "POST /v1/orders HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap()[9..12].to_string();
+    post().await;
+    let hits = || h.upstream_hits.load(Ordering::SeqCst);
+    let before = hits();
+    let change = async |status: u16| h.control.call("POST", "/v1/sessions/lane/flows/2/change", Some(&serde_json::json!({"status": status}).to_string())).await.unwrap().1;
+    // The kept copy holds a hidden value, so its body is given.
+    let body = serde_json::json!({"ok": false});
+    let made = h.control.ok("POST", "/v1/sessions/lane/flows/2/change", Some(&serde_json::json!({"body": body, "status": 400}).to_string())).await.unwrap();
+    assert_eq!((&made["how"], &made["until_undone"]), (&"instead".into(), &true.into()));
+    assert!(made["note"].as_str().unwrap().contains("until you undo it"), "{made}");
+    for _ in 0..3 {
+        assert_eq!(post().await, "400");
+    }
+    assert_eq!(hits(), before, "no retry reached the API");
+    h.control.ok("DELETE", &format!("/v1/sessions/lane/rules/change-flow-2?arm={}", made["arm"]), None).await.unwrap();
+    assert_eq!((post().await.as_str(), hits()), ("200", before + 1));
+    let made = h.control.ok("POST", "/v1/sessions/lane/flows/2/change", Some(&serde_json::json!({"body": body, "status": 399}).to_string())).await.unwrap();
+    assert_eq!(made["until_undone"], false);
+    assert!(made["note"].as_str().unwrap().contains("goes to the API"), "{made}");
+    assert_eq!((post().await.as_str(), post().await.as_str(), hits()), ("399", "200", before + 2));
+    assert!(change(500).await["detail"].as_str().unwrap().contains("fill in"));
+}
+
+#[tokio::test]
+async fn a_change_no_rule_of_this_session_could_make_is_refused() {
+    // [74] The host is decrypted because another session targets it.
+    let h = harness(TARGET, false).await;
+    let made = h.control.ok("POST", "/v1/sessions", Some(&serde_json::json!({"name": "lane", "client": {"port": 0}, "document": "version: 1\ntargets: [api.example.com]\n"}).to_string())).await.unwrap();
+    https_via(&h, ([127, 0, 0, 1], made["port"].as_u64().unwrap() as u16).into(), &h.proxy_ca, &get("/v1/a")).await.unwrap();
+    let change = async |body: serde_json::Value| h.control.call("POST", "/v1/sessions/lane/flows/1/change", Some(&body.to_string())).await.unwrap();
+    let (status, refused) = change(serde_json::json!({"status": 500})).await;
+    assert!(status == 422 && refused["detail"].as_str().unwrap().contains("doesn't target"), "{refused}");
+    assert_eq!(change(serde_json::json!({"status": 500, "arm": false})).await.0, 200, "a rule to keep may go elsewhere");
+}
+
+#[tokio::test]
+async fn small_things_a_person_can_do_to_a_change() {
+    // [75]
+    let h = harness("version: 1\n", false).await;
+    let e = Editing::new(&h, r#"{"user":{"a":1},"n":1}"#).await;
+    e.ask("").await;
+    // Two flows of one request: the later change is the one that counts, once.
+    e.edit(1, |b| b["n"] = 10.into()).await;
+    e.edit(2, |b| b["n"] = 20.into()).await;
+    assert_eq!((&body_of(&e.ask("").await)["n"], &body_of(&e.ask("").await)["n"]), (&20.into(), &1.into()));
+    // null is a body.
+    assert_eq!(e.call("/flows/1/change", serde_json::json!({"body": null})).await.0, 201);
+    assert!(e.ask("").await.ends_with("\r\n\r\nnull"));
+    // A new field whose parent is gone or something else by now.
+    for next in [r#"{"user":null,"n":1}"#, r#"{"user":[1,2],"n":1}"#, r#"{"n":1}"#] {
+        for edit in [(|b: &mut serde_json::Value| b["user"]["y"] = 2.into()) as fn(&mut serde_json::Value), |b| drop(b["user"].as_object_mut().unwrap().remove("a"))] {
+            assert_eq!(e.edit(1, edit).await.0, 201);
+            answers(&h, next);
+            assert!(e.ask("").await.ends_with(next), "unchanged");
+            let flow = e.flow().await;
+            assert!(flow["outcome"] == "rewrite-skipped" && flow["reason"].as_str().unwrap().contains("/user/a"), "{flow}");
+        }
+    }
+    let (status, refused) = e.edit(1, |b| b["user"]["a"] = "new [redacted]".into()).await;
+    assert!(status == 422 && refused["detail"].as_str().unwrap().contains("/user/a"), "{refused}");
+}
+
+/// Asks as an app that waits half a second, over either version of HTTP.
+async fn impatient(h: &Harness, version: &str, method: &str, port: u16, path: &str) {
+    impatient_at(h.proxy, version, method, port, path).await;
+}
+
+async fn impatient_at(proxy: SocketAddr, version: &str, method: &str, port: u16, path: &str) {
+    let out = tokio::process::Command::new("curl")
+        .args(["-sk", "-m", "0.5", version, "-X", method, "--noproxy", "", "--proxy", &format!("http://{proxy}"), &format!("https://localhost:{port}{path}")])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(28), "{version} {path}: the app gave up: {out:?}");
+}
+
+/// The newest flow, once there are `n`: the proxy notices that an app has left a moment after it has.
+async fn flow_number(h: &Harness, n: usize) -> serde_json::Value {
+    for _ in 0..200 {
+        let v = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap();
+        let flows = v["flows"].as_array().unwrap();
+        assert!(flows.len() <= n, "{flows:?}");
+        if flows.len() == n {
+            return flows[0].clone();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("no flow {n}: {:?}", default_summary(h));
+}
+
+#[tokio::test]
+async fn a_request_the_app_gives_up_on_leaves_a_flow_that_says_how_far_it_got() {
+    let rules = "allow_writes: [{ method: POST, path: \"/**\" }]\nrules:\n  - { id: late, match: { path: /respond }, respond: { status: 503, delay_ms: 5000 } }\n  - { id: hang, match: { path: /hang }, fail: { kind: hang } }\n  - { id: before, match: { path: /before }, forward: { delay_ms: 5000 } }\n  - { id: slow, match: { path: /slow }, throttle: { latency_ms: 5000 } }\n  - { id: after, match: { path: /after }, forward: { response_delay_ms: 5000 } }\n  - { id: as-is, match: { path: /never-as-is }, pass: true }\n";
+    let h = harness(&format!("{TARGET}{rules}"), true).await;
+    // Takes connections and says nothing, not even hello.
+    let deaf = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let deaf_port = deaf.local_addr().unwrap().port();
+    let api = h.upstream_port;
+    // path, method, port, rule, how far, requests at the API, faults served
+    let cases = [
+        ("/respond", "GET", api, Some("late"), "not_sent", 0, 1),
+        ("/hang", "GET", api, Some("hang"), "not_sent", 0, 1),
+        ("/before", "POST", api, Some("before"), "not_sent", 0, 1),
+        ("/slow", "POST", api, Some("slow"), "not_sent", 0, 1),
+        ("/connecting", "POST", deaf_port, None, "not_sent", 0, 0),
+        ("/after", "POST", deaf_port, Some("after"), "not_sent", 0, 0), // its delay never began
+        ("/never", "POST", api, None, "sent", 1, 0),
+        ("/never-as-is", "GET", api, Some("as-is"), "sent", 1, 0),
+        ("/after", "POST", api, Some("after"), "answered", 1, 1),
+    ];
+    let (mut n, mut faults) = (0, 0);
+    for version in ["--http1.1", "--http2"] {
+        for (path, method, port, rule, reached, hits, fault) in cases {
+            let before = h.upstream_hits.load(Ordering::SeqCst);
+            impatient(&h, version, method, port, path).await;
+            n += 1;
+            faults += fault;
+            let f = flow_number(&h, n).await;
+            assert_eq!((f["outcome"].as_str(), f["reached"].as_str(), f["rule"].as_str(), f["path"].as_str(), f["method"].as_str()), (Some("abandoned"), Some(reached), rule, Some(path), Some(method)), "{version}");
+            assert!(f["status"].is_null(), "the app got none: {f}");
+            let ms = f["duration_ms"].as_u64().unwrap();
+            assert!((200..3000).contains(&ms), "how long the app waited: {f}");
+            assert_eq!(h.upstream_hits.load(Ordering::SeqCst) - before, hits, "{version} {path}");
+            let served = h.shared.sessions.lock().unwrap().get(fault_proxy::sessions::DEFAULT).unwrap().flows.faults_served();
+            assert_eq!(served, faults, "{version} {path}");
+        }
+    }
+    let summary = default_summary(&h);
+    assert_eq!(summary.by_outcome, [("abandoned".to_string(), n as u64)].into());
+    let har = h.control.ok("GET", "/v1/sessions/default/har?share=1", None).await.unwrap();
+    let last = har["log"]["entries"].as_array().unwrap().last().unwrap().clone();
+    // The saved run says it too: "was that payment sent?" is asked later.
+    let create = serde_json::json!({"name": "pay", "client": {"port": 0}, "save_run": true, "document": format!("{TARGET}{rules}")}).to_string();
+    let made = h.control.ok("POST", "/v1/sessions", Some(&create)).await.unwrap();
+    let (port, id) = (made["port"].as_u64().unwrap() as u16, made["run_id"].as_str().unwrap().to_string());
+    impatient_at(SocketAddr::from(([127, 0, 0, 1], port)), "--http2", "POST", api, "/never").await;
+    while h.control.ok("GET", "/v1/sessions/pay/flows", None).await.unwrap()["flows"].as_array().unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    h.control.ok("DELETE", &format!("/v1/sessions/pay?run_id={id}"), None).await.unwrap();
+    let run = h.control.ok("GET", &format!("/v1/runs/{id}"), None).await.unwrap();
+    assert_eq!((run["flows"][0]["outcome"].as_str(), run["flows"][0]["reached"].as_str()), (Some("abandoned"), Some("sent")), "{run}");
+    assert_eq!((last["_outcome"].as_str(), last["_reached"].as_str(), last["response"]["status"].as_u64()), (Some("abandoned"), Some("answered"), Some(0)));
+}
+
+#[tokio::test]
+async fn an_abandoned_request_uses_up_its_rule_and_ends_a_wait_for_it() {
+    let h = harness(&format!("{TARGET}rules:\n  - {{ id: late, match: {{ path: /bills }}, respond: {{ status: 503, delay_ms: 5000 }}, limits: {{ times: 1 }} }}\n"), true).await;
+    h.control.ok("POST", "/v1/sessions/default/expect", Some(r#"[{"name": "asked, then retried", "match": {"path": "/bills"}, "count": 2}]"#)).await.unwrap();
+    impatient(&h, "--http2", "GET", h.upstream_port, "/bills").await;
+    let wait = async |query: &str| h.control.call("POST", &format!("/v1/sessions/default/flows/wait?timeout_ms=1000&{query}"), None).await.unwrap().0;
+    assert_eq!(wait("rule=late&outcome=abandoned").await, 200);
+    assert_eq!(wait("rule=late&status=503").await, 408, "the app never saw a 503");
+    assert!(https(&h, &h.proxy_ca, &get("/bills")).await.unwrap().starts_with("HTTP/1.1 200"), "the retry gets through");
+    let v = h.control.ok("POST", "/v1/sessions/default/verify", None).await.unwrap();
+    assert_eq!(v["passed"], true, "{v}");
+    let summary = default_summary(&h);
+    assert_eq!((summary.total, summary.by_rule), (2, [("late".to_string(), 1)].into()));
+}
+
+#[tokio::test]
+async fn only_a_whole_request_the_app_left_is_abandoned() {
+    let h = harness(&format!("{TARGET}rules:\n  - {{ id: held, match: {{ path: /held }}, respond: {{ status: 200, delay_ms: 1000 }} }}\n  - {{ id: cut, match: {{ path: /cut }}, fail: {{ kind: reset }} }}\n"), true).await;
+    // A connection opened ahead of need, and an upload that was cancelled: no rule ever saw a request.
+    for sent in ["", "POST /held HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\npart"] {
+        let mut tls = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap();
+        tls.write_all(sent.as_bytes()).await.unwrap();
+        tls.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for _ in 0..200 {
+        if h.shared.open_connections() == 0 { break }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!((h.shared.open_connections(), default_summary(&h).total), (0, 0));
+
+    // Two requests share an HTTP/2 connection, and a fault on one closes it under the other: the app didn't leave.
+    let url = |path: &str| format!("https://localhost:{}{path}", h.upstream_port);
+    tokio::process::Command::new("curl").args(["-sk", "-m", "4", "--http2", "--parallel", "--noproxy", "", "--proxy", &format!("http://{}", h.proxy), &url("/held"), &url("/cut")]).output().await.unwrap();
+    let summary = default_summary(&h);
+    assert_eq!((summary.by_outcome.get("dropped"), summary.by_outcome.get("abandoned")), (Some(&1), None), "{summary:?}"); // curl may ask again
+}
+
+// ---- a changed answer, and an app that leaves [79-81] ----
+
+/// The rows of `lane`, newest first, once every connection has closed: then no more will come.
+async fn settled(h: &Harness) -> Vec<serde_json::Value> {
+    for _ in 0..300 {
+        if h.shared.open_connections() == 0 {
+            return h.control.ok("GET", "/v1/sessions/lane/flows?limit=1000", None).await.unwrap()["flows"].as_array().unwrap().clone();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("connections stay open");
+}
+
+/// Sends a whole request of `lane` and leaves `after` that, without reading an answer.
+async fn leave(h: &Harness, port: SocketAddr, request: &str, after: Duration) {
+    let mut tls = tls_via(port, h.upstream_port, &h.proxy_ca).await.unwrap();
+    tls.write_all(request.as_bytes()).await.unwrap();
+    tls.flush().await.unwrap();
+    tokio::time::sleep(after).await;
+}
+
+#[tokio::test]
+async fn a_changed_answer_the_app_gave_up_on_is_used_up_and_its_row_says_so() {
+    // [79]
+    let h = harness("version: 1\n", false).await;
+    let e = Editing::new(&h, r#"{"n":1}"#).await;
+    let explain = async || {
+        let x = h.control.ok("GET", "/v1/sessions/lane/flows/1/explain", None).await.unwrap();
+        (x["result"].as_str().unwrap().to_string(), x["rules"][0]["verdict"].as_str().unwrap().to_string())
+    };
+    for version in ["--http1.1", "--http2"] {
+        assert_eq!(e.edit(1, |b| b["n"] = 2.into()).await.0, 201);
+        for _ in 0..2 {
+            assert_eq!(explain().await.0, "handled by change-flow-1", "asking doesn't use it up");
+        }
+        answers(&h, "never");
+        impatient_at(e.1, version, "GET", h.upstream_port, "/v1/accounts/123456").await;
+        let left = settled(&h).await[0].clone();
+        assert_eq!((&left["outcome"], &left["rule"], &left["reached"]), (&"abandoned".into(), &"change-flow-1".into(), &"sent".into()), "{left}");
+        assert_eq!(explain().await.1, "passed over: used up (1 of 1)");
+        // It has no answer to look at or to change, though the session keeps them.
+        let id = left["id"].as_u64().unwrap();
+        assert_eq!(h.control.call("GET", &format!("/v1/sessions/lane/flows/{id}/body"), None).await.unwrap().0, 404);
+        let (status, refused) = e.call(&format!("/flows/{id}/change"), serde_json::json!({"status": 500})).await;
+        assert!(status == 422 && refused["detail"].as_str().unwrap().contains("no answer to change"), "{refused}");
+        answers(&h, r#"{"n":1}"#);
+        assert_eq!(body_of(&e.ask("").await)["n"], 1, "the change doesn't come late");
+        assert_eq!(e.flow().await["outcome"], "forwarded");
+    }
+}
+
+#[tokio::test]
+async fn a_write_changed_to_an_error_stays_so_when_the_app_leaves() {
+    // [80]
+    let h = harness("version: 1\n", false).await;
+    let (port, _) = changing(&h, serde_json::json!({"capture_bodies": true})).await;
+    let post = "POST /v1/orders HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    https_via(&h, port, &h.proxy_ca, post).await.unwrap();
+    h.control.ok("POST", "/v1/sessions/lane/flows/2/change", Some(r#"{"body":{"ok":false},"status":500}"#)).await.unwrap();
+    let hits = h.upstream_hits.load(Ordering::SeqCst);
+    for i in 0..20 {
+        leave(&h, port, post, Duration::from_micros(i * i * 50)).await; // up to 18 ms: a slow machine reads some too
+    }
+    assert!(https_via(&h, port, &h.proxy_ca, post).await.unwrap().starts_with("HTTP/1.1 500"), "still");
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), hits, "none was sent");
+    let rows = settled(&h).await;
+    assert!(rows.len() > 3, "some were read before the app left: {}", rows.len());
+    for row in &rows[..rows.len() - 2] {
+        assert_eq!(row["rule"], "change-flow-2");
+        assert!(row["outcome"] == "served" || (row["outcome"] == "abandoned" && row["reached"] == "not_sent"), "{row}");
+    }
+}
+
+#[tokio::test]
+async fn a_cut_that_cut_nothing_leaves_one_row_however_soon_the_app_leaves() {
+    // [81]
+    let h = harness("version: 1\n", false).await;
+    let create = serde_json::json!({"name": "lane", "client": {"port": 0}, "capture_bodies": true, "document": format!("{TARGET}rules:\n  - {{ id: cut, match: {{}}, fail: {{ kind: truncate, after_bytes: 100000 }} }}\n")});
+    let made = h.control.ok("POST", "/v1/sessions", Some(&create.to_string())).await.unwrap();
+    let port = SocketAddr::from(([127, 0, 0, 1], made["port"].as_u64().unwrap() as u16));
+    for i in 0..60 {
+        leave(&h, port, &get("/v1/bills"), Duration::from_micros(i * i * 10)).await; // up to 35 ms
+    }
+    https_via(&h, port, &h.proxy_ca, &get("/v1/bills")).await.unwrap();
+    let rows = settled(&h).await;
+    assert!((5..=61).contains(&rows.len()) && rows.len() >= h.upstream_hits.load(Ordering::SeqCst), "one row each: {}", rows.len());
+    assert_eq!(rows[0]["outcome"], "forwarded");
+    for row in &rows {
+        match row["outcome"].as_str().unwrap() {
+            "forwarded" => assert!(row["reached"].is_null() && row["reason"].as_str().unwrap().contains("before the cut"), "{row}"),
+            "abandoned" => assert!(!row["reached"].is_null() && row["reason"].is_null() && row["status"].is_null(), "{row}"),
+            _ => panic!("{row}"),
+        }
+    }
+    let list = h.control.ok("GET", "/v1/sessions", None).await.unwrap();
+    let lane = list["sessions"].as_array().unwrap().iter().find(|s| s["name"] == "lane").unwrap();
+    assert_eq!(lane["faults_served"], 0, "nothing was cut");
+}
+
+#[tokio::test]
+async fn a_rule_to_keep_and_a_change_of_the_same_flow_are_armed_side_by_side() {
+    // [67]
+    let h = harness("version: 1\n", false).await;
+    let e = Editing::new(&h, r#"{"n":1}"#).await;
+    let (status, kept) = e.call("/flows/1/change", serde_json::json!({"body": {"n": 5}, "arm": false})).await;
+    assert_eq!((status, &kept["rule"]["id"]), (200, &"from-flow-1".into()), "{kept}");
+    assert_eq!(e.call("/rules", kept["rule"].clone()).await.0, 201);
+    let (status, made) = e.edit(1, |b| b["n"] = 2.into()).await;
+    assert_eq!((status, &made["id"]), (201, &"change-flow-1".into()), "{made}");
+    assert_eq!((&body_of(&e.ask("").await)["n"], &body_of(&e.ask("").await)["n"]), (&2.into(), &5.into()), "the change once, then the kept rule");
+    // Nor does a change replace a rule somebody wrote for the very same request, or a change of another one.
+    let mine = serde_json::json!({"id": "mine", "match": made["rule"]["match"], "respond": {"status": 503}});
+    assert_eq!(e.call("/rules", mine).await.0, 201);
+    https_via(&h, e.1, &h.proxy_ca, &get("/v1/other")).await.unwrap();
+    let other = e.flow().await["id"].as_u64().unwrap();
+    assert_eq!(e.edit(other, |b| b["n"] = 3.into()).await.0, 201);
+    assert_eq!(e.edit(1, |b| b["n"] = 4.into()).await.0, 201);
+    let armed = h.control.ok("GET", "/v1/sessions/lane", None).await.unwrap()["rules"].clone();
+    let ids: Vec<_> = armed.as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert!(["mine", "change-flow-1", "from-flow-1", &format!("change-flow-{other}")].iter().all(|id| ids.contains(id)), "{ids:?}");
+}
+
+#[tokio::test]
+async fn a_change_counts_requests_from_when_it_was_armed_not_from_when_it_was_asked_for() {
+    // [82] A long list takes a while to compare, and the app goes on meanwhile.
+    let h = harness("version: 1\n", false).await;
+    let rows: Vec<_> = (0..1500).map(|n| serde_json::json!({"n": n, "email": "a@example.test"})).collect();
+    let e = Editing::new(&h, &serde_json::json!(rows).to_string()).await;
+    let mut body = h.control.ok("GET", "/v1/sessions/lane/flows/1/body", None).await.unwrap()["body"].clone();
+    body.as_array_mut().unwrap().iter_mut().for_each(|r| r["n"] = (r["n"].as_u64().unwrap() + 5000).into());
+    let edit = serde_json::json!({"body": body});
+    let change = async { (e.call("/flows/1/change", edit).await.0, Instant::now()) };
+    let meanwhile = async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        https_via(&h, e.1, &h.proxy_ca, &get("/v1/meanwhile")).await.unwrap();
+        Instant::now()
+    };
+    let ((status, armed), asked) = tokio::join!(change, meanwhile);
+    assert!(status == 201 && asked < armed, "the request came during the comparison");
+    let wait = async || h.control.call("POST", "/v1/sessions/lane/flows/wait?path=/v1/meanwhile&timeout_ms=200", None).await.unwrap().0;
+    assert_eq!(wait().await, 408, "it came before the change");
+    https_via(&h, e.1, &h.proxy_ca, &get("/v1/meanwhile")).await.unwrap();
+    assert_eq!(wait().await, 200);
 }

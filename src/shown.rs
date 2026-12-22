@@ -5,13 +5,12 @@
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::capture::redact_value;
+use crate::capture::{REDACTED, redact_value};
 use crate::engine::RuleStatus;
 use crate::rules::{Action, HeaderMatch, QueryMatch, Rule, secret_field, secret_header};
 
 /// The bytes of rules one reply holds, as JSON and all its rules together: it stays small enough to poll.
 const REPLY_MAX: usize = 64 * 1024;
-const REDACTED: &str = "[redacted]";
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct ArmedRule {
@@ -128,6 +127,11 @@ impl ArmedRule {
                     if let Some(v) = &mut rw.merge {
                         s.json("/forward/rewrite/merge", v);
                     }
+                    for (i, check) in rw.only_if.iter_mut().enumerate() {
+                        if let Some(v) = &mut check.equals {
+                            s.pointed(&format!("/forward/rewrite/only_if/{i}/equals"), &check.pointer, v);
+                        }
+                    }
                     for (i, set) in rw.set.iter_mut().enumerate() {
                         s.pointed(&format!("/forward/rewrite/set/{i}/value"), &set.pointer, &mut set.value);
                     }
@@ -182,6 +186,7 @@ mod tests {
             ("/respond/sequence/0/body".into(), json!({"match": {}, "respond": {"sequence": [{"body": nested}]}})),
             (format!("/forward/rewrite/headers/{name}"), rewrite(json!({"headers": {name: v}}))),
             ("/forward/rewrite/merge".into(), rewrite(json!({"merge": nested}))),
+            ("/forward/rewrite/only_if/0/equals".into(), rewrite(json!({"only_if": [{"pointer": "/user", "equals": nested}]}))),
             ("/forward/rewrite/set/0/value".into(), rewrite(json!({"set": [{"pointer": format!("/{name}"), "value": [v]}]}))),
             ("/forward/rewrite/set/0/value".into(), rewrite(json!({"set": [{"pointer": "/user", "value": nested}]}))),
         ]
@@ -277,6 +282,14 @@ mod tests {
         assert_eq!((&v[0]["withheld"], &v[0]["rule"]["match"]["path"], &v[0]["rule"]["respond"]["status"]), (&json!(["/respond/body"]), &json!("/big"), &json!(503)));
         assert_eq!(v[0]["rule"]["respond"]["body"], format!("[{} bytes of JSON, not returned]", REPLY_MAX + 4));
         assert_eq!(v[1]["withheld"], json!([]));
+
+        // Bodies of one rule share the room: the second doesn't fit, a small one after it does.
+        let long = "x".repeat(REPLY_MAX * 6 / 10);
+        let v = shown(json!({"match": {}, "respond": {"sequence": [{"body": [long]}, {"body": [long]}, {"body": [1]}]}}));
+        assert_eq!((&v["withheld"], &v["rule"]["respond"]["sequence"][2]["body"]), (&json!(["/respond/sequence/1/body"]), &json!([1])));
+        // A body of exactly the limit is not too large itself, but its rule then is.
+        assert_eq!(shown(json!({"match": {}, "respond": {"body": ["x".repeat(REPLY_MAX - 4)]}}))["withheld"], json!([""]));
+        assert_eq!(REPLY_MAX, 65_536, "64 KB, as documented");
 
         for (what, make) in [
             ("a description", &(|s| json!({"description": s, "match": {}, "block": {}})) as &dyn Fn(String) -> Value),

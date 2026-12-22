@@ -20,7 +20,8 @@ matching request gets. Everything is scoped to a **session**: one per device or 
 4. **Drive the app** to the screen that makes the call.
 5. **Prove the fault was served** before looking at the UI: `wait_for_flow` with that rule's `rule` id and the
    `status` it answers (CLI `wait-flow --rule ID --status 503`, npm `waitForFlow`). A plain `wait_for` only proves
-   a request arrived: it may have been forwarded after the rule ran out, or hit a different rule.
+   a request arrived: it may have been forwarded after the rule ran out, or hit a different rule. For a `hang`, or a delay
+   longer than the app waits, ask for `outcome: abandoned`: the app gave up, and `duration_ms` says after how long.
 6. **Check the UI**, then the recovery: with `times: 1` the retry is forwarded. Take a mark right before the retry
    (`flow_mark`; CLI `mark`; npm `mark()`), then `wait_for_flow` with `after` that mark, the host, method and path,
    `outcome: forwarded` and `status: 200`: only a request started after the mark counts (a background refresh
@@ -76,7 +77,8 @@ for now), `throttle` (`latency_ms`, `up_kbps`, `down_kbps`), `block`, `pass`. Li
 `times`, `after`, `probability` (seeded, reproducible), `window_ms`. Always `fault-proxy lint FILE` before arming.
 
 To mock with real data, create the session with `capture_bodies` (redacted JSON copies only), drive the app once,
-then `fixture_from_flow` (MCP) or `fault-proxy fixture from-flow ID --out f.json` gives a ready `respond` rule.
+then `fixture_from_flow` (MCP) or `fault-proxy fixture from-flow ID --out f.json` gives a ready `respond` rule. To change one real answer once, edit that file and run `fault-proxy change ID --body f.json`: values it
+masks stay real. `fault-proxy capture on` starts keeping answers in a running session.
 
 MCP shortcuts arm one rule and return exactly what they armed: `fault_status`, `fault_delay`, `fault_connection`,
 `fault_flaky`, `mock_response`, `rewrite_response`. Each returns an `id` for `rule_disarm`.

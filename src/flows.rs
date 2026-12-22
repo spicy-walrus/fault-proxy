@@ -27,6 +27,8 @@ pub struct Flow {
     /// `served`, `forwarded` (to the real host), `rerouted` (to `to`), `rewritten`, `rewrite-skipped`, `failed:<kind>`,
     /// `blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.
     /// A tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.
+    /// `abandoned`: the app left before it had an answer (its own time-out, or it cancelled), `duration_ms` after it asked.
+    /// `dropped`: a fault on another request closed the connection the two shared.
     pub outcome: String,
     /// Why a rewrite was skipped or failed.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -35,6 +37,9 @@ pub struct Flow {
     /// The server a rule sent this to instead of `host` (`forward.to`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
+    /// For `abandoned` and `dropped`: how far the request had got.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reached: Option<Reached>,
     pub duration_ms: u64,
     /// When the request started, exactly (not shown): which run a flow belongs to is decided on this, never on
     /// the rounded `at_ms`.
@@ -46,6 +51,18 @@ pub struct Flow {
     /// The number of this row's last change (recorded, or finished): what a flow stream's cursor counts.
     #[serde(skip)]
     pub change: u64,
+}
+
+/// How far a request with no answer got.
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, Serialize, serde::Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Reached {
+    /// It was sent to no server.
+    NotSent,
+    /// It was handed to a connection to the server, which may or may not have received it and acted on it.
+    Sent,
+    /// The server had answered: it did receive it. The app never saw that answer.
+    Answered,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Default, schemars::JsonSchema)]
@@ -152,6 +169,7 @@ pub struct NewFlow {
     pub outcome: String,
     pub rule: Option<String>,
     pub to: Option<String>,
+    pub reached: Option<Reached>,
     /// A missing destination grant can name a rule without that rule serving a fault.
     pub write_refused: bool,
     /// A rule held this request back.
@@ -176,7 +194,7 @@ impl FlowLog {
             *self.summary.by_rule.entry(r.clone()).or_default() += 1;
         }
         // A rule that only passed the request on, or whose backend failed by itself, served no fault.
-        let unchanged = matches!(f.outcome.as_str(), "forwarded" | "rerouted" | "rewrite-skipped" | "upstream-error");
+        let unchanged = matches!(f.outcome.as_str(), "forwarded" | "rerouted" | "rewrite-skipped" | "upstream-error" | "abandoned" | "dropped");
         self.faults_served += u64::from(f.rule.is_some() && !f.write_refused && (f.delayed || !unchanged));
         self.kept.last = next_change();
         self.kept.rows.push_back(Flow {
@@ -192,6 +210,7 @@ impl FlowLog {
             rule: f.rule,
             to: f.to,
             reason: f.reason,
+            reached: f.reached,
             duration_ms: started.elapsed().as_millis() as u64,
             started: Some(started),
             receive_ms: None,
@@ -444,7 +463,7 @@ mod tests {
             log.record(NewFlow { outcome: outcome.into(), rule: rule.map(str::to_string), delayed, ..Default::default() }, Instant::now());
             log.faults_served()
         };
-        for (outcome, rule, delayed) in [("forwarded", None, false), ("blocked", None, false), ("tunnelled", None, false), ("forwarded", Some("pass"), false), ("rewrite-skipped", Some("r"), false), ("upstream-error", Some("r"), false)] {
+        for (outcome, rule, delayed) in [("forwarded", None, false), ("blocked", None, false), ("tunnelled", None, false), ("forwarded", Some("pass"), false), ("rewrite-skipped", Some("r"), false), ("upstream-error", Some("r"), false), ("abandoned", Some("r"), false), ("dropped", Some("r"), false)] {
             assert_eq!(record(outcome, rule, delayed), 0, "{outcome} {rule:?}");
         }
         for (i, outcome) in ["served", "rewritten", "rewrite-failed", "throttled-pending", "failed:reset", "blocked"].into_iter().enumerate() {
@@ -646,6 +665,7 @@ mod tests {
             outcome: "served".into(),
             rule: Some("bills-down".into()),
             to: None,
+            reached: None,
             duration_ms: 1,
             arm: None,
             reason: None,

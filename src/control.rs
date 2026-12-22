@@ -2,7 +2,6 @@
 //! Every route but health, CA, lint, saved runs and the Simulator's acts on one session: `/v1/sessions/{name}/…`.
 
 use std::convert::Infallible;
-use std::io::Read as _;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,11 +28,7 @@ pub use crate::sessions::DEFAULT as SESSION;
 
 /// Read the control secret, creating it (32 random bytes, hex, mode 0600) on first use.
 pub fn load_or_create_secret(path: &Path) -> Result<String> {
-    let secret = crate::private::read_or_make(path, || {
-        let mut bytes = [0u8; 32];
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-        Ok(hex::encode(bytes))
-    })?;
+    let secret = crate::private::read_or_make(path, || Ok(hex::encode(crate::private::random::<32>()?)))?;
     Ok(secret.trim().to_string())
 }
 

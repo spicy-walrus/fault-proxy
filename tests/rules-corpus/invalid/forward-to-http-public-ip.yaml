@@ -1,0 +1,6 @@
+# rejects: http only to
+version: 1
+targets: [api.example.com]
+rules:
+  - match: { path: /v2/bills }
+    forward: { to: "http://93.184.216.34:80" }

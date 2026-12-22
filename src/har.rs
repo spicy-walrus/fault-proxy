@@ -31,7 +31,7 @@ fn entry(f: &Flow, started_unix_ms: u64, captures: &Captures, redact: &[String],
     let method = f.method.as_deref()?;
     let shared_flow;
     let f = if share {
-        shared_flow = Flow { path: f.path.as_deref().map(share_path), ..f.clone() };
+        shared_flow = Flow { path: f.path.as_deref().map(share_path), to: None, ..f.clone() };
         &shared_flow
     } else {
         f
@@ -43,7 +43,7 @@ fn entry(f: &Flow, started_unix_ms: u64, captures: &Captures, redact: &[String],
         }
         None => json!({"size": -1, "mimeType": ""}),
     };
-    Some(json!({
+    let mut entry = json!({
         "startedDateTime": iso8601(started_unix_ms + f.at_ms),
         "time": f.duration_ms,
         "request": {
@@ -68,7 +68,11 @@ fn entry(f: &Flow, started_unix_ms: u64, captures: &Captures, redact: &[String],
         "_flowId": f.id,
         "_outcome": f.outcome,
         "_rule": f.rule,
-    }))
+    });
+    if let Some(to) = &f.to {
+        entry["_to"] = json!(to);
+    }
+    Some(entry)
 }
 
 /// A path with segments that look like identifiers replaced by `{id}`: all digits; a UUID shape (any hex, with or
@@ -119,6 +123,7 @@ mod tests {
             status: Some(503),
             outcome: "served".into(),
             rule: Some("bills-down".into()),
+            to: None,
             duration_ms: 42,
             arm: None,
             started: None,

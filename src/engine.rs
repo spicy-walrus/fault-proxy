@@ -8,7 +8,7 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::rules::{
+use crate::rules::{Destination, 
     Action, Answer, Count, Document, Expectation, HeaderMatch, Match, PathPattern, QueryMatch, Rule, WriteAllowance, climbs, host_matches,
 };
 
@@ -35,6 +35,9 @@ pub enum Decision {
     Rule { arm: u64, rule_id: String, action: Action, answer: Option<Answer> },
     /// No rule: forward unchanged.
     Forward,
+    /// A write that a rule would send to another server (`forward.to`), which no `allow_writes` entry names. It stops
+    /// here: moving on to the next rule could send it to the real backend instead.
+    NotAllowedThere { arm: u64, rule_id: String, host: String },
     /// A write (POST, PUT, PATCH, DELETE) to a target host that no rule answers and nothing allows.
     Blocked,
 }
@@ -210,6 +213,12 @@ fn contacts_backend(action: &Action) -> bool {
     }
 }
 
+/// The other server a rule sends to, if it does.
+fn reroute(action: &Action) -> Option<Destination> {
+    let Action::Forward(fw) = action else { return None };
+    fw.to.as_deref().and_then(|to| crate::rules::destination(to).ok())
+}
+
 impl Engine {
     /// A session engine from a document. Rules keep file order; ids are generated where missing.
     pub fn new(doc: &Document, seed: u64, now: Instant) -> Result<Self, String> {
@@ -357,12 +366,18 @@ impl Engine {
     /// Whether `req` may go on to its real backend: anything but a write, or a write an `allow_writes` entry lets
     /// through. The host needn't be a target of this session: another one may have had it decrypted.
     pub fn may_send(&self, req: &Request<'_>) -> bool {
-        !self.write_block
-            || !is_write(req.method)
-            // A path that climbs (`/pay/../admin`) could match an entry here and be another path to the server.
-            || self.allow_writes.iter().any(|(a, pattern)| {
-                a.host.as_deref().is_none_or(|h| host_matches(h, req.host)) && a.method.contains(req.method) && pattern.matches(req.path)
-            }) && !climbs(req.path) && !names_another_host(req)
+        !self.write_block || !is_write(req.method) || self.granted(req, |host| host.is_none_or(|h| host_matches(h, req.host))) && !names_another_host(req)
+    }
+
+    /// Whether a rule may send `req` to `to` instead: a write needs an entry that names that host. One for the real
+    /// host, or for any, was not written with this server in mind, and a rule can be armed long after the entry.
+    fn may_send_to(&self, req: &Request<'_>, to: &Destination) -> bool {
+        !self.write_block || !is_write(req.method) || self.granted(req, |host| host.is_some_and(|h| host_matches(h, &to.host)))
+    }
+
+    fn granted(&self, req: &Request<'_>, host: impl Fn(Option<&str>) -> bool) -> bool {
+        // A path that climbs (`/pay/../admin`) could match an entry here and be another path to the server.
+        self.allow_writes.iter().any(|(a, pattern)| host(a.host.as_deref()) && a.method.contains(req.method) && pattern.matches(req.path)) && !climbs(req.path)
     }
 
     /// Is this host one we decrypt? With no targets listed, any host a rule names counts.
@@ -417,7 +432,8 @@ impl Engine {
         let write_blocked = self.write_blocked(req);
         for i in 0..self.rules.len() {
             let r = &self.rules[i];
-            if !matches(&r.rule.matcher, &r.compiled, req) || (write_blocked && contacts_backend(&r.rule.action)) {
+            let to = reroute(&r.rule.action);
+            if !matches(&r.rule.matcher, &r.compiled, req) || (write_blocked && to.is_none() && contacts_backend(&r.rule.action)) {
                 continue;
             }
             let limits = r.rule.limits.clone();
@@ -435,6 +451,10 @@ impl Engine {
                 && self.rng.next_f64() >= p
             {
                 continue;
+            }
+            if let Some(to) = to.filter(|to| !self.may_send_to(req, to)) {
+                let r = &self.rules[i];
+                return Decision::NotAllowedThere { arm: r.arm, rule_id: r.id.clone(), host: to.host };
             }
             let r = &mut self.rules[i];
             r.hits += 1;
@@ -466,13 +486,16 @@ impl Engine {
             .iter()
             .map(|r| {
                 let failed: Vec<String> = field_mismatches(&r.rule.matcher, req);
+                let to = reroute(&r.rule.action);
                 let verdict = if !failed.is_empty() {
                     format!("no match: {}", failed.join(", "))
-                } else if write_blocked && contacts_backend(&r.rule.action) {
+                } else if let Some(to) = to.as_ref().filter(|to| !self.may_send_to(req, to)) {
+                    format!("matches, but no allow_writes entry names {} for this write: blocked here (403), later rules are not tried", to.host)
+                } else if write_blocked && to.is_none() && contacts_backend(&r.rule.action) {
                     "matches, but would send a write to the backend that allow_writes doesn't allow: skipped".into()
                 } else {
                     let l = &r.rule.limits;
-                    let mut notes = Vec::new();
+                    let mut notes: Vec<String> = to.iter().map(|to| format!("sends it to {to}")).collect();
                     if l.after > 0 {
                         notes.push(format!("skips its first {} matches", l.after));
                     }
@@ -492,6 +515,7 @@ impl Engine {
         } else {
             match self.decide(req, now) {
                 Decision::Rule { rule_id, .. } => format!("handled by {rule_id}"),
+                Decision::NotAllowedThere { rule_id, .. } => format!("blocked by {rule_id}: a write to a server that no allow_writes entry names (403)"),
                 Decision::Blocked => "blocked: a write to a target that no rule answers and allow_writes doesn't allow (403)".into(),
                 Decision::Forward => "forwarded unchanged: no rule handles it".into(),
             }

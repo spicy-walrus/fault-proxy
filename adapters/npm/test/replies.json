@@ -42,7 +42,7 @@
             ]
           },
           "outcome": {
-            "description": "`served`, `forwarded`, `rewritten`, `rewrite-skipped`, `failed:<kind>`, `blocked`, `tunnelled`, `refused`,\n`upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.\nA tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.",
+            "description": "`served`, `forwarded` (to the real host), `rerouted` (to `to`), `rewritten`, `rewrite-skipped`, `failed:<kind>`,\n`blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.\nA tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.",
             "type": "string"
           },
           "path": {
@@ -81,6 +81,12 @@
             "type": [
               "integer",
               "null"
+            ]
+          },
+          "to": {
+            "description": "The server a rule sent this to instead of `host` (`forward.to`).",
+            "type": [
+              "string"
             ]
           }
         },
@@ -216,7 +222,7 @@
             ]
           },
           "outcome": {
-            "description": "`served`, `forwarded`, `rewritten`, `rewrite-skipped`, `failed:<kind>`, `blocked`, `tunnelled`, `refused`,\n`upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.\nA tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.",
+            "description": "`served`, `forwarded` (to the real host), `rerouted` (to `to`), `rewritten`, `rewrite-skipped`, `failed:<kind>`,\n`blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.\nA tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.",
             "type": "string"
           },
           "path": {
@@ -255,6 +261,12 @@
             "type": [
               "integer",
               "null"
+            ]
+          },
+          "to": {
+            "description": "The server a rule sent this to instead of `host` (`forward.to`).",
+            "type": [
+              "string"
             ]
           }
         },

@@ -101,7 +101,7 @@ flowchart LR
   K[block] --> K1[blocked]
   F[fail] --> F1[failed:reset,<br/>failed:hang, ...]
   P[pass] --> P1[forwarded]
-  W[forward] -->|no rewrite applies| W2[forwarded]
+  W[forward] -->|no rewrite applies| W2[forwarded, or<br/>rerouted with to]
   W -->|rewrite done| W4[rewritten]
   W -->|rewrite not possible| W5[rewrite-skipped<br/>or rewrite-failed]
   T[throttle] -->|body not slowed| T2[throttled]

@@ -22,7 +22,7 @@ use rama::http::body::util::BodyExt as _;
 use rama::http::client::{EasyHttpWebClient, HttpConnectorLayer, HttpPooledConnectorConfig};
 use rama::http::layer::remove_header::{RemoveRequestHeaderLayer, RemoveResponseHeaderLayer};
 use rama::http::server::HttpServer;
-use rama::http::{Body, HeaderName, HeaderValue, Request, Response, StatusCode, Version, header};
+use rama::http::{Body, HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Version, header};
 use rama::layer::MapInputLayer;
 use rama::service::service_fn;
 use rama::net::client::pool::{PoolPartition, ReuseKey};
@@ -41,7 +41,7 @@ use crate::ca::Ca;
 use crate::engine::{self, Decision};
 use crate::flows::NewFlow;
 use crate::sessions::{Client, HEADER, Sessions};
-use crate::rules::{Action, Answer, Fail, FailKind, Forward, OnError, Rewrite};
+use crate::rules::{Action, Answer, Destination, Fail, FailKind, Forward, OnError, Rewrite, destination, secret_header};
 
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 8 * 1024 * 1024;
@@ -379,9 +379,15 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         crate::nocache::request(&method, &mut parts.headers);
     }
     let arm = match &decision {
-        Decision::Rule { arm, .. } => Some(*arm),
+        Decision::Rule { arm, .. } | Decision::NotAllowedThere { arm, .. } => Some(*arm),
         _ => None,
     };
+    // The server a rule sends this request to instead of the real one.
+    let to = match &decision {
+        Decision::Rule { action: Action::Forward(Forward { to: Some(to), .. }), .. } => Some(destination(to).map_err(anyhow::Error::msg)?),
+        _ => None,
+    };
+    let real = format!("https://{host}{}", if port == 443 { String::new() } else { format!(":{port}") });
     let flow = |status: Option<u16>, outcome: &str, rule: Option<&str>| NewFlow {
         arm,
         host: host.clone(),
@@ -391,19 +397,22 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         status,
         outcome: outcome.into(),
         rule: rule.map(str::to_string),
+        to: to.as_ref().map(ToString::to_string),
     };
     // The backend couldn't be reached: a 502 and an `upstream-error` flow, whether or not a rule matched.
     let upstream_error = |e: BoxError, rule: Option<&str>| -> Result<Response, BoxError> {
         shared.record(session, flow(Some(502), "upstream-error", rule), started);
-        eprintln!("upstream {method} {host}: {e}"); // never the path: it can carry account ids
+        eprintln!("upstream {method} {host}{}: {e}", to.as_ref().map(|to| format!(" (sent to {to})")).unwrap_or_default()); // never the path: it can carry account ids
         Ok(json_response(StatusCode::BAD_GATEWAY, UPSTREAM_ERROR))
     };
     let reusable = (!upgrade && matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS")).then_some(session);
     let forward = async |reuse: Option<u64>| -> Result<Response, BoxError> {
         let client = upstream_client(&shared)?;
-        let authority = if port == 443 { host.clone() } else { format!("{host}:{port}") };
         let mut head = parts.clone();
-        head.uri = format!("https://{authority}{target}").parse().map_err(|e| anyhow!("upstream uri: {e}"))?;
+        head.uri = format!("{}{target}", to.as_ref().map_or(real.clone(), ToString::to_string)).parse().map_err(|e| anyhow!("upstream uri: {e}"))?;
+        if let Some(to) = &to {
+            address_to(to, &mut head)?;
+        }
         // Downstream ConnectionClose is hop-local. Upgrades need the protocol metadata.
         if !upgrade { head.extensions = Extensions::default(); }
         if let Some(proxy) = &shared.config.upstream_proxy {
@@ -438,6 +447,11 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 "the session doesn't target this host, though this connection is decrypted because another one did: send the write through a session that lists it under allow_writes"
             };
             let reason = format!("session {name:?} doesn't allow this write: {fix}. No entry covers a path with a . or .. segment or encoded several times, or a Host header that names another host.");
+            Ok(json_response(StatusCode::FORBIDDEN, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": reason}).to_string()))
+        }
+        Decision::NotAllowedThere { rule_id, host: there, .. } => {
+            shared.record(session, flow(Some(403), "blocked", Some(&rule_id)), started);
+            let reason = format!("rule {rule_id} sends this to {there}, and no allow_writes entry names that host for this write. Add one with host: {there}, this method and this path to the document the session is created with. It was not sent anywhere.");
             Ok(json_response(StatusCode::FORBIDDEN, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": reason}).to_string()))
         }
         Decision::Forward | Decision::Rule { action: Action::Pass(_), .. } => {
@@ -535,12 +549,16 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 if write && shared.ended_since(session) {
                     return Ok(ended_reply());
                 }
-                let resp = match forward(reusable.filter(|_| fw == Forward::default())).await {
+                let mut resp = match forward(reusable.filter(|_| fw == Forward::default())).await {
                     Ok(r) => r,
                     Err(e) => return upstream_error(e, Some(&rule_id)),
                 };
                 tokio::time::sleep(Duration::from_millis(fw.response_delay_ms)).await;
+                if let Some(to) = &to {
+                    name_real_host(resp.headers_mut(), to, &real);
+                }
                 let (resp, outcome) = rewrite_response(resp, &fw).await?;
+                let outcome = if to.is_some() && outcome == "forwarded" { "rerouted" } else { outcome };
                 shared.record(session, flow(Some(resp.status().as_u16()), outcome, Some(&rule_id)), started);
                 Ok(resp)
             }
@@ -693,6 +711,42 @@ fn upstream_client(shared: &Arc<Shared>) -> Result<Upstream, BoxError> {
         }
     });
     Ok(client)
+}
+
+/// Addresses a request to the server a rule names instead of the real one.
+fn address_to(to: &Destination, head: &mut rama::http::request::Parts) -> Result<(), BoxError> {
+    head.headers.insert(header::HOST, HeaderValue::from_str(&to.authority())?);
+    if !to.https {
+        head.version = Version::HTTP_11; // without TLS there is nothing to agree on HTTP/2 with
+    }
+    // HTTP/2 may send one cookie a header; HTTP/1.1 has a single one (RFC 9113 §8.2.3).
+    let cookies: Vec<&[u8]> = head.headers.get_all(header::COOKIE).iter().map(HeaderValue::as_bytes).collect();
+    if cookies.len() > 1 {
+        let joined = HeaderValue::from_bytes(&cookies.join(&b"; "[..]))?;
+        head.headers.insert(header::COOKIE, joined);
+    }
+    if !to.is_loopback() {
+        // The user signed in to the real host, not to this one.
+        let secret: Vec<HeaderName> = head.headers.keys().filter(|k| secret_header(k.as_str())).cloned().collect();
+        for name in secret {
+            head.headers.remove(name);
+        }
+    }
+    Ok(())
+}
+
+/// A redirect to the server that answered names the real host again: the app can't reach the other one (on a phone,
+/// `localhost` is the phone), and the next request comes back through the rules.
+fn name_real_host(headers: &mut HeaderMap, to: &Destination, real: &str) {
+    let Some(location) = headers.get(header::LOCATION).and_then(|v| v.to_str().ok()) else { return };
+    let Some((scheme, rest)) = location.split_once("//") else { return };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let scheme = if scheme.is_empty() { if to.https { "https:" } else { "http:" } } else { scheme };
+    if destination(&format!("{}//{}", scheme.to_ascii_lowercase(), &rest[..end])).as_ref() == Ok(to)
+        && let Ok(location) = HeaderValue::from_str(&format!("{real}{}", &rest[end..]))
+    {
+        headers.insert(header::LOCATION, location);
+    }
 }
 
 /// A `forward` rule's rewrite, applied to the real response.

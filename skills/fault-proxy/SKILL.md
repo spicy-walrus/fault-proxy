@@ -64,7 +64,8 @@ expect:
 ```
 
 Actions (exactly one per rule): `respond` (status, body / body_text / body_file, `sequence` of answers),
-`forward` (`delay_ms`, `response_delay_ms`, `rewrite: { status, merge, set, headers }`), `fail` (`kind: reset |
+`forward` (`delay_ms`, `response_delay_ms`, `rewrite: { status, merge, set, headers }`, `to: http://localhost:3000` for another
+server: its flows read `rerouted`, and a write needs an `allow_writes` entry with that `host`), `fail` (`kind: reset |
 close | hang | truncate | slow_body | malformed`; `tls_alert`, `h2_rst_stream` and `dns_fail` close the connection
 for now), `throttle` (`latency_ms`, `up_kbps`, `down_kbps`), `block`, `pass`. Limits:
 `times`, `after`, `probability` (seeded, reproducible), `window_ms`. Always `fault-proxy lint FILE` before arming.

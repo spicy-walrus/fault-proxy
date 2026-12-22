@@ -2,6 +2,7 @@
 //! alone can't express.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -154,6 +155,9 @@ pub struct Respond {
 #[derive(schemars::JsonSchema, Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Forward {
+    /// Send it to this server instead of the real one: `http://localhost:3000`. Scheme, host and port only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
     #[serde(default)]
     pub delay_ms: u64,
     #[serde(default)]
@@ -364,6 +368,9 @@ pub fn validate(doc: &Document) -> Vec<String> {
                 }
             }
             Action::Forward(fw) => {
+                if let Some(Err(p)) = fw.to.as_deref().map(destination) {
+                    out.push(format!("{at}: {p}"));
+                }
                 // Framing belongs to the proxy: a rewritten length or encoding would no longer match the body sent.
                 for h in fw.rewrite.iter().flat_map(|rw| rw.headers.keys()) {
                     if ["content-length", "transfer-encoding"].contains(&h.to_ascii_lowercase().as_str()) {
@@ -395,6 +402,62 @@ pub fn validate(doc: &Document) -> Vec<String> {
         out.extend(check_match(&e.matcher).into_iter().map(|p| format!("expect {}: {p}", e.name)));
     }
     out
+}
+
+/// The server a `forward` with `to` sends to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Destination {
+    pub https: bool,
+    /// Lower case; an IPv6 address without its brackets.
+    pub host: String,
+    pub port: u16,
+}
+
+impl Destination {
+    /// `host:port` as a `Host` header has it: the scheme's own port left out.
+    pub fn authority(&self) -> String {
+        let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
+        if self.port == default_port(self.https) { host } else { format!("{host}:{}", self.port) }
+    }
+
+    /// This machine: the only place an app's credentials are sent on to.
+    pub fn is_loopback(&self) -> bool {
+        self.host == "localhost" || self.host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    }
+}
+
+impl std::fmt::Display for Destination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}://{}", if self.https { "https" } else { "http" }, self.authority())
+    }
+}
+
+fn default_port(https: bool) -> u16 {
+    if https { 443 } else { 80 }
+}
+
+/// Reads `to`. The value is not echoed back: a mistyped one can hold credentials (`http://user:pass@host`).
+pub fn destination(to: &str) -> Result<Destination, String> {
+    let bad = || "forward.to: expected http://host:port or https://host, with no path, e.g. http://localhost:3000".to_string();
+    let (https, authority) = match to.split_once("://") {
+        Some(("https", a)) => (true, a),
+        Some(("http", a)) => (false, a),
+        _ => return Err(bad()),
+    };
+    let named_port = authority.rsplit(']').next().is_some_and(|end| end.contains(':'));
+    let full = if named_port { authority.to_string() } else { format!("{authority}:{}", default_port(https)) };
+    crate::upstream::check_address(&full).map_err(|_| bad())?;
+    let (host, port) = full.rsplit_once(':').ok_or_else(bad)?;
+    let to = Destination { https, host: host.trim_matches(['[', ']']).to_ascii_lowercase(), port: port.parse().map_err(|_| bad())? };
+    let private = match to.host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => ip.is_private(),
+        Ok(IpAddr::V6(ip)) => ip.is_unique_local(),
+        Err(_) => false,
+    };
+    if !https && !private && !to.is_loopback() {
+        return Err("forward.to: http only to localhost or a loopback or private IP address; use https for any other host".into());
+    }
+    Ok(to)
 }
 
 /// Whether the request history keeps only that this header was sent, never its value: the credential headers, and

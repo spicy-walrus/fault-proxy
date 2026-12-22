@@ -557,3 +557,71 @@ fn explain_reads_the_host_from_any_url_form() {
     }
     assert!(fault_proxy::engine::is_write("post") && !fault_proxy::engine::is_write("Head"));
 }
+
+// ---- forward.to: another server ----
+
+fn rerouting(to: &str, allow_writes: &str) -> Engine {
+    engine(&format!("version: 1\ntargets: [api.example.com]\nallow_writes: [{allow_writes}]\nrules:\n  - {{ id: dev, match: {{ path: '/v2/**' }}, forward: {{ to: '{to}' }} }}\n  - {{ id: next, match: {{}}, forward: {{ delay_ms: 1 }} }}\n")).0
+}
+
+#[test]
+fn a_write_to_another_server_needs_an_entry_that_names_it() {
+    let to = "http://localhost:3000";
+    let named = "{ host: localhost, method: POST, path: /v2/orders }";
+    let real = "{ host: api.example.com, method: POST, path: /v2/orders }";
+    let any = "{ method: POST, path: /v2/orders }";
+    let post = |path: &'static str| Request { method: "POST", ..get(path) };
+    let now = Instant::now();
+    let refused = |d: Decision| matches!(d, Decision::NotAllowedThere { rule_id, host, .. } if rule_id == "dev" && host == "localhost");
+    assert_eq!(rule_id(&rerouting(to, named).decide(&post("/v2/orders"), now)), Some("dev"));
+    // The rule after it would send the write to the real API, which `real` and `any` allow: it must not be reached.
+    for entry in [real, any, "", "{ host: other.example.com, method: POST, path: /v2/orders }", "{ host: localhost, method: PUT, path: /v2/orders }"] {
+        assert!(refused(rerouting(to, entry).decide(&post("/v2/orders"), now)), "{entry}");
+    }
+    assert!(refused(rerouting(to, named).decide(&post("/v2/refunds"), now)), "another path");
+    assert!(refused(rerouting(to, "{ host: localhost, method: POST, path: '/v2/**' }").decide(&post("/v2/orders/../refunds"), now)), "a path that climbs");
+    assert_eq!(rule_id(&rerouting(to, "").decide(&get("/v2/orders"), now)), Some("dev"), "a read needs no entry");
+    assert_eq!(rule_id(&rerouting("https://api.staging.example.com", "{ host: '*.staging.example.com', method: POST, path: /v2/orders }").decide(&post("/v2/orders"), now)), Some("dev"), "a wildcard names it too");
+    // A refused write does not use the rule up.
+    let mut e = rerouting(to, "");
+    e.decide(&post("/v2/orders"), now);
+    assert_eq!(e.rules()[0].hits, 0);
+}
+
+#[test]
+fn explain_says_where_a_request_goes_and_why_a_write_stops() {
+    let now = Instant::now();
+    let read = rerouting("http://localhost:3000", "").explain(&get("/v2/orders"), now);
+    assert_eq!(read["rules"][0]["verdict"], "matches (sends it to http://localhost:3000)");
+    assert_eq!(read["result"], "handled by dev");
+    let write = rerouting("http://localhost:3000", "").explain(&Request { method: "POST", ..get("/v2/orders") }, now);
+    assert!(write["rules"][0]["verdict"].as_str().unwrap().contains("no allow_writes entry names localhost"), "{write}");
+    assert!(write["result"].as_str().unwrap().starts_with("blocked by dev"), "{write}");
+    let allowed = rerouting("http://localhost:3000", "{ host: localhost, method: POST, path: /v2/orders }").explain(&Request { method: "POST", ..get("/v2/orders") }, now);
+    assert_eq!(allowed["result"], "handled by dev", "{allowed}");
+}
+
+#[test]
+fn a_destination_is_a_scheme_a_host_and_a_port_and_plain_http_stays_near() {
+    let read = |to: &str| rules::destination(to).map(|d| (d.to_string(), d.host.clone(), d.port, d.is_loopback()));
+    for (to, shown, host, port, loopback) in [
+        ("http://localhost:3000", "http://localhost:3000", "localhost", 3000, true),
+        ("http://LOCALHOST", "http://localhost", "localhost", 80, true),
+        ("http://127.0.0.2:80", "http://127.0.0.2", "127.0.0.2", 80, true),
+        ("http://[::1]:3000", "http://[::1]:3000", "::1", 3000, true),
+        ("http://[fd00::5]", "http://[fd00::5]", "fd00::5", 80, false),
+        ("http://10.1.2.3:8080", "http://10.1.2.3:8080", "10.1.2.3", 8080, false),
+        ("http://172.31.0.1", "http://172.31.0.1", "172.31.0.1", 80, false),
+        ("https://Staging.example.com:443", "https://staging.example.com", "staging.example.com", 443, false),
+        ("https://93.184.216.34:80", "https://93.184.216.34:80", "93.184.216.34", 80, false),
+    ] {
+        assert_eq!(read(to), Ok((shown.into(), host.into(), port, loopback)), "{to}");
+    }
+    for far in ["http://staging.example.com", "http://93.184.216.34", "http://172.32.0.1", "http://169.254.169.254", "http://0.0.0.0:3000", "http://[2001:db8::1]", "http://localhost.example.com", "http://127.1"] {
+        assert!(rules::destination(far).unwrap_err().contains("http only to"), "{far}");
+    }
+    for bad in ["localhost:3000", "ftp://localhost", "http://", "http://localhost:3000/", "http://localhost/v1", "http://localhost?x", "http://user:pw@localhost", "http://localhost:0", "http://localhost:99999", "http://::1:3000", "HTTP://localhost"] {
+        let why = rules::destination(bad).unwrap_err();
+        assert!(why.contains("expected http://host:port") && !why.contains("pw"), "{bad}: {why}");
+    }
+}

@@ -1,0 +1,6 @@
+# rejects: expected http://host:port
+version: 1
+targets: [api.example.com]
+rules:
+  - match: { path: /v2/bills }
+    forward: { to: "https://user:pw@staging.example.com" }

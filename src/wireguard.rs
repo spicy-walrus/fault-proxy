@@ -191,6 +191,7 @@ struct PeerState {
     endpoint: Mutex<Option<SocketAddr>>,
     /// The last handshake. Kept here because the tunnel forgets it once the session has expired.
     handshake: Mutex<Option<Instant>>,
+    since: Instant,
     /// Dropped with the peer, which ends its connections (`until_removed`).
     here: watch::Sender<()>,
 }
@@ -238,7 +239,7 @@ impl WgCore {
                 Ok(key) => {
                     let (public, index) = (PublicKey::from(key), self.last_index.fetch_add(1, Ordering::Relaxed) + 1);
                     let tunn = Mutex::new(Tunn::new(self.secret.clone(), public, None, None, index, None));
-                    peers.push(PeerState { index, name: f.name.clone(), address: f.address, public, tunn, endpoint: Mutex::default(), handshake: Mutex::default(), here: watch::Sender::default() });
+                    peers.push(PeerState { index, name: f.name.clone(), address: f.address, public, tunn, endpoint: Mutex::default(), handshake: Mutex::default(), since: Instant::now(), here: watch::Sender::default() });
                     changed = true;
                 }
                 Err(e) => trouble = Err(e),
@@ -346,11 +347,12 @@ impl WgCore {
         self.peers().iter().find(|p| std::net::IpAddr::V4(p.address) == address).map(|p| (p.name.clone(), p.here.subscribe()))
     }
 
-    /// A peer's last handshake (Some(None): none yet). None: this daemon doesn't serve it, under that name and key.
-    pub fn handshake(&self, peer: &PeerFile) -> Option<Option<Instant>> {
+    /// Since when a peer has been served, and its last handshake, if there was one. None: this daemon doesn't serve it, under
+    /// that name and key.
+    pub fn handshake(&self, peer: &PeerFile) -> Option<(Instant, Option<Instant>)> {
         let peers = self.peers();
         let served = peers.iter().find(|p| p.is(peer))?;
-        Some(served.handshake.lock().map_or(None, |at| *at))
+        Some((served.since, served.handshake.lock().map_or(None, |at| *at)))
     }
 
     /// Keepalives and handshake retries, for every peer.

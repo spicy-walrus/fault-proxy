@@ -313,9 +313,22 @@ async fn a_peers_last_handshake_is_listed_and_a_peer_the_daemon_does_not_serve_h
     connect(&core, &phone, public, "192.0.2.7:5000".parse().unwrap(), &udp_packet(phone.address, SERVER_IP, 53, b"x"));
     assert_eq!(seen().await, [row("wireguard:phone", Some("default"), true), row("wireguard:idle", Some("default"), false), row("wireguard:late", None, false)]);
     // The same name with a new key is another phone's config: the running daemon doesn't serve it.
+    let client = || fault_proxy::sessions::Client { source: phone.address.into(), wireguard_peer: Some("phone".into()), port: None };
+    let old = shared.devices.visit(&client());
+    old.decrypted("api.example.com");
+    let phone_row = async || fault_proxy::devices::list(&shared, main, Instant::now()).await.unwrap().into_iter().find(|d| d.id == "wireguard:phone").unwrap();
+    let shows = |d: &fault_proxy::devices::Device| (d.decrypted.is_some(), d.connected_ms_ago.is_some(), d.open_connections);
+    assert_eq!(shows(&phone_row().await), (true, true, 1));
     wireguard::remove_peer(&dir, "phone").unwrap();
     wireguard::add_peer(&dir, "phone").unwrap();
     assert!(seen().await.contains(&row("wireguard:phone", None, false)));
+    // Once it is served, it shows nothing of the old one, whose last connection may still be ending.
+    core.set_peers(&wireguard::list_peers(&dir).unwrap()).unwrap();
+    old.decrypted("api.example.com");
+    let d = phone_row().await;
+    assert_eq!((d.session.as_deref(), shows(&d)), (Some("default"), (false, false, 0)));
+    shared.devices.visit(&client()).decrypted("api.example.com");
+    assert_eq!(shows(&phone_row().await), (true, true, 0), "its own");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

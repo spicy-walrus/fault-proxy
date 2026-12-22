@@ -51,7 +51,7 @@ All present fields must match (AND). A key that doesn't exist is refused, here a
 | `method` | One method or a list, in any case. Any word is allowed, but a slip such as `GETT` is refused. Default: any |
 | `path` | Exact path. `{name}` matches one segment, `**` matches the rest (only at the end) |
 | `path_regex` | Alternative to `path`; anchored |
-| `query` | Map of name → exact value, or `{present: true}` / `{absent: true}` |
+| `query` | Map of name → exact value, as you read it (`hello world` matches `hello%20world` and `hello+world`) or as it is sent, or `{present: true}` / `{absent: true}` |
 | `headers` | Map of lowercase name → exact value or `{regex: ...}` |
 | `body` | List of JSON Pointer checks: `{pointer: /items/0/id, equals: ...}` (`null` is a value too), `{pointer: ..., exists: true}` or `{pointer: ..., fields: 3}` (an object with exactly three fields) |
 

@@ -430,7 +430,7 @@ impl FlowFilter {
 }
 
 /// Decode `%XX` escapes and `+` as a space (form encoding, as URLSearchParams sends); a literal plus is `%2B`.
-fn percent_decode(s: &str) -> Result<String, String> {
+pub(crate) fn percent_decode(s: &str) -> Result<String, String> {
     let bad = || format!("bad escape in {s}");
     let mut out = Vec::with_capacity(s.len());
     let mut rest = s.as_bytes();

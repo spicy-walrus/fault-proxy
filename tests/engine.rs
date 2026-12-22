@@ -1247,3 +1247,29 @@ fn a_dry_run_of_a_question_says_who_answers_it() {
     let said = e.explain(&question("/y", &asking("GET")), now);
     assert_eq!(said["result"], "a browser's question before a GET: it goes to the server the GET would go to", "{said}");
 }
+
+#[test]
+fn a_query_is_compared_as_the_app_meant_it() {
+    let matches = |query: &str, sent: &str| {
+        let (mut e, t) = engine(&format!("version: 1\ntargets: [api.example.com]\nrules:\n  - {{ id: r, match: {{ path: /a, query: {{ {query} }} }}, respond: {{ status: 500 }} }}\n"));
+        matches!(e.decide(&Request { query: Some(sent), ..get("/a") }, t), Decision::Rule { .. })
+    };
+    for (query, sent) in [
+        ("q: hello world", "q=hello%20world"),
+        ("q: hello world", "q=hello+world"),
+        ("\"filter[status]\": open", "filter%5Bstatus%5D=open"),
+        ("email: \"a+b@c.example\"", "email=a%2Bb%40c.example"),
+        ("q: é", "q=%C3%A9"),
+        ("\"a b\": { present: true }", "a%20b"),
+        // Written as it is sent, as before.
+        ("q: hello%20world", "q=hello%20world"),
+        ("q: a+b", "q=a+b"),
+        ("q: 100%", "q=100%"),
+        ("q: \"%zz\"", "q=%zz"),
+    ] {
+        assert!(matches(query, sent), "{query} is {sent}");
+    }
+    for (query, sent) in [("q: hello world", "q=hello"), ("q: \"1\"", "q=2&q=1"), ("q: { absent: true }", "%71=1"), ("q: a b", "q=a%252Bb")] {
+        assert!(!matches(query, sent), "{query} is not {sent}");
+    }
+}

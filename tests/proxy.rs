@@ -894,6 +894,40 @@ async fn a_write_to_a_host_another_session_targets_is_blocked_until_its_own_sess
 }
 
 #[tokio::test]
+async fn a_connection_open_before_its_host_is_a_target_is_closed_when_a_session_targets_it() {
+    let h = harness("version: 1\n", true).await;
+    let post = "POST /v1/pay HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}";
+    let create = |name: &str, doc: &str| serde_json::json!({"name": name, "document": format!("version: 1\n{doc}")}).to_string();
+    let hits = || h.upstream_hits.load(Ordering::SeqCst);
+    let rule = r#"{"match": {"host": "localhost", "path": "/x"}, "respond": {"status": 503}}"#;
+    // Each way a session can come to target a host, after one that names another host and must close nothing.
+    for (path, other, ours) in [
+        ("/v1/sessions", create("a", "targets: [other.test]"), create("b", "targets: [localhost]")),
+        ("/v1/sessions/bare/rules", rule.replace("localhost", "other.test"), rule.into()),
+        ("/v1/sessions/bare/scenarios", format!("version: 1\nrules: [{}]", rule.replace("localhost", "other.test")), format!("version: 1\nrules: [{rule}]")),
+    ] {
+        h.control.ok("POST", "/v1/sessions", Some(&create("bare", ""))).await.unwrap();
+        let mut open = tls_via(h.proxy, h.upstream_port, &h.upstream_ca).await.expect("tunnelled: the upstream's own certificate");
+        let mut buf = [0; 4096];
+        h.control.ok("POST", path, Some(&other)).await.unwrap();
+        for _ in 0..2 {
+            let before = hits();
+            open.write_all(post.as_bytes()).await.unwrap();
+            assert!(open.read(&mut buf).await.unwrap() > 0 && hits() == before + 1, "{path}: still open, unread");
+        }
+        h.control.ok("POST", path, Some(&ours)).await.unwrap();
+        let before = hits();
+        let closed = async { open.write_all(post.as_bytes()).await.is_err() || matches!(open.read(&mut buf).await, Ok(0) | Err(_)) };
+        assert!(tokio::time::timeout(Duration::from_secs(5), closed).await.expect("closed, not left hanging"), "{path}");
+        assert_eq!(hits(), before, "{path}: its last write went nowhere");
+        assert!(tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.is_ok(), "{path}: the next connection is decrypted");
+        for name in ["a", "b", "bare"] {
+            let _ = h.control.call("DELETE", &format!("/v1/sessions/{name}"), None).await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_seed_past_the_exact_json_integers_is_refused() {
     let h = harness("version: 1\n", false).await;
     let create = |name: &str, seed: u64| serde_json::json!({"name": name, "seed": seed}).to_string();

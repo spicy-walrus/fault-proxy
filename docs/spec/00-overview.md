@@ -87,10 +87,12 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 1. **Write block.** Non-safe methods (POST, PUT, PATCH, DELETE) to target hosts get `403 blocked-by-fault-proxy`
    unless a rule answers them locally or an `allow_writes` entry permits them. While any session targets a host, that
    holds in every session, each with its own `allow_writes`. An entry never matches a path with a `.` or `..` segment,
-   encoded or not, nor a request whose `Host` names another host. There is no switch to turn the block off, and a blocked write is in the flow log as `blocked`.
-   **It covers only what is decrypted.** A write still gets through unread on a connection opened before a session
-   targeted the host, on a new one after none does (its session ended, or, in a session without a `targets` list, the
-   last rule naming the host was disarmed), and when the app calls the host by its IP address.
+   encoded or not, nor a request whose `Host` names another host. There is no switch to turn the block off, and a
+   blocked write is in the flow log as `blocked`.
+   **It covers only what is decrypted.** A connection that was open before a session targeted its host is closed when
+   one does, so that the app's next one is decrypted. A write still gets through unread on a new connection once no
+   session targets the host (its session ended, or, in a session without a `targets` list, the last rule naming the
+   host was disarmed), and when the app calls the host by its IP address.
 2. **No blind decryption.** Only `targets` are decrypted. Tunnels to other hosts go to public addresses only
    (never loopback, link-local or private ranges), and resolved addresses are re-checked
    to stop DNS rebinding.

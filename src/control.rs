@@ -359,6 +359,7 @@ async fn route(req: Request, c: &Control) -> Response {
             if let Err(e) = g.create(&req.name, client, &doc, req.seed, now) {
                 return problem(StatusCode::CONFLICT, e);
             }
+            shared.retarget();
             if let Some(s) = g.get_mut(&req.name) {
                 s.engine.recording = recording;
                 if req.capture_bodies == Some(true) {
@@ -446,6 +447,7 @@ async fn route(req: Request, c: &Control) -> Response {
             let mut g = sessions!();
             match session!(g, name).engine.arm(rule, first, now) {
                 Ok(id) => {
+                    shared.retarget();
                     let arm = session!(g, name).engine.arm_of(&id);
                     reply(StatusCode::CREATED, json!({"id": id, "arm": arm}))
                 }
@@ -483,6 +485,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 let warnings = s.engine.arm_warnings(&doc, s.capture.is_some());
                 match s.engine.arm_all(doc.rules, doc.expect, now) {
                     Ok(ids) => {
+                        shared.retarget();
                         // A scenario's `redact` keys apply to what this session captures from now on.
                         if let Some(c) = &mut s.capture {
                             crate::capture::add_keys(&mut c.redact, doc.redact);

@@ -473,10 +473,16 @@ where
         shared.record(session, flow("upstream-error"), started);
         return Ok(());
     };
-    upstream.write_all(&head).await?;
-    shared.record(session, flow("tunnelled"), started);
-    let _ = tokio::io::copy_bidirectional(&mut phone, &mut upstream).await;
-    Ok(())
+    tokio::select! {
+        biased;
+        () = shared.until_targeted(&label) => Ok(()),
+        sent = async {
+            upstream.write_all(&head).await?;
+            shared.record(session, flow("tunnelled"), started);
+            let _ = tokio::io::copy_bidirectional(&mut phone, &mut upstream).await;
+            Ok(())
+        } => sent,
+    }
 }
 
 /// The most read before deciding how to route a connection, and for how long.
@@ -568,6 +574,29 @@ mod tests {
 
     /// A real TLS client whose bytes reach the router in 20-byte pieces, 10 ms apart, as a phone's split packets
     /// would: the handshake completes only if the router read the whole hello, found the name and decrypted.
+    #[tokio::test]
+    async fn an_unread_connection_is_closed_when_a_session_targets_its_host() {
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = backend.local_addr().unwrap().port();
+        let parse = |doc: &str| crate::rules::parse(doc).unwrap();
+        let ca = Arc::new(crate::ca::Ca::from_pem(&crate::ca::generate_pem("wg tunnel test CA").unwrap()).unwrap());
+        let scope = rama::graceful::Scope::new();
+        let config = proxy::ProxyConfig { allow_private_tunnels: true, ..Default::default() };
+        let shared = Arc::new(Shared::new(crate::sessions::Sessions::new(&parse("version: 1\n"), 1, Instant::now()).unwrap(), ca, config, scope.clone_weak()));
+        let (mut client, phone_io) = tokio::io::duplex(64 * 1024);
+        let phone = Client { source: "10.66.0.2".parse().unwrap(), wireguard_peer: Some("pixel".into()), port: None };
+        let routed = tokio::spawn(route_stream(phone_io, "127.0.0.1:443".parse().unwrap(), shared.clone(), phone, Instant::now()));
+        client.write_all(format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let (mut upstream, _) = backend.accept().await.unwrap();
+        let mut got = [0; 3];
+        upstream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"GET", "passed on unread");
+        shared.sessions.lock().unwrap().create("lane", Default::default(), &parse("version: 1\ntargets: [127.0.0.1]\n"), None, Instant::now()).unwrap();
+        shared.retarget();
+        tokio::time::timeout(Duration::from_secs(5), routed).await.expect("closed").unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn a_target_whose_hello_arrives_in_pieces_is_still_decrypted() {
         use tokio_rustls::rustls::{self, pki_types::ServerName};

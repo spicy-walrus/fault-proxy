@@ -93,11 +93,13 @@ pub struct Shared {
     /// Each open proxy connection holds a clone from its first byte to its last, even after its session has ended.
     open: Arc<()>,
     upstream: Mutex<Option<Upstream>>,
+    /// Told whenever a session may have a new target, for the tunnels that are open (`until_targeted`).
+    retargeted: tokio::sync::watch::Sender<()>,
 }
 
 impl Shared {
     pub fn new(sessions: Sessions, ca: Arc<Ca>, config: ProxyConfig, scope: WeakScope) -> Self {
-        Self { sessions: Mutex::new(sessions), ca, config, scope, open: Arc::default(), upstream: Mutex::default() }
+        Self { sessions: Mutex::new(sessions), ca, config, scope, open: Arc::default(), upstream: Mutex::default(), retargeted: Default::default() }
     }
 
     /// Record a flow in the session instance it arrived under (None if that instance has gone).
@@ -131,6 +133,19 @@ impl Shared {
     /// Proxy connections open now, in any session or one that has ended.
     pub fn open_connections(&self) -> usize {
         Arc::strong_count(&self.open) - 1
+    }
+
+    /// Call after anything that can give a session a new target: a session created, or rules armed.
+    pub fn retarget(&self) {
+        self.retargeted.send_replace(());
+    }
+
+    /// Waits until a session targets `host`. A tunnel to it must end then: what it carries is unread, so neither the
+    /// write block nor a rule applies to it. The app's next connection is decrypted.
+    pub async fn until_targeted(&self, host: &str) {
+        let mut changed = self.retargeted.subscribe(); // before looking, so that a change in between is not missed
+        while !self.any_targets(host) && changed.changed().await.is_ok() {}
+        eprintln!("closed a connection to {host} that was open before a session targeted it");
     }
 
     /// Decrypt this host? Yes if any session targets it.
@@ -239,10 +254,16 @@ async fn tunnel(mut sock: TcpStream, leftover: Vec<u8>, host: &str, port: u16, s
         shared.record(session, flow("upstream-error"), started);
         return Ok(());
     };
-    upstream.write_all(&leftover).await?;
-    shared.record(session, flow("tunnelled"), started);
-    let _ = tokio::io::copy_bidirectional(&mut sock, &mut upstream).await;
-    Ok(())
+    tokio::select! {
+        biased;
+        () = shared.until_targeted(host) => Ok(()),
+        sent = async {
+            upstream.write_all(&leftover).await?;
+            shared.record(session, flow("tunnelled"), started);
+            let _ = tokio::io::copy_bidirectional(&mut sock, &mut upstream).await;
+            Ok(())
+        } => sent,
+    }
 }
 
 pub async fn intercept<S>(io: PrefixedIo<S>, host: String, port: u16, shared: Arc<Shared>, client: Client) -> Result<()>

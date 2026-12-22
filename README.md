@@ -60,7 +60,7 @@ The first request failed, the retry worked, and the write was blocked. Newest fi
     1  served               GET     503       0 ms  api.example.test/status
 ```
 
-`fault-proxy session end demo` cleans up. For your own app, put your API's host in `targets`, then send the app through the session:
+`fault-proxy session end demo` cleans up. For your own app, put your API's host in `targets`, let the device trust the certificate, and send the app through the session:
 [an Android emulator or phone](docs/testable-apps.md#android), [an iPhone or the iOS Simulator](docs/testable-apps.md#ios),
 [any phone on Wi-Fi](docs/testable-apps.md#wireguard-a-phone-on-wi-fi) or [a browser test](adapters/npm/).
 

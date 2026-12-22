@@ -130,6 +130,12 @@ enum Command {
         /// Only flows after this flow id.
         #[arg(long)]
         since: Option<u64>,
+        /// Print a line for each request as it happens, after those still kept, until the session ends or Ctrl+C.
+        #[arg(long, conflicts_with = "limit")]
+        follow: bool,
+        /// With `--follow`: each line is a flow as JSON, or `{"event": "gap" | "reset" | "end"}`.
+        #[arg(long, requires = "follow")]
+        json: bool,
     },
     /// One flow by id; `--curl` prints a cURL command for its method and path (no query, headers or body are kept).
     Flow {
@@ -792,7 +798,7 @@ async fn main() -> Result<()> {
                     (None, true) => print(&c.ok("DELETE", &format!("{session}/rules"), None).await?),
                     _ => anyhow::bail!("give a rule id or --all"),
                 },
-                Command::Flows { limit, host, outcome, path, method, status, rule, since } => {
+                Command::Flows { limit, host, outcome, path, method, status, rule, since, follow, json } => {
                     let q = fault_proxy::client::query(&[
                         ("limit", Some(limit.to_string())),
                         ("host", host),
@@ -803,6 +809,19 @@ async fn main() -> Result<()> {
                         ("rule", rule),
                         ("since", since.map(|s| s.to_string())),
                     ]);
+                    if follow {
+                        let filter = fault_proxy::flows::FlowFilter::from_query(&q).map_err(anyhow::Error::msg)?;
+                        if !client::supports(&c, "flow_stream").await? {
+                            anyhow::bail!("this daemon is too old for --follow: restart it with this version");
+                        }
+                        // In a task of its own: writing to a reader that has stalled blocks this one.
+                        tokio::spawn(async {
+                            if tokio::signal::ctrl_c().await.is_ok() {
+                                std::process::exit(0);
+                            }
+                        });
+                        return fault_proxy::follow::print(&c, &cli.session, filter, json, std::io::stdout(), std::io::stderr()).await;
+                    }
                     print(&c.ok("GET", &format!("{session}/flows?{q}"), None).await?)
                 }
                 Command::Flow { id, curl } => {

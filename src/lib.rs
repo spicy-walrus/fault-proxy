@@ -14,6 +14,7 @@ pub mod devices;
 pub mod doctor;
 pub mod engine;
 pub mod flows;
+pub mod follow;
 pub mod har;
 pub mod log;
 pub mod mcp;

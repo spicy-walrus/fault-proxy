@@ -369,3 +369,18 @@ fn a_flows_answer_is_changed_from_the_command_line() {
     assert_eq!(change(&["--print"]), serde_json::json!({"id": "from-flow-1"}), "the rule alone, to keep");
     assert_eq!(*seen.lock().expect("log"), ["POST /v1/sessions/default/flows/1/change"; 2]);
 }
+
+#[test]
+fn following_an_older_daemon_is_refused_and_a_page_size_makes_no_sense() {
+    let (addr, seen) = stub_daemon(|_, _| r#"{"version":"0.3.0","features":["har_share"]}"#.into());
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy")).arg("flows").args(args).env("FAULT_PROXY_CONTROL", &addr).env("FAULT_PROXY_SECRET", "x").output().expect("run fault-proxy");
+        assert!(!out.status.success() && out.stdout.is_empty());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    assert!(run(&["--follow"]).contains("too old for --follow"));
+    assert!(run(&["--follow", "--path", "bills"]).contains("path"), "a bad filter is refused before the daemon is asked");
+    assert!(run(&["--follow", "--limit", "5"]).contains("cannot be used with"));
+    assert!(run(&["--json"]).contains("--follow"));
+    assert_eq!(*seen.lock().expect("log"), ["GET /v1/health"]);
+}

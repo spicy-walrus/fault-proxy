@@ -12,12 +12,13 @@ The CLI and the MCP server are clients of this API. They cover most of it, with 
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/health` | `version`, `proxy` (its address), `ca_sha256`, `sessions` (names), `orphaned_flows` (requests and stream completions whose session had ended; recorded nowhere), `features` (e.g. `har_share`: clients check it before ending a session with a share-safe HAR), `started_by` (the `serve --started-by` label, `cli` without one), `open_connections` (proxy connections open now), `active_sessions` (names of the sessions used lately) |
+| GET | `/v1/health` | `version`, `proxy` (its address), `ca_sha256`, `sessions` (names), `orphaned_flows` (requests and stream completions whose session had ended; recorded nowhere), `features` (what this daemon can do, for clients that must check first: `har_share`, before ending a session with a share-safe HAR; `flow_stream`, the [flow stream](#following-flows)), `started_by` (the `serve --started-by` label, `cli` without one), `open_connections` (proxy connections open now), `active_sessions` (names of the sessions used lately) |
 
 `active_sessions` lists the sessions used within their ttl (30 minutes for `default`; with ttl 0, until ended). Use is
 creating the session, any API call on it that isn't a GET, or a recorded request, timed from when the request began.
 `open_connections` counts every proxy connection, over WireGuard too, including one whose session has ended: it is still
-served. Reading changes neither, so polling `/v1/health` never makes the daemon look busy or keeps a session alive.
+served. Reading changes neither, so polling `/v1/health` never makes the daemon look busy or keeps a session alive. An open
+[flow stream](#following-flows) changes neither too, but its session doesn't expire, so it stays in `sessions`.
 
 **Before stopping a daemon,** a program should be sure it started that process itself (`started_by` is a label, not proof),
 and ask its user if `open_connections` isn't 0, `active_sessions` isn't empty, or `sessions` has any name but `default`.
@@ -54,12 +55,40 @@ forwards the request unchanged.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/sessions/{id}/flows` | Newest first. `limit` (default 100, max 1000), `host`, `outcome`, `path` (rules path syntax), `method`, `status`, `rule`, `since` (flow id, exclusive). With `since`, the page is the oldest `limit` matches after it, so polling with the newest id seen skips nothing among the flows still kept (the newest 10,000 per session). Values are percent-decoded, `+` as a space (send a literal plus as `%2B`); a bad value is a 400. A paced flow changes outcome in place (`throttled-pending` to `throttled` or `throttled-incomplete`): a `since` cursor passes it while pending, so re-read pending ids by id |
+| GET | `/v1/sessions/{id}/flows` | Newest first. `limit` (default 100, max 1000), `host`, `outcome`, `path` (rules path syntax), `method`, `status`, `rule`, `since` (flow id, exclusive). With `since`, the page is the oldest `limit` matches after it, so polling with the newest id seen skips nothing among the flows still kept (the newest 10,000 per session). Values are percent-decoded, `+` as a space (send a literal plus as `%2B`); a bad value is a 400. A paced flow changes outcome in place (`throttled-pending` to `throttled` or `throttled-incomplete`): a `since` cursor passes it while pending, so re-read pending ids by id, or follow the stream below |
+| GET | `/v1/sessions/{id}/flows/stream` | The same flows as they happen, finishes of paced ones included, as server-sent events: see [Following flows](#following-flows) |
 | GET | `/v1/sessions/{id}/flows/{flow}` | One flow, plus `curl`: a cURL command for its method and URL (null for a connection-only flow) |
 | GET | `/v1/sessions/{id}/flows/{flow}/body` | The captured, redacted JSON body of a forwarded flow (sessions created with `capture_bodies: true`, optional `redact` key list). The body streams to the client unchanged while a copy is kept: JSON up to 256 KB, the last 50 per session |
 | — | `http://fault-proxy.test/` through the proxy | The CA certificate as a download, for a device whose proxy is set to fault-proxy (`.test` never resolves elsewhere). Over WireGuard, `http://<gateway>/` or `/ca.crt` (GET or HEAD; anything else there is a 404) |
 | GET | `/v1/sessions/{id}/har` | HAR 1.2 export: method, URL (path only, never the query), status, timing (a throttled flow's time runs to the end of its paced body), `_outcome` and `_rule` per request (connection-only flows left out); response content only for captured bodies (already redacted); no header values or request bodies. `?share=1`: id-like path segments (all digits, a UUID, or 16+ letters-and-digits with a digit) become `{id}` and no bodies are included |
 | GET | `/v1/sessions/{id}/summary` | Counts per rule and outcome, expectation results |
+
+### Following flows
+
+`GET /v1/sessions/{id}/flows/stream` stays open and sends every change in the session: first what is still kept, then
+each flow as it is recorded and again when a paced one finishes. Each event's `data` is JSON.
+
+| Event | `data` | Meaning |
+|---|---|---|
+| `flows` | `{flows: [...]}` | New and changed flows, oldest change first, at most 1,000. One with an `id` you already hold replaces it. The only event with an SSE `id` |
+| `reset` | `{}` | The rows you hold are not this session's any more: drop them. Sent when the session is reset, or when the cursor you resumed with is older than this session's last reset (a new session of the same name, a restarted daemon). A cursor from another session that is still live can't be told apart: keep a cursor with its session. The stream goes on |
+| `gap` | `{}` | Changes you had not seen were dropped to make room (the newest 10,000 flows are kept). What follows is what is left |
+| `end` | `{}` | The session ended, and you have its last flows. The response ends (over HTTP/1.1 the connection may stay open) |
+
+- **Resuming:** the SSE `id` is a change number, not a flow id. Send the last one back as `Last-Event-ID` (or `?since=`,
+  which the header overrides) and the stream continues after it, with nothing missed or repeated. Without one, or with
+  `since=0`, it starts from the oldest flow kept. `reset` and `gap` are always followed by a `flows` event carrying the
+  new `id`, even if it has no rows. After `end`, don't reconnect: a session of that name made later is a different one.
+- **`batch_ms`** (default 16, at most 1000): how long to gather changes before sending them as one event. A backlog
+  is sent at once, in events of 1,000 flows.
+- A slow client is never queued for: it gets larger events, or a `gap` once it falls 10,000 flows behind. Read events as
+  they arrive and do the slow work on all of them at once, not once per event.
+- An open stream counts as activity, so a watched session doesn't expire; its idle time starts when the stream closes. A
+  viewer should stream only the session on screen, or a crashed test's session and port stay for as long as it is open. A
+  comment line every 15 seconds keeps a quiet connection open.
+- A daemon that has the stream lists `flow_stream` in `/v1/health`'s `features`. Check that first: an older one answers
+  404, as a missing session does.
+- A browser's `EventSource` can't send the `Authorization` header; use `fetch` and read the body.
 
 ## Waiting and asserting
 
@@ -118,7 +147,7 @@ expect(ended.expectations.every((e) => e.passed)).toBe(true);
 Device routing, fixtures and restore exist in the CLI (`device`, `fixture`, `restore`), not as routes yet.
 
 - `GET /v1/state`: Targets, sessions, armed rules, counters
-- `GET /v1/sessions/{id}/events`: Server-Sent Events: `flow`, `rule-exhausted`, `expectation`, `device`
+- More events on the [flow stream](#following-flows): `rule-exhausted`, `expectation`, `device`
 - `POST /v1/sessions/{id}/record`: Start capturing bodies for matching flows to a local folder
 - `DELETE /v1/sessions/{id}/record`: Stop; returns the files written
 - `POST /v1/fixtures/from-flow`: Turn a captured flow into a `respond` rule + fixture file, with redaction applied

@@ -12,12 +12,13 @@ import { FaultProxy, FaultProxyError, faultProxyFixtures, Session } from "../src
 
 import { Ajv2020 } from "ajv/dist/2020.js";
 import replies from "./replies.json" with { type: "json" };
-import type { FlowsReply, HealthReply, Problem } from "../src/index.ts";
+import type { FlowEvent, FlowsReply, HealthReply, Problem } from "../src/index.ts";
 
 const ajv = new Ajv2020({ validateFormats: false });
 const isPage = ajv.compile<FlowsReply>(replies.FlowsReply);
 const isProblem = ajv.compile<Problem>(replies.Problem);
 const isHealth = ajv.compile<HealthReply>(replies.HealthReply);
+const isFlowEvent = ajv.compile<FlowEvent>(replies.FlowEvent);
 
 const BIN = process.env.FAULT_PROXY_BIN ?? resolve(import.meta.dirname, "../../../target/debug/fault-proxy");
 const HOME = mkdtempSync(join(tmpdir(), "fp-npm-"));
@@ -199,6 +200,31 @@ test("a seed JSON cannot carry exactly is refused before it is sent", async () =
   const fp = await FaultProxy.connect();
   for (const seed of [NaN, -1, 1.5, 2 ** 53]) await assert.rejects(fp.createSession("bad-seed", { seed }), RangeError);
   await (await fp.createSession("largest-seed", { seed: Number.MAX_SAFE_INTEGER })).end();
+});
+
+test("every flow stream event matches the contract", async () => {
+  const fp = await FaultProxy.connect();
+  const s = await fp.createSession("streamed", { port: 0, document: "version: 1\ntargets: [api.example.test]\nrules:\n  - match: { path: /down }\n    respond: { status: 503 }\n" });
+  const reply = await fetch(`http://${process.env.FAULT_PROXY_CONTROL}/v1/sessions/${s.name}/flows/stream`, {
+    // A cursor from no log, so the stream opens with a reset.
+    headers: { authorization: `Bearer ${readFileSync(join(HOME, "control-secret"), "utf8").trim()}`, "last-event-id": "1" },
+  });
+  assert.equal(reply.headers.get("content-type"), "text/event-stream");
+  await getVia(s.port!, "api.example.test", "/down");
+  await s.end();
+  const events = (await reply.text()).split("\n\n").filter(Boolean).map((text) => {
+    const field = (name: string) => text.split("\n").find((line) => line.startsWith(`${name}: `))?.slice(name.length + 2);
+    return { event: field("event"), data: JSON.parse(field("data")!) } as unknown;
+  });
+  const kinds: string[] = [];
+  let rows = 0;
+  for (const e of events) {
+    assert.ok(isFlowEvent(e), `${JSON.stringify(e)}: ${ajv.errorsText(isFlowEvent.errors)}`);
+    kinds.push(e.event);
+    if (e.event === "flows") rows += e.data.flows.length;
+  }
+  assert.deepEqual([kinds[0], kinds.at(-1), rows], ["reset", "end", 1]);
+  assert.ok(!isFlowEvent({ event: "flows", data: {} }));
 });
 
 test("errors carry the daemon's status and reason", async () => {

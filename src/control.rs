@@ -89,7 +89,7 @@ pub struct HealthReply {
     sessions: Vec<String>,
     /// Requests and stream completions whose session had ended: recorded nowhere, only counted.
     orphaned_flows: u64,
-    /// What a client may need to check before a step it can't undo (ending a session).
+    /// What this daemon can do, for a client that must check first: an older one lacks some of it.
     features: Vec<String>,
     /// The label `serve --started-by` was given; `cli` without one.
     started_by: String,
@@ -103,6 +103,30 @@ pub struct HealthReply {
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct FlowsReply {
     flows: Vec<crate::flows::Flow>,
+}
+
+/// One event of `flows/stream`: `event` is the SSE event name and `data` its JSON.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+#[serde(tag = "event", content = "data", rename_all = "snake_case")]
+pub enum FlowEvent {
+    /// New and changed flows, oldest change first. A flow already seen (same `id`) replaces the earlier one.
+    Flows(FlowsReply),
+    /// The rows held so far are not this session's any more (it was reset, or replaced by another of the same name):
+    /// drop them. The stream continues from here.
+    Reset {},
+    /// Changes were dropped from the log before they could be sent. What follows is what is still kept.
+    Gap {},
+    /// The session ended. Nothing follows.
+    End {},
+}
+
+impl FlowEvent {
+    /// The event as sent. A reconnecting client sends the last `id` it saw as `Last-Event-ID`.
+    fn text(&self, id: Option<u64>) -> String {
+        let v = json!(self);
+        let id = id.map(|id| format!("id: {id}\n")).unwrap_or_default();
+        format!("event: {}\n{id}data: {}\n\n", v["event"].as_str().unwrap_or_default(), v["data"])
+    }
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
@@ -154,6 +178,7 @@ async fn route(req: Request, c: &Control) -> Response {
     let method = req.method().clone();
     let path = req.uri().path_or_root().into_owned();
     let query = req.uri().request_target().split_once('?').map(|(_, q)| q.to_string()).unwrap_or_default();
+    let last_event_id = req.headers().get("last-event-id").map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).filter(|v| !v.is_empty());
     let body = match req.into_body().collect().await {
         Ok(b) => b.to_bytes(),
         Err(e) => return problem(StatusCode::BAD_REQUEST, format!("read body: {e}")),
@@ -214,7 +239,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 ca_sha256: fingerprint(shared.ca.cert_der()),
                 sessions,
                 orphaned_flows,
-                features: vec!["har_share".into()],
+                features: vec!["har_share".into(), "flow_stream".into()],
                 started_by: shared.config.started_by.clone(),
                 open_connections,
                 active_sessions,
@@ -409,6 +434,26 @@ async fn route(req: Request, c: &Control) -> Response {
                 Err(e) => problem(StatusCode::BAD_REQUEST, e),
             }
         }
+        (&Method::GET, ["v1", "sessions", name, "flows", "stream"]) => {
+            let num = |what: &str, v: Option<String>| v.map(|v| v.parse::<u64>().map_err(|_| format!("{what} must be a whole number, got {v}"))).transpose();
+            // A reconnecting client repeats its first URL, so the header is the newer of the two cursors.
+            let cursor = num("Last-Event-ID", last_event_id).and_then(|header| Ok(header.or(num("since", query_param(&query, "since"))?).filter(|c| *c > 0)));
+            let (cursor, batch_ms) = match (cursor, num("batch_ms", query_param(&query, "batch_ms"))) {
+                (Err(e), _) | (_, Err(e)) => return problem(StatusCode::BAD_REQUEST, e),
+                (Ok(_), Ok(Some(b))) if b > 1000 => return problem(StatusCode::BAD_REQUEST, format!("batch_ms must be at most 1000, got {b}")),
+                (Ok(c), Ok(b)) => (c, b.unwrap_or(16)),
+            };
+            // Bound to this session instance, like the waits: one of the same name made later is never streamed here.
+            let (instance, changed) = {
+                let mut g = sessions!();
+                let s = session!(g, name);
+                (s.instance, s.flows.subscribe())
+            };
+            let mut resp = Response::new(flow_events(shared.clone(), instance, cursor, Duration::from_millis(batch_ms), changed));
+            resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+            resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp
+        }
         (&Method::GET, ["v1", "sessions", name, "flows", id]) => {
             let mut g = sessions!();
             let s = session!(g, name);
@@ -545,6 +590,80 @@ async fn route(req: Request, c: &Control) -> Response {
     }
 }
 
+/// The body of `flows/stream`. Nothing is queued per client: each read takes what changed since the client's cursor from
+/// the log itself, so a slow client gets larger events, not a backlog. Dropping the body (a client that left) ends it.
+fn flow_events(shared: Arc<Shared>, instance: u64, cursor: Option<u64>, batch: Duration, changed: FlowsChanged) -> Body {
+    const PAGE: usize = 1000;
+    const KEEP_ALIVE: Duration = Duration::from_secs(15);
+    struct Reader {
+        shared: Arc<Shared>,
+        instance: u64,
+        cursor: Option<u64>,
+        /// The log's losses when this client was last told of one: a `gap` is said once, not on every page after it.
+        told: u64,
+        changed: FlowsChanged,
+        /// All read so far: the next read waits for a change, then gathers for `batch`.
+        idle: bool,
+        ended: bool,
+    }
+    impl Drop for Reader {
+        /// The session was in use until now, however long ago its last request was.
+        fn drop(&mut self) {
+            if let Ok(mut g) = self.shared.sessions.lock()
+                && let Some(s) = g.by_instance_mut(self.instance)
+            {
+                s.last_active = Instant::now();
+            }
+        }
+    }
+    let reader = Reader { shared, instance, cursor, told: 0, changed, idle: false, ended: false };
+    Body::from_stream(futures_util::stream::unfold(reader, move |mut r| {
+        async move {
+            while !r.ended {
+                if r.idle {
+                    match tokio::time::timeout(KEEP_ALIVE, r.changed.changed()).await {
+                        Ok(_) => tokio::time::sleep(batch).await,
+                        Err(_) => return Some((Ok::<_, Infallible>(": keep-alive\n\n".into()), r)),
+                    }
+                }
+                r.changed.borrow_and_update();
+                let live = r.shared.sessions.lock().ok().and_then(|mut g| g.by_instance_mut(r.instance).map(|s| s.flows.changes(r.cursor, PAGE)));
+                let over = live.is_none();
+                // Ended: the rows it left behind, then `end`.
+                let read = live.or_else(|| r.changed.borrow().as_ref().map(|kept| kept.changes(r.cursor, PAGE)));
+                // A full page has more behind it, and an ended session only its last rows: neither waits.
+                r.idle = !over && read.as_ref().is_some_and(|read| read.flows.len() < PAGE);
+                let mut out = String::new();
+                if let Some(read) = read {
+                    if read.reset {
+                        out += &FlowEvent::Reset {}.text(None);
+                    }
+                    if let Some(lost) = read.lost.filter(|lost| *lost > r.told) {
+                        r.told = lost;
+                        out += &FlowEvent::Gap {}.text(None);
+                    }
+                    if !read.flows.is_empty() || !out.is_empty() {
+                        // Always the last event of the read, and the only one with an id: a client cut off before it
+                        // resumes from its old cursor and is told of the reset or the gap again.
+                        out += &FlowEvent::Flows(FlowsReply { flows: read.flows }).text(Some(read.cursor));
+                    }
+                    r.cursor = Some(read.cursor);
+                }
+                if over && out.is_empty() {
+                    r.ended = true;
+                    out = FlowEvent::End {}.text(None);
+                }
+                if !out.is_empty() {
+                    return Some((Ok(out), r));
+                }
+            }
+            None
+        }
+    }))
+}
+
+type FlowsChanged = tokio::sync::watch::Receiver<Option<Arc<crate::flows::Kept>>>;
+
 #[derive(Deserialize)]
 struct CreateSession {
     name: String,
@@ -574,6 +693,7 @@ fn check_query(method: &Method, segments: &[&str], query: &str) -> Result<(), St
         (&Method::DELETE, ["v1", "sessions", _]) => &["har", "share"],
         (&Method::GET, ["v1", "sessions", _, "har"]) => &["share"],
         (&Method::GET, ["v1", "sessions", _, "flows"]) => &FILTERS,
+        (&Method::GET, ["v1", "sessions", _, "flows", "stream"]) => &["since", "batch_ms"],
         (&Method::POST, ["v1", "sessions", _, "flows", "wait"]) => &["host", "outcome", "path", "method", "status", "rule", "since", "after", "count", "timeout_ms"],
         (&Method::POST, ["v1", "sessions", _, "wait"]) => &["since"],
         (&Method::POST, ["v1", "sessions", _, "rules"]) => &["position"],

@@ -111,6 +111,7 @@ impl Sessions {
         if let Some(l) = &s.listener {
             l.abort();
         }
+        s.flows.close();
         Ok(s)
     }
 
@@ -204,8 +205,12 @@ impl Sessions {
         }
     }
 
-    /// End sessions idle past their ttl (a crashed runner's sessions and ports don't linger). Returns their names.
+    /// End sessions idle past their ttl (a crashed runner's sessions and ports don't linger). Returns their names. A
+    /// session someone is streaming is in use: its idle time starts when the last stream closes.
     pub fn expire(&mut self, now: Instant) -> Vec<String> {
+        for s in self.map.values_mut().filter(|s| s.flows.streams() > 0) {
+            s.last_active = now.max(s.last_active);
+        }
         let idle: Vec<String> = self
             .map
             .values()
@@ -311,6 +316,19 @@ mod tests {
         assert_eq!(s.active(t0 + DEFAULT_TTL), vec!["default", "forever"]);
         let later = t0 + DEFAULT_TTL + Duration::from_secs(1);
         assert_eq!(s.active(later), vec!["forever"]);
+    }
+
+    #[test]
+    fn an_open_stream_keeps_a_session_and_its_idle_time_starts_when_the_stream_closes() {
+        let t0 = Instant::now();
+        let mut s = Sessions::new(&Document { version: 1, ..Default::default() }, 1, t0).unwrap();
+        s.create("watched", ClientMatch::default(), &Document { version: 1, ..Default::default() }, None, t0).unwrap();
+        let stream = s.get("watched").unwrap().flows.subscribe();
+        let later = t0 + DEFAULT_TTL * 3;
+        assert!(s.expire(later).is_empty(), "watched");
+        drop(stream);
+        assert!(s.expire(later + DEFAULT_TTL).is_empty(), "idle since the stream closed, not since the last request");
+        assert_eq!(s.expire(later + DEFAULT_TTL * 2), vec!["watched".to_string()]);
     }
 
     #[test]

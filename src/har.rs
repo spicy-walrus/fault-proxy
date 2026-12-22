@@ -122,6 +122,7 @@ mod tests {
             duration_ms: 42,
             started: None,
             receive_ms: None,
+            change: 0,
         }
     }
 

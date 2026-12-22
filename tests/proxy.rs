@@ -80,7 +80,8 @@ async fn upstream(scope: &rama::graceful::Scope, connections: Arc<AtomicUsize>, 
                 let tls = TlsServerConfig::new();
                 let tls = if h2 { tls.with_alpn_http_auto() } else { tls };
                 let tls = tls.with_modify_rustls_config(move |mut c| {
-                    c.cert_resolver = ca.clone();
+                    // As a real server: a certificate also for a client that names no server.
+                    c.cert_resolver = Arc::new(fault_proxy::devices::Hello { ca: ca.clone(), host: "localhost".into(), came: Arc::default() });
                     Ok(c)
                 });
                 let lost = Arc::new(tokio::sync::Notify::new());
@@ -319,6 +320,11 @@ async fn tls_via(proxy: SocketAddr, port: u16, root: &[u8]) -> Result<tokio_rust
 }
 
 async fn tls_on(sock: TcpStream, root: &[u8]) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
+    tls_to(sock, root, "localhost").await
+}
+
+/// With an IP address as its `name`, a client names no server in its hello.
+async fn tls_to(sock: TcpStream, root: &[u8], name: &'static str) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(root.to_vec().into()).unwrap();
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
@@ -327,7 +333,7 @@ async fn tls_on(sock: TcpStream, root: &[u8]) -> Result<tokio_rustls::client::Tl
         .with_root_certificates(roots)
         .with_no_client_auth();
     tokio_rustls::TlsConnector::from(Arc::new(config))
-        .connect(ServerName::try_from("localhost").unwrap(), sock)
+        .connect(ServerName::try_from(name).unwrap(), sock)
         .await
         .map_err(|e| format!("handshake: {e}"))
 }
@@ -5486,5 +5492,31 @@ async fn a_truncate_does_not_claim_a_break_that_was_the_apis() {
     let cut = https(&h, &h.proxy_ca, &get("/broken")).await.unwrap_or_else(|partly| partly);
     assert!(cut.contains("content-length: 6\r\n") && cut.ends_with("\r\n\r\nfirst"), "{cut}");
     assert_eq!(newest(&h).await["outcome"], "failed:truncate");
+}
+
+#[tokio::test]
+async fn a_target_may_be_an_ip_address() {
+    let h = harness("version: 1\ntargets: [127.0.0.1, '::1']\n", false).await;
+    let ask = async |host: &str, name: &'static str, port: u16| {
+        let mut sock = TcpStream::connect(h.proxy).await.unwrap();
+        sock.write_all(format!("CONNECT {host}:{port} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+        sock.read_exact(&mut [0; 39]).await.unwrap();
+        let mut tls = tls_to(sock, &h.proxy_ca, name).await?;
+        tls.write_all(format!("GET /by-address HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut got = String::new();
+        tls.read_to_string(&mut got).await.map(|_| got).map_err(|e| e.to_string())
+    };
+    let got = ask("127.0.0.1", "127.0.0.1", h.upstream_port).await.unwrap();
+    assert!(got.starts_with("HTTP/1.1 200") && got.contains("/by-address"), "{got}");
+    // The test's API, also by an IPv6 address, where this machine has one.
+    let Ok(six) = TcpListener::bind("[::1]:0").await else { return };
+    let (port, api) = (six.local_addr().unwrap().port(), h.upstream_port);
+    tokio::spawn(async move {
+        let (mut from, _) = six.accept().await.unwrap();
+        let mut to = TcpStream::connect(("127.0.0.1", api)).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut from, &mut to).await;
+    });
+    let got = ask("[::1]", "::1", port).await.unwrap();
+    assert!(got.starts_with("HTTP/1.1 200") && got.contains("/by-address"), "{got}");
 }
 

@@ -346,10 +346,8 @@ impl Flow {
     /// keep; None for a connection-only flow.
     pub fn url(&self) -> Option<String> {
         let path = self.path.as_deref()?;
-        Some(match self.port {
-            Some(port) => format!("https://{}:{port}{path}", self.host),
-            None => format!("https://{}{path}", self.host),
-        })
+        let server = crate::rules::Destination { https: true, host: self.host.clone(), port: self.port.unwrap_or(443) };
+        Some(format!("{server}{path}"))
     }
 }
 
@@ -502,6 +500,7 @@ mod tests {
         assert_eq!(Flow { method: None, ..sample() }.curl(), None);
         assert_eq!(Flow { path: None, ..sample() }.curl(), None);
         assert_eq!(Flow { port: Some(8443), ..sample() }.url().unwrap(), "https://api.example.com:8443/v1/bills/42");
+        assert_eq!(Flow { host: "2001:db8::1".into(), ..sample() }.url().unwrap(), "https://[2001:db8::1]/v1/bills/42");
     }
 
     #[test]

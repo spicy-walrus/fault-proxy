@@ -486,7 +486,7 @@ where
     let abort = io.abort.clone();
     let visit = Arc::new(visit);
     let (hello, sent) = (Arc::new(AtomicBool::new(false)), Arc::new(OnceLock::new()));
-    let resolver = Arc::new(Hello { ca: shared.ca.clone(), came: hello.clone() });
+    let resolver = Arc::new(Hello { ca: shared.ca.clone(), host: host.clone(), came: hello.clone() });
     let tls = TlsServerConfig::new().with_alpn_http_auto().with_modify_rustls_config(move |mut config| {
         config.cert_resolver = resolver.clone();
         Ok(config)
@@ -669,7 +669,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         Decision::Rule { action: Action::Forward(Forward { to: Some(to), .. }), .. } => Some(destination(to).map_err(anyhow::Error::msg)?),
         _ => None,
     };
-    let real = format!("https://{host}{}", if port == 443 { String::new() } else { format!(":{port}") });
+    let real = Destination { https: true, host: host.clone(), port }.to_string();
     let flow = |status: Option<u16>, outcome: &str, rule: Option<&str>| NewFlow {
         arm,
         host: host.clone(),

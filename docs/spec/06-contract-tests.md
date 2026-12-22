@@ -10,7 +10,8 @@ src/, and adapters/npm/test. A case marked **planned** describes something not b
 
 ## Routing and TLS
 
-1. CONNECT to a target host is decrypted; the client sees a leaf certificate for that host signed by the CA.
+1. CONNECT to a target host is decrypted; the client sees a leaf certificate for that host signed by the CA. A target may be an
+   IPv4 or IPv6 address, for which a client names no server.
 2. CONNECT to a non-target host is tunnelled without decryption (the client sees the upstream certificate). After a crash
    inside fault-proxy that leaves it unable to say which hosts are targets, nothing is, and the Simulator's route stays.
 3. CONNECT to loopback, link-local or private addresses, or to this machine by its public one, is refused unless allowed; a hostname that resolves to

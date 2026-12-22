@@ -304,9 +304,9 @@ pub async fn list(shared: &Shared, main: SocketAddr, now: Instant) -> Result<Vec
     let simulator = shared.simulator.attached().await;
     let rows = shared.devices.rows();
 
-    // Everything that owns a port, with when it got it. Both clocks are read together: with a wait between them an attach would
-    // seem earlier than it was, and the device get connections from before it.
-    let (tick, clock) = (Instant::now(), SystemTime::now());
+    // Everything that owns a port, with when it got it. The wall clock is read first, right before the other: a pause between
+    // them dates an attach too late, which hides a connection, never too early, which would credit it with another's.
+    let (clock, tick) = (SystemTime::now(), Instant::now());
     let mut owners: Vec<(Device, Option<Instant>, Option<u64>)> = journal
         .iter()
         .map(|e| {

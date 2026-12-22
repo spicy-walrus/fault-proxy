@@ -20,7 +20,7 @@ One binary, `fault-proxy`. Every command that talks to a running daemon uses the
 | `fault-proxy har [--out run.har] [--share]` | The session's flows as HAR 1.2: method, URL, status, timing, outcome and rule; captured (redacted) bodies only; no header values. `--share`: id-like path segments as `{id}`, no bodies |
 | `fault-proxy fixture from-flow ID --out f.json` | A captured (redacted) response as a fixture file, and the `respond` rule that serves it. The rule's match holds the real host and path: put `{id}` in place of an id before arming it in a session you save |
 | `fault-proxy ca show \| export [--pem] FILE` | CA fingerprint; the certificate as DER (phones) or PEM (curl, Node, Python), never the key |
-| `fault-proxy device attach SERIAL [--session S] [--ca] / detach SERIAL / list` | Android routing over adb, journaled (emulators via `10.0.2.2`, USB phones via `adb reverse`) |
+| `fault-proxy device attach SERIAL [--session S] [--ca] / detach SERIAL / list` | Android routing over adb, journaled (emulators via `10.0.2.2`, USB phones via `adb reverse`). `list`: [the devices](02-control-api.md#devices) the daemon knows, as JSON; with no daemon, the attached ones |
 | `fault-proxy simulator attach [--replace]` / `detach` | The iOS Simulator: a PAC on this Mac's primary network service sends the `--session`'s targets to its port, everything else direct. Journaled; one session at a time. `--replace` switches off a proxy or PAC something else turned on, and puts it back afterwards ([guide](../testable-apps.md#the-simulators-route)) |
 | `fault-proxy restore` | Undo every journaled change: devices, and this Mac's PAC (through the daemon while it runs) |
 | `fault-proxy wg peer add NAME --endpoint IP / config NAME --endpoint IP / list / rm NAME` | WireGuard peers (the endpoint is checked before anything is written) |
@@ -33,12 +33,20 @@ unreachable rules, `doctor --device`.
 
 ## `doctor` checks
 
-Each check prints `ok`, `warn` or `fail`, with a one-line fix; `--json` for tools, exit 1 on any fail. It only reads.
+Each check prints `ok`, `warn` or `fail`, what is wrong, why, and a one-line fix; exit 1 on any fail. It changes no device and no
+setting, though `adb devices` starts adb's own server if none runs. It can take a while (5 s for each phone that doesn't answer).
+
+`--json` is for tools. Each check has `kind` (a fixed word), `name`, `status` and `detail` (the evidence), and where they apply: `device` (its
+`id` in `/v1/devices`), `problem` (a sentence), `fix` (text for a person, never to be run), `run` and `undo`. `run` is the fix as a
+program's arguments, given only when it undoes a change fault-proxy made: run it without a shell, and only when a person asks.
+`undo` says how to reverse the fix, when it can be.
 
 **Built (Dec 2026):** 1 (daemon), 2 (CA and secret modes, CA expiry), 3, 4 and 7 together (each adb device's
 *effective* proxy — global or Wi-Fi — must be empty or a live fault-proxy port on this machine; the fix names which
 setting to change), 11, and WireGuard peer configs still pointing at this machine's current address (DHCP drift).
-10 (unrestored `device attach` journal entries, and a Simulator route) is built too. **Deferred:** 5, 6, 8, 9 (needs live peer status from the daemon), 12.
+10 (an attached device whose port nothing listens on any more, and a Simulator route) is built too: the fix detaches only that one, since others may be in
+use. So is 9 (a peer the running daemon doesn't serve, or that hasn't connected since it started), and a warning when a device's newest TLS handshake
+failed. **Deferred:** 5, 6, 8, 12.
 
 `device attach SERIAL [--session S] [--ca]` sets an Android device's global proxy to a session's port (emulators via
 `10.0.2.2`, USB phones via `adb reverse`), and `--ca` adds the CA to an emulator's user store. Each change is journaled
@@ -68,8 +76,8 @@ command exits 1 if an expectation failed or the HAR could not be written.
 7. **Stale Wi-Fi proxy**: when a phone's proxy points at a LAN address, check it is still this Mac's current address.
 8. **iOS Simulator chain**: Proxyman reachable, External Proxy points at fault-proxy, include list holds only the
    targets, Network Extension state (read through `proxyman-cli` when installed).
-9. **WireGuard**: peers' last handshake times; warn when a peer has not connected.
-10. **Journal**: no unrestored entries from a previous run, and no PAC of fault-proxy's on without its daemon.
+9. **WireGuard**: warn when a peer has not connected.
+10. **Journal**: no attached device left without a live port, and no PAC of fault-proxy's on without its daemon.
 11. **macOS application firewall**: the binary is allowed to accept incoming connections (UDP for WireGuard,
     TCP for the proxy port). Without it, phones send handshakes and get nothing back.
 12. **Phone Wi-Fi proxy inside the tunnel**: a WireGuard peer whose traffic goes to an HTTP proxy address that no

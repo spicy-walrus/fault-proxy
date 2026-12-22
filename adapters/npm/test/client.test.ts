@@ -1,6 +1,6 @@
 // End to end against the real daemon: build it first (`cargo build`), or set FAULT_PROXY_BIN.
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { mkdtempSync, readFileSync, realpathSync, readdirSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { connect as netConnect, type AddressInfo } from "node:net";
@@ -12,12 +12,14 @@ import { FaultProxy, FaultProxyError, faultProxyFixtures, Session } from "../src
 
 import { Ajv2020 } from "ajv/dist/2020.js";
 import replies from "./replies.json" with { type: "json" };
-import type { FlowEvent, FlowsReply, HealthReply, Problem } from "../src/index.ts";
+import type { DevicesReply, DoctorReply, FlowEvent, FlowsReply, HealthReply, Problem } from "../src/index.ts";
 
 const ajv = new Ajv2020({ validateFormats: false });
 const isPage = ajv.compile<FlowsReply>(replies.FlowsReply);
 const isProblem = ajv.compile<Problem>(replies.Problem);
 const isHealth = ajv.compile<HealthReply>(replies.HealthReply);
+const isDevices = ajv.compile<DevicesReply>(replies.DevicesReply);
+const isDoctor = ajv.compile<DoctorReply>(replies.DoctorReply);
 const isFlowEvent = ajv.compile<FlowEvent>(replies.FlowEvent);
 
 const BIN = process.env.FAULT_PROXY_BIN ?? resolve(import.meta.dirname, "../../../target/debug/fault-proxy");
@@ -75,6 +77,26 @@ test("health matches its contract and names the sessions in use", async () => {
   await s.end();
   assert.ok(!(await fp.health()).active_sessions?.includes("npm-health"));
   assert.ok(!isHealth({ ...health, active_sessions: true }));
+});
+
+test("devices and doctor match their contracts", async () => {
+  const fp = await FaultProxy.connect();
+  const s = await fp.createSession("npm-devices", { port: 0, document: DOC });
+  await getVia(s.port!, "api.example.test", "/v1/status");
+  const secret = readFileSync(join(HOME, "control-secret"), "utf8").trim();
+  const reply = await (await fetch(`http://${control}/v1/devices`, { headers: { Authorization: `Bearer ${secret}` } })).json();
+  assert.ok(isDevices(reply), ajv.errorsText(isDevices.errors));
+  const mine = reply.devices.find((d) => d.port === s.port)!;
+  assert.deepEqual([mine.kind, mine.session, mine.decrypted?.host], ["port", "npm-devices", "api.example.test"]);
+  assert.ok(!isDevices({ devices: [{ ...mine, kind: "phone" }] }));
+  await s.end();
+
+  // No adb or networksetup on this PATH.
+  const { stdout } = spawnSync(BIN, ["doctor", "--json"], { env: { ...process.env, PATH: "/usr/bin:/bin" }, encoding: "utf8" });
+  const doctor = JSON.parse(stdout);
+  assert.ok(isDoctor(doctor), ajv.errorsText(isDoctor.errors));
+  assert.equal(doctor.checks.find((c) => c.kind === "daemon")?.status, "ok");
+  assert.ok(!isDoctor({ ...doctor, status: "fine" }));
 });
 
 test("a session on its own port answers from its rules, counts, and closes its port when it ends", async () => {

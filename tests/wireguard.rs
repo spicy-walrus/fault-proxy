@@ -240,3 +240,29 @@ async fn full_stack_answers_resolver_discovery_over_real_udp() {
     assert_eq!(dns[3] & 0x0f, 3, "NXDOMAIN, so the phone keeps using plain DNS");
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[tokio::test]
+async fn a_peers_last_handshake_is_listed_and_a_peer_the_daemon_does_not_serve_has_no_session() {
+    let dir = temp_config("devices");
+    let (phone, idle) = (wireguard::add_peer(&dir, "phone").unwrap(), wireguard::add_peer(&dir, "idle").unwrap());
+    let secret = wireguard::server_secret(&dir).unwrap();
+    let public = PublicKey::from(&secret);
+    let core = Arc::new(WgCore::new(secret, &[phone.clone(), idle.clone()]).unwrap());
+    wireguard::add_peer(&dir, "late").unwrap();
+    let scope = rama::graceful::Scope::new();
+    let ca = Arc::new(Ca::from_pem(&ca::generate_pem("wg devices CA").unwrap()).unwrap());
+    let sessions = Sessions::new(&rules::parse("version: 1\n").unwrap(), 1, Instant::now()).unwrap();
+    let shared = Shared::new(sessions, ca, ProxyConfig { config_dir: dir.clone(), ..Default::default() }, scope.clone_weak());
+    let main: SocketAddr = "127.0.0.1:8899".parse().unwrap();
+    let seen = async || fault_proxy::devices::list(&shared, main, Instant::now()).await.unwrap().into_iter().map(|d| (d.id, d.session, d.handshake_ms_ago.is_some())).collect::<Vec<_>>();
+    let row = |id: &str, session: Option<&str>, shaken| (id.to_string(), session.map(str::to_string), shaken);
+    assert_eq!(seen().await, [row("wireguard:phone", None, false), row("wireguard:idle", None, false), row("wireguard:late", None, false)], "WireGuard is off");
+    let _ = shared.devices.wireguard.set(core.clone());
+    connect(&core, &phone, public, "192.0.2.7:5000".parse().unwrap(), &udp_packet(phone.address, SERVER_IP, 53, b"x"));
+    assert_eq!(seen().await, [row("wireguard:phone", Some("default"), true), row("wireguard:idle", Some("default"), false), row("wireguard:late", None, false)]);
+    // The same name with a new key is another phone's config: the running daemon doesn't serve it.
+    wireguard::remove_peer(&dir, "phone").unwrap();
+    wireguard::add_peer(&dir, "phone").unwrap();
+    assert_eq!(seen().await[0], row("wireguard:phone", None, false));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

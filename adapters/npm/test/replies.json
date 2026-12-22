@@ -12,6 +12,282 @@
     "title": "DeletedRun",
     "type": "object"
   },
+  "DevicesReply": {
+    "$defs": {
+      "Decrypted": {
+        "description": "A request that was read inside TLS: the app that sent it accepted our certificate for this host.",
+        "properties": {
+          "host": {
+            "type": "string"
+          },
+          "ms_ago": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "host",
+          "ms_ago"
+        ],
+        "type": "object"
+      },
+      "Device": {
+        "properties": {
+          "ca_placed": {
+            "description": "`device attach --ca` put the CA in the emulator's user store. An app may still not trust it.",
+            "type": "boolean"
+          },
+          "connected_ms_ago": {
+            "description": "When its newest connection was opened.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer"
+            ]
+          },
+          "decrypted": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Decrypted"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The newest one."
+          },
+          "handshake_failed": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/HandshakeFailed"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The newest one."
+          },
+          "handshake_ms_ago": {
+            "description": "The last WireGuard handshake, if any since the daemon started.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer"
+            ]
+          },
+          "id": {
+            "description": "`wireguard:NAME`, `android:SERIAL`, `simulator`, `address:IP:PORT` or `port:PORT`.",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/$defs/DeviceKind"
+          },
+          "open_connections": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "port": {
+            "description": "The proxy port it uses; absent over WireGuard.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer"
+            ]
+          },
+          "session": {
+            "description": "The session its next connection goes to. Absent: nothing receives it (its port is closed, or the running daemon\ndoesn't serve this peer).",
+            "type": [
+              "string"
+            ]
+          },
+          "shared": {
+            "description": "Another device here uses the same port. What was seen there could be either's, so neither row shows it.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "shared",
+          "ca_placed",
+          "open_connections"
+        ],
+        "type": "object"
+      },
+      "DeviceKind": {
+        "oneOf": [
+          {
+            "enum": [
+              "wireguard",
+              "android",
+              "simulator"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "address",
+            "description": "Known only from its traffic: another machine's address, which may be another device tomorrow.",
+            "type": "string"
+          },
+          {
+            "const": "port",
+            "description": "Known only from its traffic: something on this machine (a browser, a test, a tunnel) using one proxy port.",
+            "type": "string"
+          }
+        ]
+      },
+      "HandshakeFailed": {
+        "description": "A TLS handshake the client began and didn't finish.",
+        "properties": {
+          "alert": {
+            "description": "The TLS alert the client answered with, e.g. `UnknownCA`: the app doesn't trust the CA, or pins its own\ncertificate. Absent: it ended without one, which some apps do when they refuse a certificate, and any app does\nwhen it cancels a request.",
+            "type": [
+              "string"
+            ]
+          },
+          "host": {
+            "type": "string"
+          },
+          "ms_ago": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "host",
+          "ms_ago"
+        ],
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "devices": {
+        "items": {
+          "$ref": "#/$defs/Device"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "devices"
+    ],
+    "title": "DevicesReply",
+    "type": "object"
+  },
+  "DoctorReply": {
+    "$defs": {
+      "CheckKind": {
+        "description": "What a check is about: fixed words, for a program to tell checks apart by.",
+        "enum": [
+          "daemon",
+          "ca",
+          "control_secret",
+          "ca_expiry",
+          "mac_proxy",
+          "firewall",
+          "android_proxy",
+          "attached_device",
+          "device_journal",
+          "wireguard_endpoint",
+          "wireguard_peer",
+          "tls_handshake",
+          "simulator_route",
+          "simulator_traffic",
+          "simulator_http3"
+        ],
+        "type": "string"
+      },
+      "CheckStatus": {
+        "enum": [
+          "ok",
+          "warn",
+          "fail"
+        ],
+        "type": "string"
+      },
+      "DoctorCheck": {
+        "properties": {
+          "detail": {
+            "description": "The evidence.",
+            "type": "string"
+          },
+          "device": {
+            "description": "The `id` in `/v1/devices` of the device it is about.",
+            "type": [
+              "string"
+            ]
+          },
+          "fix": {
+            "description": "What to do, for a person to read. Never run this text.",
+            "type": [
+              "string"
+            ]
+          },
+          "kind": {
+            "$ref": "#/$defs/CheckKind"
+          },
+          "name": {
+            "type": "string"
+          },
+          "problem": {
+            "description": "What is wrong, in a sentence; absent when `status` is `ok`.",
+            "type": [
+              "string"
+            ]
+          },
+          "run": {
+            "description": "The fix as a program's arguments, when it only undoes a change of fault-proxy's own. Run it without a shell, and\nonly when a person asks.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array"
+            ]
+          },
+          "status": {
+            "$ref": "#/$defs/CheckStatus"
+          },
+          "undo": {
+            "description": "How to reverse the fix, when it can be.",
+            "type": [
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "name",
+          "status",
+          "detail"
+        ],
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "checks": {
+        "items": {
+          "$ref": "#/$defs/DoctorCheck"
+        },
+        "type": "array"
+      },
+      "status": {
+        "$ref": "#/$defs/CheckStatus",
+        "description": "The worst of the checks."
+      }
+    },
+    "required": [
+      "status",
+      "checks"
+    ],
+    "title": "DoctorReply",
+    "type": "object"
+  },
   "FlowEvent": {
     "$defs": {
       "Flow": {

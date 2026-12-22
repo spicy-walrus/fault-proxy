@@ -42,7 +42,8 @@ src/, and adapters/npm/test. A case marked **planned** describes something not b
 17. The control API refuses requests without the secret and is not reachable on non-loopback addresses.
 18. Every device change is journaled before it happens; `restore` undoes it and reads back the result. Tested
     without a device where it can be (journal, owner records, slot decisions, the slot shell against real folders);
-    the adb steps on an emulator, by hand ([verification](../verification.md)). A fake `adb` is planned.
+    the adb steps on an emulator, by hand ([verification](../verification.md)). tests/devices.rs has a fake `adb` for the proxy
+    setting; the CA steps have none yet.
 
 ## Evidence
 
@@ -89,6 +90,16 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 46. Attaching names the apps in running Simulators whose web pages remember an HTTP/3 route to a target, and says when it can't look.
     `doctor` also warns until the session has seen a decrypted request.
 47. A forwarded reply never carries the backend's `Alt-Svc`, whatever a rule does with it; one a rule sets itself stays.
+
+## Devices and doctor
+
+48. Traffic is shown for a device only while its port is its own: not when two share it, and not from before it was attached
+    or its port was opened.
+49. A client that refuses the certificate shows its TLS alert; one that just hangs up shows none. An unused connection and
+    a fault of ours are not failed handshakes.
+50. `doctor` is content with a device in use, and its fix for one left behind detaches that one alone. It offers to run nothing
+    that would change a setting something else made.
+51. Serials and peer names are in no flow, HAR, saved run or log line.
 
 ## MCP
 

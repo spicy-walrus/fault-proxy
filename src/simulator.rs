@@ -102,6 +102,11 @@ impl Route {
         self.script.lock().ok().and_then(|s| s.clone()).unwrap_or_else(|| script(&[], ""))
     }
 
+    /// The attached session's port, and since when. Waits while the Mac's settings change.
+    pub async fn attached(&self) -> Option<(u16, Instant)> {
+        self.attached.lock().await.as_ref().and_then(|a| Some((a.proxy.rsplit(':').next()?.parse().ok()?, a.since)))
+    }
+
     fn serve(&self, script: Option<String>) {
         if let Ok(mut s) = self.script.lock() {
             *s = script;
@@ -117,6 +122,7 @@ struct Attached {
     url: String,
     /// Why the last change failed, to say it once.
     trouble: String,
+    since: Instant,
     /// Held while attached, and freed by the system in a crash: a journal nobody holds was left behind.
     lock: Arc<File>,
 }
@@ -536,7 +542,7 @@ pub async fn attach(shared: &Shared, main: SocketAddr, control: SocketAddr, sess
     });
     match changed.await {
         Ok((lock, service)) => {
-            *slot = Some(Attached { session: session.clone(), instance, proxy: proxy.clone(), url, trouble: String::new(), lock });
+            *slot = Some(Attached { session: session.clone(), instance, proxy: proxy.clone(), url, trouble: String::new(), since: Instant::now(), lock });
             drop(slot); // looking takes a few seconds, and changes nothing
             let targets = hosts.clone();
             let warnings = blocking(move || Ok(remembered(&targets))).await?;

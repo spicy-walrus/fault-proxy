@@ -1,5 +1,6 @@
 //! `fault-proxy doctor`: pre-flight checks on this machine (docs/spec/04-cli.md). Each check says ok, warn or fail,
-//! with a one-line fix. It only reads: it never changes a device or a setting.
+//! with the evidence and a one-line fix. It never changes a device or a setting (`adb devices` may start adb's own
+//! server), and never runs a fix. What the daemon has seen comes from its API; asking other tools is done here.
 
 use std::net::{IpAddr, UdpSocket};
 use std::path::Path;
@@ -9,28 +10,97 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::client::Client;
+use crate::devices::{self, Device, DeviceKind, DevicesReply};
 use crate::simulator;
 use crate::wireguard;
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
+#[schemars(rename = "CheckStatus")]
 pub enum Status {
     Ok,
     Warn,
     Fail,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct Check {
-    pub name: String,
-    pub status: Status,
-    pub detail: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fix: Option<String>,
+/// What a check is about: fixed words, for a program to tell checks apart by.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "CheckKind")]
+pub enum Kind {
+    Daemon,
+    Ca,
+    ControlSecret,
+    CaExpiry,
+    MacProxy,
+    Firewall,
+    AndroidProxy,
+    AttachedDevice,
+    DeviceJournal,
+    WireguardEndpoint,
+    WireguardPeer,
+    TlsHandshake,
+    SimulatorRoute,
+    SimulatorTraffic,
+    SimulatorHttp3,
 }
 
-fn check(name: &str, status: Status, detail: impl Into<String>, fix: Option<&str>) -> Check {
-    Check { name: name.into(), status, detail: detail.into(), fix: fix.map(str::to_string) }
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+#[schemars(rename = "DoctorCheck")]
+pub struct Check {
+    pub kind: Kind,
+    pub name: String,
+    /// The `id` in `/v1/devices` of the device it is about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    pub status: Status,
+    /// What is wrong, in a sentence; absent when `status` is `ok`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    /// The evidence.
+    pub detail: String,
+    /// What to do, for a person to read. Never run this text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+    /// The fix as a program's arguments, when it only undoes a change of fault-proxy's own. Run it without a shell, and
+    /// only when a person asks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<Vec<String>>,
+    /// How to reverse the fix, when it can be.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undo: Option<String>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct DoctorReply {
+    /// The worst of the checks.
+    pub status: Status,
+    pub checks: Vec<Check>,
+}
+
+fn good(kind: Kind, name: &str, detail: impl Into<String>) -> Check {
+    Check { kind, name: name.into(), device: None, status: Status::Ok, problem: None, detail: detail.into(), fix: None, run: None, undo: None }
+}
+
+/// A warning or a failure always says what is wrong, why we think so, and what to do.
+fn bad(kind: Kind, name: &str, status: Status, problem: &str, detail: impl Into<String>, fix: &str) -> Check {
+    Check { status, problem: Some(problem.into()), fix: Some(fix.into()), ..good(kind, name, detail) }
+}
+
+impl Check {
+    fn on(self, device: String) -> Self {
+        Self { device: Some(device), ..self }
+    }
+
+    fn undo(self, how: String) -> Self {
+        Self { undo: Some(how), ..self }
+    }
+
+    /// The fix is this command of ours. It undoes something, so it has no undo of its own.
+    fn run(self, args: &[&str]) -> Self {
+        let run: Vec<String> = std::iter::once("fault-proxy").chain(args.iter().copied()).map(str::to_string).collect();
+        Self { fix: Some(run.join(" ")), run: Some(run), undo: None, ..self }
+    }
 }
 
 /// Every check, in order. `client` is None when no control secret exists yet.
@@ -41,8 +111,8 @@ pub async fn run(dir: &Path, client: Option<&Client>, binary: &Path) -> Vec<Chec
         None => None,
     };
     out.push(match &daemon {
-        Some(h) => check("daemon", Status::Ok, format!("running, proxy {}", h["proxy"].as_str().unwrap_or("?")), None),
-        None => check("daemon", Status::Fail, "not reachable", Some("start it: fault-proxy serve")),
+        Some(h) => good(Kind::Daemon, "daemon", format!("running, proxy {}", h["proxy"].as_str().unwrap_or("?"))),
+        None => bad(Kind::Daemon, "daemon", Status::Fail, "The fault-proxy daemon isn't running.", "not reachable", "start it: fault-proxy serve"),
     });
     out.extend(files(dir));
     // Ports a device may legitimately point at: the main proxy and every session's own port.
@@ -58,34 +128,75 @@ pub async fn run(dir: &Path, client: Option<&Client>, binary: &Path) -> Vec<Chec
         out.push(mac_proxy(&run_cmd("scutil", &["--proxy"]).await.unwrap_or_default()));
         out.push(firewall(binary).await);
     }
-    out.extend(android(lan, &ports).await);
+    let journal = crate::device::journal(dir);
+    let ours: Vec<&str> = journal.iter().flatten().map(|e| e.serial.as_str()).collect();
+    out.extend(android(lan, &ports, &ours).await);
     out.extend(wireguard_endpoints(dir, lan));
     out.extend(simulator(dir, client).await);
-    match crate::device::journal(dir) {
-        Ok(journal) if !journal.is_empty() => {
-            let serials: Vec<&str> = journal.iter().map(|e| e.serial.as_str()).collect();
-            out.push(check("device journal", Status::Warn, format!("changes not undone on {}", serials.join(", ")), Some("fault-proxy restore (or device detach SERIAL)")));
-        }
-        Ok(_) => {}
-        Err(e) => out.push(check("device journal", Status::Fail, format!("{e:#}"), Some("undo its devices by hand, then move the file aside"))),
+    match &journal {
+        Ok(entries) => out.extend(entries.iter().map(|e| attached(e, &ports))),
+        Err(e) => out.push(bad(Kind::DeviceJournal, "device journal", Status::Fail, "The record of changed devices can't be read.", format!("{e:#}"), "undo its devices by hand, then move the file aside")),
+    }
+    // A daemon that can't answer (an older one, or a file it can't read) has nothing to add.
+    if let (Some(c), Some(_)) = (client, &daemon)
+        && let Ok(seen) = c.ok("GET", "/v1/devices", None).await
+        && let Ok(DevicesReply { devices }) = serde_json::from_value(seen)
+    {
+        out.extend(devices.iter().flat_map(traffic));
     }
     out
+}
+
+/// A device `attach` changed: fine while its port is live, else left behind. Only that device is detached: others may
+/// be in use.
+fn attached(e: &crate::device::Entry, ports: &[u16]) -> Check {
+    let name = format!("attached {}", e.serial);
+    let live = e.proxy.rsplit(':').next().and_then(|p| p.parse().ok()).is_some_and(|p| ports.contains(&p));
+    let check = if live {
+        good(Kind::AttachedDevice, &name, format!("proxy {}, a live fault-proxy port", e.proxy))
+    } else {
+        bad(Kind::AttachedDevice, &name, Status::Warn, "This device was left attached.", format!("its changes are not undone, and nothing of ours listens on {}", e.proxy), "")
+            .run(&["device", "detach", &e.serial])
+    };
+    check.on(devices::android_id(&e.serial))
+}
+
+/// What a device's traffic shows is wrong.
+fn traffic(d: &Device) -> Vec<Check> {
+    let mut out = Vec::new();
+    let peer = d.id.strip_prefix("wireguard:").filter(|_| d.kind == DeviceKind::Wireguard);
+    if let Some(peer) = peer {
+        let name = format!("wireguard peer {peer}");
+        if d.session.is_none() {
+            out.push(bad(Kind::WireguardPeer, &name, Status::Warn, "The running daemon doesn't serve this peer.", "it was added after the daemon started, or the daemon runs without --wireguard", "restart it: fault-proxy serve --wireguard"));
+        } else if d.handshake_ms_ago.is_none() {
+            out.push(bad(Kind::WireguardPeer, &name, Status::Warn, "This peer has not connected.", "no WireGuard handshake since the daemon started", "turn the tunnel on in the phone's WireGuard app; if it is on, check the endpoint and the firewall"));
+        }
+    }
+    if let Some(f) = &d.handshake_failed
+        && d.decrypted.as_ref().is_none_or(|ok| f.ms_ago < ok.ms_ago)
+    {
+        let ago = f.ms_ago / 1000;
+        let (problem, detail) = match &f.alert {
+            Some(alert) => ("An app refused our certificate.", format!("{} {ago} s ago: the app answered with the TLS alert {alert}", f.host)),
+            None => ("A TLS connection ended before it was set up.", format!("{} {ago} s ago, with no reason given: the app refused our certificate, or only cancelled the request", f.host)),
+        };
+        out.push(bad(Kind::TlsHandshake, &format!("tls {}", d.id), Status::Warn, problem, detail, "trust the CA on the device, and in the app's debug build on Android (docs/testable-apps.md); an app that pins its certificate can't be decrypted"));
+    }
+    out.into_iter().map(|c| c.on(d.id.clone())).collect()
 }
 
 fn files(dir: &Path) -> Vec<Check> {
     use std::os::unix::fs::PermissionsExt as _;
     let mut out = Vec::new();
-    for (name, file, fix) in [
-        ("ca", "ca.pem", "fault-proxy serve creates it"),
-        ("control secret", "control-secret", "fault-proxy serve creates it"),
-    ] {
+    for (kind, name, file) in [(Kind::Ca, "ca", "ca.pem"), (Kind::ControlSecret, "control secret", "control-secret")] {
         let path = dir.join(file);
         out.push(match std::fs::metadata(&path) {
-            Err(_) => check(name, Status::Warn, format!("{} missing", path.display()), Some(fix)),
+            Err(_) => bad(kind, name, Status::Warn, "A file fault-proxy needs isn't there yet.", format!("{} missing", path.display()), "fault-proxy serve creates it"),
             Ok(m) if m.permissions().mode() & 0o077 != 0 => {
-                check(name, Status::Fail, format!("{} is readable by others", path.display()), Some(&format!("chmod 600 {}", path.display())))
+                bad(kind, name, Status::Fail, "Other users of this machine can read a secret.", format!("{} is readable by others", path.display()), &format!("chmod 600 {}", path.display()))
             }
-            Ok(_) => check(name, Status::Ok, format!("{} (0600)", path.display()), None),
+            Ok(_) => good(kind, name, format!("{} (0600)", path.display())),
         });
     }
     if let Ok(pem) = std::fs::read_to_string(dir.join("ca.pem"))
@@ -101,9 +212,9 @@ fn files(dir: &Path) -> Vec<Check> {
 
 fn ca_expiry(days: i64, fp: &str) -> Check {
     match days {
-        d if d < 0 => check("ca expiry", Status::Fail, format!("expired ({fp})"), Some("move ca.pem aside; serve makes a new one (devices must trust it again)")),
-        d if d < 30 => check("ca expiry", Status::Warn, format!("expires in {d} days ({fp})"), Some("plan a new CA and re-trust it on devices")),
-        d => check("ca expiry", Status::Ok, format!("{d} days left, sha256 {fp}"), None),
+        d if d < 0 => bad(Kind::CaExpiry, "ca expiry", Status::Fail, "The CA has expired: every device refuses it.", format!("expired ({fp})"), "move ca.pem aside; serve makes a new one (devices must trust it again)"),
+        d if d < 30 => bad(Kind::CaExpiry, "ca expiry", Status::Warn, "The CA expires soon.", format!("expires in {d} days ({fp})"), "plan a new CA and re-trust it on devices"),
+        d => good(Kind::CaExpiry, "ca expiry", format!("{d} days left, sha256 {fp}")),
     }
 }
 
@@ -111,9 +222,9 @@ fn ca_expiry(days: i64, fp: &str) -> Check {
 pub fn mac_proxy(scutil: &str) -> Check {
     let on = |key: &str| scutil.lines().any(|l| l.trim() == format!("{key} : 1"));
     if on("HTTPEnable") || on("HTTPSEnable") {
-        check("mac proxy", Status::Warn, "this Mac's HTTP/HTTPS proxy is on: its own traffic goes through it too", Some("System Settings → Network → Details → Proxies, unless you meant it"))
+        bad(Kind::MacProxy, "mac proxy", Status::Warn, "This Mac's own proxy is on.", "this Mac's HTTP/HTTPS proxy is on: its own traffic goes through it too", "System Settings → Network → Details → Proxies, unless you meant it")
     } else {
-        check("mac proxy", Status::Ok, "off", None)
+        good(Kind::MacProxy, "mac proxy", "off")
     }
 }
 
@@ -129,70 +240,80 @@ async fn simulator(dir: &Path, client: Option<&Client>) -> Vec<Check> {
         && let Ok(seen) = c.ok("GET", &format!("/v1/sessions/{}/flows?limit=1&path=/**", attached.session), None).await // only a decrypted request has a path
         && seen["flows"].as_array().is_some_and(Vec::is_empty)
     {
-        out.push(check("simulator traffic", Status::Warn, format!("session {} has not seen one decrypted request yet: the app may be going past fault-proxy, to the real API", attached.session), Some("open the app on a screen that calls a target, then run doctor again. Still nothing: try a new Simulator, and check that the app trusts the CA")));
+        out.push(bad(Kind::SimulatorTraffic, "simulator traffic", Status::Warn, "No traffic from the Simulator has been read yet.", format!("session {} has not seen one decrypted request yet: the app may be going past fault-proxy, to the real API", attached.session), "open the app on a screen that calls a target, then run doctor again. Still nothing: try a new Simulator, and check that the app trusts the CA").on("simulator".into()));
     }
-    out.extend(simulator::remembered(&attached.hosts).into_iter().map(|w| check("simulator http/3", Status::Warn, w, Some("trust no result without a flow that shows it"))));
+    out.extend(simulator::remembered(&attached.hosts).into_iter().map(|w| bad(Kind::SimulatorHttp3, "simulator http/3", Status::Warn, "Web pages in the Simulator may go past fault-proxy.", w, "trust no result without a flow that shows it").on("simulator".into())));
     out
 }
 
 /// `held`: a running daemon has the route. A PAC of ours is fine only then, and on the service that carries the traffic.
 fn simulator_route(journal: anyhow::Result<Option<simulator::Journal>>, held: bool, primary: Option<&str>, pacs: &[(simulator::Pac, String, String)]) -> Vec<Check> {
     const NAME: &str = "simulator route";
-    const RESTORE: &str = "fault-proxy restore";
+    /// Not `restore`, which would detach the devices in use too.
+    const DETACH: &[&str] = &["simulator", "detach"];
     let mut out = Vec::new();
     let journal = match journal {
         Ok(j) => j,
-        Err(e) => return vec![check(NAME, Status::Fail, format!("{e:#}"), Some("check the Mac's proxy settings by hand, then move the file aside"))],
+        Err(e) => return vec![bad(Kind::SimulatorRoute, NAME, Status::Fail, "The record of this Mac's changed proxy settings can't be read.", format!("{e:#}"), "check the Mac's proxy settings by hand, then move the file aside")],
     };
     for (pac, service, device) in pacs.iter().filter(|(p, ..)| p.url.as_deref().is_some_and(simulator::is_ours)) {
         let ours = journal.as_ref().is_some_and(|j| j.device == *device);
         let stale = journal.as_ref().is_some_and(|j| Some(&j.pac) != pac.url.as_ref());
         out.push(match (pac.on, ours && held) {
-            (true, true) if stale => check(NAME, Status::Fail, format!("macOS did not take the session's new targets on {service}: they go straight to the real API, with no faults and no write block"), Some("fault-proxy simulator detach, then attach again")),
-            (true, true) if primary == Some(device) => check(NAME, Status::Ok, format!("PAC on for {service}. Whether an app follows it, only its flows show"), None),
-            (true, true) => check(NAME, Status::Fail, format!("the PAC is on {service}, but this Mac's traffic now goes another way: the Simulator bypasses faults and the write block"), Some("fault-proxy simulator detach, then attach again")),
-            (true, false) => check(
-                NAME,
-                Status::Fail,
-                format!("fault-proxy's PAC is on for {service} with no daemon behind it: its hosts go straight to the real API, with no faults and no write block"),
-                Some(&if ours { RESTORE.to_string() } else { format!("networksetup -setautoproxystate \"{service}\" off (unless another fault-proxy home uses it)") }),
-            ),
-            (false, _) => check(NAME, Status::Ok, format!("off; fault-proxy's address is still stored on {service} (macOS can't clear it), unused"), None),
+            (true, true) if stale => bad(Kind::SimulatorRoute, NAME, Status::Fail, "The Simulator bypasses fault-proxy for the newest targets.", format!("macOS did not take the session's new targets on {service}: they go straight to the real API, with no faults and no write block"), "fault-proxy simulator detach, then attach again"),
+            (true, true) if primary == Some(device) => good(Kind::SimulatorRoute, NAME, format!("PAC on for {service}. Whether an app follows it, only its flows show")),
+            (true, true) => bad(Kind::SimulatorRoute, NAME, Status::Fail, "The Simulator bypasses fault-proxy.", format!("the PAC is on {service}, but this Mac's traffic now goes another way: the Simulator bypasses faults and the write block"), "fault-proxy simulator detach, then attach again"),
+            (true, false) => {
+                let set = |on: &str| format!("networksetup -setautoproxystate \"{service}\" {on}");
+                let c = bad(
+                    Kind::SimulatorRoute,
+                    NAME,
+                    Status::Fail,
+                    "A Simulator route was left on.",
+                    format!("fault-proxy's PAC is on for {service} with no daemon behind it: its hosts go straight to the real API, with no faults and no write block"),
+                    &format!("{} (unless another fault-proxy home uses it)", set("off")),
+                );
+                if ours { c.run(DETACH) } else { c.undo(set("on")) }
+            }
+            (false, _) => good(Kind::SimulatorRoute, NAME, format!("off; fault-proxy's address is still stored on {service} (macOS can't clear it), unused")),
         });
     }
     if held && !pacs.iter().any(|(p, ..)| p.on && p.url.as_deref().is_some_and(simulator::is_ours)) {
-        out.push(check(NAME, Status::Fail, "attached, but the PAC is not on in this Mac's settings (changed by hand, or another network location): the Simulator bypasses faults and the write block", Some("switch back, or fault-proxy simulator detach")));
+        out.push(bad(Kind::SimulatorRoute, NAME, Status::Fail, "The Simulator bypasses fault-proxy.", "attached, but the PAC is not on in this Mac's settings (changed by hand, or another network location): the Simulator bypasses faults and the write block", "switch back, or fault-proxy simulator detach"));
     }
     if let Some(j) = journal.filter(|_| !held) {
-        out.push(check(NAME, Status::Warn, format!("changes to {} not undone", j.service), Some(RESTORE)));
+        out.push(bad(Kind::SimulatorRoute, NAME, Status::Warn, "A Simulator route was not undone.", format!("changes to {} not undone", j.service), "").run(DETACH));
     }
-    out
+    out.into_iter().map(|c| c.on("simulator".into())).collect()
 }
 
 async fn firewall(binary: &Path) -> Check {
     const FW: &str = "/usr/libexec/ApplicationFirewall/socketfilterfw";
     let state = run_cmd(FW, &["--getglobalstate"]).await.unwrap_or_default();
     if !state.contains("enabled") {
-        return check("firewall", Status::Ok, "macOS application firewall is off", None);
+        return good(Kind::Firewall, "firewall", "macOS application firewall is off");
     }
     let bin = binary.to_string_lossy();
     let blocked = run_cmd(FW, &["--getappblocked", &bin]).await.unwrap_or_default();
     if blocked.contains("permitted") {
-        check("firewall", Status::Ok, format!("{bin} may accept incoming connections"), None)
+        good(Kind::Firewall, "firewall", format!("{bin} may accept incoming connections"))
     } else {
-        check("firewall", Status::Warn, format!("{bin} is not allowed yet: phones and WireGuard can't reach it"), Some("run fault-proxy serve once and click Allow (each rebuild of the binary asks again)"))
+        bad(Kind::Firewall, "firewall", Status::Warn, "The firewall may keep phones out.", format!("{bin} is not allowed yet: phones and WireGuard can't reach it"), "run fault-proxy serve once and click Allow (each rebuild of the binary asks again)")
     }
 }
 
-/// Each adb device's global proxy: empty, or pointing at a live fault-proxy port on this Mac.
-async fn android(lan: Option<IpAddr>, ports: &[u16]) -> Vec<Check> {
+/// Each adb device's global proxy: empty, or pointing at a live fault-proxy port on this Mac. `ours`: the attached ones.
+async fn android(lan: Option<IpAddr>, ports: &[u16], ours: &[&str]) -> Vec<Check> {
     let Some(list) = run_cmd("adb", &["devices"]).await else { return Vec::new() };
     let mut out = Vec::new();
     for serial in list.lines().skip(1).filter_map(|l| l.strip_suffix("\tdevice")) {
         // The proxy in effect, global or this Wi-Fi network's (Android keeps a Wi-Fi proxy per network).
         let dump = run_cmd("adb", &["-s", serial, "shell", "dumpsys", "connectivity"]).await.unwrap_or_default();
         let global = dump.lines().any(|l| l.trim().starts_with("Global proxy: [")); // a Wi-Fi proxy shows "none" here
-        out.push(android_proxy(serial, &effective_proxy(&dump), global, lan, ports));
+        let check = android_proxy(serial, &effective_proxy(&dump), global, lan, ports);
+        // A global proxy on a device we attached is undone by detaching, which knows what was there before.
+        let detach = global && check.status != Status::Ok && ours.contains(&serial);
+        out.push(if detach { check.run(&["device", "detach", serial]) } else { check });
     }
     out
 }
@@ -209,30 +330,32 @@ pub fn effective_proxy(dumpsys: &str) -> String {
 }
 
 pub fn android_proxy(serial: &str, proxy: &str, global: bool, lan: Option<IpAddr>, ports: &[u16]) -> Check {
+    const KIND: Kind = Kind::AndroidProxy;
     let name = format!("android {serial}");
+    let id = devices::android_id(serial);
     if proxy.is_empty() || proxy == ":0" || proxy == "null" {
-        return check(&name, Status::Ok, "no global proxy", None);
+        return good(KIND, &name, "no global proxy").on(id);
     }
-    let clear = if global {
-        format!("adb -s {serial} shell settings put global http_proxy :0")
-    } else {
-        "on the device: Wi-Fi → this network → Proxy → None (or this machine's address)".to_string()
-    };
-    let Some((host, port)) = proxy.rsplit_once(':') else {
-        return check(&name, Status::Warn, format!("unreadable proxy {proxy}"), Some(&clear));
-    };
-    let here = host == "10.0.2.2" || host == "127.0.0.1" || lan.is_some_and(|ip| ip.to_string() == host);
-    let live = port.parse::<u16>().is_ok_and(|p| ports.contains(&p));
-    match (here, live) {
-        (true, true) => check(&name, Status::Ok, format!("proxy {proxy} is a live fault-proxy port"), None),
-        (true, false) => check(&name, Status::Fail, format!("proxy {proxy}: nothing of ours listens on that port"), Some(&clear)),
-        (false, _) => check(
+    let put = |value: &str| format!("adb -s {serial} shell settings put global http_proxy {value}");
+    let clear = if global { put(":0") } else { "on the device: Wi-Fi → this network → Proxy → None (or this machine's address)".to_string() };
+    let parts = proxy.rsplit_once(':');
+    let here = parts.is_some_and(|(host, _)| host == "10.0.2.2" || host == "127.0.0.1" || lan.is_some_and(|ip| ip.to_string() == host));
+    let live = parts.and_then(|(_, port)| port.parse::<u16>().ok()).is_some_and(|p| ports.contains(&p));
+    let check = match (parts, here, live) {
+        (None, ..) => bad(KIND, &name, Status::Warn, "This device's proxy setting can't be read.", format!("unreadable proxy {proxy}"), &clear),
+        (_, true, true) => return good(KIND, &name, format!("proxy {proxy} is a live fault-proxy port")).on(id),
+        (_, true, false) => bad(KIND, &name, Status::Fail, "This device points at a closed port, so its requests fail.", format!("proxy {proxy}: nothing of ours listens on that port"), &clear),
+        (_, false, _) => bad(
+            KIND,
             &name,
             Status::Fail,
+            "This device points at another machine, or at an old address of this one.",
             format!("proxy {proxy} is not this machine (now {}): a stale setting breaks every request", lan.map_or("?".into(), |i| i.to_string())),
-            Some(&clear),
+            &clear,
         ),
-    }
+    };
+    let check = if global { check.undo(put(proxy)) } else { check.undo(format!("on the device, set the proxy to {proxy} again")) };
+    check.on(id)
 }
 
 /// WireGuard peer configs carry this machine's address; DHCP can move it.
@@ -244,15 +367,19 @@ fn wireguard_endpoints(dir: &Path, lan: Option<IpAddr>) -> Vec<Check> {
             let conf = std::fs::read_to_string(dir.join("wireguard").join(format!("{}.conf", p.name))).ok()?;
             let endpoint = conf.lines().find_map(|l| l.strip_prefix("Endpoint = "))?.trim().to_string();
             let host = endpoint.rsplit_once(':').map_or(endpoint.as_str(), |(h, _)| h);
-            Some(match lan {
-                Some(ip) if ip.to_string() != host => check(
-                    &format!("wireguard {}", p.name),
+            let name = format!("wireguard {}", p.name);
+            let check = match lan {
+                Some(ip) if ip.to_string() != host => bad(
+                    Kind::WireguardEndpoint,
+                    &name,
                     Status::Fail,
+                    "This phone's tunnel points at an old address of this machine.",
                     format!("peer config points at {endpoint}, this machine is now {ip}"),
-                    Some(&format!("fault-proxy wg peer config {} --endpoint {ip}  (then re-import on the phone)", p.name)),
+                    &format!("fault-proxy wg peer config {} --endpoint {ip}  (then re-import on the phone)", p.name),
                 ),
-                _ => check(&format!("wireguard {}", p.name), Status::Ok, format!("endpoint {endpoint}"), None),
-            })
+                _ => good(Kind::WireguardEndpoint, &name, format!("endpoint {endpoint}")),
+            };
+            Some(check.on(devices::wireguard_id(&p.name)))
         })
         .collect()
 }
@@ -282,8 +409,8 @@ pub fn worst(checks: &[Check]) -> Status {
     }
 }
 
-pub fn as_json(checks: &[Check]) -> Value {
-    serde_json::json!({ "status": worst(checks), "checks": checks })
+pub fn as_json(checks: Vec<Check>) -> Value {
+    serde_json::json!(DoctorReply { status: worst(&checks), checks })
 }
 
 #[cfg(test)]
@@ -331,7 +458,7 @@ mod tests {
             let pacs: Vec<_> = pacs.iter().map(|(p, n, d)| (p.clone(), n.to_string(), d.to_string())).collect();
             simulator_route(Ok(journal), held, primary, &pacs).into_iter().map(|c| (c.status, c.fix.unwrap_or_default())).collect::<Vec<_>>()
         };
-        let restore = "fault-proxy restore".to_string();
+        let restore = "fault-proxy simulator detach".to_string();
         assert_eq!(see(None, false, Some("en0"), &[(pac("http://pac.corp.test/fault-proxy.pac", true), "Wi-Fi", "en0")]), [], "someone else's");
         assert_eq!(see(journal("Wi-Fi"), true, Some("en0"), &[(pac(ours, true), "Wi-Fi", "en0")]), [(Status::Ok, String::new())]);
         for elsewhere in [Some("en7"), None] {
@@ -396,11 +523,49 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_handshake_is_reported_until_a_newer_request_is_read_and_never_blamed_on_the_ca_without_an_alert() {
+        let device = |failed: Option<(u64, Option<&str>)>, read: Option<u64>| -> Device {
+            let mut d = serde_json::json!({"id": "port:1", "kind": "port", "session": "s", "port": 1, "shared": false, "ca_placed": false, "open_connections": 0});
+            if let Some((ms_ago, alert)) = failed {
+                d["handshake_failed"] = serde_json::json!({"host": "h.test", "ms_ago": ms_ago, "alert": alert});
+            }
+            if let Some(ms_ago) = read {
+                d["decrypted"] = serde_json::json!({"host": "h.test", "ms_ago": ms_ago});
+            }
+            serde_json::from_value(d).unwrap()
+        };
+        assert!(traffic(&device(None, Some(1))).is_empty());
+        assert!(traffic(&device(Some((9000, Some("UnknownCA"))), Some(9000))).is_empty(), "the same moment: read");
+        let refused = traffic(&device(Some((4000, Some("UnknownCA"))), Some(9000)));
+        assert!(refused.len() == 1 && refused[0].status == Status::Warn && refused[0].detail.contains("h.test 4 s ago") && refused[0].detail.contains("UnknownCA"), "{refused:?}");
+        assert_eq!(refused[0].device.as_deref(), Some("port:1"));
+        let ended = traffic(&device(Some((4000, None)), None));
+        assert!(ended[0].detail.contains("or only cancelled") && !ended[0].problem.as_ref().unwrap().contains("certificate"), "{ended:?}");
+    }
+
+    #[test]
+    fn a_peer_is_reported_until_it_has_connected() {
+        let peer = |session: Option<&str>, ago: Option<u64>| -> Vec<Option<String>> {
+            let mut d = serde_json::json!({"id": "wireguard:p", "kind": "wireguard", "shared": false, "ca_placed": false, "open_connections": 0});
+            if let Some(s) = session {
+                d["session"] = s.into();
+            }
+            if let Some(ms) = ago {
+                d["handshake_ms_ago"] = ms.into();
+            }
+            traffic(&serde_json::from_value(d).unwrap()).into_iter().map(|c| c.problem).collect()
+        };
+        assert_eq!(peer(None, None), [Some("The running daemon doesn't serve this peer.".to_string())]);
+        assert_eq!(peer(Some("default"), None), [Some("This peer has not connected.".to_string())]);
+        assert_eq!(peer(Some("default"), Some(1)), []);
+    }
+
+    #[test]
     fn worst_status_wins() {
-        let c = |s| check("x", s, "", None);
+        let c = |s| Check { status: s, ..good(Kind::Daemon, "x", "") };
         assert_eq!(worst(&[c(Status::Ok)]), Status::Ok);
         assert_eq!(worst(&[c(Status::Ok), c(Status::Warn)]), Status::Warn);
         assert_eq!(worst(&[c(Status::Warn), c(Status::Fail), c(Status::Ok)]), Status::Fail);
-        assert_eq!(as_json(&[c(Status::Warn)])["checks"][0]["name"], "x");
+        assert_eq!(as_json(vec![c(Status::Warn)])["checks"][0]["name"], "x");
     }
 }

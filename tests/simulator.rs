@@ -540,7 +540,7 @@ fn doctor_reports_a_route_in_use_one_with_no_daemon_and_an_address_left_behind()
     d.child.kill().unwrap();
     d.child.wait().unwrap();
     let report = mac.doctor(&d);
-    assert!(report[0].0 == "fail" && report[0].1.contains("no write block") && report[0].1.contains("fault-proxy restore"), "{report:?}");
+    assert!(report[0].0 == "fail" && report[0].1.contains("no write block") && report[0].1.contains("fault-proxy simulator detach"), "{report:?}");
     mac.ok(&d, &["restore"]);
     let report = mac.doctor(&d);
     assert!(report.len() == 1 && report[0].0 == "ok" && report[0].1.contains("still stored"), "{report:?}");
@@ -938,4 +938,17 @@ fn doctor_says_so_until_the_session_has_seen_a_decrypted_request() {
     assert_eq!(doctor(), ["warn"], "a connection that was not decrypted proves nothing");
     request("https://one.test/");
     assert!(doctor().is_empty());
+}
+
+#[test]
+fn the_route_is_listed_as_one_device_while_attached() {
+    let mac = Mac::new(NOTHING);
+    let d = mac.ready();
+    let listed = || serde_json::from_str::<serde_json::Value>(&mac.ok(&d, &["device", "list"])).unwrap()["devices"].as_array().unwrap().clone();
+    assert!(listed().is_empty());
+    mac.ok(&d, ATTACH);
+    let now = listed();
+    assert!(now.len() == 1 && now[0]["id"] == "simulator" && now[0]["kind"] == "simulator" && now[0]["session"] == "sim" && now[0]["port"].is_u64(), "{now:?}");
+    mac.ok(&d, DETACH);
+    assert!(listed().is_empty());
 }

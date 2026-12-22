@@ -13,6 +13,7 @@ examine_globs = [
   "src/doctor.rs",
   "src/client.rs",
   "src/device.rs",
+  "src/devices.rs",
   "src/flows.rs",
   "src/har.rs",
   "src/ca_page.rs",

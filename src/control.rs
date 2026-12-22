@@ -328,12 +328,16 @@ async fn route(req: Request, c: &Control) -> Response {
                 ca_sha256: fingerprint(shared.ca.cert_der()),
                 sessions,
                 orphaned_flows,
-                features: vec!["har_share".into(), "flow_stream".into(), "saved_runs_v1".into()],
+                features: vec!["har_share".into(), "flow_stream".into(), "saved_runs_v1".into(), "devices".into()],
                 started_by: shared.config.started_by.clone(),
                 open_connections,
                 active_sessions,
             }))
         }
+        (&Method::GET, ["v1", "devices"]) => match crate::devices::list(shared, c.proxy_addr, now).await {
+            Ok(devices) => reply(StatusCode::OK, json!(crate::devices::DevicesReply { devices })),
+            Err(e) => problem(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+        },
         (&Method::POST, ["v1", "simulator"]) => {
             let req: AttachSimulator = match serde_json::from_slice(&body) {
                 Ok(r) => r,
@@ -397,6 +401,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 Some(p) => match tokio::net::TcpListener::bind((shared.config.bind, p)).await {
                     Ok(l) => {
                         client.port = l.local_addr().ok().map(|a| a.port());
+                        client.port.iter().for_each(|p| shared.devices.forget_port(*p));
                         Some(l)
                     }
                     Err(e) => return problem(StatusCode::CONFLICT, format!("can't listen on {}:{p}: {e}", shared.config.bind)),

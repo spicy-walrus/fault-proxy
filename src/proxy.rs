@@ -6,7 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -38,6 +38,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::body::{Read, REWRITE_READ_LIMIT, pace, read_up_to, tee};
 use crate::ca::Ca;
+use crate::devices::{Hello, Visit};
 use crate::engine::{self, Decision};
 use crate::flows::NewFlow;
 use crate::sessions::{Client, HEADER, Sessions};
@@ -100,11 +101,13 @@ pub struct Shared {
     retargeted: tokio::sync::watch::Sender<()>,
     /// The iOS Simulator's route.
     pub simulator: crate::simulator::Route,
+    /// What each device's traffic has shown.
+    pub devices: crate::devices::Seen,
 }
 
 impl Shared {
     pub fn new(sessions: Sessions, ca: Arc<Ca>, config: ProxyConfig, scope: WeakScope) -> Self {
-        Self { sessions: Mutex::new(sessions), ca, config, scope, open: Arc::default(), upstream: Mutex::default(), retargeted: Default::default(), simulator: Default::default() }
+        Self { sessions: Mutex::new(sessions), ca, config, scope, open: Arc::default(), upstream: Mutex::default(), retargeted: Default::default(), simulator: Default::default(), devices: Default::default() }
     }
 
     /// Record a flow in the session instance it arrived under (None if that instance has gone).
@@ -179,6 +182,7 @@ pub fn parse_connect(head: &[u8]) -> Option<(String, u16, usize)> {
 
 async fn handle_connection(mut sock: TcpStream, client: Client, shared: Arc<Shared>) -> Result<()> {
     let _open = shared.hold();
+    let visit = shared.devices.visit(&client);
     let started = Instant::now();
     let mut head = Vec::with_capacity(1024);
     let mut buf = [0u8; 2048];
@@ -202,7 +206,7 @@ async fn handle_connection(mut sock: TcpStream, client: Client, shared: Arc<Shar
     };
     let leftover = head[used..].to_vec();
     sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
-    Tunnel { host, connect: None, port, started }.route(sock, leftover, None, shared, client).await
+    Tunnel { host, connect: None, port, started }.route(sock, leftover, None, shared, client, visit).await
 }
 
 /// Addresses a tunnel may reach: public unicast only (no loopback, private, link-local, CGNAT or multicast).
@@ -245,7 +249,7 @@ impl Tunnel {
         }
     }
 
-    pub async fn route<S>(self, mut io: S, mut head: Vec<u8>, dst: Option<SocketAddr>, shared: Arc<Shared>, client: Client) -> Result<()>
+    pub async fn route<S>(self, mut io: S, mut head: Vec<u8>, dst: Option<SocketAddr>, shared: Arc<Shared>, client: Client, visit: Visit) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Linger + Unpin + Send + 'static,
     {
@@ -290,7 +294,7 @@ impl Tunnel {
         };
         // An ended session can leave a relay without a flow id. Never replay its bytes.
         let Some(id) = relayed else {
-            return intercept(PrefixedIo::new(io, head), target, self.port, shared, client).await;
+            return intercept(PrefixedIo::new(io, head), target, self.port, shared, client, visit).await;
         };
         if let Some(id) = id && let Ok(mut sessions) = shared.sessions.lock() {
             sessions.finish(session, id, self.started, "tunnelled", "tunnelled-closed");
@@ -299,19 +303,38 @@ impl Tunnel {
     }
 }
 
-pub async fn intercept<S>(io: PrefixedIo<S>, host: String, port: u16, shared: Arc<Shared>, client: Client) -> Result<()>
+/// Notes that the TLS handshake finished, then hands the connection on.
+struct Shaken<S> {
+    http: S,
+    shaken: Arc<AtomicBool>,
+}
+
+impl<S: Service<IO>, IO: Send + 'static> Service<IO> for Shaken<S> {
+    type Output = S::Output;
+    type Error = S::Error;
+
+    fn serve(&self, io: IO) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
+        self.shaken.store(true, Ordering::Relaxed);
+        self.http.serve(io)
+    }
+}
+
+pub async fn intercept<S>(io: PrefixedIo<S>, host: String, port: u16, shared: Arc<Shared>, client: Client, visit: Visit) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Linger + Unpin + Send + 'static,
 {
     let abort = io.abort.clone();
-    let resolver = shared.ca.clone();
+    let visit = Arc::new(visit);
+    let (hello, shaken) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let resolver = Arc::new(Hello { ca: shared.ca.clone(), came: hello.clone() });
     let tls = TlsServerConfig::new().with_alpn_http_auto().with_modify_rustls_config(move |mut config| {
         config.cert_resolver = resolver.clone();
         Ok(config)
     });
     let handler = {
-        let shared = shared.clone();
+        let (shared, visit, host) = (shared.clone(), visit.clone(), host.clone());
         service_fn(move |req: Request| {
+            visit.decrypted(&host);
             let (host, shared, abort, client) = (host.clone(), shared.clone(), abort.clone(), client.clone());
             async move {
                 match handle(req, host, port, shared, client).await {
@@ -331,8 +354,13 @@ where
     };
     let http = HttpServer::auto(shared.scope.clone())
         .service((RemoveRequestHeaderLayer::hop_by_hop(), RemoveResponseHeaderLayer::hop_by_hop()).into_layer(handler));
-    TlsAcceptorLayer::new(tls).into_layer(http).serve(io).await.map_err(|e| anyhow!("{e}"))?;
-    Ok(())
+    let http = Shaken { http, shaken: shaken.clone() };
+    TlsAcceptorLayer::new(tls).into_layer(http).serve(io).await.map_err(|e| {
+        if hello.load(Ordering::Relaxed) && !shaken.load(Ordering::Relaxed) {
+            visit.handshake_failed(&host, &*e);
+        }
+        anyhow!("{e}")
+    })
 }
 
 fn json_response(status: StatusCode, body: &str) -> Response {

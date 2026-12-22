@@ -7,6 +7,7 @@ pub mod capture;
 pub mod client;
 pub mod control;
 pub mod device;
+pub mod devices;
 pub mod doctor;
 pub mod engine;
 pub mod flows;

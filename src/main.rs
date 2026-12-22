@@ -294,7 +294,7 @@ enum DeviceAction {
     },
     /// Put the device back as it was.
     Detach { serial: String },
-    /// Journaled changes not yet undone.
+    /// The devices the daemon knows, and what their traffic has shown; with no daemon, the attached ones.
     List,
 }
 
@@ -473,7 +473,7 @@ async fn main() -> Result<()> {
             let client = Client::from_env(&dir).ok();
             let checks = fault_proxy::doctor::run(&dir, client.as_ref(), &std::env::current_exe()?).await;
             if json {
-                print(&fault_proxy::doctor::as_json(&checks));
+                print(&fault_proxy::doctor::as_json(checks.clone()));
             } else {
                 for c in &checks {
                     let mark = match c.status {
@@ -481,7 +481,10 @@ async fn main() -> Result<()> {
                         fault_proxy::doctor::Status::Warn => "warn",
                         fault_proxy::doctor::Status::Fail => "FAIL",
                     };
-                    println!("{mark}  {:<22} {}", c.name, c.detail);
+                    println!("{mark}  {:<22} {}", c.name, c.problem.as_ref().unwrap_or(&c.detail));
+                    if c.problem.is_some() {
+                        println!("      {:<22} why: {}", "", c.detail);
+                    }
                     if let Some(fix) = &c.fix {
                         println!("      {:<22} fix: {fix}", "");
                     }
@@ -493,7 +496,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Device { action } => {
-            use fault_proxy::device;
+            use fault_proxy::{device, devices};
             match action {
                 DeviceAction::Attach { serial, session: name, ca } => {
                     let c = Client::from_env(&dir)?;
@@ -528,7 +531,11 @@ async fn main() -> Result<()> {
                         std::process::exit(1);
                     }
                 }
-                DeviceAction::List => print(&serde_json::to_value(device::journal(&dir)?)?),
+                DeviceAction::List => print(&match Client::from_env(&dir) {
+                    // No daemon: what is attached is still known.
+                    Ok(c) if tokio::net::TcpStream::connect(c.addr).await.is_ok() => c.ok("GET", "/v1/devices", None).await?,
+                    _ => json!(devices::DevicesReply { devices: devices::attached(&dir)? }),
+                }),
             }
             Ok(())
         }

@@ -208,6 +208,27 @@ export interface ClientMatch {
   wireguard_peer?: string | null;
 }
 
+export type DeviceKind = ("wireguard" | "android" | "simulator") | "address" | "port";
+/**
+ * What a check is about: fixed words, for a program to tell checks apart by.
+ */
+export type CheckKind =
+  | "daemon"
+  | "ca"
+  | "control_secret"
+  | "ca_expiry"
+  | "mac_proxy"
+  | "firewall"
+  | "android_proxy"
+  | "attached_device"
+  | "device_journal"
+  | "wireguard_endpoint"
+  | "wireguard_peer"
+  | "tls_handshake"
+  | "simulator_route"
+  | "simulator_traffic"
+  | "simulator_http3";
+export type CheckStatus = "ok" | "warn" | "fail";
 /**
  * One event of `flows/stream`: `event` is the SSE event name and `data` its JSON.
  */
@@ -239,6 +260,8 @@ export type SaveState = "saved" | "failed" | "uncertain";
 
 export interface ControlReplies {
   DeletedRun?: DeletedRun;
+  DevicesReply?: DevicesReply;
+  DoctorReply?: DoctorReply;
   FlowEvent?: FlowEvent;
   FlowsReply?: FlowsReply;
   HealthReply?: HealthReply;
@@ -252,6 +275,107 @@ export interface ControlReplies {
 }
 export interface DeletedRun {
   deleted: string;
+}
+export interface DevicesReply {
+  devices: Device[];
+}
+export interface Device {
+  /**
+   * `device attach --ca` put the CA in the emulator's user store. An app may still not trust it.
+   */
+  ca_placed: boolean;
+  /**
+   * When its newest connection was opened.
+   */
+  connected_ms_ago?: number;
+  /**
+   * The newest one.
+   */
+  decrypted?: Decrypted | null;
+  /**
+   * The newest one.
+   */
+  handshake_failed?: HandshakeFailed | null;
+  /**
+   * The last WireGuard handshake, if any since the daemon started.
+   */
+  handshake_ms_ago?: number;
+  /**
+   * `wireguard:NAME`, `android:SERIAL`, `simulator`, `address:IP:PORT` or `port:PORT`.
+   */
+  id: string;
+  kind: DeviceKind;
+  open_connections: number;
+  /**
+   * The proxy port it uses; absent over WireGuard.
+   */
+  port?: number;
+  /**
+   * The session its next connection goes to. Absent: nothing receives it (its port is closed, or the running daemon
+   * doesn't serve this peer).
+   */
+  session?: string;
+  /**
+   * Another device here uses the same port. What was seen there could be either's, so neither row shows it.
+   */
+  shared: boolean;
+}
+/**
+ * A request that was read inside TLS: the app that sent it accepted our certificate for this host.
+ */
+export interface Decrypted {
+  host: string;
+  ms_ago: number;
+}
+/**
+ * A TLS handshake the client began and didn't finish.
+ */
+export interface HandshakeFailed {
+  /**
+   * The TLS alert the client answered with, e.g. `UnknownCA`: the app doesn't trust the CA, or pins its own
+   * certificate. Absent: it ended without one, which some apps do when they refuse a certificate, and any app does
+   * when it cancels a request.
+   */
+  alert?: string;
+  host: string;
+  ms_ago: number;
+}
+export interface DoctorReply {
+  checks: DoctorCheck[];
+  /**
+   * The worst of the checks.
+   */
+  status: "ok" | "warn" | "fail";
+}
+export interface DoctorCheck {
+  /**
+   * The evidence.
+   */
+  detail: string;
+  /**
+   * The `id` in `/v1/devices` of the device it is about.
+   */
+  device?: string;
+  /**
+   * What to do, for a person to read. Never run this text.
+   */
+  fix?: string;
+  kind: CheckKind;
+  name: string;
+  /**
+   * What is wrong, in a sentence; absent when `status` is `ok`.
+   */
+  problem?: string;
+  /**
+   * The fix as a program's arguments, when it only undoes a change of fault-proxy's own. Run it without a shell, and
+   * only when a person asks.
+   */
+  run?: string[];
+  status: CheckStatus;
+  /**
+   * How to reverse the fix, when it can be.
+   */
+  undo?: string;
 }
 export interface FlowsReply {
   flows: Flow[];

@@ -70,13 +70,16 @@ pub struct Kept {
     last: u64,
     /// The newest change that can't be read any more, its row having been dropped to make room.
     lost: u64,
+    /// How many times that happened, resets included. A reader told of one loss knows by this that there was another,
+    /// which `lost` can't show: a row dropped later may have changed earlier.
+    losses: u64,
 }
 
 /// What a stream reads next.
 pub struct Changes {
     /// The cursor was not from this log since its last reset, so the reader's rows are not these.
     pub reset: bool,
-    /// Changes the reader has not seen were dropped, the newest of them this one.
+    /// Changes the reader has not seen were dropped: how many losses the log has had. More than last time is a new one.
     pub lost: Option<u64>,
     /// Changed rows, oldest change first.
     pub flows: Vec<Flow>,
@@ -86,7 +89,7 @@ pub struct Changes {
 impl Kept {
     fn new() -> Self {
         let first = next_change();
-        Self { rows: VecDeque::new(), first, last: first, lost: 0 }
+        Self { rows: VecDeque::new(), first, last: first, lost: 0, losses: 0 }
     }
 
     /// The changes after `cursor` (None: from the start), at most `limit` of them.
@@ -100,15 +103,16 @@ impl Kept {
         let cursor_now = new.last().filter(|_| more).map_or(self.last, |f| f.change);
         Changes {
             reset: cursor.is_some() && known.is_none(),
-            lost: (self.lost > after).then_some(self.lost),
+            lost: (self.lost > after).then_some(self.losses),
             flows: new.into_iter().cloned().collect(),
             cursor: cursor_now,
         }
     }
 }
 
-/// Numbers every change in the daemon, whatever its session, so one log's cursor can't be mistaken for another's. It
-/// starts from the clock (microseconds, well under 2^53), so a restarted daemon doesn't hand out old numbers again.
+/// Numbers every change in the daemon, whatever its session, so a log made later (after a reset, or for a new session of
+/// the same name) starts above every cursor handed out before it. It starts from the clock (microseconds, well under
+/// 2^53), so a restarted daemon does too. Two sessions live at once share the range: a cursor says nothing of whose it is.
 fn next_change() -> u64 {
     static LAST: std::sync::LazyLock<AtomicU64> = std::sync::LazyLock::new(|| {
         AtomicU64::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64))
@@ -174,6 +178,7 @@ impl FlowLog {
             && let Some(dropped) = self.kept.rows.pop_front()
         {
             self.kept.lost = self.kept.lost.max(dropped.change);
+            self.kept.losses += 1;
         }
         self.changed.send_replace(None);
         id
@@ -192,7 +197,7 @@ impl FlowLog {
     }
 
     pub fn clear(&mut self) {
-        self.kept = Kept::new();
+        self.kept = Kept { losses: self.kept.losses, ..Kept::new() };
         self.summary = Summary::default();
         self.cleared_below = self.next_id;
         self.changed.send_replace(None);
@@ -248,6 +253,7 @@ impl FlowLog {
             f.change = self.kept.last;
         } else {
             self.kept.lost = self.kept.last; // a stream may have sent this row while it was pending
+            self.kept.losses += 1;
         }
         self.changed.send_replace(None);
     }
@@ -493,6 +499,26 @@ mod tests {
         let after = log.changes(Some(now), 10);
         assert!(after.lost.is_some() && after.flows.is_empty(), "its row is gone, so the finish can only be reported lost");
         assert!(after.cursor > now && log.changes(Some(after.cursor), 10).lost.is_none(), "once");
+        // Another row dropped before the reader gets past that finish is a loss of its own.
+        let pending = [(); 2].map(|_| log.record(flow("throttled-pending"), Instant::now()));
+        for _ in 0..KEEP {
+            log.record(flow("served"), Instant::now());
+        }
+        log.finish(pending[0], 5, "throttled-pending", "throttled");
+        let told = log.changes(Some(after.cursor), 10);
+        log.record(flow("served"), Instant::now());
+        let again = log.changes(Some(told.cursor), 10);
+        assert!(again.lost > told.lost);
+        // So is another such finish, with no row dropped.
+        log.finish(pending[1], 5, "throttled-pending", "throttled");
+        assert!(log.changes(Some(again.cursor), 10).lost > again.lost);
+        // Losses are counted on across a reset, so a reader told of many before it still hears of the first after it.
+        log.clear();
+        let reset = log.changes(None, 10).cursor;
+        for _ in 0..KEEP + 1 {
+            log.record(flow("served"), Instant::now());
+        }
+        assert!(log.changes(Some(reset), 10).lost > told.lost);
     }
 
     #[test]

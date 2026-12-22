@@ -1403,7 +1403,10 @@ struct Stream {
 
 impl Stream {
     async fn open(h: &Harness, session: &str, query: &str, headers: &str) -> Self {
-        let mut sock = TcpStream::connect(h.control_addr).await.unwrap();
+        Self::open_on(TcpStream::connect(h.control_addr).await.unwrap(), session, query, headers).await
+    }
+
+    async fn open_on(mut sock: TcpStream, session: &str, query: &str, headers: &str) -> Self {
         let head = format!("GET /v1/sessions/{session}/flows/stream{query} HTTP/1.0\r\nAuthorization: Bearer test-secret\r\n{headers}\r\n");
         sock.write_all(head.as_bytes()).await.unwrap();
         let mut s = Self { sock, text: String::new() };
@@ -1523,6 +1526,73 @@ async fn a_flow_stream_says_when_rows_were_dropped_before_it_could_send_them() {
     assert_eq!((rows.len(), rows[0].0), (10_000, 4));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flow_stream_says_gap_again_when_a_stalled_client_loses_more_rows() {
+    // [28] A finish whose row is gone is the newest loss there is; the rows dropped after it must still be reported.
+    let h = harness(TARGET, false).await;
+    let pending = record(&h, "default", 1, "throttled-pending")[0];
+    let mut stream = Stream::open(&h, "default", "", "").await;
+    let (_, last) = stream.flows(1).await;
+    drop(stream);
+    // Long rows, so that a page is more than the sockets hold and a client that stops reading stops the daemon too.
+    let long = |count: usize| {
+        let mut g = h.shared.sessions.lock().unwrap();
+        for _ in 0..count {
+            g.record(0, fault_proxy::flows::NewFlow { host: "h".repeat(1500), outcome: "served".into(), ..Default::default() }, Instant::now());
+        }
+    };
+    long(10_001);
+    finish(&h, "default", pending);
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.set_recv_buffer_size(4096).unwrap();
+    let mut stream = Stream::open_on(sock.connect(h.control_addr).await.unwrap(), "default", "", &format!("Last-Event-ID: {last}\r\n")).await;
+    tokio::time::sleep(Duration::from_millis(500)).await; // reading nothing
+    long(9_000);
+    let (mut previous, mut gap, mut jumps) = (1, false, 0);
+    while previous < 19_002 {
+        let (event, _, data) = stream.event().await;
+        if event == "gap" {
+            gap = true;
+            continue;
+        }
+        for id in data["flows"].as_array().unwrap().iter().map(|f| f["id"].as_u64().unwrap()) {
+            if id != previous + 1 {
+                assert!(gap, "rows {} to {} were dropped without a gap", previous + 1, id - 1);
+                jumps += 1;
+            }
+            (previous, gap) = (id, false);
+        }
+    }
+    assert_eq!(jumps, 2, "before the first page, and while stalled");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flow_stream_gathers_steady_traffic_into_one_event_per_batch() {
+    // [33]
+    let h = harness(TARGET, false).await;
+    let mut stream = Stream::open(&h, "default", "?batch_ms=200", "").await;
+    let shared = h.shared.clone();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = stop.clone();
+    // Thousands a second, so that some arrive while an event is being sent; a gentler rate passes without any batching.
+    let traffic = std::thread::spawn(move || {
+        while !stopped.load(Ordering::SeqCst) {
+            let flow = fault_proxy::flows::NewFlow { host: "h".into(), outcome: "served".into(), ..Default::default() };
+            shared.sessions.lock().unwrap().record(0, flow, Instant::now());
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    });
+    let (start, mut events) = (Instant::now(), 0);
+    while start.elapsed() < Duration::from_secs(2) {
+        assert_eq!(stream.event().await.0, "flows");
+        events += 1;
+    }
+    stop.store(true, Ordering::SeqCst);
+    traffic.join().unwrap();
+    let most = start.elapsed().as_millis() / 200 + 1; // one at once, then one per batch
+    assert!((2..=most).contains(&events), "{events} events, at most {most} expected");
+}
+
 #[tokio::test]
 async fn a_flow_stream_says_reset_and_goes_on() {
     // [29]
@@ -1615,4 +1685,7 @@ async fn a_flow_stream_needs_the_secret_and_refuses_what_it_does_not_know() {
         assert_eq!(status(&format!("{stream}?{query}"), auth).await, "400", "{query}");
     }
     assert_eq!(status(stream, &format!("{auth}Last-Event-ID: abc\r\n")).await, "400");
+    assert_eq!(status(stream, &format!("{auth}Last-Event-ID: \r\n")).await, "200", "empty: no event seen yet");
+    let health = h.control.ok("GET", "/v1/health", None).await.unwrap();
+    assert!(health["features"].as_array().unwrap().contains(&"flow_stream".into()), "{health}");
 }

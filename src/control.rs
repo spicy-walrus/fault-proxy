@@ -178,7 +178,7 @@ async fn route(req: Request, c: &Control) -> Response {
     let method = req.method().clone();
     let path = req.uri().path_or_root().into_owned();
     let query = req.uri().request_target().split_once('?').map(|(_, q)| q.to_string()).unwrap_or_default();
-    let last_event_id = req.headers().get("last-event-id").map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
+    let last_event_id = req.headers().get("last-event-id").map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).filter(|v| !v.is_empty());
     let body = match req.into_body().collect().await {
         Ok(b) => b.to_bytes(),
         Err(e) => return problem(StatusCode::BAD_REQUEST, format!("read body: {e}")),
@@ -239,7 +239,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 ca_sha256: fingerprint(shared.ca.cert_der()),
                 sessions,
                 orphaned_flows,
-                features: vec!["har_share".into()],
+                features: vec!["har_share".into(), "flow_stream".into()],
                 started_by: shared.config.started_by.clone(),
                 open_connections,
                 active_sessions,
@@ -599,9 +599,11 @@ fn flow_events(shared: Arc<Shared>, instance: u64, cursor: Option<u64>, batch: D
         shared: Arc<Shared>,
         instance: u64,
         cursor: Option<u64>,
-        /// The newest lost change this client was told of: a `gap` is said once, not on every page after it.
+        /// The log's losses when this client was last told of one: a `gap` is said once, not on every page after it.
         told: u64,
         changed: FlowsChanged,
+        /// All read so far: the next read waits for a change, then gathers for `batch`.
+        idle: bool,
         ended: bool,
     }
     impl Drop for Reader {
@@ -614,15 +616,23 @@ fn flow_events(shared: Arc<Shared>, instance: u64, cursor: Option<u64>, batch: D
             }
         }
     }
-    let reader = Reader { shared, instance, cursor, told: 0, changed, ended: false };
+    let reader = Reader { shared, instance, cursor, told: 0, changed, idle: false, ended: false };
     Body::from_stream(futures_util::stream::unfold(reader, move |mut r| {
         async move {
             while !r.ended {
+                if r.idle {
+                    match tokio::time::timeout(KEEP_ALIVE, r.changed.changed()).await {
+                        Ok(_) => tokio::time::sleep(batch).await,
+                        Err(_) => return Some((Ok::<_, Infallible>(": keep-alive\n\n".into()), r)),
+                    }
+                }
                 r.changed.borrow_and_update();
                 let live = r.shared.sessions.lock().ok().and_then(|mut g| g.by_instance_mut(r.instance).map(|s| s.flows.changes(r.cursor, PAGE)));
                 let over = live.is_none();
                 // Ended: the rows it left behind, then `end`.
                 let read = live.or_else(|| r.changed.borrow().as_ref().map(|kept| kept.changes(r.cursor, PAGE)));
+                // A full page has more behind it, and an ended session only its last rows: neither waits.
+                r.idle = !over && read.as_ref().is_some_and(|read| read.flows.len() < PAGE);
                 let mut out = String::new();
                 if let Some(read) = read {
                     if read.reset {
@@ -644,11 +654,7 @@ fn flow_events(shared: Arc<Shared>, instance: u64, cursor: Option<u64>, batch: D
                     out = FlowEvent::End {}.text(None);
                 }
                 if !out.is_empty() {
-                    return Some((Ok::<_, Infallible>(out), r));
-                }
-                match tokio::time::timeout(KEEP_ALIVE, r.changed.changed()).await {
-                    Ok(_) => tokio::time::sleep(batch).await, // let a burst gather into one event
-                    Err(_) => return Some((Ok(": keep-alive\n\n".into()), r)),
+                    return Some((Ok(out), r));
                 }
             }
             None

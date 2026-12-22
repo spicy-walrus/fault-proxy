@@ -12,12 +12,13 @@ The CLI and the MCP server are clients of this API. They cover most of it, with 
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/health` | `version`, `proxy` (its address), `ca_sha256`, `sessions` (names), `orphaned_flows` (requests and stream completions whose session had ended; recorded nowhere), `features` (e.g. `har_share`: clients check it before ending a session with a share-safe HAR), `started_by` (the `serve --started-by` label, `cli` without one), `open_connections` (proxy connections open now), `active_sessions` (names of the sessions used lately) |
+| GET | `/v1/health` | `version`, `proxy` (its address), `ca_sha256`, `sessions` (names), `orphaned_flows` (requests and stream completions whose session had ended; recorded nowhere), `features` (what this daemon can do, for clients that must check first: `har_share`, before ending a session with a share-safe HAR; `flow_stream`, the [flow stream](#following-flows)), `started_by` (the `serve --started-by` label, `cli` without one), `open_connections` (proxy connections open now), `active_sessions` (names of the sessions used lately) |
 
 `active_sessions` lists the sessions used within their ttl (30 minutes for `default`; with ttl 0, until ended). Use is
 creating the session, any API call on it that isn't a GET, or a recorded request, timed from when the request began.
 `open_connections` counts every proxy connection, over WireGuard too, including one whose session has ended: it is still
-served. Reading changes neither, so polling `/v1/health` never makes the daemon look busy or keeps a session alive.
+served. Reading changes neither, so polling `/v1/health` never makes the daemon look busy or keeps a session alive. An open
+[flow stream](#following-flows) changes neither too, but its session doesn't expire, so it stays in `sessions`.
 
 **Before stopping a daemon,** a program should be sure it started that process itself (`started_by` is a label, not proof),
 and ask its user if `open_connections` isn't 0, `active_sessions` isn't empty, or `sessions` has any name but `default`.
@@ -70,19 +71,23 @@ each flow as it is recorded and again when a paced one finishes. Each event's `d
 | Event | `data` | Meaning |
 |---|---|---|
 | `flows` | `{flows: [...]}` | New and changed flows, oldest change first, at most 1,000. One with an `id` you already hold replaces it. The only event with an SSE `id` |
-| `reset` | `{}` | The rows you hold are not this session's any more: drop them. Sent when the session is reset, or when the cursor you resumed with is not from this session since its last reset (a new session of the same name, a restarted daemon). The stream goes on |
+| `reset` | `{}` | The rows you hold are not this session's any more: drop them. Sent when the session is reset, or when the cursor you resumed with is older than this session's last reset (a new session of the same name, a restarted daemon). A cursor from another session that is still live can't be told apart: keep a cursor with its session. The stream goes on |
 | `gap` | `{}` | Changes you had not seen were dropped to make room (the newest 10,000 flows are kept). What follows is what is left |
-| `end` | `{}` | The session ended, and you have its last flows. The connection closes |
+| `end` | `{}` | The session ended, and you have its last flows. The response ends (over HTTP/1.1 the connection may stay open) |
 
 - **Resuming:** the SSE `id` is a change number, not a flow id. Send the last one back as `Last-Event-ID` (or `?since=`,
   which the header overrides) and the stream continues after it, with nothing missed or repeated. Without one, or with
   `since=0`, it starts from the oldest flow kept. `reset` and `gap` are always followed by a `flows` event carrying the
   new `id`, even if it has no rows. After `end`, don't reconnect: a session of that name made later is a different one.
-- **`batch_ms`** (default 16, at most 1000): how long to gather changes before sending them as one event.
+- **`batch_ms`** (default 16, at most 1000): how long to gather changes before sending them as one event. A backlog
+  is sent at once, in events of 1,000 flows.
 - A slow client is never queued for: it gets larger events, or a `gap` once it falls 10,000 flows behind. Read events as
   they arrive and do the slow work on all of them at once, not once per event.
 - An open stream counts as activity, so a watched session doesn't expire; its idle time starts when the stream closes. A
+  viewer should stream only the session on screen, or a crashed test's session and port stay for as long as it is open. A
   comment line every 15 seconds keeps a quiet connection open.
+- A daemon that has the stream lists `flow_stream` in `/v1/health`'s `features`. Check that first: an older one answers
+  404, as a missing session does.
 - A browser's `EventSource` can't send the `Authorization` header; use `fetch` and read the body.
 
 ## Waiting and asserting

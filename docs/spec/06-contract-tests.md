@@ -55,11 +55,12 @@ src/, and adapters/npm/test. A case marked **planned** describes something not b
 
 26. A paced flow is sent when it starts and again when it finishes.
 27. Resuming after the last event id sends every change since, once, in order, across pages.
-28. Changes dropped before they were sent are reported with `gap`, once.
+28. Changes dropped before they were sent are reported with `gap`, once per loss, however far behind the client is.
 29. A reset sends `reset`, to open and resuming streams, and the stream goes on.
 30. When the session ends, the stream sends its last flows, then `end`, and closes.
 31. A new session of the same name is never streamed as the old one: the open stream ends, and a resume says `reset`.
 32. A stream whose client left is dropped; until then it keeps the session from expiring.
+33. Under steady traffic, a stream sends at most one event per `batch_ms`.
 
 ## MCP
 

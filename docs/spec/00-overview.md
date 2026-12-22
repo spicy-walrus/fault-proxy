@@ -25,27 +25,32 @@
 
 ## Architecture
 
+How a device's traffic gets through:
+
 ```mermaid
-flowchart LR
-  subgraph Clients
-    T[Test runner<br/>Mobilewright / Playwright] -->|HTTP| API
-    M[Maestro flow<br/>runScript http.post] -->|HTTP| API
-    A[AI agent] -->|MCP stdio| MCP
-    C[CLI] -->|HTTP| API
-  end
-  subgraph fault-proxy
-    API[Control API<br/>127.0.0.1] --> E
-    MCP[MCP server] --> E
-    E[Rule engine<br/>sessions · rules · expectations] --> P
-    P[Proxy core - Rama<br/>CONNECT · TLS MITM · h1/h2] --> F[(Flow log<br/>summary · HAR)]
-    WG[WireGuard listener<br/>userspace] --> P
-  end
-  D1[Android emulator / phone] -->|explicit proxy| P
-  D2[iPhone / Android phone] -->|WireGuard tunnel| WG
-  S[iOS Simulator] --> PX[Proxyman NE] -->|External Proxy| P
-  P -->|upstream| U[(Real API)]
-  P -.optional forward.-> PX2[Proxyman for viewing]
+flowchart TD
+  D1[Emulator, phone<br/>or browser] -->|proxy setting| P
+  D2[iPhone or<br/>Android phone] -->|WireGuard| P
+  S[iOS Simulator] --> X[Proxyman] -->|External Proxy| P
+  P[fault-proxy<br/>serve] --> U[Real API]
+  P -.->|optional| V[Another proxy,<br/>such as Proxyman] -.-> U
 ```
+
+Who controls it. The MCP server is a client of the control API, like the CLI:
+
+```mermaid
+flowchart TD
+  T[Test runner,<br/>Maestro or CLI] -->|HTTP| API
+  A[AI agent] -->|stdio| MCP[fault-proxy<br/>mcp] -->|HTTP| API
+  subgraph daemon[fault-proxy serve]
+    API[Control API,<br/>127.0.0.1] -->|arms| E[Rule engine]
+    API -->|reads| F[Flow log]
+    P[Proxy core] -->|asks| E
+    P -->|records| F
+  end
+```
+
+The main flows, one picture each: [How it works, in diagrams](../flows.md).
 
 ## Modes
 
@@ -70,7 +75,7 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 
 - **Target hosts**: hosts the proxy decrypts. Everything else is tunnelled without decryption.
 - **Session**: a named scope for one test or device. Holds armed rules, counters and the flow log. Sessions are
-  isolated by client: WireGuard peer, source address, or an explicit `X-Fault-Session` header for browsers.
+  isolated by client: its own proxy port, WireGuard peer, source address, or an explicit `X-Fault-Session` header for browsers.
 - **Rule**: match → action, with limits. See [01 Rules](01-rules.md).
 - **Scenario**: a named, versioned bundle of rules loaded from a file and armed together.
 - **Expectation**: an assertion about traffic ("POST /x happened once with keys a, b"), checked on demand or at

@@ -1014,7 +1014,9 @@ pub struct CreateSession {
     seed: Option<u64>,
     /// A rules document (YAML or JSON) to start the session with.
     document: Option<String>,
-    /// End the session after this long idle (no traffic, no API calls). Default 1800; 0 = never.
+    /// End the session after this long idle (no traffic, no API calls); 0 = never. Default: never for one that claims a
+    /// `wireguard_peer` or a `source`, else 1800. A device still connected then carries on without this session's rules
+    /// and write block: its writes reach the real API.
     ttl_secs: Option<u64>,
     /// Keep redacted JSON response bodies of forwarded requests, for `fixture from-flow`. Off by default.
     capture_bodies: Option<bool>,

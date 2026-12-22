@@ -507,6 +507,21 @@ async fn an_upstream_proxy_that_comes_back_is_used_at_once() {
 }
 
 #[tokio::test]
+async fn a_phone_left_alone_keeps_its_session_and_its_write_block() {
+    let h = harness("version: 1\n", true).await;
+    let lane = |more: &str| format!(r#"{{"name": "phone", "client": {{"source": "127.0.0.1"}}, "document": "version: 1\ntargets: [localhost]\n"{more}}}"#);
+    let pay = "POST /v1/pay HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let days = Instant::now() + Duration::from_secs(3 * 24 * 60 * 60);
+    h.control.ok("POST", "/v1/sessions", Some(&lane(""))).await.unwrap();
+    assert!(h.shared.sessions.lock().unwrap().expire(days).is_empty(), "nothing takes its traffic when it ends");
+    assert!(https(&h, &h.proxy_ca, pay).await.unwrap().starts_with("HTTP/1.1 403"));
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0);
+    h.control.ok("DELETE", "/v1/sessions/phone", None).await.unwrap();
+    h.control.ok("POST", "/v1/sessions", Some(&lane(r#", "ttl_secs": 60"#))).await.unwrap();
+    assert_eq!(h.shared.sessions.lock().unwrap().expire(days), ["phone"], "an idle limit that was asked for is kept");
+}
+
+#[tokio::test]
 async fn a_websocket_says_why_it_closes() {
     let h = harness("version: 1\ntargets: [localhost]\nrules:\n  - match: { query: { ruled: '1' } }\n    forward: {}\n", true).await;
     let (h1, ..) = upstream(&h._scope, Arc::default(), false).await;

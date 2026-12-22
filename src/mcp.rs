@@ -68,7 +68,9 @@ pub struct NewSession {
     pub document: Option<String>,
     /// Switch this connection to the new session (default true).
     pub r#use: Option<bool>,
-    /// End it after this many idle seconds (no traffic, no API calls). Default 1800; 0 = never.
+    /// End it after this many idle seconds (no traffic, no API calls); 0 = never. Default: never with wireguard_peer or source, else
+    /// 1800. A device still connected then carries on without this session's rules and write block: its writes
+    /// reach the real API.
     pub ttl_secs: Option<u64>,
     /// Keep redacted JSON response bodies of forwarded requests, for fixture_from_flow.
     pub capture_bodies: Option<bool>,

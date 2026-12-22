@@ -263,7 +263,9 @@ enum SessionAction {
         /// Label stored as written in the run (up to 80 characters).
         #[arg(long, requires = "save_run")]
         label: Option<String>,
-        /// End it after this many idle seconds (no traffic, no API calls). Default 1800; 0 = never.
+        /// End it after this many idle seconds (no traffic, no API calls); 0 = never. Default: never with --peer or --source, else
+        /// 1800. A device still connected then carries on without this session's rules and write block: its writes
+        /// reach the real API.
         #[arg(long)]
         ttl: Option<u64>,
         /// Keep redacted JSON response bodies of forwarded requests, for `fixture from-flow`.

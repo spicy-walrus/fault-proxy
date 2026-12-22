@@ -206,7 +206,7 @@ A secret under any other name stays visible. So does one inside a longer string,
 | GET | `/v1/sessions/{id}/flows/{flow}/explain` | What the rules armed now would do with that request: see [Dry run of a flow](#dry-run-of-a-flow) |
 | GET | `/v1/sessions/{id}/flows/{flow}/body` | The captured JSON body of a forwarded flow, [masked by name](#what-is-masked) (sessions with `capture_bodies` on, optional `redact` key list). The body streams to the client unchanged while a copy is kept: JSON up to 256 KB, the last 50 per session The backend is asked for an uncompressed reply (`Accept-Encoding: identity`), whatever the app asked for: a compressed one can't be kept. A HEAD or a request for a range is left as it is |
 | POST | `/v1/sessions/{id}/flows/{flow}/change` | Give the app a changed answer to its next request like this one: see [Changing an answer](#changing-an-answer) |
-| POST | `/v1/sessions/{id}/capture` | `{on: true}` keeps answers from now on, `{on: false}` stops and drops the kept ones → `{capture_bodies}` |
+| POST | `/v1/sessions/{id}/capture` | `{on: true}` keeps answers from now on, `{on: false, turn?}` stops and drops the kept ones → `{capture_bodies, turn?}`. Each time it is turned on gives a `turn`. Give it back when you turn it off: answers are kept until everyone who asked is done, and `capture_bodies` says whether they still are. Without a `turn` they stop for all. Creating a session with `capture_bodies: true` gives one too, `capture_turn` |
 | — | `http://fault-proxy.test/` through the proxy | The CA certificate as a download, for a device whose proxy is set to fault-proxy (`.test` never resolves elsewhere). Over WireGuard, `http://<gateway>/` or `/ca.crt` (GET or HEAD; anything else there is a 404) |
 | GET | `/v1/sessions/{id}/har` | HAR 1.2 export: method, URL (path only, never the query), status, timing (a throttled flow's time runs to the end of its paced body), `_outcome`, `_rule` and, where there was no answer, `_reached` per request, and `_to` when a rule sent it to another server (connection-only flows left out); response content only for captured bodies (already redacted); no header values or request bodies. `?share=1`: id-like path segments (all digits, a UUID, or 16+ letters-and-digits with a digit) become `{id}`, and no bodies or `_to` are included |
 | GET | `/v1/sessions/{id}/summary` | Counts per rule and outcome, expectation results |
@@ -278,7 +278,7 @@ request with that method, host and path. `body` is an edited copy of what `.../b
   is one whose request the app gave up on: its row reads `abandoned` with the change as its `rule`, and the next answer is unchanged. The
   request loses `If-None-Match` and `If-Modified-Since`: a 304 has nothing in it to change.
 - **In a list, a change lands on the item that was edited or on none.** The answer must have as many items, and each edited item
-  must still show what the copy shows, the old value of the edited field too. If the API added an order on top meanwhile, the answer
+  must still show what the copy shows, the old value of the edited field too, with the same fields and no more. If the API added an order on top meanwhile, the answer
   passes as `rewrite-skipped`. Two items that look the same in every visible field can't be told apart.
 - **A write** is answered with the edited copy and not sent (`how: instead`). **The next one like it is sent**, if `allow_writes` allows it.
   Changed to a status of 400 or more, it stays so for every later request like it, until you undo it (`until_undone: true`): an app may

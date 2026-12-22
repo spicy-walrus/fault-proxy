@@ -49,7 +49,7 @@ Client config example (Claude Code / Codex):
 
 | Tool | Hints | Purpose |
 |---|---|---|
-| `session_create` | — | `{name, wireguard_peer?, source?, port?, document?, ttl_secs?, capture_bodies?, no_cache?, save_run?, label?, use?: true}`; switches to it unless `use: false`. With `save_run`, keep the `run_id` it returns |
+| `session_create` | — | `{name, wireguard_peer?, source?, port?, document?, ttl_secs?, capture_bodies?, no_cache?, save_run?, label?, use?: true}`; switches to it unless `use: false`. With `save_run`, keep the `run_id` it returns; with `capture_bodies`, the `capture_turn` |
 | `session_use` | idempotent | Make every other tool act on this session |
 | `session_list` | read-only | Sessions with rule and flow counts, and which one this connection uses |
 | `session_summary` | read-only | Counts per rule and outcome, expectation results, blocked writes |
@@ -90,7 +90,7 @@ segment, a trailing `**`), and optionally `method`, `host` and `times`; probabil
 |---|---|---|
 | `flows_list` | read-only | Filter by host, path, method, status, outcome, rule, since; `limit` 20 by default (max 1000), empty fields left out; with `since`, the oldest page after it |
 | `flow_get` | read-only | One flow and a cURL command for its method and URL (no headers, body or query are kept). `include_body` adds `answer: {status, body, redacted}`, or null and `no_answer` with the reason |
-| `capture_set` | destructive, idempotent | `{on}`: keep the session's JSON answers from now on, or stop and drop them |
+| `capture_set` | destructive | `{on, turn?}`: keep the session's JSON answers from now on, or stop and drop them. Turning it on returns a `turn`; turning it off with that `turn` leaves it on for anyone else who asked |
 | `change_answer` | — | `{flow, body?, status?, id?, arm?: true}`: [change that flow's answer](02-control-api.md#changing-an-answer) for the app's next request like it → `how`, `until_undone`, `note`, the `id` that undoes it and a summary of the rule. `arm: false` returns the rule itself, to keep |
 | `har_export` | writes a new file | Write a redacted HAR to a new local file (an existing one is refused); `share: true` for a share-safe one (refused if the daemon ignored it); returns the path and entry count. Shared or not, review a HAR before it leaves the machine: names and hosts remain |
 

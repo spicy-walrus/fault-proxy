@@ -158,6 +158,8 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 94. A change with an id doesn't replace one without.
 95. A change refused because another rule has its id leaves the one that was there armed.
 96. A used-up change goes when another for the same request or with its id is armed: a reset doesn't bring it back, and its id is free.
+101. An edit in a row with hidden values lands only on a row with the same fields and no more, and a field that was null must still be.
+102. Answers are kept until everyone who asked has given its turn back, whoever asked last. Turned off without one, they stop for all.
 
 ## Following on the command line
 

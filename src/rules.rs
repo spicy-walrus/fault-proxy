@@ -103,20 +103,31 @@ pub enum HeaderMatch {
     Regex { regex: String },
 }
 
-#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BodyCheck {
     pub pointer: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // `null` is a value too. Not a doc comment: the generated npm type would then be an object only.
+    #[serde(default, deserialize_with = "given", skip_serializing_if = "Option::is_none")]
     pub equals: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exists: Option<bool>,
+    /// An object with exactly this many fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<usize>,
+}
+
+/// A value that was given, if only `null`.
+pub(crate) fn given<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
 }
 
 impl BodyCheck {
     pub fn holds(&self, body: Option<&Value>) -> bool {
         let found = body.and_then(|b| b.pointer(&self.pointer));
-        self.exists.is_none_or(|e| found.is_some() == e) && self.equals.as_ref().is_none_or(|want| found == Some(want))
+        self.exists.is_none_or(|e| found.is_some() == e)
+            && self.equals.as_ref().is_none_or(|want| found == Some(want))
+            && self.fields.is_none_or(|n| found.and_then(Value::as_object).is_some_and(|o| o.len() == n))
     }
 }
 
@@ -593,8 +604,8 @@ fn pointer_problem(p: &str) -> Option<String> {
 }
 
 fn check_body(checks: &[BodyCheck]) -> Vec<String> {
-    let empty = |c: &&BodyCheck| c.equals.is_none() && c.exists.is_none();
-    let nothing = checks.iter().filter(empty).map(|c| format!("the check of {:?} needs equals or exists", c.pointer));
+    let empty = |c: &&BodyCheck| c.equals.is_none() && c.exists.is_none() && c.fields.is_none();
+    let nothing = checks.iter().filter(empty).map(|c| format!("the check of {:?} needs equals, exists or fields", c.pointer));
     checks.iter().filter_map(|c| pointer_problem(&c.pointer)).chain(nothing).collect()
 }
 

@@ -1,4 +1,26 @@
 {
+  "CaptureReply": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "capture_bodies": {
+        "description": "Whether answers are kept now. After turning it off with a `turn`: true while somebody else still wants them.",
+        "type": "boolean"
+      },
+      "turn": {
+        "description": "To give back when turning it off. Only in the reply to turning it on.",
+        "format": "uint64",
+        "minimum": 0,
+        "type": [
+          "integer"
+        ]
+      }
+    },
+    "required": [
+      "capture_bodies"
+    ],
+    "title": "CaptureReply",
+    "type": "object"
+  },
   "ChangeReply": {
     "$defs": {
       "Answer": {
@@ -61,6 +83,14 @@
           "exists": {
             "type": [
               "boolean"
+            ]
+          },
+          "fields": {
+            "description": "An object with exactly this many fields.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer"
             ]
           },
           "pointer": {
@@ -1566,6 +1596,14 @@
               "boolean"
             ]
           },
+          "fields": {
+            "description": "An object with exactly this many fields.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer"
+            ]
+          },
           "pointer": {
             "type": "string"
           }
@@ -2607,6 +2645,14 @@
   "SessionCreated": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "properties": {
+      "capture_turn": {
+        "description": "With `capture_bodies`: to give back when the answers aren't wanted any more, as turning it on gives.",
+        "format": "uint64",
+        "minimum": 0,
+        "type": [
+          "integer"
+        ]
+      },
       "name": {
         "type": "string"
       },

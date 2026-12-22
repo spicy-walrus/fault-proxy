@@ -46,7 +46,7 @@ In YAML, quote any path that contains `{name}` (`path: "/v1/accounts/{id}/bills"
 | `path_regex` | Alternative to `path`; anchored |
 | `query` | Map of name → exact value, or `{present: true}` / `{absent: true}` |
 | `headers` | Map of lowercase name → exact value or `{regex: ...}` |
-| `body` | List of JSON Pointer checks: `{pointer: /items/0/id, equals: ...}` or `{pointer: ..., exists: true}` |
+| `body` | List of JSON Pointer checks: `{pointer: /items/0/id, equals: ...}` (`null` is a value too), `{pointer: ..., exists: true}` or `{pointer: ..., fields: 3}` (an object with exactly three fields) |
 
 ## Actions
 

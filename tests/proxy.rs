@@ -1140,7 +1140,14 @@ async fn an_agent_keeps_an_answer_reads_it_and_changes_the_next_one() {
     }
     assert!(agent.call("rules_explain", json!({"document": TARGET, "method": "GET", "url": "https://localhost/"})).await.is_ok());
 
+    // Somebody else asked too: giving one's own turn back leaves theirs.
+    let turn = |v: &serde_json::Value| v["turn"].as_u64().unwrap();
+    let mine = turn(&agent.call("capture_set", json!({"on": true})).await.unwrap());
+    let off = agent.call("capture_set", json!({"on": false, "turn": mine})).await.unwrap();
+    assert_eq!(off["capture_bodies"], true, "{off}");
     assert_eq!(agent.call("capture_set", json!({"on": false})).await.unwrap()["capture_bodies"], false);
+    let made = agent.call("session_create", json!({"name": "kept", "capture_bodies": true, "use": false})).await.unwrap();
+    assert!(made["capture_turn"].is_u64(), "{made}");
     assert!(agent.call("flow_get", json!({"flow": id, "include_body": true})).await.unwrap()["answer"].is_null(), "dropped");
 }
 
@@ -4544,6 +4551,44 @@ async fn used_up_changes_do_not_come_back_or_hold_their_id() {
     let (status, made) = change(other, "studio", 501).await;
     assert_eq!((status, made.get("replaced")), (201, None), "{made}");
     assert!(https_via(&h, e.1, &h.proxy_ca, &get("/v1/other")).await.unwrap().starts_with("HTTP/1.1 501"));
+}
+
+#[tokio::test]
+async fn answers_are_kept_until_everyone_who_asked_is_done() {
+    // [102]
+    let h = harness("version: 1\n", false).await;
+    let e = Editing::new(&h, r#"{"n":1}"#).await; // made with capture_bodies: that is one who asked
+    let capture = async |body: serde_json::Value| { let (status, v) = e.call("/capture", body).await; assert_eq!(status, 200, "{v}"); v };
+    let kept = async || h.control.call("GET", "/v1/sessions/lane/flows/1/body", None).await.unwrap().0 == 200;
+    let on = async || h.control.ok("GET", "/v1/sessions/lane", None).await.unwrap()["capture_bodies"] == true;
+    let (app, script) = (capture(serde_json::json!({"on": true})).await, capture(serde_json::json!({"on": true})).await);
+    assert!(app["turn"].is_u64() && app["turn"] != script["turn"], "{app} {script}");
+    let off = async |turn: &serde_json::Value| capture(serde_json::json!({"on": false, "turn": turn})).await;
+    // The one who asked last is done, then the one before: the creator still wants them.
+    for turn in [&script["turn"], &app["turn"]] {
+        assert_eq!(off(turn).await, serde_json::json!({"capture_bodies": true}));
+        assert!(kept().await && on().await, "nothing was dropped");
+    }
+    // A turn given back twice, or never given out, takes nobody's place.
+    for turn in [&app["turn"], &7.into()] {
+        assert_eq!(off(turn).await["capture_bodies"], true);
+    }
+    // Without one it stops for all, as before.
+    assert_eq!(capture(serde_json::json!({"on": false})).await, serde_json::json!({"capture_bodies": false}));
+    assert!(!kept().await && !on().await);
+    // The last one out stops it.
+    let (a, b) = (capture(serde_json::json!({"on": true})).await, capture(serde_json::json!({"on": true})).await);
+    assert_eq!((off(&a["turn"]).await["capture_bodies"].clone(), off(&b["turn"]).await["capture_bodies"].clone(), on().await), (true.into(), false.into(), false));
+    assert_eq!(e.call("/capture", serde_json::json!({"on": true, "turn": 1})).await.0, 400);
+    // Whoever makes a session that keeps answers gets a turn to give back too, and nobody else does.
+    for (body, given) in [(r#"{"name":"made","capture_bodies":true}"#, true), (r#"{"name":"plain"}"#, false)] {
+        let made = h.control.ok("POST", "/v1/sessions", Some(body)).await.unwrap();
+        assert_eq!(made["capture_turn"].is_u64(), given, "{made}");
+        if given {
+            let left = h.control.ok("POST", "/v1/sessions/made/capture", Some(&serde_json::json!({"on": false, "turn": made["capture_turn"]}).to_string())).await.unwrap();
+            assert_eq!(left["capture_bodies"], false);
+        }
+    }
 }
 
 #[tokio::test]

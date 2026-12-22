@@ -99,6 +99,10 @@ export interface Match {
 export interface BodyCheck {
   equals?: unknown;
   exists?: boolean | null;
+  /**
+   * An object with exactly this many fields.
+   */
+  fields?: number | null;
   pointer: string;
 }
 export interface Respond {
@@ -273,6 +277,7 @@ export type Count =
 export type SaveState = "saved" | "failed" | "uncertain";
 
 export interface ControlReplies {
+  CaptureReply?: CaptureReply;
   ChangeReply?: ChangeReply;
   DeletedRun?: DeletedRun;
   DevicesReply?: DevicesReply;
@@ -293,6 +298,16 @@ export interface ControlReplies {
   SimulatorDetached?: SimulatorDetached;
   SimulatorReply?: SimulatorReply;
   VerifyReply?: VerifyReply;
+}
+export interface CaptureReply {
+  /**
+   * Whether answers are kept now. After turning it off with a `turn`: true while somebody else still wants them.
+   */
+  capture_bodies: boolean;
+  /**
+   * To give back when turning it off. Only in the reply to turning it on.
+   */
+  turn?: number;
 }
 export interface ChangeReply {
   arm?: number;
@@ -644,6 +659,10 @@ export interface SavedRule {
   window_ms: number | null;
 }
 export interface SessionCreated {
+  /**
+   * With `capture_bodies`: to give back when the answers aren't wanted any more, as turning it on gives.
+   */
+  capture_turn?: number;
   name: string;
   port: number | null;
   run_id?: string;

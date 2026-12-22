@@ -53,8 +53,11 @@ pub struct ChangeAnswer {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct CaptureSet {
-    /// false also drops the answers kept so far.
+    /// false also drops the answers kept so far, once nobody else wants them kept.
     pub on: bool,
+    /// With `on: false`: the `turn` that turning it on gave (from session_create: `capture_turn`). Only that one is given back,
+    /// and answers are still kept for anyone else who asked. Without it, they stop for all.
+    pub turn: Option<u64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -534,9 +537,9 @@ impl FaultProxyMcp {
         Ok(result)
     }
 
-    #[tool(description = "Keep this session's JSON answers from now on (sensitive keys masked, the last 50), or stop and drop them.", annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
+    #[tool(description = "Keep this session's JSON answers from now on (sensitive keys masked, the last 50), or stop and drop them. Turning it on returns a `turn`: give it back when you turn it off, so that it stays on for others who asked.", annotations(destructive_hint = true, open_world_hint = false))]
     async fn capture_set(&self, Parameters(p): Parameters<CaptureSet>) -> Result<CallToolResult, McpError> {
-        self.api("POST", &format!("{}/capture", self.s()), Some(json!({"on": p.on}).to_string())).await
+        self.api("POST", &format!("{}/capture", self.s()), Some(json!({"on": p.on, "turn": p.turn}).to_string())).await
     }
 
     #[tool(description = "Change a flow's answer for the app's next request like it: another status, or an edited body. A read still goes to the API and gets its answer with your edits; a write is answered here and not sent. `note` says what happens next. Undo with rule_disarm.", annotations(open_world_hint = false))]

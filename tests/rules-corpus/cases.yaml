@@ -9,6 +9,7 @@ valid:
   - rule: { match: {}, pass: true }
   - rule: { match: { method: get, path: "/a/{id}/**", query: { a: x, b: { present: false } }, headers: { X-App: "1" }, body: [] }, block: { status: 451 } }
   - rule: { match: { method: PROPFIND, body: [{ pointer: "", exists: true }, { pointer: /a~1b/~0, equals: 1, exists: true }] }, respond: { sequence: [{ status: 503 }, { body: null }] } }
+  - rule: { match: { body: [{ pointer: /a, fields: 3 }, { pointer: /a, fields: 0, exists: true }, { pointer: /b, equals: null }] }, pass: true }
   - rule: { match: {}, forward: { delay_ms: 600000, rewrite: { merge: [1], only_status: [200, 404] } } }
   - rule: { match: {}, forward: { to: "http://172.16.0.1:65535" } }
   - rule: { match: {}, respond: { status: 200, body_file: "a../b.json" } }
@@ -62,7 +63,7 @@ invalid:
   - { rejects: "a pointer starts with /", rule: { match: { body: [{ pointer: a/b, exists: true }] }, pass: true } }
   - { rejects: "a pointer starts with /", rule: { match: { body: [{ pointer: /a~2, exists: true }] }, pass: true } }
   - { rejects: "a pointer starts with /", rule: { match: {}, forward: { rewrite: { set: [{ pointer: a, value: 1 }] } } } }
-  - { rejects: "needs equals or exists", rule: { match: { body: [{ pointer: /a }] }, pass: true } }
+  - { rejects: "needs equals, exists or fields", rule: { match: { body: [{ pointer: /a }] }, pass: true } }
   - { rejects: "path_regex is empty", rule: { match: { path_regex: "" }, pass: true } }
   - { rejects: "* is only allowed", rule: { match: { path: "/a*/**" }, pass: true } }
   - { rejects: "* is only allowed", rule: { match: { path: "/a**" }, pass: true } }

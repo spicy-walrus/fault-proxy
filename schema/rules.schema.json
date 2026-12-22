@@ -200,6 +200,11 @@
               "equals": {},
               "exists": {
                 "type": "boolean"
+              },
+              "fields": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "An object with exactly this many fields."
               }
             },
             "anyOf": [
@@ -211,6 +216,11 @@
               {
                 "required": [
                   "exists"
+                ]
+              },
+              {
+                "required": [
+                  "fields"
                 ]
               }
             ]

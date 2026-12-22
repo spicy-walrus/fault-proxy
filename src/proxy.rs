@@ -579,10 +579,10 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         let mut sessions = shared.sessions.lock().map_err(|_| anyhow!("sessions lock poisoned"))?;
         let req = engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: json.as_ref(), body_len: bytes.len() };
         match sessions.by_instance_mut(session) {
-            Some(s) if s.engine.is_target(&host) => (s.engine.decide(&req, started), s.no_cache, s.capture),
+            Some(s) if s.engine.is_target(&host) => (s.engine.decide(&req, started), s.no_cache, s.capturing()),
             // Decrypted because another session targets this host: this one's rules don't apply, but the write block
             // does. A device whose own session has ended lands here while other tests still run.
-            Some(s) if s.engine.may_send(&req) => (Decision::Forward, false, s.capture),
+            Some(s) if s.engine.may_send(&req) => (Decision::Forward, false, s.capturing()),
             Some(_) => (Decision::Blocked, false, false),
             // The session ended (or was replaced) while this request was arriving: never send a write on without the
             // policy it came in under, and never judge it by another session's rules.
@@ -735,7 +735,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                         let Some(first) = crate::capture::redact_json(&bytes, &keys) else { return };
                         if let Ok(mut s) = shared.sessions.lock()
                             && let Some(s) = s.by_instance_mut(session)
-                            && s.capture // turned off meanwhile: nothing more is kept
+                            && s.capturing() // turned off meanwhile: nothing more is kept
                             && s.flows.get(id).is_some()
                         {
                             // Keys added while this ran (a scenario armed): redact again with them, rarely, under the lock.

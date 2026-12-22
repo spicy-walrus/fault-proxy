@@ -9,10 +9,17 @@ pub fn request(method: &str, h: &mut HeaderMap) {
     if method != "GET" && method != "HEAD" {
         return;
     }
-    h.remove(header::IF_NONE_MATCH);
-    h.remove(header::IF_MODIFIED_SINCE);
+    revalidate(method, h);
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+}
+
+/// For a read: get the whole answer, not a `304`, which has nothing in it to change.
+pub fn revalidate(method: &str, h: &mut HeaderMap) {
+    if method == "GET" || method == "HEAD" {
+        h.remove(header::IF_NONE_MATCH);
+        h.remove(header::IF_MODIFIED_SINCE);
+    }
 }
 
 /// Make a response (forwarded or served by a rule) one the app won't keep or revalidate.

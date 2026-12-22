@@ -4,6 +4,7 @@ pub mod body;
 pub mod ca;
 pub mod ca_page;
 pub mod capture;
+pub mod change;
 pub mod client;
 pub mod control;
 pub mod device;

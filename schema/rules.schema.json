@@ -398,6 +398,10 @@
                 ]
               }
             },
+            "only_if": {
+              "description": "Only when the real body passes all of these; otherwise it is passed on as it came.",
+              "$ref": "#/$defs/match/properties/body"
+            },
             "only_status": {
               "type": "array",
               "items": {

@@ -143,6 +143,10 @@ export interface Rewrite {
     [k: string]: string | null;
   };
   merge?: unknown;
+  /**
+   * Only when the real body passes all of these; otherwise it is passed on as it came.
+   */
+  only_if?: BodyCheck[];
   only_status?: number[];
   set?: PointerSet[];
   status?: number | null;
@@ -263,6 +267,7 @@ export type Count =
 export type SaveState = "saved" | "failed" | "uncertain";
 
 export interface ControlReplies {
+  ChangeReply?: ChangeReply;
   DeletedRun?: DeletedRun;
   DevicesReply?: DevicesReply;
   DoctorReply?: DoctorReply;
@@ -281,6 +286,27 @@ export interface ControlReplies {
   SessionsReply?: SessionsReply;
   SimulatorDetached?: SimulatorDetached;
   SimulatorReply?: SimulatorReply;
+}
+export interface ChangeReply {
+  arm?: number;
+  /**
+   * `next_answer`: the API's next answer is changed on its way to the app. `instead`: a write is answered with this and
+   * not sent.
+   */
+  how: string;
+  /**
+   * To disarm it: `DELETE .../rules/{id}?arm=`. Absent when it was not armed.
+   */
+  id?: string;
+  /**
+   * What happens next, for the person.
+   */
+  note: string;
+  rule: Rule;
+  /**
+   * It answers every later request like it too, not only the next: a write changed to an error, which an app may retry.
+   */
+  until_undone: boolean;
 }
 export interface DeletedRun {
   deleted: string;

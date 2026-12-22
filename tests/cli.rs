@@ -341,3 +341,31 @@ fn rules_explain_asks_the_daemon_about_a_flow_or_reads_a_file_never_both() {
     }
     assert_eq!(*seen.lock().expect("seen"), ["GET /v1/sessions/lane/flows/42/explain"]);
 }
+
+#[test]
+fn a_flows_answer_is_changed_from_the_command_line() {
+    let home = tempfile::tempdir().expect("home");
+    let edited = home.path().join("edited.json");
+    with_daemon(home.path(), &[], |run| {
+        for (state, on) in [("on", true), ("off", false)] {
+            assert_eq!(printed(&run(&["capture", state])), serde_json::json!({"capture_bodies": on}));
+            assert_eq!(printed(&run(&["session", "list"]))["sessions"].as_array().map(Vec::len), Some(1));
+        }
+        assert!(!run(&["capture", "maybe"]).status.success());
+        assert!(!run(&["change", "1"]).status.success(), "a body or a status");
+        let missing = run(&["change", "1", "--status", "500"]);
+        assert!(String::from_utf8_lossy(&missing.stderr).contains("no flow 1"), "{missing:?}");
+        std::fs::write(&edited, "{ not json").expect("write");
+        let bad = run(&["change", "1", "--body", edited.to_str().expect("utf-8")]);
+        assert!(String::from_utf8_lossy(&bad.stderr).contains("is not JSON"), "{bad:?}");
+    });
+    let (addr, seen) = stub_daemon(|_, _| r#"{"how":"next_answer","rule":{"id":"change-flow-1"}}"#.into());
+    std::fs::write(&edited, "{}").expect("write");
+    let change = |more: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy")).args(["change", "1", "--body"]).arg(&edited).args(more).env("FAULT_PROXY_CONTROL", &addr).env("FAULT_PROXY_SECRET", "x").env_remove("FAULT_PROXY_SESSION").output().expect("run fault-proxy");
+        printed(&out)
+    };
+    assert_eq!(change(&[])["how"], "next_answer");
+    assert_eq!(change(&["--print"]), serde_json::json!({"id": "change-flow-1"}), "the rule alone, to keep");
+    assert_eq!(*seen.lock().expect("log"), ["POST /v1/sessions/default/flows/1/change"; 2]);
+}

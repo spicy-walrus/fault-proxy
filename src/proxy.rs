@@ -393,19 +393,19 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     // A refused write has no flow to record once its session is gone.
     let ended_reply = || json_response(StatusCode::FORBIDDEN, r#"{"error":"blocked-by-fault-proxy","reason":"the session ended before this write was sent"}"#);
 
-    let (decision, no_cache) = {
+    let (decision, no_cache, capture) = {
         let mut sessions = shared.sessions.lock().map_err(|_| anyhow!("sessions lock poisoned"))?;
         let req = engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: json.as_ref(), body_len: bytes.len() };
         match sessions.by_instance_mut(session) {
-            Some(s) if s.engine.is_target(&host) => (s.engine.decide(&req, started), s.no_cache),
+            Some(s) if s.engine.is_target(&host) => (s.engine.decide(&req, started), s.no_cache, s.capture),
             // Decrypted because another session targets this host: this one's rules don't apply, but the write block
             // does. A device whose own session has ended lands here while other tests still run.
-            Some(s) if s.engine.may_send(&req) => (Decision::Forward, false),
-            Some(_) => (Decision::Blocked, false),
+            Some(s) if s.engine.may_send(&req) => (Decision::Forward, false, s.capture),
+            Some(_) => (Decision::Blocked, false, false),
             // The session ended (or was replaced) while this request was arriving: never send a write on without the
             // policy it came in under, and never judge it by another session's rules.
-            None if write => (Decision::Blocked, false),
-            None => (Decision::Forward, false),
+            None if write => (Decision::Blocked, false, false),
+            None => (Decision::Forward, false, false),
         }
     };
     if no_cache {
@@ -413,9 +413,15 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     }
     // A HEAD has no body to work on. A range is part of the file as it was first sent: the app would join two different ones.
     let head = method == "HEAD";
-    let plain = !head && !parts.headers.contains_key(header::RANGE) && matches!(&decision, Decision::Rule { action, .. } if works_on_text(action));
-    if plain {
+    let whole = !head && !parts.headers.contains_key(header::RANGE);
+    let plain = whole && matches!(&decision, Decision::Rule { action, .. } if works_on_text(action));
+    // Only JSON it can read is kept.
+    let kept = whole && capture && matches!(&decision, Decision::Forward | Decision::Rule { action: Action::Pass(_), .. });
+    if plain || kept {
         parts.headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+    }
+    if let Decision::Rule { from_flow: true, .. } = &decision {
+        crate::nocache::revalidate(&method, &mut parts.headers);
     }
     let arm = match &decision {
         Decision::Rule { arm, .. } | Decision::NotAllowedThere { arm, .. } => Some(*arm),
@@ -507,7 +513,6 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             match resp {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
-                    let capture = shared.sessions.lock().is_ok_and(|mut s| s.by_instance_mut(session).is_some_and(|s| s.capture));
                     if !capture || !crate::capture::worth_buffering(resp.headers()) {
                         shared.record(session, flow(Some(status), "forwarded", rule.as_deref()), started);
                         return Ok(resp);
@@ -526,6 +531,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                         let Some(first) = crate::capture::redact_json(&bytes, &keys) else { return };
                         if let Ok(mut s) = shared.sessions.lock()
                             && let Some(s) = s.by_instance_mut(session)
+                            && s.capture // turned off meanwhile: nothing more is kept
                             && s.flows.get(id).is_some()
                         {
                             // Keys added while this ran (a scenario armed): redact again with them, rarely, under the lock.
@@ -894,6 +900,9 @@ pub fn rewrite_body(body: &[u8], rw: &Rewrite) -> Result<Vec<u8>> {
         return Ok(body.to_vec());
     }
     let mut doc: Value = serde_json::from_slice(body).context("upstream body is not JSON")?;
+    if let Some(check) = rw.only_if.iter().find(|check| !check.holds(Some(&doc))) {
+        return Err(anyhow!("the answer is not as the rule expects at {}", check.pointer));
+    }
     if let Some(patch) = &rw.merge {
         merge_patch(&mut doc, patch);
     }

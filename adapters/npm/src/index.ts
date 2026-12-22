@@ -4,8 +4,8 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import type { CreateSession, HealthReply, Flow, FlowExplained, FlowsReply, Match, Rule, SessionCreated, SessionEnded } from "./contract.ts";
-export type { ArmedRule, CreateSession, HealthReply, FlowEvent, Flow, FlowExplained, FlowsReply, MarkReply, Match, Problem, Rule, RulesReply, SessionCreated, SessionEnded, SessionInfo, SessionReply, SessionsReply, RunReceipt, SavedRun, RunsReply, DeletedRun, SimulatorDetached, SimulatorReply, Device, DevicesReply, DoctorCheck, DoctorReply } from "./contract.ts";
+import type { ChangeReply, CreateSession, HealthReply, Flow, FlowExplained, FlowsReply, Match, Rule, SessionCreated, SessionEnded } from "./contract.ts";
+export type { ArmedRule, ChangeReply, CreateSession, HealthReply, FlowEvent, Flow, FlowExplained, FlowsReply, MarkReply, Match, Problem, Rule, RulesReply, SessionCreated, SessionEnded, SessionInfo, SessionReply, SessionsReply, RunReceipt, SavedRun, RunsReply, DeletedRun, SimulatorDetached, SimulatorReply, Device, DevicesReply, DoctorCheck, DoctorReply } from "./contract.ts";
 
 type InEveryVersion = "version" | "proxy" | "ca_sha256" | "sessions";
 export type Health = Pick<HealthReply, InEveryVersion> & Partial<HealthReply>;
@@ -272,6 +272,23 @@ export class Session {
    */
   explain(id: number): Promise<FlowExplained> {
     return this.#fp.call("GET", this.#path(`/flows/${id}/explain`), undefined, "explain");
+  }
+
+  /** Keep this session's JSON answers from now on (redacted, the last 50), or stop and drop the kept ones. */
+  async captureBodies(on: boolean): Promise<void> {
+    await this.#fp.call("POST", this.#path("/capture"), { on }, "capture bodies");
+  }
+
+  /**
+   * Give the app a changed answer to its next request like flow `id`: `body` is an edited copy of the kept one, `status` works
+   * without a copy. Values hidden in the copy and left alone stay real. A write is answered with this and not sent; changed to
+   * an error, it stays so until disarmed (`until_undone`), as an app may retry.
+   * With `arm: false`, only returns a rule to keep.
+   */
+  async changeAnswer(id: number, change: { body?: unknown; status?: number; arm?: boolean }): Promise<ChangeReply> {
+    const made = await this.#fp.call<ChangeReply>("POST", this.#path(`/flows/${id}/change`), change, "change answer");
+    if (made.id) this.#owned.set(made.id, made.arm);
+    return made;
   }
 
   /**

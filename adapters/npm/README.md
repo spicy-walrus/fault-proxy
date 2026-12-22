@@ -34,6 +34,10 @@ leaves verifying it to whoever ends the lane.
 
 ### Dry run
 
+`await session.changeAnswer(flow.id, { status: 500 })` changes that flow's answer for the app's next request (a write: until you disarm it, see `until_undone`); with
+`session.captureBodies(true)` you can give an edited `body` too. See
+[Changing an answer](../../docs/spec/02-control-api.md#changing-an-answer).
+
 `(await session.explain(flow.id)).result` says what the rules armed now would do with a flow from `session.flows()`. Nothing is
 sent or counted. It starts with "can't tell" when it depends on something that is
 [not kept](../../docs/spec/02-control-api.md#dry-run-of-a-flow).

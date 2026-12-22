@@ -7,9 +7,15 @@
 
 Make the first HTTPS request fail and the retry succeed. `fault-proxy` lets you test how a browser or mobile app handles errors, slow connections and unexpected responses. It runs on its own. Each test can have its own proxy port, rules and request log.
 
-[Download a release](https://github.com/spicy-walrus/zesty-fault-proxy/releases) for Apple silicon macOS or x86_64 Linux (glibc 2.39 or later, such as Ubuntu 24.04 or Debian 13), or build from a checkout with Rust and CMake (on Linux, libclang too) using `cargo install --locked --path .`. For CI and services in containers, see [the Docker guide](docs/containers.md).
+[Download a release](https://github.com/spicy-walrus/zesty-fault-proxy/releases) for Apple silicon macOS or x86_64 Linux (glibc 2.39 or later, such as Ubuntu 24.04 or Debian 13), or build from a checkout with Rust and CMake (on Linux, libclang too) using `cargo install --locked --path .`. For CI and services in containers, there is an image, `ghcr.io/spicy-walrus/zesty-fault-proxy:0.4.0`: see [the Docker guide](docs/containers.md).
 
-On a Mac:
+With Homebrew:
+
+```sh
+brew install spicy-walrus/tap/fault-proxy
+```
+
+Or by hand, on a Mac:
 
 ```sh
 v=v0.4.0; n=fault-proxy-$v-aarch64-apple-darwin

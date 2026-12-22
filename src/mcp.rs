@@ -899,7 +899,7 @@ fn unknown_argument(tool: &rmcp::model::Tool, arguments: &Map<String, Value>) ->
     // Some clients are said to send a made-up `random_string` to a tool that takes nothing.
     let none = takes.is_none_or(Map::is_empty);
     let odd = arguments.keys().find(|k| takes.is_none_or(|t| !t.contains_key(*k)) && !(none && *k == "random_string"))?;
-    let takes = takes.map_or_else(|| "nothing".into(), |t| t.keys().map(String::as_str).collect::<Vec<_>>().join(", "));
+    let takes = takes.filter(|_| !none).map_or_else(|| "nothing".into(), |t| t.keys().map(String::as_str).collect::<Vec<_>>().join(", "));
     let hint = if odd == "session" { ". Every tool acts on this connection's session: change it with session_use" } else { "" };
     Some(format!("{} has no argument `{odd}`, so nothing was done. It takes: {takes}{hint}", tool.name))
 }

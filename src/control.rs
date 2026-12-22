@@ -532,7 +532,9 @@ async fn route(req: Request, c: &Control) -> Response {
             shared.retarget();
             let mut warnings = Vec::new();
             if let Some(s) = g.get_mut(&req.name) {
-                warnings = s.engine.rule_warnings(&doc.rules);
+                // By the ids they got.
+                let armed: Vec<Rule> = s.engine.armed_rules().into_iter().map(|(at, rule)| Rule { id: Some(at.id), ..rule }).collect();
+                warnings = s.engine.rule_warnings(&armed);
                 s.engine.recording = recording;
                 capture_turn = (req.capture_bodies == Some(true)).then(|| s.capture_on());
                 crate::capture::add_keys(&mut s.redact, req.redact.unwrap_or_default());

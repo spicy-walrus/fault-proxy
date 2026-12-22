@@ -72,6 +72,8 @@ pub struct Journal {
     /// The session and its targets, for `doctor`.
     pub session: String,
     pub hosts: Vec<String>,
+    /// The session's newest flow when it was attached: only later ones can show that the route works.
+    pub newest_flow: u64,
     pub previous: Pac,
     pub switched_off: Vec<Manual>,
     /// Putting back has begun: the previous address, already set but not yet switched off, is still our doing.
@@ -240,7 +242,7 @@ fn location() -> Result<String> {
 /// The journaled service's name now: it may have been renamed since, and others may use the same device.
 fn service_now(dir: &Path, j: &Journal) -> Result<String> {
     let here = location()?;
-    ensure!(here == j.location, "the Simulator was attached in the network location {:?}, and this Mac is now in {here:?}: switch back to {:?}, then fault-proxy restore", j.location, j.location);
+    ensure!(here == j.location, "the Simulator was attached in the network location {:?}, and this Mac is now in {here:?}: switch back to {:?}, then fault-proxy restore. If that location was renamed or removed, switch the automatic proxy off by hand in the one that has it on, then delete {}", j.location, j.location, journal_path(dir).display());
     let same_device = services()?.into_iter().filter(|(_, d)| *d == j.device).map(|(n, _)| n);
     if let Some(ours) = std::iter::once(j.service.clone()).chain(same_device).find(|n| pac(n).is_ok_and(|p| same_pac(&p, j))) {
         return Ok(ours);
@@ -328,7 +330,7 @@ pub fn is_ours(url: &str) -> bool {
 }
 
 /// Journal, then point the primary service at `pac`. A failure part way is undone before it is reported.
-fn change(dir: &Path, held: &File, pac_url: &str, (session, hosts): (String, Vec<String>), replace: bool) -> Result<String> {
+fn change(dir: &Path, held: &File, pac_url: &str, (session, hosts, newest_flow): (String, Vec<String>, u64), replace: bool) -> Result<String> {
     if let Some(j) = journal(dir)? {
         bail!("an earlier Simulator route on {} was not undone: fault-proxy restore", j.service);
     }
@@ -351,7 +353,7 @@ fn change(dir: &Path, held: &File, pac_url: &str, (session, hosts): (String, Vec
         let on: Vec<&str> = previous.on.then_some("automatic proxy (PAC)").into_iter().chain(switched_off.iter().map(|m| m.kind.commands().0)).collect();
         bail!("{service} already has its {} on, set by something else. With --replace it is switched off while attached and put back afterwards", on.join(" and "));
     }
-    let j = Journal { location: location()?, service: service.clone(), device, pac: pac_url.into(), session, hosts, previous, switched_off, restoring: false };
+    let j = Journal { location: location()?, service: service.clone(), device, pac: pac_url.into(), session, hosts, newest_flow, previous, switched_off, restoring: false };
     save(dir, &j)?;
     let changed = j.switched_off.iter().try_for_each(|m| switch(held, &service, m.kind, false)).and_then(|()| set_pac_url(held, &service, pac_url));
     if let Err(e) = changed {
@@ -467,7 +469,13 @@ fn look(hosts: &[String]) -> Result<Vec<String>> {
             }
         }
     }
-    Ok(out.into_iter().collect())
+    const SHOWN: usize = 5;
+    let more = out.len().saturating_sub(SHOWN);
+    let mut out: Vec<String> = out.into_iter().take(SHOWN).collect();
+    if more > 0 {
+        out.push(format!("and {more} more like these"));
+    }
+    Ok(out)
 }
 
 /// The hosts a store holds a current HTTP/3 route to. From a copy, for the owner's eyes only and gone at once: the rows
@@ -484,7 +492,8 @@ fn http3_hosts(store: &Path) -> Result<String> {
             std::fs::copy(log, dir.join("store-wal"))?;
         }
         // Type 1 is HTTP/3; the others are DNS hints and saved TLS sessions.
-        run("sqlite3", &[&copy.to_string_lossy(), "select distinct host from alt_services where type = 1 and expires_time > strftime('%s', 'now')"], None)
+        // Without the user's ~/.sqliterc: a `.mode` there changes how the hosts are printed, and none would match.
+        run("sqlite3", &["-init", "/dev/null", &copy.to_string_lossy(), "select distinct host from alt_services where type = 1 and expires_time > strftime('%s', 'now')"], None)
     };
     let hosts = read();
     std::fs::remove_dir_all(&dir)?;
@@ -522,11 +531,11 @@ pub async fn attach(shared: &Shared, main: SocketAddr, control: SocketAddr, sess
     if let Some(a) = &*slot {
         bail!("the Simulator is attached to session {}: detach it first (one session at a time)", a.session);
     }
-    let (instance, hosts, port) = {
+    let (instance, hosts, newest_flow, port) = {
         let g = shared.sessions.lock().map_err(|_| anyhow::anyhow!("sessions lock poisoned"))?;
         let s = g.get(&session).with_context(|| format!("no session {session}"))?;
         let port = s.client.port.or((session == crate::sessions::DEFAULT).then_some(main.port()));
-        (s.instance, s.engine.hosts(), port.with_context(|| format!("session {session} has no port of its own: fault-proxy session new {session} --port 0"))?)
+        (s.instance, s.engine.hosts(), s.flows.iter().next_back().map_or(0, |f| f.id), port.with_context(|| format!("session {session} has no port of its own: fault-proxy session new {session} --port 0"))?)
     };
     ensure!(!hosts.is_empty(), "session {session} targets no hosts, so there is nothing to route: create it with a rules file that lists targets");
     let ip = if main.ip().is_unspecified() { std::net::Ipv4Addr::LOCALHOST.into() } else { main.ip() };
@@ -534,7 +543,7 @@ pub async fn attach(shared: &Shared, main: SocketAddr, control: SocketAddr, sess
     let script = script(&hosts, &proxy);
     let url = versioned(control, &script);
     shared.simulator.serve(Some(script)); // before the change: macOS may ask at once
-    let (dir, wanted, targets) = (shared.config.config_dir.clone(), url.clone(), (session.clone(), hosts.clone()));
+    let (dir, wanted, targets) = (shared.config.config_dir.clone(), url.clone(), (session.clone(), hosts.clone(), newest_flow));
     let changed = blocking(move || {
         let lock = lock(&dir)?.context("another running fault-proxy daemon has the Simulator route")?;
         let service = change(&dir, &lock, &wanted, targets, replace)?;

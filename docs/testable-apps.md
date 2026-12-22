@@ -86,7 +86,7 @@ fault-proxy; everything else goes direct ([0006](decisions/0006-scoped-pac-for-t
   Simulator loaded the real page of a target it had visited directly before, while attached. A program using URLSession, as
   most native code does, was caught there. fault-proxy can't carry HTTP/3, and Apple documents no way to switch it off. So
   see one of the app's requests in `flows` before you trust a test: `doctor` warns until the session has seen a decrypted
-  one. `attach` and `doctor` also name the apps whose web pages remember an HTTP/3 route to a target; that is a sign, not a
+  one since you attached. `attach` and `doctor` also name the apps whose web pages remember an HTTP/3 route to a target; that is a sign, not a
   proof either way. The remedy is a new Simulator, or deleting the app and installing it again.
 - The Mac's own apps follow the PAC too, so a browser calling a target host shows up in the session, and can use up a
   rule. It can't open a target over plain `http://` meanwhile: fault-proxy answers only HTTPS there.

@@ -88,7 +88,7 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 45. A `networksetup` that hangs holds up neither the PAC nor the daemon's exit, and one that outlives a killed daemon is
     undone too.
 46. Attaching names the apps in running Simulators whose web pages remember an HTTP/3 route to a target, and says when it can't look.
-    `doctor` also warns until the session has seen a decrypted request.
+    `doctor` also warns until the session has seen a decrypted request since attaching.
 47. A forwarded reply never carries the backend's `Alt-Svc`, whatever a rule does with it; one a rule sets itself stays.
 
 ## Devices and doctor

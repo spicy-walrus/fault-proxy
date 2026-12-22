@@ -62,9 +62,9 @@ For a real phone that should send everything (even apps that ignore the Wi-Fi pr
 What is different for the phone while the tunnel is on:
 
 - **No IPv6.** Names get IPv4 addresses only, and the config takes IPv6 into the tunnel, where it is dropped, so that nothing goes around
-  fault-proxy. An app or a server that has only IPv6 doesn't work. **A config made by 0.3.0 lacks this:** print it again with
+  fault-proxy. An app or a server that has only IPv6 doesn't work. **A config made by 0.3.0 lacks this, and `doctor` warns:** print it again with
   `fault-proxy wg peer config pixel --endpoint <LAN IP>` and import it in place of the old one.
-- **A target's plain `http://` is closed.** Use `https`.
+- **A target's plain `http://` is closed.** Use `https`. So is another host's connection once a request on it names a target.
 - **No `HTTPS` DNS records,** so apps don't use Encrypted Client Hello, which hides the host's name. An app that looks names up over HTTPS
   by itself can still use it. If `flows` shows `cloudflare-ech.com` and not your host, that is why: turn off secure DNS in that app.
 

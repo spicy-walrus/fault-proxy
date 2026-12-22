@@ -95,11 +95,11 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
    A request under way fails, but a write may already have reached the API and the app may send it again.
    A later 403 only describes that attempt. If no data has passed yet, the proxy decrypts the connection instead.
    A new connection can still carry writes unread if no session targets its host or the app uses an untargeted IP address.
-   Over WireGuard, a target's plain `http` is closed (`refused`, with the reason), and DNS gives phones no IPv6 addresses and
+   Over WireGuard, a target's plain `http` is closed (`refused`, with the reason), also when a later request on the same connection names it, and DNS gives phones no IPv6 addresses and
    no keys for Encrypted Client Hello, which would hide the name. An app that looks names up itself over HTTPS can still get
    such keys: its connections then show the provider's name, such as `cloudflare-ech.com`, and pass unread.
-   A session that claims a peer or a source has no idle limit unless you set one. Once it has ended, that device's traffic goes on in
-   `default`: stop the app, or turn the tunnel off, first.
+   Only a session with nothing but a port of its own ends when idle, unless you set a limit: its port closes. Once any other has
+   ended, its device's or browser's traffic goes on in `default`: stop the app, or turn the tunnel off, first.
 2. **No blind decryption.** Only `targets` are decrypted. Tunnels to other hosts go to public addresses only
    (never loopback, link-local or private ranges), and resolved addresses are re-checked
    to stop DNS rebinding.

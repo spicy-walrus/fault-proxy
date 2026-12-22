@@ -270,8 +270,8 @@ enum SessionAction {
         /// Label stored as written in the run (up to 80 characters).
         #[arg(long, requires = "save_run")]
         label: Option<String>,
-        /// End it after this many idle seconds (no traffic, no API calls); 0 = never. Default: never with --peer or --source, else
-        /// 1800. A device still connected then carries on without this session's rules and write block: its writes
+        /// End it after this many idle seconds (no traffic, no API calls); 0 = never. Default: 1800 with only --port, which
+        /// closes, else never. A device or browser still connected then carries on without this session's rules and write block: its writes
         /// reach the real API.
         #[arg(long)]
         ttl: Option<u64>,

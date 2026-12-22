@@ -14,8 +14,8 @@ use crate::rules::Document;
 
 pub const DEFAULT: &str = "default";
 pub const HEADER: &str = "x-fault-session";
-/// A session with no traffic and no API calls for this long is ended (its port closes). `default` never expires, nor does
-/// one that claims a peer or a source: that device's traffic would go on in `default`, past this one's write block.
+/// A session with no traffic and no API calls for this long is ended (its port closes). `default` never expires. Nor does
+/// one whose traffic would then go on in `default`, past this one's write block: only a port of its own closes with it.
 pub const DEFAULT_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// Who a connection came from.
@@ -110,7 +110,7 @@ impl Sessions {
             return Err(format!("session {} already claims that client", other.name));
         }
         let engine = Engine::new(doc, seed.unwrap_or(self.seed), now)?;
-        let ttl = (client.wireguard_peer.is_none() && client.source.is_none()).then_some(DEFAULT_TTL);
+        let ttl = (client.port.is_some() && client.wireguard_peer.is_none() && client.source.is_none()).then_some(DEFAULT_TTL);
         self.map.insert(name.into(), Session { name: name.into(), client, engine, flows: FlowLog::default(), listener: None, ttl, last_active: now, last_used: Some(now), capture: false, redact: crate::capture::redact_keys(&doc.redact), captures: Default::default(), no_cache: false, instance: self.next_instance });
         self.next_instance += 1;
         Ok(())
@@ -301,18 +301,19 @@ mod tests {
     fn idle_sessions_expire_unless_touched_and_default_never_does() {
         let t0 = Instant::now();
         let mut s = Sessions::new(&doc(), 1, t0).unwrap();
-        s.create("idle", ClientMatch::default(), &doc(), None, t0).unwrap();
-        s.create("busy", ClientMatch::default(), &doc(), None, t0).unwrap();
-        s.create("forever", ClientMatch::default(), &doc(), None, t0).unwrap();
+        let port = |p| ClientMatch { port: Some(p), ..Default::default() };
+        s.create("idle", port(1), &doc(), None, t0).unwrap();
+        s.create("busy", port(2), &doc(), None, t0).unwrap();
+        s.create("forever", port(3), &doc(), None, t0).unwrap();
         s.get_mut("forever").unwrap().ttl = None;
-        s.create("peer", ClientMatch { wireguard_peer: Some("p".into()), port: Some(1), ..Default::default() }, &doc(), None, t0).unwrap();
+        s.create("header", ClientMatch::default(), &doc(), None, t0).unwrap(); // reached by X-Fault-Session
+        s.create("peer", ClientMatch { wireguard_peer: Some("p".into()), port: Some(4), ..Default::default() }, &doc(), None, t0).unwrap();
         s.create("source", ClientMatch { source: Some("10.0.2.15".parse().unwrap()), ..Default::default() }, &doc(), None, t0).unwrap();
-        s.create("port", ClientMatch { port: Some(2), ..Default::default() }, &doc(), None, t0).unwrap();
         let later = t0 + DEFAULT_TTL + Duration::from_secs(1);
         s.touch("busy", t0 + DEFAULT_TTL);
-        assert_eq!(s.expire(later), ["idle", "port"]);
+        assert_eq!(s.expire(later), ["idle"]);
         let names: Vec<String> = s.list(later).into_iter().map(|i| i.name).collect();
-        assert_eq!(names, vec!["busy", "default", "forever", "peer", "source"]);
+        assert_eq!(names, vec!["busy", "default", "forever", "header", "peer", "source"]);
         assert!(s.expire(later + DEFAULT_TTL * 2).contains(&"busy".to_string()));
         assert!(s.get(DEFAULT).is_some(), "default never expires");
     }
@@ -339,7 +340,7 @@ mod tests {
     fn an_open_stream_keeps_a_session_and_its_idle_time_starts_when_the_stream_closes() {
         let t0 = Instant::now();
         let mut s = Sessions::new(&Document { version: 1, ..Default::default() }, 1, t0).unwrap();
-        s.create("watched", ClientMatch::default(), &Document { version: 1, ..Default::default() }, None, t0).unwrap();
+        s.create("watched", ClientMatch { port: Some(1), ..Default::default() }, &Document { version: 1, ..Default::default() }, None, t0).unwrap();
         let stream = s.get("watched").unwrap().flows.subscribe();
         let later = t0 + DEFAULT_TTL * 3;
         assert!(s.expire(later).is_empty(), "watched");

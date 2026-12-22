@@ -42,7 +42,7 @@
             ]
           },
           "outcome": {
-            "description": "`served`, `forwarded`, `rewritten`, `rewrite-skipped`, `failed:<kind>`, `blocked`, `tunnelled`, `refused`,\n`upstream-error`, `throttled`; a paced body reads `throttled-pending` until it ends (re-read it by id).",
+            "description": "`served`, `forwarded`, `rewritten`, `rewrite-skipped`, `failed:<kind>`, `blocked`, `tunnelled`, `refused`,\n`upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.\nA tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.",
             "type": "string"
           },
           "path": {
@@ -216,7 +216,7 @@
             ]
           },
           "outcome": {
-            "description": "`served`, `forwarded`, `rewritten`, `rewrite-skipped`, `failed:<kind>`, `blocked`, `tunnelled`, `refused`,\n`upstream-error`, `throttled`; a paced body reads `throttled-pending` until it ends (re-read it by id).",
+            "description": "`served`, `forwarded`, `rewritten`, `rewrite-skipped`, `failed:<kind>`, `blocked`, `tunnelled`, `refused`,\n`upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.\nA tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.",
             "type": "string"
           },
           "path": {

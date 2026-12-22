@@ -107,7 +107,8 @@ Nothing can be pinned yet. See [storage, privacy and failure states](docs/spec/0
 
 ## Before using real traffic
 
-- Use test accounts. While any session targets a host, methods other than GET, HEAD and OPTIONS to it are blocked in every session, unless that session answers them locally or allows them with `allow_writes`. Other hosts can still receive writes, and so can a target over a connection that was already open: start the session before the app.
+- Use test accounts. On decrypted connections, each session blocks methods other than GET, HEAD and OPTIONS unless it answers locally or grants `allow_writes`. Unread tunnels can carry writes.
+- Start the session before the app when you can. Targeting a host closes its open tunnels. A request under way fails, but a write may already have reached the API and the app may send it again.
 - Keep the CA private key, control secret and WireGuard keys private. The [control API](docs/spec/02-control-api.md) listens on loopback port 8790.
 - `wait` uses recent requests held in memory, including queries, header values and JSON bodies (credential-like headers, by name, keep only that they were sent: `Authorization`, `Cookie`, and names with `auth`, `token`, `key`, `secret`, `session` and the like; a custom name outside that list keeps its value); that history rolls over at 10,000 requests or roughly 8 MiB per session. Expectations (`verify`) count each request as it happens, so nothing rolls out of them.
 - Regular HAR files include literal paths and can include captured JSON when `--capture-bodies` is enabled. Redaction masks matching keys. `--share` omits bodies and masks likely IDs in paths. Review names, paths and rule IDs before sharing.

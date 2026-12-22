@@ -77,11 +77,10 @@ MCP shortcuts arm one rule and return exactly what they armed: `fault_status`, `
 
 ## Safety
 
-- **Writes to a host any session targets are blocked** (403 from fault-proxy), in every session, unless the one they
-  arrive in targets the host and answers them locally, or its `allow_writes` lets them through (a `forward` or
-  `throttle` rule doesn't open the block). Create the session before starting the app: a connection opened before
-  is passed on unread, writes included. Keep it that
-  way on shared test accounts: a fault test must not change real data. Answer a write with `respond` instead.
+- **Start the session before the app when you can.** Targeting a host closes its unread tunnels. A request
+  under way fails, but a write may already have reached the API and the app may send it again.
+- Decrypted writes get 403 unless their session answers locally or grants `allow_writes`. On shared test
+  accounts target the host and use `respond` to answer locally. Neither `forward` nor `throttle` grants permission.
 - Arming a document into a running session doesn't change its `targets` or `allow_writes`: read the `warnings`
   it returns, and create the session with the document when you need them.
 - Keep `targets` to the hosts under test. Never add identity providers, payment or third-party hosts to make a

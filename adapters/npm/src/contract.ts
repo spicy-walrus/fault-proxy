@@ -265,7 +265,8 @@ export interface Flow {
   method: string | null;
   /**
    * `served`, `forwarded`, `rewritten`, `rewrite-skipped`, `failed:<kind>`, `blocked`, `tunnelled`, `refused`,
-   * `upstream-error`, `throttled`; a paced body reads `throttled-pending` until it ends (re-read it by id).
+   * `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.
+   * A tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.
    */
   outcome: string;
   path: string | null;

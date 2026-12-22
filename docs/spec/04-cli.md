@@ -118,6 +118,8 @@ failed. **Deferred:** 5, 6, 8, 12.
 on detach unless another CA is in it. One an earlier version left, which Chrome can't read, is repaired
 for good, so Chrome then sees any CA another tool put in it as well. Each change is journaled
 in `<config>/device-journal.json` before it is made; `device detach SERIAL` and `restore` put things back and flush.
+An emulator's serial is only its port. When another emulator (by its AVD's name) has the serial now, neither touches it, the journal keeps the first one, and the
+message says how to undo that. The new one can be attached meanwhile.
 
 `simulator attach` asks the daemon, which journals the settings in `<config>/simulator-journal.json`, changes them, and
 reads each one back; a failure at any step is undone at once. The daemon holds `<config>/simulator.lock` while attached,

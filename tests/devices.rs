@@ -589,6 +589,47 @@ fn a_doctor_that_cannot_ask_the_daemon_tells_nobody_to_detach_a_device_in_use() 
 }
 
 #[test]
+fn an_emulator_that_took_anothers_serial_is_left_alone_and_the_other_is_not_forgotten() {
+    let b = Bench::new("reused", &[EMULATOR]);
+    let d = b.serve();
+    let names = b.dir.join("bin/adb-names");
+    std::fs::create_dir_all(&names).unwrap();
+    let becomes = |name: &str, proxy: &str| {
+        std::fs::write(names.join(EMULATOR), name).unwrap();
+        std::fs::write(b.dir.join("bin/adb-state").join(EMULATOR), proxy).unwrap();
+    };
+    becomes("Pixel_A", "");
+    b.attach(&d, "a", EMULATOR);
+    let a = b.proxy_of(EMULATOR);
+
+    // A is shut down; B starts on the same port, with a proxy of its own.
+    becomes("Pixel_B", "10.0.2.2:9");
+    for undo in [&["device", "detach", EMULATOR][..], &["restore"]] {
+        let out = b.run(&d.control, undo);
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!out.status.success() && said.contains("Pixel_A") && said.contains("Pixel_B") && said.contains("5554"), "{undo:?}: {said}");
+        assert_eq!(b.proxy_of(EMULATOR), "10.0.2.2:9", "{undo:?}: B's own setting");
+    }
+    let left = &b.checks(&d, "attached_device")[0];
+    assert!(left["status"] == "warn" && left["detail"].as_str().unwrap().contains("Pixel_A") && left["run"].is_null(), "{left}");
+    assert!(b.checks(&d, "android_proxy")[0]["run"].is_null(), "detaching doesn't undo what B has");
+
+    // B can be used all the same, and goes back to its own.
+    b.attach(&d, "b", EMULATOR);
+    assert!(!b.run(&d.control, &["device", "attach", EMULATOR]).status.success(), "B is attached already");
+    let listed = b.devices(&d.control);
+    assert_eq!((listed.len(), &listed[0]["names"], &listed[0]["session"]), (1, &json!(["Pixel_B"]), &json!("b")), "{listed:?}");
+    b.ok(&d, &["device", "detach", EMULATOR]);
+    assert_eq!(b.proxy_of(EMULATOR), "10.0.2.2:9");
+
+    // A comes back: still known, and still ours to undo.
+    becomes("Pixel_A", &a);
+    b.ok(&d, &["device", "detach", EMULATOR]);
+    assert_eq!(b.proxy_of(EMULATOR), ":0");
+    assert!(b.devices(&d.control).is_empty());
+}
+
+#[test]
 fn a_connection_opened_before_a_device_was_attached_is_never_its_own() {
     let b = Bench::new("before", &[SERIAL, "emulator-5554"]);
     let d = b.serve();

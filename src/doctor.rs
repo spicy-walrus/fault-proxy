@@ -143,13 +143,24 @@ pub async fn run(dir: &Path, client: Result<&Client, &anyhow::Error>, binary: &P
         _ => Vec::new(),
     };
     let journal = crate::device::journal(dir);
-    let ours: Vec<&str> = journal.iter().flatten().map(|e| e.serial.as_str()).collect();
+    // Attached emulators that aren't there now, with what has their serial instead.
+    let mut away: Vec<(&crate::device::Entry, String)> = Vec::new();
+    for e in journal.iter().flatten().filter(|e| crate::device::is_emulator(&e.serial)) {
+        let said = run_cmd("adb", &["-s", &e.serial, "emu", "avd", "name"]).await;
+        away.extend(said.and_then(|s| crate::device::said_name(&s)).filter(|now| !crate::device::may_be(e, Some(now))).map(|now| (e, now)));
+    }
+    let instead = |e: &crate::device::Entry| away.iter().find(|(a, _)| *a == e).map(|(_, now)| now);
+    let ours: Vec<&str> = journal.iter().flatten().filter(|e| instead(e).is_none()).map(|e| e.serial.as_str()).collect();
     out.extend(android(dir, lan, ports, &ours).await);
     out.extend(wireguard_endpoints(dir, lan));
     out.extend(simulator(dir, client).await);
     match &journal {
         Ok(entries) => {
             for e in entries {
+                if let (Some(was), Some(now)) = (&e.name, instead(e)) {
+                    out.push(bad(Kind::AttachedDevice, &format!("attached {}", e.serial), Status::Warn, "An emulator that isn't running was left attached.", format!("{was} had this serial and still has the proxy {}; {now} has the serial now", e.proxy), "start that emulator again on the same port, then detach it with fault-proxy device detach").on(devices::android_id(&e.serial)));
+                    continue;
+                }
                 // None: this device isn't connected, so nobody can say.
                 let reversed = match e.reverse_port {
                     Some(port) => run_cmd("adb", &["-s", &e.serial, "reverse", "--list"]).await.map(|list| has_reverse(&list, port)),

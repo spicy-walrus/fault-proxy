@@ -78,6 +78,16 @@ fn peers_added_at_the_same_moment_get_an_address_each() {
 }
 
 #[test]
+fn a_name_that_differs_only_in_its_capitals_never_replaces_a_phone() {
+    // On a Mac's usual file system both are the same file.
+    let dir = dir("capitals");
+    let first = add_peer(&dir, "Phone").unwrap();
+    let why = add_peer(&dir, "phone").unwrap_err().to_string();
+    assert!(why.contains("Phone"), "it says which is there: {why}");
+    assert_eq!(list_peers(&dir).unwrap(), [first]);
+}
+
+#[test]
 fn a_damaged_file_is_named() {
     let dir = dir("damaged");
     for (file, make) in FILES {

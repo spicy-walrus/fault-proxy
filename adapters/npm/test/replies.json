@@ -1050,5 +1050,65 @@
     ],
     "title": "SessionEnded",
     "type": "object"
+  },
+  "SimulatorDetached": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "What undoing did: the service, and what a person should know (a setting left as it is, or an address that stays).",
+    "properties": {
+      "notes": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "service": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "service",
+      "notes"
+    ],
+    "title": "SimulatorDetached",
+    "type": "object"
+  },
+  "SimulatorReply": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "hosts": {
+        "description": "The session's targets, as rules write them (`*.example.com` is subdomains only).",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "proxy": {
+        "description": "Where the PAC sends the hosts.",
+        "type": "string"
+      },
+      "service": {
+        "description": "The network service that was changed, e.g. `Wi-Fi`.",
+        "type": "string"
+      },
+      "session": {
+        "type": "string"
+      },
+      "warnings": {
+        "description": "Apps whose web pages may go straight to a target, past the faults and the write block.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "service",
+      "session",
+      "proxy",
+      "hosts",
+      "warnings"
+    ],
+    "title": "SimulatorReply",
+    "type": "object"
   }
 }

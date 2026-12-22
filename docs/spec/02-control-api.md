@@ -29,7 +29,7 @@ fields give reasons to ask, never proof that it is safe. A daemon too old to sen
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/v1/simulator` | Attach the iOS Simulator to a session: `{session, replace?}` → `{service, session, proxy, hosts, warnings}` (`warnings`: apps in running Simulators that may skip the PAC over HTTP/3). Sets a PAC on this Mac's primary network service. 409 with the reason if it can't: another session is attached, the session has no port or no targets, or a proxy is already on and `replace` isn't true, or proxy auto-discovery is on |
+| POST | `/v1/simulator` | Attach the iOS Simulator to a session: `{session, replace?}` → `{service, session, proxy, hosts, warnings}` (`warnings`: apps in running Simulators whose web pages may skip the PAC over HTTP/3). Sets a PAC on this Mac's primary network service. 409 with the reason if it can't: another session is attached, the session has no port or no targets, or a proxy is already on and `replace` isn't true, or proxy auto-discovery is on |
 | DELETE | `/v1/simulator` | Put the settings back → `{service, notes}` (a note says what was left as it is). 404 if not attached; 409 if it failed: the change stays journaled, so try again |
 | GET | `/fault-proxy.pac` | The PAC. The one route that needs no secret, since macOS can't send it: it shows the attached session's target hosts and port to any program on this Mac, but not to a web page: it answers only a `Host` that is the control address itself. All `DIRECT` when nothing is attached |
 

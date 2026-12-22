@@ -51,7 +51,7 @@ SIGTERM, and when its terminal closes (not under `nohup`). A `networksetup` that
 and `restore` find the daemon by the journal, whatever its port. `doctor` fails when fault-proxy's PAC is on with no
 daemon behind it, on a service that no longer carries the Mac's traffic, with an older target list than the
 session's, or not on at all while attached, and mentions an address left behind but off. While attached, it
-warns about each app that remembers an HTTP/3 route to a target, and until the session has seen a decrypted request.
+warns about each app whose web pages remember an HTTP/3 route to a target, and until the session has seen a decrypted request.
 
 `session end NAME --har FILE [--share]` saves the HAR from the same step that ends the session. The file is written
 next to its target and moved into place only when complete, so an existing file is never left half-written; the

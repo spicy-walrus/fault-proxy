@@ -202,7 +202,7 @@ flowchart TD
 ### A phone on Wi-Fi, or the iOS Simulator
 
 WireGuard carries everything the phone sends, even from apps that ignore a proxy setting. The Simulator shares the Mac's
-network, and fault-proxy never changes Mac-wide settings, so you route it yourself.
+network: `simulator attach` sets a PAC on the Mac for the target hosts only, and `simulator detach` puts the settings back.
 
 ```mermaid
 flowchart TD
@@ -212,7 +212,8 @@ flowchart TD
   W2 --> W3[Scan the code,<br/>turn on the<br/>tunnel]
   W3 --> W4[Install the CA:<br/>10.66.0.1/ca.crt]
   Q -->|iOS Simulator| I[Trust the CA<br/>with simctl]
-  I --> I1[Route it with<br/>Proxyman or the<br/>Mac's proxy]
+  I --> I0[session new S<br/>#45;#45;port 0]
+  I0 --> I1[#45;#45;session S<br/>simulator attach]
   W4 --> R[Routed,<br/>CA installed]
   I1 --> R
 ```

@@ -130,7 +130,7 @@ pub struct SimulatorReply {
     proxy: String,
     /// The session's targets, as rules write them (`*.example.com` is subdomains only).
     hosts: Vec<String>,
-    /// Apps that may go straight to a target, past the faults and the write block.
+    /// Apps whose web pages may go straight to a target, past the faults and the write block.
     warnings: Vec<String>,
 }
 
@@ -429,11 +429,11 @@ pub fn recover(dir: &Path, wait: Duration) -> Result<Option<Undone>> {
     Ok(None)
 }
 
-/// Apps in running Simulators that remember an HTTP/3 route to a target. macOS was seen to use one although the PAC
-/// named a proxy, and HTTP/3 can't go through ours. Only a sign: such an app may still obey the PAC, and one without it
-/// may not. Read-only: it is the app's data. shortcut: only WebKit's and URLSession's usual files are looked at.
+/// Apps in running Simulators whose web views remember an HTTP/3 route to a target. Safari was seen to take one although
+/// the PAC named a proxy, and HTTP/3 can't go through ours; a program using URLSession there was caught. Only a sign:
+/// such an app may still obey the PAC, and one without it may not. shortcut: only WebKit's usual file is looked at.
 pub fn remembered(hosts: &[String]) -> Vec<String> {
-    look(hosts).unwrap_or_else(|e| vec![format!("could not check the running Simulators for apps that remember an HTTP/3 route, which may skip fault-proxy ({e:#})")])
+    look(hosts).unwrap_or_else(|e| vec![format!("could not check the running Simulators for web pages that remember an HTTP/3 route, which may skip fault-proxy ({e:#})")])
 }
 
 fn look(hosts: &[String]) -> Result<Vec<String>> {
@@ -442,24 +442,22 @@ fn look(hosts: &[String]) -> Result<Vec<String>> {
     for device in list["devices"].as_object().into_iter().flat_map(|o| o.values()).filter_map(|v| v.as_array()).flatten() {
         let (Some(name), Some(data)) = (device["name"].as_str(), device["dataPath"].as_str()) else { continue };
         for home in folders(&Path::new(data).join("Containers/Data/Application")) {
-            for (inside, file) in [("Library/HTTPStorages", "httpstorages.sqlite"), ("Library/Caches", "WebKit/AlternativeServices/AlternativeService.sqlite")] {
-                for app in folders(&home.join(inside)) {
-                    let store = app.join(file);
-                    if !store.exists() {
+            for app in folders(&home.join("Library/Caches")) {
+                let store = app.join("WebKit/AlternativeServices/AlternativeService.sqlite");
+                if !store.exists() {
+                    continue;
+                }
+                let app = app.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let known = match http3_hosts(&store) {
+                    Ok(known) => known,
+                    Err(e) => {
+                        out.insert(format!("{app} in {name}: could not read whether its web pages remember an HTTP/3 route to a target, which may skip fault-proxy ({e:#})"));
                         continue;
                     }
-                    let app = app.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                    let known = match http3_hosts(&store) {
-                        Ok(known) => known,
-                        Err(e) => {
-                            out.insert(format!("could not read whether {app} in {name} remembers an HTTP/3 route to a target, which may skip fault-proxy ({e:#})"));
-                            continue;
-                        }
-                    };
-                    out.extend(known.lines().filter(|h| hosts.iter().any(|t| host_matches(t, h))).map(|h| {
-                        format!("{app} in {name} remembers an HTTP/3 route to {h}, so it may go straight to the real API, past the faults and the write block. Use a new Simulator, or delete the app and install it again")
-                    }));
-                }
+                };
+                out.extend(known.lines().filter(|h| hosts.iter().any(|t| host_matches(t, h))).map(|h| {
+                    format!("{app} in {name}: its web pages remember an HTTP/3 route to {h}. Safari was seen to take one straight to the real API, past the faults and the write block. Use a new Simulator, or delete the app and install it again")
+                }));
             }
         }
     }

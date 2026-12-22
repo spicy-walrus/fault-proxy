@@ -247,6 +247,8 @@ export interface ControlReplies {
   SavedRun?: SavedRun;
   SessionCreated?: SessionCreated;
   SessionEnded?: SessionEnded;
+  SimulatorDetached?: SimulatorDetached;
+  SimulatorReply?: SimulatorReply;
 }
 export interface DeletedRun {
   deleted: string;
@@ -426,4 +428,30 @@ export interface RunReceipt {
   id: string;
   state: SaveState;
   verdict: Verdict | null;
+}
+/**
+ * What undoing did: the service, and what a person should know (a setting left as it is, or an address that stays).
+ */
+export interface SimulatorDetached {
+  notes: string[];
+  service: string;
+}
+export interface SimulatorReply {
+  /**
+   * The session's targets, as rules write them (`*.example.com` is subdomains only).
+   */
+  hosts: string[];
+  /**
+   * Where the PAC sends the hosts.
+   */
+  proxy: string;
+  /**
+   * The network service that was changed, e.g. `Wi-Fi`.
+   */
+  service: string;
+  session: string;
+  /**
+   * Apps whose web pages may go straight to a target, past the faults and the write block.
+   */
+  warnings: string[];
 }

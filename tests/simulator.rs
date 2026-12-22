@@ -863,7 +863,7 @@ fn a_closed_terminal_is_no_panic() {
 }
 
 #[test]
-fn apps_that_remember_an_http3_route_to_a_target_are_named() {
+fn web_pages_that_remember_an_http3_route_to_a_target_are_named() {
     let mac = Mac::new(NOTHING);
     let d = mac.ready();
     let data = mac.dir.join("Phone one/data");
@@ -880,9 +880,11 @@ fn apps_that_remember_an_http3_route_to_a_target_are_named() {
         assert!(made.status.success() && file.exists(), "{made:?}");
         std::fs::remove_file(&live).unwrap();
     };
-    store("Library/HTTPStorages/test.native/httpstorages.sqlite", &[("a.shop.test", 1, "+1 day"), ("elsewhere.test", 1, "+1 day")]);
+    let web = |app: &str| format!("Library/Caches/{app}/WebKit/AlternativeServices/AlternativeService.sqlite");
+    store("Library/HTTPStorages/test.native/httpstorages.sqlite", &[("api.example.test", 1, "+1 day")]); // URLSession's: it obeys the PAC
+    store(&web("test.other"), &[("a.shop.test", 1, "+1 day"), ("elsewhere.test", 1, "+1 day")]);
     store("Library/Caches/test.web/WebKit/AlternativeServices/AlternativeService.sqlite", &[("api.example.test", 1, "+1 day"), ("api.example.test", -2, "+1 day")]);
-    store("Library/HTTPStorages/test.old/httpstorages.sqlite", &[("api.example.test", 1, "-1 day"), ("a.shop.test", -1, "+1 day")]);
+    store(&web("test.old"), &[("api.example.test", 1, "-1 day"), ("a.shop.test", -1, "+1 day")]);
     let all = || {
         let files = Command::new("find").arg(&data).args(["-type", "f", "-exec", "cksum", "{}", "+"]).output().unwrap().stdout;
         let mut lines: Vec<String> = String::from_utf8(files).unwrap().lines().map(str::to_string).collect();
@@ -893,9 +895,9 @@ fn apps_that_remember_an_http3_route_to_a_target_are_named() {
     let out = mac.run(&d, ATTACH);
     let said = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(out.status.success(), "a warning, not a refusal: {said}");
-    assert_eq!((all().len(), all()), (6, untouched), "the app's data is as it was, and nothing was added");
+    assert_eq!((all().len(), all()), (8, untouched), "the app's data is as it was, and nothing was added");
     assert_eq!(said.lines().count(), 2, "{said}");
-    for named in ["test.native in Phone one remembers an HTTP/3 route to a.shop.test", "test.web in Phone one remembers an HTTP/3 route to api.example.test"] {
+    for named in ["test.other in Phone one: its web pages remember an HTTP/3 route to a.shop.test", "test.web in Phone one: its web pages remember an HTTP/3 route to api.example.test"] {
         assert!(said.contains(named), "{said}");
     }
     let doctor = |name: &str| {
@@ -904,7 +906,7 @@ fn apps_that_remember_an_http3_route_to_a_target_are_named() {
     };
     assert_eq!((doctor("simulator route"), doctor("simulator http/3")), (vec!["ok".to_string()], vec!["warn".to_string(); 2]));
     // Not being able to look is said, never taken for "none".
-    let broken = home.join("Library/HTTPStorages/test.broken/httpstorages.sqlite");
+    let broken = home.join(web("test.broken"));
     std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
     std::fs::write(&broken, "not a database").unwrap();
     assert_eq!(doctor("simulator http/3"), ["warn"; 3], "and hides nothing else");

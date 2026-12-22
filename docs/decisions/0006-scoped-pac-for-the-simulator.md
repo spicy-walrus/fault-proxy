@@ -37,7 +37,9 @@ was set, HTTPS only):
   report it, and `restore` must cover the Mac as well as devices.
 - **Seen on a real Mac** (macOS 27.3): a changed target list was taken within 2 seconds by a Simulator already running, and a
   killed daemon left the Mac online with the settings put back at the next start.
-- **HTTP/3 can go past the PAC.** Safari in one Simulator kept loading a target directly while attached. It remembered an HTTP/3
-  route from an earlier direct visit; a new Simulator was caught at once. Why is open: a process given the same PAC for itself
-  obeyed it with the same route remembered. `attach` and `doctor` warn, and only a flow proves that an app follows the PAC.
+- **HTTP/3 can go past the PAC.** Safari in a Simulator loaded a target directly while attached, after visiting it directly
+  before. In the same Simulator, at the same time, a program using URLSession went through the proxy. So the known risk is
+  Safari, and perhaps web views, not every app. (That program had just used HTTP/3 with the host, but may have started again
+  without remembering it.) `attach` and `doctor` warn, and only a flow proves that an app follows the PAC. fault-proxy removes
+  the `Alt-Svc` header from real replies: with it, a test taught the app the direct route for the next one.
 - Still to measure on a real Mac: a network change mid-run, and a PAC or proxy that was already on.

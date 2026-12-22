@@ -538,7 +538,7 @@ async fn main() -> Result<()> {
             let hosts: Vec<&str> = r["hosts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             println!("{}: PAC on, {} → {} (session {})  — undo: fault-proxy simulator detach", text(&r["service"]), hosts.join(", "), text(&r["proxy"]), cli.session);
             println!("This Mac's own apps follow it too. If the daemon dies, macOS sends these hosts straight to the real API: no faults, and NO WRITE BLOCK. Stop the app under test if that happens. It stays on {}: after a network change, detach and attach again.", text(&r["service"]));
-            println!("Before you trust a test, see one request of the app in `fault-proxy --session {} flows`: an app that uses HTTP/3 may skip the PAC.", cli.session);
+            println!("Before you trust a test, see one request of the app in `fault-proxy --session {} flows`: Safari, and perhaps web views, can skip the PAC over HTTP/3.", cli.session);
             for w in r["warnings"].as_array().into_iter().flatten() {
                 eprintln!("WARNING: {}", text(w));
             }

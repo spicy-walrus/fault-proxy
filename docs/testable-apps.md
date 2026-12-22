@@ -81,12 +81,12 @@ fault-proxy; everything else goes direct ([0006](decisions/0006-scoped-pac-for-t
 - **If the daemon dies, macOS sends the target hosts straight to the real API: no faults, and no write block.** Stop the
   app under test when that happens, and before you detach. Use this route only against a backend where such a write is
   acceptable. A fault counts only once `wait-flow` has shown it was served.
-- **An app may go past the PAC over HTTP/3, without a word.** That happened to Safari in a Simulator that had visited the
-  target directly before, on macOS 27.3: it loaded the real page while attached. fault-proxy can't carry HTTP/3, and Apple
-  documents no way to switch it off. So look for one of the app's requests in `flows` before you trust a test: `doctor` warns
-  until the session has seen a decrypted one. `attach` and
-  `doctor` name the apps that remember an HTTP/3 route to a target; it is a sign, not a proof either way. The remedy is a
-  new Simulator, or deleting the app and installing it again. A test against the real API can teach an app that route.
+- **Safari can go past the PAC over HTTP/3, without a word,** and web views inside apps may too. On macOS 27.3 Safari in a
+  Simulator loaded the real page of a target it had visited directly before, while attached. A program using URLSession, as
+  most native code does, was caught there. fault-proxy can't carry HTTP/3, and Apple documents no way to switch it off. So
+  see one of the app's requests in `flows` before you trust a test: `doctor` warns until the session has seen a decrypted
+  one. `attach` and `doctor` also name the apps whose web pages remember an HTTP/3 route to a target; that is a sign, not a
+  proof either way. The remedy is a new Simulator, or deleting the app and installing it again.
 - The Mac's own apps follow the PAC too, so a browser calling a target host shows up in the session, and can use up a
   rule. It can't open a target over plain `http://` meanwhile: fault-proxy answers only HTTPS there.
 - One session at a time, whichever Simulator the traffic comes from. The route stays on the network service that was

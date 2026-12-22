@@ -47,7 +47,7 @@ The device must trust the fault-proxy CA (through the proxy: `http://fault-proxy
 `http://10.66.0.1/ca.crt`; as a file: `fault-proxy ca export ca.der`, or `--pem` for curl/Node/Python).
 **Installing a root CA on someone's device is their decision** — ask; never do it on a personal phone unprompted.
 
-**Simulator:** an app that uses HTTP/3 may skip the route without a word: heed the warnings of `simulator attach`, and see one
+**Simulator:** Safari, and perhaps web views in apps, can skip the route over HTTP/3 without a word: heed the warnings of `simulator attach`, and see one
 of the app's requests in `flows` first. If the daemon dies while attached, macOS sends the target hosts straight to the real API, past the faults
 and the write block. Stop the app then, and trust no result without a `wait_for_flow`.
 

@@ -30,7 +30,8 @@ How a device's traffic gets through:
 flowchart TD
   D1[Emulator, phone<br/>or browser] -->|proxy setting| P
   D2[iPhone or<br/>Android phone] -->|WireGuard| P
-  S[iOS Simulator] --> X[Proxyman] -->|External Proxy| P
+  S[iOS Simulator] -->|PAC on the Mac| P
+  S --> X[Proxyman] -->|External Proxy| P
   P[fault-proxy<br/>serve] --> U[Real API]
   P -.->|optional| V[Another proxy,<br/>such as Proxyman] -.-> U
 ```

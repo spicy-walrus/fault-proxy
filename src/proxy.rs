@@ -46,6 +46,7 @@ use crate::sessions::{Client, HEADER, Sessions};
 use crate::rules::{Action, Answer, Destination, Fail, FailKind, Forward, OnError, Rewrite, destination, secret_header};
 
 const MAX_HEAD: usize = 16 * 1024;
+const HEAD_WAIT: Duration = Duration::from_secs(30);
 const MAX_BODY: usize = 8 * 1024 * 1024;
 const UPSTREAM_ERROR: &str = r#"{"error":"upstream-error","by":"fault-proxy"}"#;
 
@@ -154,10 +155,27 @@ impl Shared {
     }
 }
 
-/// Accept connections until the listener fails.
+/// The next connection. Running out of files, or a client gone too soon, is no reason to stop listening: a session's
+/// port would refuse everything, and the daemon would take its write block with it.
+pub async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
+    let mut said = false;
+    loop {
+        match listener.accept().await {
+            Ok(accepted) => return accepted,
+            Err(e) => {
+                if !std::mem::replace(&mut said, true) {
+                    eprintln!("can't take a connection, trying again: {e}");
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+}
+
+/// Accept connections.
 pub async fn serve(listener: TcpListener, shared: Arc<Shared>) -> Result<()> {
     loop {
-        let (sock, peer) = listener.accept().await?;
+        let (sock, peer) = accept(&listener).await;
         let shared = shared.clone();
         let port = sock.local_addr().ok().map(|a| a.port());
         tokio::spawn(async move {
@@ -180,22 +198,26 @@ pub fn parse_connect(head: &[u8]) -> Option<(String, u16, usize)> {
     Some((host.trim_matches(['[', ']']).to_ascii_lowercase(), port.parse().ok()?, end))
 }
 
+/// What a client sends up to the blank line (or MAX_HEAD). None: it left first, or took longer than HEAD_WAIT, so that
+/// one which fell off the network doesn't hold a file for ever.
+async fn request_head(io: &mut (impl AsyncRead + Unpin)) -> std::io::Result<Option<Vec<u8>>> {
+    let deadline = tokio::time::Instant::now() + HEAD_WAIT;
+    let mut head = Vec::with_capacity(1024);
+    let mut buf = [0u8; 2048];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() <= MAX_HEAD {
+        match tokio::time::timeout_at(deadline, io.read(&mut buf)).await {
+            Ok(Ok(0)) | Err(_) => return Ok(None),
+            Ok(n) => head.extend_from_slice(&buf[..n?]),
+        }
+    }
+    Ok(Some(head))
+}
+
 async fn handle_connection(mut sock: TcpStream, client: Client, shared: Arc<Shared>) -> Result<()> {
     let _open = shared.hold();
     let visit = shared.devices.visit(&client);
     let started = Instant::now();
-    let mut head = Vec::with_capacity(1024);
-    let mut buf = [0u8; 2048];
-    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-        let n = sock.read(&mut buf).await?;
-        if n == 0 {
-            return Ok(());
-        }
-        head.extend_from_slice(&buf[..n]);
-        if head.len() > MAX_HEAD {
-            break;
-        }
-    }
+    let Some(head) = request_head(&mut sock).await? else { return Ok(()) };
     let Some((host, port, used)) = parse_connect(&head) else {
         if crate::ca_page::wants_ca(&head) {
             sock.write_all(&crate::ca_page::response(shared.ca.cert_der(), crate::ca_page::is_head(&head))).await?;
@@ -1165,6 +1187,33 @@ impl<S: AsyncWrite + Linger + Unpin> AsyncWrite for PrefixedIo<S> {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
+}
+
+#[tokio::test(start_paused = true)]
+#[allow(clippy::unwrap_used)]
+async fn a_client_that_sends_no_whole_head_is_let_go() {
+    use tokio::io::duplex;
+    for sent in ["", "CONNECT api.example.com:443 HTTP/1.1\r\n"] {
+        let (mut client, mut io) = duplex(1024);
+        client.write_all(sent.as_bytes()).await.unwrap();
+        let from = tokio::time::Instant::now();
+        assert_eq!(request_head(&mut io).await.unwrap(), None);
+        assert_eq!(from.elapsed().as_secs(), HEAD_WAIT.as_secs());
+    }
+    let (mut client, mut io) = duplex(1024);
+    let slow = async {
+        for part in ["CONNECT api.example.com:443", " HTTP/1.1\r\n\r\nhello"] {
+            tokio::time::sleep(HEAD_WAIT / 3).await;
+            client.write_all(part.as_bytes()).await.unwrap();
+        }
+    };
+    let (head, ()) = tokio::join!(request_head(&mut io), slow);
+    assert_eq!(head.unwrap().unwrap(), b"CONNECT api.example.com:443 HTTP/1.1\r\n\r\nhello");
+    drop(client);
+    assert_eq!(request_head(&mut io).await.unwrap(), None, "it left");
+    let (mut client, mut io) = duplex(64 * 1024);
+    client.write_all(&[b'x'; MAX_HEAD + 1]).await.unwrap();
+    assert!(request_head(&mut io).await.unwrap().is_some(), "answered with an error, not waited for");
 }
 
 #[test]

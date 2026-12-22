@@ -72,10 +72,16 @@ impl Bench {
     }
 
     fn serve_with(&self, port: &str, stderr: Stdio) -> Daemon {
-        let mut child = self.command(&["serve", "--port", port, "--control-port", "0"]).stdout(Stdio::piped()).stderr(stderr).spawn().unwrap();
-        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok);
-        let control = lines.find_map(|l| l.trim().strip_prefix("control ").and_then(|r| r.split_whitespace().next().map(str::to_string))).unwrap();
-        Daemon { child, _stdout: Box::new(lines), control }
+        started(self.command(&["serve", "--port", port, "--control-port", "0"]).stdout(Stdio::piped()).stderr(stderr))
+    }
+
+    /// A daemon whose shell set `ulimit` first.
+    fn serve_limited(&self, ulimit: &str) -> Daemon {
+        let real = self.command(&[]);
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", &format!("ulimit {ulimit} && exec \"$0\" serve --port 0 --control-port 0")]).arg(real.get_program()).env_clear();
+        c.envs(real.get_envs().filter_map(|(k, v)| Some((k, v?))));
+        started(c.stdout(Stdio::piped()).stderr(std::fs::File::create(self.dir.join("log")).unwrap()))
     }
 
     fn run(&self, control: &str, args: &[&str]) -> Output {
@@ -128,6 +134,13 @@ impl Bench {
 }
 
 /// Finishes a TLS handshake and leaves without a byte, as a browser's spare connection does. An error: what went wrong.
+fn started(c: &mut Command) -> Daemon {
+    let mut child = c.spawn().unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok);
+    let control = lines.find_map(|l| l.trim().strip_prefix("control ").and_then(|r| r.split_whitespace().next().map(str::to_string))).unwrap();
+    Daemon { child, _stdout: Box::new(lines), control }
+}
+
 fn handshake(port: &Value, config: &Arc<rustls::ClientConfig>) -> std::io::Result<()> {
     let mut sock = std::net::TcpStream::connect(format!("127.0.0.1:{port}"))?;
     sock.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
@@ -410,4 +423,45 @@ fn a_devices_name_stays_out_of_the_log_the_har_and_the_saved_run() {
     for text in [&har, &log, &saved] {
         assert!(!text.contains(SERIAL) && !text.contains("privatepeer"), "{text}");
     }
+}
+
+/// `n` connections to `port` that send nothing, given a moment to arrive.
+fn idle(port: &Value, n: usize) -> Vec<std::net::TcpStream> {
+    let port = port.as_u64().unwrap() as u16;
+    let open = (0..n).filter_map(|_| std::net::TcpStream::connect(("127.0.0.1", port)).ok()).collect();
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    open
+}
+
+fn ports(b: &Bench, d: &Daemon) -> [Value; 2] {
+    let lane: Value = serde_json::from_str(&b.ok(d, &["session", "new", "lane", "--port", "0", "--rules", b.dir.join("rules.yaml").to_str().unwrap()])).unwrap();
+    let status: Value = serde_json::from_str(&b.ok(d, &["status"])).unwrap();
+    let main = status["health"]["proxy"].as_str().unwrap().rsplit_once(':').unwrap().1.parse::<u64>().unwrap();
+    [lane["port"].clone(), json!(main)]
+}
+
+#[test]
+fn running_out_of_files_ends_neither_the_daemon_nor_a_port() {
+    let b = Bench::new("files", &[]);
+    let mut d = b.serve_limited("-n 64"); // the hard limit too: it can't be raised
+    let ports = ports(&b, &d);
+    for port in &ports {
+        let open = idle(port, 100);
+        assert!(d.child.try_wait().unwrap().is_none(), "the daemon stopped: {}", std::fs::read_to_string(b.dir.join("log")).unwrap());
+        drop(open);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(b.curl(&ports[0]), "the session's port answers again after a flood on {port}");
+    }
+    b.ok(&d, &["status"]);
+    let log = std::fs::read_to_string(b.dir.join("log")).unwrap();
+    assert!((1..=6).contains(&log.matches("Too many open files").count()), "said, not repeated: {log}");
+}
+
+#[test]
+fn a_low_soft_limit_is_raised() {
+    let b = Bench::new("raise", &[]);
+    let d = b.serve_limited("-S -n 64");
+    let ports = ports(&b, &d);
+    let _open = idle(&ports[1], 100);
+    assert!(b.curl(&ports[0]), "{}", std::fs::read_to_string(b.dir.join("log")).unwrap());
 }

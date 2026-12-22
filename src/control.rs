@@ -56,10 +56,10 @@ pub struct Control {
     pub control_addr: std::net::SocketAddr,
 }
 
-/// Serve the control API until the listener fails.
+/// Serve the control API.
 pub async fn serve(listener: TcpListener, control: Arc<Control>) -> Result<()> {
     loop {
-        let (sock, _) = listener.accept().await?;
+        let (sock, _) = crate::proxy::accept(&listener).await;
         let control = control.clone();
         tokio::spawn(async move {
             let scope = control.shared.scope.clone();

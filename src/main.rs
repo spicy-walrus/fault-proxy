@@ -866,8 +866,22 @@ async fn main() -> Result<()> {
     }
 }
 
+/// Each forwarded request holds two files, and macOS starts a program with room for 256.
+fn raise_file_limit() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    const WANTED: u64 = 10_240; // the most macOS gives without a change to the system
+    let now = getrlimit(Resource::Nofile);
+    let wanted = now.maximum.map_or(WANTED, |max| max.min(WANTED));
+    if now.current.is_some_and(|n| n < wanted)
+        && let Err(e) = setrlimit(Resource::Nofile, Rlimit { current: Some(wanted), maximum: now.maximum })
+    {
+        eprintln!("can't raise the limit on open files, so many connections at once may have to wait: {e}");
+    }
+}
+
 async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port: u16, rules_file: Option<PathBuf>, seed: u64, wg_port: Option<u16>) -> Result<()> {
     let bind = base.bind;
+    raise_file_limit();
     match simulator::recover(dir, std::time::Duration::from_secs(3)) {
         Ok(None) => {}
         Ok(Some(u)) => eprintln!("a Simulator route was left behind. {}", undone(&u)),

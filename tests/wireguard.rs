@@ -429,6 +429,9 @@ async fn a_running_daemon_lets_a_new_phone_in_and_a_removed_one_out() {
     // Each opens a connection to a server and says something.
     let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dst = backend.local_addr().unwrap();
+    // One of them has a session of its own, which it gets by its name.
+    let mine = fault_proxy::sessions::ClientMatch { wireguard_peer: Some("one".into()), ..Default::default() };
+    shared.sessions.lock().unwrap().create("mine", mine, &rules::parse("version: 1\n").unwrap(), None, Instant::now()).unwrap();
     let mut open = Vec::new();
     for peer in [&one, &two] {
         let mut phone = Phone::new(peer, public, server).await;
@@ -443,6 +446,8 @@ async fn a_running_daemon_lets_a_new_phone_in_and_a_removed_one_out() {
         open.push((phone, heard));
     }
     assert_eq!(shared.open_connections(), 2);
+    let seen = |session: &str| shared.sessions.lock().unwrap().get(session).unwrap().flows.list().len();
+    assert_eq!((seen("mine"), seen("default")), (1, 1), "each in its own session");
 
     // A peer file that can't be read keeps nobody in who was removed, and puts nobody out.
     std::fs::write(dir.join("wireguard/peers/broken.json"), "{").unwrap();

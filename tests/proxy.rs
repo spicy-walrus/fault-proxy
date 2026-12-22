@@ -394,7 +394,14 @@ async fn connection_faults() {
     let reset = https(&h, &h.proxy_ca, &get("/reset")).await;
     assert!(reset.is_err(), "reset must not deliver a response: {reset:?}");
 
-    assert!(https(&h, &h.proxy_ca, &get("/alert")).await.is_err());
+    // A reset is one on the wire too, which apps treat differently from a connection that just ends.
+    let ends = async |path: &str| {
+        let mut tls = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap();
+        tls.write_all(get(path).as_bytes()).await.unwrap();
+        tls.read_to_end(&mut Vec::new()).await.unwrap_err().kind()
+    };
+    assert_eq!(ends("/reset").await, std::io::ErrorKind::ConnectionReset);
+    assert_eq!(ends("/alert").await, std::io::ErrorKind::UnexpectedEof, "closed, not reset");
     assert!(https(&h, &h.proxy_ca, &get("/hang")).await.is_err());
     assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 1);
     let cut = https(&h, &h.proxy_ca, &get("/cut")).await;

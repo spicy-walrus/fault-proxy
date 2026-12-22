@@ -19,6 +19,10 @@ case "$*" in
   "reverse --remove "*) rm -f "$r" ;;
   "reverse "*) mkdir -p "$d/../adb-reverse"; echo "UsbFfs $2 $3" > "$r" ;;
   "shell sync") ;;
+  # adb-names/SERIAL: what its settings say; adb-models/SERIAL: its model. Neither there: as on a device that says nothing.
+  "shell settings get global device_name") cat "$d/../adb-names/$n" 2>/dev/null || echo null ;;
+  "shell getprop ro.product.model") cat "$d/../adb-models/$n" 2>/dev/null || echo ;;
+  "emu avd name") printf '%s\r\nOK\r\n' "$(cat "$d/../adb-names/$n" 2>/dev/null)" ;;
   root|wait-for-device) ;;
   "shell id -u") echo 0 ;;
   "push "*) # as the real one: a missing folder is made too, 1771 system:misc

@@ -414,6 +414,12 @@ export interface Device {
    */
   id: string;
   kind: DeviceKind;
+  /**
+   * What people call it: the peer's name, an emulator's AVD, an Android phone's own name or else its model (as it was when
+   * attached), or the Simulators running now, which share one route. Absent: not known. Personal data: only here, never in flows,
+   * HAR files, saved runs or the log.
+   */
+  names?: string[];
   open_connections: number;
   /**
    * The proxy port it uses; absent over WireGuard.

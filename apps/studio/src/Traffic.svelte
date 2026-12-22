@@ -7,6 +7,7 @@
   import { newer } from "./answer.ts";
   import ChangeAnswer from "./ChangeAnswer.svelte";
   import Detail from "./Detail.svelte";
+  import { called, type Place } from "./devices.ts";
   import FailNext from "./FailNext.svelte";
   import { checked, join, standing, type Armed, type Check, type Problem } from "./fault.ts";
   import FlowList from "./FlowList.svelte";
@@ -20,12 +21,13 @@
   import Standing from "./Standing.svelte";
 
   /** `sessions` as last heard; `refresh` asks again. */
-  let { sessions, proxy, refresh, name }: { sessions: string[]; proxy: string; refresh: () => void; name: Snippet } = $props();
+  let { sessions, devices, proxy, refresh, name }: { sessions: string[]; devices: Place[]; proxy: string; refresh: () => void; name: Snippet } = $props();
 
   // `Event` in src-tauri/src/main.rs.
   type Message = FlowEvent | { event: "open" | "lost" | "missing" };
 
   let session = $state("");
+  const device = $derived(called(session, devices));
   let link = $state<"opening" | "open" | "lost" | "end" | "missing">("opening");
   let note = $state<"" | "gap" | "reset">("");
   let rows = $state.raw<Flow[]>([]);
@@ -240,14 +242,18 @@
 
 <div class="tools">
   {@render name()}
-  <label>
+  <label class="session">
+    {#if device}<b title={device}>{device}</b>{/if}
     <span class="hidden">Session</span>
-    <select value={session} onchange={e => {
+    <select class={{ beside: device }} value={session} onchange={e => {
       const name = e.currentTarget.value;
       e.currentTarget.value = session;
       leave(() => watch(name));
     }}>
-      {#each sessions as name (name)}<option>{name}</option>{/each}
+      <!-- The one shown has its device's name beside it. -->
+      {#each sessions as name (name)}
+        <option value={name}>{[name !== session && called(name, devices), name].filter(Boolean).join(" · ")}</option>
+      {/each}
       {#if !sessions.includes(session)}<option value={session}>{session} (ended)</option>{/if}
     </select>
   </label>
@@ -330,6 +336,26 @@
     align-items: center;
     gap: 12px;
     padding: 12px 14px;
+  }
+  .session {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  b {
+    overflow: hidden;
+    max-width: 200px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  select {
+    field-sizing: content; /* not as wide as the longest in the list */
+    max-width: 200px;
+  }
+  .beside {
+    max-width: 130px;
+    font-size: 12px;
   }
   .kept {
     color: var(--muted);

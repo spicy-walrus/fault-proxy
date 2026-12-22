@@ -96,6 +96,8 @@ pub struct Route {
     /// What the PAC address answers. A lock of its own, never held for long: macOS asks while it decides where
     /// traffic goes, also while a change is under way.
     script: std::sync::Mutex<Option<String>>,
+    /// The Simulators last seen running while attached.
+    names: std::sync::Mutex<Vec<String>>,
 }
 
 impl Route {
@@ -107,6 +109,18 @@ impl Route {
     /// The attached session's port, and since when. Waits while the Mac's settings change.
     pub async fn attached(&self) -> Option<(u16, Instant)> {
         self.attached.lock().await.as_ref().and_then(|a| Some((a.proxy.rsplit(':').next()?.parse().ok()?, a.since)))
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.names.lock().map(|n| n.clone()).unwrap_or_default()
+    }
+
+    /// Look which Simulators run now. When that can't be told, none is named: the last ones may have gone.
+    async fn look_for_names(&self) {
+        let running = blocking(|| Ok(booted()?.into_iter().filter_map(|d| d["name"].as_str().map(str::to_string)).collect())).await;
+        if let Ok(mut names) = self.names.lock() {
+            *names = running.unwrap_or_default();
+        }
     }
 
     fn serve(&self, script: Option<String>) {
@@ -444,10 +458,15 @@ pub fn remembered(hosts: &[String]) -> Vec<String> {
     look(hosts).unwrap_or_else(|e| vec![format!("could not check the running Simulators for web pages that remember an HTTP/3 route, which may skip fault-proxy ({e:#})")])
 }
 
-fn look(hosts: &[String]) -> Result<Vec<String>> {
+/// The running Simulators, as simctl lists them.
+fn booted() -> Result<Vec<serde_json::Value>> {
     let list: serde_json::Value = serde_json::from_str(&run("xcrun", &["simctl", "list", "devices", "booted", "-j"], None)?)?;
+    Ok(list["devices"].as_object().into_iter().flat_map(|o| o.values()).filter_map(|v| v.as_array()).flatten().cloned().collect())
+}
+
+fn look(hosts: &[String]) -> Result<Vec<String>> {
     let mut out = std::collections::BTreeSet::new();
-    for device in list["devices"].as_object().into_iter().flat_map(|o| o.values()).filter_map(|v| v.as_array()).flatten() {
+    for device in booted()? {
         let (Some(name), Some(data)) = (device["name"].as_str(), device["dataPath"].as_str()) else { continue };
         for home in folders(&Path::new(data).join("Containers/Data/Application")) {
             for app in folders(&home.join("Library/Caches")) {
@@ -554,7 +573,8 @@ pub async fn attach(shared: &Shared, main: SocketAddr, control: SocketAddr, sess
             *slot = Some(Attached { session: session.clone(), instance, proxy: proxy.clone(), url, trouble: String::new(), since: Instant::now(), lock });
             drop(slot); // looking takes a few seconds, and changes nothing
             let targets = hosts.clone();
-            let warnings = blocking(move || Ok(remembered(&targets))).await?;
+            let (warnings, ()) = tokio::join!(blocking(move || Ok(remembered(&targets))), shared.simulator.look_for_names());
+            let warnings = warnings?;
             Ok(SimulatorReply { service, session, proxy, hosts, warnings })
         }
         Err(e) => {
@@ -626,6 +646,7 @@ pub async fn sync(shared: &Shared) {
 pub async fn tick(shared: &Shared) {
     sync(shared).await;
     if shared.simulator.attached.lock().await.is_some() {
+        shared.simulator.look_for_names().await; // another may have been started since
         return; // the journal is this daemon's own
     }
     let dir = shared.config.config_dir.clone();

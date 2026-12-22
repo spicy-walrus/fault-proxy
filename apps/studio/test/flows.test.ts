@@ -1,0 +1,45 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { Flow } from "../../../adapters/npm/src/contract.ts";
+import { KEEP, find, host, merge, outcome, took } from "../src/flows.ts";
+
+const flow = (id: number, outcome = "forwarded") => ({ id, outcome, host: "api.example.com" }) as Flow;
+const ids = (rows: Flow[]) => rows.map(r => r.id);
+
+test("new flows go last, and one already there is replaced, not doubled", () => {
+  const rows = [flow(1), flow(2, "throttled-pending"), flow(3)];
+  const merged = merge(rows, [flow(4), flow(2, "throttled")]);
+  assert.deepEqual(ids(merged), [1, 2, 3, 4]);
+  assert.equal(merged[1]!.outcome, "throttled");
+  assert.equal(rows[1]!.outcome, "throttled-pending", "the old list is left alone");
+});
+
+test("a flow that arrives late takes its place by id", () => {
+  assert.deepEqual(ids(merge([flow(5)], [flow(9), flow(2), flow(7)])), [2, 5, 7, 9]);
+});
+
+test("the oldest go once there are more than the daemon keeps", () => {
+  const full = Array.from({ length: KEEP }, (_, i) => flow(i + 1));
+  const merged = merge(full, [flow(KEEP + 1), flow(KEEP + 2)]);
+  assert.equal(merged.length, KEEP);
+  assert.deepEqual([merged[0]!.id, merged.at(-1)!.id], [3, KEEP + 2]);
+  assert.equal(merge(full, [flow(5, "throttled")]).length, KEEP);
+  assert.equal(merge(full, [flow(KEEP + 1)], Infinity).length, KEEP + 1);
+});
+
+test("find gives a flow's place, or where it would be", () => {
+  const rows = [flow(2), flow(4), flow(6)];
+  assert.deepEqual([1, 2, 3, 6, 7].map(id => find(rows, id)), [0, 0, 1, 2, 3]);
+});
+
+test("an outcome without a shape keeps the daemon's word", () => {
+  assert.deepEqual(outcome("rewrite-skipped"), { word: "rewrite-skipped" });
+  assert.deepEqual(outcome("constructor"), { word: "constructor" });
+  assert.deepEqual([outcome("failed:reset").word, outcome("failed:reset").shape], ["failed · reset", "diamond"]);
+  assert.equal(outcome("throttled").word, "slowed");
+});
+
+test("times and hosts read plainly", () => {
+  assert.deepEqual([took(0), took(999), took(1000), took(61_540)], ["0 ms", "999 ms", "1.0 s", "61.5 s"]);
+  assert.deepEqual([host(flow(1)), host({ ...flow(1), port: 8443 })], ["api.example.com", "api.example.com:8443"]);
+});

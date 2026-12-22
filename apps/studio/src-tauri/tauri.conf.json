@@ -4,7 +4,7 @@
   "identifier": "dev.zesty.studio",
   "build": { "beforeBuildCommand": "npm run build", "frontendDist": "../dist" },
   "app": {
-    "windows": [{ "title": "zesty Studio", "width": 560, "height": 400, "minWidth": 360, "minHeight": 320 }],
+    "windows": [{ "title": "zesty Studio", "width": 1000, "height": 640, "minWidth": 480, "minHeight": 360 }],
     "security": { "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost" }
   },
   "bundle": { "active": true, "targets": ["app"], "icon": ["icons/icon.icns", "icons/icon.png"] }

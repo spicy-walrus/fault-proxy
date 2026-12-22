@@ -14,7 +14,7 @@ jobs:
       - run: rustup toolchain install # the version in rust-toolchain.toml
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with: { node-version: 24 }
-      - run: npm ci --ignore-scripts && npm run check && npm run build
+      - run: npm ci --ignore-scripts && npm run check && npm test && npm run build
       # After the page: the app embeds dist when it compiles.
       - run: cargo clippy --all-targets --locked -- -D warnings && cargo test --locked
         working-directory: apps/studio/src-tauri

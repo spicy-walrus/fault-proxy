@@ -1,19 +1,27 @@
 # The desktop app: design
 
-**Status:** 22 Dec 2026. The first step is built: [one window that says which daemon it found](#the-first-window). Everything else here is
-design only. This page records what is decided and why, and [what is still open](#still-open). Some of it needs daemon work that [doesn't exist yet](#what-the-daemon-must-offer-first).
+**Status:** 22 Dec 2026. Two steps are built: [one window that finds the daemon and lists a session's requests as they happen](#what-is-built).
+Everything else here is design only. This page records what is decided and why, and [what is still open](#still-open). Some of it needs daemon work that [doesn't exist yet](#what-the-daemon-must-offer-first).
 
-- [The first window](#the-first-window) · [Purpose](#purpose) · [Who it is for](#who-it-is-for) · [Places](#places)
+- [What is built](#what-is-built) · [Purpose](#purpose) · [Who it is for](#who-it-is-for) · [Places](#places)
 - [Main flows](#main-flows)
 - [What the app may and may not do](#what-the-app-may-and-may-not-do) · [Privacy](#privacy)
 - [Outcomes](#outcomes) · [The mark, and when it moves](#the-mark-and-when-it-moves) · [Colour tokens](#colour-tokens)
 - [Decisions](#decisions) · [What the daemon must offer first](#what-the-daemon-must-offer-first) · [Still open](#still-open)
 
-## The first window
+## What is built
 
-It reads `/v1/health` and shows one of four states: connected (version, addresses, sessions), no daemon running, an answer it can't
-use (a refused secret, or another program on that port), or a daemon too old to stream flows. It looks again when you come back to it. It starts,
-stops and changes nothing, and never tells you to stop a daemon that something else may be using. To build and open it on a Mac, with Rust, CMake and Node 24:
+**Finding the daemon.** The window reads `/v1/health` every two seconds. It says when no daemon is running, when it can't use what answers (a
+refused secret, or another program on that port), and when the daemon is too old to stream flows. It starts, stops and changes nothing, and
+never tells you to stop a daemon that something else may be using.
+
+**The list.** Pick a session and its requests appear as they happen, newest last: outcome, method, host, path, status and time. The list follows the
+newest until you scroll up, press Pause or select a row, and then stays where it is. Enter or a click opens what is known about a request,
+and Escape closes it. The window says when a session was reset or has ended, when requests are missing, and when the connection is lost, which it
+then tries again. It holds the 10,000 requests the daemon keeps, and up to 20,000 while you have scrolled up. It opens on `default`, which never
+expires, so looking keeps no other session alive.
+
+To build and open it on a Mac, with Rust, CMake and Node 24:
 
 ```sh
 cd apps/studio

@@ -1,6 +1,6 @@
 {
   "identifier": "main",
-  "description": "The window may ask which daemon was found, and nothing else",
+  "description": "The window may ask which daemon was found and watch one session's flows, and nothing else",
   "windows": ["main"],
-  "permissions": ["allow-daemon"]
+  "permissions": ["allow-daemon", "allow-watch"]
 }

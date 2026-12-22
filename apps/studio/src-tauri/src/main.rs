@@ -1,10 +1,13 @@
-//! zesty Studio: a window that says which fault-proxy daemon it found. The control secret stays on this side: the page
-//! gets a `Daemon`, never a reply or an error as the daemon wrote it.
+//! zesty Studio: a window that finds the fault-proxy daemon and shows one session's flows as they happen. The control
+//! secret stays on this side: the page gets a `Daemon` and the stream's events, never an error as the daemon wrote it.
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use fault_proxy::client::{Client, DEFAULT_CONTROL, config_dir};
 use serde_json::Value;
+use tauri::ipc::Channel;
+use tokio::io::AsyncBufReadExt as _;
 
 /// What the page shows. App.svelte has the same type.
 #[derive(serde::Serialize, Debug, PartialEq)]
@@ -19,11 +22,84 @@ enum Daemon {
     Old { address: String, version: String },
 }
 
+fn client() -> Client {
+    // Without a secret to read, ask anyway: whether a daemon is there is what the window has to say.
+    Client::from_env(&config_dir()).unwrap_or_else(|_| Client::new(DEFAULT_CONTROL.parse().expect("a valid address"), String::new()))
+}
+
 #[tauri::command]
 async fn daemon() -> Daemon {
-    // Without a secret to read, ask anyway: whether a daemon is there is what the window has to say.
-    let client = Client::from_env(&config_dir()).unwrap_or_else(|_| Client::new(DEFAULT_CONTROL.parse().expect("a valid address"), String::new()));
-    find(&client, Duration::from_secs(5)).await
+    find(&client(), Duration::from_secs(5)).await
+}
+
+/// What the page is told about the session it watches: the daemon's own events (`flows`, `reset`, `gap`, `end`), and
+/// `open`, `lost` (trying again) and `missing` (no such session), which have no data.
+#[derive(serde::Serialize, Clone, Debug, PartialEq)]
+struct Event {
+    event: String,
+    data: Value,
+}
+
+/// The one stream there is. An open one keeps its session from expiring, so a new one ends the last.
+#[derive(Default)]
+struct Watching(Mutex<Option<tauri::async_runtime::JoinHandle<()>>>);
+
+#[tauri::command]
+fn watch(session: String, to: Channel<Event>, watching: tauri::State<'_, Watching>) -> Result<(), String> {
+    fault_proxy::sessions::check_name(&session)?;
+    let mut current = watching.0.lock().map_err(|e| e.to_string())?;
+    if let Some(last) = current.take() {
+        last.abort();
+    }
+    // The daemon sends a comment every 15 seconds, so 40 of silence is a lost connection.
+    *current = Some(tauri::async_runtime::spawn(async move { relay(&client(), &session, |e| to.send(e).is_ok(), Duration::from_secs(40), Duration::from_secs(1)).await }));
+    Ok(())
+}
+
+/// Pass a session's events on until it ends, the session is gone or nobody listens (`send` says no). A lost
+/// connection is opened again after `retry`, from the last event received.
+async fn relay(client: &Client, session: &str, send: impl Fn(Event) -> bool, silence: Duration, retry: Duration) {
+    let path = format!("/v1/sessions/{session}/flows/stream");
+    let own = |event: &str| send(Event { event: event.into(), data: Value::Null });
+    let mut last = None;
+    loop {
+        match tokio::time::timeout(silence, client.stream(&path, last)).await {
+            Ok(Ok((404, _))) => {
+                own("missing");
+                return;
+            }
+            Ok(Ok((200, mut body))) => {
+                if !own("open") {
+                    return;
+                }
+                let (mut line, mut id, mut event, mut data) = (String::new(), None, String::new(), Value::Null);
+                // A line cut short has no line break: its event never got here whole, and is sent again.
+                while let Ok(Ok(_)) = tokio::time::timeout(silence, body.read_line(&mut line)).await
+                    && let Some(text) = line.strip_suffix('\n')
+                {
+                    match text.split_once(": ") {
+                        Some(("event", v)) => event = v.into(),
+                        Some(("id", v)) => id = v.parse().ok(),
+                        Some(("data", v)) => data = serde_json::from_str(v).unwrap_or_default(),
+                        None if text.is_empty() && !event.is_empty() => {
+                            let ended = event == "end";
+                            if !send(Event { event: std::mem::take(&mut event), data: data.take() }) || ended {
+                                return;
+                            }
+                            last = id.take().or(last);
+                        }
+                        _ => {}
+                    }
+                    line.clear();
+                }
+            }
+            _ => {}
+        }
+        if !own("lost") {
+            return;
+        }
+        tokio::time::sleep(retry).await;
+    }
 }
 
 async fn find(client: &Client, limit: Duration) -> Daemon {
@@ -49,7 +125,7 @@ async fn find(client: &Client, limit: Duration) -> Daemon {
 }
 
 fn main() {
-    tauri::Builder::default().invoke_handler(tauri::generate_handler![daemon]).run(tauri::generate_context!()).expect("zesty Studio could not start");
+    tauri::Builder::default().manage(Watching::default()).invoke_handler(tauri::generate_handler![daemon, watch]).run(tauri::generate_context!()).expect("zesty Studio could not start");
 }
 
 #[cfg(test)]
@@ -122,6 +198,15 @@ mod tests {
     }
 
     #[test]
+    fn a_program_that_hangs_up_is_not_taken_for_no_daemon() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || drop(listener.accept().unwrap()));
+        assert_eq!(ask(addr), Daemon::Refused { address: addr.to_string(), secret: false });
+        server.join().unwrap();
+    }
+
+    #[test]
     fn the_page_never_gets_the_secret() {
         for reply in [(200, health(&["flow_stream"])), (200, health(&[])), (401, serde_json::json!({"detail": SECRET})), (500, serde_json::json!({"detail": SECRET}))] {
             let (daemon, request) = found(Some(reply));
@@ -129,5 +214,66 @@ mod tests {
             let page = serde_json::to_string(&daemon).unwrap();
             assert!(!page.contains(SECRET), "{page}");
         }
+    }
+
+    /// Stand-in streams, one per connection; then what the page was told, and each request's Last-Event-ID.
+    fn relayed(replies: Vec<&'static str>, wanted: usize) -> (Vec<String>, Vec<Option<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for reply in replies {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut request = [0; 1024];
+                let n = sock.read(&mut request).unwrap();
+                asked.push(String::from_utf8_lossy(&request[..n]).lines().find_map(|l| l.strip_prefix("Last-Event-ID: ").map(str::to_string)));
+                sock.write_all(reply.as_bytes()).unwrap();
+                if reply.ends_with(": silent\n\n") {
+                    drop(sock.read(&mut [0; 1])); // until the app gives up on it
+                }
+            }
+            asked
+        });
+        let told = Mutex::new(Vec::new());
+        let send = |e: Event| {
+            let mut told = told.lock().unwrap();
+            told.push(if e.data.is_null() { e.event } else { format!("{} {}", e.event, e.data) });
+            told.len() < wanted
+        };
+        let client = Client::new(addr, SECRET.into());
+        tauri::async_runtime::block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), relay(&client, "phone", send, Duration::from_millis(300), Duration::from_millis(10))).await.expect("it stops")
+        });
+        (told.into_inner().unwrap(), server.join().unwrap())
+    }
+
+    #[test]
+    fn events_are_passed_on_until_the_session_ends() {
+        let (told, asked) = relayed(vec!["HTTP/1.0 200 OK\r\n\r\nevent: gap\ndata: {}\n\n: still here\n\nevent: flows\nid: 7\ndata: {\"flows\":[1]}\n\nevent: end\ndata: {}\n\nevent: gap\ndata: {}\n\n"], 99);
+        assert_eq!(told, ["open", "gap {}", r#"flows {"flows":[1]}"#, "end {}"]);
+        assert_eq!(asked, [None]);
+    }
+
+    #[test]
+    fn a_lost_stream_resumes_after_the_last_whole_event() {
+        let (told, asked) = relayed(
+            vec![
+                "HTTP/1.0 200 OK\r\n\r\nevent: flows\nid: 7\ndata: 1\n\nevent: gap\ndata: {}\n\nevent: flows\nid: 8\ndata: 2",
+                "HTTP/1.0 503 Busy\r\n\r\n",
+                "HTTP/1.0 200 OK\r\n\r\n: silent\n\n",
+                "HTTP/1.0 404 Not Found\r\n\r\n",
+            ],
+            99,
+        );
+        assert_eq!(told, ["open", "flows 1", "gap {}", "lost", "lost", "open", "lost", "missing"]);
+        assert_eq!(asked, [None, Some("7".into()), Some("7".into()), Some("7".into())]);
+    }
+
+    #[test]
+    fn it_stops_when_nobody_listens() {
+        let stream = "HTTP/1.0 200 OK\r\n\r\nevent: gap\ndata: {}\n\nevent: gap\ndata: {}\n\n";
+        assert_eq!(relayed(vec![stream], 1).0, ["open"]);
+        assert_eq!(relayed(vec![stream], 2).0, ["open", "gap {}"]);
+        assert_eq!(relayed(vec!["HTTP/1.0 503 Busy\r\n\r\n"], 1).0, ["lost"]);
     }
 }

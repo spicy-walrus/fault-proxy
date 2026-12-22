@@ -16,6 +16,10 @@ export const ICONS = {
   cloud: '<path d="M7 18.500a4.500 4.500 0 0 1-.500-8.970A6 6 0 0 1 18 8.500a5 5 0 0 1-.500 10Z"/><rect x="9.500" y="11.500" width="5" height="9.500" rx="1.300" fill="var(--panel)"/>',
   apple: '<rect x="6.500" y="2.500" width="11" height="19" rx="2.800"/><path d="M10.500 5.300h3M10.500 18.800h3"/>',
   droid: '<rect x="6.500" y="2.500" width="11" height="19" rx="2"/><path d="M12 5.300h.01M9.500 18.800h.01M12 18.800h.01M14.500 18.800h.01"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  fold: '<path d="M14.5 6l-6 6 6 6"/>',
+  unfold: '<path d="M9.5 6l6 6-6 6"/>',
+  back: '<path d="M10.5 5.5 4 12l6.5 6.5M4.500 12H20"/>',
   warn: '<path d="M12 3.500 21.500 20h-19ZM12 10v4.500M12 17.300v.1"/>',
 };
 

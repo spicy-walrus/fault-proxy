@@ -306,6 +306,14 @@ Only what is still happening moves:
 | A request has no answer yet | The ring turns |
 | A row has just arrived | One pop and one ring, then still. In a burst, only the newest row |
 
+## Switching devices
+
+A list at the side, one row for each session: the kind of device, its own name, the session's name (commands need it), whether it is connected or when it last was, and how many
+rules still wait there. `default` comes last, and only if it is open or something uses it. Rows never change places: a new one joins at the end. A small square on the icon says
+that a session that isn't open has new requests. ⌘1 to ⌘9 and the arrow keys switch, and an edit that isn't armed is asked about first. "Connect a device" opens the
+first screen again, with a way back. Below 760 px, folded by hand, or beside an open sheet in a window under 1120 px, only the icons are left.
+All of it comes from three requests every two seconds, however many sessions there are, and none of them keeps a session from expiring.
+
 ## Buttons
 
 All have one style, in `App.svelte`. Under the pointer orange rises from below and the button's icon makes one small move; pressed, the button gives. A list to pick from fills the

@@ -2,7 +2,14 @@
   import Icon from "./Icon.svelte";
   import { first, possible, start, ways, type About } from "./setup.ts";
 
-  let { session, proxy, about }: { session: string; proxy: string; about: About } = $props();
+  interface Props {
+    session: string;
+    proxy: string;
+    about: About;
+    /** Back to the list, when there is one behind this. */
+    onback: (() => void) | undefined;
+  }
+  let { session, proxy, about, onback }: Props = $props();
   const all = $derived(ways(session, proxy, about));
   // What the person picked. Until then, what fits the session.
   let picked = $state<string>();
@@ -20,8 +27,9 @@
 </script>
 
 <section>
+  {#if onback}<p class="back"><button onclick={onback}><Icon name="back" />Back to the requests</button></p>{/if}
   <h2>What are you testing?</h2>
-  <p class="quiet">Pick one and follow its steps. This turns into the list of requests by itself.</p>
+  <p class="quiet">Pick one and follow its steps. {onback ? "The commands are for the session that is open." : "This turns into the list of requests by itself."}</p>
   <!-- Radio buttons, so that the arrow keys go between them and the focus stays. -->
   <div class="tiles" role="radiogroup" aria-label="What are you testing?">
     {#each all as w (w.id)}
@@ -63,7 +71,7 @@
       <h3>Good to know</h3>
       {#each guide.know as line (line)}<p>{line}</p>{/each}
     </div>
-    <p class="wait"><i></i>Waiting for the first request</p>
+    {#if !onback}<p class="wait"><i></i>Waiting for the first request</p>{/if}
   {/if}
 </section>
 
@@ -71,7 +79,7 @@
   section {
     flex: 1;
     min-width: 0;
-    overflow: auto;
+    overflow: hidden scroll; /* always: WebKit gets the width wrong when a scrollbar comes or goes */
     padding: 26px max(14px, calc(50% - 440px)) 30px;
     font-size: 15px;
   }
@@ -86,6 +94,9 @@
   }
   h3 {
     font-size: 16px;
+  }
+  .back {
+    margin-bottom: 18px;
   }
   .quiet {
     color: var(--muted);
@@ -296,12 +307,12 @@
       transform: scale(0.7);
     }
   }
-  @media (max-width: 800px) {
+  @container (max-width: 700px) {
     .tiles {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
   }
-  @media (max-width: 520px) {
+  @container (max-width: 460px) {
     .command {
       flex-direction: column;
       align-items: stretch;

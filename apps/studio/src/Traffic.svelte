@@ -7,7 +7,7 @@
   import { newer } from "./answer.ts";
   import ChangeAnswer from "./ChangeAnswer.svelte";
   import Detail from "./Detail.svelte";
-  import { called, type Place } from "./devices.ts";
+  import { called, type Count, type Place } from "./devices.ts";
   import FailNext from "./FailNext.svelte";
   import { checked, join, standing, type Armed, type Check, type Problem } from "./fault.ts";
   import Icon from "./Icon.svelte";
@@ -16,13 +16,14 @@
   import { matches, unread, words, type Kind } from "./list.ts";
   import { story } from "./recover.ts";
   import type { About } from "./setup.ts";
+  import Sessions from "./Sessions.svelte";
   import Setup from "./Setup.svelte";
   import Story from "./Story.svelte";
   import Panel from "./Panel.svelte";
   import Standing from "./Standing.svelte";
 
   /** `sessions` as last heard; `refresh` asks again. */
-  let { sessions, devices, proxy, refresh, name }: { sessions: string[]; devices: Place[]; proxy: string; refresh: () => void; name: Snippet } = $props();
+  let { sessions, devices, counts, proxy, refresh, name }: { sessions: string[]; devices: Place[]; counts: Count[]; proxy: string; refresh: () => void; name: Snippet } = $props();
 
   // `Event` in src-tauri/src/main.rs.
   type Message = FlowEvent | { event: "open" | "lost" | "missing" };
@@ -69,6 +70,10 @@
     if (asked === session && ms) [started, about] = [ms, found];
   }
 
+  // The first screen again, over the requests.
+  let connecting = $state(false);
+  let width = $state(innerWidth);
+
   // The clock that the story of a fault runs on.
   let now = $state(Date.now());
 
@@ -80,6 +85,7 @@
     about = undefined;
     link = "opening";
     follow = true;
+    connecting = false;
     clear("");
     const to = (current = new Channel<Message>());
     to.onmessage = message => {
@@ -226,7 +232,8 @@
   watch("default");
 </script>
 
-<svelte:window onkeydown={e => {
+<svelte:window bind:innerWidth={width} onkeydown={e => {
+  if (e.key === "Escape" && connecting && !document.querySelector("dialog[open]")) return void (connecting = false);
   if (e.key !== "Escape" || !panel || document.querySelector("dialog[open]")) return;
   e.preventDefault(); // or the same press would answer the question it opens
   leave(close);
@@ -243,25 +250,22 @@
 
 <div class="tools">
   {@render name()}
-  <label class="session">
-    {#if device}<b title={device}>{device}</b>{/if}
-    <span class="hidden">Session</span>
-    <select class={{ beside: device }} value={session} onchange={e => {
-      const name = e.currentTarget.value;
-      e.currentTarget.value = session;
-      leave(() => watch(name));
-    }}>
-      <!-- The one shown has its device's name beside it. -->
-      {#each sessions as name (name)}
-        <option value={name}>{[name !== session && called(name, devices), name].filter(Boolean).join(" · ")}</option>
-      {/each}
-      {#if !sessions.includes(session)}<option value={session}>{session} (ended)</option>{/if}
-    </select>
-  </label>
+  <p class="session"><b title={device || session}>{device || session}</b>{#if device}<small>{session}</small>{/if}</p>
   <input type="search" bind:value={query} placeholder="Find a path, status or outcome" aria-label="Find a request" spellcheck="false" autocomplete="off" autocapitalize="off" />
   <button aria-pressed={!follow} onclick={() => (follow ? list.hold() : (follow = true))}><Icon name={follow ? "pause" : "play"} />{follow ? "Pause" : "Follow"}</button>
   <span class="count">{searching ? `${shown.length.toLocaleString("en")} of ` : ""}{plural(read.length, "request")}</span>
 </div>
+<!-- Over the whole width: they may be of another session. -->
+{#each faults as fault (fault.id)}
+  {#if !sheet || fault !== last}
+    <div class="strip"><Standing {fault} more={story(fault, now)?.steps[1]?.title} onundo={() => undo(fault.id)} ondone={() => { dismiss(fault.id); list.focus(); }} /></div>
+  {/if}
+{/each}
+<div class="body">
+<Sessions
+  {sessions} {devices} {counts} open={session} {connecting} small={width < 760 || (!!panel && width < 1120)}
+  onopen={name => { if (name !== session) leave(() => watch(name)); else connecting = false; }} onconnect={() => leave(() => { panel = ""; connecting = !connecting; })} />
+<div class="rest">
 {#if rows.length}
   <div class="kinds">
     {#each [["all", "All"], ["zesty", "zesty did it"], ["wrong", "Went wrong"]] as const as [id, label] (id)}
@@ -291,14 +295,8 @@
   <p class="again"><button onclick={() => watch(session)}>Show the new {session}</button></p>
 {/if}
 
-{#each faults as fault (fault.id)}
-  {#if !sheet || fault !== last}
-    <div class="strip"><Standing {fault} more={story(fault, now)?.steps[1]?.title} onundo={() => undo(fault.id)} ondone={() => { dismiss(fault.id); list.focus(); }} /></div>
-  {/if}
-{/each}
-
 <div class="split">
-  {#if !rows.length && link === "open" && note !== "reset" && about}<div class="cover"><Setup {session} {proxy} {about} /></div>{/if}
+  {#if about && (connecting || (!rows.length && link === "open" && note !== "reset"))}<div class="cover"><Setup {session} {proxy} {about} onback={rows.length ? () => { connecting = false; } : undefined} /></div>{/if}
   <FlowList bind:this={list} rows={shown} bind:follow {selected} {mine} narrow={panel === "change"} tight={!!panel} {started} onselect={(flow, show) => leave(() => { selected = flow; if (show || panel) panel = "detail"; })} />
   {#if sheet && last}
     <Panel title={told?.title ?? (last.wanted.fault.kind === "answer" ? "Change this answer" : "Fail this next time")} wide={panel === "change"} onclose={close}>
@@ -329,6 +327,8 @@
     <p class="empty">No requests since then.</p>
   {/if}
 </div>
+</div>
+</div>
 
 <style>
   .tools {
@@ -350,24 +350,28 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  select {
-    field-sizing: content; /* not as wide as the longest in the list */
-    max-width: 200px;
-  }
-  .beside {
+  small {
+    overflow: hidden;
     max-width: 130px;
+    color: var(--muted);
     font-size: 12px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .body {
+    display: flex;
+    flex: 1 1 0;
+    min-height: 0;
+  }
+  .rest {
+    display: flex;
+    flex: 1 1 0;
+    flex-direction: column;
+    min-width: 0;
   }
   .kept {
     color: var(--muted);
     font-size: 12px;
-  }
-  .hidden {
-    position: absolute;
-    overflow: hidden;
-    width: 1px;
-    height: 1px;
-    clip-path: inset(50%);
   }
   input {
     flex: 1 1 200px;
@@ -420,6 +424,7 @@
     color: var(--text);
   }
   .cover {
+    container-type: inline-size;
     position: absolute;
     z-index: 2;
     inset: 0;

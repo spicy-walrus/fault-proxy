@@ -1,3 +1,4 @@
+import { apple } from "./devices.ts";
 import type { IconName } from "./icons.ts";
 
 /** What is known about a session's way in. `About` in src-tauri/src/main.rs. */
@@ -174,6 +175,6 @@ export const first = (way: Way) => Math.max(0, way.guides.findIndex(g => !g.no))
 
 /** The choice to open on. A phone's own session opens on its phone; only its name in WireGuard says which kind that is. */
 export function start(all: Way[], about: About): IconName {
-  if (about.peer) return /iphone|ipad|ios/i.test(about.peer) ? "apple" : "droid";
+  if (about.peer) return apple(about.peer) ? "apple" : "droid";
   return (all.find(possible) ?? all[0]!).id;
 }

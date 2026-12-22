@@ -68,7 +68,9 @@
       inset: 3px 0 0;
       border-left: 0;
     }
-    :global(main:has(aside) > :not(.split, .card)),
+    :global(main:has(aside) > :not(.body, .card)),
+    :global(main:has(aside) .body > nav),
+    :global(main:has(aside) .rest > :not(.split)),
     :global(main:has(aside) .grid) {
       visibility: hidden;
     }

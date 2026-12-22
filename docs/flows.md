@@ -47,6 +47,7 @@ sequenceDiagram
 ### First, is it decrypted?
 
 A session can only apply rules to its own targets. The write block applies to every decrypted request.
+A silent tunnel counts toward `open_connections` but has no flow row until the first byte passes or either side closes.
 An unread tunnel can carry writes. If a session later targets its host, the flow changes to
 `tunnelled-closed` with the elapsed time. A write may already have reached the API.
 

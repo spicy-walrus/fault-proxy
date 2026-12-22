@@ -267,11 +267,10 @@ impl Tunnel {
                     // CONNECT can arrive alone. Wait for either peer, including a server greeting.
                     if head.is_empty() {
                         let mut greeting = [0];
-                        let n = tokio::select! {
+                        tokio::select! {
                             n = io.read_buf(&mut head) => n?,
                             n = upstream.peek(&mut greeting) => n?,
                         };
-                        if n == 0 { return Ok(()); }
                     }
                     // A cancelled write_all could already have sent part of the hello. Track the first write.
                     let sent = if head.is_empty() { 0 } else { upstream.write(&head).await? };

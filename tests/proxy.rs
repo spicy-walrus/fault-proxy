@@ -2438,15 +2438,40 @@ async fn retarget_during_connect_decrypts_the_first_request() {
     assert_eq!(default_summary(&h).by_outcome.get("blocked"), Some(&1));
 }
 
-#[tokio::test]
-async fn retarget_after_dial_before_the_first_byte_still_decrypts() {
+async fn silent_tunnel() -> (Harness, TcpStream, TcpStream) {
     let h = harness("version: 1\n", true).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let mut client = TcpStream::connect(h.proxy).await.unwrap();
     client.write_all(format!("CONNECT localhost:{port} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
     client.read_exact(&mut [0; 39]).await.unwrap();
-    let (mut upstream, _) = listener.accept().await.unwrap();
+    let (upstream, _) = listener.accept().await.unwrap();
+    (h, client, upstream)
+}
+
+#[tokio::test]
+async fn silent_tunnel_delivers_the_answer_after_a_client_half_close() {
+    let (_h, mut client, mut upstream) = silent_tunnel().await;
+    client.shutdown().await.unwrap();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(2), upstream.read(&mut [0])).await.unwrap().unwrap(), 0);
+    upstream.write_all(b"answer").await.unwrap();
+    let mut reply = [0; 6];
+    tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut reply)).await.unwrap().unwrap();
+    assert_eq!(&reply, b"answer");
+}
+
+#[tokio::test]
+async fn silent_tunnel_records_a_flow_when_the_client_leaves() {
+    let (h, client, mut upstream) = silent_tunnel().await;
+    drop(client);
+    assert_eq!(tokio::time::timeout(Duration::from_secs(2), upstream.read(&mut [0])).await.unwrap().unwrap(), 0);
+    let flows = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap();
+    assert_eq!(flows["flows"][0]["outcome"], "tunnelled");
+}
+
+#[tokio::test]
+async fn retarget_after_dial_before_the_first_byte_still_decrypts() {
+    let (h, client, mut upstream) = silent_tunnel().await;
     h.control.ok("POST", "/v1/sessions", Some(&serde_json::json!({"name":"lane","document":TARGET}).to_string())).await.unwrap();
     assert!(tokio::time::timeout(Duration::from_secs(2), upstream.read_u8()).await.unwrap().is_err());
     let _tls = tls_on(client, &h.proxy_ca).await.unwrap();

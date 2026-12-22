@@ -59,7 +59,7 @@ Client config example (Claude Code / Codex):
 | Tool | Hints | Purpose |
 |---|---|---|
 | `rule_arm` | — | Arm a full rule ([01 Rules](01-rules.md)); `position: first\|last` |
-| `rule_list` | read-only | Armed rules with hits and remaining limits |
+| `rule_list` | read-only | Each rule with its hits, remaining limits and [the rule itself](02-control-api.md#reading-a-rule-back), private and large values withheld |
 | `rule_disarm` | idempotent | By `id` |
 | `rule_disarm_all` | destructive, idempotent | Every rule in the session |
 | `scenario_arm` | — | Arm a rules document given as text `{document}` → the armed ids and `warnings` (what it won't do in this running session) |

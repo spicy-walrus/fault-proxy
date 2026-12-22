@@ -12,7 +12,7 @@ import { FaultProxy, FaultProxyError, faultProxyFixtures, Session } from "../src
 
 import { Ajv2020 } from "ajv/dist/2020.js";
 import replies from "./replies.json" with { type: "json" };
-import type { DevicesReply, DoctorReply, FlowEvent, FlowExplained, FlowsReply, HealthReply, Problem } from "../src/index.ts";
+import type { DevicesReply, DoctorReply, FlowEvent, FlowExplained, FlowsReply, HealthReply, MarkReply, Problem, RulesReply, SessionReply, SessionsReply } from "../src/index.ts";
 
 const ajv = new Ajv2020({ validateFormats: false });
 const isPage = ajv.compile<FlowsReply>(replies.FlowsReply);
@@ -329,6 +329,26 @@ test("the fixture uses the lane's session when the runner set one, otherwise a p
     faultProxyFixtures.faultSession({}, async (s) => s.expect([{ name: "bills twice", match: { path: "/v2/bills" }, count: 2 }]), { testId: "t-4" }),
     /unmet expectations: bills twice \(seen 0\)/,
   );
+});
+
+test("the list, the session, its rules and a mark match their schemas", async () => {
+  const fp = await FaultProxy.connect();
+  const s = await fp.createSession("details", { port: 0, document: DOC });
+  const at = "/v1/sessions/" + s.name;
+  const replied: [keyof typeof replies, unknown][] = [
+    ["SessionsReply", await fp.call<SessionsReply>("GET", "/v1/sessions")],
+    ["SessionReply", await fp.call<SessionReply>("GET", at)],
+    ["RulesReply", await fp.call<RulesReply>("GET", at + "/rules")],
+    ["MarkReply", await fp.call<MarkReply>("POST", at + "/mark")],
+  ];
+  for (const [name, reply] of replied) assert.ok(ajv.validate(replies[name], reply), `${name}: ${ajv.errorsText()}`);
+  // A rule with nothing withheld goes back as it came: that is what "arm again" does.
+  const { rules: [{ id, rule, withheld }] } = await fp.call<RulesReply>("GET", at + "/rules");
+  assert.deepEqual(withheld, []);
+  await s.disarm(id);
+  await s.arm(rule);
+  assert.deepEqual((await fp.call<RulesReply>("GET", at + "/rules")).rules[0].rule, rule);
+  await s.end();
 });
 
 const runs = join(HOME, process.platform === "darwin" ? "Library/Application Support" : ".local/share", "zesty/runs");

@@ -459,7 +459,7 @@ impl FaultProxyMcp {
         }
     }
 
-    #[tool(description = "Armed rules with match counts, hits and remaining limits.", annotations(read_only_hint = true, open_world_hint = false))]
+    #[tool(description = "The session's rules with match counts, hits and remaining limits, and each rule as armed. `withheld` points at values left out (private, text or large): arm it again only when that is empty.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn rule_list(&self) -> Result<CallToolResult, McpError> {
         self.api("GET", &format!("{}/rules", self.s()), None).await
     }

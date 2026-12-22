@@ -283,7 +283,7 @@ pub async fn list(shared: &Shared, main: SocketAddr, now: Instant) -> Result<Vec
     owners.extend(simulator.map(|(port, since)| (Device::new("simulator".into(), DeviceKind::Simulator, Some(port)), Some(since))));
 
     let sessions = shared.sessions.lock().map_err(|_| anyhow::anyhow!("sessions lock poisoned"))?;
-    let live = |port: u16| port == main.port() || sessions.list().iter().any(|s| s.client.port == Some(port));
+    let live = |port: u16| port == main.port() || sessions.list(now).iter().any(|s| s.client.port == Some(port));
     let by_port = |source: IpAddr, port: u16| live(port).then(|| sessions.pick(&Client { source, wireguard_peer: None, port: Some(port) }, None));
 
     let mut out: Vec<Device> = Vec::new();

@@ -48,7 +48,7 @@ save still returns the end summary. Labels, rule IDs, check names and patterns a
 
 ### Types
 
-`Rule`, `Match`, `Flow`, `FlowsReply`, `FlowEvent`, `FlowExplained`, `HealthReply` and `Problem` are generated from the daemon's Rust types. `Rule`, `Match`
+`Rule`, `Match`, `Flow`, `FlowsReply`, `FlowEvent`, `FlowExplained`, `SessionsReply`, `SessionReply`, `RulesReply`, `MarkReply`, `HealthReply` and `Problem` are generated from the daemon's Rust types. `Rule`, `Match`
 and what `flows()` returns used to be loose records, so existing code may need a change:
 
 - Build a rule in a variable with `satisfies Rule`; otherwise TypeScript widens `kind: "reset"` to `string`.

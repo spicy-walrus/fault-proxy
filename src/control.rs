@@ -133,6 +133,39 @@ pub struct FlowExplained {
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct SessionsReply {
+    sessions: Vec<crate::sessions::SessionInfo>,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct SessionReply {
+    name: String,
+    client: crate::sessions::ClientMatch,
+    /// When the session started, in milliseconds since the Unix epoch. A flow's or mark's `at_ms` counts from here.
+    started_ms: u64,
+    rules: Vec<crate::engine::RuleStatus>,
+    expectations: Vec<crate::engine::ExpectationResult>,
+    write_block: bool,
+    no_cache: bool,
+    capture_bodies: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_id: Option<String>,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct RulesReply {
+    rules: Vec<crate::shown::ArmedRule>,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct MarkReply {
+    /// For `flows/wait?after=`: the same in every session.
+    mark: u64,
+    /// The same moment on the clock of this session's flows: milliseconds since its `started_ms`.
+    at_ms: u64,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct FlowsReply {
     flows: Vec<crate::flows::Flow>,
 }
@@ -328,7 +361,7 @@ async fn route(req: Request, c: &Control) -> Response {
             let (sessions, orphaned_flows, active_sessions, open_connections) = {
                 let g = sessions!();
                 // Counted under the lock: a request is recorded before its connection closes, so it shows as one or both.
-                (g.list().into_iter().map(|s| s.name).collect(), g.orphaned, g.active(now), shared.open_connections())
+                (g.list(now).into_iter().map(|s| s.name).collect(), g.orphaned, g.active(now), shared.open_connections())
             };
             reply(StatusCode::OK, json!(HealthReply {
                 version: env!("CARGO_PKG_VERSION").into(),
@@ -372,7 +405,7 @@ async fn route(req: Request, c: &Control) -> Response {
             Ok(doc) => reply(StatusCode::OK, json!({"valid": true, "rules": doc.rules.len(), "expectations": doc.expect.len()})),
             Err(e) => reply(StatusCode::OK, json!({"valid": false, "problems": e.lines().collect::<Vec<_>>()})),
         },
-        (&Method::GET, ["v1", "sessions"]) => reply(StatusCode::OK, json!({"sessions": sessions!().list()})),
+        (&Method::GET, ["v1", "sessions"]) => reply(StatusCode::OK, json!(SessionsReply { sessions: sessions!().list(now) })),
         (&Method::POST, ["v1", "sessions"]) => {
             let req: CreateSession = match serde_json::from_slice(&body) {
                 Ok(r) => r,
@@ -479,15 +512,27 @@ async fn route(req: Request, c: &Control) -> Response {
         (&Method::GET, ["v1", "sessions", name]) => {
             let mut g = sessions!();
             let s = session!(g, name);
-            let mut info = json!({"name": s.name, "client": s.client, "rules": s.engine.rules(), "expectations": s.engine.verify(), "write_block": s.engine.write_block, "no_cache": s.no_cache, "capture_bodies": s.capture.is_some()});
-            if let Some(r) = &s.engine.recording {
-                info["run_id"] = json!(r.id);
-            }
-            reply(StatusCode::OK, info)
+            reply(StatusCode::OK, json!(SessionReply {
+                name: s.name.clone(),
+                client: s.client.clone(),
+                started_ms: s.flows.started_unix_ms(),
+                rules: s.engine.rules(),
+                expectations: s.engine.verify(),
+                write_block: s.engine.write_block,
+                no_cache: s.no_cache,
+                capture_bodies: s.capture.is_some(),
+                run_id: s.engine.recording.as_ref().map(|r| r.id.clone()),
+            }))
         }
         (&Method::GET, ["v1", "sessions", name, "rules"]) => {
-            let mut g = sessions!();
-            reply(StatusCode::OK, json!({"rules": session!(g, name).engine.rules()}))
+            // Copied out under the lock, checked after it: every proxied request needs this lock.
+            let (rules, keys) = {
+                let mut g = sessions!();
+                let s = session!(g, name);
+                (s.engine.armed_rules(), s.capture.clone().unwrap_or_default().redact)
+            };
+            let rules = rules.into_iter().map(|(status, rule)| crate::shown::ArmedRule::new(status, rule, &keys)).collect();
+            reply(StatusCode::OK, json!(RulesReply { rules }))
         }
         (&Method::POST, ["v1", "sessions", name, "rules"]) => {
             let raw: Value = match serde_json::from_slice(&body) {
@@ -677,7 +722,8 @@ async fn route(req: Request, c: &Control) -> Response {
             // Take this right before an action; `flows/wait?after=MARK` then counts only requests started after it.
             let mut g = sessions!();
             let s = session!(g, name);
-            reply(StatusCode::OK, json!({"mark": s.flows.mark(Instant::now())}))
+            let t = Instant::now();
+            reply(StatusCode::OK, json!(MarkReply { mark: s.flows.mark(t), at_ms: s.flows.at_ms(t) }))
         }
         (&Method::POST, ["v1", "sessions", name, "flows", "wait"]) => {
             // Until `count` flows match the filter with a final outcome (a paced one still pending doesn't count):

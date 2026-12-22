@@ -431,6 +431,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         outcome: outcome.into(),
         rule: rule.map(str::to_string),
         to: to.as_ref().map(ToString::to_string),
+        delayed: false,
     };
     let upstream_error = |e: BoxError, rule: Option<&str>| -> Result<Response, BoxError> {
         if write && e.has_cause::<EndedWrite>() {
@@ -597,7 +598,8 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 }
                 let (resp, outcome) = rewrite_response(resp, &fw).await?;
                 let outcome = if to.is_some() && outcome == "forwarded" { "rerouted" } else { outcome };
-                shared.record(session, flow(Some(resp.status().as_u16()), outcome, Some(&rule_id)), started);
+                let delayed = fw.delay_ms > 0 || fw.response_delay_ms > 0;
+                shared.record(session, NewFlow { delayed, ..flow(Some(resp.status().as_u16()), outcome, Some(&rule_id)) }, started);
                 Ok(resp)
             }
             Action::Fail(f) => {

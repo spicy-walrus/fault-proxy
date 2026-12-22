@@ -374,6 +374,16 @@ impl Engine {
             .collect()
     }
 
+    /// The rules as armed, with where each stands.
+    pub fn armed_rules(&self) -> Vec<(RuleStatus, Rule)> {
+        self.rules().into_iter().zip(self.rules.iter().map(|r| r.rule.clone())).collect()
+    }
+
+    /// How many rules can still handle a request.
+    pub fn armed(&self, now: Instant) -> usize {
+        self.rules.iter().filter(|r| matches!(r.skip(now), None | Some(Skip::After))).count()
+    }
+
     /// What arming `doc` into this running session would not do, in words: the session keeps its own targets and
     /// write allowances (they are set when it is created), and a rule this session will never see is no fault.
     pub fn arm_warnings(&self, doc: &crate::rules::Document, capturing: bool) -> Vec<String> {

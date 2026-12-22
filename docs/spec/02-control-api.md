@@ -69,9 +69,9 @@ read is a 500 with the reason, never an empty list. The list holds serials, peer
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/sessions` | List: name, client, rule count, flow count, `run_id` when recording |
+| GET | `/v1/sessions` | List: `name`, `client`, `rules` (all of them, used-up ones too), `armed` (those that can still handle a request), `flows`, [`faults_served`](#counts-and-clocks), [`started_ms`](#counts-and-clocks), `ttl_secs`, `run_id` when recording. Reading it keeps no session alive |
 | POST | `/v1/sessions` | Create `{name, client?: {wireguard_peer?, source?, port?}, seed?, document?, save_run?, label?}`; `port` opens a proxy listener for the session (0 = any free port, returned), closed when it ends; `seed` is at most 2^53 - 1, so every JSON client sends it exactly; 409 if the name, client or port is taken |
-| GET | `/v1/sessions/{id}` | Rules, expectation status, `run_id` when recording, `write_block`, `no_cache`, `capture_bodies` |
+| GET | `/v1/sessions/{id}` | Rule counts, expectation status, `started_ms`, `run_id` when recording, `write_block`, `no_cache`, `capture_bodies` |
 | DELETE | `/v1/sessions/{id}` | End: returns the session summary, disarms its rules. `?har=1` adds `har`, built in the same step from the same flow log: the summary counts every flow since the session was created or last reset, the HAR holds the request flows still kept (the newest 10,000; connection-only ones have no request line). `&share=1` makes it share-safe as for `/har`. A paced flow still streaming at the end shows as `throttled-pending` |
 | POST | `/v1/sessions/{id}/reset` | Clear counters and flows, keep rules |
 
@@ -79,6 +79,16 @@ A default session (`default`) always exists for clients that never create one, a
 port, then WireGuard peer, then source address; an `X-Fault-Session: NAME` request header naming an existing session wins (browsers) and
 is stripped before forwarding. A host is decrypted if any session targets it; a session that doesn't target it
 forwards the request unchanged, unless it is a write: those need that session's own `allow_writes`.
+
+### Counts and clocks
+
+- **`armed`** leaves out a rule whose `times` are used up or whose `window_ms` has passed. A reset arms it again.
+- **`faults_served`** counts the requests a rule answered, changed, slowed or failed since the session was created or
+  last reset. A rule that selects another server (`forward.to`) counts even if the write is refused or that server
+  fails. A write refused without a rule, a plain pass-through and a failure of the original backend do not count.
+- **`started_ms`** is when the session started, in milliseconds since the Unix epoch. `at_ms` in a flow and in a mark
+  counts from it, so `started_ms + at_ms` is the clock time. A reset doesn't move it. shortcut: `at_ms` follows the
+  machine's steady clock, so after a sleep or a clock change the sum can be off by that much; compare `at_ms` values.
 
 ## Saved runs
 
@@ -140,11 +150,28 @@ saved to. Skipped files stay on disk outside these limits. Nothing can be pinned
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `/v1/sessions/{id}/rules` | Arm one rule (body = a rule from [01](01-rules.md)); `?position=first\|last` → `{id, arm}` (`arm`: this arming's token, for `DELETE ...?arm=`) |
-| GET | `/v1/sessions/{id}/rules` | List with hit counts and remaining limits |
+| GET | `/v1/sessions/{id}/rules` | List with hit counts, remaining limits and [the rule itself](#reading-a-rule-back) |
 | DELETE | `/v1/sessions/{id}/rules/{rule}` | Disarm one. `?arm=N` (the token arming returned): only that arming, so a rule someone re-armed since under the same id is left alone (404) |
 | DELETE | `/v1/sessions/{id}/rules` | Disarm all |
 | POST | `/v1/sessions/{id}/scenarios` | Arm a rules document (its rules, expectations and redact keys) → `{armed: [ids], arms: [tokens], warnings: [...]}` (`arms[i]` is `armed[i]`'s token, for `DELETE ...?arm=`): what it won't do in a running session (its targets and allow_writes stay as the session was created; a rule that will never see a request) |
 | POST | `/v1/lint` | Validate a rules document without arming it |
+
+### Reading a rule back
+
+Each entry of `GET .../rules` has the `rule` as it was armed, to show, copy or arm again, and `withheld`: JSON Pointers to
+the values in it that a note replaces. **Arm it again only when `withheld` is empty**, or the note is what gets served.
+Anyone with the control secret can read this, an AI agent included, so these stay in the daemon:
+
+| Withheld | Why |
+|---|---|
+| The value of a header or query field whose name looks like a credential or is a redaction key | It may be a real token |
+| Values under redaction keys in `body`, `merge`, `set` and body checks (the session's keys, or the defaults) | The same masking as captured bodies |
+| `body_text`, always | Text can't be checked, so captured bodies leave it out too |
+| JSON past 16 KB in one rule, all its bodies together | A list of rules stays small enough to poll |
+
+A generated `id` is beside the rule, not in it. `body_file` is the path as written, never the file's contents. Names, paths,
+patterns and descriptions are returned as written: keep secrets out of them. The rule is in no other reply: not the
+summary, a HAR or a saved run.
 
 ## Flows and evidence
 
@@ -243,7 +270,7 @@ each flow as it is recorded and again when a paced body finishes or a tunnel clo
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/v1/sessions/{id}/mark` | `{mark}`: a point in the session's time. Take it right before an action; `flows/wait?after=MARK` then counts only requests that started after it, so a request already in flight (a background refresh) can't stand in, however late it finishes. It shows a request started after the mark, not that the action sent it. A mark is daemon time, not tied to one session: hold the same session from the mark to the wait (a replacement started in between isn't refused until the wait begins). Arming tokens likewise hold for one daemon's life |
+| POST | `/v1/sessions/{id}/mark` | `{mark, at_ms}`: a point in the session's time (`at_ms`: the same moment as a flow's `at_ms` counts it). Take it right before an action; `flows/wait?after=MARK` then counts only requests that started after it, so a request already in flight (a background refresh) can't stand in, however late it finishes. It shows a request started after the mark, not that the action sent it. A mark is daemon time, not tied to one session: hold the same session from the mark to the wait (a replacement started in between isn't refused until the wait begins). Arming tokens likewise hold for one daemon's life |
 | POST | `/v1/sessions/{id}/flows/wait` | Block until `count` (default 1, at least 1) flows with a final outcome match the flow filters (`rule`, `status`, `outcome`, `path`, `method`, `host`; query string) → `{matched, flows: [ids]}`, or 408; `timeout_ms` (default 5000, max 120000). Only flows of this run: requests that started at or after the last arm or reset (exact times) and, with `since`, after that flow id too (a log position); with `after`, only requests started after that mark (see `mark`). 409 if the session ends, is replaced or is reset meanwhile. "The fault was served", where `wait` is "a request arrived" |
 | POST | `/v1/sessions/{id}/wait` | Block until `count` requests match: `{match, count?: 1, timeout_ms?: 5000}` (max 120000) → `{matched}`, or 408. Counts requests since the session's last arm or reset; `?since=<ms>` reaches that far back instead |
 | POST | `/v1/sessions/{id}/expect` | Add expectations |

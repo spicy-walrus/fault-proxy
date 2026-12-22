@@ -505,16 +505,7 @@ fn show_peer(dir: &std::path::Path, peer: &fault_proxy::wireguard::PeerFile, end
     let config = wireguard::client_config(peer, &server, endpoint);
     let qr = qrcode::QrCode::new(config.as_bytes())?.render::<qrcode::render::unicode::Dense1x2>().quiet_zone(true).build();
     let file = dir.join("wireguard").join(format!("{}.conf", peer.name));
-    {
-        // A fresh private file every time, moved into place: an older copy with looser permissions is replaced,
-        // never written into (the file holds the phone's private key).
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let tmp = file.with_extension(format!("conf.tmp-{}", std::process::id()));
-        let _ = std::fs::remove_file(&tmp);
-        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?.write_all(config.as_bytes())?;
-        std::fs::rename(&tmp, &file)?;
-    }
+    fault_proxy::private::write(&file, &config)?;
     println!("{qr}
 Peer {} ({}): scan in the WireGuard app, or import {}
 The QR code and file hold this phone's private key; don't share them.", peer.name, peer.address, file.display());

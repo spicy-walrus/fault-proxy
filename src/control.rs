@@ -29,19 +29,12 @@ pub use crate::sessions::DEFAULT as SESSION;
 
 /// Read the control secret, creating it (32 random bytes, hex, mode 0600) on first use.
 pub fn load_or_create_secret(path: &Path) -> Result<String> {
-    if let Ok(s) = std::fs::read_to_string(path) {
-        return Ok(s.trim().to_string());
-    }
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    let secret = hex::encode(bytes);
-    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?.write_all(secret.as_bytes())?;
-    Ok(secret)
+    let secret = crate::private::read_or_make(path, || {
+        let mut bytes = [0u8; 32];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        Ok(hex::encode(bytes))
+    })?;
+    Ok(secret.trim().to_string())
 }
 
 /// SHA-256 fingerprint of a DER certificate, as `AB:CD:…`.

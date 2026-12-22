@@ -260,6 +260,7 @@ fn files(dir: &Path) -> Vec<Check> {
             Ok(m) if m.permissions().mode() & 0o077 != 0 => {
                 bad(kind, name, Status::Fail, "Other users of this machine can read a secret.", format!("{} is readable by others", path.display()), &format!("chmod 600 {}", path.display()))
             }
+            Ok(m) if m.len() == 0 => bad(kind, name, Status::Fail, "A file fault-proxy needs is empty: the start that made it was cut short.", format!("{} is empty", path.display()), "start fault-proxy serve again: it makes a new one"),
             Ok(_) => good(kind, name, format!("{} (0600)", path.display())),
         });
     }
@@ -630,7 +631,11 @@ mod tests {
         std::fs::set_permissions(dir.join("ca.pem"), std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::set_permissions(dir.join("control-secret"), std::fs::Permissions::from_mode(0o640)).unwrap();
         let checks = files(&dir);
+        std::fs::write(dir.join("control-secret"), "").unwrap();
+        std::fs::set_permissions(dir.join("control-secret"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        let empty = files(&dir).into_iter().find(|c| c.name == "control secret").unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+        assert!(empty.status == Status::Fail && empty.detail.contains("is empty"), "{}", empty.detail);
         let by = |n: &str| checks.iter().find(|c| c.name == n).unwrap();
         assert_eq!(by("ca").status, Status::Ok);
         assert_eq!(by("control secret").status, Status::Fail, "group-readable secret");

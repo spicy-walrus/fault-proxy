@@ -59,17 +59,6 @@ fn random_key() -> Result<StaticSecret> {
     Ok(StaticSecret::from(bytes))
 }
 
-fn write_private(path: &Path, contents: &str) -> Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
-    f.write_all(contents.as_bytes())?;
-    Ok(())
-}
-
 /// One device's tunnel: its keys and address. Stored as `<config>/wireguard/peers/<name>.json` (0600).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PeerFile {
@@ -86,12 +75,8 @@ fn wg_dir(config: &Path) -> PathBuf {
 /// The server key, created (0600) on first use.
 pub fn server_secret(config: &Path) -> Result<StaticSecret> {
     let path = wg_dir(config).join("server.key");
-    if let Ok(s) = std::fs::read_to_string(&path) {
-        return Ok(StaticSecret::from(unb64_key(&s)?));
-    }
-    let key = random_key()?;
-    write_private(&path, &b64(key.to_bytes().as_ref()))?;
-    Ok(key)
+    let key = crate::private::read_or_make(&path, || Ok(b64(random_key()?.to_bytes().as_ref())))?;
+    unb64_key(&key).map(StaticSecret::from).with_context(|| format!("{} is damaged: move it aside, and the next start makes a new key, which phones need new settings for", path.display()))
 }
 
 pub fn list_peers(config: &Path) -> Result<Vec<PeerFile>> {
@@ -117,6 +102,8 @@ pub fn check_name(name: &str) -> Result<(), String> {
 
 pub fn add_peer(config: &Path, name: &str) -> Result<PeerFile> {
     check_name(name).map_err(anyhow::Error::msg)?;
+    let dir = wg_dir(config).join("peers");
+    let _held = crate::private::hold(&dir)?; // or two added at once get one address
     let peers = list_peers(config)?;
     if peers.iter().any(|p| p.name == name) {
         bail!("a peer named {name} already exists");
@@ -129,7 +116,7 @@ pub fn add_peer(config: &Path, name: &str) -> Result<PeerFile> {
         private_key: b64(key.to_bytes().as_ref()),
         public_key: b64(PublicKey::from(&key).as_bytes()),
     };
-    write_private(&wg_dir(config).join("peers").join(format!("{name}.json")), &serde_json::to_string_pretty(&peer)?)?;
+    crate::private::write(&dir.join(format!("{name}.json")), &serde_json::to_string_pretty(&peer)?)?;
     Ok(peer)
 }
 

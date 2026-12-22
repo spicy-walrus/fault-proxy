@@ -104,16 +104,8 @@ impl Ca {
 
     /// Load the CA at `path`, creating it (mode 0600) if it doesn't exist.
     pub fn load_or_create(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            use std::io::Write as _;
-            use std::os::unix::fs::OpenOptionsExt as _;
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
-            f.write_all(generate_pem(&unique_common_name()?)?.as_bytes())?;
-        }
-        Self::from_pem(&std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?)
+        let pem = crate::private::read_or_make(path, || generate_pem(&unique_common_name()?))?;
+        Self::from_pem(&pem).with_context(|| format!("{} is damaged: move it aside, and the next start makes a new CA, which devices must trust again", path.display()))
     }
 
     /// The CA certificate (DER), for devices to trust.

@@ -19,6 +19,7 @@ pub mod har;
 pub mod log;
 pub mod mcp;
 pub mod nocache;
+pub mod private;
 pub mod proxy;
 pub mod rules;
 pub mod runs;

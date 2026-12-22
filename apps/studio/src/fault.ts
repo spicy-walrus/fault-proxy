@@ -1,0 +1,128 @@
+import type { Flow, FlowExplained, RuleStatus } from "../../../adapters/npm/src/contract.ts";
+import { took } from "./flows.ts";
+
+// `Fault`, `Wanted`, `Check` and `Problem` in src-tauri/src/main.rs.
+export type Fault = { kind: "error"; status: number } | { kind: "slow"; ms: number } | { kind: "no_connection" };
+export interface Wanted {
+  host: string;
+  method: string;
+  path: string;
+  fault: Fault;
+  once: boolean;
+}
+export interface Check {
+  explained: FlowExplained | null;
+  rule: RuleStatus | null;
+  served: Flow | null;
+}
+export type Problem = "ended" | "refused" | "unsure";
+
+/** A fault armed from this window, and what was last heard of it. */
+export interface Armed {
+  id: string;
+  arm: number;
+  session: string;
+  /** The request it was made from. */
+  flow: number;
+  wanted: Wanted;
+  check?: Check;
+  problem?: Problem;
+  undone?: boolean;
+}
+
+/** Whether a rule was armed in this app (`OURS` in main.rs). */
+export const armedHere = (rule: string | null) => rule?.startsWith("studio-") ?? false;
+
+/** `path` with the parts that look like ids as `{id}`: the rules of the daemon's own share-safe HAR (`share_path`). */
+export function template(path: string): string {
+  const idLike = (part: string) => {
+    const digits = part.replace(/[^0-9]/g, "").length;
+    return (
+      /[@%]/.test(part) ||
+      /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(part) ||
+      (digits > 0 && (digits === part.length || /^[A-Za-z0-9_-]{16,}$/.test(part))) ||
+      (digits >= 2 && part.length >= 6)
+    );
+  };
+  return path.split("/").map(part => (idLike(part) ? "{id}" : part)).join("/");
+}
+
+const seconds = (ms: number) => `${ms / 1000} seconds`;
+const isWrite = (method: string) => !["GET", "HEAD", "OPTIONS"].includes(method.toUpperCase());
+
+/** What arming `w` will do, in words, given what the rules do with that request `now` (null: zesty can't say).
+ * `possible` is false when it would do nothing. */
+export function promise(w: Wanted, now: FlowExplained | null): { text: string; after: string; write?: string; possible: boolean } {
+  const which = `${w.once ? "The next" : "Every"} ${w.method} ${w.path} on ${w.host}`;
+  const text = {
+    error: () => `${which} gets a ${(w.fault as { status: number }).status} from zesty. The real API is not called.`,
+    slow: () => `${which} waits ${seconds((w.fault as { ms: number }).ms)}. Then the real API is called, and its answer goes back.`,
+    no_connection: () => `${which} is cut off without an answer. The real API is not called.`,
+  }[w.fault.kind]();
+
+  const after = !w.once
+    ? "This goes on until you undo it."
+    : !now
+      ? "zesty can’t say what the one after that gets."
+      : now.result.startsWith("forwarded unchanged")
+        ? "The one after that gets the real answer."
+        : now.result.startsWith("blocked:")
+          ? `The one after that is blocked, as it is now: this session lets no such ${w.method} through.`
+          : `The one after that is up to the rules already armed. In zesty’s words: ${now.result}`;
+
+  if (!isWrite(w.method)) return { text, after, possible: true };
+  if (w.fault.kind !== "slow") return { text, after, possible: true, write: "This is a write. It doesn’t reach the real API, so nothing changes there." };
+  if (now?.write_blocked) {
+    return { text: `This session lets no such ${w.method} through to the real API, so there is no real answer to slow down.`, after: "Pick an error or no connection instead.", possible: false };
+  }
+  return {
+    text,
+    after,
+    possible: true,
+    write: now ? "This is a write, and the real API will be called: it really happens there." : "This is a write. If this session doesn’t let it through, zesty blocks it instead of slowing it.",
+  };
+}
+
+/** What a rule armed here did to a request, in words. */
+export function served(flow: Flow): string {
+  if (flow.outcome === "served") return `Served: your app got a ${flow.status}.`;
+  if (flow.outcome.startsWith("failed:")) return "Served: your app’s connection was cut.";
+  if (flow.outcome === "throttled") return `Served: your app waited ${took(flow.duration_ms)} for the real answer (${flow.status}).`;
+  if (flow.outcome === "abandoned") return `Served: your app gave up after ${took(flow.duration_ms)}.`;
+  if (flow.outcome === "upstream-error") return "It was slowed, but then the real API could not be reached.";
+  return `Your fault handled it. zesty’s word for it: ${flow.outcome}.`;
+}
+
+/** `next`, still knowing the served request once the daemon has dropped it. A rule with no hits was reset: it starts again. */
+export const settle = (last: Check | undefined, next: Check): Check => ({ ...next, served: next.served ?? (next.rule?.hits === 0 ? null : (last?.served ?? null)) });
+
+/** How an armed fault stands. `live`: it can still handle a request. `but`: why that may not happen. */
+export function standing(a: Armed): { live: boolean; text: string; but?: string } {
+  const { wanted: w, check, problem } = a;
+  const rule = check?.rule;
+  const live = !a.undone && problem !== "ended" && (!check || (!!rule && rule.remaining !== 0));
+  const done = check?.served && served(check.served);
+
+  if (a.undone) return { live, text: done ? `${done} Undone since.` : "Undone. It fails nothing more." };
+  if (problem === "ended") return { live, text: done ? `${done} The session has ended since.` : "The session ended before this was served, so it is gone." };
+  if (check && !rule) return { live, text: done ? `${done} It isn’t armed any more.` : "This isn’t armed any more: someone removed it, or the session was started afresh." };
+  const text = done
+    ? live
+      ? `${done} ${rule!.hits} ${rule!.hits === 1 ? "time" : "times"} so far, and still armed.`
+      : done
+    : rule?.hits
+      ? w.fault.kind === "slow" ? "Your app’s request is here, and waiting." : "Your app’s request is here."
+      : `Armed. Waiting for ${w.once ? "the next" : "every"} ${w.method} ${w.path} on ${w.host}.`;
+  if (problem) return { live, text, but: "zesty doesn’t answer now, so this may be out of date." };
+  if (!live || !check?.explained) return { live, text };
+
+  const { decrypted, result, rules } = check.explained;
+  const but = !decrypted
+    ? `This session doesn’t read what goes to ${w.host}, so this can’t be served.`
+    : rules.find(r => r.id === a.id)?.verdict.startsWith("no match")
+      ? "This path doesn’t match the request you picked, so it waits for another one."
+      : result !== `handled by ${a.id}`
+        ? `But something else gets it first. In zesty’s words: ${result}`
+        : undefined;
+  return but ? { live, text, but } : { live, text };
+}

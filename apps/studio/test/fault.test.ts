@@ -1,0 +1,113 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { Flow, FlowExplained, RuleStatus } from "../../../adapters/npm/src/contract.ts";
+import { armedHere, promise, served, settle, standing, template, type Armed, type Check, type Wanted } from "../src/fault.ts";
+
+const wanted = (more: Partial<Wanted> = {}): Wanted => ({ host: "api.example.com", method: "GET", path: "/v1/bills/{id}", fault: { kind: "error", status: 503 }, once: true, ...more });
+const slow = { kind: "slow", ms: 5000 } as const;
+const now = (result: string, more: Partial<FlowExplained> = {}): FlowExplained => ({ flow: 3, decrypted: true, write_blocked: false, rules: [], result, ...more });
+const forwarded = now("forwarded unchanged: no rule handles it");
+const blocked = now("blocked: a write to a target that no rule answers and allow_writes doesn't allow (403)", { write_blocked: true });
+const flow = (outcome: string, more: Partial<Flow> = {}) => ({ id: 9, outcome, rule: "studio-1", status: 503, duration_ms: 5210, ...more }) as Flow;
+
+test("ids in a path become {id}, by the daemon's own rules", () => {
+  // The cases of `share_path`'s test in src/har.rs.
+  for (const [path, shown] of [
+    ["/v2/accounts/1234567/bills", "/v2/accounts/{id}/bills"],
+    ["/v2/cards/3f2a1b4c-9d8e-4f7a-8b6c-1a2b3c4d5e6f", "/v2/cards/{id}"],
+    ["/v2/cards/abcdefab-abcd-abcd-abcd-abcdefabcdef", "/v2/cards/{id}"],
+    ["/v1/tokens/AbC123dEf456GhI789", "/v1/tokens/{id}"],
+    ["/v1/tokens/abcdefghijklmno1", "/v1/tokens/{id}"],
+    ["/users/alice@example.test/x/%61bc", "/users/{id}/x/{id}"],
+    ["/v2/9/acct_42abcd/ab12c/oauth2", "/v2/{id}/{id}/ab12c/oauth2"],
+    ["/v1/usageDetailsV2/notificationSettings", "/v1/usageDetailsV2/notificationSettings"],
+    ["/v1/ab12cd/ab1cde", "/v1/{id}/ab1cde"],
+    ["/", "/"],
+  ] as const) assert.equal(template(path), shown);
+});
+
+test("it says what will happen, to what, and whether the real API is called", () => {
+  assert.deepEqual(promise(wanted(), forwarded), {
+    text: "The next GET /v1/bills/{id} on api.example.com gets a 503 from zesty. The real API is not called.",
+    after: "The one after that gets the real answer.",
+    possible: true,
+  });
+  assert.match(promise(wanted({ fault: slow }), forwarded).text, /^The next GET .* waits 5 seconds\. Then the real API is called/);
+  assert.match(promise(wanted({ fault: { kind: "no_connection" }, once: false }), forwarded).text, /^Every GET .* is cut off without an answer\. The real API is not called/);
+  assert.match(promise(wanted({ once: false }), forwarded).after, /until you undo it/);
+});
+
+test("what comes after is what zesty says, not a guess", () => {
+  assert.match(promise(wanted(), now("handled by bills-down")).after, /rules already armed.*handled by bills-down/);
+  assert.match(promise(wanted(), null).after, /can’t say/);
+  assert.match(promise(wanted({ method: "POST" }), blocked).after, /is blocked, as it is now/);
+  assert.match(promise(wanted({ method: "POST" }), now("handled by stub", { write_blocked: true })).after, /handled by stub/);
+});
+
+test("a write says plainly whether the real API is called", () => {
+  for (const method of ["GET", "HEAD", "OPTIONS", "get"]) assert.equal(promise(wanted({ method, fault: slow }), forwarded).write, undefined);
+  assert.match(promise(wanted({ method: "POST" }), blocked).write!, /doesn’t reach the real API/);
+  assert.match(promise(wanted({ method: "POST", fault: { kind: "no_connection" } }), blocked).write!, /doesn’t reach the real API/);
+  assert.match(promise(wanted({ method: "DELETE", fault: slow }), forwarded).write!, /will be called: it really happens/);
+  assert.match(promise(wanted({ method: "POST", fault: slow }), null).write!, /If this session doesn’t let it through/);
+  const nothing = promise(wanted({ method: "POST", fault: slow }), blocked);
+  assert.equal(nothing.possible, false);
+  assert.match(nothing.text, /no real answer to slow down/);
+});
+
+const rule = (hits: number, remaining: number | null): RuleStatus => ({ id: "studio-1", arm: 7, matches: hits, hits, remaining });
+const armed = (check?: Partial<Check>, more: Partial<Armed> = {}): Armed => ({
+  id: "studio-1", arm: 7, session: "phone", flow: 3, wanted: wanted(), ...more,
+  ...(check && { check: { rule: null, served: null, explained: now("handled by studio-1", { rules: [{ id: "studio-1", verdict: "matches (at most 1 times)" }] }), ...check } }),
+});
+
+test("an armed fault waits, is served, and is then used up", () => {
+  const waiting = { live: true, text: "Armed. Waiting for the next GET /v1/bills/{id} on api.example.com." };
+  assert.deepEqual(standing(armed()), waiting);
+  assert.deepEqual(standing(armed({ rule: rule(0, 1) })), waiting);
+  assert.deepEqual(standing(armed({ rule: rule(1, 0), explained: forwarded, served: flow("served") })), { live: false, text: "Served: your app got a 503." });
+  assert.deepEqual(standing(armed({ rule: rule(2, null), served: flow("served") }, { wanted: wanted({ once: false }) })), { live: true, text: "Served: your app got a 503. 2 times so far, and still armed." });
+  assert.match(standing(armed({ rule: rule(1, null), served: flow("served") })).text, /1 time so far/);
+  assert.deepEqual(standing(armed({ rule: rule(1, 0), explained: forwarded }, { wanted: wanted({ fault: slow }) })), { live: false, text: "Your app’s request is here, and waiting." });
+  assert.equal(standing(armed({ rule: rule(1, 0) })).text, "Your app’s request is here.");
+});
+
+test("each way of being served has its own words", () => {
+  assert.equal(served(flow("failed:reset", { status: null })), "Served: your app’s connection was cut.");
+  assert.equal(served(flow("throttled", { status: 200 })), "Served: your app waited 5.2 s for the real answer (200).");
+  assert.equal(served(flow("abandoned", { status: null })), "Served: your app gave up after 5.2 s.");
+  assert.match(served(flow("upstream-error", { status: 502 })), /real API could not be reached/);
+  assert.match(served(flow("something-new")), /something-new/);
+  assert.deepEqual(["studio-1", "bills-down", null].map(armedHere), [true, false, false]);
+});
+
+test("undone, removed, ended: it is no longer armed, and says which", () => {
+  const text = (a: Armed) => { const s = standing(a); assert.equal(s.live, false); assert.equal(s.but, undefined); return s.text; };
+  assert.match(text(armed({ rule: rule(0, 1) }, { undone: true })), /^Undone\. It fails nothing more/);
+  assert.match(text(armed({ served: flow("throttled", { status: 200 }) }, { undone: true })), /^Served: .* Undone since/);
+  assert.match(text(armed({})), /isn’t armed any more: someone removed it/);
+  assert.match(text(armed({ served: flow("served") })), /^Served: .* It isn’t armed any more/);
+  assert.match(text(armed({ rule: rule(0, 1) }, { problem: "ended" })), /session ended before this was served/);
+  assert.match(text(armed({ served: flow("served") }, { problem: "ended" })), /^Served: .*session has ended since/);
+});
+
+test("it says when the fault may not be served", () => {
+  const but = (explained: FlowExplained | null, more: Partial<Armed> = {}) => { const s = standing(armed({ rule: rule(0, 1), explained }, more)); assert.equal(s.live, true); return s.but; };
+  const verdict = (v: string) => [{ id: "studio-1", verdict: v }];
+  assert.equal(but(now("handled by studio-1", { rules: verdict("matches (at most 1 times)") })), undefined);
+  assert.match(but(now("handled by newer", { rules: verdict("matches (at most 1 times)") }))!, /something else gets it first.*handled by newer/);
+  assert.match(but(now("forwarded unchanged: no rule handles it", { rules: verdict("no match: path") }))!, /path doesn’t match/);
+  assert.match(but(now("tunnelled unread", { decrypted: false }))!, /doesn’t read what goes to api\.example\.com/);
+  assert.equal(but(null), undefined);
+  assert.match(but(null, { problem: "unsure" })!, /doesn’t answer now/);
+});
+
+test("what was served stays known when its row has gone, until a reset", () => {
+  const check = (hits: number, was: Flow | null = null): Check => ({ explained: null, rule: rule(hits, 1 - hits), served: was });
+  const was = check(1, flow("served"));
+  assert.equal(settle(was, check(1)).served?.id, 9);
+  assert.equal(settle(was, { ...check(1), rule: null }).served?.id, 9);
+  assert.equal(settle(was, check(0)).served, null);
+  assert.equal(settle(undefined, check(1)).served, null);
+  assert.equal(settle(was, check(1, flow("served", { id: 12 }))).served?.id, 12);
+});

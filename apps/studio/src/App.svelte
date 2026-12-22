@@ -70,6 +70,8 @@
     --muted: #9faab6;
     --side: #10141a;
     --sel: #1b2531;
+    --accent: #fff5d8;
+    --on: #182c42;
     --brand: #ff9f1c;
   }
   :global(body) {
@@ -148,7 +150,20 @@
     color: var(--text);
     font: 500 13px Inter, system-ui, sans-serif;
   }
-  :global(button:focus-visible) {
+  :global(button.main) {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: var(--on);
+  }
+  :global(button:disabled) {
+    opacity: 0.5;
+  }
+  :global(select) {
+    max-width: 260px;
+    min-height: 30px;
+    font: inherit;
+  }
+  :global(:is(button, select, input):focus-visible) {
     outline: 3px solid var(--brand);
     outline-offset: 2px;
   }

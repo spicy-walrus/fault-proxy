@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Flow } from "../../../adapters/npm/src/contract.ts";
+  import { armedHere } from "./fault.ts";
   import { find, host, took } from "./flows.ts";
   import Outcome from "./Outcome.svelte";
 
@@ -114,7 +115,7 @@
           <span role="gridcell"><Outcome name={flow.outcome} pop={flow.id === pop} /></span>
           <span role="gridcell">{flow.method ?? "—"}</span>
           <span role="gridcell" title={host(flow)}>{host(flow)}</span>
-          <span role="gridcell" title={flow.path}>{flow.path ?? "—"}</span>
+          <span role="gridcell" title={flow.path}>{#if armedHere(flow.rule)}<b class="tag" title="Armed in this app">yours</b>{/if}{flow.path ?? "—"}</span>
           <span role="gridcell" class="number">{flow.status ?? "—"}</span>
           <span role="gridcell" class="number">{took(flow.duration_ms)}</span>
         </div>
@@ -143,12 +144,12 @@
   }
   .row {
     display: grid;
-    grid-template-columns: 152px 60px minmax(110px, 1fr) minmax(150px, 2fr) 46px 58px;
+    grid-template-columns: 152px 60px minmax(110px, 1fr) minmax(140px, 2fr) 46px 58px;
     gap: 12px;
     align-items: center;
     box-sizing: border-box;
     height: 28px;
-    min-width: 664px;
+    min-width: 654px;
     border-bottom: 1px solid var(--line);
     padding: 0 14px;
     font-size: 12px;
@@ -167,6 +168,13 @@
     top: 0;
     background: var(--side);
     color: var(--muted);
+  }
+  .tag {
+    border: 1px solid var(--brand);
+    border-radius: 6px;
+    margin-right: 6px;
+    padding: 1px 6px;
+    font: 600 11px Inter, system-ui, sans-serif;
   }
   .number {
     text-align: right;

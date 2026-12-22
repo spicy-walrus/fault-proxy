@@ -1,6 +1,6 @@
 # The desktop app: design
 
-**Status:** 22 Dec 2026. Two steps are built: [one window that finds the daemon and lists a session's requests as they happen](#what-is-built).
+**Status:** 23 Dec 2026. Three steps are built: [a window that finds the daemon, lists a session's requests as they happen, and makes one fail](#what-is-built).
 Everything else here is design only. This page records what is decided and why, and [what is still open](#still-open). Some of it needs daemon work that [doesn't exist yet](#what-the-daemon-must-offer-first).
 
 - [What is built](#what-is-built) · [Purpose](#purpose) · [Who it is for](#who-it-is-for) · [Places](#places)
@@ -12,7 +12,7 @@ Everything else here is design only. This page records what is decided and why, 
 ## What is built
 
 **Finding the daemon.** The window reads `/v1/health` every two seconds. It says when no daemon is running, when it can't use what answers (a
-refused secret, or another program on that port), and when the daemon is too old to stream flows. It starts, stops and changes nothing, and
+refused secret, or another program on that port), and when the daemon is older than 0.4.0. It starts and stops nothing, and
 never tells you to stop a daemon that something else may be using.
 
 **The list.** Pick a session and its requests appear as they happen, newest last: outcome, method, host, path, status and time. The list follows the
@@ -20,6 +20,19 @@ newest until you scroll up, press Pause or select a row, and then stays where it
 and Escape closes it. The window says when a session was reset or has ended, when requests are missing, and when the connection is lost, which it
 then tries again. It holds the 10,000 requests the daemon keeps, and up to 20,000 while you have scrolled up. It opens on `default`, which never
 expires, so looking keeps no other session alive.
+
+**Fail this next time.** From a request, pick what goes wrong: an error (503 first), a slow answer, or no connection. The sheet says in words
+what will happen, to which requests, and whether the real API is called, which matters most for a write. Parts of the path that look like
+ids become `{id}`, and the path can be changed. It happens once, or every time until you undo it.
+
+- It arms an ordinary rule, ahead of the others, with an id that starts with `studio-`. Rows it handled are marked "yours".
+- Before arming, the daemon says what its rules do with that request now ([dry run](../spec/02-control-api.md#dry-run-of-a-flow)), so the sheet can say
+  what the request after that will get. A slow answer isn't offered for a write that the session blocks: there is no real answer to slow.
+- While it is armed the mark listens and Undo is in reach, whichever session is on screen. The window asks the daemon every second, and at once
+  when a row arrives, and says when it was served, when something else gets the request first, and when the rule, the session or the daemon is gone.
+- One at a time. **Closing the window leaves the rule armed,** and the app doesn't find it again: `fault-proxy disarm --all` removes a session's rules.
+
+The page can ask for these three faults only. It can't send a rule of its own, or remove one that the app didn't arm.
 
 To build and open it on a Mac, with Rust, CMake and Node 24:
 

@@ -97,11 +97,15 @@ impl Bench {
 
     /// A daemon whose shell set `ulimit` first.
     fn serve_limited(&self, ulimit: &str) -> Daemon {
+        self.serve_limited_with(ulimit, std::fs::File::create(self.dir.join("log")).unwrap().into())
+    }
+
+    fn serve_limited_with(&self, ulimit: &str, stderr: Stdio) -> Daemon {
         let real = self.command(&[]);
         let mut c = Command::new("/bin/sh");
         c.args(["-c", &format!("ulimit {ulimit} && exec \"$0\" serve --port 0 --control-port 0")]).arg(real.get_program()).env_clear();
         c.envs(real.get_envs().filter_map(|(k, v)| Some((k, v?))));
-        self.start(c.stderr(std::fs::File::create(self.dir.join("log")).unwrap()))
+        self.start(c.stderr(stderr))
     }
 
     fn run(&self, control: &str, args: &[&str]) -> Output {
@@ -717,6 +721,22 @@ fn running_out_of_files_ends_neither_the_daemon_nor_a_port() {
     b.ok(&d, &["status"]);
     let log = std::fs::read_to_string(b.dir.join("log")).unwrap();
     assert!((1..=6).contains(&log.matches("Too many open files").count()), "said, not repeated: {log}");
+}
+
+#[test]
+fn running_out_of_files_with_a_log_nobody_reads_stops_nothing() {
+    let b = Bench::new("files-log", &[]);
+    let (_unread, full) = std::io::pipe().unwrap();
+    let mut filler = full.try_clone().unwrap();
+    std::thread::spawn(move || while filler.write_all(&[b'x'; 4096]).is_ok() {});
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let d = b.serve_limited_with("-n 64", full.into());
+    let ports = ports(&b, &d);
+    for port in &ports {
+        drop(idle(port, 100));
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(b.curl(&ports[0], "x"), "the daemon waits for no reader");
+    }
 }
 
 #[test]

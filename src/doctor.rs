@@ -167,10 +167,15 @@ pub async fn run(dir: &Path, client: Result<&Client, &anyhow::Error>, binary: &P
 
 /// Why the daemon couldn't be asked. "Not running" only when nothing listens there: any other may be in use.
 fn daemon_problem(e: &anyhow::Error) -> Check {
-    if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) {
+    let kind = e.downcast_ref::<std::io::Error>().map(std::io::Error::kind);
+    if kind == Some(std::io::ErrorKind::NotFound) {
+        // The secret's file: the first start makes it.
+        return bad(Kind::Daemon, "daemon", Status::Fail, "The fault-proxy daemon hasn't been started here yet.", format!("{e:#}"), "start it: fault-proxy serve. If it was started with another folder, name that in FAULT_PROXY_HOME");
+    }
+    if kind == Some(std::io::ErrorKind::ConnectionRefused) {
         return bad(Kind::Daemon, "daemon", Status::Fail, "The fault-proxy daemon isn't running.", format!("{e:#}"), "start it: fault-proxy serve. If it runs on another control port, say where in FAULT_PROXY_CONTROL");
     }
-    bad(Kind::Daemon, "daemon", Status::Fail, "The fault-proxy daemon can't be asked.", format!("{e:#}"), "check FAULT_PROXY_CONTROL (its address) and FAULT_PROXY_HOME (the folder with its secret). If you never started one: fault-proxy serve")
+    bad(Kind::Daemon, "daemon", Status::Fail, "The fault-proxy daemon can't be asked.", format!("{e:#}"), "check FAULT_PROXY_CONTROL (its address) and FAULT_PROXY_HOME (the folder with its secret)")
 }
 
 /// What to do about a device while the daemon doesn't say which ports are its own.

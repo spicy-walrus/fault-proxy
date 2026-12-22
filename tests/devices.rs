@@ -560,6 +560,9 @@ fn a_doctor_that_cannot_ask_the_daemon_tells_nobody_to_detach_a_device_in_use() 
 
     // A second home with a daemon of its own: the device is the first one's.
     let second = b.dir.join("second");
+    let daemon = of(&doctor(&[("FAULT_PROXY_HOME", second.to_str().unwrap())]), "daemon");
+    assert!(daemon["problem"].as_str().unwrap().contains("hasn't been started here yet"), "{daemon}");
+    assert!(daemon["fix"].as_str().unwrap().starts_with("start it: fault-proxy serve") && daemon["detail"].as_str().unwrap().contains(second.to_str().unwrap()), "{daemon}");
     let theirs = b.start(b.command(&["serve", "--port", "0", "--control-port", "0"]).env("FAULT_PROXY_HOME", &second));
     let checks = doctor(&[("FAULT_PROXY_HOME", second.to_str().unwrap()), ("FAULT_PROXY_CONTROL", &theirs.control)]);
     assert_eq!(of(&checks, "daemon")["status"], "ok");

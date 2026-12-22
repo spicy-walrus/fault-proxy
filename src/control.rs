@@ -1064,6 +1064,7 @@ struct AttachSimulator {
 type FlowsChanged = tokio::sync::watch::Receiver<Option<Arc<crate::flows::Kept>>>;
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CreateSession {
     #[serde(default)]
     save_run: bool,
@@ -1112,6 +1113,9 @@ fn check_query(method: &Method, segments: &[&str], query: &str) -> Result<(), St
         // without its export.
         if matches!(key, "har" | "share") && value != "1" {
             return Err(format!("{key} is a switch: {key}=1 (got {value:?})"));
+        }
+        if key == "position" && !matches!(value, "first" | "last") {
+            return Err(format!("position is first or last (got {value:?})"));
         }
         if !allowed.contains(&key) {
             return Err(if allowed.is_empty() { format!("this route takes no query (got {key:?})") } else { format!("unknown query key {key:?} (this route takes: {})", allowed.join(", ")) });

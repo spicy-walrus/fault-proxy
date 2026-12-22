@@ -192,8 +192,16 @@ pub fn is_write(method: &str) -> bool {
     !SAFE_METHODS.iter().any(|m| m.eq_ignore_ascii_case(method))
 }
 
+/// Whether a `Host` header names a host other than the one the connection was made to: a server may route by it.
+fn names_another_host(req: &Request<'_>) -> bool {
+    req.headers.iter().filter(|(k, _)| k == "host").any(|(_, name)| {
+        let bare = name.rsplit_once(':').filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit())).map_or(name.as_str(), |(h, _)| h);
+        !host_matches(req.host, bare.trim_matches(['[', ']']))
+    })
+}
+
 /// Whether an action sends the request to the real backend (and so must pass the write block).
-pub(crate) fn contacts_backend(action: &Action) -> bool {
+fn contacts_backend(action: &Action) -> bool {
     match action {
         Action::Respond(_) | Action::Block(_) => false,
         Action::Fail(f) => matches!(f.kind, crate::rules::FailKind::Truncate | crate::rules::FailKind::SlowBody),
@@ -344,7 +352,7 @@ impl Engine {
             // A path that climbs (`/pay/../admin`) could match an entry here and be another path to the server.
             || self.allow_writes.iter().any(|(a, pattern)| {
                 a.host.as_deref().is_none_or(|h| host_matches(h, req.host)) && a.method.contains(req.method) && pattern.matches(req.path)
-            }) && !climbs(req.path)
+            }) && !climbs(req.path) && !names_another_host(req)
     }
 
     /// Is this host one we decrypt? With no targets listed, any host a rule names counts.

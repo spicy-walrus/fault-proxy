@@ -167,6 +167,21 @@ fn a_rule_that_would_send_a_write_upstream_obeys_the_write_block_and_local_answe
 }
 
 #[test]
+fn a_write_naming_another_host_is_held_without_using_up_a_rule() {
+    let doc = rules::parse("version: 1\ntargets: [a.example]\nallow_writes: [{ method: [POST], path: /pay }]\nrules:\n  - { id: slow, match: { path: /pay }, throttle: { latency_ms: 1 }, limits: { times: 1 } }\n").unwrap();
+    let mut e = Engine::new(&doc, 1, Instant::now()).unwrap();
+    let mut post = |hosts: &[&str]| {
+        let headers: Vec<(String, String)> = hosts.iter().map(|h| ("host".into(), h.to_string())).collect();
+        e.decide(&Request { host: "a.example", method: "POST", path: "/pay", query: None, headers: &headers, body: None, body_len: 0 }, Instant::now())
+    };
+    for hosts in [&["b.example"][..], &["b.example:443"], &["a.example", "b.example"], &[""], &["a.example:x"]] {
+        assert!(matches!(post(hosts), Decision::Blocked), "{hosts:?}");
+    }
+    assert!(matches!(post(&["A.example.:8443"]), Decision::Rule { .. }), "the rule still has its one use");
+    assert!(matches!(post(&[]), Decision::Forward), "and now it hasn't");
+}
+
+#[test]
 fn a_trailing_dot_names_the_same_host() {
     for (pattern, host, same) in [("a.example.com", "A.example.com.", true), ("*.example.com", "a.example.com.", true), ("*.example.com", "example.com.", false), ("a.example.com", "a.example.com..", false), ("a.example.com.", "a.example.com", true), ("*.example.com.", "a.example.com.", true)] {
         assert_eq!(rules::host_matches(pattern, host), same, "{pattern} {host}");

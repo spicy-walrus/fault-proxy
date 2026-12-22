@@ -280,18 +280,6 @@ fn json_response(status: StatusCode, body: &str) -> Response {
     resp
 }
 
-/// Whether a request names a host (`Host`, or `:authority` in HTTP/2) other than the one its connection was made to.
-fn names_another_host(parts: &rama::http::request::Parts, host: &str) -> bool {
-    let differs = |name: &str| {
-        let bare = match name.rsplit_once(':') {
-            Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) => h,
-            _ => name,
-        };
-        !crate::rules::host_matches(host, bare.trim_matches(['[', ']']))
-    };
-    parts.headers.get_all(header::HOST).iter().any(|v| v.to_str().map_or(true, differs)) || parts.uri.host().is_some_and(|h| differs(&h.to_string()))
-}
-
 /// The HTTP handler for decrypted requests. An `Err` closes the connection without a response (`close`, `reset`).
 async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, client: Client) -> Result<Response, BoxError> {
     let started = Instant::now();
@@ -301,15 +289,16 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         Some((p, q)) => (p.to_string(), Some(q.to_string())),
         None => (target.clone(), None),
     };
-    let headers: Vec<(String, String)> =
-        req.headers().iter().map(|(k, v)| (k.as_str().to_ascii_lowercase(), v.to_str().unwrap_or_default().to_string())).collect();
+    // HTTP/2 names its host in the URI: added as the header it stands for.
+    let headers: Vec<(String, String)> = (req.headers().iter().map(|(k, v)| (k.as_str().to_ascii_lowercase(), v.to_str().unwrap_or_default().to_string())))
+        .chain(req.uri().host().map(|h| ("host".into(), h.to_string())))
+        .collect();
     let (mut parts, body) = req.into_parts();
     let header = parts.headers.remove(HEADER).and_then(|v| v.to_str().ok().map(str::to_string)); // ours: never forwarded
     let session = shared.pick(&client, header.as_deref());
     let bytes = Body::with_limit(body, MAX_BODY).collect().await.map_err(|e| anyhow!("read request body: {e}"))?.to_bytes();
     let json: Option<Value> = serde_json::from_slice(&bytes).ok();
     let write = engine::is_write(&method);
-    let elsewhere = write && names_another_host(&parts, &host);
     // Refused when a delayed write's session ended before it went out (recorded nowhere: the session is gone).
     let ended_reply = || json_response(StatusCode::FORBIDDEN, r#"{"error":"blocked-by-fault-proxy","reason":"the session ended before this write was sent"}"#);
 
@@ -327,12 +316,6 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             None if write => (Decision::Blocked, false),
             None => (Decision::Forward, false),
         }
-    };
-    // Allowed for this host, a write must not carry another's name: the server may route it by that.
-    let decision = match decision {
-        Decision::Forward if elsewhere => Decision::Blocked,
-        Decision::Rule { ref action, .. } if elsewhere && engine::contacts_backend(action) => Decision::Blocked,
-        other => other,
     };
     if no_cache {
         crate::nocache::request(&method, &mut parts.headers);
@@ -371,7 +354,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             } else {
                 "the session doesn't target this host, though this connection is decrypted because another one did: send the write through a session that lists it under allow_writes"
             };
-            let reason = format!("session {name:?} doesn't allow this write: {fix}. No entry covers a path with . or .. in it, or a Host header that names another host.");
+            let reason = format!("session {name:?} doesn't allow this write: {fix}. No entry covers a path with a . or .. segment or encoded several times, or a Host header that names another host.");
             Ok(json_response(StatusCode::FORBIDDEN, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": reason}).to_string()))
         }
         Decision::Forward | Decision::Rule { action: Action::Pass(_), .. } => {

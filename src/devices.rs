@@ -52,7 +52,8 @@ pub struct HandshakeFailed {
     /// `CertificateRevoked`, `UnsupportedCertificate` and `AccessDenied` mean the app refused the certificate: it
     /// doesn't trust the CA, or pins its own. Any other means something else went wrong. Absent: the app gave no
     /// reason. Some refuse a certificate that way, often those that pin their own. An app that cancels a request, never
-    /// uses a connection it opened, or offers no TLS version or cipher we have looks the same.
+    /// uses a connection it opened, or offers no TLS version or cipher we have looks the same. So such an end never
+    /// takes the place of an alert for the same host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alert: Option<String>,
 }
@@ -147,9 +148,9 @@ struct Facts {
 }
 
 /// Adds the newest fact, and drops those it replaces for every reader: the ones on a connection no younger. One on a younger
-/// connection stays, for a device attached between the two.
+/// connection stays, for a device attached between the two. So does an alert when the new one has none (see `saw`).
 fn note(facts: &mut Vec<Fact>, new: Fact) {
-    facts.retain(|f| f.opened > new.opened);
+    facts.retain(|f| f.opened > new.opened || (new.alert.is_none() && f.alert.is_some()));
     facts.push(new);
 }
 
@@ -173,9 +174,9 @@ impl Visit {
         }
     }
 
-    pub fn handshake_failed(&self, host: &str, error: &(dyn Error + 'static)) {
+    pub fn handshake_failed(&self, host: &str, error: Option<&(dyn Error + 'static)>) {
         if let Ok(mut f) = self.row.lock() {
-            note(&mut f.failed, Fact { opened: self.opened, at: Instant::now(), host: host.into(), alert: alert(error) });
+            note(&mut f.failed, Fact { opened: self.opened, at: Instant::now(), host: host.into(), alert: error.and_then(alert) });
         }
     }
 }
@@ -267,10 +268,13 @@ impl Device {
         let own = |opened: Instant| since.is_none_or(|s| opened >= s);
         let ago = |t: Instant| ms(now.saturating_duration_since(t));
         let newest = |facts: &[Fact]| facts.iter().rfind(|f| own(f.opened)).cloned();
+        // A client that leaves without a word says less than the alert it, or another app, gave for that host before.
+        let alert = |last: &Fact| facts.failed.iter().rfind(|f| own(f.opened) && f.alert.is_some() && f.host == last.host).cloned();
+        let failed = newest(&facts.failed).map(|last| alert(&last).unwrap_or(last));
         self.open_connections = facts.open.iter().filter(|t| own(**t)).count();
         self.connected_ms_ago = own(facts.connected).then(|| ago(facts.connected));
         self.decrypted = newest(&facts.decrypted).map(|f| Decrypted { host: f.host, ms_ago: ago(f.at) });
-        self.handshake_failed = newest(&facts.failed).map(|f| HandshakeFailed { host: f.host, ms_ago: ago(f.at), alert: f.alert });
+        self.handshake_failed = failed.map(|f| HandshakeFailed { host: f.host, ms_ago: ago(f.at), alert: f.alert });
         self
     }
 }
@@ -431,6 +435,31 @@ mod tests {
         let mut same = vec![fact(1, 2, "a")];
         note(&mut same, fact(1, 3, "b"));
         assert!(same.len() == 1 && same[0].host == "b");
+    }
+
+    #[test]
+    fn a_leave_without_a_word_hides_no_alert_for_its_host_and_only_an_alert_of_the_same_device_hides_it() {
+        let t = Instant::now();
+        let at = |s: u64| t + Duration::from_secs(s);
+        // (opened, host, alert), each seen a second after it was opened; then since when to look, and what shows.
+        type Left = (u64, &'static str, Option<&'static str>);
+        let cases: [(&[Left], u64, Left); 6] = [
+            (&[(1, "a", Some("UnknownCA")), (3, "a", None), (5, "a", None)], 0, (1, "a", Some("UnknownCA"))),
+            (&[(1, "a", Some("UnknownCA")), (3, "b", None)], 0, (3, "b", None)),
+            (&[(1, "a", Some("UnknownCA")), (3, "b", None), (5, "a", None)], 0, (1, "a", Some("UnknownCA"))),
+            (&[(1, "a", Some("UnknownCA")), (3, "a", None)], 2, (3, "a", None)),
+            (&[(1, "a", Some("UnknownCA")), (3, "a", Some("CloseNotify"))], 0, (3, "a", Some("CloseNotify"))),
+            (&[(1, "a", None), (3, "a", Some("UnknownCA"))], 0, (3, "a", Some("UnknownCA"))),
+        ];
+        for (left, since, (opened, host, alert)) in cases {
+            let mut facts = Facts { open: vec![], connected: t, last: t, decrypted: vec![], failed: vec![] };
+            for (opened, host, alert) in left {
+                note(&mut facts.failed, Fact { opened: at(*opened), at: at(opened + 1), host: (*host).into(), alert: alert.map(str::to_string) });
+            }
+            assert!(facts.failed.len() <= 2, "bounded: {facts:?}");
+            let d = Device::new("x".into(), DeviceKind::Android, Some(1)).saw(Some(&facts), Some(at(since)), at(10));
+            assert_eq!(d.handshake_failed, Some(HandshakeFailed { host: host.into(), ms_ago: (9 - opened) * 1000, alert: alert.map(str::to_string) }), "{left:?}");
+        }
     }
 
     #[test]

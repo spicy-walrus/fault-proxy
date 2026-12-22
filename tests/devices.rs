@@ -9,7 +9,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use tokio_rustls::rustls;
+use tokio_rustls::rustls::{self, pki_types::pem::PemObject as _};
 
 const RULES: &str = "version: 1\ntargets: [api.example.test]\nrules:\n  - id: r\n    match: { path: /x }\n    respond: { status: 200 }\n";
 const SERIAL: &str = "PRIVATESERIAL1";
@@ -68,8 +68,11 @@ impl Bench {
     }
 
     fn serve_on(&self, port: &str) -> Daemon {
-        let log = std::fs::File::create(self.dir.join("log")).unwrap();
-        let mut child = self.command(&["serve", "--port", port, "--control-port", "0"]).stdout(Stdio::piped()).stderr(log).spawn().unwrap();
+        self.serve_with(port, std::fs::File::create(self.dir.join("log")).unwrap().into())
+    }
+
+    fn serve_with(&self, port: &str, stderr: Stdio) -> Daemon {
+        let mut child = self.command(&["serve", "--port", port, "--control-port", "0"]).stdout(Stdio::piped()).stderr(stderr).spawn().unwrap();
         let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok);
         let control = lines.find_map(|l| l.trim().strip_prefix("control ").and_then(|r| r.split_whitespace().next().map(str::to_string))).unwrap();
         Daemon { child, _stdout: Box::new(lines), control }
@@ -111,22 +114,89 @@ impl Bench {
         std::fs::read_to_string(self.dir.join("bin/adb-state").join(serial)).unwrap().trim().to_string()
     }
 
+    /// A TLS client's settings, trusting the CA.
+    fn trusting(&self) -> Arc<rustls::ClientConfig> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(rustls::pki_types::CertificateDer::from_pem_file(self.dir.join("home/ca.pem")).unwrap()).unwrap();
+        trusting(roots)
+    }
+
     /// GET https://api.example.test/x by the session's port, trusting the CA.
     fn curl(&self, port: &Value) -> bool {
         Command::new("/usr/bin/curl").env_clear().arg("--cacert").arg(self.dir.join("home/ca.pem")).args(["-sS", "-m", "10", "-o", "/dev/null", "--noproxy", "", "--proxy", &format!("http://127.0.0.1:{port}"), "https://api.example.test/x"]).output().unwrap().status.success()
     }
 }
 
+/// Finishes a TLS handshake and leaves without a byte, as a browser's spare connection does. An error: what went wrong.
+fn handshake(port: &Value, config: &Arc<rustls::ClientConfig>) -> std::io::Result<()> {
+    let mut sock = std::net::TcpStream::connect(format!("127.0.0.1:{port}"))?;
+    sock.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+    sock.write_all(b"CONNECT api.example.test:443 HTTP/1.1\r\n\r\n")?;
+    sock.read_exact(&mut [0; 39])?;
+    let mut tls = rustls::ClientConnection::new(config.clone(), "api.example.test".try_into().unwrap()).unwrap();
+    let done = tls.complete_io(&mut sock).map(drop);
+    sock.shutdown(std::net::Shutdown::Write)?;
+    let _ = sock.read_to_end(&mut Vec::new()); // until the daemon has read it
+    done
+}
+
+fn trusting(roots: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
+    Arc::new(rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider())).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth())
+}
+
 /// An app that trusts no CA of ours, and says so. Not curl: whether that sends an alert depends on its version.
 fn refuse(port: &Value) {
-    let mut sock = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
-    sock.write_all(b"CONNECT api.example.test:443 HTTP/1.1\r\n\r\n").unwrap();
-    sock.read_exact(&mut [0; 39]).unwrap();
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider())).with_safe_default_protocol_versions().unwrap().with_root_certificates(rustls::RootCertStore::empty()).with_no_client_auth();
-    let mut tls = rustls::ClientConnection::new(Arc::new(config), "api.example.test".try_into().unwrap()).unwrap();
-    let refused = tls.complete_io(&mut sock).unwrap_err();
+    let refused = handshake(port, &trusting(rustls::RootCertStore::empty())).unwrap_err();
     assert!(refused.to_string().contains("UnknownIssuer"), "{refused}");
-    let _ = sock.read_to_end(&mut Vec::new()); // until the daemon has read it
+}
+
+#[test]
+fn spare_connections_never_fill_a_log_nobody_reads() {
+    let b = Bench::new("spares", &[]);
+    let d = b.serve_with("0", Stdio::piped()); // never read
+    let made: Value = serde_json::from_str(&b.ok(&d, &["session", "new", "a", "--port", "0", "--rules", b.dir.join("rules.yaml").to_str().unwrap()])).unwrap();
+    let port = &made["port"];
+    assert!(port.is_u64(), "{made}");
+    let config = b.trusting();
+    // One line each would fill the pipe before the 900th.
+    std::thread::scope(|s| {
+        for _ in 0..10 {
+            s.spawn(|| (0..150).try_for_each(|_| handshake(port, &config)).unwrap());
+        }
+    });
+    assert!(b.curl(port), "still answering");
+    assert_eq!(b.devices(&d.control)[0]["handshake_failed"]["host"], "api.example.test", "and they were seen");
+}
+
+#[test]
+fn a_spare_connection_hides_no_refusal_and_is_no_problem_beside_a_request_that_was_read() {
+    let b = Bench::new("spare", &[SERIAL, "emulator-5554"]);
+    let d = b.serve();
+    b.attach(&d, "a", SERIAL);
+    let port = b.devices(&d.control)[0]["port"].clone();
+    let spare = || handshake(&port, &b.trusting()).unwrap();
+    let problem = || b.checks(&d, "tls_handshake").first().map(|c| c["problem"].as_str().unwrap().to_string());
+    let alert = || b.devices(&d.control)[0]["handshake_failed"]["alert"].clone();
+    const REFUSED: &str = "An app refused our certificate.";
+
+    refuse(&port);
+    spare();
+    assert_eq!((problem().as_deref(), alert()), (Some(REFUSED), json!("UnknownCA")));
+
+    // The next device's own spare: the refusal before it was attached is not its own.
+    b.ok(&d, &["device", "detach", SERIAL]);
+    b.ok(&d, &["device", "attach", "emulator-5554", "--session", "a"]);
+    assert_eq!(problem(), None);
+    spare();
+    assert_eq!((problem().as_deref(), alert()), (Some("A TLS connection ended before the app sent a request."), Value::Null));
+
+    assert!(b.curl(&port));
+    spare();
+    assert_eq!(problem(), None, "an app that works leaves spares behind too");
+    let seen = b.devices(&d.control).remove(0);
+    assert!(seen["handshake_failed"]["ms_ago"].as_u64() < seen["decrypted"]["ms_ago"].as_u64(), "the row still shows it: {seen}");
+    refuse(&port);
+    assert_eq!(problem().as_deref(), Some(REFUSED), "a refusal is said all the same");
 }
 
 #[test]

@@ -715,6 +715,29 @@ async fn a_mark_and_the_flows_around_it_share_the_sessions_clock() {
 }
 
 #[tokio::test]
+async fn a_sessions_own_redact_keys_mask_its_rules_whether_or_not_it_captures() {
+    let rule = "rules:\n  - { id: r, match: { path: /a, headers: { x-meter: SECRET } }, respond: { status: 200, body: { meter: SECRET, note: kept } } }\n";
+    let with_keys = format!("{TARGET}redact: [meter]\n{rule}");
+    let h = harness(&with_keys, false).await; // as `serve --rules` starts the default session
+    let new = async |body: serde_json::Value| h.control.ok("POST", "/v1/sessions", Some(&body.to_string())).await.unwrap();
+    new(serde_json::json!({"name": "doc", "document": with_keys})).await;
+    new(serde_json::json!({"name": "capturing", "document": with_keys, "capture_bodies": true})).await;
+    new(serde_json::json!({"name": "asked", "document": format!("{TARGET}{rule}"), "redact": ["meter"]})).await;
+    new(serde_json::json!({"name": "later"})).await;
+    let armed = h.control.ok("POST", "/v1/sessions/later/scenarios", Some(&with_keys)).await.unwrap();
+    assert!(!armed["warnings"].to_string().contains("redact"), "the keys do have an effect: {armed}");
+    for name in ["default", "doc", "capturing", "asked", "later"] {
+        let v = h.control.ok("GET", &format!("/v1/sessions/{name}/rules"), None).await.unwrap();
+        assert_eq!(v["rules"][0]["withheld"], serde_json::json!(["/match/headers/x-meter", "/respond/body"]), "{name}: {v}");
+        assert!(!v.to_string().contains("SECRET") && v.to_string().contains("kept"), "{name}: {v}");
+    }
+    // Control: without the key the same rule comes back whole, so it is the key that masks it.
+    new(serde_json::json!({"name": "none", "document": format!("{TARGET}{rule}")})).await;
+    let v = h.control.ok("GET", "/v1/sessions/none/rules", None).await.unwrap();
+    assert_eq!(v["rules"][0]["withheld"], serde_json::json!([]), "{v}");
+}
+
+#[tokio::test]
 async fn a_rule_is_returned_to_look_at_and_reaches_no_run_or_har() {
     let h = harness("version: 1\n", false).await;
     let doc = format!("{TARGET}redact: [meter]

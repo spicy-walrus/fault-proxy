@@ -467,12 +467,16 @@ pub fn destination(to: &str) -> Result<Destination, String> {
     Ok(to)
 }
 
-/// Whether the request history keeps only that this header was sent, never its value: the credential headers, and
-/// any whose name says it carries one (`X-API-Key`, `X-Auth-Token`, `X-Session-Id`, ...).
+/// What makes a name say it holds a credential: `X-API-Key`, `X-Auth-Token`, `csrfToken`, ... It goes by name alone: a
+/// secret under another name is not recognised.
+pub const SECRET_NAMES: [&str; 16] = [
+    "auth", "token", "secret", "password", "passwd", "passcode", "pwd", "otp", "key", "session", "cookie", "signature", "credential", "jwt", "csrf", "bearer",
+];
+
+/// Whether the request history keeps only that this header was sent, never its value.
 pub fn secret_header(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    ["authorization", "cookie", "set-cookie", "proxy-authorization"].contains(&name.as_str())
-        || ["auth", "token", "secret", "password", "passwd", "key", "session", "signature", "credential"].iter().any(|w| name.contains(w))
+    SECRET_NAMES.iter().any(|w| name.contains(w))
 }
 
 /// A rule id: 1-64 letters, digits, `.`, `-` and `_`, starting with a letter or digit. Ids go into URLs as they are

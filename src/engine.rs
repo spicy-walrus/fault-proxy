@@ -387,7 +387,7 @@ impl Engine {
 
     /// What arming `doc` into this running session would not do, in words: the session keeps its own targets and
     /// write allowances (they are set when it is created), and a rule this session will never see is no fault.
-    pub fn arm_warnings(&self, doc: &crate::rules::Document, capturing: bool) -> Vec<String> {
+    pub fn arm_warnings(&self, doc: &crate::rules::Document) -> Vec<String> {
         let mut out = Vec::new();
         let new_targets: Vec<&String> = doc.targets.iter().filter(|t| !self.targets.iter().any(|x| x.eq_ignore_ascii_case(t))).collect();
         if !new_targets.is_empty() {
@@ -395,9 +395,6 @@ impl Engine {
         }
         if !doc.allow_writes.is_empty() {
             out.push("allow_writes not applied (a running session keeps its write allowances; create the session with this document to use them)".into());
-        }
-        if !doc.redact.is_empty() && !capturing {
-            out.push("redact has no effect: this session doesn't capture bodies".into());
         }
         // With no targets, a host is decrypted when any rule names it: a path-only rule then sees those hosts.
         let some_host = self.rules.iter().any(|r| r.rule.matcher.host.is_some()) || doc.rules.iter().any(|r| r.matcher.host.is_some());

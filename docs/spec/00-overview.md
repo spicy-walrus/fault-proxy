@@ -108,8 +108,9 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
    request is decided, so nothing they saw can be lost. For `wait`, a targeted session keeps its newest decrypted
    requests in memory (at most 10,000 and about 8 MB of raw request bytes, oldest dropped first; a body over 1 MB
    is kept without its body), and nothing is written out. Credential headers keep only that they were sent, never
-   their value: `Authorization`, `Cookie`, `Set-Cookie`, `Proxy-Authorization`, and any whose name contains `auth`,
-   `token`, `secret`, `password`, `key`, `session`, `signature` or `credential`. A `wait` can only ask that such a
+   their value: any whose name contains `auth` (as in `Authorization`), `cookie`, `token`, `secret`, `password`, `passwd`,
+   `passcode`, `pwd`, `otp`, `key`, `session`, `signature`, `credential`, `jwt`, `csrf` or `bearer`. It goes by name: a
+   secret under any other name is kept. A `wait` can only ask that such a
    header was sent (`{ regex: ".+" }`); any other value or pattern on it is refused. A body check in a `wait`
    never matches a request whose body was too big to keep. A HAR is full local evidence (file mode `0600`); `har --share` writes
    one meant to leave the machine: id-like path segments as `{id}`, no bodies, marked `_shared` so clients refuse

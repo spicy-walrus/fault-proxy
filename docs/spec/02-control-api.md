@@ -164,18 +164,25 @@ saved to. Skipped files stay on disk outside these limits. Nothing can be pinned
 
 Each entry of `GET .../rules` has the `rule` as it was armed, to show, copy or arm again, and `withheld`: JSON Pointers to
 the values in it that a note replaces. **Arm it again only when `withheld` is empty**, or the note is what gets served.
-Anyone with the control secret can read this, an AI agent included, so these stay in the daemon:
+Anyone with the control secret can read this, so these stay in the daemon:
 
 | Withheld | Why |
 |---|---|
-| The value of a header or query field whose name looks like a credential or is a redaction key | It may be a real token |
-| Values under redaction keys in `body`, `merge`, `set` and body checks (the session's keys, or the defaults) | The same masking as captured bodies |
-| `body_text`, always | Text can't be checked, so captured bodies leave it out too |
-| JSON past 16 KB in one rule, all its bodies together | A list of rules stays small enough to poll |
+| The value of a header, a query field or a JSON field, wherever it is in the rule, whose name looks like a credential or is a redaction key | It may be a real token, or personal data |
+| Text: `body_text`, and a string given as a whole `body`, `merge`, `set` value or body check | Text can't be checked |
+| JSON too large for the reply | Below |
 
-A generated `id` is beside the rule, not in it. `body_file` is the path as written, never the file's contents. Names, paths,
-patterns and descriptions are returned as written: keep secrets out of them. The rule is in no other reply: not the
-summary, a HAR or a saved run.
+**Masking goes by name.** A name looks like a credential when it contains `auth`, `token`, `secret`, `password`, `passwd`,
+`passcode`, `pwd`, `otp`, `key`, `session`, `cookie`, `signature`, `credential`, `jwt`, `csrf` or `bearer`, so `author` is masked
+too. The redaction keys are the session's own `redact` keys, whether or not it captures bodies, and the defaults of captured bodies. A
+secret under any other name, in a longer string, or in a pair such as `{name: password, value: ...}` is returned: add its
+name to `redact`. Names, paths, patterns and descriptions are returned as written: keep secrets out of them.
+
+**One reply holds at most 64 KB of rules.** They are filled in from the first. A body that doesn't fit is withheld; if the rest of
+its rule doesn't fit either, `rule` is absent and `withheld` is `[""]`, the whole rule. Its id and counts are always there.
+
+A generated `id` is beside the rule, not in it. `body_file` is the path as written, never the file's contents. The rule is in no
+other reply: not the summary, a HAR, a saved run or [an MCP tool's](03-mcp.md).
 
 ## Flows and evidence
 

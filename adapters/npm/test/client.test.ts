@@ -346,7 +346,7 @@ test("the list, the session, its rules and a mark match their schemas", async ()
   const { rules: [{ id, rule, withheld }] } = await fp.call<RulesReply>("GET", at + "/rules");
   assert.deepEqual(withheld, []);
   await s.disarm(id);
-  await s.arm(rule);
+  await s.arm(rule!);
   assert.deepEqual((await fp.call<RulesReply>("GET", at + "/rules")).rules[0].rule, rule);
   await s.end();
 });

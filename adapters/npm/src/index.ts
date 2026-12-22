@@ -4,8 +4,8 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import type { CaptureReply, ChangeReply, CreateSession, HealthReply, Flow, FlowExplained, FlowsReply, Match, Rule, SessionCreated, SessionEnded, VerifyReply } from "./contract.ts";
-export type { ArmedRule, ChangeReply, CreateSession, HealthReply, FlowEvent, Flow, FlowExplained, FlowsReply, MarkReply, Match, Problem, Rule, RulesReply, SessionCreated, SessionEnded, SessionInfo, SessionReply, SessionsReply, VerifyReply, RunReceipt, SavedRun, RunsReply, DeletedRun, SimulatorDetached, SimulatorReply, Device, DevicesReply, DoctorCheck, DoctorReply } from "./contract.ts";
+import type { CaptureReply, ChangeReply, CreateSession, FailReply, FailRequest, Fault, HealthReply, Flow, FlowExplained, FlowsReply, Match, Rule, SessionCreated, SessionEnded, VerifyReply } from "./contract.ts";
+export type { ArmedRule, ChangeReply, CreateSession, FailReply, FailRequest, Fault, HealthReply, FlowEvent, Flow, FlowExplained, FlowsReply, MarkReply, Match, Problem, Rule, RulesReply, SessionCreated, SessionEnded, SessionInfo, SessionReply, SessionsReply, VerifyReply, RunReceipt, SavedRun, RunsReply, DeletedRun, SimulatorDetached, SimulatorReply, Device, DevicesReply, DoctorCheck, DoctorReply } from "./contract.ts";
 
 type InEveryVersion = "version" | "proxy" | "ca_sha256" | "sessions";
 export type Health = Pick<HealthReply, InEveryVersion> & Partial<HealthReply>;
@@ -288,6 +288,18 @@ export class Session {
    */
   async captureBodies(on: boolean, turn?: number): Promise<number | undefined> {
     return (await this.#fp.call<CaptureReply>("POST", this.#path("/capture"), { on, turn }, "capture bodies")).turn;
+  }
+
+  /**
+   * One fault from a few words: `fail("error", { method: "GET", path: "/v1/bills", status: 503 })`, `fail("payment", { path: "/v1/payments" })`,
+   * `fail("login")`. The reply's `note` says what will happen, and `id` and `outcome` are what to wait for:
+   * `waitForFlow({ rule: made.id, outcome: made.outcome })`. A read fails once; a write, or the whole host, until `disarm(made.id)`, as the next try would be
+   * real. A missing value is an error, never a guess.
+   */
+  async fail(what: Fault, options: Omit<FailRequest, "what" | "guess"> = {}): Promise<FailReply> {
+    const made = await this.#fp.call<FailReply>("POST", this.#path("/fail"), { ...options, what }, "fail");
+    if (made.id) this.#owned.set(made.id, made.arm);
+    return made;
   }
 
   /**

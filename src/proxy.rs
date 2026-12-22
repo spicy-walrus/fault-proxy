@@ -303,10 +303,13 @@ impl Tunnel {
     }
 }
 
-/// Counts what the client sends once the TLS handshake is over.
+/// A client that refuses our certificate after the handshake leaves at once. One that stayed this long only never used the connection.
+const UNUSED: Duration = Duration::from_secs(5);
+
+/// Counts what the client sends once the TLS handshake is over, and notes when that was.
 struct Shaken<S> {
     http: S,
-    sent: Arc<OnceLock<BytesRWTrackerHandle>>,
+    sent: Arc<OnceLock<(BytesRWTrackerHandle, Instant)>>,
 }
 
 impl<S: Service<BytesRWTracker<IO>>, IO: ExtensionsRef + Send + 'static> Service<IO> for Shaken<S> {
@@ -315,7 +318,7 @@ impl<S: Service<BytesRWTracker<IO>>, IO: ExtensionsRef + Send + 'static> Service
 
     fn serve(&self, io: IO) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
         let io = BytesRWTracker::new(io);
-        let _ = self.sent.set(io.handle());
+        let _ = self.sent.set((io.handle(), Instant::now()));
         self.http.serve(io)
     }
 }
@@ -359,7 +362,7 @@ where
     let served = TlsAcceptorLayer::new(tls).into_layer(http).serve(io).await;
     // A client can also refuse the certificate once the handshake is over (OkHttp's pins, newer curl): it leaves unheard.
     // No error, so no line in the log: a browser's spare connections end like this too.
-    if hello.load(Ordering::Relaxed) && sent.get().is_none_or(|sent| sent.read() == 0) {
+    if hello.load(Ordering::Relaxed) && sent.get().is_none_or(|(sent, since)| sent.read() == 0 && since.elapsed() < UNUSED) {
         visit.handshake_failed(&host, served.as_ref().err().map(|e| &**e as _));
     }
     served.map_err(|e| anyhow!("{e}"))

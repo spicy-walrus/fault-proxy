@@ -42,7 +42,8 @@ debug-only override (it does nothing in release builds):
 ```
 
 - **Emulator:** `fault-proxy device attach SERIAL --session S --ca` sets the proxy and installs the CA (it needs
-  a rooted image, such as Google APIs, not Google Play). `device detach` or `restore` undoes both.
+  a rooted image, such as Google APIs, not Google Play). `device detach` or `restore` undoes both. A Chrome that has already refused
+  fault-proxy's certificate goes on refusing it until you close Chrome fully and open it again.
 - **Real phone:** install the downloaded CA under Settings > Security > Encryption & credentials > Install a
   certificate > CA certificate (the wording varies by maker), then `device attach SERIAL --session S` over USB
   or WireGuard mode over Wi-Fi.

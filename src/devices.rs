@@ -51,9 +51,9 @@ pub struct HandshakeFailed {
     /// The TLS alert the client answered with. `UnknownCA`, `BadCertificate`, `CertificateUnknown`, `CertificateExpired`,
     /// `CertificateRevoked`, `UnsupportedCertificate` and `AccessDenied` mean the app refused the certificate: it
     /// doesn't trust the CA, or pins its own. Any other means something else went wrong. Absent: the app gave no
-    /// reason. Some refuse a certificate that way, often those that pin their own. An app that cancels a request, never
-    /// uses a connection it opened, or offers no TLS version or cipher we have looks the same. So such an end never
-    /// takes the place of an alert for the same host.
+    /// reason. Some refuse a certificate that way, often those that pin their own. An app that cancels a request, soon
+    /// closes a connection it didn't use, or offers no TLS version or cipher we have looks the same. So such an end never
+    /// takes the place of an alert for the same host. A connection kept open unused for 5 seconds is no failure, and isn't here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alert: Option<String>,
 }
@@ -464,7 +464,7 @@ mod tests {
 
     #[test]
     fn a_ca_counts_as_placed_only_once_confirmed() {
-        let entry = |ca_file: Option<&str>, ca_placed| device::Entry { serial: "s".into(), previous_proxy: String::new(), proxy: "10.0.2.2:8901".into(), reverse_port: None, ca_file: ca_file.map(str::to_string), ca_cert: None, ca_placed, attached_unix_ms: None };
+        let entry = |ca_file: Option<&str>, ca_placed| device::Entry { serial: "s".into(), previous_proxy: String::new(), proxy: "10.0.2.2:8901".into(), reverse_port: None, ca_file: ca_file.map(str::to_string), ca_cert: None, ca_placed, ca_folder_made: false, attached_unix_ms: None };
         for (file, placed, want) in [(Some("/x.0"), true, true), (Some("/x.0"), false, false), (None, true, false)] {
             let d = android(&entry(file, placed));
             assert_eq!((d.ca_placed, d.port, d.id.as_str()), (want, Some(8901), "android:s"));

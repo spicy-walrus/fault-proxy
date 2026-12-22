@@ -2,6 +2,19 @@
 
 What has been checked on real hardware, beyond the automated tests. Device and app names are generic on purpose.
 
+## 23 Dec 2026 — the user CA store and the proxy on three Android versions
+
+New, empty emulators (Google APIs, arm64): Android 13 with Chrome 109, 15 with Chrome 124, 17 with Chrome 149. On each,
+`device attach … --ca`:
+- made the missing user CA folder as Android does (755, `system:system`); Chrome and a debug app then accepted the CA, and `detach`
+  removed both. Before, `adb push` made it 1771 `system:misc` on 15 and 17, which Chrome can't list, so it refused the CA. Such a folder is
+  repaired;
+- a Chrome that had refused the certificate before the CA was there went on refusing it until closed fully (15 and 17; not tried on 13);
+- `doctor` found a stale global proxy. Android 13 and 15 have no global proxy in `dumpsys connectivity`, 17 has. A Wi-Fi proxy was
+  found in the entry of the network in use, on 15;
+- an OkHttp app that pins its certificate left without an alert, and was reported. A connection Chrome opened to another host and never
+  used was not.
+
 ## 20 Dec 2026 — audit fixes on an Android emulator
 
 An Android 15 emulator and its browser, `session new emu --port 0`, `device attach … --session emu --ca`:

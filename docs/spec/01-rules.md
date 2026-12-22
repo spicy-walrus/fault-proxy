@@ -186,9 +186,9 @@ outcome: `served`, `forwarded` (to the real host, also for `pass`), `rerouted` (
 `failed:<kind>`, `blocked`, `tunnelled`, `refused`, `upstream-error`, `abandoned`, `dropped`. Flows keep the path, never the query. The
 run summary aggregates these per rule and per session.
 
-**`abandoned`: the app left before it had an answer.** Its own time-out ran out, it cancelled, or it closed its sending side, during a delay, a `hang` or
+**`abandoned`: the app left before it had an answer.** Its own time-out ran out, it cancelled, it closed its sending side, or the device cut it off, during a delay, a `hang` or
 while the server was still answering. `duration_ms` is how long it waited, and `status` is null. This row answers "did my slow fault make the
-app give up?". `reached` says how far the request had got, which matters most for a write:
+app give up?", while the app stays on the screen: Android cuts the network of one sent to the background within seconds, and that reads the same. `reached` says how far the request had got, which matters most for a write:
 
 | `reached` | Known |
 |---|---|

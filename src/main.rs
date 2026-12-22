@@ -550,7 +550,7 @@ async fn main() -> Result<()> {
                 }
                 DeviceAction::Detach { serial } => {
                     let (e, note) = device::detach(&dir, &serial)?;
-                    println!("{serial}: proxy back to {:?}", if e.previous_proxy.is_empty() { ":0" } else { &e.previous_proxy });
+                    println!("{serial}: proxy back to {}", device::previous_setting(&e.previous_proxy));
                     if let Some(note) = note {
                         // Undone, but a person should look: exit 1 so an unattended run notices.
                         eprintln!("{serial}: {note}");

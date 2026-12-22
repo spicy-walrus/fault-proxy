@@ -101,6 +101,9 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
     that would change a setting something else made. No text from a device is put in a command to
     paste unless it is harmless to a shell.
 51. Serials and peer names are in no flow, HAR, saved run or log line.
+83. The user CA folder is made as Android makes it, or repaired when it is one `adb push` made, and what others keep in it stays. One
+    that attaching made goes when detaching, unless another CA is in it.
+84. A device whose proxy can't be read is never `ok`. A connection kept open unused for 5 seconds is no failed handshake.
 
 ## Another server (`forward.to`)
 

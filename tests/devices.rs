@@ -50,6 +50,19 @@ impl Bench {
             std::fs::write(bin.join(name), text).unwrap();
             std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        // What the shell on an Android device has and this machine's may not, or not in that form.
+        std::fs::create_dir_all(bin.join("adb-files/data/misc/user/0")).unwrap();
+        std::fs::create_dir_all(bin.join("adb-tools")).unwrap();
+        for (name, text) in [
+            ("chown", "#!/bin/sh\n[ -d \"$2\" ] && echo \"$1\" > \"$2.owner\"\nexit 0\n"),
+            ("restorecon", "#!/bin/sh\n"),
+            ("base64", "#!/bin/sh\n/usr/bin/base64 -i \"$1\" 2>/dev/null || /usr/bin/base64 \"$1\"\n"),
+            // stat -c '%a %U:%G' FOLDER
+            ("stat", "#!/bin/sh\necho \"$(/usr/bin/stat -c %a \"$3\" 2>/dev/null || /usr/bin/stat -f %Mp%Lp \"$3\") $(cat \"$3.owner\")\"\n"),
+        ] {
+            std::fs::write(bin.join("adb-tools").join(name), text).unwrap();
+            std::fs::set_permissions(bin.join("adb-tools").join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         std::fs::write(dir.join("rules.yaml"), RULES).unwrap();
         Self { dir }
     }
@@ -110,6 +123,25 @@ impl Bench {
         v["checks"].as_array().unwrap().iter().filter(|c| c["kind"] == kind).cloned().collect()
     }
 
+    /// An emulator's user CA store: the folder's mode (without the file type), or None when there is no folder.
+    fn ca_folder(&self) -> Option<u32> {
+        std::fs::metadata(self.ca_store()).ok().map(|m| m.permissions().mode() & 0o7777)
+    }
+
+    fn ca_store(&self) -> PathBuf {
+        self.dir.join("bin/adb-files/data/misc/user/0/cacerts-added")
+    }
+
+    fn ca_owner(&self) -> String {
+        std::fs::read_to_string(self.ca_store().with_extension("owner")).unwrap_or_default().trim().to_string()
+    }
+
+    fn set_ca_folder(&self, mode: u32, owner: &str) {
+        std::fs::create_dir_all(self.ca_store()).unwrap();
+        std::fs::set_permissions(self.ca_store(), std::fs::Permissions::from_mode(mode)).unwrap();
+        std::fs::write(self.ca_store().with_extension("owner"), owner).unwrap();
+    }
+
     fn proxy_of(&self, serial: &str) -> String {
         std::fs::read_to_string(self.dir.join("bin/adb-state").join(serial)).unwrap().trim().to_string()
     }
@@ -129,12 +161,18 @@ impl Bench {
 
 /// Finishes a TLS handshake and leaves without a byte, as a browser's spare connection does. An error: what went wrong.
 fn handshake(port: &Value, config: &Arc<rustls::ClientConfig>) -> std::io::Result<()> {
+    handshake_for(port, config, std::time::Duration::ZERO)
+}
+
+/// The same, leaving only after `kept`.
+fn handshake_for(port: &Value, config: &Arc<rustls::ClientConfig>, kept: std::time::Duration) -> std::io::Result<()> {
     let mut sock = std::net::TcpStream::connect(format!("127.0.0.1:{port}"))?;
     sock.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
     sock.write_all(b"CONNECT api.example.test:443 HTTP/1.1\r\n\r\n")?;
     sock.read_exact(&mut [0; 39])?;
     let mut tls = rustls::ClientConnection::new(config.clone(), "api.example.test".try_into().unwrap()).unwrap();
     let done = tls.complete_io(&mut sock).map(drop);
+    std::thread::sleep(kept);
     sock.shutdown(std::net::Shutdown::Write)?;
     let _ = sock.read_to_end(&mut Vec::new()); // until the daemon has read it
     done
@@ -148,6 +186,107 @@ fn trusting(roots: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
 fn refuse(port: &Value) {
     let refused = handshake(port, &trusting(rustls::RootCertStore::empty())).unwrap_err();
     assert!(refused.to_string().contains("UnknownIssuer"), "{refused}");
+}
+
+const EMULATOR: &str = "emulator-5554";
+
+#[test]
+fn the_ca_folder_is_made_as_android_makes_it_and_goes_when_detached() {
+    let b = Bench::new("ca-new", &[EMULATOR]);
+    let d = b.serve();
+    b.ok(&d, &["session", "new", "a", "--port", "0"]);
+    let attach = || b.ok(&d, &["device", "attach", EMULATOR, "--session", "a", "--ca"]);
+    let detach = || b.ok(&d, &["device", "detach", EMULATOR]);
+    attach();
+    assert_eq!((b.ca_folder(), b.ca_owner().as_str()), (Some(0o755), "system:system"), "one Chrome can list");
+    assert_eq!(std::fs::read_dir(b.ca_store()).unwrap().count(), 1);
+    assert!(detach().contains("proxy back to :0"), "what it was set to, unquoted");
+    assert_eq!(b.ca_folder(), None, "as it was found");
+
+    // Nor does an attach that failed after making it leave it behind.
+    let failing = b.dir.join("bin/adb-push-fails");
+    std::fs::write(&failing, "").unwrap();
+    assert!(!b.run(&d.control, &["device", "attach", EMULATOR, "--session", "a", "--ca"]).status.success());
+    assert_eq!(b.ca_folder(), Some(0o755), "made, and still in the journal");
+    std::fs::remove_file(&failing).unwrap();
+    detach();
+    assert_eq!(b.ca_folder(), None);
+
+    // Someone else's CA came meanwhile: the folder stays, with it.
+    attach();
+    std::fs::write(b.ca_store().join("0.0"), "theirs").unwrap();
+    detach();
+    assert_eq!(std::fs::read_dir(b.ca_store()).unwrap().map(|f| f.unwrap().file_name()).collect::<Vec<_>>(), ["0.0"]);
+}
+
+#[test]
+fn a_ca_folder_an_earlier_version_made_is_repaired_and_any_other_is_left_alone() {
+    let b = Bench::new("ca-old", &[EMULATOR]);
+    let d = b.serve();
+    b.ok(&d, &["session", "new", "a", "--port", "0"]);
+    for (mode, owner, after) in [(0o1771, "system:misc", (0o755, "system:system")), (0o1775, "system:misc", (0o1775, "system:misc")), (0o1771, "root:root", (0o1771, "root:root"))] {
+        b.set_ca_folder(mode, owner);
+        std::fs::write(b.ca_store().join("0.0"), "theirs").unwrap();
+        b.ok(&d, &["device", "attach", EMULATOR, "--session", "a", "--ca"]);
+        assert_eq!((b.ca_folder().unwrap(), b.ca_owner().as_str()), after, "{mode:o} {owner}");
+        b.ok(&d, &["device", "detach", EMULATOR]);
+        assert_eq!(b.ca_folder(), Some(after.0), "the repair stays");
+        assert_eq!(std::fs::read_to_string(b.ca_store().join("0.0")).unwrap(), "theirs");
+        assert_eq!(std::fs::read_dir(b.ca_store()).unwrap().count(), 1);
+    }
+    // Not even an empty one goes: it was there before.
+    std::fs::remove_file(b.ca_store().join("0.0")).unwrap();
+    b.ok(&d, &["device", "attach", EMULATOR, "--session", "a", "--ca"]);
+    b.ok(&d, &["device", "detach", EMULATOR]);
+    assert!(b.ca_folder().is_some());
+}
+
+#[test]
+fn a_refusal_on_a_device_that_holds_the_ca_does_not_say_to_install_it() {
+    let b = Bench::new("ca-refused", &[EMULATOR]);
+    let d = b.serve();
+    b.ok(&d, &["session", "new", "a", "--port", "0", "--rules", b.dir.join("rules.yaml").to_str().unwrap()]);
+    b.ok(&d, &["device", "attach", EMULATOR, "--session", "a", "--ca"]);
+    refuse(&b.devices(&d.control)[0]["port"]);
+    let c = b.checks(&d, "tls_handshake").remove(0);
+    assert_eq!(c["problem"], "Our certificate was refused, though the CA is on this device.");
+    assert!(!c["fix"].as_str().unwrap().contains("trust the CA on the device") && c["fix"].as_str().unwrap().contains("Chrome"), "{c}");
+}
+
+#[test]
+fn a_proxy_is_seen_on_an_android_whose_dump_has_no_proxy_lines_and_none_is_never_guessed() {
+    let b = Bench::new("no-lines", &[SERIAL]);
+    let d = b.serve();
+    let see = |setting: &str, dump: &str| {
+        std::fs::write(b.dir.join("bin/adb-state").join(SERIAL), setting).unwrap();
+        std::fs::create_dir_all(b.dir.join("bin/adb-dump")).unwrap();
+        std::fs::write(b.dir.join("bin/adb-dump").join(SERIAL), dump).unwrap();
+        b.checks(&d, "android_proxy").remove(0)
+    };
+    // Android 15's: the network in use, with its own proxy when it has one. Another network's is not in effect.
+    let network = |id: u8, proxy: &str| format!("  NetworkAgentInfo{{network{{{id}}}  lp{{{{InterfaceName: wlan0 Routes: [ ]{proxy}}}}}  nc{{[ Transports: WIFI ]}}}}\n");
+    let dump = |proxy: &str| format!("Active default network: 100\n{}{}", network(101, " HttpProxy: [192.0.2.1] 1 xl="), network(100, proxy));
+    let stale = see("10.0.2.2:1\n", &dump(""));
+    assert!(stale["status"] == "fail" && stale["detail"].as_str().unwrap().contains("10.0.2.2:1") && stale["fix"].as_str().unwrap().ends_with("http_proxy :0"), "{stale}");
+    let wifi = see("null\n", &dump(" HttpProxy: [192.0.2.9] 9090 xl="));
+    assert!(wifi["status"] == "fail" && wifi["detail"].as_str().unwrap().contains("192.0.2.9:9090") && wifi["fix"].as_str().unwrap().contains("Wi-Fi"), "{wifi}");
+    assert_eq!(see(":0\n", &dump(""))["status"], "ok", "the network in use is there, and names none");
+    for unknown in ["", "Active default network: none\n", "Active default network: 100\n", &dump(" HttpProxy: PAC Script: x")] {
+        let c = see(":0\n", unknown);
+        assert!(c["status"] == "warn" && c["problem"] == "This device's proxy can't be read.", "{unknown}: {c}");
+    }
+}
+
+#[test]
+fn a_connection_kept_open_unused_is_no_refusal() {
+    let b = Bench::new("kept", &[]);
+    let d = b.serve();
+    let made: Value = serde_json::from_str(&b.ok(&d, &["session", "new", "a", "--port", "0", "--rules", b.dir.join("rules.yaml").to_str().unwrap()])).unwrap();
+    let failed = || b.devices(&d.control)[0]["handshake_failed"].clone();
+    handshake_for(&made["port"], &b.trusting(), std::time::Duration::from_millis(5500)).unwrap();
+    assert!(failed().is_null(), "{}", failed());
+    handshake_for(&made["port"], &b.trusting(), std::time::Duration::from_millis(1500)).unwrap();
+    assert_eq!(failed()["host"], "api.example.test", "a slow refusal still counts");
 }
 
 #[test]

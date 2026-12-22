@@ -46,14 +46,15 @@ program's arguments, given only when it undoes a change fault-proxy made: run it
 
 **Built (Dec 2026):** 1 (daemon), 2 (CA and secret modes, CA expiry), 3, 4 and 7 together (each adb device's
 *effective* proxy — global or Wi-Fi — must be empty or a live fault-proxy port on this machine; the fix names which
-setting to change), 11, and WireGuard peer configs still pointing at this machine's current address (DHCP drift).
+setting to change; one that can't be read is a warning, never `ok`), 11, and WireGuard peer configs still pointing at this machine's current address (DHCP drift).
 10 (an attached device whose port nothing listens on any more, and a Simulator route) is built too: the fix detaches only that one, since others may be in
 use. For a USB phone it also checks that `adb reverse` still carries
 the port. So is 9 (a peer the running daemon doesn't serve, or that hasn't connected since it started), and a warning when a device's newest TLS handshake
 failed. **Deferred:** 5, 6, 8, 12.
 
 `device attach SERIAL [--session S] [--ca]` sets an Android device's global proxy to a session's port (emulators via
-`10.0.2.2`, USB phones via `adb reverse`), and `--ca` adds the CA to an emulator's user store. Each change is journaled
+`10.0.2.2`, USB phones via `adb reverse`), and `--ca` adds the CA to an emulator's user store. If that folder is missing it is made as Android makes it, and removed again
+on detach unless another CA is in it. One an earlier version left, which Chrome can't read, is repaired for good. Each change is journaled
 in `<config>/device-journal.json` before it is made; `device detach SERIAL` and `restore` put things back and flush.
 
 `simulator attach` asks the daemon, which journals the settings in `<config>/simulator-journal.json`, changes them, and

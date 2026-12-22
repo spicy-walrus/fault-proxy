@@ -3,11 +3,12 @@
 A client for the fault-proxy control API, and a fixture for Playwright-style runners: one session and proxy port
 per test, ended after it, failing the test on unmet expectations.
 
-Not published to npm. Use it from a checkout (Node 23.6 or later runs the TypeScript directly):
-
 ```sh
-npm install /path/to/zesty-fault-proxy/adapters/npm
+npm install --save-dev @spicy-walrus/fault-proxy
 ```
+
+It runs on Node 22.12 and later, from JavaScript or TypeScript, and has no dependencies. It is the client only: the
+[fault-proxy daemon](https://github.com/spicy-walrus/zesty-fault-proxy#readme) is a program of its own. Use the same version of both.
 
 ```ts
 import { test as base } from "@playwright/test";
@@ -36,11 +37,11 @@ leaves verifying it to whoever ends the lane.
 
 `await session.changeAnswer(flow.id, { status: 500 })` changes that flow's answer for the app's next request (a write: until you disarm it, see `until_undone`); with
 `session.captureBodies(true)` you can give an edited `body` too. See
-[Changing an answer](../../docs/spec/02-control-api.md#changing-an-answer).
+[Changing an answer](https://github.com/spicy-walrus/zesty-fault-proxy/blob/main/docs/spec/02-control-api.md#changing-an-answer).
 
 `(await session.explain(flow.id)).result` says what the rules armed now would do with a flow from `session.flows()`. Nothing is
 sent or counted. It starts with "can't tell" when it depends on something that is
-[not kept](../../docs/spec/02-control-api.md#dry-run-of-a-flow).
+[not kept](https://github.com/spicy-walrus/zesty-fault-proxy/blob/main/docs/spec/02-control-api.md#dry-run-of-a-flow).
 
 ### Saved runs
 
@@ -48,7 +49,7 @@ Use `const session = await fp.createSession("demo", { port: 0, saveRun: true, la
 `session.runId`. End through that same object. Inspect `(await session.end()).run` for the
 save state and expectation verdict. A null verdict means no expectations. An unsuccessful
 save still returns the end summary. Labels, rule IDs, check names and patterns are stored as written. The fixture does not opt in. See the
-[saved-run API](../../docs/spec/02-control-api.md#saved-runs) for privacy and retention.
+[saved-run API](https://github.com/spicy-walrus/zesty-fault-proxy/blob/main/docs/spec/02-control-api.md#saved-runs) for privacy and retention.
 
 ### Types
 
@@ -58,6 +59,11 @@ and what `flows()` returns used to be loose records, so existing code may need a
 - Build a rule in a variable with `satisfies Rule`; otherwise TypeScript widens `kind: "reset"` to `string`.
 - A rule has exactly one action, and unknown keys are errors where the rule is written out (or checked with `satisfies`).
 - `session.flows()` returns `Flow[]`, not `Record<string, unknown>[]`.
+
+### From a checkout
+
+To work on the client, install its folder instead: `npm install /path/to/zesty-fault-proxy/adapters/npm`. Node 22.18 or later runs the
+TypeScript directly, with no build. `npm run build` makes `dist/`, the folder that goes to npm.
 
 ### Checking the contract
 

@@ -1,11 +1,13 @@
 #!/bin/sh
 # A stand-in for adb: one file per device holding its global proxy ("" = none), and one in adb-reverse holding its reversed
 # ports, which `unplug` is to delete. Every call logged. `adb-dump/SERIAL`, when there, is its whole connectivity dump.
+# The serial in `adb-hangs` never answers.
 # Its files are real ones under adb-files, with `chown` only noted (in OWNER.txt) and `stat` telling both.
 d=$(dirname "$0")/adb-state
 echo "$*" >> "$d/../adb-calls"
 if [ "$1" = devices ]; then echo "List of devices attached"; for f in "$d"/*; do printf '%s\tdevice\n' "$(basename "$f")"; done; exit; fi
 [ "$1" = -s ] && [ -f "$d/$2" ] || { echo "error: device '$2' not found" >&2; exit 1; }
+[ "$(cat "$d/../adb-hangs" 2>/dev/null)" = "$2" ] && exec sleep 60
 n=$2; s="$d/$2"; r="$d/../adb-reverse/$2"; shift 2
 case "$*" in "shell ln "*) if [ -f "$d/../adb-ln-fails" ]; then [ "$(cat "$d/../adb-ln-fails")" = dead ] && : > "$d/../adb-dead"; echo "error: closed" >&2; exit 1; fi ;; esac
 if [ -f "$d/../adb-dead" ]; then echo "error: device offline" >&2; exit 1; fi

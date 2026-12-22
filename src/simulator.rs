@@ -193,18 +193,9 @@ fn run(program: &str, args: &[&str], held: Option<&File>) -> Result<String> {
         bail!("a unit test must not run {program}: it could change this Mac"); // tests/simulator.rs has a stand-in
     }
     let stdin = held.map_or(Ok(Stdio::null()), |f| f.try_clone().map(Stdio::from))?;
-    let mut child = Command::new(program).args(args).process_group(0).stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().with_context(|| format!("run {program} (macOS only)"))?;
+    let out = crate::device::output_within(Command::new(program).args(args).process_group(0).stdin(stdin), LIMIT).with_context(|| format!("run {program} (macOS only)"))?;
     let what = args.first().unwrap_or(&"");
-    let deadline = Instant::now() + LIMIT;
-    while child.try_wait()?.is_none() {
-        if Instant::now() >= deadline {
-            child.kill()?;
-            child.wait()?;
-            bail!("{program} {what} did not finish in {} seconds and was stopped", LIMIT.as_secs());
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let out = child.wait_with_output()?;
+    let out = out.with_context(|| format!("{program} {what} did not finish in {} seconds and was stopped", LIMIT.as_secs()))?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     ensure!(out.status.success(), "{program} {what}: {}{}", text.trim(), String::from_utf8_lossy(&out.stderr).trim());
     Ok(text)

@@ -630,6 +630,21 @@ fn an_emulator_that_took_anothers_serial_is_left_alone_and_the_other_is_not_forg
 }
 
 #[test]
+fn an_adb_that_never_answers_keeps_no_other_device_waiting_for_ever() {
+    let b = Bench::new("hangs", &[SERIAL, EMULATOR]);
+    let d = b.serve();
+    b.attach(&d, "a", EMULATOR);
+    b.attach(&d, "b", SERIAL);
+    std::fs::write(b.dir.join("bin/adb-hangs"), EMULATOR).unwrap();
+    let start = std::time::Instant::now();
+    let out = b.run(&d.control, &["restore"]);
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(start.elapsed() < std::time::Duration::from_secs(50), "{said}");
+    assert!(!out.status.success() && said.contains("did not answer") && said.contains("still in the journal"), "{said}");
+    assert_eq!(b.proxy_of(SERIAL), ":0", "the other one is put back");
+}
+
+#[test]
 fn a_connection_opened_before_a_device_was_attached_is_never_its_own() {
     let b = Bench::new("before", &[SERIAL, "emulator-5554"]);
     let d = b.serve();

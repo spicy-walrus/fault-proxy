@@ -984,6 +984,25 @@ fn the_route_is_listed_as_one_device_while_attached() {
 }
 
 #[test]
+fn restore_puts_the_mac_back_before_it_asks_any_device() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mac = Mac::new(MANUAL);
+    let mut d = mac.ready();
+    mac.ok(&d, REPLACE);
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+    // An adb that notes how the Mac was when it was asked, and then fails.
+    let adb = mac.bin().join("adb");
+    std::fs::write(&adb, "#!/bin/sh\nd=$(dirname \"$0\")\n[ -f \"$d/calls-then\" ] || cp \"$d/calls\" \"$d/calls-then\"\nexit 1\n").unwrap();
+    std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(mac.dir.join("home/device-journal.json"), r#"[{"serial": "PHONE", "previous_proxy": "", "proxy": "127.0.0.1:1"}]"#).unwrap();
+    assert!(mac.refused(&d, &["restore"]).contains("PHONE: NOT restored"));
+    mac.assert_as_before("restore");
+    let calls = |name: &str| std::fs::read_to_string(mac.bin().join(name)).unwrap();
+    assert_eq!(calls("calls-then"), calls("calls"), "nothing of the Mac's was left to do");
+}
+
+#[test]
 fn attaching_with_ca_trusts_the_certificate_and_never_the_key_in_each_running_simulator() {
     const WITH_CA: &[&str] = &["--session", "sim", "simulator", "attach", "--ca"];
     let mac = Mac::new(NOTHING);

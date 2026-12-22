@@ -3,7 +3,8 @@
 
 use std::path::{Path, PathBuf};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -174,8 +175,27 @@ fn save(dir: &Path, entries: &[Entry]) -> Result<()> {
     write_atomically(&path, &serde_json::to_string_pretty(entries)?)
 }
 
+/// Runs a command for at most `limit`, then stops it: None. For little output: it is read once the command has ended.
+pub(crate) fn output_within(command: &mut Command, limit: Duration) -> std::io::Result<Option<Output>> {
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let deadline = Instant::now() + limit;
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    child.wait_with_output().map(Some)
+}
+
+/// The longest one `adb` may take: a frozen emulator never answers, and other devices wait for this one.
+const LIMIT: Duration = Duration::from_secs(15);
+
 fn adb(serial: &str, args: &[&str]) -> Result<String> {
-    let out = Command::new("adb").arg("-s").arg(serial).args(args).output().context("run adb (is it installed?)")?;
+    let out = output_within(Command::new("adb").arg("-s").arg(serial).args(args).stdin(Stdio::null()), LIMIT).context("run adb (is it installed?)")?;
+    let out = out.with_context(|| format!("adb {}: {serial} did not answer in {} seconds", args.join(" "), LIMIT.as_secs()))?;
     if !out.status.success() {
         bail!("adb {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
     }

@@ -24,6 +24,9 @@ invalid:
   - { rejects: "rules[0].match: method is empty", rule: { match: { method: , path: /a }, pass: true } }
   - { rejects: "rules[0].match: path is empty", rule: { match: { host: a.test, path: }, pass: true } }
   - { rejects: "rules[0].match: path_regex is empty", rule: { match: { host: a.test, path_regex: }, pass: true } }
+  - { rejects: "rules[0].limits: times is empty", rule: { match: {}, limits: { times: }, pass: true } }
+  - { rejects: "rules[0].limits: window_ms is empty", rule: { match: {}, limits: { window_ms: null }, pass: true } }
+  - { rejects: "expect e: within_ms is empty", doc: { version: 1, expect: [{ name: e, match: {}, count: 1, within_ms: }] } }
   # A host is a name, `*.` and a name, or an IP address. Anything else never equals a host, so nothing is protected.
   - { rejects: "targets[0]: not a host name: write api.example.com, without", doc: { version: 1, targets: ["https://api.example.com"] } }
   - { rejects: "targets[1]: not a host name: write api.example.com, without", doc: { version: 1, targets: [localhost, "api.example.com:443"] } }

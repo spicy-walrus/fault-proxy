@@ -1286,3 +1286,14 @@ fn a_path_that_no_request_can_have_is_refused() {
         assert_eq!(read(path), Ok(()), "{path}");
     }
 }
+
+#[test]
+fn a_limit_left_empty_is_refused() {
+    for (key, rest) in [("times", ""), ("window_ms", ""), ("probability", ""), ("times", ", after: 1")] {
+        let e = rules::parse(&format!("version: 1\nrules:\n  - {{ id: r, match: {{ path: /a }}, limits: {{ {key}: {rest} }}, pass: true }}\n")).unwrap_err().to_string();
+        assert!(e.contains(&format!("r.limits: {key} is empty")), "{e}");
+    }
+    let e = rules::parse("version: 1\nexpect:\n  - { name: once, match: { path: /a }, count: 1, within_ms: }\n").unwrap_err().to_string();
+    assert!(e.contains("expect once: within_ms is empty"), "{e}");
+    assert!(rules::parse_rule(serde_json::json!({"match": {"path": "/a"}, "limits": {"times": null}, "pass": true})).is_err(), "as JSON too");
+}

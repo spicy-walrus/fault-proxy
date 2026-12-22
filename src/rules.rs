@@ -354,6 +354,9 @@ pub fn raw_problems(rule: &Value, at: &str) -> Vec<String> {
     // Read as "not given", which matches everything.
     let matcher = rule.get("match").unwrap_or(&Value::Null);
     out.extend(empty_keys(matcher, &["host", "method", "path", "path_regex"]).map(|key| format!("{at}.match: {key} is empty: write it, or leave the line out to match any")));
+    // Read as "no limit": a fault meant for once would go on.
+    let limits = rule.get("limits").unwrap_or(&Value::Null);
+    out.extend(empty_keys(limits, &["times", "window_ms", "probability"]).map(|key| format!("{at}.limits: {key} is empty: write it, or leave it out for no such limit")));
     out
 }
 
@@ -393,6 +396,10 @@ pub fn parse(text: &str) -> Result<Document, RulesError> {
         // Read as "no host given", which allows the write to every target.
         problems.extend(empty_keys(&entry, &["host"]).map(|_| format!("allow_writes[{i}]: host is empty: write the host, or leave the line out to allow every target")));
         problems.extend(empty_keys(&entry, &["method", "path"]).map(|key| format!("allow_writes[{i}]: {key} is empty: write it")));
+    }
+    for (i, entry) in each("expect") {
+        let name = entry.get("name").and_then(Value::as_str).map_or(format!("[{i}]"), |name| format!(" {name}"));
+        problems.extend(empty_keys(&entry, &["within_ms"]).map(|_| format!("expect{name}: within_ms is empty: write it, or leave it out for no time limit")));
     }
     match crate::yaml::read::<Document>(text) {
         Ok(doc) => {

@@ -72,6 +72,23 @@ src/, and adapters/npm/test. A case marked **planned** describes something not b
     session. One moved away during the wait is not written to: the run goes to the new folder.
 38. A save that fails still returns the end summary, with `failed`.
 
+## The Simulator's route
+
+Against a stand-in `networksetup`; the real one is out of the tests' reach.
+
+39. From every starting point (nothing, an address stored, a PAC or proxies on), detaching puts the settings back exactly.
+40. A step that fails, or that macOS silently ignores, is undone at once while attaching, and can be retried while detaching.
+41. A crash at any step is undone by the next start, or by `restore`. A route a running daemon holds is not, nor one
+    attached in another network location: the journal stays.
+42. A clean exit, or the end of the session, detaches.
+43. A setting that something else changed meanwhile is left alone and reported. A proxy that is gone or was pointed
+    elsewhere is not switched on again.
+44. The PAC sends exactly the hosts the engine would decrypt, and shows them to no web page.
+45. A `networksetup` that hangs holds up neither the PAC nor the daemon's exit, and one that outlives a killed daemon is
+    undone too.
+46. Attaching names the apps in running Simulators that remember an HTTP/3 route to a target, and says when it can't look.
+    `doctor` also warns until the session has seen a decrypted request.
+
 ## MCP
 
 23. Every tool in [03](03-mcp.md)'s tables (not its planned list) is listed with the documented annotations.

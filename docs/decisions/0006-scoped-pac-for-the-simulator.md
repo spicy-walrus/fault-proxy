@@ -1,6 +1,7 @@
 # 0006 · Scoped PAC routing for the iOS Simulator
 
-**Status:** accepted, 22 Dec 2026. **Not built yet.** Adds a route to [0002](0002-proxyman-for-the-simulator.md), whose
+**Status:** accepted, 22 Dec 2026. Built as `fault-proxy simulator attach` ([04](../spec/04-cli.md)), and run on a
+real Mac (22 Dec 2026). Adds a route to [0002](0002-proxyman-for-the-simulator.md), whose
 chain stays supported, and lifts its rule against Mac-wide settings.
 
 **Context.** The iOS Simulator shares the Mac's network stack, so it has no proxy setting of its own. 0002 ruled out
@@ -10,7 +11,8 @@ Mac-wide settings because they affect everything on the Mac. A PAC file narrows 
 1. fault-proxy may change the Mac's proxy settings when a target needs it, on these terms:
    - only the session's target hosts go to fault-proxy, by a PAC file generated from them; the rest is `DIRECT`;
    - the previous settings are journaled before the change and put back on exit, or at the next start after a crash;
-   - it asks before changing a proxy or PAC that something else turned on, and puts that one back afterwards.
+   - it asks before changing a proxy or PAC that something else turned on, and puts that one back afterwards (not a proxy that is
+     gone or was changed meanwhile: that would cut the Mac off).
 2. First route: that PAC, set with `networksetup` on the primary network service. One Simulator session at a time:
    requests carry nothing that says which Simulator, or which Mac app, sent them.
 3. Later, if it proves worthwhile: a transparent-proxy Network Extension of our own, to capture per app. It needs a
@@ -33,5 +35,9 @@ was set, HTTPS only):
   its outcome. A Mac app calling the same host could otherwise use up the rule.
 - Where no PAC address was set before, "restored" means off, with fault-proxy's own address left behind. `doctor` must
   report it, and `restore` must cover the Mac as well as devices.
-- To measure while building: a changed target list (the script is cached, so it probably needs a new address), a
-  Simulator already running, a network service change mid-run, and a PAC or proxy that was already on.
+- **Seen on a real Mac** (macOS 27.3): a changed target list was taken within 2 seconds by a Simulator already running, and a
+  killed daemon left the Mac online with the settings put back at the next start.
+- **HTTP/3 can go past the PAC.** Safari in one Simulator kept loading a target directly while attached. It remembered an HTTP/3
+  route from an earlier direct visit; a new Simulator was caught at once. Why is open: a process given the same PAC for itself
+  obeyed it with the same route remembered. `attach` and `doctor` warn, and only a flow proves that an app follows the PAC.
+- Still to measure on a real Mac: a network change mid-run, and a PAC or proxy that was already on.

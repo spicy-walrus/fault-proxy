@@ -10,10 +10,9 @@
 4. One **declarative rule format** (YAML or JSON) shared by every client, validated by a JSON Schema.
 5. **Evidence**: a machine-readable summary per run (matches, serves, pass-throughs, blocked writes,
    expectation results), plus optional HAR capture.
-6. **Safe defaults**: block writes to target hosts unless allowed; never decrypt non-target hosts; never
-   change Mac-wide network settings (a scoped exception for the Simulator is decided, not built:
-   [0006](../decisions/0006-scoped-pac-for-the-simulator.md)); restore any device setting it changed, even after a
-   crash.
+6. **Safe defaults**: block writes to target hosts unless allowed; never decrypt non-target hosts; change
+   Mac-wide network settings only for the Simulator, only when asked, and only for the target hosts
+   ([0006](../decisions/0006-scoped-pac-for-the-simulator.md)); restore any setting it changed, even after a crash.
 
 ## Non-goals
 
@@ -140,6 +139,6 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 3. **WireGuard mode** (after the [spike](05-wireguard-spike.md)).
 4. Throttling, random faults with seeds, HTTP/2 and HTTP/3 specifics, HAR record/replay.
 5. Adapters: npm package with a Mobilewright/Playwright fixture, Maestro snippets.
-6. iOS Simulator via Proxyman chaining, documented and covered by `doctor`.
+6. iOS Simulator: a scoped PAC (built: `simulator attach`), or Proxyman chaining.
 7. **Agent skills** (built: `skills/fault-proxy/SKILL.md`): packaged instructions (Claude Code / Codex `SKILL.md`) that teach an agent the loop: start the
    daemon, one session per device, arm with `times: 1`, drive the app, `wait_for`, check the UI, `verify`, clean up.

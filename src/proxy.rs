@@ -65,6 +65,8 @@ pub struct ProxyConfig {
     pub home: PathBuf,
     /// Who started the daemon (`--started-by`), as `/v1/health` reports it.
     pub started_by: String,
+    /// fault-proxy's own folder, where changes to this Mac are journaled.
+    pub config_dir: PathBuf,
 }
 
 impl Default for ProxyConfig {
@@ -78,6 +80,7 @@ impl Default for ProxyConfig {
             upstream_ca: None,
             home: std::env::var_os("HOME").unwrap_or_default().into(),
             started_by: "cli".into(),
+            config_dir: PathBuf::from("."),
         }
     }
 }
@@ -95,11 +98,13 @@ pub struct Shared {
     upstream: Mutex<Option<Upstream>>,
     /// Told whenever a session may have a new target, for the tunnels that are open (`until_targeted`).
     retargeted: tokio::sync::watch::Sender<()>,
+    /// The iOS Simulator's route.
+    pub simulator: crate::simulator::Route,
 }
 
 impl Shared {
     pub fn new(sessions: Sessions, ca: Arc<Ca>, config: ProxyConfig, scope: WeakScope) -> Self {
-        Self { sessions: Mutex::new(sessions), ca, config, scope, open: Arc::default(), upstream: Mutex::default(), retargeted: Default::default() }
+        Self { sessions: Mutex::new(sessions), ca, config, scope, open: Arc::default(), upstream: Mutex::default(), retargeted: Default::default(), simulator: Default::default() }
     }
 
     /// Record a flow in the session instance it arrived under (None if that instance has gone).

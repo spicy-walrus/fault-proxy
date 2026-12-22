@@ -9,6 +9,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::client::Client;
+use crate::simulator;
 use crate::wireguard;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -59,6 +60,7 @@ pub async fn run(dir: &Path, client: Option<&Client>, binary: &Path) -> Vec<Chec
     }
     out.extend(android(lan, &ports).await);
     out.extend(wireguard_endpoints(dir, lan));
+    out.extend(simulator(dir, client).await);
     match crate::device::journal(dir) {
         Ok(journal) if !journal.is_empty() => {
             let serials: Vec<&str> = journal.iter().map(|e| e.serial.as_str()).collect();
@@ -113,6 +115,58 @@ pub fn mac_proxy(scutil: &str) -> Check {
     } else {
         check("mac proxy", Status::Ok, "off", None)
     }
+}
+
+/// The Simulator's PAC, on every network service (the Mac may have changed networks since).
+async fn simulator(dir: &Path, client: Option<&Client>) -> Vec<Check> {
+    let pacs = simulator::services().unwrap_or_default().into_iter().filter_map(|(name, device)| Some((simulator::pac(&name).ok()?, name, device))).collect::<Vec<_>>();
+    let journal = simulator::journal(dir);
+    let held = matches!(journal, Ok(Some(_))) && simulator::lock(dir).is_ok_and(|l| l.is_none());
+    let attached = journal.as_ref().ok().and_then(|j| j.clone()).filter(|_| held);
+    let mut out = simulator_route(journal, held, simulator::primary_device().ok().as_deref(), &pacs);
+    let Some(attached) = attached else { return out };
+    if let Some(c) = client
+        && let Ok(seen) = c.ok("GET", &format!("/v1/sessions/{}/flows?limit=1&path=/**", attached.session), None).await // only a decrypted request has a path
+        && seen["flows"].as_array().is_some_and(Vec::is_empty)
+    {
+        out.push(check("simulator traffic", Status::Warn, format!("session {} has not seen one decrypted request yet: the app may be going past fault-proxy, to the real API", attached.session), Some("open the app on a screen that calls a target, then run doctor again. Still nothing: try a new Simulator, and check that the app trusts the CA")));
+    }
+    out.extend(simulator::remembered(&attached.hosts).into_iter().map(|w| check("simulator http/3", Status::Warn, w, Some("trust no result without a flow that shows it"))));
+    out
+}
+
+/// `held`: a running daemon has the route. A PAC of ours is fine only then, and on the service that carries the traffic.
+fn simulator_route(journal: anyhow::Result<Option<simulator::Journal>>, held: bool, primary: Option<&str>, pacs: &[(simulator::Pac, String, String)]) -> Vec<Check> {
+    const NAME: &str = "simulator route";
+    const RESTORE: &str = "fault-proxy restore";
+    let mut out = Vec::new();
+    let journal = match journal {
+        Ok(j) => j,
+        Err(e) => return vec![check(NAME, Status::Fail, format!("{e:#}"), Some("check the Mac's proxy settings by hand, then move the file aside"))],
+    };
+    for (pac, service, device) in pacs.iter().filter(|(p, ..)| p.url.as_deref().is_some_and(simulator::is_ours)) {
+        let ours = journal.as_ref().is_some_and(|j| j.device == *device);
+        let stale = journal.as_ref().is_some_and(|j| Some(&j.pac) != pac.url.as_ref());
+        out.push(match (pac.on, ours && held) {
+            (true, true) if stale => check(NAME, Status::Fail, format!("macOS did not take the session's new targets on {service}: they go straight to the real API, with no faults and no write block"), Some("fault-proxy simulator detach, then attach again")),
+            (true, true) if primary == Some(device) => check(NAME, Status::Ok, format!("PAC on for {service}. Whether an app follows it, only its flows show"), None),
+            (true, true) => check(NAME, Status::Fail, format!("the PAC is on {service}, but this Mac's traffic now goes another way: the Simulator bypasses faults and the write block"), Some("fault-proxy simulator detach, then attach again")),
+            (true, false) => check(
+                NAME,
+                Status::Fail,
+                format!("fault-proxy's PAC is on for {service} with no daemon behind it: its hosts go straight to the real API, with no faults and no write block"),
+                Some(&if ours { RESTORE.to_string() } else { format!("networksetup -setautoproxystate \"{service}\" off (unless another fault-proxy home uses it)") }),
+            ),
+            (false, _) => check(NAME, Status::Ok, format!("off; fault-proxy's address is still stored on {service} (macOS can't clear it), unused"), None),
+        });
+    }
+    if held && !pacs.iter().any(|(p, ..)| p.on && p.url.as_deref().is_some_and(simulator::is_ours)) {
+        out.push(check(NAME, Status::Fail, "attached, but the PAC is not on in this Mac's settings (changed by hand, or another network location): the Simulator bypasses faults and the write block", Some("switch back, or fault-proxy simulator detach")));
+    }
+    if let Some(j) = journal.filter(|_| !held) {
+        out.push(check(NAME, Status::Warn, format!("changes to {} not undone", j.service), Some(RESTORE)));
+    }
+    out
 }
 
 async fn firewall(binary: &Path) -> Check {
@@ -266,6 +320,38 @@ mod tests {
     fn mac_proxy_reads_scutil() {
         assert_eq!(mac_proxy("<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 0\n}").status, Status::Ok);
         assert_eq!(mac_proxy("<dictionary> {\n  HTTPSEnable : 1\n  HTTPSPort : 9090\n}").status, Status::Warn);
+    }
+
+    #[test]
+    fn the_simulator_route_is_fine_only_with_its_daemon_and_on_the_service_in_use() {
+        let pac = |url: &str, on| simulator::Pac { url: Some(url.into()), on };
+        let ours = "http://127.0.0.1:8790/fault-proxy.pac?v=1";
+        let journal = |service: &str| Some(simulator::Journal { location: "Automatic".into(), service: service.into(), device: if service == "Wi-Fi" { "en0" } else { "en7" }.into(), pac: ours.into(), session: "sim".into(), hosts: vec![], previous: simulator::Pac { url: None, on: false }, switched_off: vec![], restoring: false });
+        let see = |journal, held, primary, pacs: &[(simulator::Pac, &str, &str)]| {
+            let pacs: Vec<_> = pacs.iter().map(|(p, n, d)| (p.clone(), n.to_string(), d.to_string())).collect();
+            simulator_route(Ok(journal), held, primary, &pacs).into_iter().map(|c| (c.status, c.fix.unwrap_or_default())).collect::<Vec<_>>()
+        };
+        let restore = "fault-proxy restore".to_string();
+        assert_eq!(see(None, false, Some("en0"), &[(pac("http://pac.corp.test/fault-proxy.pac", true), "Wi-Fi", "en0")]), [], "someone else's");
+        assert_eq!(see(journal("Wi-Fi"), true, Some("en0"), &[(pac(ours, true), "Wi-Fi", "en0")]), [(Status::Ok, String::new())]);
+        for elsewhere in [Some("en7"), None] {
+            assert_eq!(see(journal("Wi-Fi"), true, elsewhere, &[(pac(ours, true), "Wi-Fi", "en0")])[0].0, Status::Fail);
+        }
+        assert_eq!(see(journal("Wi-Fi"), false, Some("en0"), &[(pac(ours, true), "Wi-Fi", "en0")]), [(Status::Fail, restore.clone()), (Status::Warn, restore.clone())]);
+        let old = "http://127.0.0.1:8790/fault-proxy.pac?v=0";
+        assert_eq!(see(journal("Wi-Fi"), true, Some("en0"), &[(pac(old, true), "Wi-Fi", "en0")])[0].0, Status::Fail, "an older target list");
+        assert_eq!(see(journal("Wi-Fi"), true, Some("en0"), &[(pac(ours, true), "Renamed", "en0")])[0].0, Status::Ok);
+        // On where no journal says so: `restore` can't help, so the fix is the setting itself.
+        for journal in [None, journal("USB LAN")] {
+            let fix = &see(journal, true, Some("en0"), &[(pac(ours, true), "Wi-Fi", "en0")])[0];
+            assert!(fix.0 == Status::Fail && fix.1.contains("-setautoproxystate \"Wi-Fi\" off"), "{fix:?}");
+        }
+        assert_eq!(see(None, false, Some("en0"), &[(pac(ours, false), "Wi-Fi", "en0")]), [(Status::Ok, String::new())], "left behind, off");
+        for not_on in [vec![], vec![(pac("http://pac.corp.test/p.pac", true), "Wi-Fi", "en0")], vec![(pac(ours, false), "Wi-Fi", "en0")]] {
+            assert_eq!(see(journal("Wi-Fi"), true, Some("en0"), &not_on).last().unwrap().0, Status::Fail, "attached, and not in effect");
+        }
+        assert_eq!(see(journal("Wi-Fi"), false, Some("en0"), &[]), [(Status::Warn, restore)], "other settings may still be off");
+        assert_eq!(simulator_route(Err(anyhow::anyhow!("unreadable")), false, None, &[])[0].status, Status::Fail);
     }
 
     #[test]

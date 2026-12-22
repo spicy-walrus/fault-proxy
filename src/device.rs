@@ -139,7 +139,7 @@ fn home(dir: &Path) -> Result<PathBuf> {
 }
 
 /// Write a file as a whole or not at all: a temporary file beside it, then a rename.
-fn write_atomically(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
+pub(crate) fn write_atomically(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
     std::fs::write(&tmp, bytes).with_context(|| format!("write {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))

@@ -13,6 +13,7 @@ use fault_proxy::control::{self, Control, SESSION};
 use fault_proxy::proxy::{self, ProxyConfig, Shared};
 use fault_proxy::rules;
 use fault_proxy::sessions::Sessions;
+use fault_proxy::simulator;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -72,7 +73,12 @@ enum Command {
         #[command(subcommand)]
         action: DeviceAction,
     },
-    /// Undo every journaled device change (proxies, adb reverse, emulator CAs).
+    /// The iOS Simulator: send the session's target hosts here with a PAC on this Mac, and undo it. Journaled.
+    Simulator {
+        #[command(subcommand)]
+        action: SimulatorAction,
+    },
+    /// Undo every journaled change: devices (proxies, adb reverse, emulator CAs) and this Mac's PAC.
     Restore,
     /// Turn a captured (redacted) response into a fixture file and print a `respond` rule for it.
     /// The session needs `--capture-bodies`; flow ids come from `flows`.
@@ -293,6 +299,19 @@ enum DeviceAction {
 }
 
 #[derive(Subcommand)]
+enum SimulatorAction {
+    /// Set a PAC on the primary network service: the session's targets come here, everything else goes direct. The
+    /// Mac's own apps follow it too. One session at a time.
+    Attach {
+        /// Switch off a proxy or PAC that something else turned on; it is put back afterwards.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Put the Mac's settings back as they were.
+    Detach,
+}
+
+#[derive(Subcommand)]
 enum WgAction {
     /// Manage peers.
     Peer {
@@ -382,6 +401,34 @@ enum CaAction {
     },
 }
 
+/// Undo the Simulator's route: through the daemon that holds it, or here when none does (it crashed).
+async fn undo_simulator(dir: &std::path::Path) -> Result<Option<simulator::Undone>> {
+    let Some(j) = simulator::journal(dir)? else { return Ok(None) };
+    if let Some(u) = simulator::recover(dir, std::time::Duration::ZERO)? {
+        return Ok(Some(u));
+    }
+    let mut c = Client::from_env(dir)?;
+    // The daemon that holds it, whatever port it listens on: the PAC is served from there.
+    c.addr = j.pac.strip_prefix("http://").and_then(|r| r.split('/').next()).context("the journal's PAC address")?.parse()?;
+    match c.call("DELETE", "/v1/simulator", None).await {
+        Ok((200, v)) => Ok(Some(serde_json::from_value(v)?)),
+        Ok((status, v)) => anyhow::bail!("{status}: {}", text(&v["detail"])),
+        // Nobody there: the lock was only taken for a moment (a new daemon checking it, or a killed one's last command).
+        Err(e) => match simulator::recover(dir, std::time::Duration::from_secs(3))? {
+            None if simulator::journal(dir)?.is_some() => Err(e),
+            undone => Ok(undone),
+        },
+    }
+}
+
+fn undone(u: &simulator::Undone) -> String {
+    format!("{}: settings put back{}", u.service, u.notes.iter().map(|n| format!("\n  {n}")).collect::<String>())
+}
+
+fn text(v: &Value) -> &str {
+    v.as_str().unwrap_or("?")
+}
+
 fn print(v: &Value) {
     println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
 }
@@ -417,6 +464,7 @@ async fn main() -> Result<()> {
                 upstream_proxy,
                 upstream_ca,
                 started_by,
+                config_dir: dir.clone(),
                 ..Default::default()
             };
             serve(&dir, base, port, control_port, rules_file, seed, wireguard.then_some(wg_port)).await
@@ -484,6 +532,25 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::Simulator { action: SimulatorAction::Attach { replace } } => {
+            let c = Client::from_env(&dir)?;
+            let r = c.ok("POST", "/v1/simulator", Some(&json!({"session": cli.session, "replace": replace}).to_string())).await?;
+            let hosts: Vec<&str> = r["hosts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            println!("{}: PAC on, {} → {} (session {})  — undo: fault-proxy simulator detach", text(&r["service"]), hosts.join(", "), text(&r["proxy"]), cli.session);
+            println!("This Mac's own apps follow it too. If the daemon dies, macOS sends these hosts straight to the real API: no faults, and NO WRITE BLOCK. Stop the app under test if that happens. It stays on {}: after a network change, detach and attach again.", text(&r["service"]));
+            println!("Before you trust a test, see one request of the app in `fault-proxy --session {} flows`: an app that uses HTTP/3 may skip the PAC.", cli.session);
+            for w in r["warnings"].as_array().into_iter().flatten() {
+                eprintln!("WARNING: {}", text(w));
+            }
+            Ok(())
+        }
+        Command::Simulator { action: SimulatorAction::Detach } => {
+            match undo_simulator(&dir).await? {
+                Some(u) => println!("{}", undone(&u)),
+                None => anyhow::bail!("the Simulator is not attached"),
+            }
+            Ok(())
+        }
         Command::Fixture { action: FixtureAction::FromFlow { id, out } } => {
             let c = Client::from_env(&dir)?;
             let cap = c.ok("GET", &format!("{session}/flows/{id}/body"), None).await?;
@@ -512,7 +579,13 @@ async fn main() -> Result<()> {
                     Err(e) => { failed = true; println!("{serial}: NOT restored ({e:#})") }
                 }
             }
-            if report.is_empty() { println!("nothing to restore"); }
+            let simulator = undo_simulator(&dir).await;
+            if report.is_empty() && matches!(simulator, Ok(None)) { println!("nothing to restore"); }
+            match simulator {
+                Ok(None) => {}
+                Ok(Some(u)) => println!("{}", undone(&u)),
+                Err(e) => { failed = true; println!("Simulator route: NOT restored ({e:#})") }
+            }
             if failed { std::process::exit(1); }
             Ok(())
         }
@@ -744,6 +817,11 @@ async fn main() -> Result<()> {
 
 async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port: u16, rules_file: Option<PathBuf>, seed: u64, wg_port: Option<u16>) -> Result<()> {
     let bind = base.bind;
+    match simulator::recover(dir, std::time::Duration::from_secs(3)) {
+        Ok(None) => {}
+        Ok(Some(u)) => eprintln!("a Simulator route was left behind. {}", undone(&u)),
+        Err(e) => eprintln!("a Simulator route was left behind and is NOT undone ({e:#}): fault-proxy restore"),
+    }
     let ca = Arc::new(Ca::load_or_create(&dir.join("ca.pem"))?);
     let secret = control::load_or_create_secret(&dir.join("control-secret"))?;
     let (doc, rules_dir) = match &rules_file {
@@ -767,6 +845,7 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port
                 for name in ended {
                     eprintln!("session {name} ended: idle past its ttl");
                 }
+                simulator::tick(&shared).await;
             }
         });
     }
@@ -774,7 +853,7 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port
     let proxy_addr: SocketAddr = proxy_listener.local_addr()?;
     // The control API is loopback-only, whatever the proxy binds to.
     let control_listener = TcpListener::bind(("127.0.0.1", control_port)).await.with_context(|| format!("bind control 127.0.0.1:{control_port}"))?;
-    let control = Arc::new(Control { shared: shared.clone(), secret, proxy_addr });
+    let control = Arc::new(Control { shared: shared.clone(), secret, proxy_addr, control_addr: control_listener.local_addr()? });
     println!(
         "fault-proxy {}\n  proxy    {proxy_addr} (HTTP CONNECT)\n  control  {} (bearer secret in {})\n  CA       {} (sha256 {})\n  rules    {}",
         env!("CARGO_PKG_VERSION"),
@@ -792,10 +871,24 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port
         println!("  wireguard udp {wg_port}, {} peer(s): {}  (CA for phones: http://10.66.0.1/ca.crt)", peers.len(), peers.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", "));
         fault_proxy::wireguard::serve(socket, core, shared.clone()).await
     };
-    tokio::select! {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate())?;
+    // The terminal closed. Without one (nohup, or started by a program) it is left as it was: nohup asks to live on.
+    let mut hangup = if std::io::IsTerminal::is_terminal(&std::io::stdout()) { Some(signal(SignalKind::hangup())?) } else { None };
+    let ended = tokio::select! {
         r = wireguard => r,
         r = proxy::serve(proxy_listener, shared.clone()) => r,
         r = control::serve(control_listener, control) => r,
         _ = tokio::signal::ctrl_c() => Ok(()),
-    }
+        _ = terminate.recv() => Ok(()),
+        _ = async { match &mut hangup { Some(h) => h.recv().await, None => std::future::pending().await } } => Ok(()),
+    };
+    let said = match simulator::detach(&shared).await {
+        Ok(None) => return ended,
+        Ok(Some(u)) => format!("Simulator detached. {}", undone(&u)),
+        Err(e) => format!("the Simulator's route is NOT undone ({e:#}): fault-proxy restore"),
+    };
+    // Not eprintln, which panics when the terminal it would print to has closed.
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("{said}\n").as_bytes());
+    ended
 }

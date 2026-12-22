@@ -367,11 +367,17 @@ impl Engine {
 
     /// Is this host one we decrypt? With no targets listed, any host a rule names counts.
     pub fn is_target(&self, host: &str) -> bool {
-        if self.targets.is_empty() {
-            self.rules.iter().any(|r| r.rule.matcher.host.as_deref().is_some_and(|h| host_matches(h, host)))
-        } else {
-            self.targets.iter().any(|t| host_matches(t, host))
-        }
+        self.target_patterns().any(|t| host_matches(t, host))
+    }
+
+    /// The hosts we decrypt, as patterns for `host_matches`, each once.
+    pub fn hosts(&self) -> Vec<String> {
+        self.target_patterns().collect::<std::collections::BTreeSet<_>>().into_iter().map(str::to_string).collect()
+    }
+
+    fn target_patterns(&self) -> impl Iterator<Item = &str> {
+        let named = self.rules.iter().filter(|_| self.targets.is_empty()).filter_map(|r| r.rule.matcher.host.as_deref());
+        self.targets.iter().map(String::as_str).chain(named)
     }
 
     /// Decide what happens to `req`, and record it for expectations.

@@ -1,6 +1,6 @@
 # 02 · Control API
 
-A JSON HTTP API on `127.0.0.1:<control-port>` (default `8790`), versioned under `/v1`. Every request needs
+A JSON HTTP API on `127.0.0.1:<control-port>` (default `8790`), versioned under `/v1`. Every request but the PAC below needs
 `Authorization: Bearer <secret>`; the secret is generated at first start into
 `~/.config/fault-proxy/control-secret` (mode `0600`). Clients read it from that file or from
 `FAULT_PROXY_SECRET`. Errors use `application/problem+json` (RFC 9457).
@@ -24,6 +24,18 @@ served. Reading changes neither, so polling `/v1/health` never makes the daemon 
 and ask its user if `open_connections` isn't 0, `active_sessions` isn't empty, or `sessions` has any name but `default`.
 Even with none of those, someone may be only watching, or a device may be set to use the proxy and quiet for now: these
 fields give reasons to ask, never proof that it is safe. A daemon too old to send them is unknown, not idle.
+
+## The Simulator's route
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/v1/simulator` | Attach the iOS Simulator to a session: `{session, replace?}` → `{service, session, proxy, hosts, warnings}` (`warnings`: apps in running Simulators that may skip the PAC over HTTP/3). Sets a PAC on this Mac's primary network service. 409 with the reason if it can't: another session is attached, the session has no port or no targets, or a proxy is already on and `replace` isn't true, or proxy auto-discovery is on |
+| DELETE | `/v1/simulator` | Put the settings back → `{service, notes}` (a note says what was left as it is). 404 if not attached; 409 if it failed: the change stays journaled, so try again |
+| GET | `/fault-proxy.pac` | The PAC. The one route that needs no secret, since macOS can't send it: it shows the attached session's target hosts and port to any program on this Mac, but not to a web page: it answers only a `Host` that is the control address itself. All `DIRECT` when nothing is attached |
+
+Ending the attached session, or its expiry, detaches it. When its targets change (rules name them, if the session lists
+none), the PAC gets a new `?v=`, because macOS caches the script by address. If macOS refuses it, the daemon tries again on the next
+call and every 30 seconds.
 
 ## Sessions
 

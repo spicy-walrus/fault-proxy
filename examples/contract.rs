@@ -2,6 +2,7 @@ use fault_proxy::{
     control::{CreateSession, FlowEvent, HealthReply, FlowsReply, Problem, SessionCreated, SessionEnded},
     runs::{DeletedRun, RunsReply, SavedRun},
     rules::Rule,
+    simulator::{SimulatorReply, Undone},
 };
 use schemars::{JsonSchema, generate::SchemaSettings};
 
@@ -40,6 +41,8 @@ fn main() {
                 "FlowEvent": output::<FlowEvent>(),
                 "SessionCreated": output::<SessionCreated>(), "SessionEnded": output::<SessionEnded>(),
                 "DeletedRun": output::<DeletedRun>(), "RunsReply": output::<RunsReply>(), "SavedRun": output::<SavedRun>(),
+                "SimulatorReply": output::<SimulatorReply>(),
+                "SimulatorDetached": output::<Undone>(),
             },
         })
     );

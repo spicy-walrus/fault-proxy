@@ -41,11 +41,15 @@ A fault whose rule id never shows up in a served flow did not happen: say so rat
 | Browser (Playwright) | context `proxy: { server: session.proxy }` | `createSession(S, { port: 0 })` |
 | BrowserStack App Automate | one BrowserStack Local per lane: `--force-local --force-proxy --local-proxy-host 127.0.0.1 --local-proxy-port <port>`, CA via `customCertificates` | `session new S --port <port>` |
 | Machine on the LAN | its proxy set to `<mac-ip>:8899`, with the daemon started as `serve --bind 0.0.0.0` (it listens on loopback otherwise) | `session new S --source <ip>` |
-| iOS Simulator | shares the Mac's network: one at a time per Mac | `default`, or a port via Proxyman External Proxy |
+| iOS Simulator | shares the Mac's network, one at a time: `fault-proxy --session S simulator attach` (changes a Mac setting: ask first; `simulator detach` after stopping the app), or Proxyman's External Proxy | `session new S --port 0` |
 
 The device must trust the fault-proxy CA (through the proxy: `http://fault-proxy.test/`; over WireGuard,
 `http://10.66.0.1/ca.crt`; as a file: `fault-proxy ca export ca.der`, or `--pem` for curl/Node/Python).
 **Installing a root CA on someone's device is their decision** — ask; never do it on a personal phone unprompted.
+
+**Simulator:** an app that uses HTTP/3 may skip the route without a word: heed the warnings of `simulator attach`, and see one
+of the app's requests in `flows` first. If the daemon dies while attached, macOS sends the target hosts straight to the real API, past the faults
+and the write block. Stop the app then, and trust no result without a `wait_for_flow`.
 
 ## Rules (YAML or JSON; first match wins; one rule armed alone goes first, a document's rules go after those already armed)
 

@@ -621,3 +621,27 @@ fn the_help_says_how_to_reach_a_daemon_that_is_not_at_the_usual_place() {
         assert!(names.iter().all(|n| text.contains(n)), "{args:?}: {text}");
     }
 }
+
+#[test]
+fn a_wait_takes_a_mark_as_it_was_printed() {
+    let (addr, seen) = stub_daemon(|_, _| r#"{"flows":[1],"matched":1}"#.into());
+    let dir = tempfile::tempdir().expect("dir");
+    let wait = |after: &str| against(&addr, dir.path(), &["wait-flow", "--after", after]);
+    for mark in ["61735756917", "{\n  \"at_ms\": 1473,\n  \"mark\": 61735756917\n}\n"] {
+        assert!(wait(mark).status.success(), "{mark}");
+        assert!(seen.lock().expect("log").pop().expect("asked").contains("after=61735756917&"), "{mark}");
+    }
+    for bad in ["", "soon", "1.5", "{}", r#"{"at_ms": 1473}"#, r#"{"mark": "1"}"#] {
+        let out = wait(bad);
+        assert!(out.status.code() == Some(2) && stderr(&out).contains("what `fault-proxy mark` printed"), "{bad:?}: {out:?}");
+    }
+    assert!(seen.lock().expect("log").is_empty());
+    with_daemon(dir.path(), &[], |run| {
+        let mark = String::from_utf8(run(&["mark"]).stdout).expect("utf-8");
+        let out = run(&["wait-flow", "--after", &mark, "--timeout-ms", "50"]);
+        assert!(stderr(&out).contains("saw 0 of 1"), "a real mark is understood: {out:?}");
+        let out = run(&["session", "end", "default"]);
+        assert!(!out.status.success() && stderr(&out).contains("fault-proxy disarm --all") && !stderr(&out).contains("reset"), "{out:?}");
+        assert!(run(&["disarm", "--all"]).status.success());
+    });
+}

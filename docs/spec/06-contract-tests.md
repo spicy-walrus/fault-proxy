@@ -150,9 +150,10 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 81. A `truncate` that cut nothing leaves one row when the app leaves meanwhile: `forwarded` with a `reason`, or `abandoned`.
 82. A request made while a change is being compared came before it: a wait doesn't count it.
 83. A change with an id of its own is replaced only by one with that id. Any other for the same request is a 409 that names it,
-    and changes nothing. One that is used up holds nothing.
+    and changes nothing. A trailing dot or capitals in the host don't make it another request.
 84. A change with an id doesn't replace one without.
 85. A change refused because another rule has its id leaves the one that was there armed.
+86. A used-up change goes when another for the same request or with its id is armed: a reset doesn't bring it back, and its id is free.
 
 ## MCP
 

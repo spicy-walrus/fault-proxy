@@ -304,8 +304,8 @@ change by accident. It also lets you find the change again if the reply was lost
 | Without one (`change-flow-N`) | With an id | The same 409 |
 | Without one | Without one | Replaces it: the daemon can't tell whose it was |
 
-`replaced` is the id of the change it took the place of. One that is used up holds nothing. It is left where it is, and a reset arms it again,
-behind the newer one. An id that starts with `change-flow-` counts as none. An id that any other rule has is a 409 too.
+`replaced` is the id of the change it took the place of. One that is used up holds neither its request nor its id. It is removed when a change
+for the same request, or with the same id, is armed. An id that starts with `change-flow-` counts as none. An id that is waiting for another request, or that any other rule has, is a 409 too.
 
 With `arm: false` nothing is armed: `rule` is then one to keep, for any number of requests, with id-like parts of the path as
 `{id}`; in a list it goes by position. Its id is yours or `from-flow-N`, so it can be armed beside a change of the same flow. In a saved run the armed rule shows its id, `change-flow-N` or yours as written, but no host or path: they are real traffic.

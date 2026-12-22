@@ -4211,10 +4211,10 @@ async fn a_change_under_the_callers_own_id_is_never_replaced_by_another() {
     assert_ne!(again["arm"], ann["arm"]);
     assert!(e.ask("").await.starts_with("HTTP/1.1 501"));
 
-    // Used up, it holds nothing, and is left where it is.
+    // Used up, it holds nothing and is gone once another is armed.
     let (status, bob) = change(Some("bob-1"), 502).await;
     assert_eq!((status, bob.get("replaced")), (201, None), "{bob}");
-    assert_eq!(ids().await.iter().map(|(id, _)| id.as_str()).take(2).collect::<Vec<_>>(), ["bob-1", "ann.1"]);
+    assert_eq!(ids().await.iter().map(|(id, _)| id.as_str()).filter(|id| ["bob-1", "ann.1"].contains(id)).collect::<Vec<_>>(), ["bob-1"]);
     assert!(e.ask("").await.starts_with("HTTP/1.1 502"));
 
     // Without an id: one that nobody named is replaced as before, and the reply says which. One with a name doesn't replace it.
@@ -4244,6 +4244,35 @@ async fn a_change_under_the_callers_own_id_is_never_replaced_by_another() {
     assert_eq!(ids().await, before);
     let (status, kept) = e.call("/flows/1/change", serde_json::json!({"status": 500, "arm": false, "id": "bills-down"})).await;
     assert_eq!((status, &kept["rule"]["id"]), (200, &"bills-down".into()), "{kept}");
+}
+
+#[tokio::test]
+async fn used_up_changes_do_not_come_back_or_hold_their_id() {
+    // [86]
+    let h = harness("version: 1\n", false).await;
+    let e = Editing::new(&h, r#"{"n":1}"#).await;
+    let change = async |flow: u64, id: &str, status: u16| e.call(&format!("/flows/{flow}/change"), serde_json::json!({"status": status, "id": id})).await;
+    // Four in turn, each under a name of its own. After a reset only the last can come back.
+    for n in 0..4 {
+        assert_eq!(change(1, &format!("c{n}"), 510 + n).await.0, 201);
+        assert!(e.ask("").await.starts_with(&format!("HTTP/1.1 51{n}")));
+    }
+    assert_eq!(e.call("/reset", serde_json::json!({})).await.0, 200);
+    let got = [e.ask("").await, e.ask("").await].map(|r| r[9..12].to_string());
+    assert_eq!(got, ["513", "200"]);
+
+    // One name for everything: free again once its change is used up, not before.
+    https_via(&h, e.1, &h.proxy_ca, &get("/v1/other")).await.unwrap();
+    let other = e.flow().await["id"].as_u64().unwrap();
+    e.ask("").await;
+    let first = e.flow().await["id"].as_u64().unwrap();
+    assert_eq!(change(first, "studio", 500).await.0, 201);
+    let (status, refused) = change(other, "studio", 501).await;
+    assert!(status == 409 && refused["detail"].as_str().unwrap().contains("studio"), "{refused}");
+    assert!(e.ask("").await.starts_with("HTTP/1.1 500"));
+    let (status, made) = change(other, "studio", 501).await;
+    assert_eq!((status, made.get("replaced")), (201, None), "{made}");
+    assert!(https_via(&h, e.1, &h.proxy_ca, &get("/v1/other")).await.unwrap().starts_with("HTTP/1.1 501"));
 }
 
 #[tokio::test]

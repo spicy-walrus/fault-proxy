@@ -4348,3 +4348,37 @@ async fn following_goes_on_after_a_lost_connection_with_nothing_missed_or_repeat
     let asked = asked.lock().unwrap();
     assert!(asked.len() >= 4 && asked[0] == "/v1/health" && asked[1..].iter().all(|p| p == "/v1/sessions/phone/flows/stream"), "nothing else keeps the session in use: {asked:?}");
 }
+
+#[tokio::test]
+async fn a_target_that_is_no_host_name_is_refused_before_anything_can_reach_the_api() {
+    // [87]
+    let h = harness("version: 1\n", true).await;
+    let up = h.upstream_port;
+    let create = |targets: &str| serde_json::json!({"name": "lane", "client": {"port": 0}, "document": format!("version: 1\ntargets: [\"{targets}\"]\n")}).to_string();
+    for typed in ["https://localhost", &format!("localhost:{up}"), &format!("https://localhost:{up}/pay")] {
+        let (status, refused) = h.control.call("POST", "/v1/sessions", Some(&create(typed))).await.unwrap();
+        assert!(status == 400 || status == 422, "{typed}: {refused}");
+        assert!(refused["detail"].as_str().unwrap().contains("write localhost, without https:// or a port"), "{refused}");
+    }
+    let made = h.control.ok("POST", "/v1/sessions", Some(&create("localhost"))).await.unwrap();
+    let port = SocketAddr::from(([127, 0, 0, 1], made["port"].as_u64().unwrap() as u16));
+    let hits = h.upstream_hits.load(Ordering::SeqCst);
+    let pay = "POST /pay HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+    let reply = https_via(&h, port, &h.proxy_ca, pay).await.unwrap();
+    assert!(reply.starts_with("HTTP/1.1 403") && h.upstream_hits.load(Ordering::SeqCst) == hits, "written as the message says, it is blocked: {reply}");
+
+    // One rule or expectation on its own is checked as a document is.
+    for (route, body, says) in [
+        ("rules", r#"{"match": {"host": "https://localhost"}, "respond": {"status": 503}}"#, "the rule: host: not a host name: write localhost"),
+        ("rules", r#"{"match": {}, "respond": {"status": 503}, "limit": {"times": 1}}"#, r#"unknown key "limit": did you mean "limits"?"#),
+        ("rules", r#"{"id": "x", "match": {"method": "GETT"}, "respond": {"status": 503}}"#, r#"x: no such method "GETT": did you mean "GET"?"#),
+        ("expect", r#"[{"name": "e", "match": {"host": "localhost:443"}, "count": 1}]"#, "expect e: host: not a host name: write localhost"),
+        ("expect", r#"[{"name": "e", "match": {}, "count": {"minimum": 1}}]"#, "min"),
+        ("wait", r#"{"match": {"method": "PSOT"}}"#, r#"no such method "PSOT": did you mean "POST"?"#),
+    ] {
+        let (status, refused) = h.control.call("POST", &format!("/v1/sessions/lane/{route}"), Some(body)).await.unwrap();
+        assert!((status == 400 || status == 422) && refused["detail"].as_str().unwrap().contains(says), "{body}: {status} {refused}");
+    }
+    let lane = h.control.ok("GET", "/v1/sessions/lane", None).await.unwrap();
+    assert_eq!((&lane["rules"], &lane["expectations"]), (&serde_json::json!([]), &serde_json::json!([])), "nothing was armed");
+}

@@ -574,17 +574,11 @@ async fn route(req: Request, c: &Control) -> Response {
                 Ok(v) => v,
                 Err(e) => return problem(StatusCode::BAD_REQUEST, format!("not a rule: {e}")),
             };
-            if let Some(p) = rules::action_problem(&raw, "the rule") {
-                return problem(StatusCode::UNPROCESSABLE_ENTITY, p);
-            }
-            let rule: Rule = match serde_json::from_value(raw) {
+            let rule = match rules::parse_rule(raw) {
                 Ok(r) => r,
-                Err(e) => return problem(StatusCode::BAD_REQUEST, format!("not a rule: {e}")),
+                Err(e @ rules::RulesError::Parse(_)) => return problem(StatusCode::BAD_REQUEST, e.to_string()),
+                Err(rules::RulesError::Invalid(problems)) => return problem(StatusCode::UNPROCESSABLE_ENTITY, problems.join("; ")),
             };
-            let problems = rules::validate(&rules::Document { version: 1, rules: vec![rule.clone()], ..Default::default() });
-            if !problems.is_empty() {
-                return problem(StatusCode::UNPROCESSABLE_ENTITY, problems.join("; "));
-            }
             let first = !query.contains("position=last");
             let mut g = sessions!();
             match session!(g, name).engine.arm(rule, first, now) {
@@ -642,6 +636,10 @@ async fn route(req: Request, c: &Control) -> Response {
                 Ok(l) => l,
                 Err(e) => return problem(StatusCode::BAD_REQUEST, format!("expected a list of expectations: {e}")),
             };
+            let problems = rules::check_expectations(&list);
+            if !problems.is_empty() {
+                return problem(StatusCode::UNPROCESSABLE_ENTITY, problems.join("; "));
+            }
             let mut g = sessions!();
             let s = session!(g, name);
             match s.engine.arm_all(Vec::new(), list, now) {
@@ -882,6 +880,10 @@ async fn route(req: Request, c: &Control) -> Response {
                 Ok(w) => w,
                 Err(e) => return problem(StatusCode::BAD_REQUEST, format!("expected {{match, count?, timeout_ms?}}: {e}")),
             };
+            let problems = rules::check_match(&w.matcher);
+            if !problems.is_empty() {
+                return problem(StatusCode::UNPROCESSABLE_ENTITY, problems.join("; "));
+            }
             let deadline = now + Duration::from_millis(w.timeout_ms.min(120_000));
             // Count from the last arm (or reset) unless `?since=<ms>` reaches back: a request the app made before the
             // test armed its fault must not end the wait.

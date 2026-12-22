@@ -55,6 +55,26 @@ fn the_parser_agrees_with_the_schema_on_the_shared_corpus() {
 }
 
 #[test]
+fn the_parser_and_the_schema_judge_the_same_cases_alike() {
+    // scripts/check_schema.py asks the schema about the same file.
+    let cases: serde_json::Value = serde_saphyr::from_str(&std::fs::read_to_string("tests/rules-corpus/cases.yaml").unwrap()).unwrap();
+    let mut wrong = Vec::new();
+    for (kind, list) in cases.as_object().unwrap() {
+        for case in list.as_array().unwrap() {
+            let doc = case.get("doc").cloned().unwrap_or_else(|| serde_json::json!({"version": 1, "rules": [case["rule"]]})).to_string();
+            match (kind.as_str(), rules::parse(&doc)) {
+                ("valid", Ok(_)) => {}
+                ("invalid", Err(e)) if e.to_string().contains(case["rejects"].as_str().unwrap()) => {}
+                ("invalid", Ok(_)) => wrong.push(format!("accepted: {doc}")),
+                (_, Err(e)) => wrong.push(format!("{kind}: {doc}\n    says: {e}")),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+#[test]
 fn validation_names_the_rule_and_the_problem() {
     let err = rules::parse(
         "version: 1\nrules:\n  - id: mid-star\n    match: { path: \"/v1/**/x\" }\n    respond: { status: 503 }\n  - id: cut\n    match: { path: /x }\n    fail: { kind: truncate }\n  - id: escape\n    match: { path: /y }\n    respond: { status: 200, body_file: ../../etc/passwd }\n",
@@ -840,4 +860,28 @@ fn explain_lists_every_failed_field_once_even_with_several_patterns() {
 "));
     let x = e.explain(&get("/other"), now);
     assert_eq!(x["rules"][0]["verdict"], "no match: body, headers, host, method, path_regex, query");
+}
+
+#[test]
+fn an_address_written_another_way_is_refused_as_hosts_are_compared_as_text() {
+    // The schema can't tell, so this is not among the shared cases.
+    for (typed, right) in [("0:0:0:0:0:0:0:1", "::1"), ("2001:0db8::1", "2001:db8::1"), ("[2001:db8::1]", "2001:db8::1")] {
+        let why = rules::parse(&format!("version: 1\ntargets: ['{typed}']\n")).unwrap_err().to_string();
+        assert!(why.contains(&format!("write {right}, without")), "{typed}: {why}");
+    }
+    assert!(rules::parse("version: 1\ntargets: ['2001:DB8::1']\n").is_ok(), "case doesn't matter");
+    let secret = rules::parse("version: 1\ntargets: ['https://user:hunter2@api.example.com:443/x?y']\n").unwrap_err().to_string();
+    assert!(secret.contains("write api.example.com, without") && !secret.contains("hunter2"), "{secret}");
+    assert!(rules::parse(&format!("version: 1\ntargets: ['{}.com', '{}']\n", "a".repeat(63), vec!["a".repeat(49); 5].join("."))).is_ok());
+    assert!(rules::parse(&format!("version: 1\ntargets: ['{}.com']\n", "a".repeat(64))).is_err());
+    assert!(rules::parse(&format!("version: 1\ntargets: ['{}']\n", vec!["a".repeat(50); 5].join("."))).is_err());
+}
+
+#[test]
+fn only_near_words_are_suggested() {
+    let says = |key: &str| rules::parse(&format!("version: 1\nrules: [{{ match: {{}}, pass: true, {key}: 1 }}]\n")).unwrap_err().to_string();
+    for (typed, meant) in [("limist", "limits"), ("ilmits", "limits"), ("Limits", "limits"), ("dis", "id"), ("discription", "description"), ("machttt", "match"), ("throtle", "throttle")] {
+        let near = says(typed).contains(&format!("did you mean {meant:?}?"));
+        assert_eq!(near, !["dis", "machttt"].contains(&typed), "{typed}: {}", says(typed));
+    }
 }

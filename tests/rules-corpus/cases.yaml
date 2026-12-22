@@ -1,0 +1,88 @@
+# Small documents that the daemon (tests/engine.rs) and the JSON Schema (scripts/check_schema.py) must judge alike.
+# `rejects`: what the daemon's message has to say. A rule stands for a document with only that rule.
+valid:
+  - doc: { version: 1 }
+  - doc: { version: 1, name: "My scenario", targets: [API.example.com, "*.Shop.test.", localhost, my_host, 192.0.2.1, "::1", "2001:db8::1", api.example.com, 1password.com] }
+  - doc: { version: 1, allow_writes: [{ host: localhost, method: [POST, put], path: "/**" }] }
+  - doc: { version: 1, expect: [{ name: none, match: {}, count: 0 }, { name: some, match: { path: / }, count: { min: 1 } }] }
+  - rule: { match: {}, pass: true }
+  - rule: { match: { method: get, path: "/a/{id}/**", query: { a: x, b: { present: false } }, headers: { X-App: "1" }, body: [] }, block: { status: 451 } }
+  - rule: { match: { method: PROPFIND, body: [{ pointer: "", exists: true }, { pointer: /a~1b/~0, equals: 1, exists: true }] }, respond: { sequence: [{ status: 503 }, { body: null }] } }
+  - rule: { match: {}, forward: { delay_ms: 600000, rewrite: { merge: [1], only_status: [200, 404] } } }
+  - rule: { match: {}, forward: { to: "http://172.16.0.1:65535" } }
+  - rule: { match: {}, respond: { status: 200, body_file: "a../b.json" } }
+  - rule: { match: {}, fail: { kind: tls_alert, alert: unknown_ca, error_code: CANCEL, dns_answer: NXDOMAIN, for_ms: 600000 }, limits: { times: 1, after: 0, window_ms: 1, probability: 1 } }
+invalid:
+  # A host is a name, `*.` and a name, or an IP address. Anything else never equals a host, so nothing is protected.
+  - { rejects: "targets[0]: not a host name: write api.example.com, without", doc: { version: 1, targets: ["https://api.example.com"] } }
+  - { rejects: "targets[1]: not a host name: write api.example.com, without", doc: { version: 1, targets: [localhost, "api.example.com:443"] } }
+  - { rejects: "write 192.0.2.1, without", doc: { version: 1, targets: ["192.0.2.1:443"] } }
+  - { rejects: "write ::1, without", doc: { version: 1, targets: ["https://[::1]:443/x"] } }
+  - { rejects: "write *.example.com, without", doc: { version: 1, targets: ["*.example.com/v1"] } }
+  - { rejects: "write api.example.com, without", doc: { version: 1, targets: [" api.example.com"] } }
+  - { rejects: "not a host name: write one like", doc: { version: 1, targets: ["*"] } }
+  - { rejects: "not a host name: write one like", doc: { version: 1, targets: ["api.*.com"] } }
+  - { rejects: "not a host name: write one like", doc: { version: 1, targets: ["*example.com"] } }
+  - { rejects: "not a host name: write one like", doc: { version: 1, targets: [""] } }
+  - { rejects: "not a host name: write one like", doc: { version: 1, targets: ["b\u00fccher.example"] } }
+  - { rejects: "not a host name: write one like", doc: { version: 1, targets: [10.0.0.256] } }
+  - { rejects: "not a host name: write one like", doc: { version: 1, targets: ["*.192.0.2.1"] } }
+  - { rejects: "not a host name: write one like", doc: { version: 1, targets: ["-a.example.com"] } }
+  - { rejects: "allow_writes[0].host: not a host name: write localhost, without", doc: { version: 1, allow_writes: [{ host: "http://localhost:3000", method: POST, path: / }] } }
+  - { rejects: "expect e: host: not a host name", doc: { version: 1, expect: [{ name: e, match: { host: "https://api.example.com" }, count: 1 }] } }
+  - { rejects: "rules[0]: host: not a host name: write api.example.com, without", rule: { match: { host: "https://api.example.com" }, pass: true } }
+  - { rejects: "forward.to: expected", rule: { match: {}, forward: { to: "https://10.0.0.256" } } }
+  - { rejects: "forward.to:", rule: { match: {}, forward: { to: "http://10.0.0.256" } } }
+  - { rejects: "forward.to: expected", rule: { match: {}, forward: { to: "https://api.example.com:65536" } } }
+  - { rejects: "forward.to: expected", rule: { match: {}, forward: { to: "https://*.example.com" } } }
+  # A misspelt key or word.
+  - { rejects: 'unknown key "limit": did you mean "limits"?', rule: { match: {}, pass: true, limit: { times: 1 } } }
+  - { rejects: 'unknown key "respnd": did you mean "respond"?', rule: { match: {}, respnd: { status: 503 } } }
+  - { rejects: 'unknown key "blocks": did you mean "block"?', rule: { match: {}, pass: true, blocks: {} } }
+  - { rejects: 'unknown key "zzz" (a rule has', rule: { match: {}, pass: true, zzz: 1 } }
+  - { rejects: "unknown field `target`", doc: { version: 1, target: [api.example.com] } }
+  - { rejects: "unknown field `time`", rule: { match: {}, pass: true, limits: { time: 1 } } }
+  - { rejects: "unknown field `paths`", rule: { match: { paths: /x }, pass: true } }
+  - { rejects: "statuss", rule: { match: {}, respond: { status: 200, statuss: 503 } } }
+  - { rejects: "delay", rule: { match: {}, respond: { sequence: [{ status: 200, delay: 5 }] } } }
+  - { rejects: "min", doc: { version: 1, expect: [{ name: e, match: {}, count: { minimum: 1 } }] } }
+  - { rejects: "min", doc: { version: 1, expect: [{ name: e, match: {}, count: { min: 1, maxx: 2 } }] } }
+  - { rejects: "count needs min or max", doc: { version: 1, expect: [{ name: e, match: {}, count: {} }] } }
+  - { rejects: "regex", rule: { match: { headers: { a: { regex: x, flags: i } } }, pass: true } }
+  - { rejects: "present", rule: { match: { query: { a: { present: true, value: x } } }, pass: true } }
+  - { rejects: 'no such method "GETT": did you mean "GET"?', rule: { match: { method: GETT }, pass: true } }
+  - { rejects: 'no such method "FETCHING" (', rule: { match: { method: [GET, FETCHING] }, pass: true } }
+  - { rejects: "method: an empty list matches nothing", rule: { match: { method: [] }, pass: true } }
+  - { rejects: 'allow_writes[0]: no such method "PSOT"', doc: { version: 1, allow_writes: [{ method: PSOT, path: / }] } }
+  - { rejects: "fail.alert", rule: { match: {}, fail: { kind: tls_alert, alert: nope } } }
+  - { rejects: "fail.error_code", rule: { match: {}, fail: { kind: h2_rst_stream, error_code: nope } } }
+  - { rejects: "fail.dns_answer", rule: { match: {}, fail: { kind: dns_fail, dns_answer: nope } } }
+  # A value that makes the rule do nothing, or something else than it says.
+  - { rejects: "a pointer starts with /", rule: { match: { body: [{ pointer: a/b, exists: true }] }, pass: true } }
+  - { rejects: "a pointer starts with /", rule: { match: { body: [{ pointer: /a~2, exists: true }] }, pass: true } }
+  - { rejects: "a pointer starts with /", rule: { match: {}, forward: { rewrite: { set: [{ pointer: a, value: 1 }] } } } }
+  - { rejects: "needs equals or exists", rule: { match: { body: [{ pointer: /a }] }, pass: true } }
+  - { rejects: "path_regex is empty", rule: { match: { path_regex: "" }, pass: true } }
+  - { rejects: "* is only allowed", rule: { match: { path: "/a*/**" }, pass: true } }
+  - { rejects: "* is only allowed", rule: { match: { path: "/a**" }, pass: true } }
+  - { rejects: "path must start with /", rule: { match: { path: "" }, pass: true } }
+  - { rejects: "limits.times must be at least 1", rule: { match: {}, pass: true, limits: { times: 0 } } }
+  - { rejects: "limits.window_ms must be at least 1", rule: { match: {}, pass: true, limits: { window_ms: 0 } } }
+  - { rejects: "limits.probability", rule: { match: {}, pass: true, limits: { probability: 0 } } }
+  - { rejects: "within_ms must be at least 1", doc: { version: 1, expect: [{ name: e, match: {}, count: 1, within_ms: 0 }] } }
+  - { rejects: "redact[0] is empty", doc: { version: 1, redact: [""] } }
+  - { rejects: "rewrite does nothing", rule: { match: {}, forward: { rewrite: {} } } }
+  - { rejects: "rewrite does nothing", rule: { match: {}, forward: { rewrite: { only_status: [500] } } } }
+  - { rejects: "status 99 is not", rule: { match: {}, forward: { rewrite: { status: 99 } } } }
+  - { rejects: "status 600 is not", rule: { match: {}, forward: { rewrite: { status: 500, only_status: [600] } } } }
+  - { rejects: "status 600 is not", rule: { match: {}, respond: { sequence: [{ status: 600 }] } } }
+  - { rejects: "block.status is 400 to 599", rule: { match: {}, block: { status: 200 } } }
+  - { rejects: "respond needs a status or a sequence", rule: { match: {}, respond: { sequence: [] } } }
+  - { rejects: "body_file is empty", rule: { match: {}, respond: { status: 200, body_file: "" } } }
+  - { rejects: "body_file must stay inside", rule: { match: {}, respond: { status: 200, body_file: "a/.." } } }
+  - { rejects: "delay_ms is at most 600000", rule: { match: {}, respond: { status: 200, delay_ms: 600001 } } }
+  - { rejects: "forward.delay_ms is at most 600000", rule: { match: {}, forward: { delay_ms: 600001 } } }
+  - { rejects: "forward.response_delay_ms is at most 600000", rule: { match: {}, forward: { response_delay_ms: 600001 } } }
+  - { rejects: "fail.for_ms is 1 to 600000", rule: { match: {}, fail: { kind: hang, for_ms: 0 } } }
+  - { rejects: "fail.for_ms is 1 to 600000", rule: { match: {}, fail: { kind: hang, for_ms: 600001 } } }
+  - { rejects: "pass must be true", rule: { match: {}, pass: false } }

@@ -3566,6 +3566,52 @@ async fn an_edit_in_a_list_lands_on_that_item_or_not_at_all() {
 }
 
 #[tokio::test]
+async fn rows_that_differ_only_where_edited_or_hidden_are_told_apart() {
+    // [67] No id to see: the old value of what was edited tells the rows apart.
+    let h = harness("version: 1\n", false).await;
+    let e = Editing::new(&h, "{}").await;
+    for (kept, next, field) in [
+        (r#"[{"type":"order","amount":5},{"type":"order","amount":7}]"#, r#"[{"type":"order","amount":7},{"type":"order","amount":5}]"#, "amount"),
+        (r#"[{"card":"1","s":"active","kind":"debit"},{"card":"2","s":"active","kind":"debit"}]"#, r#"[{"card":"3","s":"expired","kind":"debit"},{"card":"1","s":"active","kind":"debit"}]"#, "s"),
+    ] {
+        answers(&h, kept);
+        e.ask("").await;
+        let id = e.flow().await["id"].as_u64().unwrap();
+        for (now, outcome) in [(kept, "rewritten"), (next, "rewrite-skipped")] {
+            answers(&h, now);
+            assert_eq!(e.edit(id, |b| b[0][field] = "edited".into()).await.0, 201);
+            assert_eq!(body_of(&e.ask("").await)[0][field] == "edited", outcome == "rewritten", "{now}");
+            assert_eq!(e.flow().await["outcome"], outcome, "{now}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_daemon_answers_while_it_compares_a_long_list() {
+    let h = harness("version: 1\n", false).await;
+    let rows: Vec<_> = (0..1000).map(|n| serde_json::json!({"n": n, "email": "a@example.test"})).collect();
+    let e = Editing::new(&h, &serde_json::json!(rows).to_string()).await;
+    let began = std::time::Instant::now();
+    let change = async {
+        let made = e.edit(1, |b| b.as_array_mut().unwrap().iter_mut().for_each(|r| r["n"] = (r["n"].as_u64().unwrap() + 5000).into())).await;
+        (made.0, began.elapsed())
+    };
+    tokio::pin!(change);
+    let (mut last, mut longest) = (began, Duration::ZERO);
+    let (status, took) = loop {
+        tokio::select! {
+            done = &mut change => break done,
+            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+        longest = longest.max(last.elapsed());
+        last = std::time::Instant::now();
+    };
+    longest = longest.max(last.elapsed());
+    assert_eq!(status, 201);
+    assert!(longest < took / 2, "nothing else ran for {longest:?} of {took:?}");
+}
+
+#[tokio::test]
 async fn numbers_a_javascript_editor_rounds_are_not_edits() {
     // [68]
     let h = harness("version: 1\n", false).await;

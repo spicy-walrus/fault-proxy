@@ -143,21 +143,21 @@ impl Edit {
                 if !in_list {
                     self.length(at, o.len());
                 }
+                let hidden: Vec<bool> = o.iter().map(masked).collect();
                 for (i, (was, now)) in o.iter().zip(n).enumerate().filter(|(_, (was, now))| !alike(was, now)) {
-                    if moved(o, n, i) {
-                        return Err(format!("rows with hidden values can't be reordered or copied ({}/{i}): each would show another one's", pointer(at)));
+                    if moved(o, n, &hidden, i) {
+                        return Err(format!("rows with hidden values can't be reordered or copied ({}/{i}): each would show another one's. If you only edited them, change one row at a time", pointer(at)));
                     }
                     within(at, &i.to_string(), |at| {
-                        // Nothing left alone in it: then it must still be what was edited.
-                        if !in_list && !self.unchanged(at, was, now) {
-                            self.unchanged(at, was, was);
+                        if !in_list {
+                            self.unchanged(at, was);
                         }
                         self.compare(at, was, now, true)
                     })?;
                 }
             }
             (Value::Array(_), Value::Array(n)) if !in_list && !n.is_empty() => {
-                self.unchanged(at, old, old);
+                self.unchanged(at, old);
                 self.set(at, new);
             }
             _ => self.set(at, new),
@@ -165,19 +165,17 @@ impl Edit {
         Ok(())
     }
 
-    /// Requires what the edit left alone in `old` (and the copy shows) to be the same in the answer. False: there is none.
-    fn unchanged(&mut self, at: &mut Vec<String>, old: &Value, new: &Value) -> bool {
-        match (old, new) {
-            _ if alike(old, new) && !masked(old) => {
-                self.equals(at, old);
-                true
+    /// Requires everything the copy shows of `old` to be the same in the answer, what was edited too: it may be all that
+    /// tells two rows apart.
+    fn unchanged(&mut self, at: &mut Vec<String>, old: &Value) {
+        match old {
+            _ if !masked(old) => self.equals(at, old),
+            Value::Object(o) => o.iter().for_each(|(k, v)| within(at, k, |at| self.unchanged(at, v))),
+            Value::Array(a) => {
+                self.length(at, a.len());
+                a.iter().enumerate().for_each(|(i, v)| within(at, &i.to_string(), |at| self.unchanged(at, v)));
             }
-            (Value::Object(o), Value::Object(n)) => o.iter().filter_map(|(k, v)| Some((k, v, n.get(k)?))).fold(false, |any, (k, v, n)| within(at, k, |at| self.unchanged(at, v, n)) || any),
-            (Value::Array(o), Value::Array(n)) if o.len() == n.len() => {
-                self.length(at, o.len());
-                o.iter().zip(n).enumerate().fold(false, |any, (i, (v, n))| within(at, &i.to_string(), |at| self.unchanged(at, v, n)) || any)
-            }
-            _ => false,
+            _ => {}
         }
     }
 
@@ -223,13 +221,18 @@ fn pointer(at: &[String]) -> String {
     at.iter().map(|s| format!("/{}", s.replace('~', "~0").replace('/', "~1"))).collect()
 }
 
-/// Whether row `i` now looks more like another row than like itself, where one of them holds hidden values: those stay in
-/// their place, so the rest of the row would be shown with another one's. The other row must have changed too, or nothing
-/// of this one be left; otherwise it is an edit that happens to repeat a value.
-fn moved(old: &[Value], new: &[Value], i: usize) -> bool {
-    let own = shared(&old[i], &new[i]);
+/// Whether row `i` now looks more like another row than like itself, where one of them holds hidden values (`hidden`, by
+/// row): those stay in their place, so the rest of the row would be shown with another one's. An edit may repeat a value
+/// of another row: that one must have changed too, or nothing of this one be left, or this one be its copy.
+fn moved(old: &[Value], new: &[Value], hidden: &[bool], i: usize) -> bool {
+    let (own, before, now) = (shared(&old[i], &new[i]), shared(&old[i], &old[i]), shared(&new[i], &new[i]));
     old.iter().enumerate().any(|(j, other)| {
-        j != i && (masked(&old[i]) || masked(other)) && (own == 0 || !alike(other, &new[j])) && shared(other, &new[i]) > own
+        if j == i || !(hidden[i] || hidden[j]) {
+            return false;
+        }
+        let same = shared(other, &new[i]);
+        let copied = || before >= own + 2 && same == now && same == shared(other, other);
+        same > own && (own == 0 || !alike(other, &new[j]) || copied())
     })
 }
 
@@ -343,12 +346,14 @@ mod tests {
         assert!(on_grown(&|v| drop(v["plain"].as_array_mut().unwrap().pop())) && on_grown(&|v| v["plain"][1]["a"] = json!(5)));
         assert_eq!(next_answer(&real, &grown, |v| v["plain"] = json!([])).unwrap()["plain"], json!([]), "an emptied list goes over any");
         // Hidden values stay in their row: the rest may not move without them, nor over them.
-        let rows = json!({"rows": [{"n": "Ann", "x": 1, "email": "a"}, {"n": "Bob", "x": 1, "email": "b"}, {"n": "Cy", "x": 2, "email": "c"}]});
+        let rows = json!({"rows": [{"id": 1, "n": "Ann", "x": 1, "email": "a"}, {"id": 2, "n": "Bob", "x": 1, "email": "b"}, {"id": 3, "n": "Cy", "x": 2, "email": "c"}]});
         for (edit, fine) in [
             ((|v| v.as_array_mut().unwrap().swap(0, 1)) as fn(&mut Value), false),
             (|v| { v.as_array_mut().unwrap().swap(0, 2); v[0]["x"] = json!(9); }, false),
             (|v| v[0] = v[2].clone(), false),
+            (|v| v[0] = v[1].clone(), false), // the same x: something of its own is left
             (|v| v[0]["x"] = json!(2), true),
+            (|v| { v[0]["n"] = json!("Cy"); v[0]["x"] = json!(2); }, true), // like the third row, but still its own id
             (|v| { v[0]["x"] = json!(5); v[1]["n"] = json!("Bo"); }, true),
         ] {
             let got = next_answer(&rows, &rows, |v| edit(&mut v["rows"]));
@@ -360,7 +365,7 @@ mod tests {
     }
 
     #[test]
-    fn an_items_checks_are_what_was_left_alone_in_it() {
+    fn an_items_checks_are_all_the_copy_shows_of_it() {
         let checks = |old: Value, new: Value| {
             let mut e = Edit::default();
             e.compare(&mut Vec::new(), &old, &new, false).unwrap();
@@ -371,10 +376,10 @@ mod tests {
             }).collect::<Vec<_>>()
         };
         assert_eq!(checks(json!({"a": 1}), json!({"a": 2})), Vec::<String>::new(), "no list, nothing to mistake");
-        assert_eq!(checks(json!([1, 2]), json!([1, 3])), ["/1 is there", "/2 is not", "/1 = 2"], "nothing else to know it by");
+        assert_eq!(checks(json!([1, 2]), json!([1, 3])), ["/1 is there", "/2 is not", "/1 = 2"]);
         assert_eq!(
             checks(json!([{"id": 7, "card": REDACTED, "none": null, "due": 1, "tags": ["a", REDACTED, "c"]}]), json!([{"id": 7, "card": REDACTED, "none": null, "due": 2, "tags": ["a", REDACTED, "x"]}])),
-            ["/0 is there", "/1 is not", "/0/id = 7", "/0/none is there", "/0/tags/2 is there", "/0/tags/3 is not", "/0/tags/0 = \"a\""]
+            ["/0 is there", "/1 is not", "/0/due = 1", "/0/id = 7", "/0/none is there", "/0/tags/2 is there", "/0/tags/3 is not", "/0/tags/0 = \"a\"", "/0/tags/2 = \"c\""]
         );
     }
 

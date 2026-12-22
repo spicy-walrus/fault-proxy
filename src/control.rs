@@ -749,9 +749,13 @@ async fn route(req: Request, c: &Control) -> Response {
                     format!("session {name} doesn't keep answers: turn it on (CLI: capture on), then make the app ask again")
                 });
             }
-            let rule = match crate::change::rule(&flow, kept.map(|k| k.redacted_again(&keys)).as_ref(), change.body, change.status, change.arm) {
-                Ok(r) => r,
-                Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e),
+            // Off the async threads: a long list takes a while to compare.
+            let (edited, status, arm) = (change.body, change.status, change.arm);
+            let made = tokio::task::spawn_blocking(move || crate::change::rule(&flow, kept.map(|k| k.redacted_again(&keys)).as_ref(), edited, status, arm)).await;
+            let rule = match made {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e),
+                Err(e) => return problem(StatusCode::INTERNAL_SERVER_ERROR, format!("comparing the edit failed: {e}")),
             };
             let instead = matches!(rule.action, rules::Action::Respond(_));
             let until_undone = change.arm && rule.limits.times.is_none();

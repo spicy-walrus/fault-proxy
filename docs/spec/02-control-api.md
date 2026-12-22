@@ -261,14 +261,16 @@ request with that method, host and path. `body` is an edited copy of what `.../b
   in the copy and left alone stay real. If that answer has another status than this one had, it passes unchanged. If an
   edited place is no longer there, it passes too, as `rewrite-skipped` with the `reason`. Either way the rule is used up. The
   request loses `If-None-Match` and `If-Modified-Since`: a 304 has nothing in it to change.
-- **In a list, a change lands on the item that was edited or on none.** The answer must have as many items, and what was left alone in
-  each edited item must be the same. If the API added an order on top meanwhile, the answer passes as `rewrite-skipped`.
+- **In a list, a change lands on the item that was edited or on none.** The answer must have as many items, and each edited item
+  must still show what the copy shows, the old value of the edited field too. If the API added an order on top meanwhile, the answer
+  passes as `rewrite-skipped`. Two items that look the same in every visible field can't be told apart.
 - **A write** is answered with the edited copy and not sent (`how: instead`). **The next one like it is sent**, if `allow_writes` allows it.
   Changed to a status of 400 or more, it stays so for every later request like it, until you undo it (`until_undone: true`): an app may
   try again by itself, and that would be a real write.
 - **A masked value is never served as if it were real.** Where the change would need to send one, it is a 422 that names the places to
   fill in: in a write, and in a list whose length changed or an item whose fields did. An emptied list is fine. Rows with
-  masked values can't be reordered either: each would be shown with another one's.
+  masked values can't be reordered or copied either: each would be shown with another one's. Edits that look like that are
+  refused too: change one row at a time.
 - Numbers count as edited only when their value changed: an editor in JavaScript may write 10.0 as 10, and rounds integers past 2^53.
 - Without a kept copy only `status` can be changed: the session keeps no answers (409: turn `capture` on and make the app ask again), or
   the answer was not JSON, over 256 KB, compressed anyway, or came from another server or a rule.

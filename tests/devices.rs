@@ -169,6 +169,68 @@ fn spare_connections_never_fill_a_log_nobody_reads() {
 }
 
 #[test]
+fn refusals_in_a_log_nobody_reads_never_stop_the_daemon_and_its_last_lines_can_still_be_read() {
+    let b = Bench::new("refusals", &[]);
+    let mut d = b.serve_with("0", Stdio::piped());
+    let made: Value = serde_json::from_str(&b.ok(&d, &["session", "new", "a", "--port", "0", "--rules", b.dir.join("rules.yaml").to_str().unwrap()])).unwrap();
+    let port = &made["port"];
+    // One line each, about 72 KB: more than a pipe holds.
+    std::thread::scope(|s| {
+        for _ in 0..10 {
+            s.spawn(|| (0..150).for_each(|_| refuse(port)));
+        }
+    });
+    assert!(b.curl(port), "the proxy answers");
+    assert_eq!(b.devices(&d.control)[0]["handshake_failed"]["host"], "api.example.test", "and the control API");
+    // Stop first, read after, as many programs do: every line is there.
+    assert!(Command::new("kill").args(["-TERM", &d.child.id().to_string()]).status().unwrap().success());
+    std::thread::sleep(std::time::Duration::from_millis(300)); // a daemon that didn't wait would be gone
+    let mut said = String::new();
+    d.child.stderr.take().unwrap().read_to_string(&mut said).unwrap();
+    assert_eq!(d.child.wait().unwrap().code(), Some(0));
+    assert_eq!(said.lines().filter(|l| l.starts_with("connection: ") && l.contains("UnknownCA")).count(), 1500, "{}", said.lines().last().unwrap());
+}
+
+#[test]
+fn a_daemon_starts_and_stops_when_its_output_is_stuck_or_closed() {
+    let b = Bench::new("stuck", &[]);
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port().to_string();
+    let serve = ["serve", "--port", "0", "--control-port", &port];
+    let ends = |child: &mut Child| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status.code();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        child.kill().unwrap();
+        panic!("it never ended");
+    };
+    // A pipe that is full before the daemon starts: whoever fills it waits, until the reader goes.
+    let (_unread, full) = std::io::pipe().unwrap();
+    let mut filler = full.try_clone().unwrap();
+    std::thread::spawn(move || while filler.write_all(&[b'x'; 4096]).is_ok() {});
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let mut taken = b.command(&serve).stdout(Stdio::null()).stderr(full.try_clone().unwrap()).spawn().unwrap();
+    assert_eq!(ends(&mut taken), Some(1), "the control port is taken");
+    drop(free);
+
+    let (gone, closed) = std::io::pipe().unwrap();
+    drop(gone);
+    for (what, stdout) in [("stuck", full), ("closed", closed)] {
+        let mut child = b.command(&serve).stdout(stdout).stderr(Stdio::null()).spawn().unwrap();
+        let answers = (0..200).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            child.try_wait().unwrap().is_none() && b.run(&format!("127.0.0.1:{port}"), &["device", "list"]).status.success()
+        });
+        let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
+        assert_eq!((answers, ends(&mut child)), (true, Some(0)), "{what}");
+    }
+}
+
+#[test]
 fn a_spare_connection_hides_no_refusal_and_is_no_problem_beside_a_request_that_was_read() {
     let b = Bench::new("spare", &[SERIAL, "emulator-5554"]);
     let d = b.serve();

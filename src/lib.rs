@@ -1,5 +1,7 @@
 //! fault-proxy: rules, engine, CA, flows and the explicit proxy; control API and MCP server to come.
 
+#![deny(clippy::print_stdout, clippy::print_stderr)] // the daemon runs this: a print waits for its reader, `log` doesn't
+
 pub mod body;
 pub mod ca;
 pub mod ca_page;
@@ -12,6 +14,7 @@ pub mod doctor;
 pub mod engine;
 pub mod flows;
 pub mod har;
+pub mod log;
 pub mod mcp;
 pub mod nocache;
 pub mod proxy;

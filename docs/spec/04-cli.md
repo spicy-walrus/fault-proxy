@@ -32,6 +32,12 @@ The global `--session S` (or `FAULT_PROXY_SESSION`) picks the session commands a
 Planned, not built: `summary --junit`, `flows --follow`, `record start|stop`, lint warnings for overlapping or
 unreachable rules, `doctor --device`.
 
+## What `serve` prints
+
+The addresses go to stdout, problems to stderr. A program that starts `serve` may leave either unread: a line never holds the
+daemon up. Up to 256 KB of text waits for each; past that the oldest lines go, and `(N line(s) dropped: ...)` stands where
+they were. When it stops, `serve` waits up to a second for each to be read.
+
 ## `doctor` checks
 
 Each check prints `ok`, `warn` or `fail`, what is wrong, why, and a one-line fix; exit 1 on any fail. It changes no device and no

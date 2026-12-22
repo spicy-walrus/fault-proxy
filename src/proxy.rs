@@ -163,7 +163,7 @@ pub async fn serve(listener: TcpListener, shared: Arc<Shared>) -> Result<()> {
         tokio::spawn(async move {
             let client = Client { source: peer.ip(), wireguard_peer: None, port };
             if let Err(e) = handle_connection(sock, client, shared).await {
-                eprintln!("connection: {e:#}");
+                crate::log::err(format!("connection: {e:#}"));
             }
         });
     }
@@ -345,7 +345,7 @@ where
                         let reset = e.downcast_ref::<DropConnection>().is_some_and(|d| d.reset);
                         abort.store(if reset { ABORT_RESET } else { ABORT_CLOSE }, Ordering::SeqCst);
                         if !e.is::<DropConnection>() {
-                            eprintln!("request failed, dropping connection: {e}");
+                            crate::log::err(format!("request failed, dropping connection: {e}"));
                         }
                         Ok(Response::new(Body::empty()))
                     }
@@ -448,7 +448,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             return Ok(ended_reply());
         }
         shared.record(session, flow(Some(502), "upstream-error", rule), started);
-        eprintln!("upstream {method} {host}{}: {e}", to.as_ref().map(|to| format!(" (sent to {to})")).unwrap_or_default()); // never the path: it can carry account ids
+        crate::log::err(format!("upstream {method} {host}{}: {e}", to.as_ref().map(|to| format!(" (sent to {to})")).unwrap_or_default())); // never the path: it can carry account ids
         Ok(json_response(StatusCode::BAD_GATEWAY, UPSTREAM_ERROR))
     };
     let reusable = (!upgrade && matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS")).then_some(session);

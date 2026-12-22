@@ -213,8 +213,8 @@ fn a_log_nobody_reads_never_stops_the_daemon_and_a_slow_reader_still_gets_its_en
 fn a_daemon_starts_and_stops_when_its_output_is_stuck_or_closed() {
     let b = Bench::new("stuck", &[]);
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = free.local_addr().unwrap().port().to_string();
-    let serve = ["serve", "--port", "0", "--control-port", &port];
+    let port = |l: &std::net::TcpListener| l.local_addr().unwrap().port().to_string();
+    let serve = |port: &str| b.command(&["serve", "--port", "0", "--control-port", port]);
     let ends = |child: &mut Child| {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while std::time::Instant::now() < deadline {
@@ -231,18 +231,24 @@ fn a_daemon_starts_and_stops_when_its_output_is_stuck_or_closed() {
     let mut filler = full.try_clone().unwrap();
     std::thread::spawn(move || while filler.write_all(&[b'x'; 4096]).is_ok() {});
     std::thread::sleep(std::time::Duration::from_millis(200));
-    let mut taken = b.command(&serve).stdout(Stdio::null()).stderr(full.try_clone().unwrap()).spawn().unwrap();
+    let mut taken = serve(&port(&free)).stdout(Stdio::null()).stderr(full.try_clone().unwrap()).spawn().unwrap();
     assert_eq!(ends(&mut taken), Some(1), "the control port is taken");
-    drop(free);
 
     let (gone, closed) = std::io::pipe().unwrap();
     drop(gone);
     for (what, stdout) in [("stuck", full), ("closed", closed)] {
-        let mut child = b.command(&serve).stdout(stdout).stderr(Stdio::null()).spawn().unwrap();
-        let answers = (0..200).any(|_| {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            child.try_wait().unwrap().is_none() && b.run(&format!("127.0.0.1:{port}"), &["device", "list"]).status.success()
-        });
+        // It can't say which port it got, so it is given a free one. Another program may take that first: then the next.
+        let (mut child, answers) = (1..=5)
+            .find_map(|attempt| {
+                let port = port(&std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+                let mut child = serve(&port).stdout(stdout.try_clone().unwrap()).stderr(Stdio::null()).spawn().unwrap();
+                let answers = (0..200).any(|_| {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    child.try_wait().unwrap().is_none() && b.run(&format!("127.0.0.1:{port}"), &["device", "list"]).status.success()
+                });
+                (answers || attempt == 5 || child.try_wait().unwrap().is_none()).then_some((child, answers))
+            })
+            .unwrap();
         let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
         assert_eq!((answers, ends(&mut child)), (true, Some(0)), "{what}");
     }

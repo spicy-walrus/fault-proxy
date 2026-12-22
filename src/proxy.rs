@@ -514,7 +514,7 @@ where
     served.map_err(|e| anyhow!("{e}"))
 }
 
-/// Marks an answer made here: no server ever saw it, or it stands in for one that didn't answer.
+/// Marks an answer made here on purpose. Not the 502 for a server that can't be reached: a page sees a network error then.
 #[derive(Debug)]
 struct Ours;
 impl Extension for Ours {}
@@ -536,7 +536,10 @@ fn readable_by(page: HeaderValue, headers: &mut HeaderMap) {
 }
 
 fn json_response(status: StatusCode, body: &str) -> Response {
-    let mut resp = our_response(body.to_string());
+    as_json(status, our_response(body.to_string()))
+}
+
+fn as_json(status: StatusCode, mut resp: Response) -> Response {
     *resp.status_mut() = status;
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
     resp
@@ -677,7 +680,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         }
         shared.record(session, flow(Some(502), "upstream-error", rule), started);
         crate::log::err(format!("upstream {method} {host}{}: {e}", to.as_ref().map(|to| format!(" (sent to {to})")).unwrap_or_default())); // never the path: it can carry account ids
-        Ok(json_response(StatusCode::BAD_GATEWAY, UPSTREAM_ERROR))
+        Ok(as_json(StatusCode::BAD_GATEWAY, Response::new(Body::from(UPSTREAM_ERROR))))
     };
     let reusable = (!upgrade && matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS")).then_some(session);
     let forward = async |reuse: Option<u64>| -> Result<Response, BoxError> {

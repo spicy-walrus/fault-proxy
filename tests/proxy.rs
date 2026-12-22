@@ -5047,7 +5047,7 @@ rules:
     assert_eq!(ask("POST", "/pay", &format!("{from}Content-Length: 0\r\n")).await, readable("403", "origin"), "the write block's");
     assert_eq!(ask("GET", "/no", from).await, readable("403", "origin"));
     assert_eq!(ask("GET", "/bad", from).await, readable("200", "origin"));
-    assert_eq!(ask("GET", "/gone", from).await, readable("502", "origin"), "a server that can't be reached");
+    assert_eq!(ask("GET", "/gone", from).await, is("502", "", "", ""), "a server that can't be reached is a network error to a page");
     let big = format!("PUT /big HTTP/1.1\r\nHost: localhost\r\n{from}Content-Length: 9000000\r\nConnection: close\r\n\r\n{}", "x".repeat(9_000_000));
     let big = https(&h, &h.proxy_ca, &big).await.unwrap().to_lowercase();
     assert!(big.starts_with("http/1.1 413") && big.contains("access-control-allow-origin: https://app.test:8443\r\n"), "{big}");

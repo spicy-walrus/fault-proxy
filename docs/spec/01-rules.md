@@ -74,9 +74,12 @@ respond:
 ```
 
 **In a web page.** A browser hides an answer from a page of another address unless the answer allows that page; the page then sees only a
-network error. So fault-proxy's own answers (`respond`, `block`, `malformed`, the write block, a 413 or a 502) allow the page that asked,
+network error. So fault-proxy's own answers (`respond`, `block`, `malformed`, the write block, a 413) allow the page that asked,
 cookies included, when the request has an `Origin`. A rule that sets `Access-Control-Allow-Origin` itself is left as it is, and real answers are
-never touched, also when a rule changed them.
+never touched, also when a rule changed them. Nor is the 502 for a server that can't be reached: that is a network error to a page, so it stays one.
+
+**The real API may be stricter.** Many gateways send their own 429, 502 and 503 without these headers, so in production the page may see only a network
+error where it reads our answer here. To test that, let the rule allow nobody: `headers: { access-control-allow-origin: "https://nobody.invalid" }`.
 
 Before a JSON write, and others that need it, a browser first asks the API with an `OPTIONS` request. That is no write: unless a rule matches it, the
 real API is asked, even when the write itself is then blocked. If the API says no, the page sees a network error, as it would without fault-proxy. **A rule without a `method`

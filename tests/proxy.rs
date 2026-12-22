@@ -677,10 +677,10 @@ async fn plain_http_that_is_not_connect_gets_400() {
 #[test]
 fn public_address_check() {
     use fault_proxy::proxy::is_public;
-    for private in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.1.1", "100.64.0.1", "::1", "fc00::1", "fe80::1", "::ffff:10.0.0.1"] {
+    for private in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.1.1", "100.64.0.1", "::1", "fc00::1", "fe80::1", "::ffff:10.0.0.1", "64:ff9b::a00:1", "2002:c0a8:101::1", "::10.0.0.1"] {
         assert!(!is_public(private.parse().unwrap()), "{private}");
     }
-    for public in ["1.1.1.1", "104.18.8.84", "2606:4700::1111"] {
+    for public in ["1.1.1.1", "104.18.8.84", "2606:4700::1111", "64:ff9b::101:101", "2002:101:101::1"] {
         assert!(is_public(public.parse().unwrap()), "{public}");
     }
 }
@@ -5092,4 +5092,44 @@ async fn an_answer_that_cannot_be_made_is_a_500_that_says_why() {
     assert_eq!((&flow["outcome"], &flow["status"], &flow["rule"]), (&"answer-failed".into(), &500.into(), &"mock".into()), "{flows}");
     assert!(flow["reason"].as_str().unwrap().contains("rule mock can't be made: read fixture gone.json"), "{flow}");
     assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn after_a_crash_that_breaks_the_sessions_nothing_is_passed_on_unread() {
+    let h = harness(TARGET, true).await;
+    let post = "POST /pay HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    assert!(https(&h, &h.proxy_ca, post).await.unwrap().starts_with("HTTP/1.1 403"));
+    let shared = h.shared.clone();
+    std::thread::spawn(move || {
+        let _held = shared.sessions.lock().unwrap();
+        panic!("on purpose");
+    })
+    .join()
+    .unwrap_err();
+    // Decrypted and then refused, or not let through at all: either way no answer, whichever certificate the app trusts.
+    for root in [&h.proxy_ca, &h.upstream_ca] {
+        https(&h, root, post).await.unwrap_err();
+    }
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+/// This machine's own public address, if it has one. Nothing is sent: the system only picks what it would send from.
+fn own_public_address() -> Option<std::net::IpAddr> {
+    [("0.0.0.0:0", "192.0.2.1:9"), ("[::]:0", "[2001:db8::1]:9")].into_iter().find_map(|(from, to)| {
+        let s = std::net::UdpSocket::bind(from).ok()?;
+        s.connect(to).ok()?;
+        s.local_addr().ok().map(|a| a.ip()).filter(|ip| fault_proxy::proxy::is_public(*ip))
+    })
+}
+
+#[tokio::test]
+async fn a_tunnel_does_not_reach_this_machine_by_its_public_address() {
+    let Some(ip) = own_public_address() else { return }; // most build machines have none: see `is_ours` in the unit tests
+    let service = TcpListener::bind((ip, 0)).await.unwrap();
+    let h = harness(TARGET, false).await;
+    let mut sock = TcpStream::connect(h.proxy).await.unwrap();
+    sock.write_all(format!("CONNECT {} HTTP/1.1\r\n\r\nhello", service.local_addr().unwrap()).as_bytes()).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(500), service.accept()).await.is_err(), "it was reached");
+    let flows = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap();
+    assert_eq!(flows["flows"][0]["outcome"], "refused");
 }

@@ -226,9 +226,12 @@ fn needs_more(head: &[u8]) -> bool {
 pub async fn read_head<R: AsyncRead + Unpin>(io: &mut R, mut head: Vec<u8>) -> std::io::Result<Vec<u8>> {
     let from = tokio::time::Instant::now();
     let mut buf = [0u8; 4096];
-    while needs_more(&head) && head.len() < HEAD_MAX {
+    while needs_more(&head) {
         // Never read past the limit: a byte read and not kept would be lost to the connection.
-        let room = (HEAD_MAX - head.len()).min(buf.len());
+        let room = HEAD_MAX.saturating_sub(head.len()).min(buf.len());
+        if room == 0 {
+            break;
+        }
         match tokio::time::timeout_at(from + if half(&head) { HALF_WAIT } else { HEAD_WAIT }, io.read(&mut buf[..room])).await {
             Ok(Ok(0)) | Err(_) => break,
             Ok(Ok(n)) => head.extend_from_slice(&buf[..n]),
@@ -268,6 +271,7 @@ pub(crate) mod tests {
             ("", PlainHttp::No),
             ("get key\r\n", PlainHttp::No),
             ("SSH-2.0-OpenSSH_10\r\n", PlainHttp::No),
+            ("SSH-2.0-Open", PlainHttp::No), // already: nothing to wait for
             ("NICK someone\r\n", PlainHttp::No),
             ("PRI * HTTP/2.0\r\n\r\n", PlainHttp::No),
             ("\u{16}\u{3}\u{1}", PlainHttp::No),
@@ -322,7 +326,7 @@ pub(crate) mod tests {
         far.write_all(&big).await.unwrap();
         drop(far);
         let head = read_head(&mut phone, Vec::new()).await.unwrap();
-        assert_eq!(head.len(), HEAD_MAX);
+        assert_eq!(head.len(), 16_389, "the longest TLS record: 16 KB and its 5 bytes of header");
         let mut rest = Vec::new();
         phone.read_to_end(&mut rest).await.unwrap();
         assert_eq!([head, rest].concat(), big, "every byte is either in the head or still on the stream");
@@ -378,6 +382,9 @@ pub(crate) mod tests {
         for line in ["POST http://target/pay HTTP/1.1\n", "{\"a\": 1}POST http://target/pay HTTP/1.0\r\n"] {
             assert_eq!(found(&[line.as_bytes()]), std::slice::from_ref(&last));
         }
+        // A long address is still one line.
+        let long = format!("GET http://target/{} HTTP/1.1\r\n", "a".repeat(60_000));
+        assert_eq!(found(&[long.as_bytes()]), std::slice::from_ref(&last));
         // A line that never ends costs no more than LINE_MAX, and the next one is read.
         let mut watch = HostWatch::default();
         for _ in 0..3 {

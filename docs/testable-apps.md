@@ -53,7 +53,7 @@ debug-only override (it does nothing in release builds):
 For a real phone that should send everything (even apps that ignore the Wi-Fi proxy) through fault-proxy:
 
 1. `fault-proxy wg peer add pixel --endpoint <this Mac's LAN IP>` prints a QR code and writes a `.conf`.
-   One peer per phone: two phones on one config can't be told apart.
+   One peer per phone: two phones on one config can't be told apart. A phone added while the daemon runs is served only after you restart the daemon.
 2. Import it into the phone's WireGuard app (scan the QR), and start `fault-proxy serve --wireguard`.
 3. `fault-proxy session new pixel --peer pixel --rules app.yaml`: the session follows the peer, not a port.
 4. Turn the tunnel on, open `http://10.66.0.1/ca.crt` to get the CA, and trust it (Android above, iOS below).

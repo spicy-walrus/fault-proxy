@@ -285,10 +285,18 @@ test("the fixture uses the lane's session when the runner set one, otherwise a p
   delete process.env.FAULT_PROXY_SESSION;
 
   await faultProxyFixtures.faultSession({}, async (s) => void (seen = s), { testId: "t/2" });
-  assert.equal(seen?.name, "test-t-2");
+  assert.match(seen!.name, /^test-t-2-[0-9a-f]{8}$/);
   assert.ok(seen?.port, "a per-test session gets its own port");
   const names = (await (await FaultProxy.connect()).health()).sessions;
-  assert.ok(!names.includes("test-t-2"), "ended after the test");
+  assert.ok(!names.includes(seen!.name), "ended after the test");
+
+  // The same test twice at once, as with `--repeat-each`, and once more after a run that was killed: a session each.
+  const long = { testId: "a-very-long-id-".repeat(9) };
+  const both = Promise.withResolvers<void>();
+  const got: string[] = [];
+  const one = () => faultProxyFixtures.faultSession({}, async (s) => { if (got.push(s.name) === 2) both.resolve(); await both.promise; }, long);
+  await Promise.all([one(), one()]);
+  assert.notEqual(got[0], got[1]);
 
   // A lane with its own port: the fixture hands it over with that port, and removes only the test's own rules.
   const fp = await FaultProxy.connect();

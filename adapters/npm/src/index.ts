@@ -410,7 +410,9 @@ export const faultProxyFixtures = {
       if (failed) throw failure;
       return;
     }
-    const session = await fp.createSession(`test-${testInfo.testId}`.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 60), { port: 0 });
+    // The end is by chance: the same test may run twice at once, or again while a killed run's session is still there.
+    const name = `test-${testInfo.testId}`.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 60);
+    const session = await fp.createSession(`${name}-${crypto.randomUUID().slice(0, 8)}`, { port: 0 });
     // The test's own failure comes first: a failed end (daemon gone, say) never replaces it. (A flag, not the
     // value: a test may reject with undefined.)
     let failed = false;

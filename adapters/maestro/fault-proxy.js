@@ -10,8 +10,8 @@
 //               COUNT, TIMEOUT_MS -> output.faultFlows
 //               (the fault was served by that rule, or the retry was forwarded: prefer it to `wait`)
 //   verify:     fails the step if any expectation is unmet, or there is none
-//   disarm:     the rule this flow armed (output.faultRuleId), or RULE_ID; nothing if it armed none (use it in
-//               onFlowComplete, so it runs even when the flow fails)
+//   disarm:     every rule this flow armed, or only RULE_ID. A rule that somebody has armed since under
+//               the same id stays (use it in onFlowComplete, so it runs even when the flow fails)
 //   disarm-all: removes every rule in the session (only in a session this flow owns)
 // Always: FAULT_PROXY_SECRET and SESSION. Pass the secret from the shell, never on the command line:
 //   export MAESTRO_FAULT_PROXY_SECRET="$(cat ~/.config/fault-proxy/control-secret)"
@@ -23,10 +23,11 @@ if (typeof SESSION === 'undefined' || !SESSION || SESSION === 'default') throw n
 var base = 'http://' + control + '/v1/sessions/' + encodeURIComponent(SESSION);
 var headers = { Authorization: 'Bearer ' + FAULT_PROXY_SECRET, 'Content-Type': 'application/json' };
 
-function call(method, path, body) {
+function call(method, path, body, gone) {
   // Maestro's client refuses a POST without a body; the daemon ignores it where none is needed.
   if (body === undefined && method === 'POST') body = '{}';
   var res = http.request(base + path, { method: method, headers: headers, body: body });
+  if (gone && res.status === 404) return {};
   if (!res.ok) throw new Error('fault-proxy ' + method + ' ' + path + ': ' + res.status + ' ' + res.body);
   return res.body ? json(res.body) : {};
 }
@@ -45,7 +46,10 @@ var timeout = typeof TIMEOUT_MS !== 'undefined' && TIMEOUT_MS !== '' ? Number(TI
 
 if (ACTION === 'arm') {
   output.faultRuleId = undefined; // set only on success: a refused arm (the id already armed) owns nothing
-  output.faultRuleId = call('POST', '/rules', RULE).id;
+  var made = call('POST', '/rules', RULE);
+  output.faultRuleId = made.id;
+  // As text, which every Maestro keeps from one script to the next: `id:number`, the number of this arming.
+  output.faultRules = (output.faultRules ? output.faultRules + ' ' : '') + made.id + ':' + made.arm;
 } else if (ACTION === 'mark') {
   output.faultMark = call('POST', '/mark').mark;
 } else if (ACTION === 'wait') {
@@ -66,10 +70,16 @@ if (ACTION === 'arm') {
   if (!result.expectations.length) throw new Error('fault-proxy: this session has no expectations, so nothing was checked');
   if (!result.passed) throw new Error('fault-proxy expectations failed: ' + JSON.stringify(result.expectations));
 } else if (ACTION === 'disarm') {
-  var owned = ruleId || (output.faultRuleId ? String(output.faultRuleId) : '');
   // As the daemon checks ids: "." or ".." in a URL would be read as the rules list, or the session itself.
-  if (owned && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(owned)) throw new Error('fault-proxy: ' + JSON.stringify(owned) + ' is not a rule id');
-  if (owned) call('DELETE', '/rules/' + encodeURIComponent(owned));
+  if (ruleId && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(ruleId)) throw new Error('fault-proxy: ' + JSON.stringify(ruleId) + ' is not a rule id');
+  var ours = false;
+  (output.faultRules ? String(output.faultRules).split(' ') : []).forEach(function (rule) {
+    var parts = rule.split(':');
+    if (ruleId && parts[0] !== ruleId) return;
+    ours = true;
+    call('DELETE', '/rules/' + parts[0] + '?arm=' + parts[1], undefined, true); // gone already is as good
+  });
+  if (ruleId && !ours) call('DELETE', '/rules/' + ruleId);
 } else if (ACTION === 'disarm-all') {
   call('DELETE', '/rules');
 } else {

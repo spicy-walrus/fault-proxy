@@ -260,7 +260,9 @@ hosts and ask first, run only scripts the user picked, and not offer active scan
   like ids are already `{id}` there, unless the tester put them back.
 - The app sends the control secret to whatever answers at the control address, every two seconds, as the CLI does when it is run. A program
   on this computer that takes the port while no daemon runs would get it.
-- No analytics. Fonts ship inside the app, so opening it fetches nothing.
+- No analytics, and the fonts ship inside the app. It talks only to the daemon, with one exception, decided but **not built**: a check for a newer
+  version, once a day, against this repository's releases on GitHub. It sends nothing about the user. GitHub sees the address it comes from, as any site does.
+  A switch turns it off.
 
 ## Outcomes
 
@@ -403,6 +405,10 @@ Space Grotesk for titles, Inter for reading, and JetBrains Mono for paths, ids a
 | Every solid outcome shape gets an edge in the mood's text colour, and the colours stay as they are | In nine of the twelve moods at least one outcome colour falls short of 3:1 on some surface (the lowest is blocked in Graphite, 1.8:1). Text passes 4.5:1 in all of them. One rule fixes every mood, and a colour keeps its meaning |
 | Five MPL-2.0 crates that Tauri needs are allowed, by name, in the app's own `deny.toml` only | The app doesn't change them, and the daemon keeps its permissive-only rule |
 | A Developer ID signs the app before its first download, not before | Local builds don't need it, and macOS blocks unsigned downloads |
+| **Updates (not built):** a button, never silent. The app checks once a day, on by default, with a switch and "Check now" | An old version misses fixes, and an app that changes by itself in the middle of a test can't be trusted |
+| An update waits while a fault is armed or a run is going on (not built) | Installing one restarts the app, and closing it undoes the fault |
+| Updates are signed with a key of their own (not built) | The app can then refuse a download that isn't ours, wherever it came from |
+| No updates from inside the app when Homebrew installed it (not built) | `brew upgrade` does that, and two updaters would get in each other's way |
 
 ## What the daemon must offer first
 
@@ -426,5 +432,5 @@ The app can't do these through the control API on `main` today. Each is daemon w
 6. **Quitting with a device attached.** The device would keep pointing at a stopped proxy. Undoing it first is the likely answer.
 7. **A daemon on another control port** isn't found. The CLI has `FAULT_PROXY_CONTROL`, which an app opened from the Dock doesn't see.
 8. **Read-only mode:** what exactly still works with an older daemon.
-9. **Updates.** Checking for one means contacting a server, an exception to talking only to the daemon. Whether it is on by default is not decided.
+9. **The key that signs updates:** where it lives, and how it is backed up. If it is lost, installed copies can't be updated any more. The rest is [decided](#decisions), and not built.
 10. **Following the system's light and dark setting,** and which two moods that would use.

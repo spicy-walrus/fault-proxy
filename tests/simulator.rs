@@ -970,7 +970,14 @@ fn the_route_is_listed_as_one_device_while_attached() {
     let listed = || serde_json::from_str::<serde_json::Value>(&mac.ok(&d, &["device", "list"])).unwrap()["devices"].as_array().unwrap().clone();
     assert!(listed().is_empty());
     mac.ok(&d, ATTACH);
+    assert!(listed()[0].get("names").is_none(), "none runs");
+    mac.ok(&d, DETACH);
+    std::fs::write(mac.bin().join("booted"), r#"{"devices": {"iOS 27": [{"name": "Phone one"}], "iOS 26": [{"name": "Pad"}]}}"#).unwrap();
+    mac.ok(&d, ATTACH);
     let now = listed();
+    let mut names: Vec<_> = now[0]["names"].as_array().unwrap().iter().filter_map(|n| n.as_str()).collect();
+    names.sort();
+    assert_eq!(names, ["Pad", "Phone one"], "all of them: they share the route");
     assert!(now.len() == 1 && now[0]["id"] == "simulator" && now[0]["kind"] == "simulator" && now[0]["session"] == "sim" && now[0]["port"].is_u64(), "{now:?}");
     mac.ok(&d, DETACH);
     assert!(listed().is_empty());

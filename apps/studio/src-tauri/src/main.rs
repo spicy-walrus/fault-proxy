@@ -20,7 +20,7 @@ use tokio::io::AsyncBufReadExt as _;
 #[derive(serde::Serialize, Debug, PartialEq)]
 #[serde(tag = "state", rename_all = "snake_case")]
 enum Daemon {
-    Connected { address: String, version: String, proxy: String, sessions: Vec<String> },
+    Connected { address: String, version: String, proxy: String, sessions: Vec<String>, devices: Vec<Value> },
     /// Nothing listens there.
     Missing { address: String },
     /// Something listens, but it refused our secret or (`secret: false`) gave no answer a daemon would.
@@ -122,7 +122,12 @@ async fn find(client: &Client, limit: Duration) -> Daemon {
         (401, ..) => Daemon::Refused { address, secret: true },
         (200, Some(version), Some(proxy), Some(sessions)) => {
             if list("features").is_some_and(|f| f.iter().any(|f| f == "flow_stream")) {
-                Daemon::Connected { address, version, proxy, sessions }
+                // Only what the page shows. Without an answer, or from an older daemon, it shows the sessions' names.
+                let devices = match tokio::time::timeout(limit, client.call("GET", "/v1/devices", None)).await {
+                    Ok(Ok((200, v))) => v["devices"].as_array().into_iter().flatten().map(|d| json!({"session": d["session"], "names": d.get("names").unwrap_or(&json!([]))})).collect(),
+                    _ => Vec::new(),
+                };
+                Daemon::Connected { address, version, proxy, sessions, devices }
             } else {
                 Daemon::Old { address, version }
             }
@@ -589,6 +594,18 @@ pub(crate) mod tests {
         let (daemon, request) = found(Some((200, health(&["har_share", "flow_stream"]))));
         assert!(matches!(&daemon, Daemon::Connected { version, proxy, sessions, .. } if version == "9.9.9" && proxy == "127.0.0.1:8899" && sessions == &["default", "phone"]), "{daemon:?}");
         assert!(request.starts_with("GET /v1/health ") && request.contains(SECRET), "{request}");
+    }
+
+    #[test]
+    fn of_the_devices_the_page_gets_the_names_and_sessions_only() {
+        let devices = json!({"devices": [{"id": "android:SERIAL", "session": "phone", "names": ["Jo’s phone"], "port": 1}, {"id": "port:2", "session": "default"}]});
+        let (daemon, requests) = answered(vec![(200, health(&["flow_stream"])), (200, devices)], async |c| find(&c, Duration::from_secs(5)).await);
+        let Daemon::Connected { devices, .. } = daemon else { panic!("{daemon:?}") };
+        assert_eq!(devices, [json!({"session": "phone", "names": ["Jo’s phone"]}), json!({"session": "default", "names": []})]);
+        assert!(requests[1].starts_with("GET /v1/devices "));
+        // An error there is no reason to lose the daemon.
+        let (daemon, _) = answered(vec![(200, health(&["flow_stream"])), (500, json!({"error": "x"}))], async |c| find(&c, Duration::from_secs(5)).await);
+        assert!(matches!(daemon, Daemon::Connected { devices, .. } if devices.is_empty()));
     }
 
     #[test]

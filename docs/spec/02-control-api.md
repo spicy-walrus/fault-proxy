@@ -53,6 +53,7 @@ here is a way in, not a piece of hardware.
 | Field | Meaning |
 |---|---|
 | `kind`, `port` | `wireguard`, `android`, `simulator`, `address` or `port`; the proxy port it uses (absent over WireGuard) |
+| `names` | What people call it: the peer's name, an emulator's AVD, an Android phone's own name or else its model (read at `device attach`), or every Simulator running now, looked up at attach and every 30 seconds. Absent when not known. Personal data: the MCP server leaves it out |
 | `session` | Where its next connection goes. Absent: nothing receives it, because its port is closed or the daemon doesn't serve the peer (no `--wireguard`, or its file can't be read) |
 | `shared` | Another device uses the same port. What was seen there could be either's, so neither shows it: give each a session with a port of its own |
 | `ca_placed` | `device attach --ca` put the CA in the emulator's user store |
@@ -67,7 +68,7 @@ For an attached device and the Simulator, only connections opened after it was a
 Nothing here says "this device trusts the CA": on Android each app decides that. What was seen is held in memory for the
 newest 256 ways in and forgotten when the daemon stops. With more than 256 in use at once, a device that is connected can show nothing until it
 opens a new connection. A field with nothing to show is absent. A journal or peer file that can't be
-read is a 500 with the reason, never an empty list. The list holds serials, peer names and addresses; flows, HAR files, saved runs and the daemon's log don't.
+read is a 500 with the reason, never an empty list. The list holds serials, names and addresses; flows, HAR files, saved runs and the daemon's log don't.
 
 ## Sessions
 

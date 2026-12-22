@@ -124,6 +124,23 @@ impl Bench {
         self.ok(d, &["device", "attach", serial, "--session", name]);
     }
 
+    /// All that `fault-proxy mcp` answers to `devices_list`, as text and as data.
+    fn agents_devices(&self, d: &Daemon) -> String {
+        let mut child = self.command(&["mcp"]).env("FAULT_PROXY_CONTROL", &d.control).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        for m in [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "devices_list", "arguments": {}}}),
+        ] {
+            writeln!(stdin, "{m}").unwrap();
+        }
+        let answer = std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok).find(|l| l.contains("\"id\":2")).unwrap();
+        drop(stdin);
+        child.wait().unwrap();
+        answer
+    }
+
     fn devices(&self, control: &str) -> Vec<Value> {
         let out = self.run(control, &["device", "list"]);
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -710,21 +727,45 @@ fn without_a_daemon_the_attached_devices_are_still_listed_and_a_broken_journal_i
 }
 
 #[test]
+fn an_attached_device_is_called_what_it_calls_itself_or_nothing() {
+    let b = Bench::new("names", &["named", "model", "silent", "emulator-5554"]);
+    let say = |what: &str, serial: &str, text: &str| {
+        std::fs::create_dir_all(b.dir.join("bin").join(what)).unwrap();
+        std::fs::write(b.dir.join("bin").join(what).join(serial), text).unwrap();
+    };
+    say("adb-names", "named", "Jo’s phone\n");
+    say("adb-models", "named", "SM-1\n");
+    say("adb-models", "model", "SM-2\n");
+    say("adb-names", "emulator-5554", "Pixel_9");
+    let d = b.serve();
+    for (session, serial) in [("a", "named"), ("b", "model"), ("c", "silent"), ("d", "emulator-5554")] {
+        b.attach(&d, session, serial);
+    }
+    let names = |session: &str| b.devices(&d.control).into_iter().find(|x| x["session"] == session).unwrap().get("names").cloned();
+    assert_eq!([names("a"), names("b"), names("c"), names("d")], [Some(json!(["Jo’s phone"])), Some(json!(["SM-2"])), None, Some(json!(["Pixel_9"]))]);
+}
+
+#[test]
 fn a_devices_name_stays_out_of_the_log_the_har_and_the_saved_run() {
     let b = Bench::new("private", &[SERIAL]);
+    std::fs::create_dir(b.dir.join("bin/adb-names")).unwrap();
+    std::fs::write(b.dir.join("bin/adb-names").join(SERIAL), "PRIVATENAME").unwrap();
     b.command(&["wg", "peer", "add", "privatepeer", "--endpoint", "192.0.2.1"]).output().unwrap();
     let d = b.serve();
     let rules = b.dir.join("rules.yaml");
     let made = b.ok(&d, &["session", "new", "a", "--port", "0", "--save-run", "--rules", rules.to_str().unwrap()]);
     b.ok(&d, &["device", "attach", SERIAL, "--session", "a"]);
     let listed = b.devices(&d.control);
-    assert!(listed.iter().any(|x| x["id"] == "wireguard:privatepeer" && x["session"].is_null()), "{listed:?}");
+    assert!(listed.iter().any(|x| x["id"] == "wireguard:privatepeer" && x["session"].is_null() && x["names"] == json!(["privatepeer"])), "{listed:?}");
+    assert!(listed.iter().any(|x| x["names"] == json!(["PRIVATENAME"])), "{listed:?}");
     let peer = &b.checks(&d, "wireguard_peer")[0];
     assert!(peer["status"] == "warn" && peer["device"] == "wireguard:privatepeer", "{peer}");
     let port = listed.iter().find(|x| x["kind"] == "android").unwrap()["port"].clone();
     refuse(&port);
     assert!(b.curl(&port, "x"));
-    let har = b.ok(&d, &["--session", "a", "har"]) + &b.ok(&d, &["--session", "a", "flows"]);
+    let agent = b.agents_devices(&d);
+    assert!(agent.contains(SERIAL) && !agent.contains("PRIVATENAME") && !agent.contains("\"names\""), "what an agent reads leaves this machine: {agent}");
+    let har = b.ok(&d, &["--session", "a", "har"]) + &b.ok(&d, &["--session", "a", "flows"]) + &b.ok(&d, &["--session", "a", "har", "--share"]);
     assert!(har.contains("api.example.test"), "{har}");
     let log = std::fs::read_to_string(b.dir.join("log")).unwrap();
     assert!(log.contains("UnknownCA"), "the refusal is logged: {log}");
@@ -735,7 +776,7 @@ fn a_devices_name_stays_out_of_the_log_the_har_and_the_saved_run() {
     let saved = std::fs::read_to_string(String::from_utf8(file).unwrap().trim()).unwrap();
     assert!(serde_json::from_str::<Value>(&saved).unwrap()["flows"].as_array().unwrap().len() == 1, "{saved}");
     for text in [&har, &log, &saved] {
-        assert!(!text.contains(SERIAL) && !text.contains("privatepeer"), "{text}");
+        assert!(!text.contains(SERIAL) && !text.contains("privatepeer") && !text.contains("PRIVATENAME"), "{text}");
     }
 }
 

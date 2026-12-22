@@ -3,11 +3,12 @@
   import type { HealthReply } from "../../../adapters/npm/src/contract.ts";
   import mark from "../../../docs/assets/mark.svg";
   import Closing from "./Closing.svelte";
+  import type { Place } from "./devices.ts";
   import Traffic from "./Traffic.svelte";
 
   // `Daemon` in src-tauri/src/main.rs.
   type Daemon = { address: string } & (
-    | ({ state: "connected" } & Pick<HealthReply, "version" | "proxy" | "sessions">)
+    | ({ state: "connected"; devices: Place[] } & Pick<HealthReply, "version" | "proxy" | "sessions">)
     | { state: "missing" }
     | { state: "refused"; secret: boolean }
     | ({ state: "old" } & Pick<HealthReply, "version">)
@@ -58,7 +59,7 @@
   {/if}
   <!-- Once there, always there: it holds the only Undo for what was armed. -->
   {#if known}
-    <Traffic sessions={known.sessions} proxy={known.proxy} refresh={check} {name} />
+    <Traffic sessions={known.sessions} devices={known.devices} proxy={known.proxy} refresh={check} {name} />
     <footer>zesty {known.version} · proxy {known.proxy}</footer>
   {/if}
 </main>

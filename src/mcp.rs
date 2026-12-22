@@ -489,9 +489,17 @@ impl FaultProxyMcp {
         self.cut(&format!("/v1/runs/{}", p.id), "flows", |flows| drop(flows.drain(..flows.len().saturating_sub(p.flows.unwrap_or(0)))), "flows_left_out").await
     }
 
-    #[tool(description = "The devices this daemon knows, and what their traffic has shown: whether requests from each were read, or its app refused the certificate. Changes nothing.", annotations(read_only_hint = true, open_world_hint = false))]
+    #[tool(description = "The devices this daemon knows, and what their traffic has shown: whether requests from each were read, or its app refused the certificate. Their own names stay out. Changes nothing.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn devices_list(&self) -> Result<CallToolResult, McpError> {
-        self.api("GET", "/v1/devices", None).await
+        let mut result = self.api("GET", "/v1/devices", None).await?;
+        // A phone is often named after its owner, and what an agent reads leaves this machine.
+        if let Some(v) = &mut result.structured_content
+            && let Some(devices) = v.get_mut("devices").and_then(Value::as_array_mut)
+        {
+            devices.iter_mut().filter_map(Value::as_object_mut).for_each(|d| drop(d.remove("names")));
+            return Ok(CallToolResult::structured(v.take()));
+        }
+        Ok(result)
     }
 
     #[tool(description = "Pre-flight checks on this machine (daemon, CA, the Mac's proxy and firewall, Android devices' proxy settings, WireGuard peer endpoints), each ok/warn/fail with a one-line fix. Run it first when a device gets no traffic or every request fails.", annotations(read_only_hint = true, open_world_hint = false))]

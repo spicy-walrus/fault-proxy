@@ -3,30 +3,32 @@
 
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
 use bytes::Bytes;
 use futures_util::stream;
-use rama::Layer;
-use rama::Service;
-use rama::error::BoxError;
-use rama::extensions::{Extensions, ExtensionsRef};
+use rama::{Layer, Service};
+use rama::error::{BoxError, extra::OpaqueError};
+use rama::extensions::{Egress, Extension, Extensions, ExtensionsRef};
 use rama::graceful::WeakScope;
 use rama::http::body::util::BodyExt as _;
-use rama::http::client::EasyHttpWebClient;
-use rama::http::layer::map_response_body::MapResponseBodyLayer;
+use rama::http::client::{EasyHttpWebClient, HttpConnectorLayer, HttpPooledConnectorConfig};
 use rama::http::layer::remove_header::{RemoveRequestHeaderLayer, RemoveResponseHeaderLayer};
 use rama::http::server::HttpServer;
 use rama::http::{Body, HeaderName, HeaderValue, Request, Response, StatusCode, Version, header};
+use rama::layer::MapInputLayer;
 use rama::service::service_fn;
-use rama::net::client::ProxyRoute;
-use rama::tls::client::{ServerVerifyMode, TlsClientConfig};
+use rama::net::client::pool::{PoolPartition, ReuseKey};
+use rama::net::client::{ConnectRequest, ProxyRoute};
+use rama::net::stream::layer::{BytesRWTrackerHandle, OutgoingBytesTrackerLayer};
+use rama::tls::client::{ServerVerifyMode, TlsClientConfig, TlsPoolId};
 use rama::tls::rustls::dep::rustls::pki_types::CertificateDer;
 use rama::tls::rustls::server::{RustlsServerConfigExt, TlsAcceptorLayer};
 use rama::tls::server::TlsServerConfig;
@@ -80,6 +82,8 @@ impl Default for ProxyConfig {
     }
 }
 
+type Upstream = rama::service::BoxService<Request, Response, OpaqueError>;
+
 /// Everything the proxy and the control API share.
 pub struct Shared {
     pub sessions: Mutex<Sessions>,
@@ -88,11 +92,12 @@ pub struct Shared {
     pub scope: WeakScope,
     /// Each open proxy connection holds a clone from its first byte to its last, even after its session has ended.
     open: Arc<()>,
+    upstream: Mutex<Option<Upstream>>,
 }
 
 impl Shared {
     pub fn new(sessions: Sessions, ca: Arc<Ca>, config: ProxyConfig, scope: WeakScope) -> Self {
-        Self { sessions: Mutex::new(sessions), ca, config, scope, open: Arc::default() }
+        Self { sessions: Mutex::new(sessions), ca, config, scope, open: Arc::default(), upstream: Mutex::default() }
     }
 
     /// Record a flow in the session instance it arrived under (None if that instance has gone).
@@ -296,6 +301,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     let headers: Vec<(String, String)> = (req.headers().iter().map(|(k, v)| (k.as_str().to_ascii_lowercase(), v.to_str().unwrap_or_default().to_string())))
         .chain(req.uri().host().map(|h| ("host".into(), h.to_string())))
         .collect();
+    let upgrade = rama::http::utils::request_signals_upgrade(&req);
     let (mut parts, body) = req.into_parts();
     let header = parts.headers.remove(HEADER).and_then(|v| v.to_str().ok().map(str::to_string)); // ours: never forwarded
     let session = shared.pick(&client, header.as_deref());
@@ -343,11 +349,31 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         eprintln!("upstream {method} {host}: {e}"); // never the path: it can carry account ids
         Ok(json_response(StatusCode::BAD_GATEWAY, UPSTREAM_ERROR))
     };
-    let upstream_req = || -> Result<Request, BoxError> {
-        let mut r = Request::from_parts(parts.clone(), Body::from(bytes.clone()));
+    let reusable = (!upgrade && matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS")).then_some(session);
+    let forward = async |reuse: Option<u64>| -> Result<Response, BoxError> {
+        let client = upstream_client(&shared)?;
         let authority = if port == 443 { host.clone() } else { format!("{host}:{port}") };
-        *r.uri_mut() = format!("https://{authority}{target}").parse().map_err(|e| anyhow!("upstream uri: {e}"))?;
-        Ok(r)
+        let mut head = parts.clone();
+        head.uri = format!("https://{authority}{target}").parse().map_err(|e| anyhow!("upstream uri: {e}"))?;
+        // Downstream ConnectionClose is hop-local. Upgrades need the protocol metadata.
+        if !upgrade { head.extensions = Extensions::default(); }
+        if let Some(proxy) = &shared.config.upstream_proxy {
+            head.extensions.insert(ProxyRoute::Proxy(format!("http://{proxy}").parse()?));
+        }
+        let request = |pool| {
+            let mut next = head.clone();
+            next.extensions = head.extensions.fork();
+            set_reuse(&next.extensions, next.version, pool);
+            Request::from_parts(next, Body::from(bytes.clone()))
+        };
+        let req = request(reuse);
+        let probe = reuse.filter(|_| bytes.is_empty()).map(|_| req.extensions().insert_arc(Arc::<Attempt>::default()));
+        let result = client.serve(req).await;
+        if probe.is_some_and(|p| p.retry(&result)) {
+            client.serve(request(None)).await
+        } else {
+            result
+        }.map_err(|e| anyhow!("{e}").into())
     };
 
     let result: Result<Response, BoxError> = async {
@@ -367,7 +393,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         }
         Decision::Forward | Decision::Rule { action: Action::Pass(_), .. } => {
             let rule = if let Decision::Rule { rule_id, .. } = &decision { Some(rule_id.clone()) } else { None };
-            let resp = forward(upstream_req()?, &shared).await;
+            let resp = forward(reusable).await;
             match resp {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
@@ -427,7 +453,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 if write && shared.ended_since(session) {
                     return Ok(ended_reply());
                 }
-                let resp = match forward(upstream_req()?, &shared).await {
+                let resp = match forward(None).await {
                     Ok(r) => r,
                     Err(e) => return upstream_error(e, Some(&rule_id)),
                 };
@@ -460,7 +486,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 if write && shared.ended_since(session) {
                     return Ok(ended_reply());
                 }
-                let resp = match forward(upstream_req()?, &shared).await {
+                let resp = match forward(reusable.filter(|_| fw == Forward::default())).await {
                     Ok(r) => r,
                     Err(e) => return upstream_error(e, Some(&rule_id)),
                 };
@@ -473,7 +499,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 let outcome = format!("failed:{}", fail_name(f.kind));
                 // truncate and slow_body spoil a real response: fetch it first.
                 let real = if matches!(f.kind, FailKind::Truncate | FailKind::SlowBody) {
-                    match forward(upstream_req()?, &shared).await {
+                    match forward(None).await {
                         Ok(r) => Some(r),
                         Err(e) => return upstream_error(e, Some(&rule_id)),
                     }
@@ -534,28 +560,90 @@ pub fn respond(answer: &Answer, rules_dir: &Path) -> Result<Response, BoxError> 
     Ok(resp)
 }
 
-async fn forward(req: Request, shared: &Shared) -> Result<Response, BoxError> {
+// The dial layer runs only on a pool miss. Snapshot plaintext reads just before dispatch.
+#[derive(Debug, Default)]
+struct Attempt(OnceLock<Option<(BytesRWTrackerHandle, usize)>>);
+impl Extension for Attempt {}
+
+impl Attempt {
+    fn retry(&self, result: &Result<Response, OpaqueError>) -> bool {
+        let Some(Some((io, before))) = self.0.get() else { return false };
+        match result {
+            Err(e) => io.read() == *before || never_processed(e),
+            // RFC 9110 §15.5.9 permits repeating an outstanding request after 408.
+            Ok(resp) => resp.status() == StatusCode::REQUEST_TIMEOUT
+                && header::hop_by_hop::connection_header_names(resp.headers()).any(|name| name == "close"),
+        }
+    }
+}
+
+// Rama's unprocessed signals include a GOAWAY excluding our stream, even though the frame counted as bytes.
+fn never_processed(err: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(err), |e| e.source()).any(|e| {
+        e.downcast_ref::<rama::http::core::Error>().is_some_and(|e| e.is_canceled() || e.is_closed() || e.is_refused())
+    })
+}
+
+fn set_reuse(ext: &Extensions, version: Version, reuse: Option<u64>) {
+    if let Some(instance) = reuse {
+        ext.insert(PoolPartition::new(ReuseKey::new((instance, version))));
+    } else {
+        ext.insert(TlsPoolId::non_reusable());
+    }
+}
+
+fn upstream_client(shared: &Arc<Shared>) -> Result<Upstream, BoxError> {
+    let mut slot = shared.upstream.lock().map_err(|_| anyhow!("upstream lock poisoned"))?;
+    if let Some(client) = slot.as_ref() {
+        return Ok(client.clone());
+    }
     // The upstream's CA is trusted only while an upstream proxy is in front of every forwarded connection.
-    let upstream_ca = shared.config.upstream_ca.as_ref().filter(|_| shared.config.upstream_proxy.is_some());
-    let verify = match (upstream_ca, shared.config.verify_upstream) {
+    let verify = match (shared.config.upstream_proxy.as_ref().and(shared.config.upstream_ca.as_ref()), shared.config.verify_upstream) {
         (_, false) => TlsClientConfig::default_http().with_server_verify(ServerVerifyMode::Disable),
         (Some(ca), true) => TlsClientConfig::default_http().try_with_extra_server_trust_anchors([CertificateDer::from(ca.clone())])?,
         (None, true) => TlsClientConfig::default_http(),
     };
-    if let Some(proxy) = &shared.config.upstream_proxy {
-        req.extensions().insert(ProxyRoute::Proxy(format!("http://{proxy}").parse()?));
-    }
-    let client = MapResponseBodyLayer::new_boxed_streaming_body().into_layer(
-        EasyHttpWebClient::connector_builder(shared.scope.clone())
-            .with_default_tcp_connector()
-            .with_default_dns_connector()
-            .with_default_proxy_support::<Body>()
-            .with_tls_support_using_rustls_and_default_http_version(verify, Version::HTTP_11)
-            .with_default_http_connector()
-            .without_connection_pool()
-            .build_client(),
-    );
-    client.serve(req).await.map_err(|e| anyhow!("{e}").into())
+    let client = EasyHttpWebClient::connector_builder(shared.scope.clone())
+        .with_default_tcp_connector()
+        .with_default_dns_connector()
+        .with_default_proxy_support::<Body>()
+        .with_tls_support_using_rustls_and_default_http_version(verify, Version::HTTP_11)
+        .with_custom_http_connector((
+            MapInputLayer::new(|input: ConnectRequest| {
+                if let Some(p) = input.extensions().get_ref::<Attempt>() { p.0.get_or_init(|| None); }
+                input
+            }),
+            HttpConnectorLayer::<Body>::new(shared.scope.clone()),
+            OutgoingBytesTrackerLayer::new(),
+        ))
+        .with_connection_pool(HttpPooledConnectorConfig {
+            max_streams_per_connection: NonZeroUsize::new(1), // isolate stalled downloads and connection loss
+            max_idle_total: NonZeroUsize::new(32),
+            idle_timeout: Some(Duration::from_secs(5)),
+            http1_body_drain: None,
+            ..Default::default()
+        })
+        .build_client()
+        .with_jit_layer(MapInputLayer::new(|req: Request| {
+            if let Some(p) = req.extensions().get_ref::<Attempt>()
+                && let Some(conn) = req.extensions().get_ref::<Egress<Extensions>>()
+                && let Some(io) = conn.0.get_ref::<BytesRWTrackerHandle>()
+            {
+                p.0.get_or_init(|| Some((io.clone(), io.read())));
+            }
+            req
+        }))
+        .boxed();
+    *slot = Some(client.clone());
+    // Rama reaps on checkout. Retire even a completely quiet pool without interrupting active bodies.
+    let weak = Arc::downgrade(shared);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        if let Some(shared) = weak.upgrade() {
+            shared.upstream.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+    });
+    Ok(client)
 }
 
 /// A `forward` rule's rewrite, applied to the real response.
@@ -776,4 +864,20 @@ impl<S: AsyncWrite + Linger + Unpin> AsyncWrite for PrefixedIo<S> {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn reuse_requires_the_same_origin_and_protocol() {
+    use rama::http::client::HttpConnIdentifier;
+    use rama::net::client::pool::ReqToConnID;
+    let key = |authority: &str, version| {
+        let input = ConnectRequest::new(authority.parse().unwrap());
+        set_reuse(input.extensions(), version, Some(1));
+        HttpConnIdentifier::new().id(&input).unwrap()
+    };
+    let warm = key("a.example:443", Version::HTTP_11);
+    assert_ne!(warm, key("a.example:443", Version::HTTP_2));
+    assert_ne!(warm, key("b.example:443", Version::HTTP_11));
+    assert_ne!(warm, key("a.example:8443", Version::HTTP_11));
 }

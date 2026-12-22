@@ -118,6 +118,36 @@ saved to. Skipped files stay on disk outside these limits. Nothing can be pinned
 | GET | `/v1/sessions/{id}/har` | HAR 1.2 export: method, URL (path only, never the query), status, timing (a throttled flow's time runs to the end of its paced body), `_outcome` and `_rule` per request (connection-only flows left out); response content only for captured bodies (already redacted); no header values or request bodies. `?share=1`: id-like path segments (all digits, a UUID, or 16+ letters-and-digits with a digit) become `{id}` and no bodies are included |
 | GET | `/v1/sessions/{id}/summary` | Counts per rule and outcome, expectation results |
 
+### Forwarding and timings
+
+Ordinary GET, HEAD and OPTIONS requests, including pass-through matches and `forward: {}`, can reuse an
+upstream HTTP/1.1 or HTTP/2 connection within the same session instance, origin, route and HTTP version.
+The daemon owns the proxy and TLS trust settings. A decrypted target can be on loopback or a private
+network. A chained HTTP proxy receives its hostname in CONNECT. Tunnels to other hosts still use a
+checked address and refuse private destinations by default.
+
+A bodyless GET, HEAD or OPTIONS on a reused connection gets at most one retry, on a fresh
+connection. The proxy retries if the send fails without any incoming bytes, if Rama reports
+that the request was never processed (including an HTTP/2 refusal or a GOAWAY excluding the
+stream), or if the server returns 408 with `Connection: close`. A GET may reach the server twice
+when the first reply is lost. The flow log records it once.
+
+A fresh connection failure or a partial HTTP/1.1 response header gives a 502. A body interrupted
+after headers stays incomplete. Writes, upgrades, throttles, failures and modified forwards use
+dedicated connections when they reach the upstream and are never retried.
+
+Each upstream connection serves one request at a time, including on HTTP/2, so a stalled
+download cannot hold up another stream on that connection. Overlapping requests can open
+more connections. The pool keeps at most 32 idle connections and checks for five seconds
+of inactivity on checkout. A longer pause can cost another TLS handshake. This narrows the
+window for reusing a silently lost connection. It does not set a request deadline.
+The pool retires every 30 seconds from first use. Active response bodies can finish.
+The health endpoint counts incoming proxy connections only.
+
+Flow and HAR timings include any retry in the same request. An ordinary forward is timed
+through receipt of the response headers. Reuse saves TCP and TLS setup, so a warm request can appear
+faster even when the backend takes just as long. Paced downloads still run through body completion.
+
 ### Following flows
 
 `GET /v1/sessions/{id}/flows/stream` stays open and sends every change in the session: first what is still kept, then

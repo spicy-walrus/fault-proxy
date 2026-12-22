@@ -828,7 +828,14 @@ async fn a_write_to_a_host_another_session_targets_is_blocked_until_its_own_sess
         }
     }
     assert!(https(&h, &h.proxy_ca, &send("PUT", "payer")).await.unwrap().starts_with("HTTP/1.1 403"), "only what payer allows");
-    for (session, says) in [("lane", "answer it with a rule"), ("default", "another one does")] {
+    let before = hits();
+    for name in ["other.example", "other.example:443", "localhost\r\nHost: other.example"] {
+        let out = https(&h, &h.proxy_ca, &send("POST", "payer").replace("Host: localhost", &format!("Host: {name}"))).await.unwrap_or_default();
+        assert!(!out.starts_with("HTTP/1.1 200"), "{name}: {out}");
+    }
+    assert_eq!(hits(), before, "a write allowed for one host doesn't carry another's name");
+    assert!(https(&h, &h.proxy_ca, &send("POST", "payer").replace("Host: localhost", &format!("Host: LOCALHOST:{}", h.upstream_port))).await.unwrap().starts_with("HTTP/1.1 200"), "its own name, with a port");
+    for (session, says) in [("lane", "answer it with a rule"), ("default", "another one did")] {
         let out = https(&h, &h.proxy_ca, &send("PUT", session)).await.unwrap();
         assert!(out.contains(&format!("session \\\"{session}\\\" doesn't allow this write")) && out.contains(says), "{out}");
     }

@@ -193,7 +193,7 @@ pub fn is_write(method: &str) -> bool {
 }
 
 /// Whether an action sends the request to the real backend (and so must pass the write block).
-fn contacts_backend(action: &Action) -> bool {
+pub(crate) fn contacts_backend(action: &Action) -> bool {
     match action {
         Action::Respond(_) | Action::Block(_) => false,
         Action::Fail(f) => matches!(f.kind, crate::rules::FailKind::Truncate | crate::rules::FailKind::SlowBody),
@@ -342,9 +342,9 @@ impl Engine {
         !self.write_block
             || !is_write(req.method)
             // A path that climbs (`/pay/../admin`) could match an entry here and be another path to the server.
-            || !climbs(req.path) && self.allow_writes.iter().any(|(a, pattern)| {
+            || self.allow_writes.iter().any(|(a, pattern)| {
                 a.host.as_deref().is_none_or(|h| host_matches(h, req.host)) && a.method.contains(req.method) && pattern.matches(req.path)
-            })
+            }) && !climbs(req.path)
     }
 
     /// Is this host one we decrypt? With no targets listed, any host a rule names counts.

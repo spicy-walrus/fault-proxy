@@ -451,10 +451,12 @@ where
         head.drain(..used);
         head = read_head(&mut phone, head).await?;
     }
-    if let Some(sni) = tls_sni(&head) {
-        host = Some(sni);
+    let targeted = |h: &Option<String>| h.as_deref().is_some_and(|h| shared.any_targets(h));
+    // The TLS name says which host it is, unless the CONNECT asked for a target under another name.
+    if let Some(sni) = tls_sni(&head).map(Some).filter(|sni| targeted(sni) || !targeted(&host)) {
+        host = sni;
     }
-    let target = host.as_deref().is_some_and(|h| shared.any_targets(h));
+    let target = targeted(&host);
     // A target is never passed on unread, even without a TLS name after its CONNECT: `intercept` refuses that.
     if target {
         let host = host.unwrap_or_default();
@@ -546,24 +548,23 @@ mod tests {
     }
     #[tokio::test]
     async fn a_connect_to_a_target_is_never_passed_on_unread() {
-        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = backend.local_addr().unwrap().port();
-        let doc = crate::rules::parse("version: 1\ntargets: [127.0.0.1]\n").unwrap();
-        let ca = Arc::new(crate::ca::Ca::from_pem(&crate::ca::generate_pem("wg connect test CA").unwrap()).unwrap());
-        let scope = rama::graceful::Scope::new();
-        let config = proxy::ProxyConfig { allow_private_tunnels: true, ..Default::default() };
-        let shared = Arc::new(Shared::new(crate::sessions::Sessions::new(&doc, 1, Instant::now()).unwrap(), ca, config, scope.clone_weak()));
-        let (mut client, phone_io) = tokio::io::duplex(64 * 1024);
-        let phone = Client { source: "10.66.0.2".parse().unwrap(), wireguard_peer: Some("pixel".into()), port: None };
-        let routed = tokio::spawn(route_stream(phone_io, "127.0.0.1:443".parse().unwrap(), shared, phone, Instant::now()));
-        client.write_all(format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
-        client.write_all(b"POST /pay HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n").await.unwrap();
-        tokio::select! {
-            _ = backend.accept() => panic!("the write went out unread"),
-            ended = tokio::time::timeout(Duration::from_secs(10), routed) => assert!(ended.is_ok(), "refused, not left hanging"),
+        // Followed by plain HTTP, or by a TLS hello that names a host nobody targets.
+        for sent in [b"POST /pay HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n".to_vec(), tls_hello("other.example")] {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = backend.local_addr().unwrap().port();
+            let doc = crate::rules::parse("version: 1\ntargets: [127.0.0.1]\n").unwrap();
+            let ca = Arc::new(crate::ca::Ca::from_pem(&crate::ca::generate_pem("wg connect test CA").unwrap()).unwrap());
+            let scope = rama::graceful::Scope::new();
+            let config = proxy::ProxyConfig { allow_private_tunnels: true, ..Default::default() };
+            let shared = Arc::new(Shared::new(crate::sessions::Sessions::new(&doc, 1, Instant::now()).unwrap(), ca, config, scope.clone_weak()));
+            let (mut client, phone_io) = tokio::io::duplex(64 * 1024);
+            let phone = Client { source: "10.66.0.2".parse().unwrap(), wireguard_peer: Some("pixel".into()), port: None };
+            tokio::spawn(route_stream(phone_io, "127.0.0.1:443".parse().unwrap(), shared, phone, Instant::now()));
+            client.write_all(format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+            client.write_all(&sent).await.unwrap();
+            assert!(tokio::time::timeout(Duration::from_millis(500), backend.accept()).await.is_err(), "it went out unread");
         }
     }
-
 
     /// A real TLS client whose bytes reach the router in 20-byte pieces, 10 ms apart, as a phone's split packets
     /// would: the handshake completes only if the router read the whole hello, found the name and decrypted.

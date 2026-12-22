@@ -168,7 +168,7 @@ fn a_rule_that_would_send_a_write_upstream_obeys_the_write_block_and_local_answe
 
 #[test]
 fn a_trailing_dot_names_the_same_host() {
-    for (pattern, host, same) in [("a.example.com", "A.example.com.", true), ("*.example.com", "a.example.com.", true), ("*.example.com", "example.com.", false), ("a.example.com", "a.example.com..", false)] {
+    for (pattern, host, same) in [("a.example.com", "A.example.com.", true), ("*.example.com", "a.example.com.", true), ("*.example.com", "example.com.", false), ("a.example.com", "a.example.com..", false), ("a.example.com.", "a.example.com", true), ("*.example.com.", "a.example.com.", true)] {
         assert_eq!(rules::host_matches(pattern, host), same, "{pattern} {host}");
     }
 }
@@ -184,7 +184,7 @@ fn an_allowed_path_never_covers_one_that_climbs_out_of_it() {
     for sent in ["/pay/1", "/pay/a..b", "/pay/.well-known", "/pay/...", "/pay/1%2f2", "/pay/100%25", "/x/7"] {
         assert!(post(sent), "{sent}");
     }
-    for held in ["/pay/../admin", "/pay/./1", "/pay/%2e%2E/admin", "/pay/.%2e/a", "/pay/..%2fadmin", "/pay/..%5Cadmin", "/pay/..\\admin", "/pay/..;x/a", "/pay/..%3Bx/a", "/pay/%252e%252e/a", "/x/..", "/x/..%2f..%2fadmin"] {
+    for held in ["/pay/../admin", "/pay/./1", "/pay/%2e%2E/admin", "/pay/.%2e/a", "/pay/..%2fadmin", "/pay/..%5Cadmin", "/pay/..\\admin", "/pay/..;x/a", "/pay/..%3Bx/a", "/pay/%252e%252e/a", "/pay/%25%32%65%25%32%65/admin", "/pay/%2525252525252e%2525252525252e/a", "/x/..", "/x/..%2f..%2fadmin"] {
         assert!(!post(held), "{held}");
     }
 }

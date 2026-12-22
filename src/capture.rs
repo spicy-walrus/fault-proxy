@@ -6,9 +6,10 @@ use std::collections::VecDeque;
 use serde::Serialize;
 use serde_json::Value;
 
-/// Keys whose values are replaced, matched case-insensitively as substrings of the key.
+/// Personal data masked in every session, beside the credentials `secret_field` recognises. Matched case-insensitively
+/// anywhere in the name, like the keys a session adds.
 pub const DEFAULT_REDACT: &[&str] =
-    &["password", "token", "secret", "authorization", "cookie", "session", "email", "phone", "address", "birth", "dob", "account_number", "accountnumber", "card", "iban", "sort_code"];
+    &["email", "phone", "address", "birth", "dob", "account_number", "accountnumber", "card", "iban", "sort_code"];
 pub const MAX_BODY_BYTES: usize = 256 * 1024;
 const MAX_BODIES: usize = 50;
 
@@ -66,7 +67,7 @@ pub fn redact_json(bytes: &[u8], keys: &[String]) -> Option<(Value, Vec<String>)
     Some(redact_value(serde_json::from_slice(bytes).ok()?, keys))
 }
 
-/// Redact an already-parsed body: the keys hit, sorted and once each.
+/// Redact an already-parsed body, by name: credentials always, and `keys`. Returns the names hit, sorted and once each.
 pub fn redact_value(mut v: Value, keys: &[String]) -> (Value, Vec<String>) {
     let mut hit = Vec::new();
     walk(&mut v, &keys.iter().map(|k| k.to_ascii_lowercase()).collect::<Vec<_>>(), &mut hit);
@@ -101,7 +102,7 @@ fn walk(v: &mut Value, keys: &[String], hit: &mut Vec<String>) {
         Value::Object(map) => {
             for (k, val) in map.iter_mut() {
                 let lk = k.to_ascii_lowercase();
-                if keys.iter().any(|r| lk.contains(r.as_str())) {
+                if crate::rules::secret_field(k) || keys.iter().any(|r| lk.contains(r.as_str())) {
                     *val = Value::String("[redacted]".into());
                     hit.push(k.clone());
                 } else {
@@ -128,6 +129,9 @@ mod tests {
         assert_eq!(v["accessToken"], "[redacted]");
         assert_eq!(v["accounts"][0]["balance"], 12.5, "ordinary values stay");
         assert_eq!(hit, vec!["Email", "accessToken", "mobilePhone"]);
+        let (v, hit) = redact_json(br#"{"api_key":"x","sessionid":1,"author":"Kim","key":"sort","secretary":"Lee"}"#, &[]).unwrap();
+        assert_eq!((v["author"].as_str(), v["key"].as_str(), v["secretary"].as_str()), (Some("Kim"), Some("sort"), Some("Lee")), "ordinary names stay");
+        assert_eq!(hit, vec!["api_key", "sessionid"], "credentials are masked whatever the session's keys");
         assert!(redact_json(b"plain text with an email a@b.c", &redact_keys(&[])).is_none());
     }
 

@@ -172,17 +172,28 @@ Anyone with the control secret can read this, so these stay in the daemon:
 | Text: `body_text`, and a string given as a whole `body`, `merge`, `set` value or body check | Text can't be checked |
 | JSON too large for the reply | Below |
 
-**Masking goes by name.** A name looks like a credential when it contains `auth`, `token`, `secret`, `password`, `passwd`,
-`passcode`, `pwd`, `otp`, `key`, `session`, `cookie`, `signature`, `credential`, `jwt`, `csrf` or `bearer`, so `author` is masked
-too. The redaction keys are the session's own `redact` keys, whether or not it captures bodies, and the defaults of captured bodies. A
-secret under any other name, in a longer string, or in a pair such as `{name: password, value: ...}` is returned: add its
-name to `redact`. Names, paths, patterns and descriptions are returned as written: keep secrets out of them.
+[What is masked by name](#what-is-masked) is the same as in captured bodies. Names, paths, patterns and descriptions are
+returned as written: keep secrets out of them.
 
 **One reply holds at most 64 KB of rules.** They are filled in from the first. A body that doesn't fit is withheld; if the rest of
 its rule doesn't fit either, `rule` is absent and `withheld` is `[""]`, the whole rule. Its id and counts are always there.
 
 A generated `id` is beside the rule, not in it. `body_file` is the path as written, never the file's contents. The rule is in no
 other reply: not the summary, a HAR, a saved run or [an MCP tool's](03-mcp.md).
+
+### What is masked
+
+In rules read back and in captured bodies, and so in a HAR with bodies and in a fixture made from a flow. **It goes by name.**
+
+| Name of | Masked when |
+|---|---|
+| A header or query field | It contains `auth`, `token`, `secret`, `password`, `passwd`, `passcode`, `pwd`, `otp`, `key`, `session`, `cookie`, `signature`, `credential`, `jwt`, `csrf` or `bearer` anywhere, even in `author`. Marks don't count: `Pass-Word` is masked |
+| A JSON field | One of its words says so. Words are split at marks and capitals: `auth_token` and `authToken` are masked, `author` and `secretary` are not. Joined names such as `accesstoken` and `sessionid` count too, and so does `pass_word` |
+| A JSON field with `key` | It also says what the key opens: `api`, `access`, `private`, `secret`, `signing`, `encryption`, `client`, `session`, `auth`, `master`, `shared`, `hmac`, `ssh` or `webhook`. So `api_key`, `apikey` and `privateKey` are masked; `key`, `sort_key` and `publicKey` are not |
+| Any of these | It contains `email`, `phone`, `address`, `birth`, `dob`, `account_number`, `accountnumber`, `card`, `iban` or `sort_code`, or one of the session's own `redact` keys, whether or not the session captures bodies |
+
+A secret under any other name stays visible. So does one inside a longer string, or in a pair such as
+`{name: password, value: ...}`. Add a name to `redact` to mask it. Captured bodies have no headers or query.
 
 ## Flows and evidence
 
@@ -192,7 +203,7 @@ other reply: not the summary, a HAR, a saved run or [an MCP tool's](03-mcp.md).
 | GET | `/v1/sessions/{id}/flows/stream` | The same flows as they happen, including paced completions and tunnel closures, as server-sent events: see [Following flows](#following-flows) |
 | GET | `/v1/sessions/{id}/flows/{flow}` | One flow, plus `curl`: a cURL command for its method and URL (null for a connection-only flow) |
 | GET | `/v1/sessions/{id}/flows/{flow}/explain` | What the rules armed now would do with that request: see [Dry run of a flow](#dry-run-of-a-flow) |
-| GET | `/v1/sessions/{id}/flows/{flow}/body` | The captured, redacted JSON body of a forwarded flow (sessions created with `capture_bodies: true`, optional `redact` key list). The body streams to the client unchanged while a copy is kept: JSON up to 256 KB, the last 50 per session |
+| GET | `/v1/sessions/{id}/flows/{flow}/body` | The captured JSON body of a forwarded flow, [masked by name](#what-is-masked) (sessions created with `capture_bodies: true`, optional `redact` key list). The body streams to the client unchanged while a copy is kept: JSON up to 256 KB, the last 50 per session |
 | — | `http://fault-proxy.test/` through the proxy | The CA certificate as a download, for a device whose proxy is set to fault-proxy (`.test` never resolves elsewhere). Over WireGuard, `http://<gateway>/` or `/ca.crt` (GET or HEAD; anything else there is a 404) |
 | GET | `/v1/sessions/{id}/har` | HAR 1.2 export: method, URL (path only, never the query), status, timing (a throttled flow's time runs to the end of its paced body), `_outcome` and `_rule` per request, and `_to` when a rule sent it to another server (connection-only flows left out); response content only for captured bodies (already redacted); no header values or request bodies. `?share=1`: id-like path segments (all digits, a UUID, or 16+ letters-and-digits with a digit) become `{id}`, and no bodies or `_to` are included |
 | GET | `/v1/sessions/{id}/summary` | Counts per rule and outcome, expectation results |

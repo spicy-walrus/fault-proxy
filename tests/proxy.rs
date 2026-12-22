@@ -302,6 +302,7 @@ async fn https_to(proxy: SocketAddr, port: u16, root: &[u8], request: &str) -> R
 /// CONNECT through `proxy` to localhost:`port`, then a TLS session trusting `root`.
 async fn tls_via(proxy: SocketAddr, port: u16, root: &[u8]) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
     let mut sock = TcpStream::connect(proxy).await.unwrap();
+    sock.set_nodelay(true).unwrap(); // as real clients do: on Linux the request would else wait 40 ms for an acknowledgement
     sock.write_all(format!("CONNECT localhost:{port} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n").as_bytes()).await.unwrap();
     let mut reply = [0u8; 39];
     sock.read_exact(&mut reply).await.map_err(|e| format!("connect reply: {e}"))?;
@@ -4111,7 +4112,7 @@ async fn a_write_changed_to_an_error_stays_so_when_the_app_leaves() {
     h.control.ok("POST", "/v1/sessions/lane/flows/2/change", Some(r#"{"body":{"ok":false},"status":500}"#)).await.unwrap();
     let hits = h.upstream_hits.load(Ordering::SeqCst);
     for i in 0..20 {
-        leave(&h, port, post, Duration::from_micros(i * 50)).await;
+        leave(&h, port, post, Duration::from_micros(i * i * 50)).await; // up to 18 ms: a slow machine reads some too
     }
     assert!(https_via(&h, port, &h.proxy_ca, post).await.unwrap().starts_with("HTTP/1.1 500"), "still");
     assert_eq!(h.upstream_hits.load(Ordering::SeqCst), hits, "none was sent");
@@ -4131,11 +4132,11 @@ async fn a_cut_that_cut_nothing_leaves_one_row_however_soon_the_app_leaves() {
     let made = h.control.ok("POST", "/v1/sessions", Some(&create.to_string())).await.unwrap();
     let port = SocketAddr::from(([127, 0, 0, 1], made["port"].as_u64().unwrap() as u16));
     for i in 0..60 {
-        leave(&h, port, &get("/v1/bills"), Duration::from_micros(i * 40)).await;
+        leave(&h, port, &get("/v1/bills"), Duration::from_micros(i * i * 10)).await; // up to 35 ms
     }
     https_via(&h, port, &h.proxy_ca, &get("/v1/bills")).await.unwrap();
     let rows = settled(&h).await;
-    assert!(rows.len() <= 61 && rows.len() >= h.upstream_hits.load(Ordering::SeqCst), "one row each: {}", rows.len());
+    assert!((5..=61).contains(&rows.len()) && rows.len() >= h.upstream_hits.load(Ordering::SeqCst), "one row each: {}", rows.len());
     assert_eq!(rows[0]["outcome"], "forwarded");
     for row in &rows {
         match row["outcome"].as_str().unwrap() {

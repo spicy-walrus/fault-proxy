@@ -283,6 +283,14 @@ mod tests {
         assert_eq!(v[0]["rule"]["respond"]["body"], format!("[{} bytes of JSON, not returned]", REPLY_MAX + 4));
         assert_eq!(v[1]["withheld"], json!([]));
 
+        // Bodies of one rule share the room: the second doesn't fit, a small one after it does.
+        let long = "x".repeat(REPLY_MAX * 6 / 10);
+        let v = shown(json!({"match": {}, "respond": {"sequence": [{"body": [long]}, {"body": [long]}, {"body": [1]}]}}));
+        assert_eq!((&v["withheld"], &v["rule"]["respond"]["sequence"][2]["body"]), (&json!(["/respond/sequence/1/body"]), &json!([1])));
+        // A body of exactly the limit is not too large itself, but its rule then is.
+        assert_eq!(shown(json!({"match": {}, "respond": {"body": ["x".repeat(REPLY_MAX - 4)]}}))["withheld"], json!([""]));
+        assert_eq!(REPLY_MAX, 65_536, "64 KB, as documented");
+
         for (what, make) in [
             ("a description", &(|s| json!({"description": s, "match": {}, "block": {}})) as &dyn Fn(String) -> Value),
             ("a header value", &|s| json!({"match": {}, "respond": {"headers": {"x-a": s}}})),

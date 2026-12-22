@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 import type { CreateSession, HealthReply, Flow, FlowsReply, Match, Rule, SessionCreated, SessionEnded } from "./contract.ts";
-export type { CreateSession, HealthReply, FlowEvent, Flow, FlowsReply, Match, Problem, Rule, SessionCreated, SessionEnded, RunReceipt, SavedRun, RunsReply, DeletedRun } from "./contract.ts";
+export type { ArmedRule, CreateSession, HealthReply, FlowEvent, Flow, FlowsReply, MarkReply, Match, Problem, Rule, RulesReply, SessionCreated, SessionEnded, SessionInfo, SessionReply, SessionsReply, RunReceipt, SavedRun, RunsReply, DeletedRun } from "./contract.ts";
 
 type InEveryVersion = "version" | "proxy" | "ca_sha256" | "sessions";
 export type Health = Pick<HealthReply, InEveryVersion> & Partial<HealthReply>;

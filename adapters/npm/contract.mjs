@@ -3,6 +3,14 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { compile } from "json-schema-to-typescript";
 
 const { rule, createSession, replies } = JSON.parse(execFileSync("cargo", ["run", "--locked", "--quiet", "--example", "contract"], { encoding: "utf8" }));
+// Replies use some of the rule's and createSession's types: point at those, as a second copy would clash.
+const shared = new Set(["Rule", ...Object.keys(rule.$defs), ...Object.keys(createSession.$defs)]);
+const pointed = (_, value) => {
+  const name = value?.$ref?.replace("#/$defs/", "");
+  if (!shared.has(name)) return value;
+  const { $ref, ...rest } = value;
+  return { ...rest, tsType: name };
+};
 // One action per rule: each alternative rules out the others' keys, which a plain TypeScript union would allow.
 const actions = rule.oneOf.map(alternative => alternative.required[0]);
 for (const alternative of rule.oneOf)
@@ -10,8 +18,9 @@ for (const alternative of rule.oneOf)
 // Compile shared definitions (Flow, RunHeader, Verdict) once across reply roots.
 const $defs = {};
 const properties = {};
-for (const [name, { $defs: nested, $schema, title, ...root }] of Object.entries(replies)) {
+for (const [name, { $defs: nested, $schema, title, ...root }] of Object.entries(JSON.parse(JSON.stringify(replies), pointed))) {
   for (const [key, schema] of Object.entries({ ...nested, [name]: root })) {
+    if (shared.has(key)) continue;
     if ($defs[key] && JSON.stringify($defs[key]) !== JSON.stringify(schema)) throw new Error("conflicting schema " + key);
     $defs[key] = schema;
   }

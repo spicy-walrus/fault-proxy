@@ -1,5 +1,5 @@
 use fault_proxy::{
-    control::{CreateSession, FlowEvent, HealthReply, FlowsReply, Problem, SessionCreated, SessionEnded},
+    control::{CreateSession, FlowEvent, HealthReply, FlowsReply, MarkReply, Problem, RulesReply, SessionCreated, SessionEnded, SessionReply, SessionsReply},
     runs::{DeletedRun, RunsReply, SavedRun},
     rules::Rule,
 };
@@ -35,6 +35,8 @@ fn main() {
             "createSession": schemars::schema_for!(CreateSession),
             "replies": {
                 "FlowsReply": output::<FlowsReply>(),
+                "SessionsReply": output::<SessionsReply>(), "SessionReply": output::<SessionReply>(),
+                "RulesReply": output::<RulesReply>(), "MarkReply": output::<MarkReply>(),
                 "Problem": output::<Problem>(),
                 "HealthReply": output::<HealthReply>(),
                 "FlowEvent": output::<FlowEvent>(),

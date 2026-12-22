@@ -391,6 +391,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         status,
         outcome: outcome.into(),
         rule: rule.map(str::to_string),
+        delayed: false,
     };
     // The backend couldn't be reached: a 502 and an `upstream-error` flow, whether or not a rule matched.
     let upstream_error = |e: BoxError, rule: Option<&str>| -> Result<Response, BoxError> {
@@ -541,7 +542,8 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 };
                 tokio::time::sleep(Duration::from_millis(fw.response_delay_ms)).await;
                 let (resp, outcome) = rewrite_response(resp, &fw).await?;
-                shared.record(session, flow(Some(resp.status().as_u16()), outcome, Some(&rule_id)), started);
+                let delayed = fw.delay_ms > 0 || fw.response_delay_ms > 0;
+                shared.record(session, NewFlow { delayed, ..flow(Some(resp.status().as_u16()), outcome, Some(&rule_id)) }, started);
                 Ok(resp)
             }
             Action::Fail(f) => {

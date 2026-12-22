@@ -17,6 +17,7 @@ pub mod proxy;
 pub mod rules;
 pub mod runs;
 pub mod sessions;
+pub mod shown;
 pub mod sniff;
 pub mod upstream;
 pub mod wireguard;

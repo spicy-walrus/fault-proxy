@@ -631,6 +631,91 @@ async fn health_names_the_sessions_in_use_and_looking_is_not_use() {
 }
 
 #[tokio::test]
+async fn the_session_list_counts_armed_rules_and_faults_and_keeps_nothing_alive() {
+    let h = harness(TARGET, true).await;
+    let before = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let doc = format!("{TARGET}rules:
+  - {{ id: once, match: {{ path: /once }}, respond: {{ status: 503 }}, limits: {{ times: 1 }} }}
+  - {{ id: early, match: {{ path: /early }}, respond: {{ status: 503 }}, limits: {{ window_ms: 1 }} }}
+  - {{ id: slow, match: {{ path: /slow }}, forward: {{ delay_ms: 1 }} }}
+  - {{ id: late, match: {{ path: /late }}, forward: {{ response_delay_ms: 1 }} }}
+  - {{ id: through, match: {{ path: /through }}, forward: {{}} }}
+");
+    let lane = serde_json::json!({"name": "lane", "client": {"port": 0}, "document": doc}).to_string();
+    let port = h.control.ok("POST", "/v1/sessions", Some(&lane)).await.unwrap()["port"].as_u64().unwrap() as u16;
+    let listed = async || h.control.ok("GET", "/v1/sessions", None).await.unwrap()["sessions"][1].clone();
+    let send = async |path: &str| https_via(&h, ([127, 0, 0, 1], port).into(), &h.proxy_ca, &get(path)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    let s = listed().await;
+    assert_eq!((&s["name"], &s["rules"], &s["armed"], &s["faults_served"]), (&"lane".into(), &5.into(), &4.into(), &0.into()), "one ran out of time: {s}");
+    let started = s["started_ms"].as_u64().unwrap();
+    assert!((before..before + 5_000).contains(&started), "{started} is now, not {before}");
+    assert_eq!(h.control.ok("GET", "/v1/sessions/lane", None).await.unwrap()["started_ms"], started);
+
+    for path in ["/once", "/once", "/slow", "/late", "/through"] {
+        send(path).await;
+    }
+    let last_active = || h.shared.sessions.lock().unwrap().get("lane").unwrap().last_active;
+    let was = last_active();
+    let s = listed().await;
+    assert_eq!((&s["rules"], &s["armed"], &s["flows"], &s["faults_served"]), (&5.into(), &3.into(), &5.into(), &3.into()), "once is used up: {s}");
+    assert_eq!(last_active(), was, "a menu bar polling the list keeps no session alive");
+
+    h.control.ok("POST", "/v1/sessions/lane/reset", None).await.unwrap();
+    let s = listed().await;
+    assert_eq!((&s["faults_served"], &s["started_ms"]), (&0.into(), &started.into()), "a reset clears the count, and moves no clock: {s}");
+}
+
+#[tokio::test]
+async fn a_mark_and_the_flows_around_it_share_the_sessions_clock() {
+    let h = harness(&format!("{TARGET}rules:\n  - {{ match: {{}}, respond: {{ status: 503 }} }}\n"), false).await;
+    let pause = || tokio::time::sleep(Duration::from_millis(20));
+    pause().await; // so the session's clock is not at 0
+    https(&h, &h.proxy_ca, &get("/before")).await.unwrap();
+    pause().await;
+    let marked = h.control.ok("POST", "/v1/sessions/default/mark", None).await.unwrap();
+    pause().await;
+    https(&h, &h.proxy_ca, &get("/after")).await.unwrap();
+    let flows = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap();
+    let at = |i: usize| flows["flows"][i]["at_ms"].as_u64().unwrap();
+    let mark = marked["at_ms"].as_u64().unwrap();
+    assert!(20 <= at(1) && at(1) < mark && mark < at(0), "{} < {mark} < {}", at(1), at(0));
+    let after = h.control.ok("POST", &format!("/v1/sessions/default/flows/wait?after={}", marked["mark"]), None).await.unwrap();
+    assert_eq!(after["flows"], serde_json::json!([2]), "the mark itself still works as it did");
+}
+
+#[tokio::test]
+async fn a_rule_is_returned_to_look_at_and_reaches_no_run_or_har() {
+    let h = harness("version: 1\n", false).await;
+    let doc = format!("{TARGET}redact: [meter]
+rules:
+  - id: down
+    match: {{ path: /bills, headers: {{ authorization: {{ regex: 'Bearer SECRET' }} }} }}
+    respond: {{ status: 503, body: {{ note: FIXTURE, meter: SECRET }} }}
+");
+    let create = serde_json::json!({"name": "lane", "document": doc, "save_run": true, "capture_bodies": true}).to_string();
+    let id = h.control.ok("POST", "/v1/sessions", Some(&create)).await.unwrap()["run_id"].as_str().unwrap().to_string();
+    let rules = h.control.ok("GET", "/v1/sessions/lane/rules", None).await.unwrap();
+    let r = &rules["rules"][0];
+    assert_eq!((&r["id"], &r["hits"], &r["remaining"]), (&"down".into(), &0.into(), &serde_json::Value::Null), "as before: {r}");
+    assert_eq!(r["rule"]["respond"], serde_json::json!({"status": 503, "body": {"note": "FIXTURE", "meter": "[redacted]"}}));
+    assert_eq!(r["withheld"], serde_json::json!(["/match/headers/authorization", "/respond/body"]), "with the session's own keys");
+    assert!(!rules.to_string().contains("SECRET"));
+
+    for path in ["/v1/sessions", "/v1/sessions/lane", "/v1/sessions/lane/summary", "/v1/sessions/lane/har?share=1"] {
+        let v = h.control.ok("GET", path, None).await.unwrap().to_string();
+        assert!(!v.contains("FIXTURE") && !v.contains("withheld"), "{path}: {v}");
+    }
+    let ended = h.control.ok("DELETE", &format!("/v1/sessions/lane?run_id={id}&har=1&share=1"), None).await.unwrap();
+    assert_eq!(ended["run"]["state"], "saved");
+    let run = h.control.ok("GET", &format!("/v1/runs/{id}"), None).await.unwrap();
+    for v in [ended, run] {
+        assert!(!v.to_string().contains("FIXTURE") && !v.to_string().contains("faults_served"), "{v}");
+    }
+}
+
+#[tokio::test]
 async fn health_counts_every_open_connection_even_after_its_session_ends() {
     let h = harness(TARGET, true).await;
     let open = async || h.control.ok("GET", "/v1/health", None).await.unwrap()["open_connections"].as_u64().unwrap();

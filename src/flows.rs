@@ -15,7 +15,7 @@ pub struct Flow {
     #[serde(skip)]
     pub arm: Option<u64>,
     pub id: u64,
-    /// Milliseconds since the proxy started.
+    /// When the request started, in milliseconds since the session did (its `started_ms`).
     pub at_ms: u64,
     pub host: String,
     /// The port, when it isn't 443.
@@ -59,6 +59,7 @@ pub struct FlowLog {
     cleared_below: u64,
     kept: Kept,
     summary: Summary,
+    faults_served: u64,
     /// Wakes the streams reading this log. Holds nothing until the session ends, then the rows as they were, so a
     /// stream can still send what was recorded just before the end.
     changed: tokio::sync::watch::Sender<Option<Arc<Kept>>>,
@@ -128,7 +129,7 @@ impl Default for FlowLog {
         epoch();
         let started_unix_ms =
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-        Self { started: Instant::now(), started_unix_ms, next_id: 1, cleared_below: 1, kept: Kept::new(), summary: Summary::default(), changed: tokio::sync::watch::Sender::new(None) }
+        Self { started: Instant::now(), started_unix_ms, next_id: 1, cleared_below: 1, kept: Kept::new(), summary: Summary::default(), faults_served: 0, changed: tokio::sync::watch::Sender::new(None) }
     }
 }
 
@@ -144,6 +145,8 @@ pub struct NewFlow {
     pub status: Option<u16>,
     pub outcome: String,
     pub rule: Option<String>,
+    /// A rule held this request back, though its outcome reads `forwarded`.
+    pub delayed: bool,
 }
 
 /// The daemon's time origin for marks: set when the first flow log is made (before any flow can be recorded), so
@@ -162,11 +165,14 @@ impl FlowLog {
         if let Some(r) = &f.rule {
             *self.summary.by_rule.entry(r.clone()).or_default() += 1;
         }
+        // A rule that only passed the request on, or whose backend failed by itself, served no fault.
+        let unchanged = matches!(f.outcome.as_str(), "forwarded" | "rewrite-skipped" | "upstream-error");
+        self.faults_served += u64::from(f.rule.is_some() && (f.delayed || !unchanged));
         self.kept.last = next_change();
         self.kept.rows.push_back(Flow {
             arm: f.arm,
             id,
-            at_ms: started.duration_since(self.started).as_millis() as u64,
+            at_ms: self.at_ms(started),
             host: f.host,
             port: f.port,
             method: f.method,
@@ -197,6 +203,16 @@ impl FlowLog {
         self.summary.clone()
     }
 
+    /// Requests a rule answered, changed, slowed or failed since the session was created or last reset.
+    pub fn faults_served(&self) -> u64 {
+        self.faults_served
+    }
+
+    /// `t` on the clock of a flow's `at_ms`: milliseconds since the session started.
+    pub fn at_ms(&self, t: Instant) -> u64 {
+        t.duration_since(self.started).as_millis() as u64
+    }
+
     pub fn started_unix_ms(&self) -> u64 {
         self.started_unix_ms
     }
@@ -204,6 +220,7 @@ impl FlowLog {
     pub fn clear(&mut self) {
         self.kept = Kept { losses: self.kept.losses, ..Kept::new() };
         self.summary = Summary::default();
+        self.faults_served = 0;
         self.cleared_below = self.next_id;
         self.changed.send_replace(None);
     }
@@ -407,6 +424,24 @@ fn percent_decode(s: &str) -> Result<String, String> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fault_is_a_request_a_rule_changed_not_one_it_let_through() {
+        let mut log = FlowLog::default();
+        let mut record = |outcome: &str, rule: Option<&str>, delayed| {
+            log.record(NewFlow { outcome: outcome.into(), rule: rule.map(str::to_string), delayed, ..Default::default() }, Instant::now());
+            log.faults_served()
+        };
+        for (outcome, rule, delayed) in [("forwarded", None, false), ("blocked", None, false), ("tunnelled", None, false), ("forwarded", Some("pass"), false), ("rewrite-skipped", Some("r"), false), ("upstream-error", Some("r"), false)] {
+            assert_eq!(record(outcome, rule, delayed), 0, "{outcome} {rule:?}");
+        }
+        for (i, outcome) in ["served", "rewritten", "rewrite-failed", "throttled-pending", "failed:reset", "blocked"].into_iter().enumerate() {
+            assert_eq!(record(outcome, Some("r"), false), i as u64 + 1, "{outcome}");
+        }
+        assert_eq!(record("forwarded", Some("slow"), true), 7, "held back, then forwarded");
+        log.clear();
+        assert_eq!(log.faults_served(), 0, "a reset starts again");
+    }
 
     #[test]
     fn ids_count_up_the_log_keeps_the_newest_and_clear_resets() {

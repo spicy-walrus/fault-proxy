@@ -92,6 +92,14 @@ struct Armed {
     hits: u64,
 }
 
+impl Armed {
+    /// Used up: its hits or its time ran out, so it will never handle a request again unless the session is reset.
+    fn spent(&self, now: Instant) -> bool {
+        let l = &self.rule.limits;
+        l.window_ms.is_some_and(|w| now.duration_since(self.armed_at) > Duration::from_millis(w)) || l.times.is_some_and(|t| self.hits >= t)
+    }
+}
+
 /// One recorded request, for `wait`: what matchers read (headers and the JSON body included).
 /// Kept in memory only, never returned by the API.
 #[derive(Debug, Clone)]
@@ -317,6 +325,16 @@ impl Engine {
             .collect()
     }
 
+    /// The rules as armed, with where each stands.
+    pub fn armed_rules(&self) -> Vec<(RuleStatus, Rule)> {
+        self.rules().into_iter().zip(self.rules.iter().map(|r| r.rule.clone())).collect()
+    }
+
+    /// How many rules can still handle a request.
+    pub fn armed(&self, now: Instant) -> usize {
+        self.rules.iter().filter(|r| !r.spent(now)).count()
+    }
+
     /// What arming `doc` into this running session would not do, in words: the session keeps its own targets and
     /// write allowances (they are set when it is created), and a rule this session will never see is no fault.
     pub fn arm_warnings(&self, doc: &crate::rules::Document, capturing: bool) -> Vec<String> {
@@ -420,13 +438,10 @@ impl Engine {
             if !matches(&r.rule.matcher, &r.compiled, req) || (write_blocked && contacts_backend(&r.rule.action)) {
                 continue;
             }
+            if r.spent(now) {
+                continue; // evaluation moves on
+            }
             let limits = r.rule.limits.clone();
-            if limits.window_ms.is_some_and(|w| now.duration_since(r.armed_at) > Duration::from_millis(w)) {
-                continue;
-            }
-            if limits.times.is_some_and(|t| r.hits >= t) {
-                continue; // exhausted: evaluation moves on
-            }
             self.rules[i].matches += 1;
             if self.rules[i].matches <= limits.after {
                 continue;

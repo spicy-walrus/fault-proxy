@@ -70,12 +70,19 @@ pub struct Sessions {
     pub orphaned: u64,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq, schemars::JsonSchema)]
 pub struct SessionInfo {
     pub name: String,
     pub client: ClientMatch,
+    /// Every rule in the session, used-up ones included.
     pub rules: usize,
+    /// The rules that can still handle a request: neither their `times` nor their `window_ms` has run out.
+    pub armed: usize,
     pub flows: u64,
+    /// Requests a rule answered, changed, slowed or failed since the session was created or last reset.
+    pub faults_served: u64,
+    /// When the session started, in milliseconds since the Unix epoch. A flow's or mark's `at_ms` counts from here.
+    pub started_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ttl_secs: Option<u64>,
     /// The run being recorded: ending the session needs it.
@@ -126,10 +133,10 @@ impl Sessions {
         self.map.get_mut(name)
     }
 
-    pub fn list(&self) -> Vec<SessionInfo> {
+    pub fn list(&self, now: Instant) -> Vec<SessionInfo> {
         self.map
             .values()
-            .map(|s| SessionInfo { name: s.name.clone(), client: s.client.clone(), rules: s.engine.rules().len(), flows: s.flows.summary().total, ttl_secs: s.ttl.map(|t| t.as_secs()), run_id: s.engine.recording.as_ref().map(|r| r.id.clone()) })
+            .map(|s| SessionInfo { name: s.name.clone(), client: s.client.clone(), rules: s.engine.rules().len(), armed: s.engine.armed(now), flows: s.flows.summary().total, faults_served: s.flows.faults_served(), started_ms: s.flows.started_unix_ms(), ttl_secs: s.ttl.map(|t| t.as_secs()), run_id: s.engine.recording.as_ref().map(|r| r.id.clone()) })
             .collect()
     }
 
@@ -283,7 +290,7 @@ mod tests {
         assert!(check_name("emu-a_2").is_ok());
         assert!(s.end(DEFAULT).is_err());
         s.end("a").unwrap();
-        assert_eq!(s.list().len(), 1);
+        assert_eq!(s.list(now).len(), 1);
     }
 
     #[test]
@@ -297,7 +304,7 @@ mod tests {
         let later = t0 + DEFAULT_TTL + Duration::from_secs(1);
         s.touch("busy", t0 + DEFAULT_TTL);
         assert_eq!(s.expire(later), vec!["idle".to_string()]);
-        let names: Vec<String> = s.list().into_iter().map(|i| i.name).collect();
+        let names: Vec<String> = s.list(later).into_iter().map(|i| i.name).collect();
         assert_eq!(names, vec!["busy", "default", "forever"]);
         assert!(s.expire(later + DEFAULT_TTL * 2).contains(&"busy".to_string()));
         assert!(s.get(DEFAULT).is_some(), "default never expires");

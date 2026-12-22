@@ -242,11 +242,15 @@ export interface ControlReplies {
   FlowEvent?: FlowEvent;
   FlowsReply?: FlowsReply;
   HealthReply?: HealthReply;
+  MarkReply?: MarkReply;
   Problem?: Problem;
+  RulesReply?: RulesReply;
   RunsReply?: RunsReply;
   SavedRun?: SavedRun;
   SessionCreated?: SessionCreated;
   SessionEnded?: SessionEnded;
+  SessionReply?: SessionReply;
+  SessionsReply?: SessionsReply;
 }
 export interface DeletedRun {
   deleted: string;
@@ -256,7 +260,7 @@ export interface FlowsReply {
 }
 export interface Flow {
   /**
-   * Milliseconds since the proxy started.
+   * When the request started, in milliseconds since the session did (its `started_ms`).
    */
   at_ms: number;
   duration_ms: number;
@@ -314,10 +318,39 @@ export interface HealthReply {
   started_by: string;
   version: string;
 }
+export interface MarkReply {
+  /**
+   * The same moment on the clock of this session's flows: milliseconds since its `started_ms`.
+   */
+  at_ms: number;
+  /**
+   * For `flows/wait?after=`: the same in every session.
+   */
+  mark: number;
+}
 export interface Problem {
   detail: string;
   status: number;
   title: string;
+}
+export interface RulesReply {
+  rules: ArmedRule[];
+}
+export interface ArmedRule {
+  arm: number;
+  hits: number;
+  id: string;
+  matches: number;
+  remaining: number | null;
+  /**
+   * The rule as it was armed, except the values `withheld` points at. `body_file` is the path, never its contents.
+   */
+  rule: Rule;
+  /**
+   * JSON Pointers into `rule`: values replaced by a note, because they may be private, are text, or are too large.
+   * Arm the rule again only when this is empty.
+   */
+  withheld: string[];
 }
 export interface RunsReply {
   runs: RunHeader[];
@@ -426,4 +459,47 @@ export interface RunReceipt {
   id: string;
   state: SaveState;
   verdict: Verdict | null;
+}
+export interface SessionReply {
+  capture_bodies: boolean;
+  client: ClientMatch;
+  expectations: ExpectationResult[];
+  name: string;
+  no_cache: boolean;
+  rules: RuleStatus[];
+  run_id?: string;
+  /**
+   * When the session started, in milliseconds since the Unix epoch. A flow's or mark's `at_ms` counts from here.
+   */
+  started_ms: number;
+  write_block: boolean;
+}
+export interface SessionsReply {
+  sessions: SessionInfo[];
+}
+export interface SessionInfo {
+  /**
+   * The rules that can still handle a request: neither their `times` nor their `window_ms` has run out.
+   */
+  armed: number;
+  client: ClientMatch;
+  /**
+   * Requests a rule answered, changed, slowed or failed since the session was created or last reset.
+   */
+  faults_served: number;
+  flows: number;
+  name: string;
+  /**
+   * Every rule in the session, used-up ones included.
+   */
+  rules: number;
+  /**
+   * The run being recorded: ending the session needs it.
+   */
+  run_id?: string;
+  /**
+   * When the session started, in milliseconds since the Unix epoch. A flow's or mark's `at_ms` counts from here.
+   */
+  started_ms: number;
+  ttl_secs?: number;
 }

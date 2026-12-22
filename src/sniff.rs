@@ -105,8 +105,9 @@ pub fn dns_truncated(query: &[u8]) -> Option<Vec<u8>> {
 
 fn dns_no_records(query: &[u8], end: usize, flags: u8, code: u8) -> Vec<u8> {
     let mut answer = query[..end + 4].to_vec(); // without what followed the question (EDNS): it isn't counted below
-    answer[2] = 0x80 | (query[2] & 0x79) | flags; // a response, to the same kind of query, keeping RD
-    answer[3] = 0x80 | code; // RA
+    // These bits never overlap, so adding sets them.
+    answer[2] = 0x80 + (query[2] & 0x79) + flags; // a response, to the same kind of query, keeping RD
+    answer[3] = 0x80 + code; // RA
     answer[4..12].copy_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]); // the question, and no records
     answer
 }

@@ -93,6 +93,8 @@ invalid:
   - { rejects: "delay_ms is at most 600000", rule: { match: {}, respond: { status: 200, delay_ms: 600001 } } }
   - { rejects: "forward.delay_ms is at most 600000", rule: { match: {}, forward: { delay_ms: 600001 } } }
   - { rejects: "forward.response_delay_ms is at most 600000", rule: { match: {}, forward: { response_delay_ms: 600001 } } }
+  - { rejects: "slow_body needs bytes_per_sec > 0", rule: { match: {}, fail: { kind: slow_body } } }
+  - { rejects: "slow_body needs bytes_per_sec > 0", rule: { match: {}, fail: { kind: slow_body, bytes_per_sec: 0 } } }
   - { rejects: "fail.for_ms is 1 to 600000", rule: { match: {}, fail: { kind: hang, for_ms: 0 } } }
   - { rejects: "fail.for_ms is 1 to 600000", rule: { match: {}, fail: { kind: hang, for_ms: 600001 } } }
   - { rejects: "pass must be true", rule: { match: {}, pass: false } }

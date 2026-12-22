@@ -780,6 +780,11 @@ fn a_dry_run_cant_tell_about_a_body_too_big_to_keep() {
     assert_eq!(verdicts(&e.explain_flow(&f, now).unwrap()), ["no match: path (rule /big, request /other)"], "another part already says no");
     let f = seen(&mut e, &post("/big", 7), now + Duration::from_millis(2));
     assert_eq!(verdicts(&e.explain_flow(&f, now).unwrap()), ["no match: body"], "a kept body is read");
+    // No JSON, in a body the proxy could read whole: known. One byte more, and nobody knows what it was.
+    for (ms, len, says) in [(3, 8 * 1024 * 1024, "no match: body"), (4, 8 * 1024 * 1024 + 1, "can't tell: it matches on the body, which is not kept")] {
+        let f = seen(&mut e, &Request { body: None, ..post("/big", len) }, now + Duration::from_millis(ms));
+        assert_eq!(verdicts(&e.explain_flow(&f, now).unwrap()), [says], "{len}");
+    }
 }
 
 #[test]

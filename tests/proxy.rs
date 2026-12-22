@@ -804,6 +804,17 @@ async fn a_mark_and_the_flows_around_it_share_the_sessions_clock() {
 }
 
 #[tokio::test]
+async fn an_answer_that_is_not_kept_says_why() {
+    let h = harness("version: 1\ntargets: [localhost]\n", true).await;
+    https(&h, &h.proxy_ca, &get("/hello")).await.unwrap();
+    for (on, why) in [(false, "keeps no answers: turn capture on"), (true, "no captured body for flow 1")] {
+        h.control.ok("POST", "/v1/sessions/default/capture", Some(&serde_json::json!({"on": on}).to_string())).await.unwrap();
+        let (status, no) = h.control.call("GET", "/v1/sessions/default/flows/1/body", None).await.unwrap();
+        assert!(status == 404 && no["detail"].as_str().unwrap().contains(why), "{on}: {no}");
+    }
+}
+
+#[tokio::test]
 async fn an_allow_writes_entry_with_an_empty_host_makes_no_session() {
     let h = harness("version: 1\n", true).await;
     let make = async |document: &str| h.control.call("POST", "/v1/sessions", Some(&serde_json::json!({"name": "lane", "client": {"port": 0}, "document": document}).to_string())).await.unwrap();

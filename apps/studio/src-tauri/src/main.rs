@@ -284,6 +284,17 @@ async fn undo_all(client: &Client, faults: &Faults, limit: Duration) {
     let _ = tokio::time::timeout(limit, all).await;
 }
 
+/// Do `work`, but wait for it no longer than `limit`. For the main thread: the app's workers may be waiting for that very
+/// thread, to hand the page an answer, and a limit that those workers keep would then never end. The system keeps this one.
+fn within(limit: Duration, work: impl FnOnce() + Send + 'static) {
+    let (done, over) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        work();
+        let _ = done.send(());
+    });
+    let _ = over.recv_timeout(limit);
+}
+
 /// This copy's faults that can still fail a request. One that is used up, or gone with its session, is tidied away, but not
 /// while the request that used it up is still held.
 async fn waiting(client: &Client, faults: &Faults, limit: Duration) -> Vec<Entry> {
@@ -449,7 +460,12 @@ fn main() {
             if let tauri::RunEvent::Exit = event {
                 let faults = app.state::<Faults>();
                 faults.closing.store(true, Ordering::Relaxed);
-                tauri::async_runtime::block_on(undo_all(&client(), &faults, Duration::from_secs(2)));
+                let app = app.clone();
+                within(Duration::from_secs(2), move || {
+                    if let Ok(own) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                        own.block_on(undo_all(&client(), &app.state::<Faults>(), Duration::from_secs(2)));
+                    }
+                });
                 drop(std::mem::take(&mut *faults.journal()));
             }
         });
@@ -620,6 +636,20 @@ mod tests {
             let document = fault_proxy::rules::Document { version: 1, rules: vec![serde_json::from_value(made).unwrap()], ..Default::default() };
             assert_eq!(fault_proxy::rules::validate(&document), Vec::<String>::new());
         }
+    }
+
+    #[test]
+    fn work_at_the_end_is_waited_for_but_never_for_long() {
+        let start = std::time::Instant::now();
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let mark = done.clone();
+        within(Duration::from_secs(5), move || {
+            std::thread::sleep(Duration::from_millis(50));
+            mark.store(true, Ordering::Relaxed);
+        });
+        assert!(done.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(4), "it waits, and only as long as it takes");
+        within(Duration::from_millis(50), || std::thread::sleep(Duration::from_secs(5)));
+        assert!(start.elapsed() < Duration::from_secs(4), "it gives up");
     }
 
     #[test]

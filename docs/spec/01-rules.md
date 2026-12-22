@@ -21,7 +21,8 @@ expect: [...]                   # optional expectations, checked at session end 
 `true` and `false` are not. `0123`, `12:30` and `2026-12-23` are text too. Refused are values that YAML would change: `0x10` (16), `1_000`,
 `+64211234`, `1e3`, `.5` and `True`. Write the number plainly, or put it in quotes. A number that only loses zeros at its end, such as `12.50`, is sent
 as `12.5` with a warning from `lint` and when it is armed, in case it is text, such as a version `1.10`. Nothing changes for JSON, whether it is the whole file
-or an answer pasted into it with its quoted keys.
+or an answer pasted into it with its quoted keys. **One exception:** beside or below a key in double quotes, a number such as
+`1.10` or `1e3` is still changed, without a word. Quote such a number too.
 
 **List the hosts in `targets`.** In a session without any, a host counts as a target only while a rule that names it is armed: before and after that its
 requests go by unread, past the write block too. A rule that will never see a request is armed all the same, with a warning in the reply.

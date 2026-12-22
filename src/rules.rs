@@ -417,11 +417,15 @@ pub fn valid_id(id: &str) -> bool {
 /// would never match, so it is refused instead of timing out. Rules and expectations match live requests.
 pub fn history_match_problem(m: &Match) -> Option<String> {
     m.headers.iter().find_map(|(name, h)| {
-        // Only "it was sent" can be asked of a value that isn't kept: any other pattern would test the placeholder.
-        let presence = matches!(h, HeaderMatch::Regex { regex } if [".+", ".*", "^.+$", "^.*$"].contains(&regex.as_str()));
-        (secret_header(name) && !presence)
-            .then(|| format!("header {name}: its value is not kept for wait; match that it was sent with {{ regex: \".+\" }}"))
+        needs_value(name, h).then(|| format!("header {name}: its value is not kept for wait; match that it was sent with {{ regex: \".+\" }}"))
     })
+}
+
+/// Whether `h` asks for the value of a header whose value is not kept. Only "it was sent" can be asked of one: any
+/// other pattern would test the placeholder.
+pub(crate) fn needs_value(name: &str, h: &HeaderMatch) -> bool {
+    let presence = matches!(h, HeaderMatch::Regex { regex } if [".+", ".*", "^.+$", "^.*$"].contains(&regex.as_str()));
+    secret_header(name) && !presence
 }
 
 /// The most `fail: truncate` can send before cutting (what the proxy reads of a body at most).

@@ -2636,3 +2636,56 @@ async fn another_machine_is_listed_by_its_address_and_port_with_the_session_that
     let row = |ip: &str, session: &str| (format!("address:{ip}:{port}"), DeviceKind::Address, Some(port), session.to_string());
     assert_eq!(seen, [row("192.0.2.7", "phone"), row("192.0.2.8", "default")]);
 }
+
+#[tokio::test]
+async fn a_dry_run_of_a_flow_leaves_no_trace_even_in_a_saved_run() {
+    let h = harness("version: 1\n", false).await;
+    let call = async |method: &str, path: &str, body: Option<&str>| h.control.call(method, path, body).await.unwrap();
+    let doc = "version: 1\ntargets: [localhost]\nrules:\n  - id: once\n    match: { path: /bills }\n    respond: { status: 503 }\n    limits: { times: 1 }\nexpect:\n  - { name: one, match: { path: /bills }, count: 1 }\n";
+    let create = serde_json::json!({"name": "lane", "client": {"port": 0}, "document": doc, "save_run": true}).to_string();
+    let (_, made) = call("POST", "/v1/sessions", Some(&create)).await;
+    let port = SocketAddr::from(([127, 0, 0, 1], made["port"].as_u64().unwrap() as u16));
+    https_via(&h, port, &h.proxy_ca, &get("/bills")).await.unwrap();
+    let post = "POST /pay HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer abc\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    assert!(https_via(&h, port, &h.proxy_ca, post).await.unwrap().starts_with("HTTP/1.1 403"));
+    https(&h, &h.proxy_ca, &get("/untargeted")).await.unwrap(); // default's own flow, decrypted because `lane` targets it
+    let hits = h.upstream_hits.load(Ordering::SeqCst);
+
+    let state = async || {
+        let mut all = Vec::new();
+        for path in ["summary", "rules", "flows", "har"] {
+            all.push(call("GET", &format!("/v1/sessions/lane/{path}"), None).await.1);
+        }
+        all.push(call("POST", "/v1/sessions/lane/verify", None).await.1);
+        all
+    };
+    let before = state().await;
+    for _ in 0..3 {
+        let (status, x) = call("GET", "/v1/sessions/lane/flows/1/explain", None).await;
+        assert_eq!((status, x["flow"].as_u64(), x["rules"][0]["verdict"].as_str()), (200, Some(1), Some("passed over: used up (1 of 1)")), "{x}");
+        assert!(call("GET", "/v1/sessions/lane/flows/2/explain", None).await.1["result"].as_str().unwrap().starts_with("blocked"));
+    }
+    assert_eq!(state().await, before);
+
+    let default = call("GET", "/v1/sessions/default/flows", None).await.1["flows"][0]["id"].as_u64().unwrap();
+    let (status, why) = call("GET", &format!("/v1/sessions/default/flows/{default}/explain"), None).await;
+    assert!(status == 404 && why["detail"].as_str().unwrap().contains("didn't target its host"), "{why}");
+    for id in ["99", "x"] {
+        assert_eq!(call("GET", &format!("/v1/sessions/lane/flows/{id}/explain"), None).await.0, 404);
+    }
+    assert_eq!(call("GET", "/v1/sessions/lane/flows/1/explain?send=1", None).await.0, 400);
+
+    // The point of it: a blocked write, then the rule that would answer it. Still nothing is sent.
+    call("POST", "/v1/sessions/lane/rules", Some(r#"{"id":"paid","match":{"path":"/pay"},"respond":{"status":200}}"#)).await;
+    let x = call("GET", "/v1/sessions/lane/flows/2/explain", None).await.1;
+    assert_eq!(x["result"], "handled by paid", "{x}");
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), hits, "nothing reached the API");
+
+    let run_id = made["run_id"].as_str().unwrap();
+    let ended = call("DELETE", &format!("/v1/sessions/lane?run_id={run_id}"), None).await.1;
+    assert_eq!((ended["flows"]["total"].as_u64(), ended["run"]["verdict"].as_str()), (Some(2), Some("pass")), "{ended}");
+    let run = call("GET", &format!("/v1/runs/{run_id}"), None).await.1;
+    let hits: Vec<_> = run["rules"].as_array().unwrap().iter().map(|r| (r["id"].as_str().unwrap(), r["matches"].as_u64(), r["hits"].as_u64())).collect();
+    assert_eq!(hits, [("paid", Some(0), Some(0)), ("once", Some(1), Some(1))]);
+    assert_eq!((run["flows"].as_array().unwrap().len(), run["checks"][0]["count"].as_u64()), (2, Some(1)));
+}

@@ -124,6 +124,14 @@ pub struct SessionEnded {
     run: Option<RunReceipt>,
 }
 
+/// What the rules armed now would do with a flow's request (`flows/{flow}/explain`).
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+pub struct FlowExplained {
+    pub flow: u64,
+    #[serde(flatten)]
+    pub explained: crate::engine::Explained,
+}
+
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct FlowsReply {
     flows: Vec<crate::flows::Flow>,
@@ -635,6 +643,17 @@ async fn route(req: Request, c: &Control) -> Response {
                 Some(c) => reply(StatusCode::OK, serde_json::to_value(c.redacted_again(&keys)).unwrap_or_default()),
                 None if !capturing => problem(StatusCode::NOT_FOUND, format!("session {name} doesn't capture bodies: create it with capture_bodies")),
                 None => problem(StatusCode::NOT_FOUND, format!("no captured body for flow {id}: only forwarded JSON responses up to 256 KB, last 50 kept")),
+            }
+        }
+        (&Method::GET, ["v1", "sessions", name, "flows", id, "explain"]) => {
+            let mut g = sessions!();
+            let s = session!(g, name);
+            match id.parse::<u64>().ok().and_then(|id| s.flows.get(id)) {
+                Some(f) => match s.engine.explain_flow(&f, now) {
+                    Ok(explained) => reply(StatusCode::OK, json!(FlowExplained { flow: f.id, explained })),
+                    Err(e) => problem(StatusCode::NOT_FOUND, e),
+                },
+                None => problem(StatusCode::NOT_FOUND, format!("no flow {id} in session {name} (the newest 10000 are kept)")),
             }
         }
         (&Method::GET, ["v1", "sessions", name, "har"]) => {

@@ -16,6 +16,7 @@ matching request gets. Everything is scoped to a **session**: one per device or 
 2. **One session per device** (below). Never arm faults in `default` when more than one device is attached.
 3. **Arm the smallest fault**: one rule with an `id`, `limits: { times: 1 }`, matching one method and path on one
    host. Not sure it will match? `rules_explain` (CLI `rules explain`) says which rule would handle a request.
+   For one the app already made: `fault-proxy rules explain --flow ID` (nothing is sent or counted).
 4. **Drive the app** to the screen that makes the call.
 5. **Prove the fault was served** before looking at the UI: `wait_for_flow` with that rule's `rule` id and the
    `status` it answers (CLI `wait-flow --rule ID --status 503`, npm `waitForFlow`). A plain `wait_for` only proves

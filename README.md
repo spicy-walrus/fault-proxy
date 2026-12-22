@@ -58,7 +58,8 @@ The cURL command shows the method and URL without the query, headers or body. Us
 Put your API hosts in `targets`, then add [rules](docs/spec/01-rules.md): return fixtures, reset connections,
 or slow a real response with `throttle: { down_kbps: 256 }`. See the [examples](examples/). `fault-proxy lint
 app.yaml` checks a file; `fault-proxy rules explain app.yaml GET https://api.example.com/v2/bills` says which rule
-would handle a request and why the others don't.
+would handle a request and why the others don't. `fault-proxy rules explain --flow 42` asks the same about a request
+already seen, by the rules armed now. It sends nothing.
 
 **An Android emulator or a USB phone** (`app.yaml` with your API host in `targets` and a rule, say `id: bills-503`)
 

@@ -263,6 +263,7 @@ export interface ControlReplies {
   DevicesReply?: DevicesReply;
   DoctorReply?: DoctorReply;
   FlowEvent?: FlowEvent;
+  FlowExplained?: FlowExplained;
   FlowsReply?: FlowsReply;
   HealthReply?: HealthReply;
   Problem?: Problem;
@@ -406,6 +407,33 @@ export interface Flow {
   receive_ms?: number;
   rule: string | null;
   status: number | null;
+}
+/**
+ * What the rules armed now would do with a flow's request (`flows/{flow}/explain`).
+ */
+export interface FlowExplained {
+  /**
+   * Whether this session targets the host now.
+   */
+  decrypted: boolean;
+  flow: number;
+  /**
+   * `handled by ID`, `forwarded unchanged: ...`, `blocked: ...`, `tunnelled unread: ...`, `may be handled by ID (by
+   * chance); otherwise ...`, or `can't tell: ...` when it depends on something that is not kept.
+   */
+  result: string;
+  /**
+   * Every armed rule, in order.
+   */
+  rules: RuleVerdict[];
+  /**
+   * Whether the write block stops this request from reaching the API.
+   */
+  write_blocked: boolean;
+}
+export interface RuleVerdict {
+  id: string;
+  verdict: string;
 }
 export interface HealthReply {
   /**

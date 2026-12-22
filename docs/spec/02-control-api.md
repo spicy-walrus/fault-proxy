@@ -153,6 +153,7 @@ saved to. Skipped files stay on disk outside these limits. Nothing can be pinned
 | GET | `/v1/sessions/{id}/flows` | Newest first. `limit` (default 100, max 1000), `host`, `outcome`, `path` (rules path syntax), `method`, `status`, `rule`, `since` (flow id, exclusive). With `since`, the page is the oldest `limit` matches after it, so polling with the newest id seen skips nothing among the flows still kept (the newest 10,000 per session). Values are percent-decoded, `+` as a space (send a literal plus as `%2B`); a bad value is a 400. A paced flow changes outcome in place (`throttled-pending` to `throttled` or `throttled-incomplete`): a `since` cursor passes it while pending, so re-read pending ids by id, or follow the stream below |
 | GET | `/v1/sessions/{id}/flows/stream` | The same flows as they happen, including paced completions and tunnel closures, as server-sent events: see [Following flows](#following-flows) |
 | GET | `/v1/sessions/{id}/flows/{flow}` | One flow, plus `curl`: a cURL command for its method and URL (null for a connection-only flow) |
+| GET | `/v1/sessions/{id}/flows/{flow}/explain` | What the rules armed now would do with that request: see [Dry run of a flow](#dry-run-of-a-flow) |
 | GET | `/v1/sessions/{id}/flows/{flow}/body` | The captured, redacted JSON body of a forwarded flow (sessions created with `capture_bodies: true`, optional `redact` key list). The body streams to the client unchanged while a copy is kept: JSON up to 256 KB, the last 50 per session |
 | — | `http://fault-proxy.test/` through the proxy | The CA certificate as a download, for a device whose proxy is set to fault-proxy (`.test` never resolves elsewhere). Over WireGuard, `http://<gateway>/` or `/ca.crt` (GET or HEAD; anything else there is a 404) |
 | GET | `/v1/sessions/{id}/har` | HAR 1.2 export: method, URL (path only, never the query), status, timing (a throttled flow's time runs to the end of its paced body), `_outcome` and `_rule` per request (connection-only flows left out); response content only for captured bodies (already redacted); no header values or request bodies. `?share=1`: id-like path segments (all digits, a UUID, or 16+ letters-and-digits with a digit) become `{id}` and no bodies are included |
@@ -194,6 +195,22 @@ The health endpoint counts incoming proxy connections only.
 Flow and HAR timings include any retry in the same request. An ordinary forward is timed
 through receipt of the response headers. Reuse saves TCP and TLS setup, so a warm request can appear
 faster even when the backend takes just as long. Paced downloads still run through body completion.
+
+### Dry run of a flow
+
+`GET /v1/sessions/{id}/flows/{flow}/explain` answers "what would the rules armed now do with this request?" without
+driving the app again. Nothing is sent, counted or recorded: rule limits, expectations, `wait`, the summary, the HAR and
+a saved run stay as they were. The reply is `{flow, decrypted, write_blocked, rules: [{id, verdict}], result}`, with no
+header value or body in it. `result` is one of:
+
+- `handled by ID`, `forwarded unchanged: ...`, `blocked: ...` or `tunnelled unread: ...`;
+- `may be handled by ID (by chance); otherwise ...` when a rule with a `probability` comes first;
+- `can't tell: ...` when a rule that could decide it matches on something that is not kept: the value of a sign-in header
+  (that it was sent is kept), or a body over 1 MB.
+
+Rules are judged with their counts and windows as they are now. The request comes from the history that `wait` reads (the
+newest 10,000 requests, about 8 MB). 404 if it is no longer there, if the connection was tunnelled, or if the session did
+not target the host at the time.
 
 ### Following flows
 

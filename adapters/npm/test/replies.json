@@ -462,6 +462,62 @@
     ],
     "title": "FlowEvent"
   },
+  "FlowExplained": {
+    "$defs": {
+      "RuleVerdict": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "verdict": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "verdict"
+        ],
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "What the rules armed now would do with a flow's request (`flows/{flow}/explain`).",
+    "properties": {
+      "decrypted": {
+        "description": "Whether this session targets the host now.",
+        "type": "boolean"
+      },
+      "flow": {
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "result": {
+        "description": "`handled by ID`, `forwarded unchanged: ...`, `blocked: ...`, `tunnelled unread: ...`, `may be handled by ID (by\nchance); otherwise ...`, or `can't tell: ...` when it depends on something that is not kept.",
+        "type": "string"
+      },
+      "rules": {
+        "description": "Every armed rule, in order.",
+        "items": {
+          "$ref": "#/$defs/RuleVerdict"
+        },
+        "type": "array"
+      },
+      "write_blocked": {
+        "description": "Whether the write block stops this request from reaching the API.",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "flow",
+      "decrypted",
+      "write_blocked",
+      "rules",
+      "result"
+    ],
+    "title": "FlowExplained",
+    "type": "object"
+  },
   "FlowsReply": {
     "$defs": {
       "Flow": {

@@ -1,5 +1,5 @@
 use fault_proxy::{
-    control::{CreateSession, FlowEvent, HealthReply, FlowsReply, Problem, SessionCreated, SessionEnded},
+    control::{CreateSession, FlowEvent, FlowExplained, HealthReply, FlowsReply, Problem, SessionCreated, SessionEnded},
     runs::{DeletedRun, RunsReply, SavedRun},
     devices::DevicesReply,
     doctor::DoctorReply,
@@ -40,7 +40,7 @@ fn main() {
                 "FlowsReply": output::<FlowsReply>(),
                 "Problem": output::<Problem>(),
                 "HealthReply": output::<HealthReply>(),
-                "FlowEvent": output::<FlowEvent>(),
+                "FlowEvent": output::<FlowEvent>(), "FlowExplained": output::<FlowExplained>(),
                 "SessionCreated": output::<SessionCreated>(), "SessionEnded": output::<SessionEnded>(),
                 "DeletedRun": output::<DeletedRun>(), "RunsReply": output::<RunsReply>(), "SavedRun": output::<SavedRun>(),
                 "DevicesReply": output::<DevicesReply>(),

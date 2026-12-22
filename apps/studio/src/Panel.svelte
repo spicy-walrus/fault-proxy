@@ -20,6 +20,15 @@
     padding: 14px 18px;
     background: var(--side);
   }
+  /* The system hides its own until you scroll, and then nothing says that there is more. */
+  aside::-webkit-scrollbar {
+    width: 10px;
+  }
+  aside::-webkit-scrollbar-thumb {
+    border: 2px solid var(--side);
+    border-radius: 5px;
+    background: var(--muted);
+  }
   header {
     display: flex;
     align-items: center;

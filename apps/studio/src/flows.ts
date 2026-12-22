@@ -34,7 +34,7 @@ export interface Outcome {
   word: string;
   /** What happened, for someone new to the word. */
   means?: string;
-  shape?: "arrow" | "wedge" | "halves" | "drop" | "stop" | "diamond" | "warning" | "pipe" | "turn" | "shield" | "cap" | "unslipped" | "hourglass" | "cross";
+  shape?: "arrow" | "wedge" | "halves" | "drop" | "stop" | "diamond" | "warning" | "pipe" | "turn" | "shield" | "cap" | "unslipped" | "hourglass" | "cross" | "sliced" | "halved";
 }
 
 const OUTCOMES: Record<string, Outcome> = {
@@ -43,6 +43,7 @@ const OUTCOMES: Record<string, Outcome> = {
   rewritten: { word: "rewritten", means: "A real answer, changed on the way back.", shape: "halves" },
   throttled: { word: "slowed", means: "A real answer, sent slowly.", shape: "drop" },
   "throttled-pending": { word: "slowing", means: "A real answer, being sent slowly now.", shape: "drop" },
+  "throttled-incomplete": { word: "slowed, cut short", means: "The slow answer ended early: the app left, or the real API broke off.", shape: "sliced" },
   blocked: { word: "blocked", means: "zesty refused to send it on.", shape: "stop" },
   "upstream-error": { word: "API error", means: "The real API could not be reached. zesty did not cause this.", shape: "warning" },
   tunnelled: { word: "tunnelled", means: "Not a host this session tests, so it passed by unread.", shape: "pipe" },
@@ -50,6 +51,7 @@ const OUTCOMES: Record<string, Outcome> = {
   refused: { word: "refused", means: "zesty would not connect to that address.", shape: "shield" },
   "tunnelled-closed": { word: "tunnel closed", means: "zesty cut this unread connection, so that it can read the next one.", shape: "cap" },
   "rewrite-skipped": { word: "rewrite skipped", means: "The change could not be made, so the app got the real answer, untouched.", shape: "unslipped" },
+  "rewrite-failed": { word: "rewrite failed", means: "The change could not be made, and the rule says to fail then: the app got a 502.", shape: "halved" },
   abandoned: { word: "app gave up", means: "The app stopped waiting before it had an answer.", shape: "hourglass" },
   dropped: { word: "connection dropped", means: "A fault on another request closed the connection they shared.", shape: "cross" },
 };

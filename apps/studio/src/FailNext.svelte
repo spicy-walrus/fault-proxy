@@ -21,7 +21,7 @@
   const WHY: Record<Problem, string> = {
     ended: "This session has ended, so nothing can be armed in it.",
     refused: "zesty refused this, so nothing was armed. Check the path: it starts with /, {id} stands for one part, and ** at the end for the rest.",
-    unsure: "zesty didn’t answer, so this may or may not be armed. fault-proxy session list counts the armed rules.",
+    unsure: "zesty didn’t answer, so this may or may not be armed. Closing the app takes it back.",
   };
 
   // svelte-ignore state_referenced_locally (the sheet is made anew for each request)
@@ -54,10 +54,9 @@
     if (busy) return;
     busy = true;
     problem = undefined;
-    const asked = wanted;
     try {
-      const rule = await invoke<Pick<Armed, "id" | "arm">>("arm", { session, wanted: asked });
-      onarmed({ ...rule, session, flow: id, wanted: asked });
+      const armed = await invoke<Armed>("arm", { session, flow: id, wanted });
+      onarmed(armed);
     } catch (why) {
       problem = why as Problem;
     } finally {
@@ -204,6 +203,7 @@
     flex-wrap: wrap;
     gap: 10px;
     margin-bottom: -14px;
+    border-top: 1px solid var(--line);
     padding: 10px 0 14px;
     background: var(--side);
   }

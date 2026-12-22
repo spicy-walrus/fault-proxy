@@ -2,6 +2,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import type { HealthReply } from "../../../adapters/npm/src/contract.ts";
   import mark from "../../../docs/assets/mark.svg";
+  import Closing from "./Closing.svelte";
   import Traffic from "./Traffic.svelte";
 
   // `Daemon` in src-tauri/src/main.rs.
@@ -58,6 +59,7 @@
     </div>
   {/if}
 </main>
+<Closing />
 
 <style>
   /* Zest dark and Orange, from docs/design/desktop-app.md. */

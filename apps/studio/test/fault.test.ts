@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Flow, FlowExplained, RuleStatus } from "../../../adapters/npm/src/contract.ts";
-import { armedHere, promise, served, settle, standing, template, type Armed, type Check, type Wanted } from "../src/fault.ts";
+import { armedHere, promise, served, settle, standing, template, worked, type Armed, type Check, type Wanted } from "../src/fault.ts";
 
 const wanted = (more: Partial<Wanted> = {}): Wanted => ({ host: "api.example.com", method: "GET", path: "/v1/bills/{id}", fault: { kind: "error", status: 503 }, once: true, ...more });
 const slow = { kind: "slow", ms: 5000 } as const;
@@ -57,7 +57,7 @@ test("a write says plainly whether the real API is called", () => {
 
 const rule = (hits: number, remaining: number | null): RuleStatus => ({ id: "studio-1", arm: 7, matches: hits, hits, remaining });
 const armed = (check?: Partial<Check>, more: Partial<Armed> = {}): Armed => ({
-  id: "studio-1", arm: 7, session: "phone", flow: 3, wanted: wanted(), ...more,
+  id: "studio-1", session: "phone", flow: 3, wanted: wanted(), ...more,
   ...(check && { check: { rule: null, served: null, explained: now("handled by studio-1", { rules: [{ id: "studio-1", verdict: "matches (at most 1 times)" }] }), ...check } }),
 });
 
@@ -78,6 +78,8 @@ test("each way of being served has its own words", () => {
   assert.equal(served(flow("abandoned", { status: null })), "Served: your app gave up after 5.2 s.");
   assert.match(served(flow("upstream-error", { status: 502 })), /real API could not be reached/);
   assert.match(served(flow("something-new")), /something-new/);
+  assert.deepEqual(["served", "failed:reset", "throttled", "abandoned", "upstream-error", "something-new"].map(o => worked(armed({ served: flow(o) }))), [true, true, true, true, false, false]);
+  assert.equal(worked(armed()), false);
   assert.deepEqual(["studio-1", "bills-down", null].map(armedHere), [true, false, false]);
 });
 

@@ -30,9 +30,17 @@ ids become `{id}`, and the path can be changed. It happens once, or every time u
   what the request after that will get. A slow answer isn't offered for a write that the session blocks: there is no real answer to slow.
 - While it is armed the mark listens and Undo is in reach, whichever session is on screen. The window asks the daemon every second, and at once
   when a row arrives, and says when it was served, when something else gets the request first, and when the rule, the session or the daemon is gone.
-- One at a time. **Closing the window leaves the rule armed,** and the app doesn't find it again: `fault-proxy disarm --all` removes a session's rules.
+- One at a time.
 
-The page can ask for these three faults only. It can't send a rule of its own, or remove one that the app didn't arm.
+**Closing undoes it.** Closing the window or choosing Quit takes back every fault this copy of the app armed, and asks first if one is still
+waiting. Closing again while it asks counts as a yes. Quit from the Dock and logging out can't be asked about: they undo it straight away.
+If that isn't possible, because the app crashed or zesty didn't answer, the next opening shows what was left, with Undo.
+
+To know its own faults from anyone else's, each open copy keeps a private list of what it armed (session, rule id, host, method, path) in
+`~/Library/Application Support/dev.zesty.studio/armed`, and holds a lock on it. A list that is locked belongs to a copy that is still open, and
+is left alone. A list is deleted once its faults are undone.
+
+The page can ask for these three faults only. It can't send a rule of its own, or undo one that its copy of the app didn't arm.
 
 To build and open it on a Mac, with Rust, CMake and Node 24:
 
@@ -197,7 +205,7 @@ as [the API describes](../spec/02-control-api.md#following-flows), and tells the
 - run the `fault-proxy` command it ships with, for Doctor and for attaching or detaching a device;
 - read the control secret the way the CLI does, and keep it on its Rust side;
 - start the daemon it ships with, and stop that one only;
-- remember its own settings, such as mood and edition.
+- remember its own settings, such as mood and edition, and the faults it armed.
 
 **It may not:**
 - have a second rule engine, proxy or flow log, or read the daemon's own files apart from the secret;
@@ -218,13 +226,15 @@ hosts and ask first, run only scripts the user picked, and not offer active scan
 - Runs are saved only when asked for. They hold what the tester wrote (rule names, check names, patterns, an optional label), with
   aliases for real hosts and paths. They have no headers, bodies, screenshots, marks or HAR.
 - Runs stay on this computer, never in a repository.
+- The app writes down the faults it armed until they are undone, so that a crash can't leave one behind unseen. Parts of a path that look
+  like ids are already `{id}` there, unless the tester put them back.
 - No analytics. Fonts ship inside the app, so opening it fetches nothing.
 
 ## Outcomes
 
 Each outcome has a shape that can be named without its colour, and the word is always beside it. **Solid: zesty did it.
 Outline: it didn't.** The shapes and words are the same in every mood and edition. Every solid shape also has a thin edge in the mood's
-text colour, so it stands out on any background.
+text colour, so it stands out on any background. An outcome the app doesn't know keeps the API's word and gets no shape, never the nearest one.
 
 | Shown as | API outcome | Meaning | Shape | Colour |
 |---|---|---|---|---|
@@ -232,9 +242,11 @@ text colour, so it stands out on any background.
 | served | `served` | zesty answered. The real API was never called | Citrus wedge | `--srv` |
 | rewritten | `rewritten` | A real answer, changed on the way back | Two halves, slipped | `--srv` |
 | rewrite skipped | `rewrite-skipped` | The change could not be made, so the app got the real answer, untouched | Two halves, not slipped, outline | `--srv` |
+| rewrite failed | `rewrite-failed` | The change could not be made, and the rule says to fail then: the app got a 502 | One half left, the other crossed out | `--srv` |
 | rerouted | `rerouted` | A rule sent it to another server instead of the real API | Turning arrow | `--srv` |
 | slowed | `throttled` | A real answer, sent slowly | Drop | `--thr` |
 | slowing | `throttled-pending` | A real answer, being sent slowly now | Drop, dripping | `--thr` |
+| slowed, cut short | `throttled-incomplete` | The slow answer ended early: the app left, or the real API broke off | Drop, sliced off above a dotted outline | `--thr` |
 | blocked | `blocked` | zesty refused to send it on | Stop sign with a bar | `--blk` |
 | refused | `refused` | zesty would not connect to that address | Shield with a cross | `--blk` |
 | failed | `failed:<kind>` | zesty broke this one on purpose | Diamond, cracked in two | `--fal` |
@@ -264,7 +276,7 @@ the app, its network half takes the mood's text colour, its citrus half and ring
 | Still | Nothing is armed: most of the day | Nothing |
 | Hello | The app opens, once | The ring draws itself, the halves meet, the dots light. Just over a second |
 | Listening | A fault is armed | A signal runs from the citrus along the network, every 3.6 seconds |
-| Served | A fault goes out, once | The segments squeeze in turn and one ring goes out |
+| Served | A fault goes out, once | The segments squeeze in turn and one ring goes out. A green tick stays |
 
 In the menu bar it has one colour: an outline when nothing is armed, half filled with a count when something is, orange for a second when a
 fault goes out, and an exclamation mark when Doctor finds a problem. The Dock icon never moves.
@@ -371,18 +383,16 @@ The app can't do these through the control API on `main` today. Each is daemon w
 
 ## Still open
 
-1. **Shapes for the other outcomes:** `throttled-incomplete` and `rewrite-failed` have none yet. Until
-   they do, show the API's word with no shape, never the nearest shape.
-2. **Telling colours apart.** Forwarded and slowed look close to someone with tritanopia. Shape and word cover it. The charts in Overview
+1. **Telling colours apart.** Forwarded and slowed look close to someone with tritanopia. Shape and word cover it. The charts in Overview
    need more than colour too.
-3. **Real against served** needs a real response to compare with. It exists only if the session captures bodies, and only for JSON up to 256 KB.
+2. **Real against served** needs a real response to compare with. It exists only if the session captures bodies, and only for JSON up to 256 KB.
    What the tab shows otherwise is not decided.
-4. **Retry timeline in Runs.** A saved run has no marks, so it can show the order of requests but not when the tester acted.
-5. **Rules files.** Whether the app may write a rules file in the user's project, and how it keeps one in step with the armed rules.
-6. **After a crash of the app,** the daemon it started may still be running. The app would then attach to it as one it doesn't own, and
+3. **Retry timeline in Runs.** A saved run has no marks, so it can show the order of requests but not when the tester acted.
+4. **Rules files.** Whether the app may write a rules file in the user's project, and how it keeps one in step with the armed rules.
+5. **After a crash of the app,** the daemon it started may still be running. The app would then attach to it as one it doesn't own, and
    nothing would stop it.
-7. **Quitting with a device attached.** The device would keep pointing at a stopped proxy. Undoing it first is the likely answer.
-8. **A daemon on another control port** isn't found. The CLI has `FAULT_PROXY_CONTROL`, which an app opened from the Dock doesn't see.
-9. **Read-only mode:** what exactly still works with an older daemon.
-10. **Updates.** Checking for one means contacting a server, an exception to talking only to the daemon. Whether it is on by default is not decided.
-11. **Following the system's light and dark setting,** and which two moods that would use.
+6. **Quitting with a device attached.** The device would keep pointing at a stopped proxy. Undoing it first is the likely answer.
+7. **A daemon on another control port** isn't found. The CLI has `FAULT_PROXY_CONTROL`, which an app opened from the Dock doesn't see.
+8. **Read-only mode:** what exactly still works with an older daemon.
+9. **Updates.** Checking for one means contacting a server, an exception to talking only to the daemon. Whether it is on by default is not decided.
+10. **Following the system's light and dark setting,** and which two moods that would use.

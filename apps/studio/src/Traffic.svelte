@@ -21,9 +21,11 @@
   let rows = $state.raw<Flow[]>([]);
   let selected = $state.raw<Flow>();
   let panel = $state<"" | "detail" | "fail">("");
-  // The one fault armed from this window. It outlives the sheet, and its session's place on screen.
-  let fault = $state.raw<Armed>();
+  // One is armed at a time, but more may be left from before. They outlive the sheet, and their session's place on screen.
+  let faults = $state.raw<Armed[]>([]);
   let trouble = $state("");
+  // The one the sheet shows.
+  const last = $derived(faults.at(-1));
   let follow = $state(true);
   let list: ReturnType<typeof FlowList>;
   let current: Channel<Message>;
@@ -48,7 +50,7 @@
   }
 
   function receive(message: Message) {
-    if (message.event !== "flows" || message.data.flows.some(f => f.rule === fault?.id)) void look();
+    if (message.event !== "flows" || message.data.flows.some(f => faults.some(a => a.id === f.rule))) void look();
     if (message.event === "flows") {
       // Dropping old rows moves the list under someone who has scrolled up, so then it is done rarely, and many at once.
       rows = merge(rows, message.data.flows, follow || rows.length > 2 * KEEP ? KEEP : Infinity);
@@ -69,46 +71,52 @@
     list.focus();
   }
 
-  /** Ask how the armed fault stands. Nothing is guessed from the rows: it may be in a session that isn't on screen. */
+  const change = (id: string, to: Partial<Armed>) => (faults = faults.map(a => (a.id === id ? { ...a, ...to } : a)));
+
+  /** Ask how each fault stands. Nothing is guessed from the rows: it may be in a session that isn't on screen. */
   async function look() {
-    const asked = fault;
-    if (!asked) return;
-    const answer = await invoke<Check>("check", { session: asked.session, flow: asked.flow, id: asked.id }).then(
-      check => ({ check: settle(asked.check, check), problem: undefined }),
-      (problem: Problem) => ({ problem }),
-    );
-    if (fault?.id === asked.id) fault = { ...fault, ...answer };
+    await Promise.all(faults.map(async asked => {
+      const answer = await invoke<Check>("check", { session: asked.session, flow: asked.flow, id: asked.id }).then(
+        check => ({ check: settle(asked.check, check), problem: undefined }),
+        (problem: Problem) => ({ problem }),
+      );
+      change(asked.id, answer);
+    }));
   }
   setInterval(look, 1000);
 
-  async function undo() {
-    const { id, arm, session } = fault!;
+  async function undo(id: string) {
     trouble = "";
     try {
-      await invoke("undo", { session, id, arm });
-      if (fault?.id === id) fault = { ...fault, undone: true };
+      await invoke("undo", { id });
+      change(id, { undone: true });
     } catch {
       trouble = "zesty didn’t answer, so this may still be armed. Try again.";
     }
   }
 
-  function dismiss() {
+  function dismiss(id: string) {
     // A used-up rule stays in its session, and a reset would arm it again.
-    if (fault && !fault.undone) void invoke("undo", { session: fault.session, id: fault.id, arm: fault.arm }).catch(() => {});
-    fault = undefined;
+    void invoke("undo", { id }).catch(() => {});
+    faults = faults.filter(a => a.id !== id);
     trouble = "";
   }
 
   function fail() {
-    if (fault && !standing(fault).live) dismiss();
+    for (const a of faults) if (!standing(a).live) dismiss(a.id);
     panel = "fail";
   }
+
+  void invoke<Armed[]>("left").then(left => {
+    faults = [...left.map(a => ({ ...a, left: true })), ...faults];
+    void look();
+  });
 
   // The default session never expires, so watching it unasked keeps nothing alive.
   watch("default");
 </script>
 
-<svelte:window onkeydown={e => e.key === "Escape" && panel && close()} />
+<svelte:window onkeydown={e => e.key === "Escape" && panel && !document.querySelector("dialog[open]") && close()} />
 
 <div class="tools">
   <label>
@@ -139,20 +147,22 @@
   <p class="again"><button onclick={() => watch(session)}>Show the new {session}</button></p>
 {/if}
 
-{#if fault && panel !== "fail"}
-  <div class="strip"><Standing {fault} {trouble} onundo={undo} ondone={() => { dismiss(); list.focus(); }} /></div>
-{/if}
+{#each faults as fault (fault.id)}
+  {#if panel !== "fail" || fault !== last}
+    <div class="strip"><Standing {fault} {trouble} onundo={() => undo(fault.id)} ondone={() => { dismiss(fault.id); list.focus(); }} /></div>
+  {/if}
+{/each}
 
 <div class="split">
   <FlowList bind:this={list} {rows} bind:follow {selected} onselect={(flow, show) => { selected = flow; if (show || panel) panel = "detail"; }} />
-  {#if panel === "fail" && fault}
+  {#if panel === "fail" && last}
     <Panel title="Fail this next time" onclose={close}>
-      <Standing {fault} {trouble} onundo={undo} ondone={() => { dismiss(); close(); }} focus />
-      {#if fault.flow !== selected?.id && standing(fault).live}<p class="one">One at a time: undo this one to fail another.</p>{/if}
+      <Standing fault={last} {trouble} onundo={() => undo(last.id)} ondone={() => { dismiss(last.id); close(); }} focus />
+      {#if last.flow !== selected?.id && standing(last).live}<p class="one">One at a time: undo this one to fail another.</p>{/if}
     </Panel>
   {:else if panel === "fail" && selected}
     <Panel title="Fail this next time" onclose={close}>
-      <FailNext flow={selected} {session} ended={link === "end" || link === "missing"} onarmed={armed => { fault = armed; void look(); }} onclose={close} />
+      <FailNext flow={selected} {session} ended={link === "end" || link === "missing"} onarmed={armed => { faults = [...faults, armed]; void look(); }} onclose={close} />
     </Panel>
   {:else if panel && selected}
     <Detail flow={selected} onclose={close} onfail={fail} />

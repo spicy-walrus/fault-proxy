@@ -2,7 +2,7 @@ name: Studio
 # The desktop app, checked only when something it is built from changes.
 on:
   pull_request:
-    paths: ["apps/studio/**", "src/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "adapters/npm/src/contract.ts", "docs/assets/mark.svg", ".github/workflows/studio.yml"]
+    paths: ["apps/studio/**", "src/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "adapters/npm/src/contract.ts", "docs/assets/mark*.svg", ".github/workflows/studio.yml"]
 permissions: { contents: read }
 jobs:
   check:

@@ -17,10 +17,9 @@ export interface Check {
 }
 export type Problem = "ended" | "refused" | "unsure";
 
-/** A fault armed from this window, and what was last heard of it. */
+/** A fault this copy of the app armed (`Entry` in journal.rs), and what was last heard of it. */
 export interface Armed {
   id: string;
-  arm: number;
   session: string;
   /** The request it was made from. */
   flow: number;
@@ -28,6 +27,8 @@ export interface Armed {
   check?: Check;
   problem?: Problem;
   undone?: boolean;
+  /** Armed the last time the app was open, and not undone then. */
+  left?: boolean;
 }
 
 /** Whether a rule was armed in this app (`OURS` in main.rs). */
@@ -71,7 +72,7 @@ export function promise(w: Wanted, now: FlowExplained | null): { text: string; a
           : `The one after that is up to the rules already armed. In zesty’s words: ${now.result}`;
 
   if (!isWrite(w.method)) return { text, after, possible: true };
-  if (w.fault.kind !== "slow") return { text, after, possible: true, write: "This is a write. It doesn’t reach the real API, so nothing changes there." };
+  if (w.fault.kind !== "slow") return { text, after, possible: true, write: "This would change something on the server. It doesn’t reach the real API, so nothing changes there." };
   if (now?.write_blocked) {
     return { text: `This session lets no such ${w.method} through to the real API, so there is no real answer to slow down.`, after: "Pick an error or no connection instead.", possible: false };
   }
@@ -79,7 +80,7 @@ export function promise(w: Wanted, now: FlowExplained | null): { text: string; a
     text,
     after,
     possible: true,
-    write: now ? "This is a write, and the real API will be called: it really happens there." : "This is a write. If this session doesn’t let it through, zesty blocks it instead of slowing it.",
+    write: now ? "This changes something on the server, and the real API will be called: it really happens there." : "This changes something on the server. If this session doesn’t let it through, zesty blocks it instead of slowing it.",
   };
 }
 
@@ -96,8 +97,19 @@ export function served(flow: Flow): string {
 /** `next`, still knowing the served request once the daemon has dropped it. A rule with no hits was reset: it starts again. */
 export const settle = (last: Check | undefined, next: Check): Check => ({ ...next, served: next.served ?? (next.rule?.hits === 0 ? null : (last?.served ?? null)) });
 
-/** How an armed fault stands. `live`: it can still handle a request. `but`: why that may not happen. */
-export function standing(a: Armed): { live: boolean; text: string; but?: string } {
+export interface Standing {
+  /** It can still handle a request. */
+  live: boolean;
+  text: string;
+  /** Why that may not happen. */
+  but?: string;
+}
+
+/** Whether the fault did what it was armed to do. */
+export const worked = (a: Armed) => !!a.check?.served && served(a.check.served).startsWith("Served");
+
+/** How an armed fault stands. */
+export function standing(a: Armed): Standing {
   const { wanted: w, check, problem } = a;
   const rule = check?.rule;
   const live = !a.undone && problem !== "ended" && (!check || (!!rule && rule.remaining !== 0));

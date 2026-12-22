@@ -37,6 +37,10 @@
         <path class="line" d="M5.500 2.500h13M5.500 21.500h13M7.500 2.500c0 5 4.500 6 4.500 9.500s-4.500 4.500-4.500 9.500M16.500 2.500c0 5-4.500 6-4.500 9.500s4.500 4.500 4.500 9.500" />
       {:else if shown.shape === "cross"}
         <path class="line" d="M.8 12h5.700M17.500 12h5.700M9 9l6 6M15 9l-6 6" />
+      {:else if shown.shape === "sliced"}
+        <path class="solid slowed" d="M12 1.800c2.600 3.400 4.600 5.900 5.500 8.200H6.500c.900-2.300 2.900-4.800 5.500-8.200Z" /><path class="line dripped" d="M6 14.500a6 6 0 0 0 12 0" />
+      {:else if shown.shape === "halved"}
+        <path class="solid served" d="M10.800 5.500v13a6.500 6.500 0 0 1 0-13Z" /><path class="line unchanged" d="M14.500 8.500l6 7M20.500 8.500l-6 7" />
       {/if}
     </svg>
   {/key}
@@ -76,6 +80,10 @@
   }
   .line.unchanged {
     stroke: #e67e06;
+  }
+  .line.dripped {
+    stroke: #2e8ff0;
+    stroke-dasharray: 2.800 3.900;
   }
   .served {
     fill: #e67e06;

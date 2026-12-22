@@ -97,7 +97,7 @@ enum Command {
     },
     /// Validate a rules document locally (no daemon needed).
     Lint { file: PathBuf },
-    /// Offline rule questions (no daemon, no counters touched).
+    /// Questions about rules. Nothing is sent and no counter moves.
     Rules {
         #[command(subcommand)]
         action: RulesAction,
@@ -357,10 +357,17 @@ The QR code and file hold this phone's private key; don't share them.", peer.nam
 enum RulesAction {
     /// Which rule would handle a request, and why the others don't: target, write policy, each rule's verdict.
     /// e.g. `fault-proxy rules explain app.yaml GET https://api.example.com/v2/bills/42`
+    /// With a daemon: `rules explain --flow 42` asks what the rules armed now would do with a request already seen.
     Explain {
-        file: PathBuf,
-        method: String,
-        url: String,
+        #[arg(required_unless_present = "flow")]
+        file: Option<PathBuf>,
+        #[arg(required_unless_present = "flow")]
+        method: Option<String>,
+        #[arg(required_unless_present = "flow")]
+        url: Option<String>,
+        /// A flow of the session (its id, from `flows`), judged by the session's own rules and counts.
+        #[arg(long, conflicts_with_all = ["file", "method", "url", "headers", "body"])]
+        flow: Option<u64>,
         /// A request header, `Name: value` (repeatable).
         #[arg(long = "header")]
         headers: Vec<String>,
@@ -604,7 +611,12 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::Rules { action: RulesAction::Explain { file, method, url, headers, body } } => {
+        Command::Rules { action: RulesAction::Explain { flow: Some(id), .. } } => {
+            print(&Client::from_env(&dir)?.ok("GET", &format!("{session}/flows/{id}/explain"), None).await?);
+            Ok(())
+        }
+        Command::Rules { action: RulesAction::Explain { file, method, url, headers, body, flow: None } } => {
+            let (Some(file), Some(method), Some(url)) = (file, method, url) else { anyhow::bail!("needs FILE METHOD URL, or --flow ID") };
             let doc = rules::parse(&client::read_document(&file)?).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
             print(&fault_proxy::engine::explain_request(&doc, &method, &url, &headers, body.as_deref()).map_err(anyhow::Error::msg)?);
             Ok(())

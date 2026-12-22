@@ -320,3 +320,24 @@ fn a_daemon_stopped_before_it_answers_is_named_as_the_reason() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && err.contains("the daemon stopped") && err.contains("runs list"), "{err}");
 }
+
+#[test]
+fn rules_explain_asks_the_daemon_about_a_flow_or_reads_a_file_never_both() {
+    let (addr, seen) = stub_daemon(|_, _| r#"{"flow":42,"result":"handled by down"}"#.into());
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
+            .args(args)
+            .env_remove("FAULT_PROXY_SESSION")
+            .env("FAULT_PROXY_HOME", std::env::temp_dir())
+            .env("FAULT_PROXY_CONTROL", &addr)
+            .env("FAULT_PROXY_SECRET", "x")
+            .output()
+            .expect("run fault-proxy")
+    };
+    let out = run(&["--session", "lane", "rules", "explain", "--flow", "42"]);
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("handled by down"), "{out:?}");
+    for bad in [&["rules", "explain"][..], &["rules", "explain", "app.yaml", "GET"], &["rules", "explain", "app.yaml", "GET", "https://h/", "--flow", "42"], &["rules", "explain", "--flow", "42", "--body", "{}"]] {
+        assert_eq!(run(bad).status.code(), Some(2), "{bad:?}");
+    }
+    assert_eq!(*seen.lock().expect("seen"), ["GET /v1/sessions/lane/flows/42/explain"]);
+}

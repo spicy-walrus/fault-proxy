@@ -3,7 +3,8 @@
 
 use std::time::{Duration, Instant};
 
-use fault_proxy::engine::{Decision, Engine, Request};
+use fault_proxy::engine::{Decision, Engine, Explained, Request};
+use fault_proxy::flows::{Flow, FlowLog, NewFlow};
 use fault_proxy::rules::{self, Action};
 use serde_json::json;
 
@@ -517,7 +518,7 @@ rules:
 
 #[test]
 fn explain_names_the_rule_and_why_the_others_dont_match() {
-    let (mut e, now) = engine("version: 1\ntargets: [api.example.com]\nrules:\n  - id: bills\n    match: { method: GET, path: /v2/bills }\n    respond: { status: 503 }\n    limits: { times: 1, after: 0 }\n  - id: post-only\n    match: { method: POST, path: /v2/bills }\n    block: {}\n");
+    let (e, now) = engine("version: 1\ntargets: [api.example.com]\nrules:\n  - id: bills\n    match: { method: GET, path: /v2/bills }\n    respond: { status: 503 }\n    limits: { times: 1, after: 0 }\n  - id: post-only\n    match: { method: POST, path: /v2/bills }\n    block: {}\n");
     let x = e.explain(&get("/v2/bills"), now);
     assert_eq!(x["result"], "handled by bills");
     assert_eq!(x["rules"][0]["verdict"], "matches (at most 1 times)");
@@ -527,7 +528,7 @@ fn explain_names_the_rule_and_why_the_others_dont_match() {
     let t = e.explain(&Request { host: "cdn.example.net", method: "GET", path: "/x", ..Default::default() }, now);
     assert!(t["result"].as_str().unwrap().starts_with("tunnelled"), "{t}");
     // A rule that reaches the backend only skips a write; a read it handles, and its limits are spelled out.
-    let (mut e, now) = engine("version: 1
+    let (e, now) = engine("version: 1
 targets: [api.example.com]
 rules:
   - id: slow
@@ -556,4 +557,172 @@ fn explain_reads_the_host_from_any_url_form() {
         assert!(fault_proxy::engine::explain_request(&doc, "GET", bad, &[], None).is_err(), "{bad}");
     }
     assert!(fault_proxy::engine::is_write("post") && !fault_proxy::engine::is_write("Head"));
+}
+
+/// The flow row the proxy records for `req`, decided by `e` at `at`.
+fn seen(e: &mut Engine, req: &Request<'_>, at: Instant) -> Flow {
+    e.decide(req, at);
+    row(req, at)
+}
+
+fn row(req: &Request<'_>, at: Instant) -> Flow {
+    let mut log = FlowLog::default();
+    let id = log.record(NewFlow { host: req.host.into(), method: Some(req.method.into()), path: Some(req.path.into()), outcome: "forwarded".into(), ..Default::default() }, at);
+    log.get(id).unwrap()
+}
+
+fn verdicts(x: &Explained) -> Vec<&str> {
+    x.rules.iter().map(|r| r.verdict.as_str()).collect()
+}
+
+const API: &str = "version: 1\ntargets: [api.example.com]\n";
+
+#[test]
+fn a_dry_run_judges_the_kept_request_by_the_rules_armed_now() {
+    let (mut e, now) = engine(API);
+    let headers = [("X-Plan".to_string(), "gold".to_string())];
+    let body = json!({"kind": "gas"});
+    let req = Request { method: "PUT", query: Some("page=2"), headers: &headers, body: Some(&body), body_len: 14, ..get("/bills") };
+    let f = seen(&mut e, &req, now);
+    let x = e.explain_flow(&f, now).unwrap();
+    assert!(x.decrypted && x.write_blocked && x.result.starts_with("blocked"), "nothing is armed, and it is a write: {x:?}");
+    let rule = "version: 1\nrules:\n  - id: all\n    match: { path: /bills, method: PUT, query: { page: '2' }, headers: { x-plan: gold }, body: [{ pointer: /kind, equals: gas }] }\n    respond: { status: 503 }\n";
+    e.arm_all(rules::parse(rule).unwrap().rules, vec![], now).unwrap();
+    assert_eq!(e.explain_flow(&f, now).unwrap().result, "handled by all", "query, header and body are the kept ones");
+    e.disarm_all();
+    e.arm_all(rules::parse(&rule.replace("gas", "power")).unwrap().rules, vec![], now).unwrap();
+    assert_eq!(verdicts(&e.explain_flow(&f, now).unwrap()), ["no match: body"]);
+}
+
+#[test]
+fn a_dry_run_says_cant_tell_instead_of_guessing_at_what_is_not_kept() {
+    let doc = "rules:
+  - { id: sent, match: { path: /sent, headers: { authorization: { regex: '.+' } } }, block: {} }
+  - { id: token, match: { path: /pay, headers: { Authorization: Bearer abc } }, block: {} }
+  - { id: any, match: { path: /pay }, respond: { status: 500 } }
+";
+    let (mut e, now) = engine(&format!("{API}{doc}"));
+    let auth = |v: &str| [("authorization".to_string(), v.to_string())];
+    let token = auth("Bearer abc");
+    let f = seen(&mut e, &Request { headers: &token, ..get("/pay") }, now);
+    let x = e.explain_flow(&f, now).unwrap();
+    assert_eq!(x.result, "can't tell: rule token could handle it, but matches on header Authorization, which is not kept");
+    assert_eq!(verdicts(&x), ["no match: path", "can't tell: it matches on header Authorization, which is not kept", "matches"]);
+    assert!(!json!(x).to_string().contains("Bearer"), "no value in the reply");
+    // It was sent: that much is kept. So is that it was not, or was empty.
+    let f = seen(&mut e, &Request { headers: &token, ..get("/sent") }, now + Duration::from_millis(1));
+    assert_eq!(e.explain_flow(&f, now).unwrap().result, "handled by sent");
+    let f = seen(&mut e, &get("/pay"), now + Duration::from_millis(2));
+    assert_eq!(e.explain_flow(&f, now).unwrap().result, "handled by any", "no such header, so the token rule can't match");
+    let cookie = [("cookie".to_string(), "a=b".to_string())];
+    let f = seen(&mut e, &Request { headers: &cookie, ..get("/pay") }, now + Duration::from_micros(2500));
+    assert_eq!(e.explain_flow(&f, now).unwrap().result, "handled by any", "another header's hidden value says nothing about this one");
+    let empty = auth("");
+    let f = seen(&mut e, &Request { headers: &empty, ..get("/sent") }, now + Duration::from_millis(3));
+    assert!(e.explain_flow(&f, now).unwrap().result.starts_with("forwarded"), "an empty value doesn't match .+");
+    // A rule that decides first makes the unknown one irrelevant.
+    let first = rules::parse("version: 1\nrules:\n  - { id: first, match: { path: /pay }, respond: { status: 200 } }\n").unwrap().rules.remove(0);
+    e.arm(first, true, now).unwrap();
+    let f = seen(&mut e, &Request { headers: &token, ..get("/pay") }, now + Duration::from_millis(4));
+    assert_eq!(e.explain_flow(&f, now).unwrap().result, "handled by first");
+}
+
+#[test]
+fn a_dry_run_cant_tell_about_a_body_too_big_to_keep() {
+    let (mut e, now) = engine(&format!("{API}rules:\n  - {{ id: b, match: {{ path: /big, body: [{{ pointer: /a, equals: 1 }}] }}, block: {{}} }}\n"));
+    let body = json!({"a": 2});
+    let post = |path, body_len| Request { method: "POST", body: Some(&body), body_len, ..get(path) };
+    let f = seen(&mut e, &post("/big", 1024 * 1024 + 1), now);
+    assert_eq!(e.explain_flow(&f, now).unwrap().result, "can't tell: rule b could handle it, but matches on the body, which is not kept");
+    let f = seen(&mut e, &post("/other", 1024 * 1024 + 1), now + Duration::from_millis(1));
+    assert_eq!(verdicts(&e.explain_flow(&f, now).unwrap()), ["no match: path"], "another part already says no");
+    let f = seen(&mut e, &post("/big", 7), now + Duration::from_millis(2));
+    assert_eq!(verdicts(&e.explain_flow(&f, now).unwrap()), ["no match: body"], "a kept body is read");
+}
+
+#[test]
+fn a_dry_run_reads_the_counts_and_moves_none() {
+    let doc = "rules:
+  - { id: once, match: { path: /a }, block: {}, limits: { times: 1 } }
+  - { id: later, match: { path: /a }, block: {}, limits: { after: 2 } }
+  - { id: brief, match: { path: /a }, block: {}, limits: { window_ms: 50 } }
+expect:
+  - { name: a, match: { path: /a }, count: 1 }
+";
+    let (mut e, now) = engine(&format!("{API}{doc}"));
+    let f = seen(&mut e, &get("/a"), now); // uses up `once`
+    let before = (e.rules(), e.verify());
+    for _ in 0..3 {
+        let x = e.explain_flow(&f, now).unwrap();
+        assert_eq!(verdicts(&x)[..2], ["passed over: used up (1 of 1)", "passed over: skips its first 2 matches (0 so far)"]);
+        assert_eq!(x.result, "handled by brief");
+    }
+    assert_eq!(e.explain_flow(&f, now + Duration::from_millis(50)).unwrap().result, "handled by brief", "the window's last moment");
+    let x = e.explain_flow(&f, now + Duration::from_millis(51)).unwrap();
+    assert_eq!((verdicts(&x)[2], x.result.starts_with("forwarded")), ("passed over: its window_ms is over", true), "judged by the time now");
+    assert_eq!((e.rules(), e.verify()), before);
+    assert_eq!(e.count_matching(&rules::parse("version: 1\nrules: [{ match: { path: /a }, block: {} }]").unwrap().rules[0].matcher, now).unwrap(), 1, "still one request seen");
+    // The next real requests go as if nobody had looked: `later` starts on its third match.
+    let later: Vec<_> = (0..3).map(|_| e.decide(&get("/a"), now + Duration::from_secs(1))).map(|d| rule_id(&d).map(str::to_string)).collect();
+    assert_eq!(later, [None, None, Some("later".into())]);
+}
+
+#[test]
+fn a_dry_run_never_promises_a_draw_and_never_takes_one() {
+    let doc = "rules:
+  - { id: maybe, match: { path: /a }, block: {}, limits: { probability: 0.5 } }
+  - { id: sure, match: { path: /a }, respond: { status: 500 }, limits: { probability: 1.0 } }
+  - { id: after, match: { path: /a }, block: {}, limits: { probability: 0.5 } }
+";
+    let run = |look: bool| {
+        let (mut e, now) = engine(&format!("{API}{doc}"));
+        let mut out = Vec::new();
+        for i in 0..20 {
+            let at = now + Duration::from_millis(i);
+            let d = e.decide(&get("/a"), at);
+            out.push(rule_id(&d).map(str::to_string));
+            if look {
+                assert_eq!(e.explain_flow(&row(&get("/a"), at), now).unwrap().result, "may be handled by maybe (by chance); otherwise handled by sure");
+            }
+        }
+        out
+    };
+    let plain = run(false);
+    assert!(plain.contains(&Some("maybe".into())) && plain.contains(&Some("sure".into())), "the draw goes both ways: {plain:?}");
+    assert_eq!(run(true), plain, "looking takes no draw");
+}
+
+#[test]
+fn a_dry_run_shows_whether_allow_writes_lets_a_write_through() {
+    let (mut e, now) = engine(&format!("{API}allow_writes: [{{ method: POST, path: /ok }}]\nrules:\n  - {{ id: slow, match: {{ path: '/{{x}}' }}, throttle: {{ latency_ms: 1 }} }}\n"));
+    let post = |path| Request { method: "POST", ..get(path) };
+    let f = seen(&mut e, &post("/ok"), now);
+    let x = e.explain_flow(&f, now).unwrap();
+    assert_eq!((x.write_blocked, x.result.as_str()), (false, "handled by slow"));
+    let f = seen(&mut e, &post("/no"), now + Duration::from_millis(1));
+    let x = e.explain_flow(&f, now).unwrap();
+    assert!(x.write_blocked && x.result.starts_with("blocked") && x.rules[0].verdict.contains("allow_writes"), "{x:?}");
+}
+
+#[test]
+fn a_dry_run_refuses_a_request_it_does_not_have() {
+    let (mut e, now) = engine(API);
+    let req = get("/a");
+    let f = seen(&mut e, &req, now);
+    assert!(e.explain_flow(&f, now).is_ok());
+    let tunnelled = Flow { method: None, path: None, ..f.clone() };
+    assert!(e.explain_flow(&tunnelled, now).unwrap_err().contains("not decrypted"));
+    // Never another request's: each part of the link has to fit.
+    for other in [row(&req, now + Duration::from_nanos(1)), row(&Request { method: "HEAD", ..req.clone() }, now), row(&Request { host: "x.example.com", ..req.clone() }, now), row(&get("/b"), now)] {
+        assert!(e.explain_flow(&other, now).unwrap_err().contains("not kept"), "{other:?}");
+    }
+    // Two that can't be told apart: neither.
+    seen(&mut e, &Request { query: Some("x=1"), ..req.clone() }, now);
+    assert!(e.explain_flow(&f, now).is_err());
+    let (mut e, now) = engine(API);
+    let f = seen(&mut e, &req, now);
+    for i in 1..=10_000 {
+        e.decide(&req, now + Duration::from_millis(i));
+    }
+    assert!(e.explain_flow(&f, now).unwrap_err().contains("too old"), "pushed out by newer ones");
 }

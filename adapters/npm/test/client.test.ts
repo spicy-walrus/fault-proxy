@@ -12,12 +12,13 @@ import { FaultProxy, FaultProxyError, faultProxyFixtures, Session } from "../src
 
 import { Ajv2020 } from "ajv/dist/2020.js";
 import replies from "./replies.json" with { type: "json" };
-import type { FlowEvent, FlowsReply, HealthReply, Problem } from "../src/index.ts";
+import type { FlowEvent, FlowExplained, FlowsReply, HealthReply, Problem } from "../src/index.ts";
 
 const ajv = new Ajv2020({ validateFormats: false });
 const isPage = ajv.compile<FlowsReply>(replies.FlowsReply);
 const isProblem = ajv.compile<Problem>(replies.Problem);
 const isHealth = ajv.compile<HealthReply>(replies.HealthReply);
+const isExplained = ajv.compile<FlowExplained>(replies.FlowExplained);
 const isFlowEvent = ajv.compile<FlowEvent>(replies.FlowEvent);
 
 const BIN = process.env.FAULT_PROXY_BIN ?? resolve(import.meta.dirname, "../../../target/debug/fault-proxy");
@@ -119,6 +120,24 @@ test("the new session options, flow filters and end({ har }) reach the daemon", 
   assert.equal(ended.har?.log.entries.length, 2, "the HAR comes back with the end");
   assert.equal(ended.harError, undefined);
   await assert.rejects(fp.createSession("npm-c", { port: 0, redact: "x" as unknown as string[] }), FaultProxyError, "the daemon checks types");
+});
+
+test("explain says what the armed rules would do with a flow, and counts nothing", async () => {
+  const fp = await FaultProxy.connect();
+  const s = await fp.createSession("npm-explain", { port: 0, document: DOC });
+  await getVia(s.port!, "api.example.test", "/v1/status");
+  const [flow] = await s.flows();
+  const before = await s.summary();
+  const explained = await s.explain(flow.id);
+  assert.ok(isExplained(explained), ajv.errorsText(isExplained.errors));
+  assert.equal(explained.flow, flow.id);
+  assert.equal(explained.rules[0].verdict, "passed over: used up (1 of 1)");
+  assert.match(explained.result, /^forwarded unchanged/);
+  assert.deepEqual(await s.summary(), before);
+  await s.arm({ id: "again", match: { path: "/v1/status" }, respond: { status: 500 } });
+  assert.equal((await s.explain(flow.id)).result, "handled by again");
+  await assert.rejects(s.explain(flow.id + 1), (e: unknown) => e instanceof FaultProxyError && e.status === 404);
+  await s.end();
 });
 
 test("a share-safe HAR hides ids, and one from a daemon that ignored share is never handed over", async () => {

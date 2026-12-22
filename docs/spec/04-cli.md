@@ -12,6 +12,7 @@ One binary, `fault-proxy`. Every command that talks to a running daemon uses the
 | `fault-proxy arm FILE` / `disarm ID \| --all` | Arm a rules document into the session (warnings say what it won't do in a running session); disarm |
 | `fault-proxy lint FILE` | Validate a rules document, fixtures included (no daemon) |
 | `fault-proxy rules explain FILE METHOD URL [--header 'Name: value']... [--body JSON]` | Which rule would handle that request, and why the others don't (no daemon, no counters) |
+| `fault-proxy rules explain --flow ID` | What the session's armed rules would do now with a request already seen. [Nothing is sent or counted](02-control-api.md#dry-run-of-a-flow) |
 | `fault-proxy flows [--path P] [--method M] [--status N] [--rule R] [--outcome O] [--since ID] [--limit N]` / `flow ID [--curl]` | Flows, newest first (redacted); with `--since`, the oldest page after that id, so polling skips nothing still kept (the newest 10,000 per session; a paced flow changes in place, re-read it by id) |
 | `fault-proxy wait --path P [--method M] [--count n] [--timeout-ms 30000]` | Until requests matching arrive (from the last arm or reset) |
 | `fault-proxy mark` | A mark in the session's time, to take right before an action |

@@ -4,8 +4,8 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import type { CreateSession, HealthReply, Flow, FlowsReply, Match, Rule, SessionCreated, SessionEnded } from "./contract.ts";
-export type { CreateSession, HealthReply, FlowEvent, Flow, FlowsReply, Match, Problem, Rule, SessionCreated, SessionEnded, RunReceipt, SavedRun, RunsReply, DeletedRun } from "./contract.ts";
+import type { CreateSession, HealthReply, Flow, FlowExplained, FlowsReply, Match, Rule, SessionCreated, SessionEnded } from "./contract.ts";
+export type { CreateSession, HealthReply, FlowEvent, FlowExplained, Flow, FlowsReply, Match, Problem, Rule, SessionCreated, SessionEnded, RunReceipt, SavedRun, RunsReply, DeletedRun } from "./contract.ts";
 
 type InEveryVersion = "version" | "proxy" | "ca_sha256" | "sessions";
 export type Health = Pick<HealthReply, InEveryVersion> & Partial<HealthReply>;
@@ -264,6 +264,14 @@ export class Session {
   async flows(filter: FlowFilter = {}): Promise<Flow[]> {
     const q = new URLSearchParams(Object.entries(filter).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v)]));
     return (await this.#fp.call<FlowsReply>("GET", this.#path(`/flows?${q}`))).flows;
+  }
+
+  /**
+   * What the rules armed now would do with the request of flow `id`. Nothing is sent, counted or recorded. `result`
+   * starts with "can't tell" when it depends on something that is not kept, such as a sign-in header's value.
+   */
+  explain(id: number): Promise<FlowExplained> {
+    return this.#fp.call("GET", this.#path(`/flows/${id}/explain`), undefined, "explain");
   }
 
   /**

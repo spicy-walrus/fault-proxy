@@ -443,7 +443,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 ca_sha256: fingerprint(shared.ca.cert_der()),
                 sessions,
                 orphaned_flows,
-                features: vec!["har_share".into(), "flow_stream".into(), "saved_runs_v1".into(), "devices".into(), "change_answer".into()],
+                features: vec!["har_share".into(), "flow_stream".into(), "saved_runs_v1".into(), "devices".into(), "change_answer".into(), "fail".into()],
                 started_by: shared.config.started_by.clone(),
                 open_connections,
                 active_sessions,
@@ -619,13 +619,29 @@ async fn route(req: Request, c: &Control) -> Response {
                 Err(e @ rules::RulesError::Parse(_)) => return problem(StatusCode::BAD_REQUEST, e.to_string()),
                 Err(rules::RulesError::Invalid(problems)) => return problem(StatusCode::UNPROCESSABLE_ENTITY, problems.join("; ")),
             };
-            let first = !query.contains("position=last");
+            let position = query_param(&query, "position");
             let mut g = sessions!();
             let engine = &mut session!(g, name).engine;
-            match engine.arm(rule.clone(), first, now) {
+            // Unasked, a rule that would let a request go on doesn't go ahead of a `fail` that said what will happen to it.
+            let behind = if crate::engine::lets_go_on(&rule.action) { engine.behind_answers(&rule.matcher, false, now) } else { 0 };
+            let place = match position.as_deref() {
+                Some("last") => usize::MAX,
+                Some("first") => 0,
+                None => behind,
+                Some(_) => return problem(StatusCode::BAD_REQUEST, "position is first or last"),
+            };
+            let ahead = if position.as_deref() == Some("last") { Vec::new() } else { engine.ahead(&rule.matcher, behind, now).0 };
+            match engine.arm_at(rule.clone(), place, false, now) {
                 Ok(id) => {
                     shared.retarget();
-                    let warnings = engine.rule_warnings(&[Rule { id: Some(id.clone()), ..rule }]);
+                    let mut warnings = engine.rule_warnings(&[Rule { id: Some(id.clone()), ..rule }]);
+                    if !ahead.is_empty() {
+                        warnings.push(if place == 0 {
+                            format!("armed first, as asked, so a request gets past a fault: {}", ahead.join(" ").replace(" still ", " otherwise "))
+                        } else {
+                            format!("armed behind a fault that is still on: {}", ahead.join(" "))
+                        });
+                    }
                     let arm = engine.arm_of(&id);
                     reply(StatusCode::CREATED, json!({"id": id, "arm": arm, "warnings": warnings}))
                 }
@@ -823,6 +839,36 @@ async fn route(req: Request, c: &Control) -> Response {
                     out.id = out.rule.id.clone();
                     out.arm = out.id.as_deref().and_then(|id| s.engine.arm_of(id));
                     out.replaced = replaced;
+                    shared.retarget();
+                    reply(StatusCode::CREATED, json!(out))
+                }
+                Err(e) => problem(StatusCode::CONFLICT, e),
+            }
+        }
+        (&Method::POST, ["v1", "sessions", name, "fail"]) => {
+            let ask: crate::fail::Ask = match serde_json::from_slice(&body) {
+                Ok(a) => a,
+                Err(e) => return problem(StatusCode::BAD_REQUEST, format!("expected {{what, method?, path?, host?, status?, seconds?, list?, times?, until_undone?, then_real?, id?, guess?, arm?}}: {e}")),
+            };
+            let mut g = sessions!();
+            let s = session!(g, name);
+            let mut out = match crate::fail::plan(&ask, s) {
+                Ok(p) => p,
+                Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e),
+            };
+            // As strict as for a rule that somebody wrote.
+            if let Err(e) = rules::parse_rule(json!(out.rule)) {
+                return problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string());
+            }
+            if !ask.arm {
+                return reply(StatusCode::OK, json!(out));
+            }
+            let id = ask.id.unwrap_or_else(|| s.engine.fail_id());
+            out.rule.id = Some(id.clone());
+            match s.engine.arm_at(out.rule.clone(), out.place, true, now) {
+                Ok(id) => {
+                    out.arm = s.engine.arm_of(&id);
+                    out.id = Some(id);
                     shared.retarget();
                     reply(StatusCode::CREATED, json!(out))
                 }

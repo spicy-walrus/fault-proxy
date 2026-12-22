@@ -50,6 +50,10 @@ impl Captures {
     pub fn get(&self, flow: u64) -> Option<&std::sync::Arc<Captured>> {
         self.0.iter().find(|c| c.flow == flow)
     }
+    /// The newest one that `like` says yes to.
+    pub fn newest(&self, like: impl Fn(&Captured) -> bool) -> Option<&std::sync::Arc<Captured>> {
+        self.0.iter().rev().find(|c| like(c))
+    }
     pub fn clear(&mut self) {
         self.0.clear();
     }

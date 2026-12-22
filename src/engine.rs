@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::rules::{
-    Action, Answer, BodyCheck, Count, Destination, Document, Expectation, HeaderMatch, Match, PathPattern, QueryMatch, Rule, WriteAllowance, climbs, host_matches,
+    Action, Answer, BodyCheck, Count, Destination, Document, Expectation, Forward, HeaderMatch, Match, PathPattern, QueryMatch, Rule, WriteAllowance, climbs, host_matches,
 };
 
 /// What the proxy knows about a request when it asks the engine.
@@ -29,6 +29,19 @@ pub struct Request<'a> {
     pub body_len: usize,
 }
 
+impl Request<'_> {
+    /// The method of the request a browser asks about first, if this is that question (a CORS preflight).
+    fn asks_for(&self) -> Option<&str> {
+        let header = |name: &str| self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+        header("access-control-request-method").filter(|_| self.method.eq_ignore_ascii_case("OPTIONS") && header("origin").is_some())
+    }
+}
+
+/// Whether `m` is meant for `req`. A browser's question is not the app's own request: only what names OPTIONS means it.
+fn meant_for(m: &Match, req: &Request<'_>) -> bool {
+    req.asks_for().is_none() || m.method.as_ref().is_some_and(|ms| ms.contains("OPTIONS"))
+}
+
 /// The engine's answer.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)] // one per request, never stored in bulk
@@ -43,6 +56,9 @@ pub enum Decision {
     NotAllowedThere { arm: u64, rule_id: String, host: String },
     /// A write (POST, PUT, PATCH, DELETE) to a target host that no rule answers and nothing allows.
     Blocked,
+    /// A browser asks whether a page may send a request with this method, and that one would be answered here: so is this,
+    /// with a yes. It is no request of the app's.
+    Question { method: String },
 }
 
 /// Small, seedable, dependency-free PRNG (SplitMix64) so `probability` limits are reproducible.
@@ -94,6 +110,8 @@ struct Armed {
     rule: Rule,
     /// Made from a flow: its host and path are real traffic, not what the tester wrote.
     from_flow: bool,
+    /// Made by `fail`, whose words say what will happen: nothing goes ahead of it unasked that would let its request through.
+    by_fail: bool,
     compiled: Compiled,
     armed_at: Instant,
     matches: u64,
@@ -108,6 +126,47 @@ enum Skip {
 }
 
 impl Armed {
+    /// Whether it can still act, and might be for a request that `m` matches.
+    fn may_share(&self, m: &Match, now: Instant) -> bool {
+        let o = &self.rule.matcher;
+        let host = o.host.as_deref().zip(m.host.as_deref()).is_none_or(|(a, b)| host_matches(a, b) || host_matches(b, a));
+        let method = o.method.as_ref().zip(m.method.as_ref()).is_none_or(|(a, b)| methods(a).iter().any(|x| b.contains(x)));
+        let path = m.path.as_deref().and_then(|p| PathPattern::parse(p).ok());
+        matches!(self.skip(now), None | Some(Skip::After)) && host && method && self.compiled.path.as_ref().zip(path.as_ref()).is_none_or(|(a, b)| a.overlaps(b))
+    }
+
+    /// Whether it keeps a write from its real backend that both it and `m` match.
+    fn keeps_a_write(&self, m: &Match) -> bool {
+        let write = match (&self.rule.matcher.method, &m.method) {
+            (None, None) => true,
+            (Some(one), None) | (None, Some(one)) => methods(one).iter().any(|x| is_write(x)),
+            (Some(a), Some(b)) => methods(a).iter().any(|x| is_write(x) && b.contains(x)),
+        };
+        write && !lets_go_on(&self.rule.action)
+    }
+
+    /// Whether `fail` made it, and it does more than wait: its words are false once another rule gets its requests.
+    fn is_a_fault(&self) -> bool {
+        self.by_fail && (!lets_go_on(&self.rule.action) || matches!(&self.rule.action, Action::Forward(f) if f.rewrite.is_some()))
+    }
+
+    /// "fail-1 still answers POST /v1/payments itself."
+    fn stays(&self) -> String {
+        let m = &self.rule.matcher;
+        let method = m.method.as_ref().map(|m| methods(m).join(" or "));
+        let what = match (method, m.path.as_deref().or(m.path_regex.as_deref()).filter(|p| *p != "/**")) {
+            (Some(method), Some(path)) => format!("{method} {path}"),
+            (Some(method), None) => format!("every {method}"),
+            (None, Some(path)) => path.into(),
+            (None, None) => "every request".into(),
+        };
+        match reroute(&self.rule.action) {
+            Some(_) => format!("{} still sends {what} to {}.", self.id, if let Action::Forward(f) = &self.rule.action { f.to.as_deref().unwrap_or_default() } else { "" }),
+            None if lets_go_on(&self.rule.action) => format!("{} still comes first for {what}.", self.id),
+            None => format!("{} still answers {what} itself.", self.id),
+        }
+    }
+
     /// The limit that makes this rule pass over the next match, if any. `probability` is not one: it is a draw.
     fn skip(&self, now: Instant) -> Option<Skip> {
         let l = &self.rule.limits;
@@ -184,7 +243,7 @@ impl Counter {
     /// Take in what `engine` has recorded since the last look. Quick: the engine is locked meanwhile.
     pub fn look(&mut self, engine: &Engine) {
         let first = engine.recorded - engine.seen.len() as u64;
-        for s in engine.seen.iter().skip(self.next.saturating_sub(first) as usize).filter(|s| s.at >= self.since && matches(&self.matcher, &self.compiled, &s.request())) {
+        for s in engine.seen.iter().skip(self.next.saturating_sub(first) as usize).filter(|s| s.at >= self.since && meant_for(&self.matcher, &s.request()) && matches(&self.matcher, &self.compiled, &s.request())) {
             if self.body.is_empty() {
                 self.matched += 1;
             } else if !s.body_dropped {
@@ -274,6 +333,7 @@ pub struct Engine {
     rng: SplitMix64,
     pub write_block: bool,
     next_id: u64,
+    fails: u64,
     /// When a rule was last armed, or the engine reset: `wait` counts requests from here by default.
     pub last_armed: Instant,
     /// How many times the session was reset: a wait that started before a reset belongs to the run before it.
@@ -336,6 +396,18 @@ fn contacts_backend(action: &Action) -> bool {
     }
 }
 
+/// Whether a write it gets may reach its real backend.
+pub fn lets_go_on(action: &Action) -> bool {
+    contacts_backend(action) && reroute(action).is_none()
+}
+
+fn methods(m: &crate::rules::Methods) -> &[String] {
+    match m {
+        crate::rules::Methods::One(m) => std::slice::from_ref(m),
+        crate::rules::Methods::Many(m) => m,
+    }
+}
+
 /// Whether an `allow_writes` host is that other server, written out.
 fn names_server(host: Option<&str>, to: &Destination) -> bool {
     host.is_some_and(|h| !h.starts_with("*.") && host_matches(h, &to.host))
@@ -364,6 +436,7 @@ impl Engine {
             rng: SplitMix64(seed),
             write_block: true,
             next_id: 1,
+            fails: 0,
             last_armed: now,
         };
         for a in &doc.allow_writes {
@@ -434,7 +507,7 @@ impl Engine {
                 }
             };
             ids.push(id.clone());
-            armed.push(Armed { id, arm: next_arm(), rule, from_flow: false, compiled, armed_at: now, matches: 0, hits: 0 });
+            armed.push(Armed { id, arm: next_arm(), rule, from_flow: false, by_fail: false, compiled, armed_at: now, matches: 0, hits: 0 });
         }
         let expect = expect.into_iter().map(|e| Compiled::new(&e.matcher).map(|compiled| ArmedExpectation { e, compiled, since: now, count: 0 })).collect::<Result<Vec<_>, _>>()?;
         // Everything checked: now change the engine.
@@ -543,22 +616,80 @@ impl Engine {
 
     /// Whether some request that `r` matches could pass the write block, if its action needs that. Sure only when it says no.
     fn may_ever_send(&self, r: &Rule) -> bool {
-        let methods = match &r.matcher.method {
-            Some(crate::rules::Methods::One(m)) => std::slice::from_ref(m),
-            Some(crate::rules::Methods::Many(m)) => m,
-            None => return true,
+        let reads = match &r.matcher.method {
+            Some(crate::rules::Methods::One(m)) => !is_write(m),
+            Some(crate::rules::Methods::Many(m)) => m.iter().any(|m| !is_write(m)),
+            None => true,
         };
-        if !self.write_block || !contacts_backend(&r.action) || methods.iter().any(|m| !is_write(m)) {
-            return true;
-        }
-        let to = reroute(&r.action);
-        let host = |entry: Option<&str>| match (&to, entry, &r.matcher.host) {
+        reads || !contacts_backend(&r.action) || self.write_may_go(&r.matcher, reroute(&r.action).as_ref())
+    }
+
+    /// Whether the session might let a write that `m` matches through to its real backend. Sure only when it says no.
+    pub fn write_may_pass(&self, m: &Match) -> bool {
+        self.write_may_go(m, None)
+    }
+
+    fn write_may_go(&self, m: &Match, to: Option<&Destination>) -> bool {
+        let host = |entry: Option<&str>| match (to, entry, &m.host) {
             (Some(to), entry, _) => names_server(entry, to),
             (None, Some(entry), Some(host)) => host_matches(entry, host) || host_matches(host, entry),
             _ => true,
         };
-        let path = r.matcher.path.as_deref().and_then(|p| crate::rules::PathPattern::parse(p).ok());
-        self.allow_writes.iter().any(|(a, pattern)| host(a.host.as_deref()) && methods.iter().any(|m| a.method.contains(m)) && path.as_ref().is_none_or(|p| p.overlaps(pattern)))
+        let method = |entry: &crate::rules::Methods| match &m.method {
+            None => true,
+            Some(crate::rules::Methods::One(m)) => entry.contains(m),
+            Some(crate::rules::Methods::Many(m)) => m.iter().any(|m| is_write(m) && entry.contains(m)),
+        };
+        let path = m.path.as_deref().and_then(|p| PathPattern::parse(p).ok());
+        !self.write_block || self.allow_writes.iter().any(|(a, pattern)| host(a.host.as_deref()) && method(&a.method) && path.as_ref().is_none_or(|p| p.overlaps(pattern)))
+    }
+
+    /// Whether an armed rule that can still act might be for a request that `m` matches.
+    pub fn another_rule_for(&self, m: &Match, now: Instant) -> bool {
+        self.rules.iter().any(|r| r.may_share(m, now))
+    }
+
+    /// Where to arm a rule for `m` that lets a request go on: right behind the last fault that `fail` made for one, and, if
+    /// `any`, behind any rule that keeps such a write from its real backend.
+    pub fn behind_answers(&self, m: &Match, any: bool, now: Instant) -> usize {
+        self.rules.iter().rposition(|r| (r.is_a_fault() || any && r.keeps_a_write(m)) && r.may_share(m, now)).map_or(0, |i| i + 1)
+    }
+
+    /// The rules before `place` that may get a request `m` matches, in words, and whether one of them gets them all.
+    pub fn ahead(&self, m: &Match, place: usize, now: Instant) -> (Vec<String>, bool) {
+        let ahead: Vec<&Armed> = self.rules[..place.min(self.rules.len())].iter().filter(|r| r.may_share(m, now)).collect();
+        let all = |r: &&Armed| {
+            let o = &r.rule.matcher;
+            o.method.is_none() && o.path.as_deref() == Some("/**") && o.headers.is_empty() && o.query.is_empty() && o.body.is_empty() && r.rule.limits == Default::default()
+                && o.host.as_deref().is_none_or(|h| m.host.as_deref().is_some_and(|x| host_matches(h, x)))
+        };
+        (ahead.iter().map(|r| r.stays()).collect(), ahead.iter().any(all))
+    }
+
+    /// Arm `rule` as the `place`th. `by_fail`: `fail` made it, and has said how long it holds.
+    pub fn arm_at(&mut self, rule: Rule, place: usize, by_fail: bool, now: Instant) -> Result<String, String> {
+        let id = self.arm_all(vec![rule], Vec::new(), now)?.remove(0);
+        if let Some(mut armed) = self.rules.pop() {
+            armed.by_fail = by_fail;
+            self.rules.insert(place.min(self.rules.len()), armed);
+        }
+        Ok(id)
+    }
+
+    /// The session's own list of targets, not the hosts that rules name.
+    pub fn targets(&self) -> &[String] {
+        &self.targets
+    }
+
+    /// An id for the next `fail`, never given before in this session.
+    pub fn fail_id(&mut self) -> String {
+        loop {
+            self.fails += 1;
+            let id = format!("fail-{}", self.fails);
+            if !self.rules.iter().any(|r| r.id == id) {
+                return id;
+            }
+        }
     }
 
     /// Whether the write block stops `req` from reaching the backend. The one place this is decided for a target
@@ -608,7 +739,7 @@ impl Engine {
             let Some(after) = now.checked_duration_since(x.since) else { continue };
             let in_window = x.e.within_ms.is_none_or(|w| after <= Duration::from_millis(w));
             let has_keys = x.e.body_keys.is_empty() || req.body.and_then(Value::as_object).is_some_and(|o| x.e.body_keys.iter().all(|k| o.contains_key(k)));
-            if in_window && has_keys && matches(&x.e.matcher, &x.compiled, req) {
+            if in_window && has_keys && meant_for(&x.e.matcher, req) && matches(&x.e.matcher, &x.compiled, req) {
                 x.count += 1;
             }
         }
@@ -651,7 +782,7 @@ impl Engine {
         for i in 0..self.rules.len() {
             let r = &self.rules[i];
             let to = reroute(&r.rule.action);
-            if !matches(&r.rule.matcher, &r.compiled, req) || (write_blocked && to.is_none() && contacts_backend(&r.rule.action)) {
+            if !meant_for(&r.rule.matcher, req) || !matches(&r.rule.matcher, &r.compiled, req) || (write_blocked && to.is_none() && contacts_backend(&r.rule.action)) {
                 continue;
             }
             let probability = r.rule.limits.probability;
@@ -687,7 +818,46 @@ impl Engine {
         if write_blocked {
             return Decision::Blocked;
         }
-        Decision::Forward
+        req.asks_for().map_or(Decision::Forward, |method| self.answer_question(req, method, now))
+    }
+
+    /// What happens to a request that this session's rules don't judge, as another session had its host decrypted.
+    pub fn unjudged(&self, req: &Request<'_>) -> Decision {
+        match req.asks_for() {
+            Some(method) if !self.may_send(&Request { method, ..req.clone() }) => Decision::Question { method: method.into() },
+            _ => Decision::Forward,
+        }
+    }
+
+    /// Answers a browser's question where the request it asks about would be answered, and uses nothing up. The question
+    /// doesn't show that request's headers and body, nor does anyone know a chance beforehand: unless it ends here either way,
+    /// the server is asked.
+    pub fn answer_question(&self, question: &Request<'_>, method: &str, now: Instant) -> Decision {
+        let req = Request { method, ..question.clone() };
+        let write_blocked = !self.may_send(&req);
+        let (mut ends_here, mut may_go) = (false, false);
+        for r in &self.rules {
+            let mut seen = r.rule.matcher.clone();
+            seen.headers.clear();
+            seen.body.clear();
+            let to = reroute(&r.rule.action);
+            if !matches(&seen, &r.compiled, &req) || (write_blocked && to.is_none() && contacts_backend(&r.rule.action)) || r.skip(now).is_some() {
+                continue;
+            }
+            let here = to.as_ref().map_or(!contacts_backend(&r.rule.action), |to| !self.may_send_to(&req, to));
+            // One that can run out may be gone when the request comes, and that would then be real without the server's word.
+            let limits = &r.rule.limits;
+            let sure = seen == r.rule.matcher && limits.probability.is_none_or(|p| p >= 1.0) && limits.times.is_none() && limits.window_ms.is_none();
+            if sure && !here && !ends_here && let Some(to) = to {
+                let action = Action::Forward(Forward { to: Some(to.to_string()), ..Default::default() });
+                return Decision::Rule { arm: r.arm, rule_id: r.id.clone(), action, answer: None, from_flow: false };
+            }
+            (ends_here, may_go) = (ends_here || here, may_go || !here);
+            if sure {
+                return if may_go { Decision::Forward } else { Decision::Question { method: method.into() } };
+            }
+        }
+        if write_blocked && !may_go { Decision::Question { method: method.into() } } else { Decision::Forward }
     }
 
     /// `explained` for a request that is known in full (`rules explain`).
@@ -740,7 +910,9 @@ impl Engine {
             failed.sort_unstable();
             let l = &r.rule.limits;
             let to = reroute(&r.rule.action);
-            let verdict = if !failed.is_empty() {
+            let verdict = if !meant_for(&r.rule.matcher, req) {
+                "not asked: a browser's question meets only rules that name OPTIONS".into()
+            } else if !failed.is_empty() {
                 format!("no match: {}", failed.iter().map(|field| mismatch(field, &r.rule.matcher, req)).collect::<Vec<_>>().join(", "))
             } else if write_blocked && to.is_none() && contacts_backend(&r.rule.action) {
                 "matches, but would send a write to the backend that allow_writes doesn't allow: skipped".into()
@@ -787,6 +959,12 @@ impl Engine {
             let sure = result.unwrap_or_else(|| {
                 if write_blocked {
                     "blocked: a write to a target that no rule answers and allow_writes doesn't allow (403)".into()
+                } else if let Some(asked) = req.asks_for() {
+                    let answer = match self.answer_question(req, asked, now) {
+                        Decision::Question { .. } => format!("answered here with a yes, as the {asked} itself would be answered here"),
+                        _ => format!("it goes to the server the {asked} would go to"),
+                    };
+                    format!("a browser's question before a {asked}: {answer}")
                 } else {
                     "forwarded unchanged: no rule handles it".into()
                 }

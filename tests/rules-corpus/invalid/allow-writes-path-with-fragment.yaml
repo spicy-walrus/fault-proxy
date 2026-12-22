@@ -1,0 +1,4 @@
+# rejects: path is without ? and #
+version: 1
+allow_writes:
+  - { method: POST, path: "/v1/bills#top" }

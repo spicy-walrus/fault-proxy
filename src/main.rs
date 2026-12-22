@@ -141,6 +141,35 @@ enum Command {
         /// Rules document (YAML or JSON).
         file: PathBuf,
     },
+    /// Make one request fail, or be slow, without a file. It says what will happen and how to undo it.
+    /// `fail GET /v1/bills 503`, `fail GET /v1/bills slow 3`, `fail GET /v1/bills no-connection`, `fail payment /v1/payments`,
+    /// `fail login`, `fail empty-list /v1/bills bills`. A read fails once. A write, or a whole host, until you undo it.
+    Fail {
+        /// Method, path and fault, in any order. Without a path, `slow`, `no-connection` and `login` are for the whole host.
+        #[arg(required = true)]
+        words: Vec<String>,
+        /// Which target, when the session has more than one.
+        #[arg(long)]
+        host: Option<String>,
+        /// How often, instead of once or until undone.
+        #[arg(long, conflicts_with = "until_undone")]
+        times: Option<u64>,
+        /// A read, too, until you undo it.
+        #[arg(long)]
+        until_undone: bool,
+        /// With `--times`, for a write the session lets through: the one after that may be real.
+        #[arg(long, requires = "times")]
+        then_real: bool,
+        /// A name of your own for the rule.
+        #[arg(long)]
+        id: Option<String>,
+        /// Print the rules document instead of arming it.
+        #[arg(long)]
+        print: bool,
+        /// The daemon's reply as JSON, for a program.
+        #[arg(long, conflicts_with = "print")]
+        json: bool,
+    },
     /// Disarm one rule, or all of them.
     Disarm {
         /// The rule's id.
@@ -448,7 +477,7 @@ enum WgAction {
 
 #[derive(Subcommand)]
 enum PeerAction {
-    /// Add a peer and print its config and QR code. `endpoint` is this Mac's LAN address (port defaults to 51820).
+    /// Add a peer and print its config and QR code. A running `serve --wireguard` lets it in within a second. `endpoint` is this Mac's LAN address (port defaults to 51820).
     Add {
         /// Letters, digits, - and _: one peer per phone.
         name: String,
@@ -466,7 +495,7 @@ enum PeerAction {
     },
     /// The peers and their tunnel addresses.
     List,
-    /// Remove a peer. Its phone can't connect once the daemon is restarted.
+    /// Remove a peer. A running daemon puts its phone out within a second, open connections too.
     Rm {
         /// The peer's name.
         name: String,
@@ -650,6 +679,24 @@ fn read_rules(file: &std::path::Path) -> Result<String> {
         eprintln!("WARNING: {}: {w}", file.display());
     }
     Ok(document)
+}
+
+/// What a fault does, in the daemon's words, and what to know about it.
+fn tell(v: &Value) {
+    println!("{}", v["note"].as_str().unwrap_or_default());
+    if let (Some(count), Some(of @ 1..)) = (v["matching"]["count"].as_u64(), v["matching"]["of"].as_u64()) {
+        println!("{count} of the newest {of} requests {} like this.", if count == 1 { "was" } else { "were" });
+    }
+    for w in v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        eprintln!("WARNING: {w}");
+    }
+}
+
+fn yes(question: &str) -> Result<bool> {
+    eprint!("{question} [y/N] ");
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(matches!(line.trim(), "y" | "Y" | "yes"))
 }
 
 fn print(v: &Value) {
@@ -912,7 +959,19 @@ async fn run(cli: Cli) -> Result<()> {
                         println!("{:<20} {}", p.name, p.address);
                     }
                 }
-                PeerAction::Rm { name } => println!("{}", if wireguard::remove_peer(&dir, &name)? { "removed (restart serve to apply)" } else { "no such peer" }),
+                PeerAction::Rm { name } if wireguard::remove_peer(&dir, &name)? => {
+                    println!("removed: a running daemon puts it out within a second");
+                    // Without a daemon there is no session.
+                    let sessions = match Client::from_env(&dir) {
+                        Ok(c) => c.ok("GET", "/v1/sessions", None).await.unwrap_or_default(),
+                        Err(_) => Value::Null,
+                    };
+                    for s in sessions["sessions"].as_array().into_iter().flatten().filter(|s| s["client"]["wireguard_peer"] == name.as_str()) {
+                        let s = text(&s["name"]);
+                        println!("Session {s} stays, and so do its allow_writes: a new phone called {name} gets them. End it with: fault-proxy session end {s}");
+                    }
+                }
+                PeerAction::Rm { .. } => println!("no such peer"),
             }
             Ok(())
         }
@@ -980,6 +1039,50 @@ async fn run(cli: Cli) -> Result<()> {
                 Command::Arm { file } => {
                     let text = read_rules(&file)?;
                     print(&c.ok("POST", &format!("{session}/scenarios"), Some(&text)).await?);
+                }
+                Command::Fail { words, host, times, until_undone, then_real, id, print: only_print, json: as_json } => {
+                    let mut ask = fault_proxy::fail::words(&words).map_err(Usage)?;
+                    anyhow::ensure!(client::supports(&c, "fail").await?, "the running daemon doesn't know fail (it is older than this command): restart fault-proxy serve");
+                    for (key, value) in [("host", json!(host)), ("times", json!(times)), ("until_undone", json!(until_undone)), ("then_real", json!(then_real)), ("id", json!(id)), ("arm", json!(!only_print))] {
+                        ask.insert(key.into(), value);
+                    }
+                    let path = format!("{session}/fail");
+                    let send = async |ask: &serde_json::Map<String, Value>| c.call("POST", &path, Some(&json!(ask).to_string())).await;
+                    let (mut status, mut v) = send(&ask).await?;
+                    // What is missing may be guessed, but only a person can say yes to that.
+                    let mut told = false;
+                    let asked = std::io::IsTerminal::is_terminal(&std::io::stdin()) && std::io::IsTerminal::is_terminal(&std::io::stderr());
+                    if status == 422 && asked && !as_json {
+                        let mut look = ask.clone();
+                        look.insert("guess".into(), json!(true));
+                        look.insert("arm".into(), json!(false));
+                        if let (200, seen) = send(&look).await? {
+                            tell(&seen);
+                            told = true;
+                            if !yes("Is that right?")? {
+                                anyhow::bail!("nothing was armed");
+                            }
+                            ask.extend(seen["guessed"].as_object().cloned().unwrap_or_default());
+                            (status, v) = send(&ask).await?;
+                        }
+                    }
+                    if !(200..300).contains(&status) {
+                        // Its fields by the names they have here.
+                        let why = v["detail"].as_str().unwrap_or("the daemon refused it").replace("then_real", "--then-real").replace("until_undone", "--until-undone");
+                        anyhow::ensure!(status != 422, Usage(why));
+                        anyhow::bail!(why);
+                    }
+                    if only_print {
+                        print(&json!({"version": 1, "targets": [v["rule"]["match"]["host"]], "rules": [v["rule"]]}));
+                    } else if as_json {
+                        print(&v);
+                    } else {
+                        if !told {
+                            tell(&v);
+                        }
+                        let own = if cli.session == SESSION { String::new() } else { format!("--session {} ", cli.session) };
+                        println!("Undo: fault-proxy {own}disarm {}", v["id"].as_str().unwrap_or_default());
+                    }
                 }
                 Command::Disarm { id: Some(id), .. } => {
                     anyhow::ensure!(rules::valid_id(&id), Usage(format!("{id:?} is not a rule id")));
@@ -1273,6 +1376,14 @@ mod tests {
         assert!(unknown.is_empty(), "the skill names a tool or a field that doesn't exist: {unknown:?}");
         let broken: Vec<_> = [skill, page, readme, install].iter().flat_map(|text| code(text)).filter_map(|l| wrong(&l)).collect();
         assert!(broken.is_empty(), "{broken:#?}");
+        // `fail` reads its words itself: every line that shows it, here and elsewhere.
+        let shown = [skill, include_str!("../README.md"), include_str!("../docs/spec/04-cli.md"), &Cli::command().find_subcommand("fail").unwrap().get_about().unwrap().to_string()].map(code).concat();
+        let lines: Vec<Vec<String>> = shown.iter().filter_map(|l| l.split_once("fail ").filter(|(before, _)| before.is_empty() || before.contains("fault-proxy") && before.ends_with(' '))).map(|(_, l)| {
+            l.split_whitespace().take_while(|w| !w.starts_with("--") && !w.starts_with('#')).map(str::to_string).collect()
+        }).filter(|w: &Vec<String>| !w.iter().any(|w| w.contains('['))).collect();
+        assert!(lines.len() > 20, "{lines:?}");
+        let refused: Vec<_> = lines.iter().filter_map(|w| fault_proxy::fail::words(w).err()).collect();
+        assert!(refused.is_empty(), "{refused:#?}");
         // A command without `fault-proxy` in front wouldn't be checked.
         let bare: Vec<_> = code(skill).into_iter().filter(|l| l.split_once(' ').is_some_and(|(first, rest)| Cli::command().get_subcommands().any(|c| c.get_name() == first) && (rest.contains("--") || rest.split(' ').next().is_some_and(|w| w.chars().all(char::is_alphabetic))))).collect();
         assert!(bare.is_empty(), "write the whole command: {bare:?}");

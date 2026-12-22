@@ -222,6 +222,48 @@ export interface ClientMatch {
   wireguard_peer?: string | null;
 }
 
+export type Fault = "error" | "slow" | "no-connection" | "payment" | "login" | "empty-list";
+
+export interface FailRequest {
+  /**
+   * `false`: say what would happen, and arm nothing.
+   */
+  arm?: boolean;
+  /**
+   * Fill in what is missing from the newest requests. Only to look at (`arm: false`).
+   */
+  guess?: boolean;
+  /**
+   * Needed when the session has more than one target.
+   */
+  host?: string | null;
+  id?: string | null;
+  /**
+   * Its name, or a JSON pointer (`""` when the answer itself is the list).
+   */
+  list?: string | null;
+  /**
+   * Absent: every method (`payment`: POST, `empty-list`: GET).
+   */
+  method?: string | null;
+  /**
+   * As in a rule. Absent: the whole host, for `slow`, `no-connection` and `login`.
+   */
+  path?: string | null;
+  seconds?: number | null;
+  status?: number | null;
+  /**
+   * With `times`, for a write the session lets through: yes, the one after that may be real.
+   */
+  then_real?: boolean;
+  /**
+   * How often. Absent: once for a read that `path` names, else until undone.
+   */
+  times?: number | null;
+  until_undone?: boolean;
+  what: Fault;
+}
+
 export type DeviceKind = ("wireguard" | "android" | "simulator") | "address" | "port";
 /**
  * What a check is about: fixed words, for a program to tell checks apart by.
@@ -282,6 +324,7 @@ export interface ControlReplies {
   DeletedRun?: DeletedRun;
   DevicesReply?: DevicesReply;
   DoctorReply?: DoctorReply;
+  FailReply?: FailReply;
   FlowEvent?: FlowEvent;
   FlowExplained?: FlowExplained;
   FlowsReply?: FlowsReply;
@@ -445,6 +488,41 @@ export interface DoctorCheck {
    * How to reverse the fix, when it can be.
    */
   undo?: string;
+}
+export interface FailReply {
+  arm?: number;
+  /**
+   * What was filled in from the newest requests.
+   */
+  guessed?: {
+    [k: string]: unknown;
+  };
+  /**
+   * To disarm it: `DELETE .../rules/{id}?arm=`. Absent when it was not armed.
+   */
+  id?: string;
+  matching: FailMatching;
+  /**
+   * What will happen, for the person.
+   */
+  note: string;
+  /**
+   * The outcome a request it was served to reads: what to wait for.
+   */
+  outcome: string;
+  rule: Rule;
+  /**
+   * It holds until it is undone, not for a number of requests.
+   */
+  until_undone: boolean;
+  warnings?: string[];
+}
+/**
+ * Of the newest requests (at most 40), how many it would have been for.
+ */
+export interface FailMatching {
+  count: number;
+  of: number;
 }
 export interface FlowsReply {
   flows: Flow[];

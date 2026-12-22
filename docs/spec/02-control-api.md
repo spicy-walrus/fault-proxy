@@ -53,7 +53,7 @@ here is a way in, not a piece of hardware.
 | Field | Meaning |
 |---|---|
 | `kind`, `port` | `wireguard`, `android`, `simulator`, `address` or `port`; the proxy port it uses (absent over WireGuard) |
-| `session` | Where its next connection goes. Absent: nothing receives it, because its port is closed or the daemon doesn't serve the peer (added since it started, or no `--wireguard`) |
+| `session` | Where its next connection goes. Absent: nothing receives it, because its port is closed or the daemon doesn't serve the peer (no `--wireguard`, or its file can't be read) |
 | `shared` | Another device uses the same port. What was seen there could be either's, so neither shows it: give each a session with a port of its own |
 | `ca_placed` | `device attach --ca` put the CA in the emulator's user store |
 | `attached_earlier` | It was attached before the session on its port began, or before the daemon started for the main port: perhaps left by an earlier run |
@@ -80,7 +80,7 @@ read is a 500 with the reason, never an empty list. The list holds serials, peer
 | POST | `/v1/sessions/{id}/reset` | Clear counters and flows, keep rules |
 
 A default session (`default`) always exists for clients that never create one, and can't be ended. Routing: own proxy
-port, then WireGuard peer, then source address; an `X-Fault-Session: NAME` request header naming an existing session wins (browsers) and
+port, then WireGuard peer (by name: a new phone under an old name gets its session, `allow_writes` included), then source address; an `X-Fault-Session: NAME` request header naming an existing session wins (browsers) and
 is stripped before forwarding. A host is decrypted if any session targets it; a session that doesn't target it
 forwards the request unchanged, unless it is a write: those need that session's own `allow_writes`.
 
@@ -154,10 +154,11 @@ saved to. Skipped files stay on disk outside these limits. Nothing can be pinned
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/v1/sessions/{id}/rules` | Arm one rule (body = a rule from [01](01-rules.md)); `?position=first\|last` → `{id, arm, warnings}` (`arm`: this arming's token, for `DELETE ...?arm=`; `warnings`: why it will never be served in this session, when it won't: its host is no target, or it needs the backend for a write that `allow_writes` doesn't cover) |
+| POST | `/v1/sessions/{id}/rules` | Arm one rule (body = a rule from [01](01-rules.md)); `?position=first\|last` (absent: first, but behind a [`fail`](#one-fault-from-a-few-words) for such a request, if it would let that go on) → `{id, arm, warnings}` (`arm`: this arming's token, for `DELETE ...?arm=`; `warnings`: why it will never be served in this session, when it won't: its host is no target, or it needs the backend for a write that `allow_writes` doesn't cover) |
 | GET | `/v1/sessions/{id}/rules` | List with hit counts, remaining limits and [the rule itself](#reading-a-rule-back) |
 | DELETE | `/v1/sessions/{id}/rules/{rule}` | Disarm one. `?arm=N` (the token arming returned): only that arming, so a rule someone re-armed since under the same id is left alone (404) |
 | DELETE | `/v1/sessions/{id}/rules` | Disarm all |
+| POST | `/v1/sessions/{id}/fail` | Arm one fault from a few words, and say what will happen: see [One fault from a few words](#one-fault-from-a-few-words) |
 | POST | `/v1/sessions/{id}/scenarios` | Arm a rules document (its rules, expectations and redact keys) → `{armed: [ids], arms: [tokens], warnings: [...]}` (`arms[i]` is `armed[i]`'s token, for `DELETE ...?arm=`): what it won't do in a running session (its targets and allow_writes stay as the session was created; a rule that will never see a request) |
 | POST | `/v1/lint` | Validate a rules document without arming it |
 
@@ -316,6 +317,34 @@ for the same request, or with the same id, is armed. An id that starts with `cha
 
 With `arm: false` nothing is armed: `rule` is then one to keep, for any number of requests, with id-like parts of the path as
 `{id}`; in a list it goes by position. Its id is yours or `from-flow-N`, so it can be armed beside a change of the same flow. In a saved run the armed rule shows its id, `change-flow-N` or yours as written, but no host or path: they are real traffic.
+
+### One fault from a few words
+
+`POST /v1/sessions/{id}/fail` makes the rule, arms it ahead of all others and says in words what will happen. The command line, MCP, the npm client and
+the app all use it, so they do and say the same. Health lists it as `fail`.
+
+| `what` | The app gets | Needs | Holds |
+|---|---|---|---|
+| `error` | `status` | `path`, `status` (400 to 599) | A read once. A write, or no `method`: until undone |
+| `slow` | The real answer, `seconds` late | `seconds` (at most 600) | Once with a `path`, else until undone |
+| `no-connection` | Its connection cut | | Until undone |
+| `payment` | 402, or `status` | `path` | Until undone |
+| `login` | 401, or `status`, for every request, also the one that would refresh the login | | Until undone |
+| `empty-list` | The real answer with nothing in `list` | `path`, `list` | Once |
+
+- **Also:** `method` (absent: every one; `payment`: POST; `empty-list`: GET), `path` as in a rule (absent, where it isn't needed: the whole host), `host` (needed with more
+  than one target), `times`, `until_undone: true`, `id`.
+- **`list`** is a name such as `bills`, or a JSON pointer, `""` when the answer itself is the list. It is checked against the newest kept answer to that path, if there is one.
+- **A write that fails stays failed until it is undone.** An app, a browser or a person tries again, and that would be real. For a write that `allow_writes` lets through,
+  `times` is refused unless `then_real: true` says that this is meant.
+- **What it says holds.** A `slow` goes behind any other fault that `fail` made, and behind a rule armed by hand that answers such a write itself. `note` names it: "fail-1 still answers POST /v1/payments itself." A rule
+  armed by hand later goes behind a `fail` too if it would let the request go on, with a warning; `?position=first` puts it ahead, with another.
+- **`guess: true`** fills in a missing payment path or list from the newest requests, and says so in `guessed`. It only works with `arm: false`: look at it, then arm it with every value named.
+  Without `guess`, a missing value is a 422 that names what it could be.
+- **422 too** for what can't work, with the way out: a session without targets, a host that is none, a delay for a write the session blocks.
+
+The reply is `{note, until_undone, outcome, guessed?, matching, warnings?, rule, id, arm}`. `note` is the sentence for the person. `outcome` is what a request it was served to reads, so what to
+[wait for](#waiting-and-asserting). `matching` is `{count, of}`: how many of the newest 40 requests it would have been for. `arm: false` arms nothing and has no `id`. Undo it with `DELETE .../rules/{id}?arm=`.
 
 ### Following flows
 

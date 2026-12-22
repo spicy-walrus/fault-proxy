@@ -202,7 +202,7 @@ fn traffic(d: &Device) -> Vec<Check> {
     if let Some(peer) = peer {
         let name = format!("wireguard peer {peer}");
         if d.session.is_none() {
-            out.push(bad(Kind::WireguardPeer, &name, Status::Warn, "The running daemon doesn't serve this peer.", "it was added after the daemon started, or the daemon runs without --wireguard", "restart it: fault-proxy serve --wireguard"));
+            out.push(bad(Kind::WireguardPeer, &name, Status::Warn, "The running daemon doesn't serve this peer.", "the daemon runs without --wireguard, or can't read the peer files (then its log says so)", "restart it with fault-proxy serve --wireguard; if it runs with it, look at fault-proxy wg peer list"));
         } else if d.handshake_ms_ago.is_none() {
             out.push(bad(Kind::WireguardPeer, &name, Status::Warn, "This peer has not connected.", "no WireGuard handshake since the daemon started", "turn the tunnel on in the phone's WireGuard app; if it is on, check the endpoint and the firewall"));
         }

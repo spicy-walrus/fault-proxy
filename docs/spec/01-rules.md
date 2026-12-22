@@ -30,7 +30,8 @@ requests go by unread, past the write block too. A rule that will never see a re
 ## Evaluation
 
 - Rules are evaluated **in file order; the first match wins**. Rules armed later through the API are
-  inserted **before** file rules unless `position` says otherwise, so a test step can override a scenario.
+  inserted **before** file rules unless `position` says otherwise, so a test step can override a scenario. One that would let a request go on
+  to its real backend goes behind a [`fail`](02-control-api.md#one-fault-from-a-few-words) for that request, unless `position` is `first`.
 - A rule with exhausted `limits` no longer matches; evaluation moves on to the next rule.
 - If nothing matches: safe methods are forwarded; non-safe methods hit the write block (see overview).
 - The write block comes before rules that would reach the real backend: a write to a target host skips any
@@ -72,6 +73,27 @@ respond:
     - { status: 503 }
     - { status: 200, body_file: fixtures/bills.json }
 ```
+
+**In a web page.** A browser hides an answer from a page of another address unless the answer allows that page; the page then sees only a
+network error. So fault-proxy's own answers (`respond`, `block`, `malformed`, the write block, a 413) allow the page that asked,
+cookies included, when the request has an `Origin`. A rule that sets `Access-Control-Allow-Origin` itself is left as it is, and real answers are
+never touched, also when a rule changed them. Nor is the 502 for a server that can't be reached: that is a network error to a page, so it stays one.
+
+**The real API may be stricter.** Many gateways send their own 429, 502 and 503 without these headers, so in production the page may see only a network
+error where it reads our answer here. To test that, let the rule allow nobody: `headers: { access-control-allow-origin: "https://nobody.invalid" }`.
+
+**The question before a request.** Before a JSON write, and others that need it, a browser first asks the server with an `OPTIONS` request whether the
+page may send it. That is no request of the app's, so it uses up no rule and no `times`, and counts for no expectation or `wait`, except those that name
+`OPTIONS`.
+
+- **If the request itself would be answered here** (by `respond`, `block`, a connection fault or the write block), fault-proxy answers the question too,
+  with a yes. No server is asked. The flow reads `served`, 204, without a rule and with a `reason`.
+- **If it would go to a server, that server is asked**, without the rule's delay or change. Also when fault-proxy can't know: the question doesn't show
+  the request's headers and body, so a rule that matches on them, or has a `probability`, leaves it open. So does one with `times` or `window_ms`, which
+  may have run out when the request comes. Nothing changes for a page whose API allows it. If the API says no, the page sees a network error: arm the
+  fault until undone, without `times`. For an API that doesn't exist yet, leave all of these out, or add a rule for `OPTIONS`.
+  With `forward.to`, the question goes to that server only if none of these is in the rule; otherwise the real API is asked.
+- **A rule that names `OPTIONS`** answers it as any other request.
 
 ### `forward` — send to the backend, optionally changing things
 

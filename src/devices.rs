@@ -304,12 +304,14 @@ pub async fn list(shared: &Shared, main: SocketAddr, now: Instant) -> Result<Vec
     let simulator = shared.simulator.attached().await;
     let rows = shared.devices.rows();
 
-    // Everything that owns a port, with when it got it.
+    // Everything that owns a port, with when it got it. Both clocks are read together: with a wait between them an attach would
+    // seem earlier than it was, and the device get connections from before it.
+    let (tick, clock) = (Instant::now(), SystemTime::now());
     let mut owners: Vec<(Device, Option<Instant>, Option<u64>)> = journal
         .iter()
         .map(|e| {
-            let age = e.attached_unix_ms.map(|t| Duration::from_millis(ms(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()).saturating_sub(t)));
-            (android(e), age.and_then(|age| now.checked_sub(age)), e.attached_unix_ms)
+            let age = e.attached_unix_ms.map(|t| Duration::from_millis(ms(clock.duration_since(UNIX_EPOCH).unwrap_or_default()).saturating_sub(t)));
+            (android(e), age.and_then(|age| tick.checked_sub(age)), e.attached_unix_ms)
         })
         .collect();
     owners.extend(simulator.map(|(port, since)| (Device::new("simulator".into(), DeviceKind::Simulator, Some(port)), Some(since), None)));

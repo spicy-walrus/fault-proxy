@@ -10,6 +10,7 @@ use clap::{Parser, Subcommand};
 use fault_proxy::ca::Ca;
 use fault_proxy::client::{self, Client};
 use fault_proxy::control::{self, Control, SESSION};
+use fault_proxy::log;
 use fault_proxy::proxy::{self, ProxyConfig, Shared};
 use fault_proxy::rules;
 use fault_proxy::sessions::Sessions;
@@ -493,7 +494,19 @@ async fn main() -> Result<()> {
                 config_dir: dir.clone(),
                 ..Default::default()
             };
-            serve(&dir, base, port, control_port, rules_file, seed, wireguard.then_some(wg_port)).await
+            std::panic::set_hook(Box::new(log::panicked));
+            let ended = {
+                let _last = log::LastLines;
+                let ended = serve(&dir, base, port, control_port, rules_file, seed, wireguard.then_some(wg_port)).await;
+                if let Err(e) = &ended {
+                    log::err(format!("Error: {e:?}"));
+                }
+                ended
+            };
+            if ended.is_err() {
+                std::process::exit(1); // returned, it would be printed by Rust, which waits for the reader
+            }
+            Ok(())
         }
         Command::Doctor { json } => {
             let client = Client::from_env(&dir).ok();
@@ -866,12 +879,13 @@ async fn main() -> Result<()> {
     }
 }
 
+#[deny(clippy::print_stdout, clippy::print_stderr)] // they wait for the reader: use `log`
 async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port: u16, rules_file: Option<PathBuf>, seed: u64, wg_port: Option<u16>) -> Result<()> {
     let bind = base.bind;
     match simulator::recover(dir, std::time::Duration::from_secs(3)) {
         Ok(None) => {}
-        Ok(Some(u)) => eprintln!("a Simulator route was left behind. {}", undone(&u)),
-        Err(e) => eprintln!("a Simulator route was left behind and is NOT undone ({e:#}): fault-proxy restore"),
+        Ok(Some(u)) => log::err(format!("a Simulator route was left behind. {}", undone(&u))),
+        Err(e) => log::err(format!("a Simulator route was left behind and is NOT undone ({e:#}): fault-proxy restore")),
     }
     let ca = Arc::new(Ca::load_or_create(&dir.join("ca.pem"))?);
     let secret = control::load_or_create_secret(&dir.join("control-secret"))?;
@@ -894,7 +908,7 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port
                 tick.tick().await;
                 let ended = shared.sessions.lock().map(|mut s| s.expire(Instant::now())).unwrap_or_default();
                 for name in ended {
-                    eprintln!("session {name} ended: idle past its ttl");
+                    log::err(format!("session {name} ended: idle past its ttl"));
                 }
                 simulator::tick(&shared).await;
             }
@@ -905,7 +919,7 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port
     // The control API is loopback-only, whatever the proxy binds to.
     let control_listener = TcpListener::bind(("127.0.0.1", control_port)).await.with_context(|| format!("bind control 127.0.0.1:{control_port}"))?;
     let control = Arc::new(Control { shared: shared.clone(), secret, proxy_addr, control_addr: control_listener.local_addr()? });
-    println!(
+    log::out(format!(
         "fault-proxy {}\n  proxy    {proxy_addr} (HTTP CONNECT)\n  control  {} (bearer secret in {})\n  CA       {} (sha256 {})\n  rules    {}",
         env!("CARGO_PKG_VERSION"),
         control_listener.local_addr()?,
@@ -913,13 +927,13 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port
         dir.join("ca.pem").display(),
         control::fingerprint(ca.cert_der()),
         rules_file.map(|f| f.display().to_string()).unwrap_or_else(|| "none (arm some with `fault-proxy arm`)".into()),
-    );
+    ));
     let wireguard = async {
         let Some(wg_port) = wg_port else { return std::future::pending::<Result<()>>().await };
         let peers = fault_proxy::wireguard::list_peers(dir)?;
         let core = Arc::new(fault_proxy::wireguard::WgCore::new(fault_proxy::wireguard::server_secret(dir)?, &peers)?);
         let socket = tokio::net::UdpSocket::bind(("0.0.0.0", wg_port)).await.with_context(|| format!("bind WireGuard UDP {wg_port}"))?;
-        println!("  wireguard udp {wg_port}, {} peer(s): {}  (CA for phones: http://10.66.0.1/ca.crt)", peers.len(), peers.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", "));
+        log::out(format!("  wireguard udp {wg_port}, {} peer(s): {}  (CA for phones: http://10.66.0.1/ca.crt)", peers.len(), peers.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")));
         fault_proxy::wireguard::serve(socket, core, shared.clone()).await
     };
     use tokio::signal::unix::{SignalKind, signal};
@@ -934,12 +948,10 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port
         _ = terminate.recv() => Ok(()),
         _ = async { match &mut hangup { Some(h) => h.recv().await, None => std::future::pending().await } } => Ok(()),
     };
-    let said = match simulator::detach(&shared).await {
-        Ok(None) => return ended,
-        Ok(Some(u)) => format!("Simulator detached. {}", undone(&u)),
-        Err(e) => format!("the Simulator's route is NOT undone ({e:#}): fault-proxy restore"),
-    };
-    // Not eprintln, which panics when the terminal it would print to has closed.
-    let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("{said}\n").as_bytes());
+    match simulator::detach(&shared).await {
+        Ok(None) => {}
+        Ok(Some(u)) => log::err(format!("Simulator detached. {}", undone(&u))),
+        Err(e) => log::err(format!("the Simulator's route is NOT undone ({e:#}): fault-proxy restore")),
+    }
     ended
 }

@@ -327,7 +327,7 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
     config.mtu(MTU).map_err(|e| anyhow!("{e}"))?;
     let mut stack = IpStack::new(config, TunnelDevice { inbound: in_rx, outbound: out_tx });
     let resolver = dns_upstream(&std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default());
-    println!("  wireguard dns -> {resolver}");
+    crate::log::out(format!("  wireguard dns -> {resolver}"));
 
     {
         let (core, socket) = (core.clone(), socket.clone());
@@ -373,7 +373,7 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
                 let client = Client { source: tcp.local_addr().ip(), wireguard_peer: core.peer_name(tcp.local_addr().ip()), port: None };
                 tokio::spawn(async move {
                     if let Err(e) = tcp_stream(tcp, shared, client).await {
-                        eprintln!("wireguard tcp: {e:#}");
+                        crate::log::err(format!("wireguard tcp: {e:#}"));
                     }
                 });
             }

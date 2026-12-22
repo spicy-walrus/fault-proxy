@@ -359,13 +359,13 @@ fn a_flows_answer_is_changed_from_the_command_line() {
         let bad = run(&["change", "1", "--body", edited.to_str().expect("utf-8")]);
         assert!(String::from_utf8_lossy(&bad.stderr).contains("is not JSON"), "{bad:?}");
     });
-    let (addr, seen) = stub_daemon(|_, _| r#"{"how":"next_answer","rule":{"id":"change-flow-1"}}"#.into());
+    let (addr, seen) = stub_daemon(|_, _| r#"{"how":"next_answer","rule":{"id":"from-flow-1"}}"#.into());
     std::fs::write(&edited, "{}").expect("write");
     let change = |more: &[&str]| {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy")).args(["change", "1", "--body"]).arg(&edited).args(more).env("FAULT_PROXY_CONTROL", &addr).env("FAULT_PROXY_SECRET", "x").env_remove("FAULT_PROXY_SESSION").output().expect("run fault-proxy");
         printed(&out)
     };
     assert_eq!(change(&[])["how"], "next_answer");
-    assert_eq!(change(&["--print"]), serde_json::json!({"id": "change-flow-1"}), "the rule alone, to keep");
+    assert_eq!(change(&["--print"]), serde_json::json!({"id": "from-flow-1"}), "the rule alone, to keep");
     assert_eq!(*seen.lock().expect("log"), ["POST /v1/sessions/default/flows/1/change"; 2]);
 }

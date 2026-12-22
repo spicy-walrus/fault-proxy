@@ -128,7 +128,7 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 64. An edited answer reaches the app once, on the API's next answer. The one after it is untouched, and so is another path's.
 65. Values masked in the kept copy stay real in the app, and are never in the rule.
 66. A changed write is answered here and does not reach the API. A copy with a masked value left in it is refused.
-67. A change can be returned as a rule to keep, with `{id}` in its path and nothing armed.
+67. A change can be returned as a rule to keep, with `{id}` in its path and nothing armed. The two can be armed side by side.
 68. A saved run holds neither the host nor the path of a change.
 69. A session that keeps answers asks for uncompressed ones and keeps them, whatever the app asked for. Others ask as the app did.
 70. An edit in a list lands on the item that was edited, or the answer passes unchanged with a reason. Rows with hidden values
@@ -148,6 +148,7 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 79. A changed answer the app gave up on is used up. Its row reads `abandoned` and names the change, and the next answer is unchanged.
 80. A write changed to an error stays changed when the app leaves, and none is sent.
 81. A `truncate` that cut nothing leaves one row when the app leaves meanwhile: `forwarded` with a `reason`, or `abandoned`.
+82. A request made while a change is being compared came before it: a wait doesn't count it.
 
 ## MCP
 

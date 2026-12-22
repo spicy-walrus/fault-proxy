@@ -773,7 +773,8 @@ async fn route(req: Request, c: &Control) -> Response {
             let Some(s) = g.by_instance_mut(instance) else {
                 return problem(StatusCode::CONFLICT, format!("session {name} ended meanwhile"));
             };
-            match s.engine.arm_from_flow(rule, now) {
+            // Not `now`: comparing took a while, and waits count from the last arming.
+            match s.engine.arm_from_flow(rule, Instant::now()) {
                 Ok(id) => {
                     (out.arm, out.id) = (s.engine.arm_of(&id), Some(id));
                     shared.retarget();

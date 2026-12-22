@@ -4136,3 +4136,39 @@ async fn a_cut_that_cut_nothing_leaves_one_row_however_soon_the_app_leaves() {
     let lane = list["sessions"].as_array().unwrap().iter().find(|s| s["name"] == "lane").unwrap();
     assert_eq!(lane["faults_served"], 0, "nothing was cut");
 }
+
+#[tokio::test]
+async fn a_rule_to_keep_and_a_change_of_the_same_flow_are_armed_side_by_side() {
+    // [67]
+    let h = harness("version: 1\n", false).await;
+    let e = Editing::new(&h, r#"{"n":1}"#).await;
+    let (status, kept) = e.call("/flows/1/change", serde_json::json!({"body": {"n": 5}, "arm": false})).await;
+    assert_eq!((status, &kept["rule"]["id"]), (200, &"from-flow-1".into()), "{kept}");
+    assert_eq!(e.call("/rules", kept["rule"].clone()).await.0, 201);
+    let (status, made) = e.edit(1, |b| b["n"] = 2.into()).await;
+    assert_eq!((status, &made["id"]), (201, &"change-flow-1".into()), "{made}");
+    assert_eq!((&body_of(&e.ask("").await)["n"], &body_of(&e.ask("").await)["n"]), (&2.into(), &5.into()), "the change once, then the kept rule");
+}
+
+#[tokio::test]
+async fn a_change_counts_requests_from_when_it_was_armed_not_from_when_it_was_asked_for() {
+    // [82] A long list takes a while to compare, and the app goes on meanwhile.
+    let h = harness("version: 1\n", false).await;
+    let rows: Vec<_> = (0..1500).map(|n| serde_json::json!({"n": n, "email": "a@example.test"})).collect();
+    let e = Editing::new(&h, &serde_json::json!(rows).to_string()).await;
+    let mut body = h.control.ok("GET", "/v1/sessions/lane/flows/1/body", None).await.unwrap()["body"].clone();
+    body.as_array_mut().unwrap().iter_mut().for_each(|r| r["n"] = (r["n"].as_u64().unwrap() + 5000).into());
+    let edit = serde_json::json!({"body": body});
+    let change = async { (e.call("/flows/1/change", edit).await.0, Instant::now()) };
+    let meanwhile = async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        https_via(&h, e.1, &h.proxy_ca, &get("/v1/meanwhile")).await.unwrap();
+        Instant::now()
+    };
+    let ((status, armed), asked) = tokio::join!(change, meanwhile);
+    assert!(status == 201 && asked < armed, "the request came during the comparison");
+    let wait = async || h.control.call("POST", "/v1/sessions/lane/flows/wait?path=/v1/meanwhile&timeout_ms=200", None).await.unwrap().0;
+    assert_eq!(wait().await, 408, "it came before the change");
+    https_via(&h, e.1, &h.proxy_ca, &get("/v1/meanwhile")).await.unwrap();
+    assert_eq!(wait().await, 200);
+}

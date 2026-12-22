@@ -58,7 +58,9 @@ pub fn rule(flow: &Flow, kept: Option<&Captured>, body: Option<Value>, status: O
         path_regex: literal.then(|| regex::escape(&path)),
         ..Default::default()
     };
-    Ok(Rule { id: Some(format!("change-flow-{}", flow.id)), description: None, matcher, action, limits: Limits { times, ..Default::default() } })
+    // Another id, so that both can be armed, and a kept rule never passes for a change.
+    let id = if armed { "change-flow" } else { "from-flow" };
+    Ok(Rule { id: Some(format!("{id}-{}", flow.id)), description: None, matcher, action, limits: Limits { times, ..Default::default() } })
 }
 
 /// Equal, numbers by their value: an editor in JavaScript reads 10.0 as 10, and rounds an integer past 2^53.
@@ -428,7 +430,7 @@ mod tests {
         assert_eq!(fw.to.as_deref(), Some("http://localhost:3000"), "where the answer came from");
         assert_eq!(fw.rewrite.map(|r| (r.status, r.only_status)), Some((Some(500), vec![200])));
         let kept = rule(&f, None, None, Some(500), false).unwrap();
-        assert_eq!((kept.matcher.path.as_deref(), kept.limits.times), (Some("/accounts/{id}/bills"), None));
+        assert_eq!((kept.id.as_deref(), kept.matcher.path.as_deref(), kept.limits.times), (Some("from-flow-1"), Some("/accounts/{id}/bills"), None));
 
         let odd = rule(&flow("GET", "/a/{x}/*.json"), None, None, Some(500), true).unwrap();
         assert_eq!((odd.matcher.path, odd.matcher.path_regex.as_deref()), (None, Some(r"/a/\{x\}/\*\.json")), "taken literally");

@@ -294,7 +294,7 @@ request with that method, host and path. `body` is an edited copy of what `.../b
 
 The reply is `{how, until_undone, note, rule, id, arm}`; `note` says in words what happens next. Undo it with `DELETE .../rules/{id}?arm=`.
 Another change for the same method, host and path replaces the first. With `arm: false` nothing is armed: `rule` is then one to keep, for any number of requests, with id-like parts of the path as
-`{id}`; in a list it goes by position. In a saved run the armed rule shows its id, `change-flow-N`, but no host or path: they are real traffic.
+`{id}`; in a list it goes by position. Its id is `from-flow-N`, so it can be armed beside a change of the same flow. In a saved run the armed rule shows its id, `change-flow-N`, but no host or path: they are real traffic.
 
 ### Following flows
 

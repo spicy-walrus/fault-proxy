@@ -86,8 +86,8 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 
 1. **Write block.** Non-safe methods (POST, PUT, PATCH, DELETE) to target hosts get `403 blocked-by-fault-proxy`
    unless a rule answers them locally or an `allow_writes` entry permits them. There is no switch to turn the block off,
-   and a blocked write is in the flow log as `blocked`. It covers the session that targets the host: another session's
-   write to that host is forwarded.
+   and a blocked write is in the flow log as `blocked`. While any
+   session targets a host, writes to it are blocked in every session whose own `allow_writes` doesn't permit them.
 2. **No blind decryption.** Only `targets` are decrypted. Tunnels to other hosts go to public addresses only
    (never loopback, link-local or private ranges), and resolved addresses are re-checked
    to stop DNS rebinding.

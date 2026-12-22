@@ -811,6 +811,39 @@ async fn sessions_keep_rules_and_flows_apart_and_the_header_never_leaks() {
 }
 
 #[tokio::test]
+async fn a_write_to_a_host_another_session_targets_is_blocked_until_its_own_session_allows_it() {
+    let h = harness("version: 1\n", false).await; // `default` targets nothing
+    let send = |method: &str, session: &str| format!("{method} /v1/pay HTTP/1.1\r\nHost: localhost\r\nX-Fault-Session: {session}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+    let create = async |body: serde_json::Value| h.control.ok("POST", "/v1/sessions", Some(&body.to_string())).await.unwrap();
+    create(serde_json::json!({"name": "lane", "document": TARGET})).await;
+    create(serde_json::json!({"name": "payer", "document": "version: 1\nallow_writes: [{ method: [POST], path: /v1/pay }]\n"})).await;
+    let hits = || h.upstream_hits.load(Ordering::SeqCst);
+
+    for session in ["lane", "default", "payer"] {
+        for (method, status, reaches) in [("POST", if session == "payer" { "200" } else { "403" }, usize::from(session == "payer")), ("GET", "200", 1)] {
+            let before = hits();
+            let out = https(&h, &h.proxy_ca, &send(method, session)).await.unwrap();
+            assert!(out.starts_with(&format!("HTTP/1.1 {status}")), "{method} in {session}: {out}");
+            assert_eq!(hits() - before, reaches, "{method} in {session}");
+        }
+    }
+    assert!(https(&h, &h.proxy_ca, &send("PUT", "payer")).await.unwrap().starts_with("HTTP/1.1 403"), "only what payer allows");
+    assert_eq!(default_summary(&h).by_outcome.get("blocked"), Some(&1), "recorded where it arrived");
+
+    // The device's own session ends mid-connection: it lands in `default`, and its write still stays here.
+    let port = create(serde_json::json!({"name": "phone", "client": {"port": 0}, "document": TARGET})).await["port"].as_u64().unwrap() as u16;
+    let mut open = tls_via(([127, 0, 0, 1], port).into(), h.upstream_port, &h.proxy_ca).await.unwrap();
+    for name in ["phone", "lane"] {
+        h.control.ok("DELETE", &format!("/v1/sessions/{name}"), None).await.unwrap();
+    }
+    let before = hits();
+    open.write_all(send("POST", "gone").as_bytes()).await.unwrap();
+    let mut first = [0; 12];
+    open.read_exact(&mut first).await.unwrap();
+    assert_eq!((&first, hits() - before), (b"HTTP/1.1 403", 0), "even with no session left that targets the host");
+}
+
+#[tokio::test]
 async fn a_seed_past_the_exact_json_integers_is_refused() {
     let h = harness("version: 1\n", false).await;
     let create = |name: &str, seed: u64| serde_json::json!({"name": name, "seed": seed}).to_string();

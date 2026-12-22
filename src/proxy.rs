@@ -302,16 +302,13 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
 
     let (decision, no_cache) = {
         let mut sessions = shared.sessions.lock().map_err(|_| anyhow!("sessions lock poisoned"))?;
+        let req = engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: json.as_ref(), body_len: bytes.len() };
         match sessions.by_instance_mut(session) {
-            // Decrypted because another session targets this host: this session forwards it untouched.
-            Some(s) if s.engine.is_target(&host) => (
-                s.engine.decide(
-                    &engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: json.as_ref(), body_len: bytes.len() },
-                    started,
-                ),
-                s.no_cache,
-            ),
-            Some(_) => (Decision::Forward, false),
+            Some(s) if s.engine.is_target(&host) => (s.engine.decide(&req, started), s.no_cache),
+            // Decrypted because another session targets this host: this one's rules don't apply, but the write block
+            // does. A device whose own session has ended lands here while other tests still run.
+            Some(s) if s.engine.may_send(&req) => (Decision::Forward, false),
+            Some(_) => (Decision::Blocked, false),
             // The session ended (or was replaced) while this request was arriving: never send a write on without the
             // policy it came in under, and never judge it by another session's rules.
             None if write => (Decision::Blocked, false),
@@ -347,7 +344,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     match decision {
         Decision::Blocked => {
             shared.record(session, flow(Some(403), "blocked", None), started);
-            Ok(json_response(StatusCode::FORBIDDEN, r#"{"error":"blocked-by-fault-proxy","reason":"writes to target hosts are blocked unless a rule allows them"}"#))
+            Ok(json_response(StatusCode::FORBIDDEN, r#"{"error":"blocked-by-fault-proxy","reason":"writes to a host any session targets are blocked, unless a rule of this session answers them or its allow_writes lets them through"}"#))
         }
         Decision::Forward | Decision::Rule { action: Action::Pass(_), .. } => {
             let rule = if let Decision::Rule { rule_id, .. } = &decision { Some(rule_id.clone()) } else { None };

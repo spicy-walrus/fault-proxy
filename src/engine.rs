@@ -330,13 +330,18 @@ impl Engine {
         out
     }
 
-    /// Whether the write block stops `req` from reaching the backend: a write to a target host that no
-    /// `allow_writes` entry lets through. The one place this is decided (`decide` and `explain` both ask).
+    /// Whether the write block stops `req` from reaching the backend. The one place this is decided for a target
+    /// (`decide` and `explain` both ask).
     fn write_blocked(&self, req: &Request<'_>) -> bool {
-        self.write_block
-            && is_write(req.method)
-            && self.is_target(req.host)
-            && !self.allow_writes.iter().any(|(a, pattern)| {
+        self.is_target(req.host) && !self.may_send(req)
+    }
+
+    /// Whether `req` may go on to its real backend: anything but a write, or a write an `allow_writes` entry lets
+    /// through. The host needn't be a target of this session: another one may have had it decrypted.
+    pub fn may_send(&self, req: &Request<'_>) -> bool {
+        !self.write_block
+            || !is_write(req.method)
+            || self.allow_writes.iter().any(|(a, pattern)| {
                 a.host.as_deref().is_none_or(|h| host_matches(h, req.host)) && a.method.contains(req.method) && pattern.matches(req.path)
             })
     }

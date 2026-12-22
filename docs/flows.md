@@ -46,8 +46,8 @@ sequenceDiagram
 
 ### First, is it decrypted?
 
-Only hosts that a session targets are decrypted, and the write block belongs to that session: a write to the same host that
-arrives through another session is forwarded. `refused`, `upstream-error`, `tunnelled` and `forwarded` are outcomes in the
+Only hosts that a session targets are decrypted. A session that doesn't target the host has no rules for it, but the write
+block still applies. `refused`, `upstream-error`, `tunnelled` and `forwarded` are outcomes in the
 flow log.
 
 ```mermaid
@@ -60,8 +60,10 @@ flowchart TD
   U -->|yes| N[tunnelled,<br/>unread]
   T -->|yes| D[Decrypt it and<br/>find the session]
   D --> S{{Does this session<br/>target the host?}}
-  S -->|no| F[forwarded,<br/>unchanged]
   S -->|yes| E[Try its rules]
+  S -->|no| B{{Is it a write that<br/>this session does<br/>not allow?}}
+  B -->|yes| K[blocked, 403]
+  B -->|no| F[forwarded,<br/>unchanged]
 ```
 
 ### Then, which rule handles it?

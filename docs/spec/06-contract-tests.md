@@ -76,13 +76,14 @@ src/, and adapters/npm/test. A case marked **planned** describes something not b
 
 39. A matching request reaches that server with its path, query and body as sent and the server's own `Host`, over HTTP/1.1
     and HTTP/2 from the app; the real host sees nothing. Loopback and private addresses are allowed.
-40. A write reaches it only with an `allow_writes` entry that names its host: not one for the real host, nor one without a host.
+40. A write reaches it only with an `allow_writes` entry that names its host: not one for the real host, nor one without a host
+    or with a wildcard.
 41. A write without that entry stops at the rule with a 403 and reaches neither server.
-42. Credential headers go to a loopback address and to no other host.
+42. Credential headers go to a loopback address and to no other host, and not there through an upstream proxy elsewhere.
 43. Its certificate is checked against its own name, and an upstream proxy carries these requests too.
 44. A redirect to it names the real host instead; other redirects and its cookies are passed on.
 45. When it is down the app gets a 502; the request never goes to the real host instead.
-46. Each request uses a connection of its own.
+46. Each request uses a connection of its own, through an upstream proxy too.
 47. The flow, summary and HAR say `rerouted` and where to. A saved run and a share-safe HAR leave the address out.
 
 ## MCP

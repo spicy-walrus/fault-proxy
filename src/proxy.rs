@@ -6,7 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -411,7 +411,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         let mut head = parts.clone();
         head.uri = format!("{}{target}", to.as_ref().map_or(real.clone(), ToString::to_string)).parse().map_err(|e| anyhow!("upstream uri: {e}"))?;
         if let Some(to) = &to {
-            address_to(to, &mut head)?;
+            address_to(to, shared.config.upstream_proxy.as_deref(), &mut head)?;
         }
         // Downstream ConnectionClose is hop-local. Upgrades need the protocol metadata.
         if !upgrade { head.extensions = Extensions::default(); }
@@ -655,7 +655,10 @@ fn set_reuse(ext: &Extensions, version: Version, reuse: Option<u64>) {
     if let Some(instance) = reuse {
         ext.insert(PoolPartition::new(ReuseKey::new((instance, version))));
     } else {
+        // The first covers TLS only; plain http to an upstream proxy needs a partition of its own.
+        static ONCE: AtomicU64 = AtomicU64::new(0);
         ext.insert(TlsPoolId::non_reusable());
+        ext.insert(PoolPartition::new(ReuseKey::new(("once", ONCE.fetch_add(1, Ordering::Relaxed)))));
     }
 }
 
@@ -714,18 +717,11 @@ fn upstream_client(shared: &Arc<Shared>) -> Result<Upstream, BoxError> {
 }
 
 /// Addresses a request to the server a rule names instead of the real one.
-fn address_to(to: &Destination, head: &mut rama::http::request::Parts) -> Result<(), BoxError> {
+fn address_to(to: &Destination, upstream_proxy: Option<&str>, head: &mut rama::http::request::Parts) -> Result<(), BoxError> {
     head.headers.insert(header::HOST, HeaderValue::from_str(&to.authority())?);
-    if !to.https {
-        head.version = Version::HTTP_11; // without TLS there is nothing to agree on HTTP/2 with
-    }
-    // HTTP/2 may send one cookie a header; HTTP/1.1 has a single one (RFC 9113 §8.2.3).
-    let cookies: Vec<&[u8]> = head.headers.get_all(header::COOKIE).iter().map(HeaderValue::as_bytes).collect();
-    if cookies.len() > 1 {
-        let joined = HeaderValue::from_bytes(&cookies.join(&b"; "[..]))?;
-        head.headers.insert(header::COOKIE, joined);
-    }
-    if !to.is_loopback() {
+    // Through an upstream proxy on another machine, `localhost` is that machine.
+    let proxy_here = upstream_proxy.is_none_or(|p| destination(&format!("https://{p}")).is_ok_and(|p| p.is_loopback()));
+    if !(to.is_loopback() && proxy_here) {
         // The user signed in to the real host, not to this one.
         let secret: Vec<HeaderName> = head.headers.keys().filter(|k| secret_header(k.as_str())).cloned().collect();
         for name in secret {

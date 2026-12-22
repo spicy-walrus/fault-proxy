@@ -581,7 +581,9 @@ fn a_write_to_another_server_needs_an_entry_that_names_it() {
     assert!(refused(rerouting(to, named).decide(&post("/v2/refunds"), now)), "another path");
     assert!(refused(rerouting(to, "{ host: localhost, method: POST, path: '/v2/**' }").decide(&post("/v2/orders/../refunds"), now)), "a path that climbs");
     assert_eq!(rule_id(&rerouting(to, "").decide(&get("/v2/orders"), now)), Some("dev"), "a read needs no entry");
-    assert_eq!(rule_id(&rerouting("https://api.staging.example.com", "{ host: '*.staging.example.com', method: POST, path: /v2/orders }").decide(&post("/v2/orders"), now)), Some("dev"), "a wildcard names it too");
+    // A wildcard was written for some other host of that name: it could let a later rule write to production.
+    let wild = rerouting("https://prod.example.com", "{ host: '*.example.com', method: POST, path: /v2/orders }").decide(&post("/v2/orders"), now);
+    assert!(matches!(wild, Decision::NotAllowedThere { .. }), "{wild:?}");
     // A refused write does not use the rule up.
     let mut e = rerouting(to, "");
     e.decide(&post("/v2/orders"), now);
@@ -599,6 +601,11 @@ fn explain_says_where_a_request_goes_and_why_a_write_stops() {
     assert!(write["result"].as_str().unwrap().starts_with("blocked by dev"), "{write}");
     let allowed = rerouting("http://localhost:3000", "{ host: localhost, method: POST, path: /v2/orders }").explain(&Request { method: "POST", ..get("/v2/orders") }, now);
     assert_eq!(allowed["result"], "handled by dev", "{allowed}");
+    // Limits come first, as in the decision: a rule that skips this request does not stop it.
+    let later = engine("version: 1\ntargets: [api.example.com]\nallow_writes: [{ host: api.example.com, method: POST, path: /v2/orders }]\nrules:\n  - { id: dev, match: {}, forward: { to: 'http://localhost:3000' }, limits: { after: 1 } }\n").0.explain(&Request { method: "POST", ..get("/v2/orders") }, now);
+    assert_eq!(later["result"], "forwarded unchanged: no rule handles it");
+    let verdict = later["rules"][0]["verdict"].as_str().unwrap();
+    assert!(verdict.starts_with("matches (") && verdict.contains("skips its first 1 matches") && verdict.contains("once it applies") && !verdict.contains("later rules are not tried"), "{verdict}");
 }
 
 #[test]

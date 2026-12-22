@@ -97,11 +97,11 @@ and a port; the path and query stay as the app sent them. `delay_ms`, `response_
 - **`http` only goes to `localhost` or a loopback or private IP address.** Any other host needs `https`, and its certificate is
   checked. `localhost` is the machine fault-proxy runs on, not the phone. With `--upstream-proxy` these requests go through that
   proxy too, so `localhost` is then the proxy's machine.
-- **A write needs an `allow_writes` entry whose `host` names this server.** One for the real host, or without a `host`, doesn't
-  count. Without it the write gets a 403 at this rule: later rules are not tried, since one could send it to the real API. An
+- **A write needs an `allow_writes` entry whose `host` names this server.** One for the real host, without a `host`, or
+  with a wildcard doesn't count: it may be older than the rule and meant for another server. Without it the write gets a 403 at this rule: later rules are not tried, since one could send it to the real API. An
   entry covers every port on its host. What the other server then does with a write is up to that server.
-- **The app's login goes to this machine only.** For any host but `localhost` or a loopback address, `Authorization`, cookies and
-  other headers whose name says they hold a secret are removed. A secret in a body, a query or another header still goes.
+- **The app's login stays on this machine.** `Authorization`, cookies and other headers whose name says they hold a secret are
+  removed unless `to` is `localhost` or a loopback address, and any `--upstream-proxy` is too. A secret in a body, a query or another header still goes.
 - The server gets its own name as `Host`. Its answer goes back as it is, cookies included, so a cookie it sets can replace the
   app's real login: use a test account. A redirect to that server itself is changed to name the real host; others stay.
 - **If it can't be reached, the app gets a 502 (`upstream-error`), never the real API's answer.** A rule used up by its `limits`

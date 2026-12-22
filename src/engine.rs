@@ -369,10 +369,10 @@ impl Engine {
         !self.write_block || !is_write(req.method) || self.granted(req, |host| host.is_none_or(|h| host_matches(h, req.host))) && !names_another_host(req)
     }
 
-    /// Whether a rule may send `req` to `to` instead: a write needs an entry that names that host. One for the real
-    /// host, or for any, was not written with this server in mind, and a rule can be armed long after the entry.
+    /// Whether a rule may send `req` to `to` instead: a write needs an entry with that host written out. One for the real
+    /// host, for any, or with a wildcard was not written with this server in mind, and a rule can be armed long after the entry.
     fn may_send_to(&self, req: &Request<'_>, to: &Destination) -> bool {
-        !self.write_block || !is_write(req.method) || self.granted(req, |host| host.is_some_and(|h| host_matches(h, &to.host)))
+        !self.write_block || !is_write(req.method) || self.granted(req, |host| host.is_some_and(|h| !h.starts_with("*.") && host_matches(h, &to.host)))
     }
 
     fn granted(&self, req: &Request<'_>, host: impl Fn(Option<&str>) -> bool) -> bool {
@@ -489,8 +489,6 @@ impl Engine {
                 let to = reroute(&r.rule.action);
                 let verdict = if !failed.is_empty() {
                     format!("no match: {}", failed.join(", "))
-                } else if let Some(to) = to.as_ref().filter(|to| !self.may_send_to(req, to)) {
-                    format!("matches, but no allow_writes entry names {} for this write: blocked here (403), later rules are not tried", to.host)
                 } else if write_blocked && to.is_none() && contacts_backend(&r.rule.action) {
                     "matches, but would send a write to the backend that allow_writes doesn't allow: skipped".into()
                 } else {
@@ -505,7 +503,13 @@ impl Engine {
                     if let Some(t) = l.times {
                         notes.push(format!("at most {t} times"));
                     }
-                    if notes.is_empty() { "matches".into() } else { format!("matches ({})", notes.join("; ")) }
+                    match to.filter(|to| !self.may_send_to(req, to)) {
+                        // Limits first, as in `decide`: a rule that skips this request does not stop it.
+                        Some(to) if l.after > 0 || l.probability.is_some() => format!("matches ({}): once it applies, a write is blocked here (403), as no allow_writes entry names {}", notes.join("; "), to.host),
+                        Some(to) => format!("matches, but no allow_writes entry names {} for this write: blocked here (403), later rules are not tried", to.host),
+                        None if notes.is_empty() => "matches".into(),
+                        None => format!("matches ({})", notes.join("; ")),
+                    }
                 };
                 json!({"id": r.id, "verdict": verdict})
             })

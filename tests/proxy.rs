@@ -2639,7 +2639,7 @@ async fn the_other_server_is_reached_by_loopback_v6_too() {
 #[tokio::test]
 async fn a_write_reaches_the_other_server_only_when_an_entry_names_it() {
     // [40] [41] The real host allows every write here, by name or not, and the rule is armed later. Both servers log.
-    let named = "{ host: 127.0.0.1, method: POST, path: /v2/orders }";
+    let named = "{ host: 127.0.0.1, method: POST, path: '/v2/**' }";
     for (entries, allowed) in [
         ("{ host: localhost, method: POST, path: '/**' }", false),
         ("{ method: POST, path: '/**' }", false),
@@ -2666,13 +2666,12 @@ async fn a_write_reaches_the_other_server_only_when_an_entry_names_it() {
             }
             assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0, "{entries} {version:?}: never the real one instead");
         }
-        // The Host header can't stand in for the entry, and a path can't climb out of one.
-        for (path, host) in [("/v2/orders", "127.0.0.1"), ("/v2/x/../orders", "localhost")] {
-            let before = dev.log().len();
-            let resp = https(&h, &h.proxy_ca, &format!("PATCH {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await.unwrap();
-            assert!(resp.starts_with("HTTP/1.1 403"), "{path} {host}: {resp}");
-            assert_eq!((dev.log().len(), h.upstream_hits.load(Ordering::SeqCst)), (before, 0));
-        }
+        // A path can't climb out of the entry, and a Host header can't stand in for one.
+        let (path, host) = if allowed { ("/v2/../admin", "localhost") } else { ("/v2/orders", "127.0.0.1") };
+        let before = dev.log().len();
+        let resp = https(&h, &h.proxy_ca, &format!("POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 403"), "{path} {host}: {resp}");
+        assert_eq!((dev.log().len(), h.upstream_hits.load(Ordering::SeqCst)), (before, 0));
     }
 }
 
@@ -2816,6 +2815,27 @@ async fn requests_to_the_other_server_use_a_connection_each() {
         https(&h, &h.proxy_ca, &get("/v2/bills")).await.unwrap();
     }
     assert_eq!(dev.connections.load(Ordering::SeqCst), 3);
+    // Plain http through an upstream proxy too, writes included: one it has closed must not fail an allowed write.
+    let proxy = other(&h, "127.0.0.1:0", false).await;
+    let h = harness_via(&allowing("{ host: localhost, method: POST, path: '/v2/**' }"), false, Some(format!("127.0.0.1:{}", proxy.port))).await;
+    arm_to(&h, "http://localhost:3000", serde_json::json!({})).await;
+    for method in ["GET", "POST", "GET", "POST"] {
+        assert_eq!(app(&h, rama::http::Version::HTTP_11, method, "/v2/bills", &[], "").await.0, 200);
+    }
+    assert_eq!((proxy.log().len(), proxy.connections.load(Ordering::SeqCst)), (4, 4), "{:?}", proxy.log());
+}
+
+#[tokio::test]
+async fn an_upstream_proxy_elsewhere_makes_localhost_another_machine() {
+    // [42] `::ffff:127.0.0.1` reaches this machine, but is not a loopback address: it plays the proxy elsewhere.
+    let scope = harness(TARGET, false).await;
+    for (proxy_host, kept) in [("127.0.0.1", true), ("[::ffff:127.0.0.1]", false)] {
+        let proxy = other(&scope, "127.0.0.1:0", false).await;
+        let h = harness_via(TARGET, false, Some(format!("{proxy_host}:{}", proxy.port))).await;
+        arm_to(&h, "http://localhost:3000", serde_json::json!({})).await;
+        assert_eq!(app(&h, rama::http::Version::HTTP_11, "GET", "/v2/bills", &LOGIN, "").await.0, 200, "{proxy_host}");
+        assert_eq!(proxy.log()[0].contains("canary"), kept, "{proxy_host}: {:?}", proxy.log());
+    }
 }
 
 #[tokio::test]

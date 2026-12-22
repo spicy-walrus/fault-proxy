@@ -480,6 +480,11 @@ mod tests {
             let c = android_proxy(serial, proxy, true, lan, &ports);
             assert!(c.undo.is_none() && c.fix.as_ref().unwrap().contains("no command is shown"), "{c:?}");
         }
+        // The command is there when it is safe, and a Wi-Fi proxy is always cleared on the device.
+        for (proxy, global, fix) in [("10.0.2.2:1", true, "http_proxy :0"), ("10.0.2.2$(x):1", false, "on the device")] {
+            let c = android_proxy("s", proxy, global, lan, &ports);
+            assert!(c.fix.as_ref().unwrap().contains(fix), "{c:?}");
+        }
     }
 
     #[test]

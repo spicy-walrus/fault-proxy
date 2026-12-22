@@ -206,6 +206,11 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
     request would be, and by the server if not. A rule that can run out
     leaves it to the server. It uses up no rule and counts only where `OPTIONS` is named.
 
+## Phones that come and go
+
+110. A running daemon lets a peer in, and puts a removed one out, within a second. The removed one's open connections end, its keys open nothing, and no new phone gets
+     its address before the others have had their turn. The other phones keep their tunnels, also when a peer file or the folder can't be read.
+
 ## MCP
 
 23. Every tool in [03](03-mcp.md)'s tables (not its planned list) is listed with the documented annotations.

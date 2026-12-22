@@ -28,7 +28,7 @@ One binary, `fault-proxy`. Every command that talks to a running daemon uses the
 | `fault-proxy device attach SERIAL [--session S] [--ca] / detach SERIAL / list` | Android routing over adb, journaled (emulators via `10.0.2.2`, USB phones via `adb reverse`). `list`: [the devices](02-control-api.md#devices) the daemon knows, as JSON; with no daemon, the attached ones |
 | `fault-proxy simulator attach [--replace]` / `detach` | The iOS Simulator: a PAC on this Mac's primary network service sends the `--session`'s targets to its port, everything else direct. Journaled; one session at a time. `--replace` switches off a proxy or PAC something else turned on, and puts it back afterwards ([guide](../testable-apps.md#the-simulators-route)) |
 | `fault-proxy restore` | Undo every journaled change: devices, and this Mac's PAC (through the daemon while it runs) |
-| `fault-proxy wg peer add NAME --endpoint IP / config NAME --endpoint IP / list / rm NAME` | WireGuard peers (the endpoint is checked before anything is written) |
+| `fault-proxy wg peer add NAME --endpoint IP / config NAME --endpoint IP / list / rm NAME` | WireGuard peers (the endpoint is checked before anything is written). A running daemon takes in what was added or removed within a second; a removed phone's open connections end, and its tunnel address goes to nobody else until all the others have had their turn |
 | `fault-proxy doctor [--json]` | Pre-flight checks |
 
 The global `--session S` (or `FAULT_PROXY_SESSION`) picks the session commands act on; `default` otherwise. An empty `flows` names that session on stderr.

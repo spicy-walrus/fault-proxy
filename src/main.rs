@@ -477,7 +477,7 @@ enum WgAction {
 
 #[derive(Subcommand)]
 enum PeerAction {
-    /// Add a peer and print its config and QR code. `endpoint` is this Mac's LAN address (port defaults to 51820).
+    /// Add a peer and print its config and QR code. A running `serve --wireguard` lets it in within a second. `endpoint` is this Mac's LAN address (port defaults to 51820).
     Add {
         /// Letters, digits, - and _: one peer per phone.
         name: String,
@@ -495,7 +495,7 @@ enum PeerAction {
     },
     /// The peers and their tunnel addresses.
     List,
-    /// Remove a peer. Its phone can't connect once the daemon is restarted.
+    /// Remove a peer. A running daemon puts its phone out within a second, open connections too.
     Rm {
         /// The peer's name.
         name: String,
@@ -959,7 +959,7 @@ async fn run(cli: Cli) -> Result<()> {
                         println!("{:<20} {}", p.name, p.address);
                     }
                 }
-                PeerAction::Rm { name } => println!("{}", if wireguard::remove_peer(&dir, &name)? { "removed (restart serve to apply)" } else { "no such peer" }),
+                PeerAction::Rm { name } => println!("{}", if wireguard::remove_peer(&dir, &name)? { "removed: a running daemon puts it out within a second" } else { "no such peer" }),
             }
             Ok(())
         }

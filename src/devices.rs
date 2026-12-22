@@ -332,7 +332,7 @@ pub async fn list(shared: &Shared, main: SocketAddr, now: Instant) -> Result<Vec
     for p in &peers {
         let device = Device::new(wireguard_id(&p.name), DeviceKind::Wireguard, None);
         let Some(handshake) = shared.devices.wireguard.get().and_then(|core| core.handshake(p)) else {
-            out.push(device); // added since the daemon started, or it runs without WireGuard
+            out.push(device); // it runs without WireGuard, or hasn't read the file yet
             continue;
         };
         let session = sessions.pick(&Client { source: p.address.into(), wireguard_peer: Some(p.name.clone()), port: None }, None);

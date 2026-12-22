@@ -53,7 +53,7 @@ here is a way in, not a piece of hardware.
 | Field | Meaning |
 |---|---|
 | `kind`, `port` | `wireguard`, `android`, `simulator`, `address` or `port`; the proxy port it uses (absent over WireGuard) |
-| `session` | Where its next connection goes. Absent: nothing receives it, because its port is closed or the daemon doesn't serve the peer (added since it started, or no `--wireguard`) |
+| `session` | Where its next connection goes. Absent: nothing receives it, because its port is closed or the daemon doesn't serve the peer (no `--wireguard`, or its file can't be read) |
 | `shared` | Another device uses the same port. What was seen there could be either's, so neither shows it: give each a session with a port of its own |
 | `ca_placed` | `device attach --ca` put the CA in the emulator's user store |
 | `attached_earlier` | It was attached before the session on its port began, or before the daemon started for the main port: perhaps left by an earlier run |

@@ -57,6 +57,66 @@ fn dns_query(name: &str) -> Vec<u8> {
     q
 }
 
+/// A TCP packet from port 40000.
+fn tcp_packet(src: Ipv4Addr, dst: SocketAddr, flags: u8, seq: u32, ack: u32, payload: &[u8]) -> Vec<u8> {
+    let SocketAddr::V4(dst) = dst else { panic!("IPv4") };
+    let mut p = udp_packet(src, *dst.ip(), dst.port(), &[&[0; 12], payload].concat()); // the same addresses and length
+    p[9] = 6;
+    (p[10], p[11]) = (0, 0);
+    let sum = |words: &[u8], from: u32| words.chunks(2).fold(from, |s, w| s + (u32::from(w[0]) << 8) + u32::from(*w.get(1).unwrap_or(&0)));
+    let folded = |mut s: u32| { while s > 0xffff { s = (s & 0xffff) + (s >> 16); } (!(s as u16)).to_be_bytes() };
+    let ck = folded(sum(&p[..20], 0));
+    p[10..12].copy_from_slice(&ck);
+    p[24..28].copy_from_slice(&seq.to_be_bytes());
+    p[28..32].copy_from_slice(&ack.to_be_bytes());
+    p[32..40].copy_from_slice(&[0x50, flags, 0xff, 0xff, 0, 0, 0, 0]);
+    let length = (p.len() - 20) as u32;
+    let ck = folded(sum(&p[20..], sum(&p[12..20], 6 + length)));
+    p[36..38].copy_from_slice(&ck);
+    p
+}
+
+/// A phone with a tunnel over real UDP.
+struct Phone {
+    address: Ipv4Addr,
+    sock: tokio::net::UdpSocket,
+    tunnel: Tunn,
+    server: SocketAddr,
+}
+
+impl Phone {
+    async fn new(me: &PeerFile, server_public: PublicKey, server: SocketAddr) -> Self {
+        Self { address: me.address, sock: tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap(), tunnel: Tunn::new(secret_of(me), server_public, None, None, 7, None), server }
+    }
+
+    async fn send(&mut self, packet: &[u8]) {
+        let mut buf = vec![0u8; 65_535];
+        if let TunnResult::WriteToNetwork(d) = self.tunnel.encapsulate(packet, &mut buf) {
+            self.sock.send_to(d, self.server).await.unwrap();
+        }
+    }
+
+    /// The next IP packet out of the tunnel.
+    async fn next(&mut self, within: Duration) -> Option<Vec<u8>> {
+        let (mut recv, mut buf) = (vec![0u8; 65_535], vec![0u8; 65_535]);
+        let deadline = tokio::time::Instant::now() + within;
+        while let Ok(Ok((n, _))) = tokio::time::timeout_at(deadline, self.sock.recv_from(&mut recv)).await {
+            let mut input: &[u8] = &recv[..n];
+            loop {
+                match self.tunnel.decapsulate(None, input, &mut buf) {
+                    TunnResult::WriteToNetwork(p) => {
+                        self.sock.send_to(p, self.server).await.unwrap();
+                        input = &[];
+                    }
+                    TunnResult::WriteToTunnelV4(p, _) => return Some(p.to_vec()),
+                    _ => break,
+                }
+            }
+        }
+        None
+    }
+}
+
 /// Handshake a client with the core (all in memory). Returns the client's tunnel.
 fn connect(core: &WgCore, me: &PeerFile, server_public: PublicKey, from: SocketAddr, first: &[u8]) -> (Tunn, Vec<Vec<u8>>) {
     let mut client = Tunn::new(secret_of(me), server_public, None, None, 99, None);
@@ -147,7 +207,7 @@ fn peers_get_their_own_keys_and_addresses() {
     assert!(wireguard::remove_peer(&dir, "iphone").unwrap());
     assert_eq!(wireguard::list_peers(&dir).unwrap().len(), 1);
     let c = wireguard::add_peer(&dir, "pixel").unwrap();
-    assert_eq!(c.address, Ipv4Addr::new(10, 66, 0, 2), "freed addresses are reused");
+    assert_eq!(c.address, Ipv4Addr::new(10, 66, 0, 4), "a freed address waits its turn");
     std::fs::remove_dir_all(dir).ok();
 }
 
@@ -217,42 +277,14 @@ async fn full_stack_answers_resolver_discovery_over_real_udp() {
     let scope = rama::graceful::Scope::new();
     let sessions = Sessions::new(&rules::parse("version: 1\n").unwrap(), 1, Instant::now()).unwrap();
     let ca = Arc::new(Ca::from_pem(&ca::generate_pem("wg test CA").unwrap()).unwrap());
-    let shared = Arc::new(Shared::new(sessions, ca, ProxyConfig::default(), scope.clone_weak()));
+    let shared = Arc::new(Shared::new(sessions, ca, ProxyConfig { config_dir: dir.clone(), ..Default::default() }, scope.clone_weak()));
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let server_addr = socket.local_addr().unwrap();
     tokio::spawn(wireguard::serve(socket, core, shared));
 
-    let client_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let mut client = Tunn::new(secret_of(&phone), server_public, None, None, 7, None);
-    let mut buf = vec![0u8; 65_535];
-    let query = udp_packet(phone.address, SERVER_IP, 53, &dns_query("_dns.resolver.arpa"));
-    if let TunnResult::WriteToNetwork(d) = client.encapsulate(&query, &mut buf) {
-        client_sock.send_to(d, server_addr).await.unwrap();
-    }
-    let mut recv = vec![0u8; 65_535];
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let answer = loop {
-        assert!(Instant::now() < deadline, "no DNS answer through the tunnel");
-        let Ok(Ok((n, _))) = tokio::time::timeout(Duration::from_millis(500), client_sock.recv_from(&mut recv)).await else { continue };
-        let mut input: &[u8] = &recv[..n];
-        let mut found = None;
-        loop {
-            match client.decapsulate(None, input, &mut buf) {
-                TunnResult::WriteToNetwork(p) => {
-                    client_sock.send_to(p, server_addr).await.unwrap();
-                    input = &[];
-                }
-                TunnResult::WriteToTunnelV4(p, _) => {
-                    found = Some(p.to_vec());
-                    break;
-                }
-                _ => break,
-            }
-        }
-        if let Some(p) = found {
-            break p;
-        }
-    };
+    let mut phone = Phone::new(&phone, server_public, server_addr).await;
+    phone.send(&udp_packet(phone.address, SERVER_IP, 53, &dns_query("_dns.resolver.arpa"))).await;
+    let answer = phone.next(Duration::from_secs(5)).await.expect("no DNS answer through the tunnel");
     let dns = &answer[28..];
     assert_eq!(dns_qname(dns).as_deref(), Some("_dns.resolver.arpa"));
     assert_eq!(dns[3] & 0x0f, 3, "NXDOMAIN, so the phone keeps using plain DNS");
@@ -281,6 +313,123 @@ async fn a_peers_last_handshake_is_listed_and_a_peer_the_daemon_does_not_serve_h
     // The same name with a new key is another phone's config: the running daemon doesn't serve it.
     wireguard::remove_peer(&dir, "phone").unwrap();
     wireguard::add_peer(&dir, "phone").unwrap();
-    assert_eq!(seen().await[0], row("wireguard:phone", None, false));
+    assert!(seen().await.contains(&row("wireguard:phone", None, false)));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn peers_come_and_go_without_disturbing_the_others() {
+    let dir = temp_config("live");
+    let stays = wireguard::add_peer(&dir, "stays").unwrap();
+    let server = wireguard::server_secret(&dir).unwrap();
+    let public = PublicKey::from(&server);
+    let core = WgCore::new(server, std::slice::from_ref(&stays)).unwrap();
+    let at = |last: u8| SocketAddr::from(([192, 0, 2, last], 4000));
+    let asks = |p: &PeerFile| udp_packet(p.address, SERVER_IP, 53, &dns_query("one.example"));
+    let reaches = |p: &PeerFile| core.send(&udp_packet(SERVER_IP, p.address, 40000, b"hi")).is_some();
+    connect(&core, &stays, public, at(1), &asks(&stays));
+    assert!(!core.set_peers(std::slice::from_ref(&stays)).unwrap(), "nothing changed");
+
+    let late = wireguard::add_peer(&dir, "late").unwrap();
+    assert!(connect(&core, &late, public, at(2), &asks(&late)).1.is_empty(), "not served yet");
+    assert!(core.set_peers(&[stays.clone(), late.clone()]).unwrap());
+    let (mut tunnel, got) = connect(&core, &late, public, at(2), &asks(&late));
+    assert!(got.len() == 1 && reaches(&late) && reaches(&stays), "served, and the other needs no new handshake");
+
+    // Removed: neither its open tunnel nor a new handshake gets in, and nothing goes out to it.
+    assert!(core.set_peers(std::slice::from_ref(&stays)).unwrap());
+    let mut buf = vec![0u8; 65_535];
+    let TunnResult::WriteToNetwork(d) = tunnel.encapsulate(&asks(&late), &mut buf) else { panic!("an open tunnel") };
+    assert!(core.receive(at(2), d).packets.is_empty() && connect(&core, &late, public, at(2), &asks(&late)).1.is_empty() && !reaches(&late));
+    assert!(reaches(&stays));
+
+    // The same name with a new key is another phone. A key that can't be read stops nobody else.
+    let again = PeerFile { public_key: late.public_key.clone(), private_key: late.private_key.clone(), ..stays.clone() };
+    let broken = PeerFile { name: "broken".into(), public_key: "?".into(), address: Ipv4Addr::new(10, 66, 0, 9), ..late.clone() };
+    assert!(core.set_peers(&[broken, again.clone()]).is_err());
+    assert!(core.handshake(&again).is_some() && core.handshake(&stays).is_none());
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn a_removed_phones_address_is_not_the_next_ones() {
+    let dir = temp_config("round");
+    let add = |name: &str| wireguard::add_peer(&dir, name).unwrap().address.octets()[3];
+    assert_eq!((add("a"), add("b"), add("c")), (2, 3, 4));
+    for (gone, name, gets) in [("c", "d", 5), ("d", "e", 6), ("a", "f", 7)] {
+        assert!(wireguard::remove_peer(&dir, gone).unwrap());
+        assert_eq!(add(name), gets, "an answer still on its way to {gone} must not reach {name}");
+    }
+    // Peers from before this was kept: the highest counts. At the end it starts over, past those in use.
+    std::fs::remove_file(dir.join("wireguard/last-address")).unwrap();
+    assert!(wireguard::remove_peer(&dir, "f").unwrap());
+    assert_eq!(add("g"), 8);
+    std::fs::write(dir.join("wireguard/last-address"), "254").unwrap();
+    assert_eq!((add("h"), add("i")), (2, 4), "3 is b's");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn a_running_daemon_lets_a_new_phone_in_and_a_removed_one_out() {
+    use tokio::io::AsyncReadExt as _;
+    let dir = temp_config("running");
+    let public = PublicKey::from(&wireguard::server_secret(&dir).unwrap());
+    let core = Arc::new(WgCore::new(wireguard::server_secret(&dir).unwrap(), &[]).unwrap());
+    let scope = rama::graceful::Scope::new();
+    let sessions = Sessions::new(&rules::parse("version: 1\n").unwrap(), 1, Instant::now()).unwrap();
+    let ca = Arc::new(Ca::from_pem(&ca::generate_pem("wg live CA").unwrap()).unwrap());
+    let shared = Arc::new(Shared::new(sessions, ca, ProxyConfig { config_dir: dir.clone(), allow_private_tunnels: true, ..Default::default() }, scope.clone_weak()));
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server = socket.local_addr().unwrap();
+    tokio::spawn(wireguard::serve(socket, core.clone(), shared.clone()));
+    let becomes = async |p: &PeerFile, served: bool| {
+        for _ in 0..200 {
+            if core.handshake(p).is_some() == served { return }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{} is {}served", p.name, if served { "not " } else { "still " });
+    };
+
+    let (one, two) = (wireguard::add_peer(&dir, "one").unwrap(), wireguard::add_peer(&dir, "two").unwrap());
+    becomes(&one, true).await;
+    becomes(&two, true).await;
+    // Each opens a connection to a server and says something.
+    let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dst = backend.local_addr().unwrap();
+    let mut open = Vec::new();
+    for peer in [&one, &two] {
+        let mut phone = Phone::new(peer, public, server).await;
+        phone.send(&tcp_packet(peer.address, dst, 0x02, 100, 0, b"")).await;
+        let answer = phone.next(Duration::from_secs(5)).await.expect("SYN-ACK");
+        let ack = u32::from_be_bytes(answer[24..28].try_into().unwrap()) + 1;
+        phone.send(&tcp_packet(peer.address, dst, 0x18, 101, ack, b"hello there")).await;
+        let (mut heard, _) = tokio::time::timeout(Duration::from_secs(10), backend.accept()).await.expect("reached the server").unwrap();
+        let mut said = [0; 11];
+        heard.read_exact(&mut said).await.unwrap();
+        assert_eq!(&said, b"hello there");
+        open.push((phone, heard));
+    }
+    assert_eq!(shared.open_connections(), 2);
+
+    // A peer file that can't be read keeps nobody in who was removed, and puts nobody out.
+    std::fs::write(dir.join("wireguard/peers/broken.json"), "{").unwrap();
+    assert!(wireguard::remove_peer(&dir, "one").unwrap());
+    becomes(&one, false).await;
+    let ended = tokio::time::timeout(Duration::from_secs(5), open[0].1.read(&mut [0; 8])).await.expect("its open connection ends");
+    assert!(matches!(ended, Ok(0) | Err(_)));
+    let asks = |p: &PeerFile| udp_packet(p.address, SERVER_IP, 53, &dns_query("_dns.resolver.arpa"));
+    open[0].0.send(&asks(&one)).await;
+    open[1].0.send(&asks(&two)).await;
+    let dns = async |phone: &mut Phone, within| loop { match phone.next(within).await { Some(p) if p[9] == 17 => return true, Some(_) => {} None => return false } };
+    assert!(dns(&mut open[1].0, Duration::from_secs(5)).await, "the other phone is as before");
+    assert!(!dns(&mut open[0].0, Duration::from_millis(300)).await, "the removed one hears nothing");
+    assert_eq!(shared.open_connections(), 1);
+
+    // Nor does a folder that can't be read for a moment.
+    let folder = |mode| std::fs::set_permissions(dir.join("wireguard/peers"), std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+    folder(0o000);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    folder(0o700);
+    assert!(core.handshake(&two).is_some());
+    std::fs::remove_dir_all(dir).ok();
 }

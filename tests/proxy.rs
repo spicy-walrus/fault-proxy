@@ -3347,3 +3347,136 @@ async fn a_rewrite_that_is_skipped_says_why() {
         assert_eq!(flow.get("reason").is_some(), !reason.is_empty(), "left out when there is none");
     }
 }
+
+// ---- change this answer [61-66] ----
+
+fn body_of(resp: &str) -> serde_json::Value {
+    serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+}
+
+/// A session of its own port; its first flow is a GET of `/v1/accounts/123456` that the API answered.
+async fn changing(h: &Harness, more: serde_json::Value) -> (SocketAddr, serde_json::Value) {
+    let mut create = serde_json::json!({"name": "lane", "client": {"port": 0}, "document": format!("{}rules:\n  - {{ id: other, match: {{ path: /v1/none }}, respond: {{ status: 503 }} }}\n", allowing("{ method: POST, path: /v1/orders }"))});
+    create.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    let made = h.control.ok("POST", "/v1/sessions", Some(&create.to_string())).await.unwrap();
+    let port = SocketAddr::from(([127, 0, 0, 1], made["port"].as_u64().unwrap() as u16));
+    https_via(h, port, &h.proxy_ca, &get("/v1/accounts/123456")).await.unwrap();
+    (port, made)
+}
+
+#[tokio::test]
+async fn an_edited_answer_reaches_the_app_once_and_hidden_values_stay_real() {
+    // [61] [62]
+    let h = harness("version: 1\n", false).await;
+    let (port, _) = changing(&h, serde_json::json!({})).await;
+    let call = async |method: &str, path: &str, body: serde_json::Value| h.control.call(method, &format!("/v1/sessions/lane{path}"), Some(&body.to_string())).await.unwrap();
+    let ask = async || body_of(&https_via(&h, port, &h.proxy_ca, &get("/v1/accounts/123456")).await.unwrap());
+    let (status, refused) = call("POST", "/flows/1/change", serde_json::json!({"body": {}})).await;
+    assert!(status == 409 && refused["detail"].as_str().unwrap().contains("capture on"), "{refused}");
+
+    assert_eq!(call("POST", "/capture", serde_json::json!({"on": true})).await, (200, serde_json::json!({"capture_bodies": true})));
+    let real = ask().await;
+    let mut edited = h.control.ok("GET", "/v1/sessions/lane/flows/2/body", None).await.unwrap()["body"].clone();
+    assert_eq!((&edited["customerEmail"], &real["customerEmail"]), (&"[redacted]".into(), &"someone@example.com".into()));
+    edited["items"] = serde_json::json!([]);
+    edited["leaked"] = serde_json::Value::Null;
+    // A rule already armed for the same request: the change comes before it.
+    assert_eq!(call("POST", "/rules", serde_json::json!({"id": "earlier", "match": {"path": "/v1/accounts/{id}"}, "pass": true})).await.0, 201);
+    let (status, made) = call("POST", "/flows/2/change", serde_json::json!({"body": edited})).await;
+    assert_eq!((status, &made["how"], &made["id"]), (201, &"next_answer".into(), &"change-flow-2".into()), "{made}");
+    assert!(!made.to_string().contains("redacted") && !made.to_string().contains("someone@"), "{made}");
+    let hits = h.upstream_hits.load(Ordering::SeqCst);
+    let mut want = real.clone();
+    (want["items"], want["leaked"]) = (serde_json::json!([]), serde_json::Value::Null);
+    assert_eq!(ask().await, want, "only the edit differs");
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), hits + 1, "changed on its way from the API");
+    assert_eq!(ask().await, real, "once");
+
+    // Another item's request leaves it waiting. Undone, it changes nothing.
+    let (_, made) = call("POST", "/flows/2/change", serde_json::json!({"status": 500})).await;
+    assert!(https_via(&h, port, &h.proxy_ca, &get("/v1/accounts/999999")).await.unwrap().starts_with("HTTP/1.1 200"));
+    let (_, again) = call("POST", "/flows/2/change", serde_json::json!({"status": 404})).await;
+    assert_ne!(made["arm"], again["arm"], "a second change replaces the first");
+    assert!(https_via(&h, port, &h.proxy_ca, &get("/v1/accounts/123456")).await.unwrap().starts_with("HTTP/1.1 404"));
+    let (_, last) = call("POST", "/flows/2/change", serde_json::json!({"status": 500})).await;
+    h.control.ok("DELETE", &format!("/v1/sessions/lane/rules/change-flow-2?arm={}", last["arm"]), None).await.unwrap();
+    assert_eq!(ask().await, real);
+
+    assert_eq!(call("POST", "/capture", serde_json::json!({"on": false})).await.0, 200);
+    assert_eq!(h.control.call("GET", "/v1/sessions/lane/flows/2/body", None).await.unwrap().0, 404, "off drops what was kept");
+}
+
+#[tokio::test]
+async fn a_changed_write_is_answered_and_not_sent_again() {
+    // [63]
+    let h = harness("version: 1\n", false).await;
+    let (port, _) = changing(&h, serde_json::json!({"capture_bodies": true})).await;
+    let post = async || https_via(&h, port, &h.proxy_ca, "POST /v1/orders HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+    post().await;
+    let change = async |body: serde_json::Value| h.control.call("POST", "/v1/sessions/lane/flows/2/change", Some(&body.to_string())).await.unwrap();
+    let mut edited = h.control.ok("GET", "/v1/sessions/lane/flows/2/body", None).await.unwrap()["body"].clone();
+    edited["items"] = serde_json::json!(["mine"]);
+    let (status, refused) = change(serde_json::json!({"body": edited})).await;
+    assert!(status == 422 && refused["detail"].as_str().unwrap().contains("/customerEmail"), "it would be served as it is: {refused}");
+    edited["customerEmail"] = "typed@example.com".into();
+    let (status, made) = change(serde_json::json!({"body": edited, "status": 202})).await;
+    assert_eq!((status, &made["how"]), (201, &"instead".into()));
+    let hits = h.upstream_hits.load(Ordering::SeqCst);
+    let resp = post().await;
+    assert!(resp.starts_with("HTTP/1.1 202"), "{resp}");
+    assert_eq!(body_of(&resp), edited);
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), hits, "the API saw no second order");
+}
+
+#[tokio::test]
+async fn a_change_can_be_kept_as_a_rule_and_no_run_holds_its_real_path() {
+    // [64] [65]
+    let h = harness("version: 1\n", false).await;
+    let (port, made) = changing(&h, serde_json::json!({"save_run": true})).await;
+    let change = async |flow: &str, body: serde_json::Value| h.control.call("POST", &format!("/v1/sessions/lane/flows/{flow}/change"), Some(&body.to_string())).await.unwrap();
+    let (status, kept) = change("1", serde_json::json!({"status": 500, "arm": false})).await;
+    assert_eq!((status, &kept["rule"]["match"]["path"], &kept["rule"]["limits"]["times"]), (200, &"/v1/accounts/{id}".into(), &serde_json::Value::Null));
+    assert!(kept.get("id").is_none());
+    assert_eq!(h.control.ok("GET", "/v1/sessions/lane", None).await.unwrap()["rules"].as_array().unwrap().len(), 1, "nothing was armed");
+    for (flow, body, want) in [("1", serde_json::json!({}), 422), ("1", serde_json::json!({"status": 99}), 400), ("1", serde_json::json!({"status": 600}), 400), ("1", serde_json::json!({"stauts": 500}), 400), ("7", serde_json::json!({"status": 500}), 404), ("x", serde_json::json!({"status": 500}), 404)] {
+        assert_eq!(change(flow, body.clone()).await.0, want, "{flow} {body}");
+    }
+
+    change("1", serde_json::json!({"status": 500})).await;
+    assert!(https_via(&h, port, &h.proxy_ca, &get("/v1/accounts/123456")).await.unwrap().starts_with("HTTP/1.1 500"));
+    let id = made["run_id"].as_str().unwrap();
+    h.control.ok("DELETE", &format!("/v1/sessions/lane?run_id={id}"), None).await.unwrap();
+    let run = h.control.ok("GET", &format!("/v1/runs/{id}"), None).await.unwrap();
+    assert!(!run.to_string().contains("123456") && !run.to_string().contains("localhost"), "{run}");
+    assert_eq!((&run["rules"][0]["id"], &run["rules"][0]["hits"], &run["flows"][1]["rule"]), (&"change-flow-1".into(), &1.into(), &1.into()));
+    assert_eq!(run["rules"][1]["match"]["path"], "/v1/none", "what the tester wrote is still there");
+}
+
+#[tokio::test]
+async fn a_session_that_keeps_answers_asks_for_them_uncompressed() {
+    // [66] The app asks for a compressed answer, as most do. Nothing changes for a session that keeps none.
+    let h = harness(&format!("{TARGET}rules:\n  - {{ match: {{ path: /coded/pass/** }}, pass: true }}\n  - {{ match: {{ path: /coded/slow/** }}, throttle: {{ latency_ms: 1 }} }}\n"), false).await;
+    let kept = async || {
+        let id = newest(&h).await["id"].clone();
+        h.control.call("GET", &format!("/v1/sessions/default/flows/{id}/body"), None).await.unwrap()
+    };
+    for on in [false, true] {
+        h.control.ok("POST", "/v1/sessions/default/capture", Some(&serde_json::json!({"on": on}).to_string())).await.unwrap();
+        for version in ["--http1.1", "--http2"] {
+            for (coding, _) in CODED {
+                for way in ["none", "pass"] {
+                    let (head, _) = get_coded(&h, version, &format!("/coded/{way}/{coding}"), coding).await;
+                    assert!(head.contains(&format!("x-asked: {}", if on { "identity" } else { coding })), "{on} {way}: {head}");
+                    let (status, body) = kept().await;
+                    assert_eq!(status, if on { 200 } else { 404 }, "{version} {way} {coding}: {body}");
+                    assert!(!on || body["body"] == serde_json::from_slice::<serde_json::Value>(&coded_plain()).unwrap(), "{body}");
+                }
+            }
+        }
+        let (head, _) = get_coded(&h, "--http1.1", "/coded/slow/gzip", "gzip").await;
+        assert!(head.contains("x-asked: gzip"), "its answers are not kept: {head}");
+        let (head, _) = get_coded(&h, "--http1.1", "/coded/always/gzip", "gzip").await;
+        assert!(head.contains("content-encoding: gzip"), "passed on all the same");
+        assert_eq!(kept().await.0, 404);
+    }
+}

@@ -5,13 +5,12 @@
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::capture::redact_value;
+use crate::capture::{REDACTED, redact_value};
 use crate::engine::RuleStatus;
 use crate::rules::{Action, HeaderMatch, QueryMatch, Rule, SECRET_NAMES};
 
 /// The bytes of rules one reply holds, as JSON and all its rules together: it stays small enough to poll.
 const REPLY_MAX: usize = 64 * 1024;
-const REDACTED: &str = "[redacted]";
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct ArmedRule {

@@ -393,27 +393,30 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     // A refused write has no flow to record once its session is gone.
     let ended_reply = || json_response(StatusCode::FORBIDDEN, r#"{"error":"blocked-by-fault-proxy","reason":"the session ended before this write was sent"}"#);
 
-    let (decision, no_cache) = {
+    let (decision, no_cache, capture) = {
         let mut sessions = shared.sessions.lock().map_err(|_| anyhow!("sessions lock poisoned"))?;
         let req = engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: json.as_ref(), body_len: bytes.len() };
         match sessions.by_instance_mut(session) {
-            Some(s) if s.engine.is_target(&host) => (s.engine.decide(&req, started), s.no_cache),
+            Some(s) if s.engine.is_target(&host) => (s.engine.decide(&req, started), s.no_cache, s.capture),
             // Decrypted because another session targets this host: this one's rules don't apply, but the write block
             // does. A device whose own session has ended lands here while other tests still run.
-            Some(s) if s.engine.may_send(&req) => (Decision::Forward, false),
-            Some(_) => (Decision::Blocked, false),
+            Some(s) if s.engine.may_send(&req) => (Decision::Forward, false, s.capture),
+            Some(_) => (Decision::Blocked, false, false),
             // The session ended (or was replaced) while this request was arriving: never send a write on without the
             // policy it came in under, and never judge it by another session's rules.
-            None if write => (Decision::Blocked, false),
-            None => (Decision::Forward, false),
+            None if write => (Decision::Blocked, false, false),
+            None => (Decision::Forward, false, false),
         }
     };
     if no_cache {
         crate::nocache::request(&method, &mut parts.headers);
     }
-    if let Decision::Rule { action, .. } = &decision
-        && works_on_text(action)
-    {
+    let as_text = match &decision {
+        Decision::Forward | Decision::Rule { action: Action::Pass(_), .. } => capture, // only JSON it can read is kept
+        Decision::Rule { action, .. } => works_on_text(action),
+        _ => false,
+    };
+    if as_text {
         parts.headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
     }
     let arm = match &decision {
@@ -506,7 +509,6 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             match resp {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
-                    let capture = shared.sessions.lock().is_ok_and(|mut s| s.by_instance_mut(session).is_some_and(|s| s.capture));
                     if !capture || !crate::capture::worth_buffering(resp.headers()) {
                         shared.record(session, flow(Some(status), "forwarded", rule.as_deref()), started);
                         return Ok(resp);

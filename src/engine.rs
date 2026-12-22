@@ -90,6 +90,8 @@ struct Armed {
     /// armed the first can't remove the second by its id alone.
     arm: u64,
     rule: Rule,
+    /// Made from a flow: its host and path are real traffic, not what the tester wrote.
+    from_flow: bool,
     compiled: Compiled,
     armed_at: Instant,
     matches: u64,
@@ -301,6 +303,16 @@ impl Engine {
         Ok(id)
     }
 
+    /// Arm a rule made from a flow ahead of everything, in place of an earlier one from the same flow.
+    pub fn arm_from_flow(&mut self, rule: Rule, now: Instant) -> Result<String, String> {
+        if let Some(id) = &rule.id {
+            self.disarm(id);
+        }
+        let id = self.arm(rule, true, now)?;
+        self.rules[0].from_flow = true;
+        Ok(id)
+    }
+
     /// Arm rules (after the ones already armed) and expectations, all or nothing. Returns the rule ids.
     pub fn arm_all(&mut self, rules: Vec<Rule>, expect: Vec<Expectation>, now: Instant) -> Result<Vec<String>, String> {
         let mut ids: Vec<String> = self.rules.iter().map(|r| r.id.clone()).collect();
@@ -320,7 +332,7 @@ impl Engine {
                 }
             };
             ids.push(id.clone());
-            armed.push(Armed { id, arm: next_arm(), rule, compiled, armed_at: now, matches: 0, hits: 0 });
+            armed.push(Armed { id, arm: next_arm(), rule, from_flow: false, compiled, armed_at: now, matches: 0, hits: 0 });
         }
         let expect = expect.into_iter().map(|e| Compiled::new(&e.matcher).map(|compiled| ArmedExpectation { e, compiled, since: now, count: 0 })).collect::<Result<Vec<_>, _>>()?;
         // Everything checked: now change the engine.
@@ -335,7 +347,11 @@ impl Engine {
     pub(crate) fn snapshot_rules(&mut self, removing: bool, id: Option<&str>) {
         if let Some(recording) = &mut self.recording {
             for r in self.rules.iter().filter(|r| id.is_none_or(|id| r.id == id)) {
-                recording.rule(r.arm, &r.id, &r.rule, r.matches, r.hits, removing);
+                let mut rule = r.rule.clone();
+                if r.from_flow {
+                    (rule.matcher.host, rule.matcher.path, rule.matcher.path_regex) = (None, None, None);
+                }
+                recording.rule(r.arm, &r.id, &rule, r.matches, r.hits, removing);
             }
         }
     }

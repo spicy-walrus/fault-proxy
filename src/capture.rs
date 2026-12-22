@@ -9,6 +9,8 @@ use serde_json::Value;
 /// Keys whose values are replaced, matched case-insensitively as substrings of the key.
 pub const DEFAULT_REDACT: &[&str] =
     &["password", "token", "secret", "authorization", "cookie", "session", "email", "phone", "address", "birth", "dob", "account_number", "accountnumber", "card", "iban", "sort_code"];
+/// What a masked value reads as.
+pub const REDACTED: &str = "[redacted]";
 pub const MAX_BODY_BYTES: usize = 256 * 1024;
 const MAX_BODIES: usize = 50;
 
@@ -102,7 +104,7 @@ fn walk(v: &mut Value, keys: &[String], hit: &mut Vec<String>) {
             for (k, val) in map.iter_mut() {
                 let lk = k.to_ascii_lowercase();
                 if keys.iter().any(|r| lk.contains(r.as_str())) {
-                    *val = Value::String("[redacted]".into());
+                    *val = Value::String(REDACTED.into());
                     hit.push(k.clone());
                 } else {
                     walk(val, keys, hit);

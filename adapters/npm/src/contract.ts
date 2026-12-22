@@ -263,6 +263,7 @@ export type Count =
 export type SaveState = "saved" | "failed" | "uncertain";
 
 export interface ControlReplies {
+  ChangeReply?: ChangeReply;
   DeletedRun?: DeletedRun;
   DevicesReply?: DevicesReply;
   DoctorReply?: DoctorReply;
@@ -281,6 +282,19 @@ export interface ControlReplies {
   SessionsReply?: SessionsReply;
   SimulatorDetached?: SimulatorDetached;
   SimulatorReply?: SimulatorReply;
+}
+export interface ChangeReply {
+  arm?: number;
+  /**
+   * `next_answer`: the API's next answer is changed on its way to the app. `instead`: a write is answered with this and
+   * not sent.
+   */
+  how: string;
+  /**
+   * To disarm it: `DELETE .../rules/{id}?arm=`. Absent when it was not armed.
+   */
+  id?: string;
+  rule: Rule;
 }
 export interface DeletedRun {
   deleted: string;

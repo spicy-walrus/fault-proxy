@@ -116,6 +116,15 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 59. Each request uses a connection of its own, through an upstream proxy too.
 60. The flow, summary and HAR say `rerouted` and where to. A saved run and a share-safe HAR leave the address out.
 
+## Changing an answer
+
+61. An edited answer reaches the app once, on the API's next answer. The one after it is untouched, and so is another path's.
+62. Values masked in the kept copy stay real in the app, and are never in the rule.
+63. A changed write is answered here and does not reach the API. A copy with a masked value left in it is refused.
+64. A change can be returned as a rule to keep, with `{id}` in its path and nothing armed.
+65. A saved run holds neither the host nor the path of a change.
+66. A session that keeps answers asks for uncompressed ones and keeps them, whatever the app asked for. Others ask as the app did.
+
 ## MCP
 
 23. Every tool in [03](03-mcp.md)'s tables (not its planned list) is listed with the documented annotations.

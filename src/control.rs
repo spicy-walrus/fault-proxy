@@ -165,6 +165,39 @@ pub struct MarkReply {
     at_ms: u64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Change {
+    /// An edited copy of what `GET .../body` returned.
+    body: Option<Value>,
+    status: Option<u16>,
+    #[serde(default = "yes")]
+    arm: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct ChangeReply {
+    /// `next_answer`: the API's next answer is changed on its way to the app. `instead`: a write is answered with this and
+    /// not sent.
+    how: &'static str,
+    rule: Rule,
+    /// To disarm it: `DELETE .../rules/{id}?arm=`. Absent when it was not armed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arm: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Capture {
+    on: bool,
+}
+
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct FlowsReply {
     flows: Vec<crate::flows::Flow>,
@@ -369,7 +402,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 ca_sha256: fingerprint(shared.ca.cert_der()),
                 sessions,
                 orphaned_flows,
-                features: vec!["har_share".into(), "flow_stream".into(), "saved_runs_v1".into(), "devices".into()],
+                features: vec!["har_share".into(), "flow_stream".into(), "saved_runs_v1".into(), "devices".into(), "change_answer".into()],
                 started_by: shared.config.started_by.clone(),
                 open_connections,
                 active_sessions,
@@ -679,6 +712,64 @@ async fn route(req: Request, c: &Control) -> Response {
                 None if !capturing => problem(StatusCode::NOT_FOUND, format!("session {name} doesn't capture bodies: create it with capture_bodies")),
                 None => problem(StatusCode::NOT_FOUND, format!("no captured body for flow {id}: only forwarded JSON responses up to 256 KB, last 50 kept")),
             }
+        }
+        (&Method::POST, ["v1", "sessions", name, "flows", id, "change"]) => {
+            let change: Change = match serde_json::from_slice(&body) {
+                Ok(c) => c,
+                Err(e) => return problem(StatusCode::BAD_REQUEST, format!("expected {{body?, status?, arm?}}: {e}")),
+            };
+            if change.status.is_some_and(|s| !(200..=599).contains(&s)) {
+                return problem(StatusCode::BAD_REQUEST, "status must be 200 to 599");
+            }
+            // Copied out under the lock, compared after it (up to 256 KB of JSON to walk).
+            let (flow, kept, capturing, keys, instance) = {
+                let mut g = sessions!();
+                let s = session!(g, name);
+                let Some(flow) = id.parse::<u64>().ok().and_then(|id| s.flows.get(id)) else {
+                    return problem(StatusCode::NOT_FOUND, format!("no flow {id} in session {name} (the newest 10000 are kept)"));
+                };
+                (flow, s.captures.get(id.parse().unwrap_or_default()).cloned(), s.capture, s.redact.clone(), s.instance)
+            };
+            if change.body.is_some() && kept.is_none() {
+                return problem(StatusCode::CONFLICT, if capturing {
+                    format!("no answer is kept for flow {id}, so only its status can be changed: only the last 50 forwarded JSON answers up to 256 KB are")
+                } else {
+                    format!("session {name} doesn't keep answers: turn it on (CLI: capture on), then make the app ask again")
+                });
+            }
+            let rule = match crate::change::rule(&flow, kept.map(|k| k.redacted_again(&keys)).as_ref(), change.body, change.status, change.arm) {
+                Ok(r) => r,
+                Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e),
+            };
+            let mut out = ChangeReply { how: if matches!(rule.action, rules::Action::Respond(_)) { "instead" } else { "next_answer" }, rule: rule.clone(), id: None, arm: None };
+            if !change.arm {
+                return reply(StatusCode::OK, json!(out));
+            }
+            let mut g = sessions!();
+            let Some(s) = g.by_instance_mut(instance) else {
+                return problem(StatusCode::CONFLICT, format!("session {name} ended meanwhile"));
+            };
+            match s.engine.arm_from_flow(rule, now) {
+                Ok(id) => {
+                    (out.arm, out.id) = (s.engine.arm_of(&id), Some(id));
+                    shared.retarget();
+                    reply(StatusCode::CREATED, json!(out))
+                }
+                Err(e) => problem(StatusCode::CONFLICT, e),
+            }
+        }
+        (&Method::POST, ["v1", "sessions", name, "capture"]) => {
+            let Capture { on } = match serde_json::from_slice(&body) {
+                Ok(c) => c,
+                Err(e) => return problem(StatusCode::BAD_REQUEST, format!("expected {{on: true or false}}: {e}")),
+            };
+            let mut g = sessions!();
+            let s = session!(g, name);
+            s.capture = on;
+            if !on {
+                s.captures.clear();
+            }
+            reply(StatusCode::OK, json!({"capture_bodies": on}))
         }
         (&Method::GET, ["v1", "sessions", name, "flows", id, "explain"]) => {
             let mut g = sessions!();

@@ -2,18 +2,19 @@
   import type { Flow } from "../../../adapters/npm/src/contract.ts";
   import { changeable } from "./answer.ts";
   import { served } from "./fault.ts";
-  import { host, outcome, took } from "./flows.ts";
+  import { host, means, took } from "./flows.ts";
   import Outcome from "./Outcome.svelte";
   import Panel from "./Panel.svelte";
 
   let { flow, mine, onclose, onfail, onchange }: { flow: Flow; mine: boolean; onclose: () => void; onfail: () => void; onchange: () => void } = $props();
-  const means = $derived(mine ? served(flow) : outcome(flow.outcome).means);
+  const said = $derived(mine ? served(flow) : means(flow));
 
   const fields = $derived<[string, string | number | null | undefined][]>([
     ["Rule", flow.rule],
     ["Status", flow.status],
     ["Method", flow.method],
     ["Host", host(flow)],
+    ["Sent to", flow.to],
     ["Path", flow.path],
     ["Started", `${took(flow.at_ms)} into the session`],
     ["Took", took(flow.duration_ms)],
@@ -24,7 +25,7 @@
 
 <Panel title="Request {flow.id}" {onclose}>
   <p><Outcome name={flow.outcome} /></p>
-  {#if means}<p>{means}</p>{/if}
+  {#if said}<p>{said}</p>{/if}
   <div class="acts">
     {#if flow.method && flow.path}<button onclick={onfail}>Fail this next time…</button>{/if}
     {#if changeable(flow)}<button onclick={onchange}>Change this answer…</button>{/if}

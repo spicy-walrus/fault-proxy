@@ -128,6 +128,8 @@ test("each way of being served has its own words", () => {
   assert.equal(served(flow("throttled", { status: 200 })), "Served: your app waited 5.2 s for the real answer (200).");
   assert.equal(served(flow("abandoned", { status: null })), "Served: your app gave up after 5.2 s.");
   assert.match(served(flow("upstream-error", { status: 502 })), /real API could not be reached/);
+  // An answer of your own server being changed: nothing was slowed, and the real API had no part in it.
+  assert.equal(served({ ...flow("upstream-error", { status: 502 }), to: "http://localhost:3000" }), "Your app got a 502. http://localhost:3000, where a rule sends it, could not be reached.");
   assert.match(served(flow("something-new")), /something-new/);
   assert.deepEqual(["served", "failed:reset", "throttled", "abandoned", "upstream-error", "something-new"].map(o => worked(armed({ served: flow(o) }))), [true, true, true, true, false, false]);
   assert.equal(worked(armed()), false);

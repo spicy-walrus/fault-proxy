@@ -1,6 +1,6 @@
 import type { Flow } from "../../../adapters/npm/src/contract.ts";
 import { fromStudio, isWrite, plan, served, standing, template, worked, type Armed, type Fault } from "./fault.ts";
-import { took } from "./flows.ts";
+import { took, unreachable } from "./flows.ts";
 import { clock } from "./list.ts";
 
 export interface Step {
@@ -53,7 +53,7 @@ export function story(a: Armed, now: number, names = true): Story | undefined {
 function answered(f: Flow, names: boolean): [string, string] {
   if (f.outcome === "abandoned") return [`gave up after ${took(f.duration_ms)}`, "It had no answer by then."];
   if (f.outcome === "dropped") return ["lost its connection", "A fault on another request closed the connection they shared."];
-  if (f.outcome === "upstream-error") return [`got a ${f.status}`, "The real API could not be reached."];
+  if (f.outcome === "upstream-error") return [`got a ${f.status}`, unreachable(f, names)];
   if (f.outcome.startsWith("failed:")) return ["was cut off", by(f, names)];
   if (f.outcome === "blocked") return [`got a ${f.status}`, "zesty stopped it: this session doesn’t let it through."];
   if (["forwarded", "rewrite-skipped"].includes(f.outcome)) return [`got a ${f.status}`, "The real answer this time."];

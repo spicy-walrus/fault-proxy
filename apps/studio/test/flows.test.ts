@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Flow } from "../../../adapters/npm/src/contract.ts";
-import { KEEP, find, host, merge, outcome, took, step } from "../src/flows.ts";
+import { KEEP, find, host, means, merge, outcome, took, step } from "../src/flows.ts";
 
 const flow = (id: number, outcome = "forwarded") => ({ id, outcome, host: "api.example.com" }) as Flow;
 const ids = (rows: Flow[]) => rows.map(r => r.id);
@@ -46,6 +46,14 @@ test("every outcome the owner approved a shape for has it, with its own word and
     ["slowed, cut short", "sliced"], ["rewrite failed", "halved"],
   ]);
   assert.ok(approved.every(o => o.means));
+});
+
+test("a server a rule names is said to be down, not the real API", () => {
+  const down = flow(1, "upstream-error");
+  assert.equal(means({ ...down, to: "http://localhost:3000" }), "http://localhost:3000, where a rule sends it, could not be reached.");
+  assert.match(means(down)!, /^The real API could not be reached/);
+  assert.equal(means({ ...flow(1, "rerouted"), to: "http://localhost:3000" }), outcome("rerouted").means);
+  assert.ok(!outcome("throttled-incomplete").means!.includes("real API"), "either server may have broken off");
 });
 
 test("times and hosts read plainly", () => {

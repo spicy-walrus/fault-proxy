@@ -665,6 +665,15 @@ export interface ExpectationResult {
   count: number;
   name: string;
   passed: boolean;
+  /**
+   * The `count` the expectation asks for.
+   */
+  wanted:
+    | number
+    | {
+        max: number | null;
+        min: number | null;
+      };
 }
 export interface Summary {
   by_outcome: {

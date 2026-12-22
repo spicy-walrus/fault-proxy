@@ -2634,6 +2634,43 @@
   },
   "SessionEnded": {
     "$defs": {
+      "Count": {
+        "anyOf": [
+          {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "max": {
+                "default": null,
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "min": {
+                "default": null,
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "min",
+              "max"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "ExpectationResult": {
         "properties": {
           "count": {
@@ -2646,11 +2683,16 @@
           },
           "passed": {
             "type": "boolean"
+          },
+          "wanted": {
+            "$ref": "#/$defs/Count",
+            "description": "The `count` the expectation asks for."
           }
         },
         "required": [
           "name",
           "count",
+          "wanted",
           "passed"
         ],
         "type": "object"
@@ -2843,6 +2885,43 @@
         },
         "type": "object"
       },
+      "Count": {
+        "anyOf": [
+          {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "max": {
+                "default": null,
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "min": {
+                "default": null,
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "min",
+              "max"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "ExpectationResult": {
         "properties": {
           "count": {
@@ -2855,11 +2934,16 @@
           },
           "passed": {
             "type": "boolean"
+          },
+          "wanted": {
+            "$ref": "#/$defs/Count",
+            "description": "The `count` the expectation asks for."
           }
         },
         "required": [
           "name",
           "count",
+          "wanted",
           "passed"
         ],
         "type": "object"
@@ -3126,6 +3210,43 @@
   },
   "VerifyReply": {
     "$defs": {
+      "Count": {
+        "anyOf": [
+          {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "max": {
+                "default": null,
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "min": {
+                "default": null,
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "min",
+              "max"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "ExpectationResult": {
         "properties": {
           "count": {
@@ -3138,11 +3259,16 @@
           },
           "passed": {
             "type": "boolean"
+          },
+          "wanted": {
+            "$ref": "#/$defs/Count",
+            "description": "The `count` the expectation asks for."
           }
         },
         "required": [
           "name",
           "count",
+          "wanted",
           "passed"
         ],
         "type": "object"

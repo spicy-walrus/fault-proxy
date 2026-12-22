@@ -264,8 +264,11 @@ after a rule that fires by chance, as in `may be handled by ID (by chance); othe
 remembers whether a sign-in header was present.
 
 Rules are judged with their counts and windows as they are now. The request comes from the history that `wait` reads (the
-newest 10,000 requests, about 8 MB). 404 if it is no longer there, if the connection was tunnelled, or if the session did
-not target the host at the time.
+newest 10,000 requests, about 8 MB). 404 if it is no longer there, or if the session did not target the host at the time.
+A connection that was never read, to a host that is still no target, gets an answer: `result` says so, and each verdict is `can't tell`.
+
+A verdict names both sides of a host, method or path that differs: `no match: path (rule /v1/bill, request /v1/bills)`. A query, header
+or body is only named.
 
 ### Changing an answer
 
@@ -348,7 +351,7 @@ each flow as it is recorded and again when a paced body finishes or a tunnel clo
 | POST | `/v1/sessions/{id}/flows/wait` | Block until `count` (default 1, at least 1) flows with a final outcome ([`abandoned`](01-rules.md#identity-and-evidence) included: add `status` or `outcome` to tell it from an answered one) match the flow filters (`rule`, `status`, `outcome`, `path`, `method`, `host`; query string) → `{matched, flows: [ids]}`, or 408; `timeout_ms` (default 5000, max 120000). Only flows of this run: requests that started at or after the last arm or reset (exact times) and, with `since`, after that flow id too (a log position); with `after`, only requests started after that mark (see `mark`). 409 if the session ends, is replaced or is reset meanwhile. "The fault was served", where `wait` is "a request arrived" |
 | POST | `/v1/sessions/{id}/wait` | Block until `count` requests match: `{match, count?: 1, timeout_ms?: 5000}` (max 120000) → `{matched}`, or 408. Counts requests since the session's last arm or reset; `?since=<ms>` reaches that far back instead. A `count` of 0 is refused, as no wait can show that nothing came: use an expectation with `count: 0` |
 | POST | `/v1/sessions/{id}/expect` | Add expectations |
-| POST | `/v1/sessions/{id}/verify` | Check expectations now → `{passed, expectations: [{name, count, passed}], requests}`. `passed` is null without expectations. `requests`: how many the session's targets got since it began or was reset; with 0, a `count: 0` holds though the app may never have used the proxy |
+| POST | `/v1/sessions/{id}/verify` | Check expectations now → `{passed, expectations: [{name, count, wanted, passed}], requests}`. `wanted` is the expectation's own `count`: a number, or `{min?, max?}`. `passed` is null without expectations. `requests`: how many the session's targets got since it began or was reset; with 0, a `count: 0` holds though the app may never have used the proxy |
 
 `wait` is how a test synchronises with the app ("wait until the app has called /bills, then check the UI"). A call the app
 made before the test armed its fault doesn't count, so arm first, then drive the app, then wait. `wait` reads the

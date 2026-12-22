@@ -174,6 +174,10 @@ pub fn read_document(path: &Path) -> Result<String> {
     let mut doc: serde_json::Value = serde_saphyr::from_str(&text).map_err(|e| anyhow!("{}: {e}", path.display()))?;
     let base = path.parent().unwrap_or(Path::new("."));
     inline_body_files(&mut doc, base)?;
+    // Here, where a mistake still has its place in the file: what is sent is one line of JSON.
+    if let Err(e @ crate::rules::RulesError::Parse(_)) = crate::rules::parse(&text) {
+        bail!("{}: {e}", path.display());
+    }
     Ok(doc.to_string())
 }
 
@@ -383,6 +387,7 @@ pub async fn supports(c: &Client, feature: &str) -> Result<bool> {
 pub fn summary_fields(v: &Value) -> Value {
     let text = |x: &Value| x.as_str().map(|s| Value::String(s.to_string()));
     let number = |x: &Value| x.as_u64().map(Value::from);
+    let wanted = |x: &Value| serde_json::from_value::<crate::rules::Count>(x.clone()).ok();
     let counts = |x: &Value| -> Value { Value::Object(x.as_object().map_or_else(Default::default, |o| o.iter().filter_map(|(k, n)| Some((k.clone(), number(n)?))).collect())) };
     let items = |x: Option<&Value>, f: &dyn Fn(&Value) -> Option<Value>| -> Value { Value::Array(x.and_then(Value::as_array).map_or_else(Vec::new, |a| a.iter().filter_map(f).collect())) };
     let flows = &v["flows"];
@@ -394,7 +399,7 @@ pub fn summary_fields(v: &Value) -> Value {
         "rules": items(v.get("rules"), &|r| Some(serde_json::json!({"id": text(&r["id"])?, "matches": number(&r["matches"]), "hits": number(&r["hits"]), "remaining": number(&r["remaining"])}))),
         // A result whose pass/fail is known is always shown, a failed one above all: a malformed name becomes a
         // placeholder rather than hiding the row.
-        "expectations": items(v.get("expectations"), &|e| Some(serde_json::json!({"name": text(&e["name"]).unwrap_or_else(|| Value::String("(unnamed)".into())), "count": number(&e["count"]), "passed": e["passed"].as_bool()?}))),
+        "expectations": items(v.get("expectations"), &|e| Some(serde_json::json!({"name": text(&e["name"]).unwrap_or_else(|| Value::String("(unnamed)".into())), "count": number(&e["count"]), "wanted": wanted(&e["wanted"]), "passed": e["passed"].as_bool()?}))),
     })
 }
 
@@ -701,12 +706,12 @@ mod tests {
         assert!(har_problem(&json!({"log": {"entries": [{"request": {}, "response": {}}]}}), false).is_some(), "with a method, URL and status");
         assert!(har_problem(&json!({"log": {"entries": [{"request": {"method": "GET"}, "response": {"status": 200}}]}}), false).is_some(), "each of them: no URL");
         assert!(har_problem(&json!({"log": {"entries": [{"request": {"method": "GET", "url": "u"}, "response": {}}]}}), false).is_some(), "no status");
-        let shown = summary_fields(&json!({"ended": "s", "flows": {"total": 1, "raw": "secret"}, "expectations": [{"name": "e", "count": 1, "passed": true, "evidence": "x"}], "har": {}}));
-        assert_eq!(shown, json!({"ended": "s", "passed": null, "requests": null, "flows": {"total": 1, "by_outcome": {}, "by_rule": {}}, "rules": [], "expectations": [{"name": "e", "count": 1, "passed": true}]}), "known fields only, at every level");
+        let shown = summary_fields(&json!({"ended": "s", "flows": {"total": 1, "raw": "secret"}, "expectations": [{"name": "e", "count": 1, "wanted": 1, "passed": true, "evidence": "x"}], "har": {}}));
+        assert_eq!(shown, json!({"ended": "s", "passed": null, "requests": null, "flows": {"total": 1, "by_outcome": {}, "by_rule": {}}, "rules": [], "expectations": [{"name": "e", "count": 1, "wanted": 1, "passed": true}]}), "known fields only, at every level");
         let odd = summary_fields(&json!({"ended": "s", "flows": {"total": 1, "by_outcome": {"served": 1, "x": {"raw": "evidence"}}}, "expectations": [{"name": {"raw": "evidence"}, "passed": true}]}));
         assert!(!odd.to_string().contains("evidence"), "values of the wrong type are dropped: {odd}");
         let failed = summary_fields(&json!({"ended": "s", "flows": {"total": 0}, "expectations": [{"name": 7, "passed": false}]}));
-        assert_eq!(failed["expectations"], json!([{"name": "(unnamed)", "count": null, "passed": false}]), "a failed row is never hidden");
+        assert_eq!(failed["expectations"], json!([{"name": "(unnamed)", "count": null, "wanted": null, "passed": false}]), "a failed row is never hidden");
         assert_eq!(har_problem(&json!({"log": {"_shared": true, "entries": []}}), true), None);
         assert!(har_problem(&json!({"log": {"entries": []}}), true).is_some_and(|p| p.contains("ignored share")), "an old daemon's full HAR");
         assert!(har_problem(&json!({"log": {"_shared": false, "entries": []}}), true).is_some());

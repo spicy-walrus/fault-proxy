@@ -169,6 +169,12 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 89. A `wait` for 0 requests, with an unknown field or with a `since` that is no number is refused.
 90. A request over 8 MB gets a 413 and a flow, is not sent on, and counts for expectations.
 
+## Late first bytes over WireGuard
+
+91. A phone that says nothing for a while, or stops half-way through a TLS hello or a CONNECT, has a target recognised as if it had come at once:
+    decrypted, or closed when it is plain `http`. The server gets none of it. Half of one is closed after 30 s, with the reason.
+92. A server that speaks first is heard, and what the phone then says is still looked at. A slow connection to any other host arrives whole.
+
 ## MCP
 
 23. Every tool in [03](03-mcp.md)'s tables (not its planned list) is listed with the documented annotations.

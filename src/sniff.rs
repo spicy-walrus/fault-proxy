@@ -193,9 +193,17 @@ impl HostWatch {
     }
 }
 
-/// The most read before deciding how to route a connection, and for how long.
+/// The most read before deciding how to route a connection.
 const HEAD_MAX: usize = 16 * 1024 + 5;
-const HEAD_WAIT: Duration = Duration::from_millis(3000);
+/// For how long: a server may be the one to speak first, or answer half a plain request (which is watched as it goes on).
+const HEAD_WAIT: Duration = Duration::from_secs(3);
+/// And for `half` of something, which says nothing yet of where the rest is to go.
+const HALF_WAIT: Duration = Duration::from_secs(30);
+
+/// Whether `head` is an unfinished CONNECT or TLS hello. No server can do anything with that, so it is never passed on.
+pub fn half(head: &[u8]) -> bool {
+    !head.is_empty() && needs_more(head) && (head[0] == 0x16 || b"CONNECT ".starts_with(&head[..head.len().min(8)]))
+}
 
 /// Whether `head` is an unfinished request or an unfinished TLS record: reading more can change the route.
 fn needs_more(head: &[u8]) -> bool {
@@ -213,14 +221,14 @@ fn needs_more(head: &[u8]) -> bool {
 }
 
 /// Read from `io` onto `head` until it can be routed (`needs_more` says no), the peer stops, HEAD_MAX bytes, or
-/// HEAD_WAIT has passed. All bytes read are kept: they are replayed to wherever the connection goes.
+/// the wait is over. All bytes read are kept: they are replayed to wherever the connection goes.
 pub async fn read_head<R: AsyncRead + Unpin>(io: &mut R, mut head: Vec<u8>) -> std::io::Result<Vec<u8>> {
-    let deadline = tokio::time::Instant::now() + HEAD_WAIT;
+    let from = tokio::time::Instant::now();
     let mut buf = [0u8; 4096];
     while needs_more(&head) && head.len() < HEAD_MAX {
         // Never read past the limit: a byte read and not kept would be lost to the connection.
         let room = (HEAD_MAX - head.len()).min(buf.len());
-        match tokio::time::timeout_at(deadline, io.read(&mut buf[..room])).await {
+        match tokio::time::timeout_at(from + if half(&head) { HALF_WAIT } else { HEAD_WAIT }, io.read(&mut buf[..room])).await {
             Ok(Ok(0)) | Err(_) => break,
             Ok(Ok(n)) => head.extend_from_slice(&buf[..n]),
             Ok(Err(e)) => return Err(e),
@@ -337,13 +345,21 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_head_that_never_ends_is_waited_for_three_seconds() {
+    async fn a_head_that_never_ends_is_waited_for_three_seconds_and_half_of_one_for_thirty() {
         for sent in ["", "GET / HTTP/1.1\r\nAccept: */*\r\n"] {
             let (mut phone, mut far) = tokio::io::duplex(1024);
             far.write_all(sent.as_bytes()).await.unwrap();
             let from = tokio::time::Instant::now();
             assert_eq!(read_head(&mut phone, Vec::new()).await.unwrap(), sent.as_bytes(), "kept, to be passed on");
             assert_eq!(from.elapsed().as_secs(), HEAD_WAIT.as_secs());
+        }
+        let hello = tls_hello("api.example.com");
+        for half in [&hello[..20], b"CONN", b"CONNECT api.example.com:443 HTTP/1.1\r\n"] {
+            let (mut phone, mut far) = tokio::io::duplex(1024);
+            far.write_all(half).await.unwrap();
+            let from = tokio::time::Instant::now();
+            assert_eq!(read_head(&mut phone, Vec::new()).await.unwrap(), half);
+            assert_eq!(from.elapsed().as_secs(), HALF_WAIT.as_secs(), "{half:?}");
         }
     }
 

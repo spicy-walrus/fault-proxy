@@ -785,7 +785,7 @@ fn one_line_makes_one_request_fail_and_says_how_to_undo_it() {
     with_daemon(&home, &[], |run| {
         printed(&run(&["session", "new", "app", "--rules", rules.to_str().expect("path")]));
         let app = |args: &[&str]| {
-            let out = run(&[&["--session", "app"], args].concat());
+            let out = run(&if args.first() == Some(&"--session") { args.to_vec() } else { [&["--session", "app"], args].concat() });
             (out.status.code(), String::from_utf8(out.stdout).expect("text"), String::from_utf8(out.stderr).expect("text"))
         };
         let armed = || printed(&run(&["session", "list"]))["sessions"].as_array().expect("sessions").iter().find(|s| s["name"] == "app").expect("app")["armed"].clone();
@@ -817,8 +817,9 @@ fn one_line_makes_one_request_fail_and_says_how_to_undo_it() {
 
         // Without a person at the keyboard a missing value is an error, and nothing is armed.
         for (args, exit, says) in [
-            (&["fail", "payment"][..], 3, "which path?"), (&["fail", "empty-list", "/v1/bills"], 3, "which list?"), (&["fail", "GET", "/v1/bills"], 2, "what should go wrong?"),
-            (&["fail", "login", "--host", "other.example"], 3, "is no target of session app"), (&["fail", "GET", "/v1/bills", "503", "--then-real"], 2, "--times"),
+            (&["fail", "payment"][..], 2, "which path?"), (&["fail", "empty-list", "/v1/bills"], 2, "which list?"), (&["fail", "GET", "/v1/bills"], 2, "what should go wrong?"),
+            (&["fail", "login", "--host", "other.example"], 2, "is no target of session app"), (&["fail", "GET", "/v1/bills", "503", "--then-real"], 2, "--times"),
+            (&["fail", "GET", "/v1/bills", "200"], 2, "is no error"), (&["--session", "gone", "fail", "login"], 3, "gone"),
         ] {
             let (code, said, why) = app(args);
             assert!(code == Some(exit) && said.is_empty() && why.contains(says), "{args:?}: {code:?} {said}{why}");

@@ -93,6 +93,10 @@ pub struct FailReply {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     pub rule: Rule,
+    /// Where it goes among the armed rules: behind those that answer a write it would let go on.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub place: usize,
     /// To disarm it: `DELETE .../rules/{id}?arm=`. Absent when it was not armed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -204,7 +208,8 @@ pub fn plan(ask: &Ask, s: &Session) -> Result<FailReply, String> {
         },
     };
 
-    let list = if ask.what == What::EmptyList { list(ask, s, &host, &pattern, &mut guessed)? } else { String::new() };
+    let kept = s.captures.newest(|c: &Captured| c.method == "GET" && crate::rules::host_matches(&host, &c.host) && pattern.matches(&c.path));
+    let list = if ask.what == What::EmptyList { list(ask, kept.map(|c| &c.body), &mut guessed)? } else { String::new() };
     let refuse = |default: Option<u16>| -> Result<(u16, Action), String> {
         let status = ask.status.or(default).ok_or("which status? Name one from 400 to 599, such as 503")?;
         if !(400..=599).contains(&status) {
@@ -243,7 +248,11 @@ pub fn plan(ask: &Ask, s: &Session) -> Result<FailReply, String> {
     };
 
     let (count, of) = matching(s, &host, method.as_deref(), &pattern);
-    let others = s.engine.another_rule_for(&matcher, std::time::Instant::now());
+    let now = std::time::Instant::now();
+    let others = s.engine.another_rule_for(&matcher, now);
+    // A delay lets a write go on: it goes behind the rules that answer one themselves, and says so. Any other fault goes first.
+    let place = if ask.what == What::Slow { s.engine.behind_answers(&matcher, false, now) } else { 0 };
+    let (ahead, covered) = s.engine.ahead(&matcher, place, now);
     let subject = {
         let m = method.as_deref().unwrap_or("request");
         let to = if path == "/**" { format!("{m} to {host}") } else if method.is_some() { format!("{m} {path} on {host}") } else { format!("{m} for {path} on {host}") };
@@ -255,9 +264,12 @@ pub fn plan(ask: &Ask, s: &Session) -> Result<FailReply, String> {
     };
     let next = if others { "is up to the other rules" } else { "gets the real answer" };
     let then = match times {
+        Some(_) if others => format!("The one after that {next}."),
         Some(_) if breaks && writes && passes => "The one after that is real.".into(),
-        Some(_) if breaks && writes && method.is_some() => "The one after that gets a 403: this session blocks it.".into(),
+        Some(_) if breaks && writes && method.is_none() => "After that, a read gets the real answer, and a write a 403: this session blocks it.".into(),
+        Some(_) if breaks && writes => "The one after that gets a 403: this session blocks it.".into(),
         Some(_) => format!("The one after that {next}."),
+        None if breaks && writes && others => format!("This holds until you undo it. After that, such a request {next}."),
         None if breaks && passes => "This holds until you undo it. After that, the next write is real.".into(),
         None if breaks && writes => "This holds until you undo it. After that, this session blocks writes with a 403.".into(),
         None => "This holds until you undo it.".to_string(),
@@ -265,10 +277,16 @@ pub fn plan(ask: &Ask, s: &Session) -> Result<FailReply, String> {
     let rule = Rule { id: ask.id.clone(), description: None, matcher, action, limits: Limits { times, ..Default::default() } };
     let mut warnings = s.engine.rule_warnings(std::slice::from_ref(&rule));
     let whole_host = path == "/**";
-    if breaks && passes && method.is_some() && count == 0 && !whole_host {
+    if breaks && passes && count == 0 && !whole_host {
         warnings.push(format!("no such request has been seen yet. If the app uses another path than {path}, its request goes through for real: compare it with the app's own first"));
     } else if of > 0 && count == 0 {
         warnings.push(format!("none of the newest {of} requests is one of these: check the method and path"));
+    }
+    if covered {
+        warnings.push("this is never served while that rule is armed".into());
+    }
+    if ask.what == What::EmptyList && kept.is_none() {
+        warnings.push("no answer is kept to check the list's name against: wait for rewritten, not rewrite-skipped".into());
     }
     if ask.what == What::NoConnection && times.is_some() {
         warnings.push("a browser sends a request again by itself when a used connection breaks, so a page may not notice: leave times out for one".into());
@@ -276,7 +294,7 @@ pub fn plan(ask: &Ask, s: &Session) -> Result<FailReply, String> {
     if ask.arm && !guessed.is_empty() {
         return Err("a guess is only to look at: send it with arm: false, then arm it with every value named".into());
     }
-    Ok(FailReply { note: format!("{subject} {does} {then}"), until_undone: times.is_none(), outcome, guessed, matching: Matching { count, of }, warnings, rule, id: None, arm: None })
+    Ok(FailReply { note: [&[format!("{subject} {does}")][..], &ahead, &[then]].concat().join(" "), until_undone: times.is_none(), outcome, guessed, matching: Matching { count, of }, warnings, rule, place, id: None, arm: None })
 }
 
 /// Refuses a value that doesn't go with the fault: ignored, it would arm something else than was meant.
@@ -327,11 +345,10 @@ fn matching(s: &Session, host: &str, method: Option<&str>, path: &PathPattern) -
 }
 
 /// The list to empty, as a pointer: as named, checked against the newest answer kept for such a request.
-fn list(ask: &Ask, s: &Session, host: &str, path: &PathPattern, guessed: &mut Map<String, Value>) -> Result<String, String> {
-    let kept = s.captures.newest(|c: &Captured| c.method == "GET" && crate::rules::host_matches(host, &c.host) && path.matches(&c.path));
+fn list(ask: &Ask, kept: Option<&Value>, guessed: &mut Map<String, Value>) -> Result<String, String> {
     let mut lists = Vec::new();
     if let Some(kept) = kept {
-        find_lists(&kept.body, String::new(), &mut lists);
+        find_lists(kept, String::new(), &mut lists);
     }
     let there = || lists.iter().map(|(p, n)| format!("{} ({n} items)", if p.is_empty() { "\"\", the answer itself" } else { p.trim_start_matches('/') })).collect::<Vec<_>>().join(", ");
     match &ask.list {
@@ -439,6 +456,7 @@ mod tests {
             (&pays, json!({"what": "payment", "path": "/v1/payments", "times": 1, "then_real": true}), format!("The next POST /v1/payments on api.example.com gets a 402 from zesty. {REAL} The one after that is real."), Some(1)),
             (&reads, json!({"what": "payment", "path": "/v1/payments", "times": 1}), format!("The next POST /v1/payments on api.example.com gets a 402 from zesty. {REAL} The one after that gets a 403: this session blocks it."), Some(1)),
             (&pays, json!({"what": "login"}), format!("Every request to api.example.com gets a 401 from zesty. {REAL} {HELD} After that, the next write is real."), None),
+            (&reads, json!({"what": "login", "times": 1}), format!("The next request to api.example.com gets a 401 from zesty. {REAL} After that, a read gets the real answer, and a write a 403: this session blocks it."), Some(1)),
             (&reads, json!({"what": "no-connection", "method": "GET", "path": "/v1/bills"}), format!("Every GET /v1/bills on api.example.com is cut off without an answer. {REAL} {HELD}"), None),
             (&reads, json!({"what": "slow", "method": "GET", "path": "/v1/bills", "seconds": 3}), "The next GET /v1/bills on api.example.com gets its real answer 3 s late. The one after that gets the real answer.".into(), Some(1)),
             (&reads, json!({"what": "slow", "seconds": 0.5}), format!("Every request to api.example.com gets its real answer 0.5 s late. A write gets a 403 at once: this session blocks it. {HELD}"), None),
@@ -462,6 +480,8 @@ mod tests {
             (&two, json!({"what": "login"}), "which host? This session has api.example.com, b.example.com"),
             (&one, json!({"what": "error", "method": "GET", "status": 503}), "which path?"),
             (&one, json!({"what": "error", "method": "GET", "path": "v1/bills", "status": 503}), "must start with /"),
+            (&one, json!({"what": "payment", "path": "/v1/payments?a=1"}), "without ?"),
+            (&one, json!({"what": "payment", "path": "/v1/payments#a"}), "without ?"),
             (&one, json!({"what": "error", "method": "GET", "path": "/v1/bills"}), "which status?"),
             (&one, json!({"what": "error", "method": "GET", "path": "/v1/bills", "status": 200}), "200 is no error"),
             (&one, json!({"what": "slow", "method": "GET", "path": "/v1/bills"}), "how many seconds?"),
@@ -485,6 +505,34 @@ mod tests {
             assert!(e.contains(says), "{v}: {e}");
         }
         assert!(ask(&two, json!({"what": "login", "host": "B.example.com"})).unwrap().note.contains("to b.example.com"));
+    }
+
+    #[test]
+    fn a_delay_names_the_rules_that_still_answer_a_write_themselves() {
+        let by_hand = |rules: &str| format!("{}rules:\n{rules}", PAYS.replace("/v1/payments", "/v1/**"));
+        let says = |rules: &str, v: Value| {
+            let p = ask(&session(&by_hand(rules), &[], None), v).unwrap();
+            (p.note, p.place)
+        };
+        let all = json!({"what": "slow", "seconds": 3});
+        let (note, place) = says("  - { id: pay, match: { method: POST, path: /v1/payments }, respond: { status: 402 } }\n", all.clone());
+        assert_eq!((place, note.contains("A write really happens there. pay still answers POST /v1/payments itself. This holds")), (1, true), "{note}");
+        let (note, place) = says("  - { id: get, match: { method: GET, path: /v1/a }, pass: true }\n  - { id: cut, match: { path: /v1/b }, fail: { kind: reset } }\n  - { id: dev, match: { method: PUT, path: /v1/c }, forward: { to: \"http://localhost:1\" } }\n", all.clone());
+        assert_eq!(place, 3);
+        assert!(note.contains("cut still answers /v1/b itself.") && note.contains("dev still sends PUT /v1/c to http://localhost:1.") && note.contains("get still comes first for GET /v1/a."), "{note}");
+        // Nothing that would let a write past them, so it goes ahead, as any new fault.
+        for (rule, v) in [
+            ("{ id: r, match: { method: GET, path: /v1/a }, respond: { status: 500 } }", all.clone()), // answers no write
+            ("{ id: r, match: { method: POST, path: /v1/a }, pass: true }", all.clone()),              // answers nothing
+            ("{ id: r, match: { method: POST, path: /v1/a }, respond: { status: 500 } }", json!({"what": "slow", "seconds": 3, "path": "/v1/b"})),
+            ("{ id: r, match: { path: /v1/a }, respond: { status: 500 } }", json!({"what": "slow", "seconds": 3, "path": "/v1/a", "method": "GET"})),
+            ("{ id: r, match: { path: /v1/a }, respond: { status: 500 } }", json!({"what": "login"})),
+        ] {
+            let (note, place) = says(&format!("  - {rule}\n"), v);
+            assert_eq!((place, note.contains("still")), (0, false), "{rule}: {note}");
+        }
+        let p = ask(&session(&by_hand("  - { id: out, match: { path: /** }, respond: { status: 401 } }\n"), &[], None), all).unwrap();
+        assert!(p.note.contains("out still answers every request itself.") && p.warnings.iter().any(|w| w.contains("never served")), "{} {:?}", p.note, p.warnings);
     }
 
     #[test]
@@ -533,6 +581,12 @@ mod tests {
         }
         assert!(ask(&session(&PAYS.replace("/v1/payments", "/v1/**"), &[("POST", "/v1/payment")], None), typo.clone()).unwrap().warnings.is_empty(), "seen before");
         assert!(ask(&session(ONE, &[], None), typo).unwrap().warnings.is_empty(), "the session blocks it anyway");
+        for v in [json!({"what": "no-connection", "path": "/v1/paymets"}), json!({"what": "login", "path": "/v1/paymets"}), json!({"what": "error", "path": "/v1/paymets", "status": 500})] {
+            assert!(ask(&session(&PAYS.replace("/v1/payments", "/v1/**"), &[], None), v.clone()).unwrap().warnings[0].contains("goes through for real"), "{v}: without a method too");
+        }
+        let unchecked = json!({"what": "empty-list", "path": "/v1/bills", "list": "bills"});
+        assert!(ask(&session(ONE, &[], None), unchecked.clone()).unwrap().warnings[0].contains("rewrite-skipped"), "no answer to check the name against");
+        assert!(ask(&session(ONE, &[], Some(("/v1/bills", json!({"bills": [1]})))), unchecked).unwrap().warnings.is_empty());
         assert!(ask(&session(PAYS, &[], None), json!({"what": "login"})).unwrap().warnings.is_empty(), "nothing is missed by a fault for the whole host");
         let all = session(ONE, &[("GET", "/v1/bills"), ("POST", "/v1/bills")], None);
         let p = ask(&all, json!({"what": "error", "method": "GET", "path": "/v1/bill", "status": 503})).unwrap();

@@ -1054,7 +1054,12 @@ async fn run(cli: Cli) -> Result<()> {
                             (status, v) = send(&ask).await?;
                         }
                     }
-                    anyhow::ensure!((200..300).contains(&status), "{}", v["detail"].as_str().unwrap_or("the daemon refused it"));
+                    if !(200..300).contains(&status) {
+                        // Its fields by the names they have here.
+                        let why = v["detail"].as_str().unwrap_or("the daemon refused it").replace("then_real", "--then-real").replace("until_undone", "--until-undone");
+                        anyhow::ensure!(status != 422, Usage(why));
+                        anyhow::bail!(why);
+                    }
                     if only_print {
                         print(&json!({"version": 1, "targets": [v["rule"]["match"]["host"]], "rules": [v["rule"]]}));
                     } else if as_json {

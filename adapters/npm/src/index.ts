@@ -196,8 +196,8 @@ export class Session {
   }
 
   /** Arm one rule (first by default); returns its id, to disarm. */
-  async arm(rule: Rule, position: "first" | "last" = "first"): Promise<string> {
-    const q = position === "last" ? "?position=last" : "";
+  async arm(rule: Rule, position?: "first" | "last"): Promise<string> {
+    const q = position ? `?position=${position}` : "";
     const r = await this.#fp.call<{ id: string; arm?: number }>("POST", this.#path(`/rules${q}`), rule, "arm");
     this.#owned.set(r.id, r.arm);
     return r.id;

@@ -1128,6 +1128,79 @@ async fn a_failed_payment_never_reaches_the_api_until_it_is_undone_and_one_word_
     }
 }
 
+#[tokio::test]
+async fn what_a_fail_says_holds_whatever_is_armed_after_or_before_it() {
+    use serde_json::{Value, json};
+    const PAY: &str = "/v1/payments";
+    let allowed = format!("{TARGET}allow_writes: [{{ method: POST, path: \"/v1/**\" }}]\n");
+    let post = |path: &str| format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+    let payment = || json!({"fail": {"what": "payment", "path": PAY}});
+    let slow = |v: Value| { let mut ask = json!({"what": "slow", "seconds": 0.02}); ask.as_object_mut().unwrap().extend(v.as_object().unwrap().clone()); json!({"fail": ask}) };
+    let by_hand = |rule: Value| json!({"rule": rule});
+    // What is armed in order, then what the app sends and gets; `real`: how many writes the API may get.
+    type Case<'a> = (&'a str, Vec<Value>, Vec<(String, &'a str)>, usize);
+    let cases: Vec<Case> = vec![
+        ("slow after a payment", vec![payment(), slow(json!({}))], vec![(post(PAY), "402"), (post(PAY), "402"), (get("/v1/me"), "200")], 0),
+        ("slow for that very path", vec![payment(), slow(json!({"method": "POST", "path": PAY}))], vec![(post(PAY), "402"), (post(PAY), "402")], 0),
+        ("the other way round", vec![slow(json!({})), payment()], vec![(post(PAY), "402"), (post(PAY), "402"), (get("/v1/me"), "200")], 0),
+        ("slow after an ended login", vec![json!({"fail": {"what": "login"}}), slow(json!({}))], vec![(post(PAY), "401"), (get("/v1/me"), "401")], 0),
+        ("slow after no connection", vec![json!({"fail": {"what": "no-connection", "path": PAY}}), slow(json!({}))], vec![(post(PAY), ""), (post(PAY), "")], 0),
+        ("slow after a rule by hand", vec![by_hand(json!({"match": {"path": PAY, "method": "POST"}, "respond": {"status": 500}})), slow(json!({}))], vec![(post(PAY), "500"), (post(PAY), "500")], 0),
+        ("a rule by hand after a payment", vec![payment(), by_hand(json!({"match": {"path": "/v1/**"}, "forward": {"delay_ms": 1}}))], vec![(post(PAY), "402"), (post(PAY), "402"), (get("/v1/me"), "200")], 0),
+        ("two payments", vec![payment(), payment()], vec![(post(PAY), "402"), (post(PAY), "402")], 0),
+        ("an error once on top", vec![payment(), json!({"fail": {"what": "error", "path": PAY, "method": "POST", "status": 503, "times": 1, "then_real": true}})], vec![(post(PAY), "503"), (post(PAY), "402")], 0),
+        ("spellings", vec![payment()], vec![(post("/v1/payments?a=1"), "402"), (post(PAY).replace("localhost", "LOCALHOST"), "402")], 0),
+        ("slow alone, a write that is allowed", vec![slow(json!({}))], vec![(post(PAY), "200")], 1),
+        ("a rule put first on purpose", vec![payment(), json!({"rule": {"match": {"path": PAY}, "pass": true}, "first": true})], vec![(post(PAY), "200")], 1),
+    ];
+    for (name, armed, asked, real) in cases {
+        let h = harness(&allowed, false).await;
+        for a in &armed {
+            let (path, body) = match a.get("fail") {
+                Some(ask) => ("fail".to_string(), ask),
+                None => (format!("rules{}", if a["first"] == true { "?position=first" } else { "" }), &a["rule"]),
+            };
+            let (status, why) = h.control.call("POST", &format!("/v1/sessions/default/{path}"), Some(&body.to_string())).await.unwrap();
+            assert_eq!(status, 201, "{name}: {why}");
+        }
+        h.control.ok("POST", "/v1/sessions/default/reset", None).await.unwrap(); // changes nothing of this
+        for (request, gets) in &asked {
+            let got = https(&h, &h.proxy_ca, request).await.unwrap_or_default();
+            assert!(if gets.is_empty() { got.is_empty() } else { got.starts_with(&format!("HTTP/1.1 {gets}")) }, "{name}: {gets:?} {got}");
+        }
+        let reads = asked.iter().filter(|(r, s)| r.starts_with("GET") && *s == "200").count();
+        assert_eq!(h.upstream_hits.load(Ordering::SeqCst) - reads, real, "{name}: writes that were real");
+    }
+}
+
+#[tokio::test]
+async fn a_rule_by_hand_says_when_it_goes_behind_or_ahead_of_a_fail() {
+    let h = harness(&format!("{TARGET}allow_writes: [{{ method: POST, path: \"/v1/**\" }}]\n"), false).await;
+    h.control.ok("POST", "/v1/sessions/default/fail", Some(r#"{"what":"payment","path":"/v1/payments","id":"pay"}"#)).await.unwrap();
+    for (query, rule, says, order) in [
+        ("", r#"{"match":{"path":"/v1/**"},"pass":true}"#, "armed behind a fault that holds until it is undone: pay still answers POST /v1/payments itself.", "pay r1"),
+        ("?position=first", r#"{"match":{"path":"/v1/**"},"pass":true}"#, "armed first, as asked, so a write goes on", "r2 pay r1"),
+        ("?position=last", r#"{"match":{"path":"/v1/**"},"pass":true}"#, "", "r2 pay r1 r3"),
+        ("", r#"{"match":{"path":"/v1/me"},"pass":true}"#, "", "r4 r2 pay r1 r3"),
+        ("", r#"{"match":{"path":"/v1/**"},"respond":{"status":500}}"#, "", "r5 r4 r2 pay r1 r3"),
+    ] {
+        let (status, v) = h.control.call("POST", &format!("/v1/sessions/default/rules{query}"), Some(rule)).await.unwrap();
+        assert_eq!(status, 201, "{v}");
+        let warnings = v["warnings"].to_string();
+        let v = h.control.ok("GET", "/v1/sessions/default/summary", None).await.unwrap();
+        let ids: Vec<&str> = v["rules"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(ids.join(" "), order, "{query} {rule}");
+        assert!(if says.is_empty() { !warnings.contains("armed ") } else { warnings.contains(says) }, "{query} {rule}: {warnings}");
+    }
+    // Only a `fail` has said that it holds: a rule by hand goes ahead of another, as ever.
+    let h = harness(&format!("{TARGET}allow_writes: [{{ method: POST, path: \"/v1/**\" }}]\n"), false).await;
+    for rule in [r#"{"id":"mine","match":{"path":"/v1/payments"},"respond":{"status":500}}"#, r#"{"id":"next","match":{"path":"/v1/**"},"pass":true}"#] {
+        h.control.ok("POST", "/v1/sessions/default/rules", Some(rule)).await.unwrap();
+    }
+    let v = h.control.ok("GET", "/v1/sessions/default/summary", None).await.unwrap();
+    assert_eq!((v["rules"][0]["id"].as_str(), v["rules"][1]["id"].as_str()), (Some("next"), Some("mine")));
+}
+
 /// An agent's connection to `fault-proxy mcp`.
 struct Agent {
     _child: tokio::process::Child,

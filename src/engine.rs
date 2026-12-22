@@ -94,6 +94,8 @@ struct Armed {
     rule: Rule,
     /// Made from a flow: its host and path are real traffic, not what the tester wrote.
     from_flow: bool,
+    /// Made by `fail`, whose words say that it holds: nothing goes ahead of it unasked that would let a write through.
+    by_fail: bool,
     compiled: Compiled,
     armed_at: Instant,
     matches: u64,
@@ -108,6 +110,42 @@ enum Skip {
 }
 
 impl Armed {
+    /// Whether it can still act, and might be for a request that `m` matches.
+    fn may_share(&self, m: &Match, now: Instant) -> bool {
+        let o = &self.rule.matcher;
+        let host = o.host.as_deref().zip(m.host.as_deref()).is_none_or(|(a, b)| host_matches(a, b) || host_matches(b, a));
+        let method = o.method.as_ref().zip(m.method.as_ref()).is_none_or(|(a, b)| methods(a).iter().any(|x| b.contains(x)));
+        let path = m.path.as_deref().and_then(|p| PathPattern::parse(p).ok());
+        matches!(self.skip(now), None | Some(Skip::After)) && host && method && self.compiled.path.as_ref().zip(path.as_ref()).is_none_or(|(a, b)| a.overlaps(b))
+    }
+
+    /// Whether it keeps a write from its real backend that both it and `m` match.
+    fn keeps_a_write(&self, m: &Match) -> bool {
+        let write = match (&self.rule.matcher.method, &m.method) {
+            (None, None) => true,
+            (Some(one), None) | (None, Some(one)) => methods(one).iter().any(|x| is_write(x)),
+            (Some(a), Some(b)) => methods(a).iter().any(|x| is_write(x) && b.contains(x)),
+        };
+        write && !lets_go_on(&self.rule.action)
+    }
+
+    /// "fail-1 still answers POST /v1/payments itself."
+    fn stays(&self) -> String {
+        let m = &self.rule.matcher;
+        let method = m.method.as_ref().map(|m| methods(m).join(" or "));
+        let what = match (method, m.path.as_deref().or(m.path_regex.as_deref()).filter(|p| *p != "/**")) {
+            (Some(method), Some(path)) => format!("{method} {path}"),
+            (Some(method), None) => format!("every {method}"),
+            (None, Some(path)) => path.into(),
+            (None, None) => "every request".into(),
+        };
+        match reroute(&self.rule.action) {
+            Some(_) => format!("{} still sends {what} to {}.", self.id, if let Action::Forward(f) = &self.rule.action { f.to.as_deref().unwrap_or_default() } else { "" }),
+            None if lets_go_on(&self.rule.action) => format!("{} still comes first for {what}.", self.id),
+            None => format!("{} still answers {what} itself.", self.id),
+        }
+    }
+
     /// The limit that makes this rule pass over the next match, if any. `probability` is not one: it is a draw.
     fn skip(&self, now: Instant) -> Option<Skip> {
         let l = &self.rule.limits;
@@ -337,6 +375,18 @@ fn contacts_backend(action: &Action) -> bool {
     }
 }
 
+/// Whether a write it gets may reach its real backend.
+pub fn lets_go_on(action: &Action) -> bool {
+    contacts_backend(action) && reroute(action).is_none()
+}
+
+fn methods(m: &crate::rules::Methods) -> &[String] {
+    match m {
+        crate::rules::Methods::One(m) => std::slice::from_ref(m),
+        crate::rules::Methods::Many(m) => m,
+    }
+}
+
 /// Whether an `allow_writes` host is that other server, written out.
 fn names_server(host: Option<&str>, to: &Destination) -> bool {
     host.is_some_and(|h| !h.starts_with("*.") && host_matches(h, &to.host))
@@ -436,7 +486,7 @@ impl Engine {
                 }
             };
             ids.push(id.clone());
-            armed.push(Armed { id, arm: next_arm(), rule, from_flow: false, compiled, armed_at: now, matches: 0, hits: 0 });
+            armed.push(Armed { id, arm: next_arm(), rule, from_flow: false, by_fail: false, compiled, armed_at: now, matches: 0, hits: 0 });
         }
         let expect = expect.into_iter().map(|e| Compiled::new(&e.matcher).map(|compiled| ArmedExpectation { e, compiled, since: now, count: 0 })).collect::<Result<Vec<_>, _>>()?;
         // Everything checked: now change the engine.
@@ -575,16 +625,34 @@ impl Engine {
 
     /// Whether an armed rule that can still act might be for a request that `m` matches.
     pub fn another_rule_for(&self, m: &Match, now: Instant) -> bool {
-        let path = m.path.as_deref().and_then(|p| PathPattern::parse(p).ok());
-        let method = |other: &Option<crate::rules::Methods>| match (&m.method, other) {
-            (Some(crate::rules::Methods::One(m)), Some(other)) => other.contains(m),
-            _ => true,
-        };
-        self.rules.iter().filter(|r| matches!(r.skip(now), None | Some(Skip::After))).any(|r| {
+        self.rules.iter().any(|r| r.may_share(m, now))
+    }
+
+    /// Where to arm a rule for `m` that lets a write go on, so that none gets past a rule that keeps such a write from its real
+    /// backend: right behind the last of those. `held`: only those that `fail` made.
+    pub fn behind_answers(&self, m: &Match, held: bool, now: Instant) -> usize {
+        self.rules.iter().rposition(|r| (r.by_fail || !held) && r.keeps_a_write(m) && r.may_share(m, now)).map_or(0, |i| i + 1)
+    }
+
+    /// The rules before `place` that may get a request `m` matches, in words, and whether one of them gets them all.
+    pub fn ahead(&self, m: &Match, place: usize, now: Instant) -> (Vec<String>, bool) {
+        let ahead: Vec<&Armed> = self.rules[..place.min(self.rules.len())].iter().filter(|r| r.may_share(m, now)).collect();
+        let all = |r: &&Armed| {
             let o = &r.rule.matcher;
-            let host = o.host.as_deref().zip(m.host.as_deref()).is_none_or(|(a, b)| host_matches(a, b) || host_matches(b, a));
-            host && method(&o.method) && r.compiled.path.as_ref().zip(path.as_ref()).is_none_or(|(a, b)| a.overlaps(b))
-        })
+            o.method.is_none() && o.path.as_deref() == Some("/**") && o.headers.is_empty() && o.query.is_empty() && o.body.is_empty() && r.rule.limits == Default::default()
+                && o.host.as_deref().is_none_or(|h| m.host.as_deref().is_some_and(|x| host_matches(h, x)))
+        };
+        (ahead.iter().map(|r| r.stays()).collect(), ahead.iter().any(all))
+    }
+
+    /// Arm `rule` as the `place`th. `by_fail`: `fail` made it, and has said how long it holds.
+    pub fn arm_at(&mut self, rule: Rule, place: usize, by_fail: bool, now: Instant) -> Result<String, String> {
+        let id = self.arm_all(vec![rule], Vec::new(), now)?.remove(0);
+        if let Some(mut armed) = self.rules.pop() {
+            armed.by_fail = by_fail;
+            self.rules.insert(place.min(self.rules.len()), armed);
+        }
+        Ok(id)
     }
 
     /// The session's own list of targets, not the hosts that rules name.

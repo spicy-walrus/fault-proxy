@@ -140,7 +140,7 @@ pub struct Document {
 pub struct ArmRule {
     /// One rule: `{"id"?, "match": {...}, "respond"|"forward"|"fail"|"throttle"|"block"|"pass": ..., "limits"?: {...}}`.
     pub rule: Value,
-    /// `first` (default) overrides everything armed earlier; `last` adds a fallback.
+    /// Default: ahead of everything, but behind a `fail` that keeps a write from the API. `first`: ahead of that too. `last`: a fallback.
     pub position: Option<Position>,
 }
 
@@ -365,7 +365,11 @@ impl FaultProxyMcp {
 
     async fn arm(&self, rule: Map<String, Value>, position: Option<Position>) -> Result<CallToolResult, McpError> {
         let rule = Value::Object(rule);
-        let q = if matches!(position, Some(Position::Last)) { "?position=last" } else { "" };
+        let q = match position {
+            Some(Position::First) => "?position=first",
+            Some(Position::Last) => "?position=last",
+            None => "",
+        };
         match self.client.call("POST", &format!("{}/rules{q}", self.s()), Some(&rule.to_string())).await {
             Ok((status, value)) if (200..300).contains(&status) => {
                 let mut out = json!({"id": value["id"], "session": self.current(), "armed": rule_summary(&rule)});

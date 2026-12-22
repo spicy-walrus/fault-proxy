@@ -30,7 +30,8 @@ requests go by unread, past the write block too. A rule that will never see a re
 ## Evaluation
 
 - Rules are evaluated **in file order; the first match wins**. Rules armed later through the API are
-  inserted **before** file rules unless `position` says otherwise, so a test step can override a scenario.
+  inserted **before** file rules unless `position` says otherwise, so a test step can override a scenario. One that would let a write go on
+  to its real backend goes behind a [`fail`](02-control-api.md#one-fault-from-a-few-words) that keeps that write from it, unless `position` is `first`.
 - A rule with exhausted `limits` no longer matches; evaluation moves on to the next rule.
 - If nothing matches: safe methods are forwarded; non-safe methods hit the write block (see overview).
 - The write block comes before rules that would reach the real backend: a write to a target host skips any

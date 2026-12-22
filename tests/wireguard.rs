@@ -284,3 +284,16 @@ async fn a_peers_last_handshake_is_listed_and_a_peer_the_daemon_does_not_serve_h
     assert_eq!(seen().await[0], row("wireguard:phone", None, false));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_packet_that_claims_no_length_is_never_passed_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let phone = wireguard::add_peer(dir.path(), "phone").unwrap();
+    let secret = wireguard::server_secret(dir.path()).unwrap();
+    let public = PublicKey::from(&secret);
+    let core = WgCore::new(secret, std::slice::from_ref(&phone)).unwrap();
+    let mut packet = udp_packet(phone.address, SERVER_IP, 53, b"x");
+    packet[2..4].fill(0); // the TCP library takes an empty read for "the device is gone", and stops
+    let (_, delivered) = connect(&core, &phone, public, "192.0.2.7:5000".parse().unwrap(), &packet);
+    assert!(delivered.is_empty(), "{delivered:?}");
+}

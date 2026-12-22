@@ -222,8 +222,9 @@ impl WgCore {
                     }
                     TunnResult::WriteToTunnelV4(p, src) => {
                         authentic = true;
-                        // Only accept packets from the peer's own tunnel address.
-                        if src == peer.address {
+                        // Only accept packets from the peer's own tunnel address. One that claims no length is empty, and the
+                        // TCP library takes an empty read for "the device is gone": it would stop for every phone.
+                        if src == peer.address && !p.is_empty() {
                             out.packets.push(p.to_vec());
                         }
                         break;

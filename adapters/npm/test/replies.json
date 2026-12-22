@@ -1,4 +1,178 @@
 {
+  "FlowEvent": {
+    "$defs": {
+      "Flow": {
+        "properties": {
+          "at_ms": {
+            "description": "Milliseconds since the proxy started.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "duration_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "host": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "method": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "description": "`served`, `forwarded`, `rewritten`, `rewrite-skipped`, `failed:<kind>`, `blocked`, `tunnelled`, `refused`,\n`upstream-error`, `throttled`; a paced body reads `throttled-pending` until it ends (re-read it by id).",
+            "type": "string"
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "port": {
+            "description": "The port, when it isn't 443.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer"
+            ]
+          },
+          "receive_ms": {
+            "description": "For a streamed body: the milliseconds spent sending it, after the headers (the rest of `duration_ms`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer"
+            ]
+          },
+          "rule": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "at_ms",
+          "host",
+          "method",
+          "path",
+          "status",
+          "outcome",
+          "rule",
+          "duration_ms"
+        ],
+        "type": "object"
+      },
+      "FlowsReply": {
+        "properties": {
+          "flows": {
+            "items": {
+              "$ref": "#/$defs/Flow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "flows"
+        ],
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "One event of `flows/stream`: `event` is the SSE event name and `data` its JSON.",
+    "oneOf": [
+      {
+        "description": "New and changed flows, oldest change first. A flow already seen (same `id`) replaces the earlier one.",
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/FlowsReply"
+          },
+          "event": {
+            "const": "flows",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event",
+          "data"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The rows held so far are not this session's any more (it was reset, or replaced by another of the same name):\ndrop them. The stream continues from here.",
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "reset",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event",
+          "data"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Changes were dropped from the log before they could be sent. What follows is what is still kept.",
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "gap",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event",
+          "data"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The session ended. Nothing follows.",
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "end",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event",
+          "data"
+        ],
+        "type": "object"
+      }
+    ],
+    "title": "FlowEvent"
+  },
   "FlowsReply": {
     "$defs": {
       "Flow": {

@@ -2,6 +2,8 @@
 //! values (spec 00, safety model §5).
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use serde::Serialize;
@@ -32,6 +34,9 @@ pub struct Flow {
     /// For a streamed body: the milliseconds spent sending it, after the headers (the rest of `duration_ms`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receive_ms: Option<u64>,
+    /// The number of this row's last change (recorded, or finished): what a flow stream's cursor counts.
+    #[serde(skip)]
+    pub change: u64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Default)]
@@ -49,8 +54,66 @@ pub struct FlowLog {
     next_id: u64,
     /// Flows below this id were cleared by a reset: a late update for one is dropped (ids are never reused).
     cleared_below: u64,
-    flows: VecDeque<Flow>,
+    kept: Kept,
     summary: Summary,
+    /// Wakes the streams reading this log. Holds nothing until the session ends, then the rows as they were, so a
+    /// stream can still send what was recorded just before the end.
+    changed: tokio::sync::watch::Sender<Option<Arc<Kept>>>,
+}
+
+/// The rows still kept, oldest first, and which changes they cover.
+#[derive(Debug, Clone)]
+pub struct Kept {
+    rows: VecDeque<Flow>,
+    /// Taken when the log began or was last reset: a cursor below it counted other rows.
+    first: u64,
+    last: u64,
+    /// The newest change that can't be read any more, its row having been dropped to make room.
+    lost: u64,
+}
+
+/// What a stream reads next.
+pub struct Changes {
+    /// The cursor was not from this log since its last reset, so the reader's rows are not these.
+    pub reset: bool,
+    /// Changes the reader has not seen were dropped, the newest of them this one.
+    pub lost: Option<u64>,
+    /// Changed rows, oldest change first.
+    pub flows: Vec<Flow>,
+    pub cursor: u64,
+}
+
+impl Kept {
+    fn new() -> Self {
+        let first = next_change();
+        Self { rows: VecDeque::new(), first, last: first, lost: 0 }
+    }
+
+    /// The changes after `cursor` (None: from the start), at most `limit` of them.
+    pub fn changes(&self, cursor: Option<u64>, limit: usize) -> Changes {
+        let known = cursor.filter(|c| (self.first..=self.last).contains(c));
+        let after = known.unwrap_or(self.first);
+        let mut new: Vec<&Flow> = self.rows.iter().filter(|f| f.change > after).collect();
+        new.sort_unstable_by_key(|f| f.change); // a finished row changed after rows with higher ids
+        let more = new.len() > limit;
+        new.truncate(limit);
+        let cursor_now = new.last().filter(|_| more).map_or(self.last, |f| f.change);
+        Changes {
+            reset: cursor.is_some() && known.is_none(),
+            lost: (self.lost > after).then_some(self.lost),
+            flows: new.into_iter().cloned().collect(),
+            cursor: cursor_now,
+        }
+    }
+}
+
+/// Numbers every change in the daemon, whatever its session, so one log's cursor can't be mistaken for another's. It
+/// starts from the clock (microseconds, well under 2^53), so a restarted daemon doesn't hand out old numbers again.
+fn next_change() -> u64 {
+    static LAST: std::sync::LazyLock<AtomicU64> = std::sync::LazyLock::new(|| {
+        AtomicU64::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64))
+    });
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 impl Default for FlowLog {
@@ -58,7 +121,7 @@ impl Default for FlowLog {
         epoch();
         let started_unix_ms =
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-        Self { started: Instant::now(), started_unix_ms, next_id: 1, cleared_below: 1, flows: VecDeque::new(), summary: Summary::default() }
+        Self { started: Instant::now(), started_unix_ms, next_id: 1, cleared_below: 1, kept: Kept::new(), summary: Summary::default(), changed: tokio::sync::watch::Sender::new(None) }
     }
 }
 
@@ -91,7 +154,8 @@ impl FlowLog {
         if let Some(r) = &f.rule {
             *self.summary.by_rule.entry(r.clone()).or_default() += 1;
         }
-        self.flows.push_back(Flow {
+        self.kept.last = next_change();
+        self.kept.rows.push_back(Flow {
             id,
             at_ms: started.duration_since(self.started).as_millis() as u64,
             host: f.host,
@@ -104,15 +168,19 @@ impl FlowLog {
             duration_ms: started.elapsed().as_millis() as u64,
             started: Some(started),
             receive_ms: None,
+            change: self.kept.last,
         });
-        if self.flows.len() > KEEP {
-            self.flows.pop_front();
+        if self.kept.rows.len() > KEEP
+            && let Some(dropped) = self.kept.rows.pop_front()
+        {
+            self.kept.lost = self.kept.lost.max(dropped.change);
         }
+        self.changed.send_replace(None);
         id
     }
 
     pub fn list(&self) -> Vec<Flow> {
-        self.flows.iter().cloned().collect()
+        self.kept.rows.iter().cloned().collect()
     }
 
     pub fn summary(&self) -> Summary {
@@ -124,9 +192,31 @@ impl FlowLog {
     }
 
     pub fn clear(&mut self) {
-        self.flows.clear();
+        self.kept = Kept::new();
         self.summary = Summary::default();
         self.cleared_below = self.next_id;
+        self.changed.send_replace(None);
+    }
+
+    pub fn changes(&self, cursor: Option<u64>, limit: usize) -> Changes {
+        self.kept.changes(cursor, limit)
+    }
+
+    /// Wakes when something changes. Subscribe, then read: a change in between is then not missed.
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<Option<Arc<Kept>>> {
+        self.changed.subscribe()
+    }
+
+    /// How many streams are reading this log.
+    pub fn streams(&self) -> usize {
+        self.changed.receiver_count()
+    }
+
+    /// The session ended: leave its rows to the streams still reading them.
+    pub fn close(&self) {
+        if self.streams() > 0 {
+            self.changed.send_replace(Some(Arc::new(self.kept.clone())));
+        }
     }
 
     /// Whether flow `id` is still the one this log knows about: recorded here and not cleared by a reset since.
@@ -150,11 +240,16 @@ impl FlowLog {
             }
             *self.summary.by_outcome.entry(to.to_string()).or_default() += 1;
         }
-        if let Some(f) = self.flows.iter_mut().rev().find(|f| f.id == id) {
+        self.kept.last = next_change();
+        if let Some(f) = self.kept.rows.iter_mut().rev().find(|f| f.id == id) {
             f.receive_ms = Some(ms.saturating_sub(f.duration_ms));
             f.duration_ms = ms;
             f.outcome = to.to_string();
+            f.change = self.kept.last;
+        } else {
+            self.kept.lost = self.kept.last; // a stream may have sent this row while it was pending
         }
+        self.changed.send_replace(None);
     }
 
     /// A point in the daemon's time (nanoseconds from one start for the whole process, so a mark means the same in
@@ -171,12 +266,12 @@ impl FlowLog {
 
     /// The flows, oldest first, without copying them.
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Flow> {
-        self.flows.iter()
+        self.kept.rows.iter()
     }
 
     /// One flow by id, without copying the log.
     pub fn get(&self, id: u64) -> Option<Flow> {
-        self.flows.iter().rev().find(|f| f.id == id).cloned()
+        self.kept.rows.iter().rev().find(|f| f.id == id).cloned()
     }
 }
 
@@ -364,6 +459,65 @@ mod tests {
     }
 
     #[test]
+    fn changes_page_in_order_and_a_finish_is_a_change() {
+        let mut log = FlowLog::default();
+        let flow = |outcome: &str| NewFlow { host: "h".into(), outcome: outcome.into(), ..Default::default() };
+        let a = log.record(flow("throttled-pending"), Instant::now());
+        let b = log.record(flow("served"), Instant::now());
+        let c = log.record(flow("served"), Instant::now());
+        let ids = |c: &Changes| c.flows.iter().map(|f| f.id).collect::<Vec<_>>();
+        let one = log.changes(None, 2);
+        assert_eq!((ids(&one), one.reset, one.lost), (vec![a, b], false, None));
+        log.finish(a, 5, "throttled-pending", "throttled");
+        let two = log.changes(Some(one.cursor), 2);
+        assert_eq!(ids(&two), vec![c, a], "the page starts where the last one ended, and the finished row comes again, last");
+        assert_eq!(two.flows[1].outcome, "throttled");
+        assert!(ids(&log.changes(Some(two.cursor), 2)).is_empty());
+    }
+
+    #[test]
+    fn a_dropped_row_is_reported_lost_only_to_a_reader_who_had_not_seen_its_last_change() {
+        let mut log = FlowLog::default();
+        let flow = |outcome: &str| NewFlow { host: "h".into(), outcome: outcome.into(), ..Default::default() };
+        let a = log.record(flow("throttled-pending"), Instant::now());
+        let start = log.changes(None, 1).cursor;
+        log.record(flow("served"), Instant::now());
+        let two = log.changes(None, 10).cursor;
+        for _ in 0..KEEP {
+            log.record(flow("served"), Instant::now()); // drops rows 1 and 2
+        }
+        assert!(log.changes(Some(start), 10).lost.is_some(), "row 2 went unseen");
+        assert!(log.changes(Some(two), 10).lost.is_none(), "both were seen");
+        let now = log.changes(Some(two), 2 * KEEP).cursor;
+        log.finish(a, 5, "throttled-pending", "throttled");
+        let after = log.changes(Some(now), 10);
+        assert!(after.lost.is_some() && after.flows.is_empty(), "its row is gone, so the finish can only be reported lost");
+        assert!(after.cursor > now && log.changes(Some(after.cursor), 10).lost.is_none(), "once");
+    }
+
+    #[test]
+    fn a_cursor_from_before_a_reset_from_another_log_or_from_nowhere_is_not_this_logs() {
+        let flow = || NewFlow { host: "h".into(), outcome: "served".into(), ..Default::default() };
+        let mut old = FlowLog::default();
+        old.record(flow(), Instant::now());
+        let seen = old.changes(None, 10).cursor;
+        let mut log = FlowLog::default();
+        assert!(log.changes(Some(seen), 10).reset, "made after the old log's last change");
+        log.record(flow(), Instant::now());
+        let read = log.changes(Some(seen), 10);
+        assert!(read.reset && read.flows.len() == 1, "and it starts from the beginning");
+        assert!(!log.changes(Some(read.cursor), 10).reset);
+        assert!(log.changes(Some(read.cursor + 1_000_000_000), 10).reset, "a number not handed out yet");
+        assert!(log.changes(Some(1), 10).reset, "a flow id, say");
+        log.clear();
+        let cleared = log.changes(Some(read.cursor), 10);
+        assert!(cleared.reset && cleared.flows.is_empty());
+        assert!(!log.changes(Some(cleared.cursor), 10).reset, "said once");
+        assert!(cleared.cursor < 1 << 53, "a JavaScript client reads it exactly");
+        assert!(cleared.cursor > 1_700_000_000_000_000, "counted from the clock, so past any earlier daemon's");
+    }
+
+    #[test]
     fn a_mark_is_on_one_clock_for_every_log_and_zero_means_no_limit() {
         let a = FlowLog::default();
         std::thread::sleep(std::time::Duration::from_millis(50)); // a per-log clock would now be 50 ms off
@@ -402,6 +556,7 @@ mod tests {
             duration_ms: 1,
             started: None,
             receive_ms: None,
+            change: 0,
         }
     }
 

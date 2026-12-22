@@ -51,6 +51,16 @@ src/, and adapters/npm/test. A case marked **planned** describes something not b
 21. `wait` returns as soon as the match happens and times out with 408 otherwise.
 22. HAR export is valid HAR 1.2 and redacted.
 
+## Flow stream
+
+26. A paced flow is sent when it starts and again when it finishes.
+27. Resuming after the last event id sends every change since, once, in order, across pages.
+28. Changes dropped before they were sent are reported with `gap`, once.
+29. A reset sends `reset`, to open and resuming streams, and the stream goes on.
+30. When the session ends, the stream sends its last flows, then `end`, and closes.
+31. A new session of the same name is never streamed as the old one: the open stream ends, and a resume says `reset`.
+32. A stream whose client left is dropped; until then it keeps the session from expiring.
+
 ## MCP
 
 23. Every tool in [03](03-mcp.md)'s tables (not its planned list) is listed with the documented annotations.

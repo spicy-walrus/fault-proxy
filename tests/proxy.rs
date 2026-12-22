@@ -29,6 +29,7 @@ use tokio_rustls::rustls::{self, pki_types::ServerName};
 struct Harness {
     proxy: SocketAddr,
     control: Client,
+    control_addr: SocketAddr,
     upstream_port: u16,
     upstream_hits: Arc<AtomicUsize>,
     proxy_ca: Vec<u8>,
@@ -181,7 +182,7 @@ async fn harness_full(yaml: &str, allow_private_tunnels: bool, upstream_proxy: O
     let control_addr = control_listener.local_addr().unwrap();
     let secret = "test-secret".to_string();
     tokio::spawn(control::serve(control_listener, Arc::new(Control { shared: shared.clone(), secret: secret.clone(), proxy_addr: proxy })));
-    Harness { proxy, control: Client::new(control_addr, secret), upstream_port, upstream_hits, proxy_ca, upstream_ca, shared, _scope: scope }
+    Harness { proxy, control: Client::new(control_addr, secret), control_addr, upstream_port, upstream_hits, proxy_ca, upstream_ca, shared, _scope: scope }
 }
 
 /// CONNECT through the proxy, then TLS trusting `root`, then send `request`; returns what came back (or the error).
@@ -1392,4 +1393,226 @@ async fn a_document_that_conflicts_arms_nothing() {
     assert_eq!(status, 409, "{body}");
     let rules = h.control.ok("GET", "/v1/sessions/default/rules", None).await.unwrap();
     assert_eq!(rules["rules"].as_array().unwrap().len(), 1, "b was not armed: {rules}");
+}
+
+/// A `flows/stream` reader. HTTP/1.0, so the body comes as it is, with no chunk sizes to strip.
+struct Stream {
+    sock: TcpStream,
+    text: String,
+}
+
+impl Stream {
+    async fn open(h: &Harness, session: &str, query: &str, headers: &str) -> Self {
+        let mut sock = TcpStream::connect(h.control_addr).await.unwrap();
+        let head = format!("GET /v1/sessions/{session}/flows/stream{query} HTTP/1.0\r\nAuthorization: Bearer test-secret\r\n{headers}\r\n");
+        sock.write_all(head.as_bytes()).await.unwrap();
+        let mut s = Self { sock, text: String::new() };
+        let head = s.until("\r\n\r\n").await;
+        assert!(head.starts_with("HTTP/1.") && head.contains(" 200 ") && head.contains("text/event-stream"), "{head}");
+        s
+    }
+
+    async fn until(&mut self, end: &str) -> String {
+        loop {
+            if let Some(at) = self.text.find(end) {
+                let rest = self.text.split_off(at + end.len());
+                return std::mem::replace(&mut self.text, rest);
+            }
+            let mut buf = [0u8; 16 * 1024];
+            let n = tokio::time::timeout(Duration::from_secs(5), self.sock.read(&mut buf)).await.expect("an event within 5 s").unwrap();
+            assert!(n > 0, "the stream closed; left over: {:?}", self.text);
+            self.text += std::str::from_utf8(&buf[..n]).unwrap();
+        }
+    }
+
+    /// The next event: its name, its id ("" when it has none) and its data.
+    async fn event(&mut self) -> (String, String, serde_json::Value) {
+        let text = self.until("\n\n").await;
+        let field = |name: &str| text.lines().find_map(|l| l.strip_prefix(name)).unwrap_or_default().trim().to_string();
+        (field("event:"), field("id:"), serde_json::from_str(&field("data:")).unwrap_or_default())
+    }
+
+    /// Reads `flows` events until `count` rows have come: (id, outcome) in the order sent, and the last event id.
+    async fn flows(&mut self, count: usize) -> (Vec<(u64, String)>, String) {
+        let (mut rows, mut last) = (Vec::new(), String::new());
+        while rows.len() < count {
+            let (event, id, data) = self.event().await;
+            assert_eq!(event, "flows");
+            rows.extend(data["flows"].as_array().unwrap().iter().map(|f| (f["id"].as_u64().unwrap(), f["outcome"].as_str().unwrap().to_string())));
+            last = id;
+        }
+        (rows, last)
+    }
+
+    async fn closed(mut self) -> bool {
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), self.sock.read_to_end(&mut rest)).await.expect("closed within 5 s").is_ok() && rest.is_empty() && self.text.is_empty()
+    }
+}
+
+/// Records `count` flows in a session, as the proxy does; returns their ids.
+fn record(h: &Harness, session: &str, count: usize, outcome: &str) -> Vec<u64> {
+    let mut g = h.shared.sessions.lock().unwrap();
+    let instance = g.get(session).unwrap().instance;
+    let flow = || fault_proxy::flows::NewFlow { host: "api.example.com".into(), outcome: outcome.into(), ..Default::default() };
+    (0..count).map(|_| g.record(instance, flow(), Instant::now()).unwrap()).collect()
+}
+
+fn finish(h: &Harness, session: &str, id: u64) {
+    let mut g = h.shared.sessions.lock().unwrap();
+    let instance = g.get(session).unwrap().instance;
+    g.finish(instance, id, Instant::now(), "throttled-pending", "throttled");
+}
+
+fn ids(rows: &[(u64, String)]) -> Vec<u64> {
+    rows.iter().map(|(id, _)| *id).collect()
+}
+
+async fn new_session(h: &Harness, name: &str) {
+    h.control.ok("POST", "/v1/sessions", Some(&serde_json::json!({"name": name}).to_string())).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_flow_stream_shows_a_throttled_request_start_and_finish() {
+    // [26]
+    let h = harness(&format!("{TARGET}rules:\n  - id: slow\n    match: {{ path: /slow }}\n    throttle: {{ down_kbps: 4 }}\n"), false).await;
+    let mut stream = Stream::open(&h, "default", "", "").await;
+    let request = get("/slow");
+    let (resp, (rows, _)) = tokio::join!(https(&h, &h.proxy_ca, &request), stream.flows(2));
+    assert!(resp.unwrap().starts_with("HTTP/1.1 200"));
+    assert_eq!(rows.iter().map(|(id, o)| (*id, o.as_str())).collect::<Vec<_>>(), [(1, "throttled-pending"), (1, "throttled")]);
+}
+
+#[tokio::test]
+async fn a_flow_stream_resumes_with_nothing_missed_or_doubled() {
+    // [27] More than one page before, during and after the break; a finish in the break comes too.
+    let h = harness(TARGET, false).await;
+    let pending = record(&h, "default", 1, "throttled-pending")[0];
+    let mut sent = vec![pending];
+    sent.extend(record(&h, "default", 1500, "served"));
+    let mut stream = Stream::open(&h, "default", "", "").await;
+    let (before, last) = stream.flows(1501).await;
+    drop(stream);
+    assert_eq!(ids(&before), sent);
+    let missed = record(&h, "default", 1200, "served");
+    finish(&h, "default", pending);
+    // The header wins over the URL's cursor: a browser reconnects to the URL it first opened.
+    let mut stream = Stream::open(&h, "default", "?since=0", &format!("Last-Event-ID: {last}\r\n")).await;
+    let (after, last) = stream.flows(1201).await;
+    assert_eq!(ids(&after[..1200]), missed);
+    assert_eq!(after[1200], (pending, "throttled".into()));
+    // `since` resumes the same way.
+    let mut stream = Stream::open(&h, "default", &format!("?since={last}&batch_ms=0"), "").await;
+    let next = record(&h, "default", 1, "served");
+    assert_eq!(ids(&stream.flows(1).await.0), next, "only what came after");
+}
+
+#[tokio::test]
+async fn a_flow_stream_says_when_rows_were_dropped_before_it_could_send_them() {
+    // [28]
+    let h = harness(TARGET, false).await;
+    let pending = record(&h, "default", 2, "throttled-pending")[0];
+    let mut stream = Stream::open(&h, "default", "", "").await;
+    let (_, last) = stream.flows(2).await;
+    drop(stream);
+    record(&h, "default", 10_001, "served"); // 10,000 are kept: one new row is dropped unseen
+    finish(&h, "default", pending); // and so is this finish, newer than every page below
+    let mut stream = Stream::open(&h, "default", "", &format!("Last-Event-ID: {last}\r\n")).await;
+    assert_eq!(stream.event().await.0, "gap");
+    let (rows, _) = stream.flows(10_000).await; // fails on a second gap: it is said once, not per page
+    assert_eq!((rows.len(), rows[0].0), (10_000, 4));
+}
+
+#[tokio::test]
+async fn a_flow_stream_says_reset_and_goes_on() {
+    // [29]
+    let h = harness(TARGET, false).await;
+    new_session(&h, "s").await;
+    let mut open = Stream::open(&h, "s", "", "").await;
+    record(&h, "s", 1, "served");
+    let (_, last) = open.flows(1).await;
+    h.control.ok("POST", "/v1/sessions/s/reset", None).await.unwrap();
+    let next = record(&h, "s", 1, "served");
+    let mut away = Stream::open(&h, "s", "", &format!("Last-Event-ID: {last}\r\n")).await;
+    for stream in [&mut open, &mut away] {
+        assert_eq!(stream.event().await.0, "reset");
+        let (event, id, data) = stream.event().await;
+        assert_eq!((event.as_str(), id.is_empty()), ("flows", false), "a new cursor, even with no rows yet");
+        if data["flows"].as_array().unwrap().is_empty() {
+            assert_eq!(ids(&stream.flows(1).await.0), next);
+        } else {
+            assert_eq!(data["flows"][0]["id"], next[0]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_flow_stream_sends_the_last_rows_then_end_and_never_follows_a_new_session_of_that_name() {
+    // [30] [31]
+    let h = harness(TARGET, false).await;
+    new_session(&h, "s").await;
+    let mut stream = Stream::open(&h, "s", "?batch_ms=300", "").await;
+    let first = record(&h, "s", 1, "served");
+    let (rows, last) = stream.flows(1).await;
+    assert_eq!(ids(&rows), first);
+    // More than a page, recorded, and the session ended and made again, all inside one batch.
+    let end = record(&h, "s", 1500, "served");
+    h.control.ok("DELETE", "/v1/sessions/s", None).await.unwrap();
+    new_session(&h, "s").await;
+    let other = record(&h, "s", 2, "forwarded");
+    let (rows, _) = stream.flows(1500).await;
+    assert_eq!(ids(&rows), end);
+    assert!(rows.iter().all(|(_, outcome)| outcome == "served"), "none of the new session's");
+    assert_eq!(stream.event().await.0, "end");
+    assert!(stream.closed().await);
+    // Resuming with the old session's cursor: the new one says it is not a continuation.
+    let mut stream = Stream::open(&h, "s", "", &format!("Last-Event-ID: {last}\r\n")).await;
+    assert_eq!(stream.event().await.0, "reset");
+    assert_eq!(ids(&stream.flows(2).await.0), other);
+}
+
+#[tokio::test]
+async fn a_flow_stream_whose_client_leaves_is_dropped_and_counts_as_activity_until_then() {
+    // [32]
+    let h = harness(TARGET, false).await;
+    new_session(&h, "s").await;
+    let watch = || {
+        let g = h.shared.sessions.lock().unwrap();
+        let s = g.get("s").unwrap();
+        (s.flows.streams(), s.last_active)
+    };
+    let stream = Stream::open(&h, "s", "", "").await; // idle: nothing was ever sent on it
+    let (streams, opened) = watch();
+    assert_eq!(streams, 1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(stream);
+    let gone = Instant::now() + Duration::from_secs(5);
+    while watch().0 > 0 {
+        assert!(Instant::now() < gone, "still running 5 s after its client left");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(watch().1 >= opened + Duration::from_millis(50), "idle from when it closed");
+}
+
+#[tokio::test]
+async fn a_flow_stream_needs_the_secret_and_refuses_what_it_does_not_know() {
+    // [17]
+    let h = harness(TARGET, false).await;
+    let status = async |path: &str, headers: &str| {
+        let mut sock = TcpStream::connect(h.control_addr).await.unwrap();
+        sock.write_all(format!("GET {path} HTTP/1.0\r\n{headers}\r\n").as_bytes()).await.unwrap();
+        let mut head = [0u8; 12];
+        sock.read_exact(&mut head).await.unwrap();
+        String::from_utf8_lossy(&head[9..]).into_owned()
+    };
+    let (stream, auth) = ("/v1/sessions/default/flows/stream", "Authorization: Bearer test-secret\r\n");
+    assert_eq!(status(stream, auth).await, "200");
+    assert_eq!(status(stream, "").await, "401");
+    assert_eq!(status(stream, "Authorization: Bearer wrong\r\n").await, "401");
+    assert_eq!(status("/v1/sessions/nope/flows/stream", auth).await, "404");
+    assert_eq!(status(&format!("{stream}?batch_ms=1000"), auth).await, "200");
+    for query in ["batch_ms=1001", "batch_ms=soon", "since=-1", "since=1&since=2", "host=api.example.com"] {
+        assert_eq!(status(&format!("{stream}?{query}"), auth).await, "400", "{query}");
+    }
+    assert_eq!(status(stream, &format!("{auth}Last-Event-ID: abc\r\n")).await, "400");
 }

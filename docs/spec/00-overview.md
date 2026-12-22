@@ -128,9 +128,9 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
    Each request uses the session matched when it arrives, so a later request on the same connection can use a replacement session’s write grants.
    If the original session ends before the decision, a read goes through without rules and a write gets 403.
    The proxy checks writes again after a rule delay and once the upstream connection is ready, just before dispatch.
-   If the session has ended, the proxy returns 403 without sending the write. It counts the orphan in
+   If the session has ended or was reset, the proxy returns 403 without sending the write. It counts the orphan in
    `orphaned_flows` in `/v1/health`. A write already handed to the connection, such as one waiting for an
-   HTTP/2 stream, can still go out after the session ends. The proxy finishes sending a body already in progress.
+   HTTP/2 stream, can still go out after the session ends or is reset. The proxy finishes sending a body already in progress.
    A streamed flow still going when its session ends keeps the row the summary
    and HAR were built from (`throttled-pending`); its completion, with no session left, is counted there too.
 6. **One CA per home folder**, stored there with `0600` permissions, never in a repository. Its SHA-256

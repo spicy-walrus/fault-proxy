@@ -1991,7 +1991,7 @@ async fn check_write_after_tls(reroute: bool) {
         let create = async || h.control.ok("POST", "/v1/sessions", Some(&session)).await.unwrap();
         create().await;
         let post = "POST /check HTTP/1.1\r\nHost: localhost\r\nX-Fault-Session: lane\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
-        for replace in [false, true] {
+        for (round, over) in ["live", "replaced", "reset"].into_iter().enumerate() {
             let send = https_to(h.proxy, if reroute { h.upstream_port } else { via }, &h.proxy_ca, post);
             let relay = async {
                 let (mut front, _) = gate.accept().await.unwrap();
@@ -1999,19 +1999,21 @@ async fn check_write_after_tls(reroute: bool) {
                 let mut first = [0];
                 front.peek(&mut first).await.unwrap();
                 assert_eq!(first[0], 0x16);
-                if replace {
+                if over == "replaced" {
                     h.control.ok("DELETE", "/v1/sessions/lane", None).await.unwrap();
                     create().await;
+                } else if over == "reset" {
+                    h.control.ok("POST", "/v1/sessions/lane/reset", None).await.unwrap();
                 }
                 let mut back = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
                 tokio::spawn(async move { tokio::io::copy_bidirectional(&mut front, &mut back).await });
             };
             let (reply, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(send, relay) }).await.unwrap();
             let reply = reply.unwrap();
-            if replace {
-                assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("the session ended before this write was sent"), "{reply}");
+            if over != "live" {
+                assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("the session ended or was reset before this write was sent"), "{over}: {reply}");
                 assert_eq!(h.control.ok("GET", "/v1/sessions/lane/flows", None).await.unwrap()["flows"], serde_json::json!([]));
-                assert_eq!(h.control.ok("GET", "/v1/health", None).await.unwrap()["orphaned_flows"], 1);
+                assert_eq!(h.control.ok("GET", "/v1/health", None).await.unwrap()["orphaned_flows"], round);
             } else {
                 assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
                 assert!(!reply.to_ascii_lowercase().contains("alt-svc"));
@@ -2024,16 +2026,16 @@ async fn check_write_after_tls(reroute: bool) {
 }
 
 #[tokio::test]
-async fn a_write_held_by_a_rules_delay_is_not_sent_once_its_session_ends() {
-    for action in ["forward: { delay_ms: 400 }", "throttle: { latency_ms: 400 }"] {
+async fn a_write_held_by_a_rules_delay_is_not_sent_once_its_session_ends_or_is_reset() {
+    for (action, reset) in [("forward: { delay_ms: 400 }", false), ("throttle: { latency_ms: 400 }", false), ("forward: { delay_ms: 400 }", true), ("throttle: { latency_ms: 400 }", true)] {
         let h = harness("version: 1\n", false).await;
         let doc = format!("version: 1\ntargets: [localhost]\nallow_writes:\n  - {{ method: PUT, path: /put }}\nrules:\n  - id: slow\n    match: {{ method: PUT, path: /put }}\n    {action}\n");
         let body = serde_json::json!({"name": "held", "client": {"port": 0}, "document": doc});
         let port = h.control.ok("POST", "/v1/sessions", Some(&body.to_string())).await.unwrap()["port"].as_u64().unwrap() as u16;
         let put = "PUT /put HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
         let (h_ca, via) = (h.proxy_ca.clone(), SocketAddr::from(([127, 0, 0, 1], port)));
-        let sent = tokio::spawn({
-            let up = h.upstream_port;
+        let send = || {
+            let (up, h_ca) = (h.upstream_port, h_ca.clone());
             async move {
                 let mut tls = tls_via(via, up, &h_ca).await.unwrap();
                 tls.write_all(put.as_bytes()).await.unwrap();
@@ -2041,8 +2043,9 @@ async fn a_write_held_by_a_rules_delay_is_not_sent_once_its_session_ends() {
                 let _ = tls.read_to_string(&mut out).await;
                 out
             }
-        });
-        // The rule has been used (the request is in its delay), then the session ends.
+        };
+        let sent = tokio::spawn(send());
+        // The rule has been used (the request is in its delay), then the session ends or is reset.
         let mut hit = false;
         for _ in 0..50 {
             let rules = h.control.ok("GET", "/v1/sessions/held/rules", None).await.unwrap();
@@ -2052,12 +2055,19 @@ async fn a_write_held_by_a_rules_delay_is_not_sent_once_its_session_ends() {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(hit, "{action}: the rule was used before the session ended (else this proves nothing)");
-        h.control.ok("DELETE", "/v1/sessions/held", None).await.unwrap();
+        assert!(hit, "{action}: the rule was used before the session was over (else this proves nothing)");
+        if reset { h.control.ok("POST", "/v1/sessions/held/reset", None).await.unwrap() } else { h.control.ok("DELETE", "/v1/sessions/held", None).await.unwrap() };
         let out = sent.await.unwrap();
-        assert!(out.starts_with("HTTP/1.1 403") && out.contains("session ended"), "{action}: {out}");
+        assert!(out.starts_with("HTTP/1.1 403") && out.contains("the session ended or was reset before this write was sent"), "{action}, reset {reset}: {out}");
         assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0, "{action}: never reached the server");
+        assert_eq!(h.connections.load(Ordering::SeqCst), 0, "{action}: not even a connection");
         assert_eq!(h.control.ok("GET", "/v1/health", None).await.unwrap()["orphaned_flows"], 1, "{action}");
+        if reset {
+            // The new run's own write is as allowed as ever, and the only one in its results.
+            assert!(send().await.starts_with("HTTP/1.1 200"), "{action}");
+            assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 1, "{action}");
+            assert_eq!(h.control.ok("GET", "/v1/sessions/held/summary", None).await.unwrap()["flows"]["total"], 1, "{action}");
+        }
     }
 }
 

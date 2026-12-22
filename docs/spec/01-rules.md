@@ -73,6 +73,15 @@ respond:
     - { status: 200, body_file: fixtures/bills.json }
 ```
 
+**In a web page.** A browser hides an answer from a page of another address unless the answer allows that page; the page then sees only a
+network error. So fault-proxy's own answers (`respond`, `block`, `malformed`, the write block, a 413 or a 502) allow the page that asked,
+cookies included, when the request has an `Origin`. A rule that sets `Access-Control-Allow-Origin` itself is left as it is, and real answers are
+never touched, also when a rule changed them.
+
+Before a JSON write, and others that need it, a browser first asks the API with an `OPTIONS` request. That is no write: unless a rule matches it, the
+real API is asked, even when the write itself is then blocked. If the API says no, the page sees a network error, as it would without fault-proxy. **A rule without a `method`
+matches this question too:** the page then sees a network error, and `times: 1` is used up by it. Name the method in rules for web pages.
+
 ### `forward` — send to the backend, optionally changing things
 
 ```yaml

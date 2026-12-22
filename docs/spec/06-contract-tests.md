@@ -189,6 +189,11 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
     with a warning. It is the same from the command line
     and through the API. JSON, whole or pasted into a file with its quoted keys, is read as JSON.
 
+## Web pages
+
+99. Our own answers name the page that asked (`Origin`) and allow its cookies, unless the rule names one itself. Real answers, changed ones included,
+    and requests without an `Origin` get nothing added. The `OPTIONS` before a blocked write goes to the server.
+
 ## MCP
 
 23. Every tool in [03](03-mcp.md)'s tables (not its planned list) is listed with the documented annotations.

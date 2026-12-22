@@ -479,9 +479,15 @@ where
         service_fn(move |req: Request| {
             visit.decrypted(&host);
             let (host, shared, abort, client) = (host.clone(), shared.clone(), abort.clone(), client.clone());
+            let page = req.headers().get(header::ORIGIN).cloned();
             async move {
                 match handle(req, host, port, shared, client, abort.clone()).await {
-                    Ok(resp) => Ok::<_, Infallible>(resp),
+                    Ok(mut resp) => {
+                        if let Some(page) = page.filter(|_| resp.extensions().contains::<Ours>()) {
+                            readable_by(page, resp.headers_mut());
+                        }
+                        Ok::<_, Infallible>(resp)
+                    }
                     Err(e) => {
                         // Drop the connection: the wrapper refuses the response bytes, so the client gets nothing.
                         let reset = e.downcast_ref::<DropConnection>().is_some_and(|d| d.reset);
@@ -508,8 +514,29 @@ where
     served.map_err(|e| anyhow!("{e}"))
 }
 
+/// Marks an answer made here: no server ever saw it, or it stands in for one that didn't answer.
+#[derive(Debug)]
+struct Ours;
+impl Extension for Ours {}
+
+fn our_response(body: impl Into<Body>) -> Response {
+    let resp = Response::new(body.into());
+    resp.extensions().insert(Ours);
+    resp
+}
+
+/// Lets a web page of another address read our answer, as it could read the server's. The browser would report a network
+/// error instead. With cookies it takes no `*`. A rule that names an origin itself is left alone.
+fn readable_by(page: HeaderValue, headers: &mut HeaderMap) {
+    if !headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN) {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, page);
+        headers.entry(header::ACCESS_CONTROL_ALLOW_CREDENTIALS).or_insert(HeaderValue::from_static("true"));
+        headers.append(header::VARY, HeaderValue::from_static("Origin"));
+    }
+}
+
 fn json_response(status: StatusCode, body: &str) -> Response {
-    let mut resp = Response::new(Body::from(body.to_string()));
+    let mut resp = our_response(body.to_string());
     *resp.status_mut() = status;
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
     resp
@@ -886,7 +913,7 @@ pub fn respond(answer: &Answer, rules_dir: &Path) -> Result<Response, BoxError> 
     } else {
         (Bytes::new(), "application/json")
     };
-    let mut resp = Response::new(Body::from(body));
+    let mut resp = our_response(body);
     *resp.status_mut() = StatusCode::from_u16(answer.status.unwrap_or(200))?;
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(default_type));
     for (k, v) in &answer.headers {
@@ -1204,7 +1231,7 @@ async fn fail(f: &Fail, real: Option<Response>, head: bool) -> Result<(Response,
             Err(Box::new(DropConnection { reset: false }))
         }
         FailKind::Malformed => {
-            let mut resp = Response::new(Body::from(f.body_text.clone().unwrap_or_else(|| r#"{"data": [1, 2, "#.into())));
+            let mut resp = our_response(f.body_text.clone().unwrap_or_else(|| r#"{"data": [1, 2, "#.into()));
             resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
             Ok((resp, None))
         }

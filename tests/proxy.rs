@@ -5019,3 +5019,46 @@ async fn a_number_that_loses_its_last_zero_is_armed_with_a_warning() {
     let plain = h.control.ok("POST", "/v1/sessions", Some(&serde_json::json!({"name": "t", "document": doc.replace("1.10", "1.1")}).to_string())).await.unwrap();
     assert!(plain.get("warnings").is_none(), "{plain}");
 }
+
+#[tokio::test]
+async fn a_web_page_can_read_our_own_answers_and_real_ones_are_left_alone() {
+    // [99]
+    let doc = "version: 1
+targets: [localhost]
+rules:
+  - { id: card, match: { path: /card }, respond: { status: 402, body: { why: card }, headers: { vary: Accept } } }
+  - { id: bad, match: { path: /bad }, fail: { kind: malformed } }
+  - { id: no, match: { path: /no }, block: {} }
+  - { id: gone, match: { path: /gone }, forward: { to: 'http://127.0.0.1:1' } }
+  - { id: other, match: { path: /other }, respond: { status: 402, headers: { Access-Control-Allow-Origin: 'https://else.test' } } }
+  - { id: changed, match: { path: /changed }, forward: { rewrite: { status: 500 } } }
+";
+    let h = harness(doc, true).await;
+    let ask = async |method: &str, path: &str, more: &str| {
+        let reply = https(&h, &h.proxy_ca, &format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{more}\r\n")).await.unwrap().to_lowercase();
+        let (head, _) = reply.split_once("\r\n\r\n").unwrap();
+        let has = |name: &str| head.lines().filter_map(|l| l.strip_prefix(name)?.strip_prefix(": ")).collect::<Vec<_>>().join(", ");
+        (head[9..12].to_string(), has("access-control-allow-origin"), has("access-control-allow-credentials"), has("vary"))
+    };
+    let from = "Origin: https://app.test:8443\r\n";
+    let is = |status: &str, origin: &str, credentials: &str, vary: &str| (status.to_string(), origin.to_string(), credentials.to_string(), vary.to_string());
+    let readable = |status, vary| is(status, "https://app.test:8443", "true", vary);
+    assert_eq!(ask("GET", "/card", from).await, readable("402", "accept, origin"));
+    assert_eq!(ask("POST", "/pay", &format!("{from}Content-Length: 0\r\n")).await, readable("403", "origin"), "the write block's");
+    assert_eq!(ask("GET", "/no", from).await, readable("403", "origin"));
+    assert_eq!(ask("GET", "/bad", from).await, readable("200", "origin"));
+    assert_eq!(ask("GET", "/gone", from).await, readable("502", "origin"), "a server that can't be reached");
+    let big = format!("PUT /big HTTP/1.1\r\nHost: localhost\r\n{from}Content-Length: 9000000\r\nConnection: close\r\n\r\n{}", "x".repeat(9_000_000));
+    let big = https(&h, &h.proxy_ca, &big).await.unwrap().to_lowercase();
+    assert!(big.starts_with("http/1.1 413") && big.contains("access-control-allow-origin: https://app.test:8443\r\n"), "{big}");
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0);
+
+    assert_eq!(ask("GET", "/card", "").await, is("402", "", "", "accept"), "not a web page: nothing is added");
+    assert_eq!(ask("GET", "/other", from).await, is("402", "https://else.test", "", ""), "a rule's own word counts");
+    assert_eq!(ask("GET", "/real", from).await, is("200", "", "", ""), "the server allows no page, so none can read it");
+    assert_eq!(ask("GET", "/changed", from).await, is("500", "", "", ""), "a real answer that was changed is still the server's");
+    // The browser's question before a write is no write: it goes to the server, and its answer comes back as it is.
+    let hits = h.upstream_hits.load(Ordering::SeqCst);
+    assert_eq!(ask("OPTIONS", "/pay", &format!("{from}Access-Control-Request-Method: POST\r\n")).await, is("200", "", "", ""));
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), hits + 1);
+}

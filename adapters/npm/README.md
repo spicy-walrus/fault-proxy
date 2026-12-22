@@ -34,10 +34,10 @@ leaves verifying it to whoever ends the lane.
 
 ### Saved runs
 
-Use `const session = await fp.createSession("demo", { port: 0, saveRun: true })` and keep
+Use `const session = await fp.createSession("demo", { port: 0, saveRun: true, label: "Retry build 42" })` and keep
 `session.runId`. End through that same object. Inspect `(await session.end()).run` for the
 save state and expectation verdict. A null verdict means no expectations. An unsuccessful
-save still returns the end summary. The fixture does not opt in. See the
+save still returns the end summary. Labels, rule IDs, check names and patterns are stored as written. The fixture does not opt in. See the
 [saved-run API](../../docs/spec/02-control-api.md#saved-runs) for privacy and retention.
 
 ### Types

@@ -92,15 +92,16 @@ not packets: use `limits.probability` for a share of failed requests).
 
 ## Saved runs
 
-For a private record, use `fault-proxy session new demo --port 0 --rules retry.yaml --save-run`.
+For a private record, use `fault-proxy session new demo --port 0 --rules retry.yaml --save-run --label "Retry build 42"`.
 Keep the returned `run_id` and use `fault-proxy session end demo --run-id ID` after the test.
 Check `run.state` in the end summary. A verdict covers final proxy expectations only. With no
 expectations the verdict is null, even when the command succeeds.
 
 Use `fault-proxy runs list`, `fault-proxy runs show ID` and `fault-proxy runs delete ID`.
-The daemon keeps projected records under the user's app data, without bodies or screenshots.
+The daemon stores rule IDs, check names, host and path patterns and labels as written. Keep
+secrets out of them. Traffic uses host and path aliases. Bodies and screenshots stay out of the file.
 Only explicitly ended sessions are saved. Idle expiry, shutdown and crashes before publication
-leave no saved run. On each save the daemon prunes runs at 30 days or over 2 GB, oldest first.
+leave no saved run. On each save the daemon prunes runs at 30 days, 2 GB or 1,000 runs, oldest first.
 Nothing can be pinned yet. See [storage, privacy and failure states](docs/spec/02-control-api.md#saved-runs).
 
 ## Before using real traffic

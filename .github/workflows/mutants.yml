@@ -6,9 +6,10 @@ permissions: { contents: read }
 jobs:
   in-diff:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     # A mutant takes ~47 s on a fast laptop (a rebuild and the whole suite), and a large branch has 500: sixteen shards side
-    # by side, about 32 mutants each.
+    # by side, about 32 mutants each. Dealt out in turn: a Simulator mutant takes far longer than an engine one, and in blocks
+    # the slowest shards took over 50 minutes, the middle one 31.
     strategy:
       fail-fast: false
       matrix: { shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] }
@@ -21,7 +22,7 @@ jobs:
       - run: rustup toolchain install # the version in rust-toolchain.toml
       - run: cargo install cargo-mutants --version 27.1.0 --locked
       # Exit 3 is only timeouts: a mutant that hangs the tests was detected (an endless loop), not missed.
-      - run: cargo mutants --no-shuffle --in-diff git.diff --timeout 120 --shard ${{ matrix.shard }}/16 || [ $? -eq 3 ]
+      - run: cargo mutants --no-shuffle --in-diff git.diff --timeout 120 --sharding round-robin --shard ${{ matrix.shard }}/16 || [ $? -eq 3 ]
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with: { name: "mutants.out-${{ matrix.shard }}", path: mutants.out }

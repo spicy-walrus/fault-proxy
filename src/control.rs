@@ -76,9 +76,28 @@ fn reply(status: StatusCode, body: Value) -> Response {
     resp
 }
 
+/// The largest integer every JSON client reads exactly (2^53 - 1). Ids and arming tokens stay far below it.
+const MAX_JSON_INTEGER: u64 = (1 << 53) - 1;
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct FlowsReply {
+    flows: Vec<crate::flows::Flow>,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct Problem {
+    title: String,
+    status: u16,
+    detail: String,
+}
+
 /// RFC 9457 problem details.
 fn problem(status: StatusCode, detail: impl Into<String>) -> Response {
-    let mut resp = reply(status, json!({"title": status.canonical_reason().unwrap_or("error"), "status": status.as_u16(), "detail": detail.into()}));
+    let mut resp = reply(status, json!(Problem {
+        title: status.canonical_reason().unwrap_or("error").into(),
+        status: status.as_u16(),
+        detail: detail.into(),
+    }));
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/problem+json"));
     resp
 }
@@ -178,6 +197,9 @@ async fn route(req: Request, c: &Control) -> Response {
                 Ok(r) => r,
                 Err(e) => return problem(StatusCode::BAD_REQUEST, format!("expected {{name, client?, seed?, document?}}: {e}")),
             };
+            if req.seed.is_some_and(|s| s > MAX_JSON_INTEGER) {
+                return problem(StatusCode::BAD_REQUEST, format!("seed must be at most {MAX_JSON_INTEGER}, the largest integer every JSON client reads exactly"));
+            }
             let doc = match req.document.as_deref().map(|d| parse_doc(d.as_bytes())).transpose() {
                 Ok(d) => d.unwrap_or(rules::Document { version: 1, ..Default::default() }),
                 Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e),
@@ -348,7 +370,7 @@ async fn route(req: Request, c: &Control) -> Response {
                         let mut g = sessions!();
                         filter.pick(session!(g, name).flows.iter())
                     };
-                    reply(StatusCode::OK, json!({"flows": page}))
+                    reply(StatusCode::OK, json!(FlowsReply { flows: page }))
                 }
                 Err(e) => problem(StatusCode::BAD_REQUEST, e),
             }

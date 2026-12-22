@@ -8,7 +8,7 @@ use serde::Serialize;
 
 const KEEP: usize = 10_000;
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, PartialEq)]
 pub struct Flow {
     pub id: u64,
     /// Milliseconds since the proxy started.

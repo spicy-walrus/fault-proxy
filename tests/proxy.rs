@@ -738,6 +738,17 @@ async fn sessions_keep_rules_and_flows_apart_and_the_header_never_leaks() {
 }
 
 #[tokio::test]
+async fn a_seed_past_the_exact_json_integers_is_refused() {
+    let h = harness("version: 1\n", false).await;
+    let create = |name: &str, seed: u64| serde_json::json!({"name": name, "seed": seed}).to_string();
+    let (status, _) = h.control.call("POST", "/v1/sessions", Some(&create("largest", (1 << 53) - 1))).await.unwrap();
+    assert_eq!(status, 201);
+    let (status, body) = h.control.call("POST", "/v1/sessions", Some(&create("too-large", 1 << 53))).await.unwrap();
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains("9007199254740991"), "{body}");
+}
+
+#[tokio::test]
 async fn a_session_port_separates_clients_on_the_same_address_and_closes_when_it_ends() {
     // Two "emulators" on 127.0.0.1: one uses the main port (default), one its session's own port.
     let h = harness("version: 1\n", false).await;

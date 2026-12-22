@@ -208,6 +208,7 @@ enum SessionAction {
         /// Rules document to start with.
         #[arg(long)]
         rules: Option<PathBuf>,
+        /// Seed for this session's probability limits, at most 2^53 - 1. Default: the daemon's.
         #[arg(long)]
         seed: Option<u64>,
         /// End it after this many idle seconds (no traffic, no API calls). Default 1800; 0 = never.

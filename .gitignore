@@ -28,3 +28,4 @@ recordings/
 # OS
 .DS_Store
 mutants.out*
+node_modules/

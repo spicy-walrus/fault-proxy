@@ -1,6 +1,6 @@
 # 02 · Control API
 
-A JSON HTTP API on `127.0.0.1:<control-port>` (default `8790`), versioned under `/v1`. Every request needs
+A JSON HTTP API on `127.0.0.1:<control-port>` (default `8790`), versioned under `/v1`. Every request but the PAC below needs
 `Authorization: Bearer <secret>`; the secret is generated at first start into
 `~/.config/fault-proxy/control-secret` (mode `0600`). Clients read it from that file or from
 `FAULT_PROXY_SECRET`. Errors use `application/problem+json` (RFC 9457).
@@ -12,7 +12,7 @@ The CLI and the MCP server are clients of this API. They cover most of it, with 
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/health` | `version`, `proxy` (its address), `ca_sha256`, `sessions` (names), `orphaned_flows` (requests and stream completions whose session had ended; recorded nowhere), `features` (what this daemon can do, for clients that must check first: `har_share`, before ending a session with a share-safe HAR; `flow_stream`, the [flow stream](#following-flows)), `started_by` (the `serve --started-by` label, `cli` without one), `open_connections` (proxy connections open now), `active_sessions` (names of the sessions used lately) |
+| GET | `/v1/health` | `version`, `proxy` (its address), `ca_sha256`, `sessions` (names), `orphaned_flows` (requests and stream completions whose session had ended; recorded nowhere), `features` (what this daemon can do, for clients that must check first: `har_share`, before ending a session with a share-safe HAR; `flow_stream`, the [flow stream](#following-flows); `devices`, the [devices](#devices)), `started_by` (the `serve --started-by` label, `cli` without one), `open_connections` (proxy connections open now), `active_sessions` (names of the sessions used lately) |
 
 `active_sessions` lists the sessions used within their ttl (30 minutes for `default`; with ttl 0, until ended). Use is
 creating the session, any API call on it that isn't a GET, or a recorded request, timed from when the request began.
@@ -24,6 +24,46 @@ served. Reading changes neither, so polling `/v1/health` never makes the daemon 
 and ask its user if `open_connections` isn't 0, `active_sessions` isn't empty, or `sessions` has any name but `default`.
 Even with none of those, someone may be only watching, or a device may be set to use the proxy and quiet for now: these
 fields give reasons to ask, never proof that it is safe. A daemon too old to send them is unknown, not idle.
+
+## The Simulator's route
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/v1/simulator` | Attach the iOS Simulator to a session: `{session, replace?}` → `{service, session, proxy, hosts, warnings}` (`warnings`: apps in running Simulators whose web pages may skip the PAC over HTTP/3). Sets a PAC on this Mac's primary network service. 409 with the reason if it can't: another session is attached, the session has no port or no targets, or a proxy is already on and `replace` isn't true, or proxy auto-discovery is on |
+| DELETE | `/v1/simulator` | Put the settings back → `{service, notes}` (a note says what was left as it is). 404 if not attached; 409 if it failed: the change stays journaled, so try again |
+| GET | `/fault-proxy.pac` | The PAC. The one route that needs no secret, since macOS can't send it: it shows the attached session's target hosts and port to any program on this Mac, but not to a web page: it answers only a `Host` that is the control address itself. All `DIRECT` when nothing is attached |
+
+Ending the attached session, or its expiry, detaches it. When its targets change (rules name them, if the session lists
+none), the PAC gets a new `?v=`, because macOS caches the script by address. If macOS refuses it, the daemon tries again on the next
+call and every 30 seconds.
+
+## Devices
+
+`GET /v1/devices` → `{devices: [...]}`: every way in the daemon can tell apart, and what its traffic has proved. A device
+here is a way in, not a piece of hardware.
+
+| `id` | Listed | Its traffic is recognised by |
+|---|---|---|
+| `wireguard:NAME` | Until the peer is removed | Its key |
+| `android:SERIAL` | From `device attach` to `detach`, even if unplugged | Its proxy port, which anything on this machine could use |
+| `simulator` | While attached | Its proxy port, which every Simulator and Mac app shares |
+| `address:IP:PORT` | Until 30 minutes after its last connection closed, or its port closed | Its address, which may be another device's tomorrow |
+| `port:PORT` | The same | Its proxy port: a browser, a test or a tunnel on this machine |
+
+| Field | Meaning |
+|---|---|
+| `kind`, `port` | `wireguard`, `android`, `simulator`, `address` or `port`; the proxy port it uses (absent over WireGuard) |
+| `session` | Where its next connection goes. Absent: nothing receives it, because its port is closed or the daemon doesn't serve the peer (added since it started, or no `--wireguard`) |
+| `shared` | Another device uses the same port. What was seen there could be either's, so neither shows it: give each a session with a port of its own |
+| `ca_placed` | `device attach --ca` put the CA in the emulator's user store |
+| `open_connections`, `connected_ms_ago` | Connections open now, and when the newest was opened. This shows the route works, not that the app under test uses it |
+| `handshake_ms_ago` | The last WireGuard handshake |
+| `decrypted` | The newest request read inside TLS, `{host, ms_ago}`: the app that sent it accepted the certificate |
+| `handshake_failed` | The newest TLS handshake the client began and didn't finish, `{host, ms_ago, alert?}`. With an `alert` such as `UnknownCA`, the app refused the certificate: it doesn't trust the CA, or pins its own. Without one the reason is unknown: some apps refuse that way, and any app that cancels a request looks the same |
+
+Nothing here says "this device trusts the CA": on Android each app decides that. What was seen is held in memory for the
+newest 256 ways in and forgotten when the daemon stops. A field with nothing to show is absent. A journal or peer file that can't be
+read is a 500 with the reason, never an empty list. The list holds serials, peer names and addresses; flows, HAR files, saved runs and the daemon's log don't.
 
 ## Sessions
 
@@ -236,7 +276,7 @@ expect(ended.expectations.every((e) => e.passed)).toBe(true);
 
 ## Planned (not built yet)
 
-Device routing, fixtures and restore exist in the CLI (`device`, `fixture`, `restore`), not as routes yet.
+Attaching devices, fixtures and restore exist in the CLI (`device`, `fixture`, `restore`), not as routes yet.
 
 - `GET /v1/state`: Targets, sessions, armed rules, counters
 - More events on the [flow stream](#following-flows): `rule-exhausted`, `expectation`, `device`
@@ -244,7 +284,6 @@ Device routing, fixtures and restore exist in the CLI (`device`, `fixture`, `res
 - `DELETE /v1/sessions/{id}/record`: Stop; returns the files written
 - `POST /v1/fixtures/from-flow`: Turn a captured flow into a `respond` rule + fixture file, with redaction applied
 - `POST /v1/fixtures/shape`: Structure-only copy of a captured body (keys and types, no values)
-- `GET /v1/devices`: Known devices (adb, simctl, WireGuard peers) and their proxy/CA/tunnel state
 - `POST /v1/devices/{id}/attach`: Route a device: `{route: adb-proxy \
 - `POST /v1/devices/{id}/detach`: Undo what attach did, then read back and report
 - `GET /v1/wireguard/peers/{name}/config`: Client config and QR (PNG) for one peer

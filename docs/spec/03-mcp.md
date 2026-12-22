@@ -41,7 +41,7 @@ Client config example (Claude Code / Codex):
 | Tool | Hints | Purpose |
 |---|---|---|
 | `status` | read-only | The daemon's health (version, proxy address, CA fingerprint, sessions) and this session's summary |
-| `doctor` | read-only | Every check from `fault-proxy doctor`, each with `ok`, `detail` and a `fix` hint |
+| `doctor` | read-only | Every check from `fault-proxy doctor`, each with its `status`, the `problem`, the evidence (`detail`) and a `fix` hint |
 
 ### Sessions
 

@@ -405,7 +405,7 @@ impl FaultProxyMcp {
     async fn doctor(&self) -> Result<CallToolResult, McpError> {
         let binary = std::env::current_exe().unwrap_or_default();
         let checks = crate::doctor::run(&crate::client::config_dir(), Some(&self.client), &binary).await;
-        Ok(CallToolResult::structured(crate::doctor::as_json(&checks)))
+        Ok(CallToolResult::structured(crate::doctor::as_json(checks)))
     }
 
     #[tool(description = "One flow by id, with a cURL command for its method and path (the query, headers and body are never kept, so add what the API needs).", annotations(read_only_hint = true, open_world_hint = false))]

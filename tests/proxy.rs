@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use fault_proxy::ca::{self, Ca};
 use fault_proxy::client::Client;
 use fault_proxy::control::{self, Control};
+use fault_proxy::devices::{Device, DeviceKind};
 use fault_proxy::proxy::{PrefixedIo, ProxyConfig, Shared};
 use fault_proxy::rules;
 use fault_proxy::sessions::Sessions;
@@ -147,6 +148,7 @@ async fn upstream(scope: &rama::graceful::Scope, connections: Arc<AtomicUsize>, 
                         if req.uri().request_target() == "/close" {
                             resp.headers_mut().insert("connection", "close".parse().unwrap());
                         }
+                        resp.headers_mut().insert("alt-svc", rama::http::HeaderValue::from_static("h3=\":443\"; ma=86400"));
                         resp.headers_mut().insert("etag", rama::http::HeaderValue::from_static("\"v1\""));
                         Ok::<_, Infallible>(resp)
                     }
@@ -211,7 +213,7 @@ async fn harness_full(yaml: &str, allow_private_tunnels: bool, upstream_proxy: O
     let control_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let control_addr = control_listener.local_addr().unwrap();
     let secret = "test-secret".to_string();
-    tokio::spawn(control::serve(control_listener, Arc::new(Control { shared: shared.clone(), secret: secret.clone(), proxy_addr: proxy })));
+    tokio::spawn(control::serve(control_listener, Arc::new(Control { shared: shared.clone(), secret: secret.clone(), proxy_addr: proxy, control_addr })));
     Harness { proxy, control: Client::new(control_addr, secret), control_addr, upstream_port, upstream_hits, connections, proxy_ca, upstream_ca, shared, home, _scope: scope }
 }
 
@@ -2476,4 +2478,161 @@ async fn retarget_after_dial_before_the_first_byte_still_decrypts() {
     assert!(tokio::time::timeout(Duration::from_secs(2), upstream.read_u8()).await.unwrap().is_err());
     let _tls = tls_on(client, &h.proxy_ca).await.unwrap();
     assert_eq!(default_summary(&h).total, 0, "nothing tunnelled");
+}
+
+#[tokio::test]
+async fn an_app_is_never_told_to_go_past_the_proxy_over_http3() {
+    // [47] Every way a real reply is passed on, over both versions. What a rule sets itself is the tester's.
+    let rules = "rules:
+  - { match: { path: /rewritten }, forward: { rewrite: { status: 202 } } }
+  - { match: { path: /body }, forward: { rewrite: { merge: { items: [] } } } }
+  - { match: { path: /throttled }, throttle: { down_kbps: 640 } }
+  - { match: { path: /latency }, throttle: { latency_ms: 1 } }
+  - { match: { path: /drip }, fail: { kind: slow_body, bytes_per_sec: 100000 } }
+  - { match: { path: /set }, forward: { rewrite: { headers: { alt-svc: clear } } } }
+  - { match: { path: /own }, respond: { status: 200, headers: { alt-svc: clear } } }
+";
+    let h = harness(&format!("{TARGET}{rules}"), false).await;
+    for version in ["--http1.1", "--http2"] {
+        for (path, own) in [("/plain", false), ("/rewritten", false), ("/body", false), ("/throttled", false), ("/latency", false), ("/drip", false), ("/set", true), ("/own", true)] {
+            let out = tokio::process::Command::new("curl")
+                .args(["-sk", "-m", "10", version, "--noproxy", "", "--suppress-connect-headers", "-D", "-", "-o", "/dev/null", "--proxy", &format!("http://{}", h.proxy), &format!("https://localhost:{}{path}", h.upstream_port)])
+                .output()
+                .await
+                .unwrap();
+            let head = String::from_utf8(out.stdout).unwrap().to_ascii_lowercase();
+            assert!(head.starts_with(if version == "--http2" { "http/2 20" } else { "http/1.1 20" }), "{version} {path}: {head}");
+            let told: Vec<_> = head.lines().filter(|l| l.starts_with("alt-svc")).collect();
+            assert_eq!(told, if own { vec!["alt-svc: clear"] } else { vec![] }, "{version} {path}");
+        }
+    }
+}
+
+async fn devices_at(h: &Harness, now: Instant) -> Vec<Device> {
+    fault_proxy::devices::list(&h.shared, h.proxy, now).await.unwrap()
+}
+
+/// The only device, once `ready` says so: a client sees its answer or its error a moment before the proxy is done.
+async fn the_device(h: &Harness, ready: impl Fn(&Device) -> bool) -> Device {
+    for _ in 0..200 {
+        let mut found = devices_at(h, Instant::now()).await;
+        assert!(found.len() <= 1, "{found:?}");
+        if let Some(d) = found.pop().filter(|d| ready(d)) {
+            return d;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never ready: {:?}", devices_at(h, Instant::now()).await);
+}
+
+#[tokio::test]
+async fn a_refused_certificate_shows_the_clients_alert_and_a_decrypted_request_its_host() {
+    let h = harness(TARGET, true).await;
+    assert_eq!(devices_at(&h, Instant::now()).await, []);
+    assert!(https(&h, &h.upstream_ca, &get("/")).await.is_err(), "a client that trusts another CA");
+    let d = the_device(&h, |d| d.handshake_failed.is_some() && d.open_connections == 0).await;
+    assert_eq!((d.id, d.kind, d.port, d.session.as_deref()), (format!("port:{}", h.proxy.port()), DeviceKind::Port, Some(h.proxy.port()), Some("default")));
+    let failed = d.handshake_failed.unwrap();
+    assert_eq!((failed.host.as_str(), failed.alert.as_deref()), ("localhost", Some("UnknownCA")));
+    assert_eq!(d.decrypted, None, "nothing was read");
+    assert!(d.connected_ms_ago.is_some() && !d.shared && !d.ca_placed);
+
+    https(&h, &h.proxy_ca, &get("/")).await.unwrap();
+    let d = the_device(&h, |d| d.decrypted.is_some()).await;
+    let decrypted = d.decrypted.unwrap();
+    assert_eq!(decrypted.host, "localhost");
+    assert!(decrypted.ms_ago < d.handshake_failed.unwrap().ms_ago, "both facts stay, and the newer one shows");
+}
+
+#[tokio::test]
+async fn a_handshake_that_just_ends_has_no_alert_and_an_unused_connection_or_a_reset_fault_is_no_failure() {
+    let h = harness("version: 1\ntargets: [localhost]\nrules:\n  - id: r\n    match: { path: /reset }\n    fail: { kind: reset }\n", true).await;
+    let connected = async || {
+        let mut sock = TcpStream::connect(h.proxy).await.unwrap();
+        sock.write_all(b"CONNECT localhost:443 HTTP/1.1\r\n\r\n").await.unwrap();
+        sock.read_exact(&mut [0u8; 39]).await.unwrap();
+        sock
+    };
+    let sock = connected().await;
+    assert_eq!(the_device(&h, |_| true).await.open_connections, 1);
+    drop(sock); // opened ahead of need, never used
+    let d = the_device(&h, |d| d.open_connections == 0).await;
+    assert_eq!((d.handshake_failed, d.decrypted), (None, None));
+
+    assert!(https(&h, &h.proxy_ca, &get("/reset")).await.is_err());
+    let d = the_device(&h, |d| d.open_connections == 0).await;
+    assert_eq!(d.handshake_failed, None, "our own fault, after the handshake");
+    assert!(d.decrypted.is_some(), "and the request was read");
+
+    // The certificate accepted, then no request, or none that can be read: not a failed handshake either.
+    for sent in [&b""[..], b"\0nonsense\r\n\r\n", b"GET / HT"] {
+        let mut tls = tls_via(h.proxy, 443, &h.proxy_ca).await.unwrap();
+        tls.write_all(sent).await.unwrap();
+        tls.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(tls);
+        assert_eq!(the_device(&h, |d| d.open_connections == 0).await.handshake_failed, None, "{sent:?}");
+    }
+
+    // A hello, then gone without a word: what Node does when it refuses a certificate.
+    let mut hello = Vec::new();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider())).with_safe_default_protocol_versions().unwrap().with_root_certificates(rustls::RootCertStore::empty()).with_no_client_auth();
+    rustls::ClientConnection::new(Arc::new(config), ServerName::try_from("localhost").unwrap()).unwrap().write_tls(&mut hello).unwrap();
+    let mut sock = connected().await;
+    sock.write_all(&hello).await.unwrap();
+    sock.read_exact(&mut [0u8; 5]).await.unwrap();
+    drop(sock);
+    let failed = the_device(&h, |d| d.handshake_failed.is_some()).await.handshake_failed.unwrap();
+    assert_eq!(failed.alert, None);
+}
+
+#[tokio::test]
+async fn a_device_known_only_from_traffic_goes_half_an_hour_after_its_last_connection_or_with_its_port() {
+    let h = harness(TARGET, true).await;
+    let later = |minutes: u64| Instant::now() + Duration::from_secs(minutes * 60);
+    let open = TcpStream::connect(h.proxy).await.unwrap();
+    the_device(&h, |_| true).await;
+    assert_eq!(devices_at(&h, later(60)).await.len(), 1, "a connection is open");
+    drop(open);
+    the_device(&h, |d| d.open_connections == 0).await;
+    assert_eq!(devices_at(&h, later(29)).await.len(), 1);
+    assert_eq!(devices_at(&h, later(31)).await, []);
+
+    let new = |name: &str, port: u16| serde_json::json!({"name": name, "client": {"port": port}, "document": TARGET}).to_string();
+    let port = h.control.ok("POST", "/v1/sessions", Some(&new("a", 0))).await.unwrap()["port"].as_u64().unwrap() as u16;
+    let of_a = async || devices_at(&h, Instant::now()).await.into_iter().find(|d| d.port == Some(port));
+    https_via(&h, SocketAddr::from(([127, 0, 0, 1], port)), &h.proxy_ca, &get("/")).await.unwrap();
+    let d = of_a().await.unwrap();
+    assert!(d.session.as_deref() == Some("a") && d.decrypted.is_some(), "{d:?}");
+    h.control.ok("DELETE", "/v1/sessions/a", None).await.unwrap();
+    for _ in 0..200 {
+        if of_a().await.is_none() { break }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(of_a().await, None, "its port is closed");
+    // The listener's port is free a moment after its session ended.
+    for _ in 0..100 {
+        if h.control.ok("POST", "/v1/sessions", Some(&new("b", port))).await.is_ok() { break }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(of_a().await, None, "the same port again: a's requests are not b's");
+    TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    for _ in 0..200 {
+        if of_a().await.is_some() { break }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let d = of_a().await.unwrap();
+    assert_eq!((d.session.as_deref(), d.decrypted), (Some("b"), None));
+}
+
+#[tokio::test]
+async fn another_machine_is_listed_by_its_address_and_port_with_the_session_that_claims_it() {
+    let h = harness(TARGET, true).await;
+    h.control.ok("POST", "/v1/sessions", Some(r#"{"name": "phone", "client": {"source": "192.0.2.7"}}"#)).await.unwrap();
+    let from = |ip: &str| fault_proxy::sessions::Client { source: ip.parse().unwrap(), wireguard_peer: None, port: Some(h.proxy.port()) };
+    let _open = [h.shared.devices.visit(&from("192.0.2.7")), h.shared.devices.visit(&from("192.0.2.8"))];
+    let port = h.proxy.port();
+    let seen: Vec<_> = devices_at(&h, Instant::now()).await.into_iter().map(|d| (d.id, d.kind, d.port, d.session.unwrap())).collect();
+    let row = |ip: &str, session: &str| (format!("address:{ip}:{port}"), DeviceKind::Address, Some(port), session.to_string());
+    assert_eq!(seen, [row("192.0.2.7", "phone"), row("192.0.2.8", "default")]);
 }

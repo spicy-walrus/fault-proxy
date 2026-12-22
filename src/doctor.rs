@@ -474,6 +474,11 @@ mod tests {
         assert!(stale.fix.unwrap().contains("Wi-Fi"), "a Wi-Fi proxy can't be cleared with the global setting");
         // Right host, but no session listens there any more.
         assert_eq!(android_proxy("s", "10.0.2.2:8902", true, lan, &ports).status, Status::Fail);
+        // A shell character in either one, and there is no command to paste.
+        for (serial, proxy) in [("s", "10.0.2.2$(x):1"), ("s;x", "10.0.2.2:1")] {
+            let c = android_proxy(serial, proxy, true, lan, &ports);
+            assert!(c.undo.is_none() && c.fix.as_ref().unwrap().contains("no command is shown"), "{c:?}");
+        }
     }
 
     #[test]

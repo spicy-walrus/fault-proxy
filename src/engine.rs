@@ -231,6 +231,11 @@ pub struct ExpectationResult {
     pub passed: bool,
 }
 
+/// Whether these results are a pass. `None` without any: nothing was checked, which is no pass.
+pub fn passed(results: &[ExpectationResult]) -> Option<bool> {
+    (!results.is_empty()).then(|| results.iter().all(|r| r.passed))
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, schemars::JsonSchema)]
 pub struct RuleStatus {
     pub id: String,
@@ -271,6 +276,8 @@ pub struct Engine {
     pub last_armed: Instant,
     /// How many times the session was reset: a wait that started before a reset belongs to the run before it.
     pub resets: u64,
+    /// Requests of this session's targets since it began or was last reset: what a verdict rests on.
+    pub requests: u64,
 }
 
 /// Requests kept for `wait`.
@@ -340,6 +347,7 @@ impl Engine {
             recorded: 0,
             seen_bytes: 0,
             resets: 0,
+            requests: 0,
             rng: SplitMix64(seed),
             write_block: true,
             next_id: 1,
@@ -533,6 +541,7 @@ impl Engine {
 
     /// Decide what happens to `req`, and record it for expectations and `wait`.
     pub fn decide(&mut self, req: &Request<'_>, now: Instant) -> Decision {
+        self.requests += 1;
         for x in &mut self.expectations {
             // A request that started before the expectation was armed (or last reset) is not its to count, even if
             // its upload finished after: the same lower bound `wait` uses.
@@ -731,6 +740,7 @@ impl Engine {
     /// Forget recorded requests and counters; keep the rules (control API `reset`).
     pub fn reset(&mut self, now: Instant) {
         self.resets += 1;
+        self.requests = 0;
         self.seen.clear();
         self.seen_bytes = 0;
         self.last_armed = now;

@@ -177,6 +177,9 @@ expect:
     count: { max: 5 }
 ```
 
+Without expectations nothing was checked: `passed` is `null`, and `fault-proxy verify` fails. A `count: 0` also holds when the app never
+reached the proxy, so results carry `requests`, how many the session saw, and the CLI warns when that is 0.
+
 Expectation results report counts and pass/fail only. Values never appear in results or logs.
 
 ## Identity and evidence

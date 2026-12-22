@@ -686,6 +686,7 @@ async fn main() -> Result<()> {
                         failed |= summary["run"]["state"] != "saved";
                     }
                     print(&summary);
+                    client::nothing_seen(&summary).iter().for_each(|w| eprintln!("{w}"));
                     if let (Some(path), Some(staged)) = (har, staged) {
                         match doc.ok_or("the daemon returned no HAR (is it older than this CLI?)").and_then(|d| client::har_problem(&d, share).map_or(Ok(d), Err)) {
                             Ok(doc) => match staged.publish(&(serde_json::to_string_pretty(&doc)? + "\n")) {
@@ -863,6 +864,11 @@ async fn main() -> Result<()> {
                 Command::Verify => {
                     let v = c.ok("POST", &format!("{session}/verify"), None).await?;
                     print(&v);
+                    client::nothing_seen(&v).iter().for_each(|w| eprintln!("{w}"));
+                    // Asked of the list: an older daemon calls none a pass.
+                    if v["expectations"].as_array().is_none_or(Vec::is_empty) {
+                        anyhow::bail!("session {} has no expectations, so nothing was checked: add one, or name the session with --session", cli.session);
+                    }
                     if v.get("passed") != Some(&Value::Bool(true)) {
                         std::process::exit(1);
                     }

@@ -76,7 +76,7 @@ read is a 500 with the reason, never an empty list. The list holds serials, peer
 | GET | `/v1/sessions` | List: `name`, `client`, `rules` (all of them, used-up ones too), `armed` (those that can still handle a request), `flows`, [`faults_served`](#counts-and-clocks), [`started_ms`](#counts-and-clocks), `ttl_secs`, `run_id` when recording. Reading it keeps no session alive |
 | POST | `/v1/sessions` | Create `{name, client?: {wireguard_peer?, source?, port?}, seed?, document?, save_run?, label?}`; `port` opens a proxy listener for the session (0 = any free port, returned), closed when it ends; `seed` is at most 2^53 - 1, so every JSON client sends it exactly; 409 if the name, client or port is taken |
 | GET | `/v1/sessions/{id}` | Rule counts, expectation status, `started_ms`, `run_id` when recording, `write_block`, `no_cache`, `capture_bodies` |
-| DELETE | `/v1/sessions/{id}` | End: returns the session summary, disarms its rules. `?har=1` adds `har`, built in the same step from the same flow log: the summary counts every flow since the session was created or last reset, the HAR holds the request flows still kept (the newest 10,000; connection-only ones have no request line). `&share=1` makes it share-safe as for `/har`. A paced flow still streaming at the end shows as `throttled-pending` |
+| DELETE | `/v1/sessions/{id}` | End: returns the session summary, with `passed` and `requests` as in [`verify`](#waiting-and-asserting), and disarms its rules. `?har=1` adds `har`, built in the same step from the same flow log: the summary counts every flow since the session was created or last reset, the HAR holds the request flows still kept (the newest 10,000; connection-only ones have no request line). `&share=1` makes it share-safe as for `/har`. A paced flow still streaming at the end shows as `throttled-pending` |
 | POST | `/v1/sessions/{id}/reset` | Clear counters and flows, keep rules |
 
 A default session (`default`) always exists for clients that never create one, and can't be ended. Routing: own proxy
@@ -331,7 +331,7 @@ each flow as it is recorded and again when a paced body finishes or a tunnel clo
 | POST | `/v1/sessions/{id}/flows/wait` | Block until `count` (default 1, at least 1) flows with a final outcome ([`abandoned`](01-rules.md#identity-and-evidence) included: add `status` or `outcome` to tell it from an answered one) match the flow filters (`rule`, `status`, `outcome`, `path`, `method`, `host`; query string) → `{matched, flows: [ids]}`, or 408; `timeout_ms` (default 5000, max 120000). Only flows of this run: requests that started at or after the last arm or reset (exact times) and, with `since`, after that flow id too (a log position); with `after`, only requests started after that mark (see `mark`). 409 if the session ends, is replaced or is reset meanwhile. "The fault was served", where `wait` is "a request arrived" |
 | POST | `/v1/sessions/{id}/wait` | Block until `count` requests match: `{match, count?: 1, timeout_ms?: 5000}` (max 120000) → `{matched}`, or 408. Counts requests since the session's last arm or reset; `?since=<ms>` reaches that far back instead. A `count` of 0 is refused, as no wait can show that nothing came: use an expectation with `count: 0` |
 | POST | `/v1/sessions/{id}/expect` | Add expectations |
-| POST | `/v1/sessions/{id}/verify` | Check expectations now → pass/fail with counts |
+| POST | `/v1/sessions/{id}/verify` | Check expectations now → `{passed, expectations: [{name, count, passed}], requests}`. `passed` is null without expectations. `requests`: how many the session's targets got since it began or was reset; with 0, a `count: 0` holds though the app may never have used the proxy |
 
 `wait` is how a test synchronises with the app ("wait until the app has called /bills, then check the UI"). A call the app
 made before the test armed its fault doesn't count, so arm first, then drive the app, then wait. `wait` reads the
@@ -372,7 +372,7 @@ const mark = await s.mark();
 // ...tap "Try again"
 await s.waitForFlow({ after: mark, host: "api.example.com", method: "GET", path: "/v2/bills", outcome: "forwarded", status: 200 }); // a retry got through
 const ended = await s.end();
-expect(ended.expectations.every((e) => e.passed)).toBe(true);
+expect(ended.passed).toBe(true); // null, so no pass, if nothing was expected
 ```
 
 ## Planned (not built yet)

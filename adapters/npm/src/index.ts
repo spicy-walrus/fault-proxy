@@ -4,8 +4,8 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import type { ChangeReply, CreateSession, HealthReply, Flow, FlowExplained, FlowsReply, Match, Rule, SessionCreated, SessionEnded } from "./contract.ts";
-export type { ArmedRule, ChangeReply, CreateSession, HealthReply, FlowEvent, Flow, FlowExplained, FlowsReply, MarkReply, Match, Problem, Rule, RulesReply, SessionCreated, SessionEnded, SessionInfo, SessionReply, SessionsReply, RunReceipt, SavedRun, RunsReply, DeletedRun, SimulatorDetached, SimulatorReply, Device, DevicesReply, DoctorCheck, DoctorReply } from "./contract.ts";
+import type { ChangeReply, CreateSession, HealthReply, Flow, FlowExplained, FlowsReply, Match, Rule, SessionCreated, SessionEnded, VerifyReply } from "./contract.ts";
+export type { ArmedRule, ChangeReply, CreateSession, HealthReply, FlowEvent, Flow, FlowExplained, FlowsReply, MarkReply, Match, Problem, Rule, RulesReply, SessionCreated, SessionEnded, SessionInfo, SessionReply, SessionsReply, VerifyReply, RunReceipt, SavedRun, RunsReply, DeletedRun, SimulatorDetached, SimulatorReply, Device, DevicesReply, DoctorCheck, DoctorReply } from "./contract.ts";
 
 type InEveryVersion = "version" | "proxy" | "ca_sha256" | "sessions";
 export type Health = Pick<HealthReply, InEveryVersion> & Partial<HealthReply>;
@@ -253,8 +253,13 @@ export class Session {
     await this.#fp.call("POST", this.#path("/expect"), expectations, "expect");
   }
 
-  verify(): Promise<{ passed: boolean; expectations: unknown[] }> {
-    return this.#fp.call("POST", this.#path("/verify"), undefined, "verify");
+  /**
+   * Check the expectations now. `passed` is null when there are none: nothing was checked. `requests` is how many requests the
+   * session has seen (missing from an older daemon): with 0, a `count: 0` passes though the app may never have used the proxy.
+   */
+  async verify(): Promise<Omit<VerifyReply, "requests"> & Partial<Pick<VerifyReply, "requests">>> {
+    const r = await this.#fp.call<VerifyReply>("POST", this.#path("/verify"), undefined, "verify");
+    return r.expectations.length ? r : { ...r, passed: null }; // an older daemon calls none a pass
   }
 
   summary(): Promise<{ flows: { by_outcome: Record<string, number>; by_rule: Record<string, number>; total: number }; rules: unknown[] }> {

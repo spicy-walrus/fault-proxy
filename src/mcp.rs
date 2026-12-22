@@ -552,7 +552,7 @@ impl FaultProxyMcp {
         self.api("POST", &format!("{}/expect", self.s()), Some(p.expectations.to_string())).await
     }
 
-    #[tool(description = "Check every expectation now.", annotations(read_only_hint = true, open_world_hint = false))]
+    #[tool(description = "Check every expectation now. `passed` is null when there are none: nothing was checked. `requests` 0 means the app never reached this session, so an expectation of none proves nothing.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn verify(&self) -> Result<CallToolResult, McpError> {
         self.api("POST", &format!("{}/verify", self.s()), None).await
     }

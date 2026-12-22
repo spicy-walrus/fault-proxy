@@ -96,7 +96,7 @@ segment, a trailing `**`), and optionally `method`, `host` and `times`; probabil
 | `wait_for_flow` | read-only | Block until flows with a final outcome match `{rule?, host?, status?, outcome?, path?, method?, since?, after?, count?, timeout_ms?}` (`after`: only requests started after a `flow_mark`): the fault was served by that rule, or the retry forwarded. Counts from the last arm or reset. Prefer it to `wait_for` before describing the UI |
 | `wait_for` | read-only | Block until `count` requests arrive that match, or time out (max 120 s). Only arrival: use `wait_for_flow` to know what they got |
 | `expect_add` | — | Add expectations ([01 Rules](01-rules.md#expectations)) |
-| `verify` | read-only | Check expectations now; counts and pass/fail only |
+| `verify` | read-only | Check expectations now; counts and pass/fail only. `passed` is null without any |
 
 ### Recording and fixtures
 

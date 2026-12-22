@@ -112,8 +112,21 @@ pub struct SessionCreated {
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct VerifyReply {
+    /// Null without expectations: nothing was checked.
+    passed: Option<bool>,
+    expectations: Vec<crate::engine::ExpectationResult>,
+    /// Requests to this session's targets since it began or was last reset. With 0, a `count: 0` passes though the app
+    /// may never have reached the proxy.
+    requests: u64,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct SessionEnded {
     ended: String,
+    /// As in a `VerifyReply`, and so is `requests`.
+    passed: Option<bool>,
+    requests: u64,
     flows: crate::flows::Summary,
     rules: Vec<crate::engine::RuleStatus>,
     expectations: Vec<crate::engine::ExpectationResult>,
@@ -527,8 +540,10 @@ async fn route(req: Request, c: &Control) -> Response {
             };
             match ended {
             Ok(mut s) => {
+                let expectations = s.engine.verify();
                 let mut out = SessionEnded {
-                    ended: name.to_string(), flows: s.flows.summary(), rules: s.engine.rules(), expectations: s.engine.verify(),
+                    ended: name.to_string(), passed: crate::engine::passed(&expectations), requests: s.engine.requests,
+                    flows: s.flows.summary(), rules: s.engine.rules(), expectations,
                     har: None, run: None,
                 };
                 if query_param(&query, "har").as_deref() == Some("1") {
@@ -650,9 +665,9 @@ async fn route(req: Request, c: &Control) -> Response {
         }
         (&Method::POST, ["v1", "sessions", name, "verify"]) => {
             let mut g = sessions!();
-            let results = session!(g, name).engine.verify();
-            let passed = results.iter().all(|r| r.passed);
-            reply(StatusCode::OK, json!({"passed": passed, "expectations": results}))
+            let engine = &session!(g, name).engine;
+            let expectations = engine.verify();
+            reply(StatusCode::OK, json!(VerifyReply { passed: crate::engine::passed(&expectations), expectations, requests: engine.requests }))
         }
         (&Method::POST, ["v1", "sessions", name, "reset"]) => {
             let mut g = sessions!();

@@ -4398,3 +4398,29 @@ async fn a_wait_that_could_not_fail_or_was_mistyped_is_refused() {
     }
     assert_eq!(h.control.ok("POST", "/v1/sessions/default/wait?since=60000", Some(r#"{"match": {}, "count": 1}"#)).await.unwrap()["matched"], 1);
 }
+
+#[tokio::test]
+async fn a_verdict_needs_an_expectation_and_says_how_many_requests_it_rests_on() {
+    // [88]
+    let h = harness(TARGET, false).await;
+    let verify = async || h.control.ok("POST", "/v1/sessions/default/verify", None).await.unwrap();
+    assert_eq!(verify().await, serde_json::json!({"passed": null, "expectations": [], "requests": 0}));
+    let never_paid = r#"[{"name": "never paid", "match": {"path": "/pay"}, "count": 0}]"#;
+    h.control.ok("POST", "/v1/sessions/default/expect", Some(never_paid)).await.unwrap();
+    let v = verify().await;
+    assert_eq!((&v["passed"], &v["requests"]), (&true.into(), &0.into()), "it holds, but no request was seen");
+    https(&h, &h.proxy_ca, &get("/bills")).await.unwrap();
+    let v = verify().await;
+    assert_eq!((&v["passed"], &v["requests"]), (&true.into(), &1.into()));
+    https(&h, &h.proxy_ca, &get("/pay")).await.unwrap();
+    let v = verify().await;
+    assert_eq!((&v["passed"], &v["requests"]), (&false.into(), &2.into()));
+    h.control.ok("POST", "/v1/sessions/default/reset", None).await.unwrap();
+    assert_eq!(verify().await["requests"], 0, "a new run");
+
+    for (document, passed) in [("version: 1\n", serde_json::Value::Null), ("version: 1\nexpect: [{ name: e, match: {}, count: 0 }]\n", true.into()), ("version: 1\nexpect: [{ name: e, match: {}, count: 1 }]\n", false.into())] {
+        h.control.ok("POST", "/v1/sessions", Some(&serde_json::json!({"name": "s", "document": document}).to_string())).await.unwrap();
+        let ended = h.control.ok("DELETE", "/v1/sessions/s", None).await.unwrap();
+        assert_eq!((&ended["passed"], &ended["requests"]), (&passed, &0.into()), "the end says the same: {ended}");
+    }
+}

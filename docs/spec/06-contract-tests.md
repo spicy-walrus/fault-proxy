@@ -161,6 +161,7 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 
 87. A target, `match.host` or `allow_writes.host` that is no host name is refused, with the right form, in a document, a rule and an expectation.
     The daemon and the JSON Schema accept and refuse the same documents (`tests/rules-corpus/`).
+88. `verify` and `session end` give no pass without an expectation, and say how many requests they rest on.
 89. A `wait` for 0 requests, with an unknown field or with a `since` that is no number is refused.
 
 ## MCP

@@ -18,7 +18,7 @@ One binary, `fault-proxy`. Every command that talks to a running daemon uses the
 | `fault-proxy wait --path P [--method M] [--count n] [--timeout-ms 30000]` | Until requests matching arrive (from the last arm or reset) |
 | `fault-proxy mark` | A mark in the session's time, to take right before an action |
 | `fault-proxy wait-flow [--rule R] [--host H] [--status N] [--outcome O] [--path P] [--method M] [--since ID] [--after MARK] [--count n] [--timeout-ms 30000]` | Until flows with a final outcome match: the fault was served by that rule, the retry forwarded. `--after MARK`: only requests started after the mark |
-| `fault-proxy summary` / `verify` | Counts per outcome and rule, expectation results; `verify` exits 1 if one fails |
+| `fault-proxy summary` / `verify` | Counts per outcome and rule, expectation results; `verify` exits 1 if one fails or there is none, and warns when the session saw no request |
 | `fault-proxy har [--out run.har] [--share]` | The session's flows as HAR 1.2: method, URL, status, timing, outcome and rule; captured (redacted) bodies only; no header values. `--share`: id-like path segments as `{id}`, no bodies |
 | `fault-proxy capture on \| off` | Keep the session's JSON answers from now on (redacted), or stop and drop them |
 | `fault-proxy change ID [--body edited.json] [--status N] [--print]` | [Change that flow's answer](02-control-api.md#changing-an-answer) for the app's next request: edit the file `fixture from-flow` wrote. A write changed to an error stays so until `disarm change-flow-ID`. `--print` prints a rule to keep instead |

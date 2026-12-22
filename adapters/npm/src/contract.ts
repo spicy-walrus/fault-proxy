@@ -290,6 +290,7 @@ export interface ControlReplies {
   SessionsReply?: SessionsReply;
   SimulatorDetached?: SimulatorDetached;
   SimulatorReply?: SimulatorReply;
+  VerifyReply?: VerifyReply;
 }
 export interface ChangeReply {
   arm?: number;
@@ -646,6 +647,11 @@ export interface SessionEnded {
   expectations: ExpectationResult[];
   flows: Summary;
   har?: unknown;
+  /**
+   * As in a `VerifyReply`, and so is `requests`.
+   */
+  passed: boolean | null;
+  requests: number;
   rules: RuleStatus[];
   run?: RunReceipt;
 }
@@ -743,4 +749,16 @@ export interface SimulatorReply {
    * Apps whose web pages may go straight to a target, past the faults and the write block.
    */
   warnings: string[];
+}
+export interface VerifyReply {
+  expectations: ExpectationResult[];
+  /**
+   * Null without expectations: nothing was checked.
+   */
+  passed: boolean | null;
+  /**
+   * Requests to this session's targets since it began or was last reset. With 0, a `count: 0` passes though the app
+   * may never have reached the proxy.
+   */
+  requests: number;
 }

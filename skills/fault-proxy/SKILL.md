@@ -95,6 +95,8 @@ doesn't exist, `times: 0`, a rewrite that changes nothing, a pointer without its
 
 - **Writes to a target get a 403** unless a rule answers them or the session's `allow_writes` lets them through. "Once" is not enough for a write
   that is allowed: the app's second try is real. Changing a write's answer to an error holds until you undo it.
+- **A browser sends a request again by itself when a used connection breaks** (seen in Chromium). So `fail: { kind: reset }` with `times: 1` is used up without the page
+  noticing, and if `allow_writes` lets the write through, the second one is real. Leave out `times` and remove the rule afterwards.
 - **Start the session before the app.** A request already under way fails, but a write may have reached the API, and the app may send it again.
 - **`targets` and `allow_writes` are fixed when the session is made.** Arming a document later doesn't change them: read its `warnings`.
 - **A session with only a port ends after 30 idle minutes,** and its port closes. One with a peer or a source stays until you end it. Stop the app first:

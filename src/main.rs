@@ -1357,6 +1357,14 @@ mod tests {
         assert!(unknown.is_empty(), "the skill names a tool or a field that doesn't exist: {unknown:?}");
         let broken: Vec<_> = code(skill).iter().chain(&code(page)).filter_map(|l| wrong(l)).collect();
         assert!(broken.is_empty(), "{broken:#?}");
+        // `fail` reads its words itself: every line that shows it, here and elsewhere.
+        let shown = [skill, include_str!("../README.md"), include_str!("../docs/spec/04-cli.md"), &Cli::command().find_subcommand("fail").unwrap().get_about().unwrap().to_string()].map(code).concat();
+        let lines: Vec<Vec<String>> = shown.iter().filter_map(|l| l.split_once("fail ").filter(|(before, _)| before.is_empty() || before.contains("fault-proxy") && before.ends_with(' '))).map(|(_, l)| {
+            l.split_whitespace().take_while(|w| !w.starts_with("--") && !w.starts_with('#')).map(str::to_string).collect()
+        }).filter(|w: &Vec<String>| !w.iter().any(|w| w.contains('['))).collect();
+        assert!(lines.len() > 20, "{lines:?}");
+        let refused: Vec<_> = lines.iter().filter_map(|w| fault_proxy::fail::words(w).err()).collect();
+        assert!(refused.is_empty(), "{refused:#?}");
         // A command without `fault-proxy` in front wouldn't be checked.
         let bare: Vec<_> = code(skill).into_iter().filter(|l| l.split_once(' ').is_some_and(|(first, rest)| Cli::command().get_subcommands().any(|c| c.get_name() == first) && (rest.contains("--") || rest.split(' ').next().is_some_and(|w| w.chars().all(char::is_alphabetic))))).collect();
         assert!(bare.is_empty(), "write the whole command: {bare:?}");

@@ -73,6 +73,18 @@ fault-proxy session end demo --har retry.har --share
 
 The cURL command shows the method and URL without the query, headers or body. Use `fault-proxy --session demo har --share --out snapshot.har` **before ending** if you want to keep testing. Stop the server with Ctrl+C when done.
 
+## One fault in one line
+
+With a session that lists your API's host in `targets`:
+
+```sh
+fault-proxy --session app fail GET /v1/bills 503        # once, then the real answer
+fault-proxy --session app fail payment /v1/payments     # 402 until you undo it: nothing is charged
+fault-proxy --session app fail login                    # 401 for everything, the refresh too
+```
+
+Each says what will happen and prints the command that undoes it. Also `slow 3`, `no-connection` and `empty-list /v1/bills bills`: see [`fail`](docs/spec/04-cli.md#fail).
+
 ## Test your app
 
 Put your API hosts in `targets`, then add [rules](docs/spec/01-rules.md): return fixtures, reset connections,

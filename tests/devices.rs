@@ -546,8 +546,23 @@ fn a_doctor_that_cannot_ask_the_daemon_tells_nobody_to_detach_a_device_in_use() 
         }
     }
 
+    // However the proxy is written: this machine has more names than doctor knows.
+    let set = |proxy: &str| std::fs::write(b.dir.join("bin/adb-state").join(SERIAL), proxy).unwrap();
+    let was = b.proxy_of(SERIAL);
+    let port = was.rsplit(':').next().unwrap();
+    for host in ["localhost", "[::1]", "10.0.2.2", "10.0.3.2", "my-mac.local", "192.0.2.7"] {
+        set(&format!("{host}:{port}"));
+        let c = of(&doctor(&[("FAULT_PROXY_SECRET", "wrong")]), "android_proxy");
+        assert!(c["status"] == "warn" && c["problem"].as_str().unwrap().contains("can't tell"), "{host}: {c}");
+        assert!(c["run"].is_null() && c["undo"].is_null() && !c["fix"].as_str().unwrap().contains("adb"), "{host}: {c}");
+    }
+    set(&was);
+
     // A second home with a daemon of its own: the device is the first one's.
     let second = b.dir.join("second");
+    let daemon = of(&doctor(&[("FAULT_PROXY_HOME", second.to_str().unwrap())]), "daemon");
+    assert!(daemon["problem"].as_str().unwrap().contains("hasn't been started here yet"), "{daemon}");
+    assert!(daemon["fix"].as_str().unwrap().starts_with("start it: fault-proxy serve") && daemon["detail"].as_str().unwrap().contains(second.to_str().unwrap()), "{daemon}");
     let theirs = b.start(b.command(&["serve", "--port", "0", "--control-port", "0"]).env("FAULT_PROXY_HOME", &second));
     let checks = doctor(&[("FAULT_PROXY_HOME", second.to_str().unwrap()), ("FAULT_PROXY_CONTROL", &theirs.control)]);
     assert_eq!(of(&checks, "daemon")["status"], "ok");

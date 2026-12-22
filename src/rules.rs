@@ -397,16 +397,64 @@ pub fn validate(doc: &Document) -> Vec<String> {
     out
 }
 
-/// What makes a name say it holds a credential: `X-API-Key`, `X-Auth-Token`, `csrfToken`, ... It goes by name alone: a
-/// secret under another name is not recognised.
-pub const SECRET_NAMES: [&str; 16] = [
+/// What makes the name of a header or query field say it holds a credential: `X-API-Key`, `X-Auth-Token`, ... Matched
+/// anywhere in it. JSON has ordinary names too, so `secret_field` is stricter.
+const SECRET_NAMES: [&str; 16] = [
     "auth", "token", "secret", "password", "passwd", "passcode", "pwd", "otp", "key", "session", "cookie", "signature", "credential", "jwt", "csrf", "bearer",
 ];
 
-/// Whether the request history keeps only that this header was sent, never its value.
+/// Whether a header or query field looks like it holds a credential. The request history keeps only that such a header
+/// was sent, never its value.
 pub fn secret_header(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
+    let name = joined(name);
     SECRET_NAMES.iter().any(|w| name.contains(w))
+}
+
+/// `name` in lower case without its marks: `Pass-Word` is still a password.
+fn joined(name: &str) -> String {
+    name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// Whether a JSON field looks like it holds a credential, going by the words of its name: `auth_token` and `authToken`
+/// do, `author` doesn't. A `key` does only with a word that says what it opens (`api_key`, not `sort_key`).
+pub fn secret_field(name: &str) -> bool {
+    /// No ordinary name holds these, even across its words (`passWord`, `pass_word`).
+    const ANYWHERE: [&str; 11] = ["password", "passwd", "passcode", "credential", "signature", "cookie", "jwt", "csrf", "bearer", "authorization", "authentication"];
+    /// These start ordinary words (`author`, `tokenized`, `secretary`), so a word must end with one: `oauth`, `accesstoken`.
+    const ENDING: [&str; 6] = ["auth", "token", "secret", "session", "otp", "pwd"];
+    const OPENS: [&str; 14] = ["api", "access", "private", "secret", "signing", "encryption", "client", "session", "auth", "master", "shared", "hmac", "ssh", "webhook"];
+    let whole = joined(name);
+    if ANYWHERE.iter().any(|t| whole.contains(t)) {
+        return true;
+    }
+    let mut opens = false;
+    words(name).iter().any(|word| {
+        // `tokens2` and `sessionid` are still `token` and `session`.
+        let w = word.trim_end_matches(|c: char| c.is_ascii_digit());
+        let w = w.strip_suffix('s').unwrap_or(w);
+        let w = ["id", "value", "code", "hash"].iter().find_map(|tail| w.strip_suffix(tail)).unwrap_or(w);
+        let key = w.strip_suffix("key").is_some_and(|what| if what.is_empty() { opens } else { OPENS.iter().any(|o| what.ends_with(o)) });
+        opens |= OPENS.iter().any(|o| word.ends_with(o));
+        key || ENDING.iter().any(|t| w.ends_with(t))
+    })
+}
+
+/// The words of a JSON name, in lower case: split at anything but letters and digits, and at capitals (`APIKey`: `api`, `key`).
+fn words(name: &str) -> Vec<String> {
+    let c: Vec<char> = name.chars().collect();
+    let mut out = vec![String::new()];
+    for i in 0..c.len() {
+        let starts = c[i].is_uppercase() && i > 0 && (!c[i - 1].is_uppercase() || c.get(i + 1).is_some_and(|n| n.is_lowercase()));
+        if starts || !c[i].is_alphanumeric() {
+            out.push(String::new());
+        }
+        if c[i].is_alphanumeric()
+            && let Some(word) = out.last_mut()
+        {
+            word.extend(c[i].to_lowercase());
+        }
+    }
+    out
 }
 
 /// A rule id: 1-64 letters, digits, `.`, `-` and `_`, starting with a letter or digit. Ids go into URLs as they are
@@ -586,5 +634,43 @@ pub fn host_matches(pattern: &str, host: &str) -> bool {
     match pattern.strip_prefix("*.") {
         Some(base) => host.ends_with(&format!(".{base}")),
         None => pattern == host,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_json_name_is_secret_by_its_words() {
+        for name in [
+            "auth", "auth_token", "authToken", "basicAuth", "oauth", "OAuth2", "authorization", "authentication", "token", "tokens", "token2", "access-token", "accesstoken", "tokenid", "IDToken", "tokenType", "secret",
+            "client.secret", "clientsecret", "secretAnswer", "secret_answer", "SECRET", "session", "sessionId", "sessionid", "user session", "otp", "totp", "otpcode", "pwd", "userPwd", "password", "newPasswordAgain", "passwordhash", "Pass-Word", "pass_word", "passWord", "pass_code", "csrf_middleware",
+            "passwd", "passcode", "credentials", "signature", "setCookie", "jwt", "csrfToken", "bearer",
+            "apiKey", "api_key", "APIKey", "API_KEY", "apikey", "apikeys", "x-api-key", "xapikey", "api_test_key", "accessKeyId", "accesskeyid", "privateKey", "secret_key", "secretkey", "signingKey", "encryption-key",
+            "clientKey", "session_key", "authkey", "masterKey", "sharedKey", "hmacKey", "sshKey", "webhook_key", "keySecret",
+        ] {
+            assert!(secret_field(name), "{name}");
+        }
+        for name in [
+            "", "author", "authority", "authorId", "authorized", "keyboard", "monkey", "keyword", "keywords", "hotpink", "hot_pink", "primary_key", "tokenized_name", "tokenizer", "secretary", "secretariat", "key", "keys", "key_id", "sort_key", "primaryKey", "publicKey", "client_monkey",
+            "api", "access", "accessible", "client", "private", "id", "hash", "status_code", "desktop", "option", "name", "value", "2",
+        ] {
+            assert!(!secret_field(name), "{name}");
+        }
+        for name in ["author", "monkey", "sort_key", "hotpink", "Pass-Word", "pass_word"] {
+            assert!(secret_header(name), "a header or query field matches anywhere: {name}");
+        }
+        for name in ["accept", "content-type", "user-agent", "x-request-id", "host", "page"] {
+            assert!(!secret_header(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_name_splits_at_marks_and_capitals() {
+        let split = |name: &str| words(name).into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+        for (name, want) in [("authToken", "auth token"), ("APIKey", "api key"), ("API_KEY", "api key"), ("x-api.key id", "x api key id"), ("OAuth2Token", "o auth2 token"), ("sessionID", "session id"), ("_Key_", "key")] {
+            assert_eq!(split(name), want, "{name}");
+        }
     }
 }

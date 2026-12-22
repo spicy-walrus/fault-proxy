@@ -101,8 +101,8 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 4. **Device changes are journaled.** Anything changed on a device (proxy setting, `adb reverse`, installed CA)
    is written to a journal before it happens. `fault-proxy restore` replays the journal after a crash.
 5. **Redaction.** Flow logs keep method, host, path (as sent), status and outcome: never the query, header values
-   or request bodies. Response bodies are only stored when capture is turned on for that session, with keys on
-   the redaction list masked (at capture and again when read or exported). Expectations are counted as each
+   or request bodies. Response bodies are only stored when capture is turned on for that session, with
+   credentials, personal data and the session's own keys [masked by name](02-control-api.md#what-is-masked) (at capture and again when read or exported). Expectations are counted as each
    request is decided, so nothing they saw can be lost. For `wait`, a targeted session keeps its newest decrypted
    requests in memory (at most 10,000 and about 8 MB of raw request bytes, oldest dropped first; a body over 1 MB
    is kept without its body), and nothing is written out. Credential headers keep only that they were sent, never

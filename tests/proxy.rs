@@ -138,7 +138,7 @@ async fn upstream(scope: &rama::graceful::Scope, connections: Arc<AtomicUsize>, 
                         let leaked = req.headers().contains_key("x-fault-session");
                         let conditional = req.headers().contains_key("if-none-match");
                         let if_none_match = req.headers().get("if-none-match").and_then(|v| v.to_str().ok()).map(str::to_string);
-                        let body = serde_json::json!({"path": req.uri().request_target(), "method": req.method().as_str(), "items": [1, 2, 3], "leaked": leaked, "conditional": conditional, "if_none_match": if_none_match, "customerEmail": "someone@example.com"});
+                        let body = serde_json::json!({"path": req.uri().request_target(), "method": req.method().as_str(), "items": [1, 2, 3], "leaked": leaked, "conditional": conditional, "if_none_match": if_none_match, "customerEmail": "someone@example.com", "apiKey": "KEY-IN-REPLY", "author": "Kim"});
                         let mut resp = Response::new(Body::from(body.to_string()));
                         resp.headers_mut().insert("x-version", format!("{:?}", req.version()).parse().unwrap());
                         if let Some(value) = req.headers().get("upgrade") {
@@ -1139,6 +1139,7 @@ async fn captured_bodies_are_redacted_copies_and_only_when_asked() {
     assert_eq!(cap["body"]["items"], "[redacted]", "the stored copy is redacted: {cap}");
     assert_eq!(cap["body"]["method"], "[redacted]", "the rules document's redact list applies: {cap}");
     assert_eq!(cap["body"]["path"], "/v2/bills", "other keys stay");
+    assert_eq!((&cap["body"]["apiKey"], &cap["body"]["author"]), (&"[redacted]".into(), &"Kim".into()), "a credential by name, not a word that starts like one: {cap}");
     assert_eq!(cap["body"]["customerEmail"], "[redacted]", "an API redact list adds to the defaults, never replaces them: {cap}");
     // A scenario armed later adds its own keys to what the session captures from then on.
     h.control.ok("POST", "/v1/sessions/cap/scenarios", Some("version: 1\nredact: [conditional]\n")).await.unwrap();
@@ -1147,7 +1148,7 @@ async fn captured_bodies_are_redacted_copies_and_only_when_asked() {
     let later = flows["flows"][0]["id"].as_u64().unwrap();
     let cap = h.control.ok("GET", &format!("/v1/sessions/cap/flows/{later}/body"), None).await.unwrap();
     assert_eq!(cap["body"]["conditional"], "[redacted]", "{cap}");
-    assert_eq!(cap["redacted"], serde_json::json!(["conditional", "customerEmail", "items", "method"]));
+    assert_eq!(cap["redacted"], serde_json::json!(["apiKey", "conditional", "customerEmail", "items", "method"]));
     // The older capture, read again now, gets today's keys too: in the body endpoint, the HAR and the end's HAR.
     let older = h.control.ok("GET", &format!("/v1/sessions/cap/flows/{id}/body"), None).await.unwrap();
     assert_eq!(older["body"]["conditional"], "[redacted]", "{older}");
@@ -1157,6 +1158,7 @@ async fn captured_bodies_are_redacted_copies_and_only_when_asked() {
     };
     let har = h.control.ok("GET", "/v1/sessions/cap/har", None).await.unwrap();
     assert!(in_har(&har).contains(r#""conditional":"[redacted]""#), "{har}");
+    assert!(!har.to_string().contains("KEY-IN-REPLY") && in_har(&har).contains(r#""author":"Kim""#), "{har}");
     let ended = h.control.ok("DELETE", "/v1/sessions/cap?har=1", None).await.unwrap();
     assert!(in_har(&ended["har"]).contains(r#""conditional":"[redacted]""#), "{ended}");
 

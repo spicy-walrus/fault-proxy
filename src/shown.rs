@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::capture::redact_value;
 use crate::engine::RuleStatus;
-use crate::rules::{Action, HeaderMatch, QueryMatch, Rule, SECRET_NAMES};
+use crate::rules::{Action, HeaderMatch, QueryMatch, Rule, secret_field, secret_header};
 
 /// The bytes of rules one reply holds, as JSON and all its rules together: it stays small enough to poll.
 const REPLY_MAX: usize = 64 * 1024;
@@ -33,14 +33,15 @@ struct Shown<'a> {
 }
 
 impl Shown<'_> {
-    fn private(&self, name: &str) -> bool {
+    /// Whether `name` holds one of the session's redaction keys.
+    fn chosen(&self, name: &str) -> bool {
         let name = name.to_ascii_lowercase();
         self.keys.iter().any(|k| name.contains(&k.to_ascii_lowercase()))
     }
 
     /// `at` ends in the header's or query field's own name.
     fn named<T>(&mut self, at: &str, name: &str, value: &mut T, redacted: T) {
-        if self.private(name) {
+        if secret_header(name) || self.chosen(name) {
             *value = redacted;
             self.withheld.push(format!("{at}/{}", name.replace('~', "~0").replace('/', "~1")));
         }
@@ -72,7 +73,7 @@ impl Shown<'_> {
 
     /// A value whose name is the JSON Pointer it is compared with, or written to.
     fn pointed(&mut self, at: &str, pointer: &str, value: &mut Value) {
-        if self.private(pointer) {
+        if self.chosen(pointer) || pointer.split('/').any(secret_field) {
             *value = json!(REDACTED);
             self.withheld.push(at.into());
         } else {
@@ -83,9 +84,8 @@ impl Shown<'_> {
 
 /// The rules of one reply. `redact`: the session's redaction keys.
 pub fn rules(rules: Vec<(RuleStatus, Rule)>, redact: &[String]) -> Vec<ArmedRule> {
-    let keys: Vec<String> = redact.iter().cloned().chain(SECRET_NAMES.map(String::from)).collect();
     let mut left = REPLY_MAX;
-    rules.into_iter().map(|(status, rule)| ArmedRule::new(status, rule, &keys, &mut left)).collect()
+    rules.into_iter().map(|(status, rule)| ArmedRule::new(status, rule, redact, &mut left)).collect()
 }
 
 impl ArmedRule {
@@ -189,7 +189,7 @@ mod tests {
 
     #[test]
     fn a_secret_name_is_withheld_wherever_it_is_written() {
-        for name in ["Authorization", "api_key", "apiKey", "private_key", "oauth", "accessToken", "client_secret", "password", "passwd", "passcode", "pwd", "x-otp", "session_id", "Set-Cookie", "signature", "credentials", "jwt", "csrf", "bearer", "email", "Meter_No"] {
+        for name in ["Authorization", "api_key", "apiKey", "private_key", "oauth", "accessToken", "client_secret", "password", "Pass-Word", "pass_word", "passWord", "passwd", "passcode", "pwd", "x-otp", "session_id", "Set-Cookie", "signature", "credentials", "jwt", "csrf", "bearer", "email", "Meter_No"] {
             for (at, rule) in places(name, "PRIVATE") {
                 let v = listed(vec![rule], &["meter"]).remove(0);
                 assert_eq!(v["withheld"], json!([at]), "{name}: {v}");
@@ -201,6 +201,19 @@ mod tests {
             let v = shown(rule);
             assert_eq!(v["withheld"], json!([]), "{at}: {v}");
             assert!(v.to_string().contains("kept"), "{at}: {v}");
+        }
+    }
+
+    #[test]
+    fn an_ordinary_json_name_that_holds_a_secret_word_is_returned() {
+        for name in ["author", "authority", "keyboard", "monkey", "keyword", "keywords", "hotpink", "tokenized_name", "secretary", "key", "sort_key", "primary_key"] {
+            for (at, rule) in places(name, "kept") {
+                let v = shown(rule);
+                // Headers and query fields keep the broad match: a harmless one masked costs little there.
+                let broad = (at.contains("/headers/") || at.contains("/query/")).then_some(at);
+                assert_eq!(v["withheld"], json!(broad.iter().collect::<Vec<_>>()), "{name}: {v}");
+                assert_eq!(v.to_string().contains("kept"), broad.is_none(), "{name}: {v}");
+            }
         }
     }
 

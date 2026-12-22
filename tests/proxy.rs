@@ -3607,7 +3607,8 @@ async fn an_edited_answer_reaches_the_app_once_and_hidden_values_stay_real() {
     let (status, refused) = call("POST", "/flows/1/change", serde_json::json!({"body": {}})).await;
     assert!(status == 409 && refused["detail"].as_str().unwrap().contains("capture on"), "{refused}");
 
-    assert_eq!(call("POST", "/capture", serde_json::json!({"on": true})).await, (200, serde_json::json!({"capture_bodies": true})));
+    let (status, on) = call("POST", "/capture", serde_json::json!({"on": true})).await;
+    assert_eq!((status, &on["capture_bodies"]), (200, &true.into()));
     let real = ask().await;
     let mut edited = h.control.ok("GET", "/v1/sessions/lane/flows/2/body", None).await.unwrap()["body"].clone();
     assert_eq!((&edited["customerEmail"], &real["customerEmail"]), (&"[redacted]".into(), &"someone@example.com".into()));

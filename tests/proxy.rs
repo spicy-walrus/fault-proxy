@@ -5041,4 +5041,19 @@ async fn an_answer_that_cannot_be_made_is_a_500_that_says_why() {
     assert_eq!((&flow["outcome"], &flow["status"], &flow["rule"]), (&"answer-failed".into(), &500.into(), &"mock".into()), "{flows}");
     assert!(flow["reason"].as_str().unwrap().contains("rule mock can't be made: read fixture gone.json"), "{flow}");
     assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0);
+
+    // The app, the flow and a shared HAR get these words: the file as the rule names it, and no folder of this machine.
+    let tmp = tempfile::tempdir().unwrap();
+    let rules = tmp.path().join("rules");
+    std::fs::create_dir(&rules).unwrap();
+    std::fs::write(tmp.path().join("outside.json"), "{}").unwrap();
+    std::os::unix::fs::symlink(tmp.path().join("outside.json"), rules.join("link.json")).unwrap();
+    let why = |file: &str, folder: &std::path::Path| {
+        let answer = fault_proxy::rules::Answer { body_file: Some(file.into()), ..Default::default() };
+        format!("{:#}", fault_proxy::proxy::respond(&answer, folder).unwrap_err())
+    };
+    for (file, folder, says) in [("gone.json", &rules, "read fixture gone.json: No such file"), ("link.json", &rules, "link.json leads outside it"), ("a.json", &tmp.path().join("moved"), "rules folder: No such file")] {
+        let why = why(file, folder);
+        assert!(why.contains(says) && !why.contains(tmp.path().file_name().unwrap().to_str().unwrap()), "{file}: {why}");
+    }
 }

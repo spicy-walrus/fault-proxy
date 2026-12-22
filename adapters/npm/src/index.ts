@@ -30,7 +30,7 @@ export interface SessionOptions {
   document?: string;
   /** Seed for probability limits: a whole number from 0 to Number.MAX_SAFE_INTEGER. */
   seed?: number;
-  /** End after this many idle seconds; 0 = never. Default: never for one that claims a peer or a source, else 1800. */
+  /** End after this many idle seconds; 0 = never. Default: 1800 for one with only a port, which closes, else never. */
   ttlSecs?: number;
   /** Keep redacted copies of forwarded JSON response bodies (for fixtures and HAR content). */
   captureBodies?: boolean;

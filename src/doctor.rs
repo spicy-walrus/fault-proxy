@@ -422,8 +422,15 @@ fn wireguard_endpoints(dir: &Path, lan: Option<IpAddr>) -> Vec<Check> {
                 ),
                 _ => good(Kind::WireguardEndpoint, &name, format!("endpoint {endpoint}")),
             };
-            Some(check.on(devices::wireguard_id(&p.name)))
+            // 0.3.0 made configs without it. On an iPhone, IPv6 then goes around the tunnel, and with it a target's traffic.
+            let around = !conf.lines().any(|l| l.starts_with("AllowedIPs") && l.contains("::/0"));
+            let around = around.then(|| {
+                let fix = format!("fault-proxy wg peer config {} --endpoint {}  (then import it on the phone in place of the old one)", p.name, lan.map_or(host.to_string(), |ip| ip.to_string()));
+                bad(Kind::WireguardEndpoint, &name, Status::Warn, "This phone's IPv6 traffic can go around the tunnel, unseen.", "its config was made by an older fault-proxy: AllowedIPs lacks ::/0", &fix)
+            });
+            Some([Some(check), around].into_iter().flatten().map(|c| c.on(devices::wireguard_id(&p.name))).collect::<Vec<_>>())
         })
+        .flatten()
         .collect()
 }
 
@@ -566,13 +573,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fp-doctor-wg-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("wireguard/peers")).unwrap();
         std::fs::write(dir.join("wireguard/peers/phone.json"), r#"{"name":"phone","address":"10.66.0.2","private_key":"k","public_key":"p"}"#).unwrap();
-        std::fs::write(dir.join("wireguard/phone.conf"), "[Peer]\nEndpoint = 192.168.1.5:51820\n").unwrap();
+        std::fs::write(dir.join("wireguard/phone.conf"), "[Peer]\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 192.168.1.5:51820\n").unwrap();
         let here = wireguard_endpoints(&dir, "192.168.1.5".parse().ok());
         let moved = wireguard_endpoints(&dir, "192.168.1.9".parse().ok());
+        std::fs::write(dir.join("wireguard/phone.conf"), "[Peer]\nAllowedIPs = 0.0.0.0/0\nEndpoint = 192.168.1.5:51820\n").unwrap();
+        let old = wireguard_endpoints(&dir, "192.168.1.5".parse().ok());
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(here.len(), 1);
         assert_eq!(here[0].status, Status::Ok);
-        assert_eq!(moved[0].status, Status::Fail);
+        assert_eq!((moved.len(), moved[0].status), (1, Status::Fail));
+        assert_eq!((old.len(), old[0].status, old[1].status), (2, Status::Ok, Status::Warn));
+        assert!(old[1].problem.as_deref().unwrap().contains("IPv6") && old[1].fix.as_deref().unwrap().contains("wg peer config phone --endpoint 192.168.1.5 "));
     }
 
     #[test]

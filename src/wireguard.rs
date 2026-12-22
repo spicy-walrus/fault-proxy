@@ -23,7 +23,7 @@ use tokio::time::timeout;
 
 use crate::proxy::{self, Linger, Shared, Tunnel, parse_connect};
 use crate::sessions::Client;
-use crate::sniff::{PlainHttp, dns_own_answer, plain_http, tls_sni};
+use crate::sniff::{PlainHttp, dns_own_answer, dns_truncated, plain_http, tls_sni};
 
 /// The server's own address inside the tunnel: the phones' DNS server, and where they download the CA.
 pub const SERVER_IP: Ipv4Addr = Ipv4Addr::new(10, 66, 0, 1);
@@ -376,6 +376,10 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
         match stack.accept().await.map_err(|e| anyhow!("{e}"))? {
             IpStackStream::Tcp(tcp) => {
                 let shared = shared.clone();
+                if tcp.peer_addr().port() == 53 {
+                    tokio::spawn(dns_tcp(tcp, resolver));
+                    continue;
+                }
                 let client = Client { source: tcp.local_addr().ip(), wireguard_peer: core.peer_name(tcp.local_addr().ip()), port: None };
                 tokio::spawn(async move {
                     if let Err(e) = tcp_stream(tcp, shared, client).await {
@@ -412,9 +416,43 @@ async fn dns(mut udp: ipstack::IpStackUdpStream, resolver: SocketAddr) {
                 Err(_) => None,
             }
         };
-        if let Some(a) = answer {
+        if let Some(a) = answer.and_then(|a| fits(query, a)) {
             let _ = udp.write_all(&a).await;
         }
+    }
+}
+
+/// An answer as it goes to the phone: one too long for a packet in the tunnel becomes a call to ask again over TCP.
+fn fits(query: &[u8], answer: Vec<u8>) -> Option<Vec<u8>> {
+    if answer.len() > usize::from(MTU) - 28 { dns_truncated(query) } else { Some(answer) }
+}
+
+/// DNS over TCP, for the long answers: every message has its length in front.
+async fn dns_tcp(mut phone: impl AsyncRead + AsyncWrite + Unpin, resolver: SocketAddr) -> std::io::Result<()> {
+    async fn message(io: &mut (impl AsyncRead + Unpin)) -> std::io::Result<Vec<u8>> {
+        timeout(Duration::from_secs(10), async {
+            let mut m = vec![0; usize::from(io.read_u16().await?)];
+            io.read_exact(&mut m).await?;
+            Ok(m)
+        })
+        .await?
+    }
+    let framed = |m: &[u8]| [&(m.len() as u16).to_be_bytes()[..], m].concat();
+    let mut upstream = None;
+    loop {
+        let query = message(&mut phone).await?;
+        let answer = match dns_own_answer(&query) {
+            Some(own) => own,
+            None => {
+                let resolver = match &mut upstream {
+                    Some(r) => r,
+                    none => none.insert(timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(resolver)).await??),
+                };
+                resolver.write_all(&framed(&query)).await?;
+                message(resolver).await?
+            }
+        };
+        phone.write_all(&framed(&answer)).await?;
     }
 }
 
@@ -473,7 +511,7 @@ where
         PlainHttp::Host(name) if !name.is_empty() => Some(name),
         _ => None,
     };
-    let is_plain = plain.is_some();
+    let is_plain = plain_http(&head) != PlainHttp::No;
     let (host, connect) = match tls_sni(&head).or(plain) {
         Some(name) => (name, host),
         None => (host.unwrap_or_else(|| dst.ip().to_string()), None),
@@ -594,6 +632,12 @@ mod tests {
             &["POST /pay HT", "TP/1.1\r\nAccept: */*\r\nhOsT:", "  API.example.com.:80 \r\n\r\n"],
             &["POST http://api.example.com/pay HTTP/1.1\r\nHost: other.example\r\n\r\n"],
             &["PROPFIND /pay HTTP/1.0\r\nHost: api.example.com\r\n\r\n"],
+            &["POST /pay?next=https://other.example/x HTTP/1.1\r\nHost: api.example.com\r\n\r\n"],
+            &["POST /go/https://other.example/x HTTP/1.1\r\nHost: api.example.com\r\n\r\n"],
+            &["\r\npost /pay HTTP/1.1\r\nHost: api.example.com\r\n\r\n"],
+            &["P0ST /pay HTTP/1.1\r\nHost: api.example.com\r\n\r\n"],
+            &["POST /pay HTTP/1.1\r\nHost: other.example\r\nHost: api.example.com\r\n\r\n"],
+            &["GET / HTTP/1.1\r\nHost: other.example\r\n\r\nPOST /pay HTTP/1.1\r\nHost: api.example.com\r\n\r\n"],
         ] {
             let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let (mut client, shared, _) = phone_to(backend.local_addr().unwrap(), "version: 1\ntargets: [api.example.com]\n");
@@ -611,7 +655,7 @@ mod tests {
 
     #[tokio::test]
     async fn other_plain_connections_pass_whole_and_close_when_their_host_becomes_a_target() {
-        for (sent, named) in [("GET / HTTP/1.1\r\nHost: other.example\r\n\r\nrest", "other.example"), ("NICK someone\r\n", "127.0.0.1"), ("GET / HTTP/1.0\r\n\r\n", "127.0.0.1")] {
+        for (sent, named) in [("GET / HTTP/1.1\r\nHost: other.example\r\n\r\nrest", "other.example"), ("GET /share?u=https://api.example.com/ HTTP/1.1\r\nHost: other.example\r\n\r\n", "other.example"), ("NICK someone\r\n", "127.0.0.1"), ("GET / HTTP/1.0\r\n\r\n", "127.0.0.1")] {
             let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let (mut client, shared, routed) = phone_to(backend.local_addr().unwrap(), "version: 1\ntargets: [api.example.com]\n");
             client.write_all(sent.as_bytes()).await.unwrap();
@@ -625,6 +669,37 @@ mod tests {
             shared.retarget();
             timeout(Duration::from_secs(2), routed).await.expect("closed").unwrap().unwrap();
             assert_eq!(only_flow(&shared).outcome, "tunnelled-closed");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_later_plain_request_that_names_a_target_never_gets_through() {
+        let first = "POST /up HTTP/1.1\r\nHost: other.example\r\nContent-Length: 30\r\n\r\nsee https://api.example.com/ .";
+        // Its target in one packet or cut anywhere, in a Host line or in the request line.
+        for parts in [
+            &["GET /2 HTTP/1.1\r\nHost: other.example\r\n\r\n", "POST /pay HTTP/1.1\r\nHost: api.example.com\r\n\r\n"][..],
+            &["POST /pay HTTP/1.1\r\nAccept: */*\r\nHo", "st: api.exam", "ple.com\r", "\n\r\n"],
+            &["POST http://api.exam", "ple.com/pay HTTP/1.1\r\nHost: other.example\r\n\r\n"],
+        ] {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (mut client, shared, routed) = phone_to(backend.local_addr().unwrap(), "version: 1\ntargets: [api.example.com]\n");
+            client.write_all(first.as_bytes()).await.unwrap();
+            let (mut upstream, _) = timeout(Duration::from_secs(1), backend.accept()).await.unwrap().unwrap();
+            for part in parts {
+                let _ = client.write_all(part.as_bytes()).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            timeout(Duration::from_secs(1), routed).await.expect("closed").unwrap().unwrap();
+            let mut got = Vec::new();
+            let _ = upstream.read_to_end(&mut got).await;
+            let got = String::from_utf8(got).unwrap();
+            assert!(got.starts_with(first), "the first went through whole: {got}");
+            // What was cut mid-line had gone on before it said whose it is: no server acts on a head without its end.
+            let whole: Vec<_> = got[first.len()..].rsplit("\r\n\r\n").skip(1).collect();
+            assert!(whole.iter().all(|head| !head.contains("api.example.com")), "{parts:?}: a whole request arrived: {got}");
+            let flows = shared.sessions.lock().unwrap().get("default").unwrap().flows.list();
+            let seen: Vec<_> = flows.iter().map(|f| (f.host.as_str(), f.outcome.as_str(), f.reason.is_some())).collect();
+            assert_eq!(seen, [("other.example", "tunnelled-closed", false), ("api.example.com", "refused", true)]);
         }
     }
 
@@ -782,6 +857,45 @@ mod tests {
         let head = read_head(&mut phone, Vec::new()).await.unwrap();
         assert_eq!(head, hello, "every byte, in order");
         assert_eq!(crate::sniff::tls_sni(&head).as_deref(), Some("api.example.com"), "the name is found");
+    }
+
+    #[tokio::test]
+    async fn a_long_dns_answer_is_asked_again_over_tcp_where_the_same_questions_are_ours() {
+        let query = |kind: u8| [&[7, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 4][..], b"long", &[4], b"test", &[0, 0, kind, 0, 1]].concat();
+        let most = usize::from(MTU) - 28;
+        assert_eq!(fits(&query(16), vec![1; most]).unwrap().len(), most);
+        let cut = fits(&query(16), vec![1; most + 1]).unwrap();
+        assert_eq!((&cut[..12], &cut[12..]), (&[7, 7, 0x83, 0x80, 0, 1, 0, 0, 0, 0, 0, 0][..], &query(16)[12..]), "truncated, and nothing else");
+
+        let resolver = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut phone, io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(dns_tcp(io, resolver.local_addr().unwrap()));
+        let ask = async |phone: &mut tokio::io::DuplexStream, kind: u8| {
+            let q = query(kind);
+            phone.write_all(&[&(q.len() as u16).to_be_bytes()[..], &q].concat()).await.unwrap();
+            let mut a = vec![0; usize::from(phone.read_u16().await.unwrap())];
+            phone.read_exact(&mut a).await.unwrap();
+            a
+        };
+        for kind in [28, 64, 65] {
+            assert_eq!(ask(&mut phone, kind).await, dns_own_answer(&query(kind)).unwrap());
+        }
+        assert!(timeout(Duration::from_millis(50), resolver.accept()).await.is_err(), "the resolver wasn't asked");
+        let answers = async {
+            let (mut sock, _) = resolver.accept().await.unwrap();
+            for _ in 0..2 {
+                let mut q = vec![0; usize::from(sock.read_u16().await.unwrap())];
+                sock.read_exact(&mut q).await.unwrap();
+                assert_eq!(q, query(16));
+                sock.write_all(&[&3000u16.to_be_bytes()[..], &[9; 3000]].concat()).await.unwrap();
+            }
+        };
+        let asks = async {
+            for _ in 0..2 {
+                assert_eq!(ask(&mut phone, 16).await, [9; 3000]);
+            }
+        };
+        timeout(Duration::from_secs(5), async { tokio::join!(answers, asks) }).await.unwrap();
     }
 
     #[test]

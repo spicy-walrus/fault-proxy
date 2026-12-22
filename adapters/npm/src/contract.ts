@@ -200,8 +200,8 @@ export interface CreateSession {
   save_run?: boolean;
   seed?: number | null;
   /**
-   * End the session after this long idle (no traffic, no API calls); 0 = never. Default: never for one that claims a
-   * `wireguard_peer` or a `source`, else 1800. A device still connected then carries on without this session's rules
+   * End the session after this long idle (no traffic, no API calls); 0 = never. Default: 1800 for one with only a
+   * `port`, which closes, else never. A device or browser still connected then carries on without this session's rules
    * and write block: its writes reach the real API.
    */
   ttl_secs?: number | null;

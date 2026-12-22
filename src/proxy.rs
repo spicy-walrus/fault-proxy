@@ -283,10 +283,20 @@ impl Tunnel {
         };
         let record = |outcome: &str| shared.record(session, flow(outcome), self.started);
         let mut relayed = None;
+        let mut watch = self.plain.then(crate::sniff::HostWatch::default);
+        let mut named = None;
+        let refuse = |host: &str| {
+            let reason = Some("a target's plain http can't be faulted or write-blocked, so it is closed: use https".into());
+            shared.record(session, NewFlow { host: host.into(), reason, ..flow("refused") }, self.started);
+        };
         let target = tokio::select! {
             biased;
             name = self.until_targeted(&shared) => name,
             result = async {
+                if let Some(host) = watch.as_mut().and_then(|w| w.find(&head, |h| shared.any_targets(h))) {
+                    refuse(&host);
+                    return Ok(());
+                }
                 // Use the phone's destination or resolve once. Only dial a checked address.
                 let addrs: Vec<_> = match dst {
                     Some(addr) => vec![addr],
@@ -310,18 +320,24 @@ impl Tunnel {
                     let sent = if head.is_empty() { 0 } else { upstream.write(&head).await? };
                     relayed = Some(record("tunnelled"));
                     upstream.write_all(&head[sent..]).await?;
+                    let mut io = Watched { io: &mut io, watch: watch.as_mut(), wanted: |h: &str| shared.any_targets(h), named: &mut named };
                     let _ = tokio::io::copy_bidirectional(&mut io, &mut upstream).await;
                     return Ok(());
                 }
                 record(failure);
                 Ok(())
-            } => return result,
+            } => match named {
+                None => return result,
+                Some(host) => {
+                    refuse(&host);
+                    host
+                }
+            },
         };
         // An ended session can leave a relay without a flow id. Never replay its bytes.
         let Some(id) = relayed else {
             if self.plain {
-                let reason = Some("a target's plain http can't be faulted or write-blocked, so it is closed: use https".into());
-                shared.record(session, NewFlow { reason, ..flow("refused") }, self.started);
+                refuse(&self.host);
                 return Ok(());
             }
             return intercept(PrefixedIo::new(io, head), target, self.port, shared, client, visit).await;
@@ -330,6 +346,42 @@ impl Tunnel {
             sessions.finish(session, id, self.started, "tunnelled", "tunnelled-closed");
         }
         Ok(())
+    }
+}
+
+/// A plain connection being passed on: it breaks off before the line that names a target, so no server gets that request.
+struct Watched<'a, S, F> {
+    io: &'a mut S,
+    watch: Option<&'a mut crate::sniff::HostWatch>,
+    wanted: F,
+    named: &'a mut Option<String>,
+}
+
+impl<S: AsyncRead + Unpin, F: Fn(&str) -> bool + Unpin> AsyncRead for Watched<'_, S, F> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        std::task::ready!(Pin::new(&mut *this.io).poll_read(cx, buf))?;
+        if let Some(watch) = &mut this.watch
+            && let Some(host) = watch.find(&buf.filled()[before..], &this.wanted)
+        {
+            *this.named = Some(host);
+            buf.set_filled(before);
+            return Poll::Ready(Err(std::io::ErrorKind::ConnectionAborted.into()));
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncWrite + Unpin, F: Unpin> AsyncWrite for Watched<'_, S, F> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut *self.get_mut().io).poll_write(cx, buf)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.get_mut().io).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.get_mut().io).poll_shutdown(cx)
     }
 }
 

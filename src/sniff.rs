@@ -89,11 +89,22 @@ pub fn dns_own_answer(query: &[u8]) -> Option<Vec<u8>> {
         [0, 28 | 64 | 65, _, _] => 0,
         _ => return None,
     };
+    Some(dns_no_records(query, end, 0, code))
+}
+
+/// "Too long for one datagram: ask again over TCP."
+pub fn dns_truncated(query: &[u8]) -> Option<Vec<u8>> {
+    let (_, end) = dns_question(query)?;
+    query.get(end..end + 4)?;
+    Some(dns_no_records(query, end, 0x02, 0))
+}
+
+fn dns_no_records(query: &[u8], end: usize, flags: u8, code: u8) -> Vec<u8> {
     let mut answer = query[..end + 4].to_vec(); // without what followed the question (EDNS): it isn't counted below
-    answer[2] = 0x80 | (query[2] & 0x79); // a response, to the same kind of query, keeping RD
+    answer[2] = 0x80 | (query[2] & 0x79) | flags; // a response, to the same kind of query, keeping RD
     answer[3] = 0x80 | code; // RA
     answer[4..12].copy_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]); // the question, and no records
-    Some(answer)
+    answer
 }
 
 /// What the start of a plain HTTP/1 request says about its host.
@@ -107,29 +118,75 @@ pub enum PlainHttp {
 }
 
 pub fn plain_http(data: &[u8]) -> PlainHttp {
-    let method = data.iter().take_while(|b| b.is_ascii_uppercase() || **b == b'-').count();
-    if method == 0 || method > 32 || data.get(method).is_some_and(|b| *b != b' ') {
+    let start = data.iter().take_while(|b| matches!(b, b'\r' | b'\n')).count(); // servers skip line breaks before a request
+    let data = &data[start..];
+    let method = data.iter().take_while(|b| method_byte(**b)).count();
+    if method > 32 || data.get(method).is_some_and(|b| method == 0 || *b != b' ') || start == 0 && data.is_empty() {
         return PlainHttp::No;
     }
     let text = String::from_utf8_lossy(data);
     let mut lines = text.split_inclusive('\n').filter(|l| l.ends_with('\n')).map(str::trim_end); // whole lines only
     let Some(first) = lines.next() else { return PlainHttp::Unfinished };
-    let [_, target, "HTTP/1.1" | "HTTP/1.0"] = first.split_whitespace().collect::<Vec<_>>()[..] else { return PlainHttp::No };
-    let mut authority = target.split_once("://").map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or_default());
-    while authority.is_none() {
+    if !matches!(first.split_whitespace().collect::<Vec<_>>()[..], [_, _, "HTTP/1.1" | "HTTP/1.0"]) {
+        return PlainHttp::No;
+    }
+    let mut host = named_host(first);
+    while host.is_none() {
         match lines.next() {
             None => return PlainHttp::Unfinished,
-            Some("") => authority = Some(""),
-            Some(line) => authority = line.split_once(':').filter(|(name, _)| name.trim().eq_ignore_ascii_case("host")).map(|(_, value)| value.trim()),
+            Some("") => host = Some(String::new()),
+            Some(line) => host = named_host(line),
         }
     }
-    let host = authority.unwrap_or_default();
-    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    PlainHttp::Host(host.unwrap_or_default())
+}
+
+fn method_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-'
+}
+
+/// The host that a line of a request names: a `Host` header, or a request line with a whole URL. (One that starts with `/`
+/// is a path, whatever addresses it holds.) A body before the request line may be on the same line: only the end counts.
+fn named_host(line: &str) -> Option<String> {
+    let mut words = line.split_whitespace().rev();
+    let target = words.next().filter(|w| matches!(*w, "HTTP/1.1" | "HTTP/1.0")).and_then(|_| words.next());
+    let authority = match target.filter(|t| !t.starts_with('/')).and_then(|t| t.split_once("://")) {
+        Some((_, rest)) => rest.split(['/', '?', '#']).next()?,
+        None => line.split_once(':').filter(|(name, _)| name.trim().eq_ignore_ascii_case("host"))?.1.trim(),
+    };
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
     let host = match host.strip_prefix('[') {
         Some(v6) => v6.split(']').next(),
         None => host.split(':').next(),
     };
-    PlainHttp::Host(host.unwrap_or_default().to_ascii_lowercase())
+    host.map(str::to_ascii_lowercase)
+}
+
+/// Every host named on a plain HTTP connection as its lines pass, in its first request or a later one.
+/// shortcut: bodies aren't told apart from requests, so an upload with a line like `Host: a-target` counts too.
+#[derive(Debug, Default)]
+pub struct HostWatch {
+    /// The line that isn't whole yet, up to LINE_MAX.
+    line: Vec<u8>,
+}
+
+/// Longer lines than servers take: the rest of one isn't kept.
+const LINE_MAX: usize = 64 * 1024;
+
+impl HostWatch {
+    /// The first host named in a line that ends in `data` for which `wanted` says yes.
+    pub fn find(&mut self, data: &[u8], wanted: impl Fn(&str) -> bool) -> Option<String> {
+        for part in data.split_inclusive(|b| *b == b'\n') {
+            self.line.extend_from_slice(&part[..part.len().min(LINE_MAX.saturating_sub(self.line.len()))]);
+            if part.ends_with(b"\n") {
+                let line = std::mem::take(&mut self.line);
+                if let Some(host) = named_host(String::from_utf8_lossy(&line).trim()).filter(|h| wanted(h)) {
+                    return Some(host);
+                }
+            }
+        }
+        None
+    }
 }
 
 #[cfg(test)]
@@ -145,6 +202,12 @@ mod tests {
             ("GET http://user:pw@api.example.com:80/x?u=http://b/ HTTP/1.1\r\n", host("api.example.com")),
             ("GET http://api.example.com HTTP/1.0\r\n", host("api.example.com")),
             ("GET / HTTP/1.1\r\nHost: [2001:DB8::1]:80\r\n", host("2001:db8::1")),
+            ("POST /pay?next=https://other.example/x HTTP/1.1\r\nHost: api.example.com\r\n", host("api.example.com")),
+            ("POST /go/https://other.example/x HTTP/1.1\r\nHost: api.example.com\r\n", host("api.example.com")),
+            ("\r\n\nPOST /pay HTTP/1.1\r\nHost: api.example.com\r\n", host("api.example.com")),
+            ("post /pay HTTP/1.1\r\nHost: api.example.com\r\n", host("api.example.com")),
+            ("PAY2 /pay HTTP/1.1\r\nHost: api.example.com\r\n", host("api.example.com")),
+            ("\r\n", PlainHttp::Unfinished),
             ("M-SEARCH * HTTP/1.1\r\nHost: a\r\n", host("a")),
             ("GET / HTTP/1.0\r\n\r\nHost: body\r\n", host("")),
             ("GET / HTTP/1.1\r\nHost: api.exam", PlainHttp::Unfinished),
@@ -152,7 +215,7 @@ mod tests {
             ("GET / HT", PlainHttp::Unfinished),
             ("PO", PlainHttp::Unfinished),
             ("", PlainHttp::No),
-            ("get / HTTP/1.1\r\n", PlainHttp::No),
+            ("get key\r\n", PlainHttp::No),
             ("SSH-2.0-OpenSSH_10\r\n", PlainHttp::No),
             ("NICK someone\r\n", PlainHttp::No),
             ("PRI * HTTP/2.0\r\n\r\n", PlainHttp::No),
@@ -162,5 +225,28 @@ mod tests {
         }
         assert_eq!(plain_http(&[b'A'; 32]), PlainHttp::Unfinished);
         assert_eq!(plain_http(&[b'A'; 33]), PlainHttp::No);
+    }
+
+    #[test]
+    fn a_host_is_found_in_any_line_however_it_is_cut() {
+        let sent = b"GET /?u=http://target/ HTTP/1.1\r\nHost: other\r\n\r\nsee http://target/ now\r\nx-host: target\r\nPOST /pay HTTP/1.1\r\nHost: TARGET:80\r\n";
+        let found = |pieces: &[&[u8]]| {
+            let mut watch = HostWatch::default();
+            pieces.iter().map(|p| watch.find(p, |h| h == "target")).collect::<Vec<_>>()
+        };
+        let last = Some("target".to_string());
+        for cut in 1..sent.len() {
+            assert_eq!(found(&[&sent[..cut], &sent[cut..]]), [None, last.clone()], "cut at {cut}");
+        }
+        for line in ["POST http://target/pay HTTP/1.1\n", "{\"a\": 1}POST http://target/pay HTTP/1.0\r\n"] {
+            assert_eq!(found(&[line.as_bytes()]), std::slice::from_ref(&last));
+        }
+        // A line that never ends costs no more than LINE_MAX, and the next one is read.
+        let mut watch = HostWatch::default();
+        for _ in 0..3 {
+            assert_eq!(watch.find(&[b'x'; LINE_MAX], |_| true), None);
+        }
+        assert_eq!(watch.line.len(), LINE_MAX);
+        assert_eq!(watch.find(b"\nHost: target\n", |_| true), last);
     }
 }

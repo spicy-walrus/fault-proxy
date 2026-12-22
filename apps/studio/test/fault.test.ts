@@ -44,15 +44,11 @@ test("what comes after is what zesty says, not a guess", () => {
   assert.match(promise(wanted({ method: "POST" }), now("handled by stub", { write_blocked: true })).after, /handled by stub/);
 });
 
-test("a write that could be sent again for real is failed until undone, never once", () => {
-  const post = (fault: Wanted["fault"], now_: FlowExplained | null, edited = false) => holds({ method: "POST", fault }, now_, edited);
-  const [error, cut] = [{ kind: "error", status: 503 } as const, { kind: "no_connection" } as const];
-  // A broken connection is repeated by the browser itself, whatever the session lets through.
-  for (const now_ of [forwarded, blocked, null]) assert.equal(post(cut, now_), true);
-  // An error is repeated by a tap: that is only safe where the session stops it.
-  assert.deepEqual([post(error, forwarded), post(error, null), post(error, blocked), post(error, blocked, true)], [true, true, false, true]);
-  assert.equal(post(slow, forwarded), false);
-  for (const method of ["GET", "HEAD", "OPTIONS"]) for (const fault of [error, cut, slow]) assert.equal(holds({ method, fault }, forwarded, false), false);
+test("a write that is failed or cut off stays so until undone, never once", () => {
+  const faults: Wanted["fault"][] = [{ kind: "error", status: 503 }, { kind: "no_connection" }, slow];
+  const holding = (method: string) => faults.filter(fault => holds({ method, fault })).map(f => f.kind);
+  for (const method of ["POST", "put", "DELETE"]) assert.deepEqual(holding(method), ["error", "no_connection"], method);
+  for (const method of ["GET", "HEAD", "OPTIONS"]) assert.deepEqual(holding(method), [], method);
 });
 
 test("with a changed path it promises nothing about the one after, or about what the session lets through", () => {
@@ -85,11 +81,11 @@ test("a write says plainly whether the real API is called", () => {
 const rule = (hits: number, remaining: number | null): RuleStatus => ({ id: "studio-1", arm: 7, matches: hits, hits, remaining });
 const armed = (check?: Partial<Check>, more: Partial<Armed> = {}): Armed => ({
   id: "studio-1", arm: 7, session: "phone", flow: 3, wanted: wanted(), ...more,
-  ...(check && { check: { rule: null, served: null, explained: now("handled by studio-1", { rules: [{ id: "studio-1", verdict: "matches (at most 1 times)" }] }), ...check } }),
+  ...(check && { check: { rule: null, served: null, next: null, started_ms: 0, explained: now("handled by studio-1", { rules: [{ id: "studio-1", verdict: "matches (at most 1 times)" }] }), ...check } }),
 });
 
 test("an armed fault waits, is served, and is then used up", () => {
-  const waiting = { live: true, text: "Armed. Waiting for the next GET /v1/bills/{id} on api.example.com." };
+  const waiting = { live: true, text: "Armed: the next GET /v1/bills/{id} on api.example.com gets a 503, once." };
   assert.deepEqual(standing(armed()), waiting);
   assert.deepEqual(standing(armed({ rule: rule(0, 1) })), waiting);
   assert.deepEqual(standing(armed({ rule: rule(1, 0), explained: forwarded, served: flow("served") })), { live: false, text: "Served: your app got a 503." });
@@ -103,13 +99,13 @@ test("a lost reply is shown as it is: perhaps armed, then what the check finds",
   const lost = (check?: Partial<Check>, more: Partial<Armed> = {}) => standing(armed(check, { arm: null, ...more }));
   assert.deepEqual(lost(), { live: true, text: "This may be armed: zesty didn’t answer." });
   assert.equal(lost(undefined, { problem: "unsure" }).live, true);
-  assert.match(lost({ rule: rule(0, 1) }).text, /^Armed\. Waiting/);
+  assert.match(lost({ rule: rule(0, 1) }).text, /^Armed: the next/);
   assert.deepEqual(lost({}), { live: false, text: "This was not armed: zesty never got it." });
   assert.equal(lost({ served: flow("served") }).text, "Served: your app got a 503.");
 });
 
 test("a rule that was seen is never said not to have been armed", () => {
-  const nothing: Check = { explained: null, rule: null, served: null };
+  const nothing: Check = { explained: null, rule: null, served: null, next: null, started_ms: 0 };
   const lost = armed(undefined, { arm: null });
   const seen = checked(lost, { ...nothing, rule: rule(0, 1) });
   assert.equal(seen.arm, 7);
@@ -161,11 +157,17 @@ test("it says when the fault may not be served", () => {
 });
 
 test("what was served stays known when its row has gone, until a reset", () => {
-  const check = (hits: number, was: Flow | null = null): Check => ({ explained: null, rule: rule(hits, 1 - hits), served: was });
+  const check = (hits: number, was: Flow | null = null): Check => ({ explained: null, rule: rule(hits, 1 - hits), served: was, next: null, started_ms: 0 });
   const was = check(1, flow("served"));
   assert.equal(settle(was, check(1)).served?.id, 9);
   assert.equal(settle(was, { ...check(1), rule: null }).served?.id, 9);
   assert.equal(settle(was, check(0)).served, null);
   assert.equal(settle(undefined, check(1)).served, null);
   assert.equal(settle(was, check(1, flow("served", { id: 12 }))).served?.id, 12);
+  // What came next stays known with it, and not with another.
+  const then = { ...was, next: flow("forwarded", { id: 10 }) };
+  assert.equal(settle(then, check(1)).next?.id, 10);
+  assert.equal(settle(then, check(1, flow("served"))).next?.id, 10);
+  assert.equal(settle(then, check(1, flow("served", { id: 12 }))).next, null);
+  assert.equal(settle(then, check(0)).next, null);
 });

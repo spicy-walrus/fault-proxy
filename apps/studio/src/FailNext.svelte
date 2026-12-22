@@ -35,7 +35,7 @@
 
   const fault = $derived<Fault>(kind === "error" ? { kind, status } : kind === "slow" ? { kind, ms } : { kind });
   const edited = $derived(path.trim() !== template(seen!));
-  const held = $derived(holds({ method: method!, fault }, now ?? null, edited));
+  const held = $derived(holds({ method: method!, fault }));
   const wanted = $derived<Wanted>({ host, method: method!, path: path.trim(), once: once && !held, fault });
   const over = $derived(ended || problem === "ended");
   const will = $derived(now === undefined ? undefined : promise(wanted, now, edited));

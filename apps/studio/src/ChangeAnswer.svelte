@@ -17,7 +17,8 @@
     stale: boolean;
     /** Don't open this answer: wait for the next. */
     wait: boolean;
-    onarmed: (change: Armed) => void;
+    /** `how`: arm the same again. */
+    onarmed: (change: Armed, how: () => Promise<Armed>) => void;
     /** There is an edit that closing would drop. */
     ondirty: (dirty: boolean) => void;
     onclose: () => void;
@@ -114,7 +115,9 @@
     busy = true;
     trouble = "";
     try {
-      onarmed(await invoke<Armed>("change", { session, flow: target.id, change: wanted }));
+      const [flow, change] = [target.id, $state.snapshot(wanted)];
+      const arm = () => invoke<Armed>("change", { session, flow, change });
+      onarmed(await arm(), arm);
     } catch (why) {
       trouble = refusal((why as NotChanged)?.why ? (why as NotChanged) : { why: "refused" });
     } finally {

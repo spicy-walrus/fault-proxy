@@ -14,6 +14,10 @@ export interface Check {
   explained: FlowExplained | null;
   rule: RuleStatus | null;
   served: Flow | null;
+  /** The first request like the served one that began after it had ended. */
+  next: Flow | null;
+  /** When its session began, in Unix ms: a flow's `at_ms` counts from it. */
+  started_ms: number;
 }
 export type Problem = "ended" | "refused" | "unsure";
 
@@ -72,10 +76,8 @@ export const after = (method: string, now: FlowExplained | null) =>
         : `The one after that is up to the rules already armed. In zesty’s words: ${now.result}`;
 
 /** Whether this fault has to go on until it is undone. A write that is sent again for real is what a tester must not cause:
- * a browser repeats one by itself when its connection breaks, and a tap on Try again repeats one that got an error. That is
- * only safe where the session is known to stop it. */
-export const holds = (w: Pick<Wanted, "method" | "fault">, now: FlowExplained | null, edited: boolean) =>
-  isWrite(w.method) && (w.fault.kind === "no_connection" || (w.fault.kind === "error" && (edited || !now?.write_blocked)));
+ * a browser repeats one by itself when its connection breaks, and a tap on Try again repeats one that got an error. */
+export const holds = (w: Pick<Wanted, "method" | "fault">) => isWrite(w.method) && w.fault.kind !== "slow";
 
 /** What arming `w` will do, in words, given what the rules do `now` with the request it was made from (null: zesty
  * can't say). With `edited`, the path may match others, of which nothing is known. `possible` is false when it would do
@@ -102,6 +104,18 @@ export function promise(w: Wanted, picked: FlowExplained | null, edited = false)
     possible: true,
     write: now ? "This changes something on the server, and the real API will be called: it really happens there." : "This changes something on the server. If this session doesn’t let it through, zesty blocks it instead of slowing it.",
   };
+}
+
+/** What is armed, for the sheet, the strip and a ticket: "the next GET /bills gets a 503, once". */
+export function plan(a: Pick<Armed, "wanted">, path = a.wanted.path, host: string | null = a.wanted.host): string {
+  const w = a.wanted;
+  const does: Record<Fault["kind"], () => string> = {
+    error: () => `gets a ${(w.fault as { status: number }).status}`,
+    slow: () => `waits ${(w.fault as { ms: number }).ms / 1000} seconds`,
+    no_connection: () => "is cut off",
+    answer: () => ((w.fault as { instead: boolean }).instead ? "gets your answer from zesty" : "gets the real answer with your changes"),
+  };
+  return `${w.once ? "the next" : "every"} ${w.method} ${path}${host ? ` on ${host}` : ""} ${does[w.fault.kind]()}, ${w.once ? "once" : "until you undo it"}`;
 }
 
 /** What a rule armed here did to a request, in words. `fault`: what it was armed to do, if that is known. */
@@ -133,7 +147,10 @@ export function skipped(flow: Flow): string | undefined {
 }
 
 /** `next`, still knowing the served request once the daemon has dropped it. A rule with no hits was reset: it starts again. */
-export const settle = (last: Check | undefined, next: Check): Check => ({ ...next, served: next.served ?? (next.rule?.hits === 0 ? null : (last?.served ?? null)) });
+export function settle(last: Check | undefined, next: Check): Check {
+  const served = next.served ?? (next.rule?.hits === 0 ? null : (last?.served ?? null));
+  return { ...next, served, next: next.next ?? (served && served.id === last?.served?.id ? last.next : null) };
+}
 
 /** `a` after a check. Once its rule was seen, a lost reply no longer matters. */
 export const checked = (a: Armed, check: Check): Armed => ({ ...a, arm: a.arm ?? check.rule?.arm ?? null, check: settle(a.check, check), problem: undefined, undone: a.undone && !(a.arm === null && check.rule) });
@@ -166,7 +183,7 @@ export function standing(a: Armed): Standing {
       : done
     : rule?.hits
       ? w.fault.kind === "slow" ? "Your app’s request is here, and waiting." : "Your app’s request is here."
-      : `Armed. Waiting for ${w.once ? "the next" : "every"} ${w.method} ${short(w.path)} on ${w.host}.`;
+      : `Armed: ${plan(a, short(w.path))}.`;
   const why = check?.served && skipped(check.served);
   if (why) return { live, text, but: why };
   if (problem) return { live, text, but: "zesty doesn’t answer now, so this may be out of date." };

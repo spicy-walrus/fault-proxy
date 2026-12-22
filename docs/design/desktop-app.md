@@ -15,11 +15,17 @@ Everything else here is design only. This page records what is decided and why, 
 refused secret, or another program on that port), and when the daemon is older than 0.4.0. It starts and stops nothing, and
 never tells you to stop a daemon that something else may be using.
 
-**The list.** Pick a session and its requests appear as they happen, newest last: outcome, method, host, path, status and time. The list follows the
-newest until you scroll up, press Pause or select a row, and then stays where it is. Enter or a click opens what is known about a request,
+**The list.** Pick a session and its requests appear as they happen, newest last: time of day, outcome, method, host, path, status and how long it
+took. With one host, that is said once, in the column's head. A path that doesn't fit loses its middle, not its end. The list follows the newest until you scroll up, press Pause or select a row, and then stays where it is. Enter or a click opens what is known about a request,
 and Escape closes it. The window says when a session was reset or has ended, when requests are missing, and when the connection is lost, which it
 then tries again. It holds the 10,000 requests the daemon keeps, and up to 20,000 while you have scrolled up. It opens on `default`, which never
 expires, so looking keeps no other session alive.
+
+- **Search** looks for every word in the path, method, status and outcome. "zesty did it" and "Went wrong" narrow the list too. Neither hides that a fault
+  is armed or was served: that has its own strip.
+- **Connections that passed by unread** are folded into one line with their number, and "Show" lists them.
+- **A session that never had a request** shows how to point an emulator, a phone or a browser at it, with the commands for this session and this Mac.
+  Copy copies one; the app runs none of them. A session that nothing can be pointed at says why.
 
 **Fail this next time.** From a request, pick what goes wrong: an error (503 first), a slow answer, or no connection. The sheet says in words
 what will happen, to which requests, and whether the real API is called, which matters most for a write. Parts of the path that look like
@@ -28,10 +34,13 @@ ids become `{id}`, and the path can be changed. It happens once, or every time u
 - It arms an ordinary rule, ahead of the others, with an id that starts with `studio-`. Rows it handled are marked "yours", and those another window or an earlier opening armed "Studio".
 - Before arming, the daemon says what its rules do with that request now ([dry run](../spec/02-control-api.md#dry-run-of-a-flow)), so the sheet can say
   what the request after that will get. A slow answer isn't offered for a write that the session blocks: there is no real answer to slow.
-- A request that changes something is never cut off just once. A browser sends it again by itself when its connection breaks, and that one would be real,
-  so it goes on until undone. So does an error, unless the session stops such a request anyway.
+- A request that changes something is never failed or cut off just once: that goes on until undone. A browser sends it again by itself when its
+  connection breaks, a tap on Try again does so after an error, and that one could be real.
 - While it is armed the mark listens and Undo is in reach, whichever session is on screen. The window asks the daemon every second, and at once
   when a row arrives, and says when it was served, when something else gets the request first, and when the rule, the session or the daemon is gone.
+- Once served, it follows the next request with the same method, host and exact path: when it came, and what it got. It says "asked again", never
+  "recovered", because zesty sees requests and not the screen. One that was already under way when the fault was served doesn't count.
+- "Do it again" arms the same fault. "Copy for a ticket" copies what was armed, served and asked next as plain text, with `{id}` for the parts of the path that look like ids and without the host.
 - One at a time.
 
 **Change this answer.** Open a real answer, edit it as text, and the app under test gets the next real answer with only those edits, once. The daemon does the work

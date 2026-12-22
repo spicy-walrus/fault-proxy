@@ -161,11 +161,12 @@ struct Wanted {
 const OURS: &str = "studio-";
 
 fn rule(id: &str, wanted: &Wanted) -> Option<Value> {
+    // Such a write is sent again, by the browser itself or with a tap, and that one could be real.
+    let sent_again = wanted.once && fault_proxy::engine::is_write(&wanted.method);
     let (action, how) = match wanted.fault {
-        Fault::Error { status } if (400..600).contains(&status) => ("respond", json!({ "status": status })),
+        Fault::Error { status } if (400..600).contains(&status) && !sent_again => ("respond", json!({ "status": status })),
         Fault::Slow { ms } if (1..=60_000).contains(&ms) => ("throttle", json!({ "latency_ms": ms })),
-        // A browser sends a request again by itself when its connection breaks. For a write that one would be real.
-        Fault::NoConnection if !(wanted.once && fault_proxy::engine::is_write(&wanted.method)) => ("fail", json!({ "kind": "reset" })),
+        Fault::NoConnection if !sent_again => ("fail", json!({ "kind": "reset" })),
         _ => return None,
     };
     let limits = if wanted.once { json!({ "times": 1 }) } else { json!({}) };
@@ -394,6 +395,10 @@ struct Check {
     rule: Option<Value>,
     /// The newest request it handled (`Flow`).
     served: Option<Value>,
+    /// The first one like it that began after it had ended: what the app did next.
+    next: Option<Value>,
+    /// When the session began, in Unix ms.
+    started_ms: u64,
 }
 
 async fn check_in(client: &Client, session: &str, flow: u64, id: Option<&str>) -> Result<Check, Problem> {
@@ -406,17 +411,61 @@ async fn check_in(client: &Client, session: &str, flow: u64, id: Option<&str>) -
         (404, _) => return Err(Problem::Ended),
         _ => return Err(Problem::Unsure),
     };
-    let mut check = Check::default();
+    let mut check = Check { started_ms: found["started_ms"].as_u64().unwrap_or_default(), ..Default::default() };
     if let Some(id) = id {
         check.rule = found["rules"].as_array_mut().and_then(|rules| rules.iter_mut().find(|r| r["id"] == id)).map(Value::take);
         if let (200, mut page) = ask(client, "GET", &format!("{base}/flows?limit=1&rule={id}"), None).await? {
             check.served = page["flows"].get_mut(0).map(Value::take);
+        }
+        if let Some(served) = &check.served {
+            check.next = next(client, &base, served).await?;
         }
     }
     if let (200, explained) = ask(client, "GET", &format!("{base}/flows/{flow}/explain"), None).await? {
         check.explained = Some(explained);
     }
     Ok(check)
+}
+
+/// The first request to the same method, host and path that began after `served` had ended. One that was under way already
+/// is no answer to what the app got.
+async fn next(client: &Client, base: &str, served: &Value) -> Result<Option<Value>, Problem> {
+    let text = |key: &str| served[key].as_str().map(str::to_string);
+    // As a filter, `{x}` and `*` would mean something else.
+    let path = text("path").filter(|p| !p.contains(['{', '*']));
+    let query = fault_proxy::client::query(&[("limit", Some("100".into())), ("since", served["id"].as_u64().map(|id| id.to_string())), ("method", text("method")), ("host", text("host")), ("path", path)]);
+    let (200, mut page) = ask(client, "GET", &format!("{base}/flows?{query}"), None).await? else { return Ok(None) };
+    let end = served["at_ms"].as_u64().unwrap_or_default() + served["duration_ms"].as_u64().unwrap_or_default();
+    let later = page["flows"].as_array_mut().map(std::mem::take).unwrap_or_default();
+    Ok(later.into_iter().filter(|f| f["path"] == served["path"] && f["at_ms"].as_u64() >= Some(end)).min_by_key(|f| f["at_ms"].as_u64()))
+}
+
+/// What is known about a session's way in, for a window that has nothing to show yet. `About` in setup.ts.
+#[derive(serde::Serialize, Debug, PartialEq)]
+struct About {
+    port: Option<u64>,
+    peer: Option<String>,
+    address: Option<std::net::IpAddr>,
+}
+
+async fn about_in(client: &Client, session: &str) -> Result<(u64, About), Problem> {
+    fault_proxy::sessions::check_name(session).map_err(|_| Problem::Refused)?;
+    match ask(client, "GET", &format!("/v1/sessions/{session}"), None).await? {
+        (200, s) => {
+            // The address on the default route. Nothing is sent: connecting a UDP socket only picks one.
+            let address = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|s| s.connect("192.0.2.1:9").and(s.local_addr())).ok().map(|a| a.ip());
+            let about = About { port: s["client"]["port"].as_u64(), peer: s["client"]["wireguard_peer"].as_str().map(str::to_string), address };
+            Ok((s["started_ms"].as_u64().unwrap_or_default(), about))
+        }
+        (404, _) => Err(Problem::Ended),
+        _ => Err(Problem::Unsure),
+    }
+}
+
+/// When the session began (Unix ms), and how something can be pointed at it.
+#[tauri::command]
+async fn about(session: String) -> Result<(u64, About), Problem> {
+    about_in(&client(), &session).await
 }
 
 /// What the rules would do with a request seen before, and how a rule armed here stands. It changes nothing.
@@ -476,7 +525,7 @@ fn main() {
             app.manage(Faults { journal: Mutex::new(journal), ..Default::default() });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![daemon, watch, check, arm, undo, left, close, stay, editing, answer::answer, answer::compare, answer::keep, answer::change])
+        .invoke_handler(tauri::generate_handler![daemon, watch, check, arm, undo, left, close, stay, editing, about, answer::answer, answer::compare, answer::keep, answer::change])
         .build(tauri::generate_context!())
         .expect("zesty Studio could not start")
         .run(|app, event| {
@@ -663,13 +712,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_write_is_never_cut_off_just_once() {
-        // The browser sends it again by itself, and that one would be real.
-        for (method, once, made) in [("POST", true, false), ("POST", false, true), ("delete", true, false), ("GET", true, true), ("HEAD", true, true)] {
-            let cut = Wanted { method: method.into(), ..wanted(json!({"kind": "no_connection"}), once) };
-            assert_eq!(rule("studio-1", &cut).is_some(), made, "{method} {once}");
+    fn a_write_is_never_failed_or_cut_off_just_once() {
+        // It is sent again, by the browser itself or with a tap, and that one could be real.
+        for fault in [json!({"kind": "no_connection"}), json!({"kind": "error", "status": 503})] {
+            for (method, once, made) in [("POST", true, false), ("POST", false, true), ("delete", true, false), ("GET", true, true), ("HEAD", true, true)] {
+                let wanted = Wanted { method: method.into(), ..wanted(fault.clone(), once) };
+                assert_eq!(rule("studio-1", &wanted).is_some(), made, "{method} {once} {fault}");
+            }
         }
-        assert!(rule("studio-1", &Wanted { method: "POST".into(), ..wanted(json!({"kind": "error", "status": 503}), true) }).is_some());
+        assert!(rule("studio-1", &Wanted { method: "POST".into(), ..wanted(json!({"kind": "slow", "ms": 2000}), true) }).is_some());
     }
 
     #[test]
@@ -878,7 +929,7 @@ pub(crate) mod tests {
             (vec![session(json!([{"id": "studio-1", "remaining": 1}])), none(), none()], 1, 1),
             (vec![session(json!([{"id": "studio-1", "remaining": null}])), none(), none()], 1, 1),
             (vec![session(json!([{"id": "studio-1", "remaining": 0, "hits": 1}])), none(), none(), (200, json!({}))], 0, 1), // held
-            (vec![session(json!([{"id": "studio-1", "remaining": 0, "hits": 1}])), (200, json!({"flows": [{"id": 5}]})), none(), (200, json!({}))], 0, 0),
+            (vec![session(json!([{"id": "studio-1", "remaining": 0, "hits": 1}])), (200, json!({"flows": [{"id": 5}]})), none(), none(), (200, json!({}))], 0, 0),
             (vec![session(json!([])), none(), none(), none()], 0, 0),
             (vec![none(), none()], 0, 0),
             (vec![(500, json!({}))], 0, 1),
@@ -891,6 +942,41 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn what_came_next_began_after_the_served_one_had_ended() {
+        let served = json!({"id": 5, "method": "GET", "host": "h", "path": "/a b", "at_ms": 1000, "duration_ms": 500});
+        let flow = |id: u64, at_ms: u64, path: &str| json!({"id": id, "at_ms": at_ms, "path": path});
+        for (later, found) in [
+            // Newest first, as the daemon lists them. The one that began at 1499 was under way already.
+            (vec![flow(9, 3000, "/a b"), flow(8, 1500, "/a b"), flow(7, 2000, "/a b"), flow(6, 1499, "/a b")], Some(8)),
+            (vec![flow(6, 1499, "/a b")], None),
+            (vec![flow(6, 2000, "/other")], None),
+            (vec![], None),
+        ] {
+            let (got, requests) = answered(vec![(200, json!({ "flows": later }))], async |c| next(&c, "/v1/sessions/phone", &served).await);
+            assert_eq!(got.unwrap().map(|f| f["id"].as_u64().unwrap()), found);
+            assert_eq!(asked(&requests), ["GET /v1/sessions/phone/flows?limit=100&since=5&method=GET&host=h&path=/a%20b"]);
+        }
+        // A path that would be read as a pattern is compared here only.
+        let odd = json!({"id": 5, "method": "GET", "host": "h", "path": "/a/{x}", "at_ms": 0, "duration_ms": 0});
+        let (got, requests) = answered(vec![(200, json!({"flows": [flow(6, 1, "/a/1"), flow(7, 2, "/a/{x}")]}))], async |c| next(&c, "/v1/sessions/phone", &odd).await);
+        assert_eq!((got.unwrap().unwrap()["id"].as_u64(), requests[0].contains("path=")), (Some(7), false));
+        assert_eq!(answered(vec![(500, json!({}))], async |c| next(&c, "/v1/sessions/phone", &odd).await).0, Ok(None));
+    }
+
+    #[test]
+    fn a_session_says_how_it_can_be_reached() {
+        let (got, requests) = answered(vec![(200, json!({"started_ms": 9, "client": {"port": 4000, "wireguard_peer": "pixel"}}))], async |c| about_in(&c, "phone").await);
+        let (started, about) = got.unwrap();
+        assert_eq!((started, about.port, about.peer.as_deref()), (9, Some(4000), Some("pixel")));
+        assert_eq!(asked(&requests), ["GET /v1/sessions/phone"]);
+        let (got, _) = answered(vec![(200, json!({"client": {}}))], async |c| about_in(&c, "phone").await);
+        assert!(matches!(got.unwrap(), (0, About { port: None, peer: None, .. })));
+        assert_eq!(answered(vec![(404, json!({}))], async |c| about_in(&c, "phone").await).0, Err(Problem::Ended));
+        assert_eq!(answered(vec![(500, json!({}))], async |c| about_in(&c, "phone").await).0, Err(Problem::Unsure));
+        assert_eq!(answered(vec![], async |c| about_in(&c, "a/b").await).0, Err(Problem::Refused));
+    }
+
     /// The command as the page calls it: refused before anything is sent.
     #[test]
     fn the_page_may_not_ask_about_another_rule() {
@@ -899,13 +985,13 @@ pub(crate) mod tests {
 
     #[test]
     fn a_check_gives_the_rule_what_it_served_and_what_would_happen() {
-        let session = || (200, json!({"rules": [{"id": "other", "hits": 9}, {"id": "studio-1", "hits": 1}]}));
-        let (check, requests) = answered(vec![session(), (200, json!({"flows": [{"id": 5}]})), (200, json!({"result": "r"}))], async |c| check_in(&c, "phone", 3, Some("studio-1")).await);
-        assert_eq!(check, Ok(Check { explained: Some(json!({"result": "r"})), rule: Some(json!({"id": "studio-1", "hits": 1})), served: Some(json!({"id": 5})) }));
-        assert_eq!(asked(&requests), ["GET /v1/sessions/phone", "GET /v1/sessions/phone/flows?limit=1&rule=studio-1", "GET /v1/sessions/phone/flows/3/explain"]);
+        let session = || (200, json!({"started_ms": 9, "rules": [{"id": "other", "hits": 9}, {"id": "studio-1", "hits": 1}]}));
+        let (check, requests) = answered(vec![session(), (200, json!({"flows": [{"id": 5}]})), (200, json!({"flows": []})), (200, json!({"result": "r"}))], async |c| check_in(&c, "phone", 3, Some("studio-1")).await);
+        assert_eq!(check, Ok(Check { explained: Some(json!({"result": "r"})), rule: Some(json!({"id": "studio-1", "hits": 1})), served: Some(json!({"id": 5})), next: None, started_ms: 9 }));
+        assert_eq!(asked(&requests), ["GET /v1/sessions/phone", "GET /v1/sessions/phone/flows?limit=1&rule=studio-1", "GET /v1/sessions/phone/flows?limit=100&since=5", "GET /v1/sessions/phone/flows/3/explain"]);
 
         // Before arming there is no rule to ask about, and a request the daemon dropped can't be explained.
-        assert_eq!(answered(vec![session(), (404, json!({}))], async |c| check_in(&c, "phone", 3, None).await).0, Ok(Check::default()));
+        assert_eq!(answered(vec![session(), (404, json!({}))], async |c| check_in(&c, "phone", 3, None).await).0, Ok(Check { started_ms: 9, ..Default::default() }));
         assert_eq!(answered(vec![(200, json!({"rules": []})), (200, json!({"flows": []})), (404, json!({}))], async |c| check_in(&c, "phone", 3, Some("studio-1")).await).0, Ok(Check::default()));
         assert_eq!(answered(vec![(404, json!({}))], async |c| check_in(&c, "phone", 3, None).await).0, Err(Problem::Ended));
         assert_eq!(answered(vec![(500, json!({}))], async |c| check_in(&c, "phone", 3, None).await).0, Err(Problem::Unsure));

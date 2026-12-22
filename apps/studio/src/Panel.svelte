@@ -16,10 +16,10 @@
   aside {
     display: flex;
     flex-direction: column;
-    flex: 0 0 300px;
+    flex: 0 0 288px; /* its three buttons side by side */
     overflow: auto;
     border-left: 1px solid var(--line);
-    padding: 14px 18px;
+    padding: 14px;
     background: var(--side);
   }
   .wide {
@@ -31,11 +31,14 @@
     bottom: -14px;
     display: flex;
     flex-wrap: wrap;
-    gap: 10px;
+    gap: 8px;
     margin-bottom: -14px;
     border-top: 1px solid var(--line);
     padding: 10px 0 14px;
     background: var(--side);
+  }
+  aside :global(.buttons button) {
+    padding-inline: 9px;
   }
   aside :global(.buttons p) {
     flex: 1 0 100%;

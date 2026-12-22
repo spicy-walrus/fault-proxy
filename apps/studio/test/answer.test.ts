@@ -84,7 +84,7 @@ test("each refusal has words of its own", () => {
 const armed = (outcome: string, more: Partial<Flow> = {}, fault: Partial<Fault> = {}): Armed => ({
   id: "studio-1", arm: 7, session: "phone", flow: 1,
   wanted: { host: "api.example.com", method: "GET", path: "/v1/bills", once: true, fault: { kind: "answer", edits: 2, status: null, instead: false, ...fault } as Fault },
-  check: { explained: null, rule: { id: "studio-1", arm: 7, matches: 1, hits: 1, remaining: 0 }, served: flow(9, { outcome, ...more }) },
+  check: { explained: null, next: null, started_ms: 0, rule: { id: "studio-1", arm: 7, matches: 1, hits: 1, remaining: 0 }, served: flow(9, { outcome, ...more }) },
 });
 
 test("what became of a change, in words", () => {

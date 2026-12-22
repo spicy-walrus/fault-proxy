@@ -2,12 +2,14 @@
 //! PATH holds neither real one: no test can reach a device or this machine's settings.
 #![allow(clippy::unwrap_used)]
 
-use std::io::BufRead as _;
+use std::io::{BufRead as _, Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
+use tokio_rustls::rustls;
 
 const RULES: &str = "version: 1\ntargets: [api.example.test]\nrules:\n  - id: r\n    match: { path: /x }\n    respond: { status: 200 }\n";
 const SERIAL: &str = "PRIVATESERIAL1";
@@ -109,15 +111,22 @@ impl Bench {
         std::fs::read_to_string(self.dir.join("bin/adb-state").join(serial)).unwrap().trim().to_string()
     }
 
-    /// GET https://api.example.test/x by the session's port, trusting the CA only if `trust`.
-    fn curl(&self, port: &Value, trust: bool) -> bool {
-        let mut c = Command::new("/usr/bin/curl");
-        c.env_clear();
-        if trust {
-            c.arg("--cacert").arg(self.dir.join("home/ca.pem"));
-        }
-        c.args(["-sS", "-m", "10", "-o", "/dev/null", "--noproxy", "", "--proxy", &format!("http://127.0.0.1:{port}"), "https://api.example.test/x"]).output().unwrap().status.success()
+    /// GET https://api.example.test/x by the session's port, trusting the CA.
+    fn curl(&self, port: &Value) -> bool {
+        Command::new("/usr/bin/curl").env_clear().arg("--cacert").arg(self.dir.join("home/ca.pem")).args(["-sS", "-m", "10", "-o", "/dev/null", "--noproxy", "", "--proxy", &format!("http://127.0.0.1:{port}"), "https://api.example.test/x"]).output().unwrap().status.success()
     }
+}
+
+/// An app that trusts no CA of ours, and says so. Not curl: whether that sends an alert depends on its version.
+fn refuse(port: &Value) {
+    let mut sock = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+    sock.write_all(b"CONNECT api.example.test:443 HTTP/1.1\r\n\r\n").unwrap();
+    sock.read_exact(&mut [0; 39]).unwrap();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider())).with_safe_default_protocol_versions().unwrap().with_root_certificates(rustls::RootCertStore::empty()).with_no_client_auth();
+    let mut tls = rustls::ClientConnection::new(Arc::new(config), "api.example.test".try_into().unwrap()).unwrap();
+    let refused = tls.complete_io(&mut sock).unwrap_err();
+    assert!(refused.to_string().contains("UnknownIssuer"), "{refused}");
+    let _ = sock.read_to_end(&mut Vec::new()); // until the daemon has read it
 }
 
 #[test]
@@ -261,10 +270,10 @@ fn traffic_is_a_devices_only_while_its_port_is_its_own() {
     assert_eq!((&one["id"], &one["kind"], &one["session"], &one["shared"], &one["ca_placed"]), (&json!(format!("android:{SERIAL}")), &json!("android"), &json!("a"), &json!(false), &json!(false)));
     assert!(one["decrypted"].is_null() && one["connected_ms_ago"].is_null(), "attached is no proof of traffic: {one}");
 
-    assert!(!b.curl(&one["port"], false));
+    refuse(&one["port"]);
     let refused = &b.checks(&d, "tls_handshake")[0];
     assert!(refused["problem"] == "An app refused our certificate." && refused["detail"].as_str().unwrap().contains("UnknownCA"), "{refused}");
-    assert!(b.curl(&one["port"], true));
+    assert!(b.curl(&one["port"]));
     assert_eq!(b.checks(&d, "tls_handshake"), Vec::<Value>::new(), "a newer request was read");
     let all = b.devices(&d.control);
     assert!(all.len() == 1 && all[0]["decrypted"]["host"] == "api.example.test", "one row, not another for its port: {all:?}");
@@ -281,7 +290,7 @@ fn traffic_is_a_devices_only_while_its_port_is_its_own() {
     b.ok(&d, &["device", "detach", SERIAL]);
     let left = b.devices(&d.control).remove(0);
     assert!(left["shared"] == false && left["decrypted"].is_null(), "{left}");
-    assert!(b.curl(&left["port"], true));
+    assert!(b.curl(&left["port"]));
     assert_eq!(b.devices(&d.control)[0]["decrypted"]["host"], "api.example.test");
 }
 
@@ -316,8 +325,8 @@ fn a_devices_name_stays_out_of_the_log_the_har_and_the_saved_run() {
     let peer = &b.checks(&d, "wireguard_peer")[0];
     assert!(peer["status"] == "warn" && peer["device"] == "wireguard:privatepeer", "{peer}");
     let port = listed.iter().find(|x| x["kind"] == "android").unwrap()["port"].clone();
-    assert!(!b.curl(&port, false));
-    assert!(b.curl(&port, true));
+    refuse(&port);
+    assert!(b.curl(&port));
     let har = b.ok(&d, &["--session", "a", "har"]) + &b.ok(&d, &["--session", "a", "flows"]);
     assert!(har.contains("api.example.test"), "{har}");
     let log = std::fs::read_to_string(b.dir.join("log")).unwrap();

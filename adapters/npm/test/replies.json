@@ -146,10 +146,10 @@
         ]
       },
       "HandshakeFailed": {
-        "description": "A TLS handshake the client began and didn't finish.",
+        "description": "A TLS connection that ended before the client sent anything in it: during the handshake, or right after.",
         "properties": {
           "alert": {
-            "description": "The TLS alert the client answered with. `UnknownCA`, `BadCertificate`, `CertificateUnknown`, `CertificateExpired`,\n`CertificateRevoked`, `UnsupportedCertificate` and `AccessDenied` mean the app refused the certificate: it\ndoesn't trust the CA, or pins its own. Any other means something else went wrong. Absent: the app gave no\nreason. Some refuse a certificate that way, any app that cancels a request looks the same, and so does one that\noffers no TLS version or cipher we have.",
+            "description": "The TLS alert the client answered with. `UnknownCA`, `BadCertificate`, `CertificateUnknown`, `CertificateExpired`,\n`CertificateRevoked`, `UnsupportedCertificate` and `AccessDenied` mean the app refused the certificate: it\ndoesn't trust the CA, or pins its own. Any other means something else went wrong. Absent: the app gave no\nreason. Some refuse a certificate that way, often those that pin their own. An app that cancels a request, never\nuses a connection it opened, or offers no TLS version or cipher we have looks the same.",
             "type": [
               "string"
             ]

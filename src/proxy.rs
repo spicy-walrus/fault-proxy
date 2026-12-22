@@ -28,7 +28,7 @@ use rama::matcher::match_fn;
 use rama::service::service_fn;
 use rama::net::client::pool::{PoolPartition, ReuseKey};
 use rama::net::client::{ConnectRequest, ProxyRoute};
-use rama::net::stream::layer::{BytesRWTrackerHandle, OutgoingBytesTrackerLayer};
+use rama::net::stream::layer::{BytesRWTracker, BytesRWTrackerHandle, OutgoingBytesTrackerLayer};
 use rama::tls::client::{ServerVerifyMode, TlsClientConfig, TlsPoolId};
 use rama::tls::rustls::dep::rustls::pki_types::CertificateDer;
 use rama::tls::rustls::server::{RustlsServerConfigExt, TlsAcceptorLayer};
@@ -303,18 +303,19 @@ impl Tunnel {
     }
 }
 
-/// Notes that the TLS handshake finished, then hands the connection on.
+/// Counts what the client sends once the TLS handshake is over.
 struct Shaken<S> {
     http: S,
-    shaken: Arc<AtomicBool>,
+    sent: Arc<OnceLock<BytesRWTrackerHandle>>,
 }
 
-impl<S: Service<IO>, IO: Send + 'static> Service<IO> for Shaken<S> {
+impl<S: Service<BytesRWTracker<IO>>, IO: ExtensionsRef + Send + 'static> Service<IO> for Shaken<S> {
     type Output = S::Output;
     type Error = S::Error;
 
     fn serve(&self, io: IO) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
-        self.shaken.store(true, Ordering::Relaxed);
+        let io = BytesRWTracker::new(io);
+        let _ = self.sent.set(io.handle());
         self.http.serve(io)
     }
 }
@@ -325,7 +326,7 @@ where
 {
     let abort = io.abort.clone();
     let visit = Arc::new(visit);
-    let (hello, shaken) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (hello, sent) = (Arc::new(AtomicBool::new(false)), Arc::new(OnceLock::new()));
     let resolver = Arc::new(Hello { ca: shared.ca.clone(), came: hello.clone() });
     let tls = TlsServerConfig::new().with_alpn_http_auto().with_modify_rustls_config(move |mut config| {
         config.cert_resolver = resolver.clone();
@@ -354,13 +355,16 @@ where
     };
     let http = HttpServer::auto(shared.scope.clone())
         .service((RemoveRequestHeaderLayer::hop_by_hop(), RemoveResponseHeaderLayer::hop_by_hop()).into_layer(handler));
-    let http = Shaken { http, shaken: shaken.clone() };
-    TlsAcceptorLayer::new(tls).into_layer(http).serve(io).await.map_err(|e| {
-        if hello.load(Ordering::Relaxed) && !shaken.load(Ordering::Relaxed) {
-            visit.handshake_failed(&host, &*e);
+    let http = Shaken { http, sent: sent.clone() };
+    let mut served = TlsAcceptorLayer::new(tls).into_layer(http).serve(io).await;
+    // A client can also refuse the certificate once the handshake is over (OkHttp's pins, newer curl): it leaves unheard.
+    if hello.load(Ordering::Relaxed) && sent.get().is_none_or(|sent| sent.read() == 0) {
+        served = served.and(Err("the connection ended after the TLS handshake, before a request".into()));
+        if let Err(e) = &served {
+            visit.handshake_failed(&host, &**e);
         }
-        anyhow!("{e}")
-    })
+    }
+    served.map_err(|e| anyhow!("{e}"))
 }
 
 fn json_response(status: StatusCode, body: &str) -> Response {

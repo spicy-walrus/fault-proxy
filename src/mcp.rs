@@ -458,9 +458,14 @@ impl FaultProxyMcp {
         }
     }
 
-    #[tool(description = "The session's rules with match counts, hits and remaining limits, and each rule as armed. `withheld` points at values left out (private, text or large): arm it again only when that is empty.", annotations(read_only_hint = true, open_world_hint = false))]
+    #[tool(description = "Armed rules with match counts, hits and remaining limits.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn rule_list(&self) -> Result<CallToolResult, McpError> {
-        self.api("GET", &format!("{}/rules", self.s()), None).await
+        // From the session's own reply: `/rules` also holds each rule, whose fixtures don't belong in an agent's context.
+        match self.client.call("GET", &self.s(), None).await {
+            Ok((200, session)) => Ok(CallToolResult::structured(json!({"rules": session["rules"]}))),
+            Ok((_, value)) => Ok(CallToolResult::structured_error(value)),
+            Err(e) => Err(McpError::internal_error(format!("{e:#}"), None)),
+        }
     }
 
     #[tool(description = "Disarm one rule by id.", annotations(idempotent_hint = true, open_world_hint = false))]
@@ -693,6 +698,14 @@ mod tests {
         assert_eq!(leftovers, 0, "no file left behind");
         let no_path = mcp.session_end(Parameters(SessionEnd { name: "lane".into(), har_path: None, har_share: Some(true) })).await;
         assert!(no_path.is_err(), "har_share without har_path is refused before anything is asked");
+    }
+
+    #[tokio::test]
+    async fn listing_rules_never_asks_for_the_rules_themselves() {
+        let (addr, seen) = old_daemon().await;
+        let out = FaultProxyMcp::new(Client::new(addr, "x".into()), "lane").rule_list().await.unwrap();
+        assert_eq!(out.structured_content.unwrap().as_object().unwrap().keys().collect::<Vec<_>>(), ["rules"], "nothing else of the session");
+        assert_eq!(*seen.lock().unwrap(), ["GET /v1/sessions/lane HTTP/1.1"], "`/rules` holds each rule, fixtures included");
     }
 
     #[test]

@@ -469,8 +469,15 @@
             ]
           },
           "rule": {
-            "$ref": "#/$defs/Rule",
-            "description": "The rule as it was armed, except the values `withheld` points at. `body_file` is the path, never its contents."
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Rule"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The rule as it was armed, except the values `withheld` points at. `body_file` is the path, never its contents.\nAbsent when it is too large for this reply (`withheld` is then `[\"\"]`, the whole rule)."
           },
           "withheld": {
             "description": "JSON Pointers into `rule`: values replaced by a note, because they may be private, are text, or are too large.\nArm the rule again only when this is empty.",
@@ -486,7 +493,6 @@
           "matches",
           "hits",
           "remaining",
-          "rule",
           "withheld"
         ],
         "type": "object"

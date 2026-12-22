@@ -1,16 +1,16 @@
 //! An armed rule as `GET .../rules` returns it: enough to show, copy and arm again. A rule can hold a credential in a
-//! match or a customer's data in a fixture, and everyone with the control secret can read this (an AI agent's context
-//! included), so what looks private, can't be checked or is large stays in the daemon, and `withheld` says where.
+//! match or a customer's data in a fixture, and everyone with the control secret can read this, so what looks private
+//! by its name, can't be checked or is large stays in the daemon, and `withheld` says where.
 
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::capture::redact_value;
 use crate::engine::RuleStatus;
-use crate::rules::{Action, HeaderMatch, QueryMatch, Rule, secret_header};
+use crate::rules::{Action, HeaderMatch, QueryMatch, Rule, SECRET_NAMES};
 
-/// The JSON a rule may return, bodies and rewrites together: a list of rules stays small enough to poll.
-const CONTENT_MAX: usize = 16 * 1024;
+/// The bytes of rules one reply holds, as JSON and all its rules together: it stays small enough to poll.
+const REPLY_MAX: usize = 64 * 1024;
 const REDACTED: &str = "[redacted]";
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
@@ -18,7 +18,9 @@ pub struct ArmedRule {
     #[serde(flatten)]
     pub status: RuleStatus,
     /// The rule as it was armed, except the values `withheld` points at. `body_file` is the path, never its contents.
-    pub rule: Rule,
+    /// Absent when it is too large for this reply (`withheld` is then `[""]`, the whole rule).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule: Option<Rule>,
     /// JSON Pointers into `rule`: values replaced by a note, because they may be private, are text, or are too large.
     /// Arm the rule again only when this is empty.
     pub withheld: Vec<String>,
@@ -33,7 +35,7 @@ struct Shown<'a> {
 impl Shown<'_> {
     fn private(&self, name: &str) -> bool {
         let name = name.to_ascii_lowercase();
-        secret_header(&name) || self.keys.iter().any(|k| name.contains(&k.to_ascii_lowercase()))
+        self.keys.iter().any(|k| name.contains(&k.to_ascii_lowercase()))
     }
 
     /// `at` ends in the header's or query field's own name.
@@ -45,14 +47,15 @@ impl Shown<'_> {
     }
 
     /// Text can't be checked for private values, as in body capture.
-    fn text(&mut self, at: &str, text: &mut Option<String>) {
-        if let Some(t) = text {
-            *t = format!("[{} bytes of text, not returned]", t.len());
-            self.withheld.push(at.into());
-        }
+    fn text(&mut self, at: &str, text: &mut String) {
+        *text = format!("[{} bytes of text, not returned]", text.len());
+        self.withheld.push(at.into());
     }
 
     fn json(&mut self, at: &str, value: &mut Value) {
+        if let Value::String(text) = value {
+            return self.text(at, text); // text, whichever field it was written in
+        }
         let size = value.to_string().len();
         if size > self.budget {
             *value = json!(format!("[{size} bytes of JSON, not returned]"));
@@ -78,10 +81,16 @@ impl Shown<'_> {
     }
 }
 
+/// The rules of one reply. `redact`: the session's redaction keys.
+pub fn rules(rules: Vec<(RuleStatus, Rule)>, redact: &[String]) -> Vec<ArmedRule> {
+    let keys: Vec<String> = redact.iter().cloned().chain(SECRET_NAMES.map(String::from)).collect();
+    let mut left = REPLY_MAX;
+    rules.into_iter().map(|(status, rule)| ArmedRule::new(status, rule, &keys, &mut left)).collect()
+}
+
 impl ArmedRule {
-    /// `keys`: the session's redaction keys.
-    pub fn new(status: RuleStatus, mut rule: Rule, keys: &[String]) -> Self {
-        let mut s = Shown { keys, budget: CONTENT_MAX, withheld: Vec::new() };
+    fn new(status: RuleStatus, mut rule: Rule, keys: &[String], left: &mut usize) -> Self {
+        let mut s = Shown { keys, budget: *left, withheld: Vec::new() };
         for (name, v) in &mut rule.matcher.headers {
             s.named("/match/headers", name, v, HeaderMatch::Equals(REDACTED.into()));
         }
@@ -106,7 +115,9 @@ impl ArmedRule {
                     if let Some(v) = &mut answer.body {
                         s.json(&format!("{at}/body"), v);
                     }
-                    s.text(&format!("{at}/body_text"), &mut answer.body_text);
+                    if let Some(t) = &mut answer.body_text {
+                        s.text(&format!("{at}/body_text"), t);
+                    }
                 }
             }
             Action::Forward(f) => {
@@ -122,10 +133,20 @@ impl ArmedRule {
                     }
                 }
             }
-            Action::Fail(f) => s.text("/fail/body_text", &mut f.body_text),
+            Action::Fail(f) => {
+                if let Some(t) = &mut f.body_text {
+                    s.text("/fail/body_text", t);
+                }
+            }
             Action::Throttle(_) | Action::Block(_) | Action::Pass(_) => {}
         }
-        Self { status, rule, withheld: s.withheld }
+        // Everything else counts too: a header value, a description or a pattern can be as large as a body.
+        let size = json!(rule).to_string().len();
+        if size > *left {
+            return Self { status, rule: None, withheld: vec![String::new()] };
+        }
+        *left -= size;
+        Self { status, rule: Some(rule), withheld: s.withheld }
     }
 }
 
@@ -134,13 +155,74 @@ impl ArmedRule {
 mod tests {
     use super::*;
 
-    fn shown_with(rule: Value, keys: &[String]) -> Value {
-        let status = RuleStatus { id: "r1".into(), arm: 1, matches: 0, hits: 0, remaining: None };
-        json!(ArmedRule::new(status, serde_json::from_value(rule).unwrap(), keys))
+    fn listed(armed: Vec<Value>, redact: &[&str]) -> Vec<Value> {
+        let status = |id: usize| RuleStatus { id: format!("r{id}"), arm: 1, matches: 0, hits: 0, remaining: None };
+        let armed = armed.into_iter().enumerate().map(|(i, r)| (status(i + 1), serde_json::from_value(r).unwrap())).collect();
+        let redact = crate::capture::redact_keys(&redact.iter().map(|k| k.to_string()).collect::<Vec<_>>());
+        rules(armed, &redact).into_iter().map(|r| json!(r)).collect()
     }
 
     fn shown(rule: Value) -> Value {
-        shown_with(rule, &crate::capture::CaptureConfig::default().redact)
+        listed(vec![rule], &[]).remove(0)
+    }
+
+    /// Every place a rule can hold a value under a name: the pointer `withheld` gives for it, and the rule.
+    fn places(name: &str, v: &str) -> Vec<(String, Value)> {
+        let nested = json!({"data": [{name: v}]});
+        let rewrite = |rw: Value| json!({"match": {}, "forward": {"rewrite": rw}});
+        vec![
+            (format!("/match/headers/{name}"), json!({"match": {"headers": {name: v}}, "block": {}})),
+            (format!("/match/headers/{name}"), json!({"match": {"headers": {name: {"regex": v}}}, "block": {}})),
+            (format!("/match/query/{name}"), json!({"match": {"query": {name: v}}, "block": {}})),
+            ("/match/body/0/equals".into(), json!({"match": {"body": [{"pointer": format!("/{name}"), "equals": [v]}]}, "block": {}})),
+            ("/match/body/0/equals".into(), json!({"match": {"body": [{"pointer": "/user", "equals": nested}]}, "block": {}})),
+            (format!("/respond/headers/{name}"), json!({"match": {}, "respond": {"headers": {name: v}}})),
+            ("/respond/body".into(), json!({"match": {}, "respond": {"body": nested}})),
+            (format!("/respond/sequence/0/headers/{name}"), json!({"match": {}, "respond": {"sequence": [{"headers": {name: v}}]}})),
+            ("/respond/sequence/0/body".into(), json!({"match": {}, "respond": {"sequence": [{"body": nested}]}})),
+            (format!("/forward/rewrite/headers/{name}"), rewrite(json!({"headers": {name: v}}))),
+            ("/forward/rewrite/merge".into(), rewrite(json!({"merge": nested}))),
+            ("/forward/rewrite/set/0/value".into(), rewrite(json!({"set": [{"pointer": format!("/{name}"), "value": [v]}]}))),
+            ("/forward/rewrite/set/0/value".into(), rewrite(json!({"set": [{"pointer": "/user", "value": nested}]}))),
+        ]
+    }
+
+    #[test]
+    fn a_secret_name_is_withheld_wherever_it_is_written() {
+        for name in ["Authorization", "api_key", "apiKey", "private_key", "oauth", "accessToken", "client_secret", "password", "passwd", "passcode", "pwd", "x-otp", "session_id", "Set-Cookie", "signature", "credentials", "jwt", "csrf", "bearer", "email", "Meter_No"] {
+            for (at, rule) in places(name, "PRIVATE") {
+                let v = listed(vec![rule], &["meter"]).remove(0);
+                assert_eq!(v["withheld"], json!([at]), "{name}: {v}");
+                assert!(!v.to_string().contains("PRIVATE"), "{name}: {v}");
+                assert!(v["rule"].pointer(&at).is_some(), "{at} points at something: {v}");
+            }
+        }
+        for (at, rule) in places("note", "kept") {
+            let v = shown(rule);
+            assert_eq!(v["withheld"], json!([]), "{at}: {v}");
+            assert!(v.to_string().contains("kept"), "{at}: {v}");
+        }
+    }
+
+    #[test]
+    fn text_is_withheld_whichever_field_it_is_in() {
+        for text in ["token=PRIVATE", r#"{"password":"PRIVATE"}"#] {
+            for (at, rule) in [
+                ("/match/body/0/equals", json!({"match": {"body": [{"pointer": "", "equals": text}]}, "block": {}})),
+                ("/respond/body", json!({"match": {}, "respond": {"body": text}})),
+                ("/respond/body_text", json!({"match": {}, "respond": {"body_text": text}})),
+                ("/respond/sequence/0/body", json!({"match": {}, "respond": {"sequence": [{"body": text}]}})),
+                ("/respond/sequence/0/body_text", json!({"match": {}, "respond": {"sequence": [{"body_text": text}]}})),
+                ("/forward/rewrite/merge", json!({"match": {}, "forward": {"rewrite": {"merge": text}}})),
+                ("/forward/rewrite/set/0/value", json!({"match": {}, "forward": {"rewrite": {"set": [{"pointer": "", "value": text}]}}})),
+                ("/fail/body_text", json!({"match": {}, "fail": {"kind": "malformed", "body_text": text}})),
+            ] {
+                let v = shown(rule);
+                assert_eq!(v["withheld"], json!([at]), "{v}");
+                assert_eq!(v["rule"].pointer(at).unwrap(), &json!(format!("[{} bytes of text, not returned]", text.len())));
+                assert!(!v.to_string().contains("PRIVATE"), "{v}");
+            }
+        }
     }
 
     #[test]
@@ -157,48 +239,40 @@ mod tests {
     }
 
     #[test]
-    fn what_may_be_private_stays_and_is_pointed_at() {
+    fn several_values_in_one_rule_are_each_pointed_at() {
         let v = shown(json!({
-            "match": {
-                "headers": {"Authorization": "PRIVATE", "X-Api-Key": {"regex": "PRIVATE"}, "x-email": "PRIVATE", "a/b~token": "PRIVATE", "accept": "kept"},
-                "query": {"access_token": "PRIVATE", "page": "kept"},
-                "body": [{"pointer": "/user/email", "equals": "PRIVATE"}, {"pointer": "/user", "equals": {"phone": "PRIVATE", "name": "kept"}}]
-            },
-            "respond": {
-                "headers": {"set-cookie": "PRIVATE", "x-a": "kept"}, "body": {"items": [{"email": "PRIVATE", "id": "kept"}]}, "body_text": "PRIVATE",
-                "sequence": [{"headers": {"set-cookie": "PRIVATE"}}, {"body": {"secret": "PRIVATE"}}, {"body_text": "PRIVATE"}]
-            }
+            "match": {"headers": {"a/b~token": "PRIVATE", "accept": "kept"}, "query": {"access_token": "PRIVATE", "page": "kept"}},
+            "respond": {"body": {"items": [{"email": "PRIVATE", "id": "kept"}]}, "sequence": [{"status": 200}, {"body_text": "PRIVATE"}]}
         }));
-        assert_eq!(v["withheld"], json!([
-            "/match/headers/Authorization", "/match/headers/X-Api-Key", "/match/headers/a~1b~0token", "/match/headers/x-email", "/match/query/access_token",
-            "/match/body/0/equals", "/match/body/1/equals", "/respond/headers/set-cookie", "/respond/body", "/respond/body_text",
-            "/respond/sequence/0/headers/set-cookie", "/respond/sequence/1/body", "/respond/sequence/2/body_text"
-        ]));
-        for at in v["withheld"].as_array().unwrap() {
-            assert!(v["rule"].pointer(at.as_str().unwrap()).is_some(), "{at} points at something");
-        }
+        assert_eq!(v["withheld"], json!(["/match/headers/a~1b~0token", "/match/query/access_token", "/respond/body", "/respond/sequence/1/body_text"]));
         assert!(!v.to_string().contains("PRIVATE"), "{v}");
-        assert_eq!(v.to_string().matches("kept").count(), 5, "the rest is there: {v}");
-        assert_eq!(v["rule"]["respond"]["body_text"], "[7 bytes of text, not returned]");
-
-        let v = shown(json!({"match": {}, "forward": {"rewrite": {"headers": {"cookie": "PRIVATE"}, "merge": {"card": "PRIVATE"}, "set": [{"pointer": "/token", "value": "PRIVATE"}, {"pointer": "/a", "value": {"iban": "PRIVATE"}}]}}}));
-        assert_eq!(v["withheld"], json!(["/forward/rewrite/headers/cookie", "/forward/rewrite/merge", "/forward/rewrite/set/0/value", "/forward/rewrite/set/1/value"]));
-        assert!(!v.to_string().contains("PRIVATE"), "{v}");
-
-        let v = shown(json!({"match": {}, "fail": {"kind": "malformed", "body_text": "PRIVATE"}}));
-        assert_eq!(v["withheld"], json!(["/fail/body_text"]));
-        assert!(!v.to_string().contains("PRIVATE"), "{v}");
-
-        let v = shown_with(json!({"match": {"headers": {"x-meter": "PRIVATE"}}, "respond": {"body": {"meter_no": "PRIVATE"}}}), &["Meter".into()]);
-        assert_eq!(v["withheld"], json!(["/match/headers/x-meter", "/respond/body"]), "the session's own keys");
-        assert!(!v.to_string().contains("PRIVATE"), "{v}");
+        assert_eq!(v.to_string().matches("kept").count(), 3, "the rest is there: {v}");
     }
 
     #[test]
-    fn a_rules_json_is_returned_up_to_a_total() {
-        let half = json!("x".repeat(CONTENT_MAX / 2 - 2)); // and its quotes
-        let v = shown(json!({"match": {}, "respond": {"body": half, "sequence": [{"body": half}, {"body": 7}]}}));
-        assert_eq!(v["withheld"], json!(["/respond/sequence/1/body"]), "two halves fit exactly, then nothing does");
-        assert_eq!(v["rule"]["respond"]["sequence"][1]["body"], "[1 bytes of JSON, not returned]");
+    fn one_reply_has_one_size_limit_and_everything_counts() {
+        let size = |r: &Value| json!(serde_json::from_value::<Rule>(r.clone()).unwrap()).to_string().len();
+        let filled = |make: &dyn Fn(String) -> Value, total: usize| make("x".repeat(total - size(&make(String::new()))));
+        let wide = |s: String| json!({"match": {}, "respond": {"body": {"a": s}}});
+        let half = filled(&wide, REPLY_MAX / 2);
+        let v = listed(vec![half.clone(), half.clone(), json!({"match": {}, "block": {}})], &[]);
+        assert_eq!((&v[0]["withheld"], &v[1]["withheld"]), (&json!([]), &json!([])), "two halves fit exactly");
+        assert_eq!((v[2].get("rule"), &v[2]["withheld"], &v[2]["id"]), (None, &json!([""]), &json!("r3")), "then nothing does, and it is still listed");
+
+        // A body too large alone leaves the rest of its rule, and room for the next one.
+        let v = listed(vec![json!({"match": {"path": "/big"}, "respond": {"status": 503, "body": ["x".repeat(REPLY_MAX)]}}), half], &[]);
+        assert_eq!((&v[0]["withheld"], &v[0]["rule"]["match"]["path"], &v[0]["rule"]["respond"]["status"]), (&json!(["/respond/body"]), &json!("/big"), &json!(503)));
+        assert_eq!(v[0]["rule"]["respond"]["body"], format!("[{} bytes of JSON, not returned]", REPLY_MAX + 4));
+        assert_eq!(v[1]["withheld"], json!([]));
+
+        for (what, make) in [
+            ("a description", &(|s| json!({"description": s, "match": {}, "block": {}})) as &dyn Fn(String) -> Value),
+            ("a header value", &|s| json!({"match": {}, "respond": {"headers": {"x-a": s}}})),
+            ("a pattern", &|s| json!({"match": {"path_regex": s}, "block": {}})),
+        ] {
+            assert_eq!(shown(filled(make, REPLY_MAX))["withheld"], json!([]), "{what} that just fits");
+            let v = shown(filled(make, REPLY_MAX + 1));
+            assert_eq!((v.get("rule"), &v["withheld"]), (None, &json!([""])), "{what} one byte over");
+        }
     }
 }

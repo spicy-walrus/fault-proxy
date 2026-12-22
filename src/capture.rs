@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 
 /// Keys whose values are replaced, matched case-insensitively as substrings of the key.
@@ -12,21 +12,12 @@ pub const DEFAULT_REDACT: &[&str] =
 pub const MAX_BODY_BYTES: usize = 256 * 1024;
 const MAX_BODIES: usize = 50;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct CaptureConfig {
-    /// Keys to redact; defaults to DEFAULT_REDACT.
-    #[serde(default = "default_redact")]
-    pub redact: Vec<String>,
-}
-
-fn default_redact() -> Vec<String> {
-    DEFAULT_REDACT.iter().map(|s| s.to_string()).collect()
-}
-
-impl Default for CaptureConfig {
-    fn default() -> Self {
-        Self { redact: default_redact() }
-    }
+/// The keys a session redacts: the defaults and `more`, never `more` in their place (asking for one more key must not
+/// unmask emails).
+pub fn redact_keys(more: &[String]) -> Vec<String> {
+    let mut keys = DEFAULT_REDACT.iter().map(|s| s.to_string()).collect();
+    add_keys(&mut keys, more.iter().cloned());
+    keys
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -131,13 +122,13 @@ mod tests {
     #[test]
     fn redacts_nested_keys_case_insensitively_and_refuses_non_json() {
         let body = br#"{"accounts":[{"id":7,"Email":"a@b.c","balance":12.5,"contact":{"mobilePhone":"021"}}],"accessToken":"x"}"#;
-        let (v, hit) = redact_json(body, &default_redact()).unwrap();
+        let (v, hit) = redact_json(body, &redact_keys(&[])).unwrap();
         assert_eq!(v["accounts"][0]["Email"], "[redacted]");
         assert_eq!(v["accounts"][0]["contact"]["mobilePhone"], "[redacted]");
         assert_eq!(v["accessToken"], "[redacted]");
         assert_eq!(v["accounts"][0]["balance"], 12.5, "ordinary values stay");
         assert_eq!(hit, vec!["Email", "accessToken", "mobilePhone"]);
-        assert!(redact_json(b"plain text with an email a@b.c", &default_redact()).is_none());
+        assert!(redact_json(b"plain text with an email a@b.c", &redact_keys(&[])).is_none());
     }
 
     #[test]

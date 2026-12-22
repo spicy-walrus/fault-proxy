@@ -186,7 +186,7 @@ export interface CreateSession {
    */
   no_cache?: boolean | null;
   /**
-   * Additional keys to redact in captured bodies.
+   * Additional keys to redact, in captured bodies and in rules read back.
    */
   redact?: string[] | null;
   save_run?: boolean;
@@ -344,8 +344,9 @@ export interface ArmedRule {
   remaining: number | null;
   /**
    * The rule as it was armed, except the values `withheld` points at. `body_file` is the path, never its contents.
+   * Absent when it is too large for this reply (`withheld` is then `[""]`, the whole rule).
    */
-  rule: Rule;
+  rule?: Rule | null;
   /**
    * JSON Pointers into `rule`: values replaced by a note, because they may be private, are text, or are too large.
    * Arm the rule again only when this is empty.

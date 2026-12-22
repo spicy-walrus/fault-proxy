@@ -34,7 +34,7 @@ export interface SessionOptions {
   ttlSecs?: number;
   /** Keep redacted copies of forwarded JSON response bodies (for fixtures and HAR content). */
   captureBodies?: boolean;
-  /** Extra keys to redact in captured bodies, added to the defaults. */
+  /** Extra keys to redact in captured bodies and in rules read back, added to the defaults. */
   redact?: string[];
   /** Stop the app caching target responses, so every request reaches the rules. */
   noCache?: boolean;

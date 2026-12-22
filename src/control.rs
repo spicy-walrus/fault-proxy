@@ -395,13 +395,8 @@ async fn route(req: Request, c: &Control) -> Response {
             shared.retarget();
             if let Some(s) = g.get_mut(&req.name) {
                 s.engine.recording = recording;
-                if req.capture_bodies == Some(true) {
-                    let mut c = crate::capture::CaptureConfig::default();
-                    // Added to the defaults, never in place of them: asking for one more key must not unmask emails.
-                    crate::capture::add_keys(&mut c.redact, req.redact.unwrap_or_default());
-                    crate::capture::add_keys(&mut c.redact, doc.redact.iter().cloned()); // the document's own keys
-                    s.capture = Some(c);
-                }
+                s.capture = req.capture_bodies == Some(true);
+                crate::capture::add_keys(&mut s.redact, req.redact.unwrap_or_default());
                 if let Some(ttl) = req.ttl_secs {
                     s.ttl = (ttl > 0).then(|| Duration::from_secs(ttl));
                 }
@@ -432,9 +427,8 @@ async fn route(req: Request, c: &Control) -> Response {
                     har: None, run: None,
                 };
                 if query_param(&query, "har").as_deref() == Some("1") {
-                    let keys = s.capture.as_ref().map(|c| c.redact.clone()).unwrap_or_default();
                     let share = query_param(&query, "share").as_deref() == Some("1");
-                    out.har = Some(crate::har::build(&s.flows.list(), s.flows.started_unix_ms(), &s.captures, &keys, share));
+                    out.har = Some(crate::har::build(&s.flows.list(), s.flows.started_unix_ms(), &s.captures, &s.redact, share));
                 }
                 s.engine.snapshot_rules(false, None);
                 if let Some(recording) = s.engine.recording.take() {
@@ -458,7 +452,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 expectations: s.engine.verify(),
                 write_block: s.engine.write_block,
                 no_cache: s.no_cache,
-                capture_bodies: s.capture.is_some(),
+                capture_bodies: s.capture,
                 run_id: s.engine.recording.as_ref().map(|r| r.id.clone()),
             }))
         }
@@ -467,10 +461,9 @@ async fn route(req: Request, c: &Control) -> Response {
             let (rules, keys) = {
                 let mut g = sessions!();
                 let s = session!(g, name);
-                (s.engine.armed_rules(), s.capture.clone().unwrap_or_default().redact)
+                (s.engine.armed_rules(), s.redact.clone())
             };
-            let rules = rules.into_iter().map(|(status, rule)| crate::shown::ArmedRule::new(status, rule, &keys)).collect();
-            reply(StatusCode::OK, json!(RulesReply { rules }))
+            reply(StatusCode::OK, json!(RulesReply { rules: crate::shown::rules(rules, &keys) }))
         }
         (&Method::POST, ["v1", "sessions", name, "rules"]) => {
             let raw: Value = match serde_json::from_slice(&body) {
@@ -527,14 +520,11 @@ async fn route(req: Request, c: &Control) -> Response {
             Ok(doc) => {
                 let mut g = sessions!();
                 let s = session!(g, name);
-                let warnings = s.engine.arm_warnings(&doc, s.capture.is_some());
+                let warnings = s.engine.arm_warnings(&doc);
                 match s.engine.arm_all(doc.rules, doc.expect, now) {
                     Ok(ids) => {
                         shared.retarget();
-                        // A scenario's `redact` keys apply to what this session captures from now on.
-                        if let Some(c) = &mut s.capture {
-                            crate::capture::add_keys(&mut c.redact, doc.redact);
-                        }
+                        crate::capture::add_keys(&mut s.redact, doc.redact);
                         let arms: Vec<Option<u64>> = ids.iter().map(|id| s.engine.arm_of(id)).collect();
                         reply(StatusCode::CREATED, json!({"armed": ids, "arms": arms, "warnings": warnings}))
                     }
@@ -620,7 +610,7 @@ async fn route(req: Request, c: &Control) -> Response {
             let (found, capturing, keys) = {
                 let mut g = sessions!();
                 let s = session!(g, name);
-                (id.parse::<u64>().ok().and_then(|id| s.captures.get(id).cloned()), s.capture.is_some(), s.capture.as_ref().map(|c| c.redact.clone()).unwrap_or_default())
+                (id.parse::<u64>().ok().and_then(|id| s.captures.get(id).cloned()), s.capture, s.redact.clone())
             };
             match found {
                 Some(c) => reply(StatusCode::OK, serde_json::to_value(c.redacted_again(&keys)).unwrap_or_default()),
@@ -636,7 +626,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 let s = session!(g, name);
                 // A shared HAR has no bodies: don't copy them.
                 let captures = if share { Default::default() } else { s.captures.clone() };
-                (s.flows.list(), s.flows.started_unix_ms(), captures, s.capture.as_ref().map(|c| c.redact.clone()).unwrap_or_default())
+                (s.flows.list(), s.flows.started_unix_ms(), captures, s.redact.clone())
             };
             reply(StatusCode::OK, crate::har::build(&flows, started, &captures, &keys, share))
         }
@@ -832,7 +822,7 @@ pub struct CreateSession {
     capture_bodies: Option<bool>,
     /// Stop the app caching target responses, so every request reaches the rules. Off by default.
     no_cache: Option<bool>,
-    /// Additional keys to redact in captured bodies.
+    /// Additional keys to redact, in captured bodies and in rules read back.
     redact: Option<Vec<String>>,
 }
 

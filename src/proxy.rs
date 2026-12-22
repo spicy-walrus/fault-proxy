@@ -447,8 +447,8 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             match resp {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
-                    let capture = shared.sessions.lock().ok().and_then(|mut s| s.by_instance_mut(session).and_then(|s| s.capture.clone()));
-                    if capture.is_none() || !crate::capture::worth_buffering(resp.headers()) {
+                    let capture = shared.sessions.lock().is_ok_and(|mut s| s.by_instance_mut(session).is_some_and(|s| s.capture));
+                    if !capture || !crate::capture::worth_buffering(resp.headers()) {
                         shared.record(session, flow(Some(status), "forwarded", rule.as_deref()), started);
                         return Ok(resp);
                     }
@@ -461,7 +461,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                     let (shared, host, method, path) = (shared.clone(), host.clone(), method.clone(), path.clone());
                     let store = move |bytes: Bytes| {
                         // Keys read under the lock, redaction done outside it (every proxied request needs that lock).
-                        let keys = shared.sessions.lock().ok().and_then(|mut s| s.by_instance_mut(session)?.capture.as_ref().map(|c| c.redact.clone()));
+                        let keys = shared.sessions.lock().ok().and_then(|mut s| Some(s.by_instance_mut(session)?.redact.clone()));
                         let Some(keys) = keys else { return };
                         let Some(first) = crate::capture::redact_json(&bytes, &keys) else { return };
                         if let Ok(mut s) = shared.sessions.lock()
@@ -469,8 +469,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                             && s.flows.get(id).is_some()
                         {
                             // Keys added while this ran (a scenario armed): redact again with them, rarely, under the lock.
-                            let current = s.capture.as_ref().map(|c| c.redact.clone()).unwrap_or_default();
-                            let (json, redacted) = if current == keys { Some(first) } else { crate::capture::redact_json(&bytes, &current) }.unwrap_or_default();
+                            let (json, redacted) = if s.redact == keys { Some(first) } else { crate::capture::redact_json(&bytes, &s.redact) }.unwrap_or_default();
                             s.captures.push(crate::capture::Captured { flow: id, host, method, path, status, body: json, redacted });
                         }
                     };

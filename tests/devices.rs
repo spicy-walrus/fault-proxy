@@ -425,7 +425,7 @@ fn a_daemon_starts_and_stops_when_its_output_is_stuck_or_closed() {
     std::thread::spawn(move || while filler.write_all(&[b'x'; 4096]).is_ok() {});
     std::thread::sleep(std::time::Duration::from_millis(200));
     let mut taken = serve(&port(&free)).stdout(Stdio::null()).stderr(full.try_clone().unwrap()).spawn().unwrap();
-    assert_eq!(ends(&mut taken), Some(1), "the control port is taken");
+    assert_eq!(ends(&mut taken), Some(3), "the control port is taken");
 
     let (gone, closed) = std::io::pipe().unwrap();
     drop(gone);

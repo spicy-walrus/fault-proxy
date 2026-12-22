@@ -34,8 +34,8 @@ The global `--session S` (or `FAULT_PROXY_SESSION`) picks the session commands a
 
 Exit codes: 1 when a check said no (an expectation failed or there was none, a wait ran out, `lint` or `doctor` found something), 2 when
 the command line is wrong, 3 when it couldn't be done (no daemon, no such session or file).
-A rules file with mistakes is a no from `lint` (1), and something `arm` and `session new` can't do (3). A `serve` that can't listen, and a
-`device detach` or `restore` that leaves something to look at, exit 1.
+A rules file with mistakes is a no from `lint` (1), and something `arm`, `session new` and `rules explain` can't do (3). `serve` that
+can't start is a 3 too. `session end` gives 1 if any expectation failed, whatever else went wrong. A `device detach` or `restore` that leaves something to look at, exit 1.
 
 `FAULT_PROXY_CONTROL=127.0.0.1:PORT` tells the commands where the daemon is when `serve` got another `--control-port`, and
 `FAULT_PROXY_HOME` moves the folder of the CA, the control secret and saved runs, for `serve` and the commands alike. An API with a
@@ -106,7 +106,7 @@ warns about each app whose web pages remember an HTTP/3 route to a target, and u
 
 `session end NAME --har FILE [--share]` saves the HAR from the same step that ends the session. The file is written
 next to its target and moved into place only when complete, so an existing file is never left half-written; the
-command exits 1 if an expectation failed, and 3 if the HAR could not be written.
+command exits 1 if an expectation failed, and otherwise 3 if the HAR could not be written.
 
 1. Daemon reachable; ports free or owned by fault-proxy.
 2. CA exists, permissions `0600` on the key, fingerprint printed.

@@ -664,13 +664,32 @@ fn a_script_can_tell_a_failed_check_from_one_that_could_not_be_made() {
         }
         for args in [&["disarm"][..], &["disarm", "a", "--all"], &["session", "end", "s", "x", "--har", "f.har"], &["session", "end"], &["--session", "a b", "status"], &["session", "new", "a b"],
             &["flows", "--path", "x"], &["flows", "--follow", "--path", "x"], &["wait", "--path", "/a", "--count", "0"], &["disarm", "a/b"], &["serve", "--bind", "here"], &["serve", "--upstream-proxy", "x"],
-            &["rules", "explain", &path("strict.yaml"), "GET", "ftp://h/"], &["wg", "peer", "add", "p", "--endpoint", "here"]] {
+            &["rules", "explain", &path("strict.yaml"), "GET", "ftp://h/"], &["wg", "peer", "add", "p", "--endpoint", "here"],
+            &["wait", "--path", "x"], &["wg", "peer", "add", "a/b", "--endpoint", "192.0.2.1"]] {
             assert_eq!(code(args), Some(2), "asked wrongly: {args:?}");
         }
-        for args in [&["--session", "none", "flows"][..], &["--session", "none", "verify"], &["session", "end", "none"], &["lint", &path("none.yaml")], &["arm", &path("bad.yaml")], &["disarm", "none"], &["session", "end", "none", "s"]] {
+        for args in [&["--session", "none", "flows"][..], &["--session", "none", "verify"], &["session", "end", "none"], &["lint", &path("none.yaml")], &["arm", &path("bad.yaml")], &["disarm", "none"], &["rules", "explain", &path("bad.yaml"), "GET", "https://h/"]] {
             assert_eq!(code(args), Some(3), "couldn't be asked: {args:?}");
         }
-        assert_eq!(code(&["session", "new", "s", "--rules", &path("strict.yaml")]), Some(0));
         assert_eq!(code(&["session", "end", "s"]), Some(1), "an expectation failed");
+        // Its session is gone then, so whatever else went wrong must not hide it.
+        for more in [&["s", "none"][..], &["none", "s"]] {
+            assert_eq!(code(&["session", "new", "s", "--rules", &path("strict.yaml")]), Some(0));
+            assert_eq!(code(&[&["session", "end"], more].concat()), Some(1), "{more:?}");
+        }
+        assert_eq!(code(&["session", "end", "none", "nor-this"]), Some(3));
+        for rules in ["bad.yaml", "none.yaml"] {
+            assert_eq!(code(&["serve", "--port", "0", "--control-port", "0", "--rules", &path(rules)]), Some(3), "it never started: {rules}");
+        }
     });
+}
+
+#[test]
+fn a_failed_expectation_counts_even_when_the_har_was_not_written() {
+    let home = tempfile::tempdir().expect("home");
+    let end = |daemon: fn(&str, &str) -> String| against(&stub_daemon(daemon).0, home.path(), &["session", "end", "s", "--har", "s.har"]);
+    let failed = end(|_, _| r#"{"ended":"s","flows":{"total":1},"expectations":[{"name":"e","count":0,"passed":false}]}"#.into());
+    assert!(failed.status.code() == Some(1) && stderr(&failed).contains("was not written"), "{failed:?}");
+    let passed = end(|_, _| r#"{"ended":"s","flows":{"total":1},"expectations":[{"name":"e","count":1,"passed":true}]}"#.into());
+    assert!(passed.status.code() == Some(3) && stderr(&passed).contains("was not written"), "{passed:?}");
 }

@@ -370,7 +370,7 @@ enum SessionAction {
     },
     /// The sessions there are now, each with its port, rules and flow count.
     List,
-    /// End sessions and print each one's final summary. Exits 1 if any expectation failed, 3 if a session couldn't be ended.
+    /// End sessions and print each one's final summary. Exits 1 if any expectation failed, whatever else went wrong, and 3 if a session couldn't be ended.
     End {
         /// The session's name, or several.
         #[arg(required = true)]
@@ -577,6 +577,12 @@ fn undone(u: &simulator::Undone) -> String {
     format!("{}: settings put back{}", u.service, u.notes.iter().map(|n| format!("\n  {n}")).collect::<String>())
 }
 
+/// Which exit code to keep when ending sessions: a failed expectation, whatever else went wrong. With its session gone,
+/// nothing else would show it.
+fn worse(a: i32, b: i32) -> i32 {
+    if [a, b].contains(&SAID_NO) { SAID_NO } else { a.max(b) }
+}
+
 /// End session `name` and print its summary. The exit code: whether an expectation failed, or its run or HAR could not be saved.
 async fn end_session(c: &Client, name: &str, har: Option<&std::path::Path>, share: bool, run_id: Option<&str>) -> Result<i32> {
     // The HAR comes back with the end itself, from the same flow log as the summary. It is staged first
@@ -601,7 +607,7 @@ async fn end_session(c: &Client, name: &str, har: Option<&std::path::Path>, shar
     if run_id.is_some() {
         summary["run"] = v["run"].take();
         if summary["run"]["state"] != "saved" {
-            code = COULD_NOT;
+            code = worse(code, COULD_NOT);
         }
     }
     print(&summary);
@@ -612,12 +618,12 @@ async fn end_session(c: &Client, name: &str, har: Option<&std::path::Path>, shar
                 Ok(()) => eprintln!("{} entries -> {}", doc["log"]["entries"].as_array().map_or(0, Vec::len), path.display()),
                 Err(e) => {
                     eprintln!("could not write {}: {e}", path.display());
-                    code = COULD_NOT;
+                    code = worse(code, COULD_NOT);
                 }
             },
             Err(why) => {
                 eprintln!("{why}; {} was not written", path.display());
-                code = COULD_NOT;
+                code = worse(code, COULD_NOT);
             }
         }
     }
@@ -688,7 +694,7 @@ async fn run(cli: Cli) -> Result<()> {
                 ended
             };
             if ended.is_err() {
-                std::process::exit(1); // returned, it would be printed by Rust, which waits for the reader
+                std::process::exit(COULD_NOT); // returned, it would be printed by Rust, which waits for the reader
             }
             Ok(())
         }
@@ -858,7 +864,7 @@ async fn run(cli: Cli) -> Result<()> {
                     let mut code = 0;
                     for name in &names {
                         // One that can't be ended doesn't keep the others open.
-                        code = code.max(end_session(&c, name, har.as_deref(), share, run_id.as_deref()).await.unwrap_or_else(|e| {
+                        code = worse(code, end_session(&c, name, har.as_deref(), share, run_id.as_deref()).await.unwrap_or_else(|e| {
                             eprintln!("Error: {e:?}");
                             COULD_NOT
                         }));
@@ -876,6 +882,7 @@ async fn run(cli: Cli) -> Result<()> {
                 PeerAction::Add { name, endpoint: e } => {
                     // The endpoint first: a typo must not leave a peer behind that blocks the corrected retry.
                     let at = endpoint(&e)?;
+                    wireguard::check_name(&name).map_err(Usage)?;
                     show_peer(&dir, &wireguard::add_peer(&dir, &name)?, at)?
                 }
                 PeerAction::Config { name, endpoint: e } => {
@@ -1056,6 +1063,8 @@ async fn run(cli: Cli) -> Result<()> {
                     if let Some(m) = method {
                         matcher["method"] = json!(m);
                     }
+                    let problems = rules::check_match(&serde_json::from_value(matcher.clone())?);
+                    anyhow::ensure!(problems.is_empty(), Usage(problems.join("; ")));
                     let body = json!({"match": matcher, "count": count, "timeout_ms": timeout_ms}).to_string();
                     print(&c.ok("POST", &format!("{session}/wait"), Some(&body)).await?);
                 }

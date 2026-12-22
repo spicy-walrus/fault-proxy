@@ -85,8 +85,8 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 ## Safety model
 
 1. **Write block.** Non-safe methods (POST, PUT, PATCH, DELETE) to target hosts get `403 blocked-by-fault-proxy`
-   unless a rule answers them locally or an `allow_writes` entry permits them. The default can only be turned
-   off per session and is logged.
+   unless a rule answers them locally or an `allow_writes` entry permits them. There is no switch to turn the block off,
+   and a blocked write is in the flow log as `blocked`.
 2. **No blind decryption.** Only `targets` are decrypted. Tunnels to other hosts go to public addresses only
    (no loopback, link-local or private ranges unless explicitly allowed), and resolved addresses are re-checked
    to stop DNS rebinding.

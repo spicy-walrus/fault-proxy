@@ -70,7 +70,7 @@
       // Somebody else may have done it: an edit stays, though the answer it was made from is gone.
       const editing = panel === "change" && dirty ? selected : undefined;
       clear("reset");
-      if (editing) [selected, panel] = [editing, "change"];
+      if (editing) [selected, panel, stale] = [editing, "change", true];
     } else if (message.event === "gap") note = "gap";
     else {
       link = message.event;
@@ -81,6 +81,9 @@
 
   // An edit is dropped only when the person says so.
   let dirty = $state(false);
+  let stale = $state(false);
+  // Closing the window asks too.
+  $effect(() => void invoke("editing", { on: dirty }));
   let drop: () => void = () => {};
   let ask: HTMLDialogElement;
   function leave(then: () => void) {
@@ -144,6 +147,7 @@
   function open(which: "fail" | "change", after?: Flow) {
     for (const a of faults) if (!standing(a).live) dismiss(a.id);
     past = after;
+    stale = false;
     panel = which;
   }
 
@@ -164,7 +168,11 @@
   watch("default");
 </script>
 
-<svelte:window onkeydown={e => e.key === "Escape" && panel && !document.querySelector("dialog[open]") && leave(close)} />
+<svelte:window onkeydown={e => {
+  if (e.key !== "Escape" || !panel || document.querySelector("dialog[open]")) return;
+  e.preventDefault(); // or the same press would answer the question it opens
+  leave(close);
+}} />
 
 <dialog bind:this={ask} aria-labelledby="drop">
   <h2 id="drop">Drop your edit?</h2>
@@ -229,7 +237,7 @@
     </Panel>
   {:else if panel === "change" && selected}
     <Panel title="Change this answer" wide onclose={() => leave(close)}>
-      <ChangeAnswer flow={selected} next={newer(rows, past ?? selected)} wait={!!past} {session} ended={link === "end" || link === "missing"} onarmed={armed} ondirty={d => (dirty = d)} onclose={close} />
+      <ChangeAnswer flow={selected} next={newer(rows, past ?? selected)} wait={!!past} {session} ended={link === "end" || link === "missing"} {stale} onarmed={armed} ondirty={d => (dirty = d)} onclose={close} />
     </Panel>
   {:else if panel && selected}
     <Detail flow={selected} mine={!!selected.rule && mine.has(selected.rule)} onclose={close} onfail={() => open("fail")} onchange={() => open("change")} />

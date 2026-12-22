@@ -45,7 +45,9 @@ stops being JSON.
 - Such a request changed to an error stays so until it is undone, because an app may try again by itself. The sheet says so. An error alone is sent with
   an empty answer, so that nothing hidden has to be filled in.
 - A request that a rule sends to another server gets that server's answer changed, and the sheet says that the real API isn't called.
-- An edit is dropped only after a question, and stays when somebody else resets the session.
+- An edit is dropped only after a question, closing the window included; Cancel, beside Arm, doesn't ask. It stays when the session is reset or
+  zesty is restarted, but can't be armed then: flow numbers begin again, so its number may be another request's. Before it arms an edit the app
+  checks that the flow still has the edit's method, host and path.
 - An answer that no longer looks like the edited one is passed on as it is. The window says where they differ, and waits for a newer one to edit.
 - It has an id of the app's own, so nobody else's change takes its place, and it takes nobody else's.
 

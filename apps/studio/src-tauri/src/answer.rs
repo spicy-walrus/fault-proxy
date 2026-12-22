@@ -197,6 +197,13 @@ async fn change_in(client: &Client, faults: &Faults, session: &str, flow: u64, c
     if let Some(text) = &change.text {
         body["body"] = serde_json::from_str(text).map_err(|_| NotChanged::Refused)?;
     }
+    // A flow's number is another request's once the daemon has been started again, and the edit must not go there.
+    match ask(client, "GET", &format!("/v1/sessions/{session}/flows/{flow}"), None).await {
+        Ok((200, found)) if ["host", "method", "path"].map(|key| &found["flow"][key]) == [&change.host, &change.method, &change.path].map(|s| json!(s)).each_ref() => {}
+        Ok((200, _)) => return Err(NotChanged::Gone),
+        Ok((status, problem)) => return Err(why(status, problem["detail"].as_str().unwrap_or_default())),
+        Err(_) => return Err(NotChanged::Refused),
+    }
     let kept = answer_in(client, session, flow).await;
     let edits = match (&change.text, kept) {
         (Some(text), Ok(Answer::Kept { text: kept })) => compare(&kept, text).map_or(0, |c| c.count),
@@ -339,18 +346,39 @@ mod tests {
     fn a_change_sends_the_text_as_it_is_under_an_id_of_its_own() {
         let faults = Faults::default();
         let (made, requests) = answered(
-            vec![(200, json!({"body": {"n": 1, "long": 1}})), (201, json!({"arm": 7}))],
+            vec![flow("GET", "/v1/accounts/1234567/bills"), (200, json!({"body": {"n": 1, "long": 1}})), (201, json!({"arm": 7}))],
             async |c| change_in(&c, &faults, "phone", 3, wanted(json!({"text": r#"{"n": 10.0, "long": 9007199254740993}"#, "status": 201, "path": "/v1/accounts/1234567/bills"}))).await,
         );
         let made = made.unwrap();
         assert_eq!((made.arm, made.flow, made.wanted.once, &made.wanted.fault), (Some(7), 3, true, &Fault::Answer { edits: 2, status: Some(201), instead: false }));
-        assert_eq!(asked(&requests)[1], "POST /v1/sessions/phone/flows/3/change");
-        let sent: Value = serde_json::from_str(requests[1].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(asked(&requests), ["GET /v1/sessions/phone/flows/3", "GET /v1/sessions/phone/flows/3/body", "POST /v1/sessions/phone/flows/3/change"]);
+        let sent: Value = serde_json::from_str(requests[2].split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(sent, json!({"id": made.id, "status": 201, "body": {"n": 10.0, "long": 9_007_199_254_740_993_u64}}));
         // It is on the list like any fault, but nothing that was typed is, and no id of the path. The page keeps both.
         let listed = serde_json::to_string(&faults.journal().entries).unwrap();
         assert!(listed.contains(&made.id) && !listed.contains("9007199254740993") && listed.contains("/v1/accounts/{id}/bills") && !listed.contains("1234567"), "{listed}");
         assert_eq!(made.wanted.path, "/v1/accounts/1234567/bills");
+    }
+
+    /// The flow a change is for, as the daemon has it.
+    fn flow(method: &str, path: &str) -> (u16, Value) {
+        (200, json!({"flow": {"id": 3, "host": "api.example.com", "method": method, "path": path}, "curl": null}))
+    }
+
+    #[test]
+    fn an_edit_never_goes_to_another_request_that_has_its_number_now() {
+        // A new daemon counts from 1 again: flow 3 is somebody else's.
+        for (host, method, path) in [("api.example.com", "GET", "/v1/customers/2002/plan"), ("api.example.com", "POST", "/v1/customers/1001/plan"), ("b.example.com", "GET", "/v1/customers/1001/plan")] {
+            let faults = Faults::default();
+            let now = (200, json!({"flow": {"id": 3, "host": host, "method": method, "path": path}}));
+            let (made, requests) = answered(vec![now, (200, json!({"body": {"plan": "basic"}})), (201, json!({"arm": 7}))], async |c| {
+                change_in(&c, &faults, "phone", 3, wanted(json!({"path": "/v1/customers/1001/plan", "text": r#"{"plan": "gold"}"#}))).await
+            });
+            assert_eq!((made, requests.len(), faults.journal().entries.len()), (Err(NotChanged::Gone), 1, 0), "{host} {method} {path}");
+        }
+        for (reply, reason) in [((404, json!({"detail": "no flow 3 in session phone"})), NotChanged::Gone), ((404, json!({"detail": "no session phone"})), NotChanged::Ended), ((500, json!({})), NotChanged::Refused)] {
+            assert_eq!(answered(vec![reply], async |c| change_in(&c, &Faults::default(), "phone", 3, wanted(json!({"status": 500}))).await).0, Err(reason));
+        }
     }
 
     #[test]
@@ -362,10 +390,10 @@ mod tests {
             (json!({"method": "DELETE", "was": 403}), false, true),
             (json!({"method": "POST", "was": 403, "status": 200}), true, true),
         ] {
-            let (made, requests) = answered(vec![(404, json!({})), (200, json!({})), (201, json!({"arm": 7}))], async |c| change_in(&c, &Faults::default(), "phone", 3, wanted(change.clone())).await);
+            let (made, requests) = answered(vec![flow(change["method"].as_str().unwrap_or("GET"), "/v1/bills"), (404, json!({})), (200, json!({})), (201, json!({"arm": 7}))], async |c| change_in(&c, &Faults::default(), "phone", 3, wanted(change.clone())).await);
             let made = made.unwrap();
             assert_eq!((made.wanted.once, matches!(made.wanted.fault, Fault::Answer { edits: 0, instead: i, .. } if i == instead)), (once, true), "{change}");
-            assert!(!requests[2].contains("\"body\""), "{}", requests[2]);
+            assert!(!requests[3].contains("\"body\""), "{}", requests[3]);
         }
     }
 
@@ -373,11 +401,11 @@ mod tests {
     fn a_lost_reply_gives_the_change_back_and_a_refusal_forgets_it() {
         let faults = Faults::default();
         let kept = || (200, json!({"body": {}}));
-        let (made, _) = answered(vec![kept(), (500, json!({}))], async |c| change_in(&c, &faults, "phone", 3, wanted(json!({"status": 500}))).await);
+        let (made, _) = answered(vec![flow("GET", "/v1/bills"), kept(), (500, json!({}))], async |c| change_in(&c, &faults, "phone", 3, wanted(json!({"status": 500}))).await);
         assert_eq!(faults.journal().entries, [made.unwrap()]);
         let faults = Faults::default();
-        let (made, requests) = answered(vec![kept(), (422, json!({"detail": SECRET}))], async |c| change_in(&c, &faults, "phone", 3, wanted(json!({"status": 500}))).await);
-        assert!(requests[1].contains(SECRET), "the stand-in never saw it, so this proves nothing");
+        let (made, requests) = answered(vec![flow("GET", "/v1/bills"), kept(), (422, json!({"detail": SECRET}))], async |c| change_in(&c, &faults, "phone", 3, wanted(json!({"status": 500}))).await);
+        assert!(requests[2].contains(SECRET), "the stand-in never saw it, so this proves nothing");
         assert_eq!((made, faults.journal().entries.len()), (Err(NotChanged::Refused), 0));
         for (session, text) in [("a/b", "{}"), ("phone", "{ no")] {
             let (made, requests) = answered(vec![kept()], async |c| change_in(&c, &Faults::default(), session, 3, wanted(json!({ "text": text }))).await);
@@ -453,7 +481,7 @@ mod tests {
             let faults = Faults::default();
             let (kept, requests) = answered(vec![(status, json!({}))], async |c| {
                 faults.journal().keeping(Kept { control: c.addr, session: "phone".into(), turn });
-                faults.journal().keeping(Kept { control: "127.0.0.1:1".parse().unwrap(), session: "phone".into(), turn });
+                faults.journal().keeping(Kept { control: "127.0.0.1:1".parse().unwrap(), session: "phone".into(), turn: Some(4) });
                 crate::undo_all(&c, &faults, Duration::from_secs(5)).await;
                 faults.journal().kept.len() - 1 // another daemon's stays
             });

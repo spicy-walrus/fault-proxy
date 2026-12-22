@@ -199,6 +199,8 @@ struct Faults {
     asked: AtomicBool,
     /// Nothing more may be armed.
     closing: AtomicBool,
+    /// The page has an edit that isn't armed.
+    editing: AtomicBool,
 }
 
 impl Faults {
@@ -356,11 +358,18 @@ fn stay(faults: State<'_, Faults>) {
     faults.asked.store(false, Ordering::Relaxed);
 }
 
-/// The window is to close: undo what was armed here, asking first if a request could still meet it. Closing again
+/// Whether the page has an edit that closing would drop.
+#[tauri::command]
+fn editing(on: bool, faults: State<'_, Faults>) {
+    faults.editing.store(on, Ordering::Relaxed);
+}
+
+/// The window is to close: undo what was armed here, asking first if a request could still meet it, or an edit would be lost. Closing again
 /// while the page asks counts as a yes, so a page that hangs can't keep the app open.
 fn on_close(window: &tauri::Window, api: &tauri::CloseRequestApi) {
     let faults = window.state::<Faults>();
-    if faults.at(&client()).is_empty() && faults.journal().kept.is_empty() {
+    let editing = faults.editing.load(Ordering::Relaxed);
+    if !editing && faults.at(&client()).is_empty() && faults.journal().kept.is_empty() {
         return;
     }
     api.prevent_close();
@@ -368,10 +377,10 @@ fn on_close(window: &tauri::Window, api: &tauri::CloseRequestApi) {
     let window = window.clone();
     tauri::async_runtime::spawn(async move {
         let count = if sure { 0 } else { waiting(&client(), &window.state::<Faults>(), Duration::from_secs(3)).await.len() };
-        if count == 0 {
+        if count == 0 && (sure || !editing) {
             close(window).await;
         } else if let Some(page) = window.webviews().first() {
-            let _ = page.eval(format!("dispatchEvent(new CustomEvent('closing', {{ detail: {count} }}))"));
+            let _ = page.eval(format!("dispatchEvent(new CustomEvent('closing', {{ detail: {{ count: {count}, editing: {editing} }} }}))"));
         }
     });
 }
@@ -467,7 +476,7 @@ fn main() {
             app.manage(Faults { journal: Mutex::new(journal), ..Default::default() });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![daemon, watch, check, arm, undo, left, close, stay, answer::answer, answer::compare, answer::keep, answer::change])
+        .invoke_handler(tauri::generate_handler![daemon, watch, check, arm, undo, left, close, stay, editing, answer::answer, answer::compare, answer::keep, answer::change])
         .build(tauri::generate_context!())
         .expect("zesty Studio could not start")
         .run(|app, event| {

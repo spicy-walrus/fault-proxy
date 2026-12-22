@@ -13,6 +13,8 @@
     session: string;
     /** The session is gone. */
     ended: boolean;
+    /** The answer edited here is gone: the session or zesty started afresh, and its number may be another request's now. */
+    stale: boolean;
     /** Don't open this answer: wait for the next. */
     wait: boolean;
     onarmed: (change: Armed) => void;
@@ -20,7 +22,7 @@
     ondirty: (dirty: boolean) => void;
     onclose: () => void;
   }
-  let { flow, next, session, ended, wait, onarmed, ondirty, onclose }: Props = $props();
+  let { flow, next, session, ended, stale, wait, onarmed, ondirty, onclose }: Props = $props();
 
   // svelte-ignore state_referenced_locally (the sheet is made anew for each request)
   let target = $state.raw(flow);
@@ -43,7 +45,10 @@
   });
   const will = $derived(promise(wanted, edits, wanted.text === EMPTY ? [] : (compared?.hidden ?? []), now));
 
-  $effect(() => ondirty(editing && (edits > 0 || !!wrong)));
+  $effect(() => {
+    ondirty(editing && (edits > 0 || !!wrong));
+    return () => ondirty(false); // armed or dropped, there is no edit any more
+  });
 
   /** Read what zesty has of `f`. One that has only just arrived is stored a moment after its row is. */
   async function read(f: Flow, tries: number) {
@@ -161,6 +166,8 @@
   <div class="will" role="status">
     {#if wrong}
       <p>This isn’t JSON any more: look at line {wrong.line}, near character {wrong.column}.</p>
+    {:else if stale}
+      <p>The session or zesty started afresh, so this answer is gone and your edit can’t be armed. Copy what you need from the text, do the same thing in your app again, and change the new answer.</p>
     {:else if found && !ended}
       <p>{will.text}</p>
       {#if compared?.edits.length}
@@ -176,10 +183,10 @@
   </div>
 
   <div class="buttons">
-    {#if will.write && !wrong && !ended}<p><strong>{will.write}</strong></p>{/if}
-    {#if will.needs && !wrong}<p>{will.needs}</p>{/if}
+    {#if will.write && !wrong && !ended && !stale}<p><strong>{will.write}</strong></p>{/if}
+    {#if will.needs && !wrong && !stale}<p>{will.needs}</p>{/if}
     {#if trouble || ended}<p class="problem" role="alert">{ended ? refusal({ why: "ended" }) : trouble}</p>{/if}
-    <button class="main" type="submit" disabled={!found || !!wrong || !will.possible || busy || ended || (!editing && status === null)}>Arm it</button>
+    <button class="main" type="submit" disabled={!found || !!wrong || !will.possible || busy || ended || stale || (!editing && status === null)}>Arm it</button>
     <button type="button" onclick={onclose} bind:this={cancel}>Cancel</button>
     {#if editing}<button type="button" onclick={startAgain} disabled={!edits && !wrong && status === null}>Start again</button>{/if}
   </div>

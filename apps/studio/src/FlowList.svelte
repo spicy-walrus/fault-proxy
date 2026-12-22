@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { Flow } from "../../../adapters/npm/src/contract.ts";
   import { fromStudio } from "./fault.ts";
-  import { find, host, outcome, took } from "./flows.ts";
+  import { find, host, outcome, step, took } from "./flows.ts";
   import { clock, middle, oneHost } from "./list.ts";
   import Outcome from "./Outcome.svelte";
 
@@ -107,7 +107,7 @@
     if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
     e.preventDefault();
     const inView = Math.floor((top + height) / ROW) - 1;
-    const next = selected ? find(rows, selected.id) + (e.key === "ArrowDown" ? 1 : -1) : inView;
+    const next = selected ? step(rows, selected.id, e.key === "ArrowDown") : inView;
     const at = Math.max(0, Math.min(rows.length - 1, next));
     const flow = rows[at];
     if (!flow) return;

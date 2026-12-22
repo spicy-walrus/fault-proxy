@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Flow } from "../../../adapters/npm/src/contract.ts";
-import { KEEP, find, host, merge, outcome, took } from "../src/flows.ts";
+import { KEEP, find, host, merge, outcome, took, step } from "../src/flows.ts";
 
 const flow = (id: number, outcome = "forwarded") => ({ id, outcome, host: "api.example.com" }) as Flow;
 const ids = (rows: Flow[]) => rows.map(r => r.id);
@@ -51,4 +51,12 @@ test("every outcome the owner approved a shape for has it, with its own word and
 test("times and hosts read plainly", () => {
   assert.deepEqual([took(0), took(999), took(1000), took(61_540)], ["0 ms", "999 ms", "1.0 s", "61.5 s"]);
   assert.deepEqual([host(flow(1)), host({ ...flow(1), port: 8443 })], ["api.example.com", "api.example.com:8443"]);
+});
+
+test("an arrow goes to the next row that is shown, also from one that a filter hides", () => {
+  const rows = [2, 4, 6, 8].map(id => ({ id }) as Flow);
+  const to = (id: number, down: boolean) => rows[step(rows, id, down)]?.id;
+  assert.deepEqual([to(4, true), to(4, false)], [6, 2]);
+  assert.deepEqual([to(5, true), to(5, false)], [6, 4]);
+  assert.deepEqual([to(1, true), to(9, false)], [2, 8]);
 });

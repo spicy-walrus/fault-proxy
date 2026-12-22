@@ -13,9 +13,13 @@
   let { fault, story, onagain, ondone }: Props = $props();
   let trouble = $state("");
   let copied = $state(false);
+  let busy = $state(false);
 
   async function again() {
+    if (busy) return; // a second press would arm a second one
+    busy = true;
     trouble = await onagain!();
+    busy = false;
   }
 
   async function copy() {
@@ -45,7 +49,7 @@
 <p class="note">{story.note}</p>
 <div class="buttons">
   {#if trouble}<p class="problem" role="alert">{trouble}</p>{/if}
-  {#if onagain}<button class="main" onclick={again}>Do it again</button>{/if}
+  {#if onagain}<button class="main" onclick={again} disabled={busy}>Do it again</button>{/if}
   <button onclick={copy}>{copied ? "Copied" : "Copy for a ticket"}</button>
   <button onclick={ondone} {@attach (b: HTMLButtonElement) => { if (document.activeElement === document.body) b.focus(); }}>Done</button>
 </div>

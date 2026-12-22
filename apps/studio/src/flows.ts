@@ -14,6 +14,12 @@ export function find(rows: Flow[], id: number): number {
   return low;
 }
 
+/** Where an arrow goes from flow `id`, which a filter may hide. */
+export function step(rows: Flow[], id: number, down: boolean): number {
+  const at = find(rows, id);
+  return down ? (rows[at]?.id === id ? at + 1 : at) : at - 1;
+}
+
 /** `rows` (oldest first) with `changes` made to it: a flow already there is replaced, a new one takes its place by id.
  * The oldest go once there are more than `keep`. */
 export function merge(rows: Flow[], changes: Flow[], keep = KEEP): Flow[] {

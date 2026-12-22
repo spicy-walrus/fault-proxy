@@ -20,6 +20,8 @@ export type Problem = "ended" | "refused" | "unsure";
 /** A fault this copy of the app armed (`Entry` in journal.rs), and what was last heard of it. */
 export interface Armed {
   id: string;
+  /** Null: the reply to arming was lost, so it may not be armed. */
+  arm: number | null;
   session: string;
   /** The request it was made from. */
   flow: number;
@@ -27,12 +29,17 @@ export interface Armed {
   check?: Check;
   problem?: Problem;
   undone?: boolean;
-  /** Armed the last time the app was open, and not undone then. */
+  /** Undoing it got no answer. */
+  stuck?: boolean;
+  /** Armed before this page was opened. */
   left?: boolean;
 }
 
-/** Whether a rule was armed in this app (`OURS` in main.rs). */
-export const armedHere = (rule: string | null) => rule?.startsWith("studio-") ?? false;
+/** `faults` with those the app says are still waiting. One the window has already stays as it is. */
+export const join = (faults: Armed[], left: Armed[]) => [...left.filter(l => !faults.some(a => a.id === l.id)).map(l => ({ ...l, left: true })), ...faults];
+
+/** Whether a rule was armed in this app, by any copy of it (`OURS` in main.rs). */
+export const fromStudio = (rule: string | null) => rule?.startsWith("studio-") ?? false;
 
 /** `path` with the parts that look like ids as `{id}`: the rules of the daemon's own share-safe HAR (`share_path`). */
 export function template(path: string): string {
@@ -48,13 +55,18 @@ export function template(path: string): string {
   return path.split("/").map(part => (idLike(part) ? "{id}" : part)).join("/");
 }
 
+/** A path short enough to read in a sentence: a long one keeps both ends. */
+const short = (path: string) => (path.length > 90 ? `${path.slice(0, 50)}…${path.slice(-35)}` : path);
+
 const seconds = (ms: number) => `${ms / 1000} seconds`;
 const isWrite = (method: string) => !["GET", "HEAD", "OPTIONS"].includes(method.toUpperCase());
 
-/** What arming `w` will do, in words, given what the rules do with that request `now` (null: zesty can't say).
- * `possible` is false when it would do nothing. */
-export function promise(w: Wanted, now: FlowExplained | null): { text: string; after: string; write?: string; possible: boolean } {
-  const which = `${w.once ? "The next" : "Every"} ${w.method} ${w.path} on ${w.host}`;
+/** What arming `w` will do, in words, given what the rules do `now` with the request it was made from (null: zesty
+ * can't say). With `edited`, the path may match others, of which nothing is known. `possible` is false when it would do
+ * nothing. */
+export function promise(w: Wanted, picked: FlowExplained | null, edited = false): { text: string; after: string; write?: string; possible: boolean } {
+  const now = edited ? null : picked;
+  const which = `${w.once ? "The next" : "Every"} ${w.method} ${short(w.path)} on ${w.host}`;
   const text = {
     error: () => `${which} gets a ${(w.fault as { status: number }).status} from zesty. The real API is not called.`,
     slow: () => `${which} waits ${seconds((w.fault as { ms: number }).ms)}. Then the real API is called, and its answer goes back.`,
@@ -63,7 +75,9 @@ export function promise(w: Wanted, now: FlowExplained | null): { text: string; a
 
   const after = !w.once
     ? "This goes on until you undo it."
-    : !now
+    : edited
+      ? "The one after that is up to the other rules."
+      : !now
       ? "zesty can’t say what the one after that gets."
       : now.result.startsWith("forwarded unchanged")
         ? "The one after that gets the real answer."
@@ -117,6 +131,7 @@ export function standing(a: Armed): Standing {
 
   if (a.undone) return { live, text: done ? `${done} Undone since.` : "Undone. It fails nothing more." };
   if (problem === "ended") return { live, text: done ? `${done} The session has ended since.` : "The session ended before this was served, so it is gone." };
+  if (a.arm === null && !done && !rule) return check ? { live, text: "This was not armed: zesty never got it." } : { live, text: "This may be armed: zesty didn’t answer." };
   if (check && !rule) return { live, text: done ? `${done} It isn’t armed any more.` : "This isn’t armed any more: someone removed it, or the session was started afresh." };
   const text = done
     ? live
@@ -124,7 +139,7 @@ export function standing(a: Armed): Standing {
       : done
     : rule?.hits
       ? w.fault.kind === "slow" ? "Your app’s request is here, and waiting." : "Your app’s request is here."
-      : `Armed. Waiting for ${w.once ? "the next" : "every"} ${w.method} ${w.path} on ${w.host}.`;
+      : `Armed. Waiting for ${w.once ? "the next" : "every"} ${w.method} ${short(w.path)} on ${w.host}.`;
   if (problem) return { live, text, but: "zesty doesn’t answer now, so this may be out of date." };
   if (!live || !check?.explained) return { live, text };
 

@@ -1,12 +1,12 @@
 <script lang="ts">
   import type { Flow } from "../../../adapters/npm/src/contract.ts";
-  import { armedHere, served } from "./fault.ts";
+  import { served } from "./fault.ts";
   import { host, outcome, took } from "./flows.ts";
   import Outcome from "./Outcome.svelte";
   import Panel from "./Panel.svelte";
 
-  let { flow, onclose, onfail }: { flow: Flow; onclose: () => void; onfail: () => void } = $props();
-  const means = $derived(armedHere(flow.rule) ? served(flow) : outcome(flow.outcome).means);
+  let { flow, mine, onclose, onfail }: { flow: Flow; mine: boolean; onclose: () => void; onfail: () => void } = $props();
+  const means = $derived(mine ? served(flow) : outcome(flow.outcome).means);
 
   const fields = $derived<[string, string | number | null | undefined][]>([
     ["Rule", flow.rule],

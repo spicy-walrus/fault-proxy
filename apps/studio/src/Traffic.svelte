@@ -1,9 +1,11 @@
 <script lang="ts">
   import { Channel, invoke } from "@tauri-apps/api/core";
+  import { tick } from "svelte";
+  import { SvelteSet } from "svelte/reactivity";
   import type { Flow, FlowEvent } from "../../../adapters/npm/src/contract.ts";
   import Detail from "./Detail.svelte";
   import FailNext from "./FailNext.svelte";
-  import { settle, standing, type Armed, type Check, type Problem } from "./fault.ts";
+  import { join, settle, standing, type Armed, type Check, type Problem } from "./fault.ts";
   import FlowList from "./FlowList.svelte";
   import { KEEP, find, merge } from "./flows.ts";
   import Panel from "./Panel.svelte";
@@ -23,7 +25,8 @@
   let panel = $state<"" | "detail" | "fail">("");
   // One is armed at a time, but more may be left from before. They outlive the sheet, and their session's place on screen.
   let faults = $state.raw<Armed[]>([]);
-  let trouble = $state("");
+  // Every rule armed or found here, so that a row can say whose it was after the fault is done with.
+  const mine = new SvelteSet<string>();
   // The one the sheet shows.
   const last = $derived(faults.at(-1));
   let follow = $state(true);
@@ -62,12 +65,14 @@
     else if (message.event === "gap") note = "gap";
     else {
       link = message.event;
-      if (link !== "open") refresh();
+      if (link === "open") void findLeft();
+      else refresh();
     }
   }
 
-  function close() {
+  async function close() {
     panel = "";
+    await tick(); // the sheet may have covered the list
     list.focus();
   }
 
@@ -83,15 +88,29 @@
       change(asked.id, answer);
     }));
   }
-  setInterval(look, 1000);
+  $effect(() => {
+    const timer = setInterval(look, 1000);
+    return () => clearInterval(timer);
+  });
+
+  /** What is armed and not on screen: left by a crash, or by a page that was loaded again. */
+  async function findLeft() {
+    add(...(await invoke<Armed[]>("left")));
+  }
+
+  function add(...armed: Armed[]) {
+    faults = join(faults, armed);
+    for (const a of armed) mine.add(a.id);
+    void look();
+  }
 
   async function undo(id: string) {
-    trouble = "";
+    change(id, { stuck: false });
     try {
       await invoke("undo", { id });
       change(id, { undone: true });
     } catch {
-      trouble = "zesty didn’t answer, so this may still be armed. Try again.";
+      change(id, { stuck: true });
     }
   }
 
@@ -99,7 +118,6 @@
     // A used-up rule stays in its session, and a reset would arm it again.
     void invoke("undo", { id }).catch(() => {});
     faults = faults.filter(a => a.id !== id);
-    trouble = "";
   }
 
   function fail() {
@@ -107,16 +125,11 @@
     panel = "fail";
   }
 
-  void invoke<Armed[]>("left").then(left => {
-    faults = [...left.map(a => ({ ...a, left: true })), ...faults];
-    void look();
-  });
-
   // The default session never expires, so watching it unasked keeps nothing alive.
   watch("default");
 </script>
 
-<svelte:window onkeydown={e => e.key === "Escape" && panel && !document.querySelector("dialog[open]") && close()} />
+<svelte:window onkeydown={e => e.key === "Escape" && panel && !document.querySelector("dialog[open]") && void close()} />
 
 <div class="tools">
   <label>
@@ -127,6 +140,7 @@
     </select>
   </label>
   <button aria-pressed={!follow} onclick={() => (follow ? list.hold() : (follow = true))}>{follow ? "Pause" : "Follow the newest"}</button>
+  {#if session !== "default" && (link === "open" || link === "opening")}<span class="kept">Watching it keeps this session open.</span>{/if}
   <span class="count">{rows.length.toLocaleString("en")} {rows.length === 1 ? "request" : "requests"}</span>
 </div>
 
@@ -149,23 +163,23 @@
 
 {#each faults as fault (fault.id)}
   {#if panel !== "fail" || fault !== last}
-    <div class="strip"><Standing {fault} {trouble} onundo={() => undo(fault.id)} ondone={() => { dismiss(fault.id); list.focus(); }} /></div>
+    <div class="strip"><Standing {fault} onundo={() => undo(fault.id)} ondone={() => { dismiss(fault.id); list.focus(); }} /></div>
   {/if}
 {/each}
 
 <div class="split">
-  <FlowList bind:this={list} {rows} bind:follow {selected} onselect={(flow, show) => { selected = flow; if (show || panel) panel = "detail"; }} />
+  <FlowList bind:this={list} {rows} bind:follow {selected} {mine} onselect={(flow, show) => { selected = flow; if (show || panel) panel = "detail"; }} />
   {#if panel === "fail" && last}
     <Panel title="Fail this next time" onclose={close}>
-      <Standing fault={last} {trouble} onundo={() => undo(last.id)} ondone={() => { dismiss(last.id); close(); }} focus />
+      <Standing fault={last} onundo={() => undo(last.id)} ondone={() => { dismiss(last.id); close(); }} focus />
       {#if last.flow !== selected?.id && standing(last).live}<p class="one">One at a time: undo this one to fail another.</p>{/if}
     </Panel>
   {:else if panel === "fail" && selected}
     <Panel title="Fail this next time" onclose={close}>
-      <FailNext flow={selected} {session} ended={link === "end" || link === "missing"} onarmed={armed => { faults = [...faults, armed]; void look(); }} onclose={close} />
+      <FailNext flow={selected} {session} ended={link === "end" || link === "missing"} onarmed={armed => { faults = [...faults.filter(a => a.id !== armed.id), armed]; add(armed); }} onclose={close} />
     </Panel>
   {:else if panel && selected}
-    <Detail flow={selected} onclose={close} onfail={fail} />
+    <Detail flow={selected} mine={!!selected.rule && mine.has(selected.rule)} onclose={close} onfail={fail} />
   {/if}
   {#if !rows.length && link === "open"}
     <p class="empty">No requests yet. Point a device or a test at this session, or pick another one above.</p>
@@ -179,6 +193,10 @@
     align-items: center;
     gap: 12px;
     padding: 0 14px 12px;
+  }
+  .kept {
+    color: var(--muted);
+    font-size: 12px;
   }
   .count {
     margin-left: auto;

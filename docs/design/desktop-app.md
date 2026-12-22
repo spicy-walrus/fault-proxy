@@ -25,7 +25,7 @@ expires, so looking keeps no other session alive.
 what will happen, to which requests, and whether the real API is called, which matters most for a write. Parts of the path that look like
 ids become `{id}`, and the path can be changed. It happens once, or every time until you undo it.
 
-- It arms an ordinary rule, ahead of the others, with an id that starts with `studio-`. Rows it handled are marked "yours".
+- It arms an ordinary rule, ahead of the others, with an id that starts with `studio-`. Rows it handled are marked "yours", and those another window or an earlier opening armed "Studio".
 - Before arming, the daemon says what its rules do with that request now ([dry run](../spec/02-control-api.md#dry-run-of-a-flow)), so the sheet can say
   what the request after that will get. A slow answer isn't offered for a write that the session blocks: there is no real answer to slow.
 - While it is armed the mark listens and Undo is in reach, whichever session is on screen. The window asks the daemon every second, and at once
@@ -40,7 +40,8 @@ To know its own faults from anyone else's, each open copy keeps a private list o
 `~/Library/Application Support/dev.zesty.studio/armed`, and holds a lock on it. A list that is locked belongs to a copy that is still open, and
 is left alone. A list is deleted once its faults are undone.
 
-The page can ask for these three faults only. It can't send a rule of its own, or undo one that its copy of the app didn't arm.
+The page can ask for these three faults only. It can't send a rule of its own, or undo one that its copy of the app didn't arm. It can arm them for any host and path of any
+session, not only for the request on screen: that would take hostile code in the page, and nothing in the app loads any.
 
 To build and open it on a Mac, with Rust, CMake and Node 24:
 
@@ -228,6 +229,8 @@ hosts and ask first, run only scripts the user picked, and not offer active scan
 - Runs stay on this computer, never in a repository.
 - The app writes down the faults it armed until they are undone, so that a crash can't leave one behind unseen. Parts of a path that look
   like ids are already `{id}` there, unless the tester put them back.
+- The app sends the control secret to whatever answers at the control address, every two seconds, as the CLI does when it is run. A program
+  on this computer that takes the port while no daemon runs would get it.
 - No analytics. Fonts ship inside the app, so opening it fetches nothing.
 
 ## Outcomes

@@ -1,5 +1,5 @@
 name: Studio
-# The desktop app, checked only when something it is built from changes.
+# The desktop app, checked only when something it is built from changes. The bundle itself (icon, settings) is not built here.
 on:
   pull_request:
     paths: ["apps/studio/**", "src/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "adapters/npm/src/contract.ts", "docs/assets/mark*.svg", ".github/workflows/studio.yml"]

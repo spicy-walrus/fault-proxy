@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { Flow } from "../../../adapters/npm/src/contract.ts";
-  import { armedHere } from "./fault.ts";
+  import { fromStudio } from "./fault.ts";
   import { find, host, took } from "./flows.ts";
   import Outcome from "./Outcome.svelte";
 
@@ -9,9 +9,11 @@
     /** Keep the newest row in view. Scrolling up stops it, and scrolling back down to the end starts it again. */
     follow: boolean;
     selected: Flow | undefined;
+    /** The rules armed in this window. */
+    mine: Set<string>;
     onselect: (flow: Flow, open: boolean) => void;
   }
-  let { rows, follow = $bindable(), selected, onselect }: Props = $props();
+  let { rows, follow = $bindable(), selected, mine, onselect }: Props = $props();
 
   const ROW = 28; // also the header's height: `.row` below
   const SPARE = 6; // rows drawn beyond each edge
@@ -115,7 +117,7 @@
           <span role="gridcell"><Outcome name={flow.outcome} pop={flow.id === pop} /></span>
           <span role="gridcell">{flow.method ?? "—"}</span>
           <span role="gridcell" title={host(flow)}>{host(flow)}</span>
-          <span role="gridcell" title={flow.path}>{#if armedHere(flow.rule)}<b class="tag" title="Armed in this app">yours</b>{/if}{flow.path ?? "—"}</span>
+          <span role="gridcell" title={flow.path}>{#if fromStudio(flow.rule)}<b class={{ tag: true, yours: mine.has(flow.rule!) }} title={mine.has(flow.rule!) ? "Armed in this window" : "Armed in zesty Studio, not in this window"}>{mine.has(flow.rule!) ? "yours" : "Studio"}</b>{/if}{flow.path ?? "—"}</span>
           <span role="gridcell" class="number">{flow.status ?? "—"}</span>
           <span role="gridcell" class="number">{took(flow.duration_ms)}</span>
         </div>
@@ -170,11 +172,14 @@
     color: var(--muted);
   }
   .tag {
-    border: 1px solid var(--brand);
+    border: 1px solid var(--muted);
     border-radius: 6px;
     margin-right: 6px;
     padding: 1px 6px;
     font: 600 11px Inter, system-ui, sans-serif;
+  }
+  .yours {
+    border-color: var(--brand);
   }
   .number {
     text-align: right;

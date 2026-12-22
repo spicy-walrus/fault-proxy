@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Flow, FlowExplained, RuleStatus } from "../../../adapters/npm/src/contract.ts";
-import { armedHere, promise, served, settle, standing, template, worked, type Armed, type Check, type Wanted } from "../src/fault.ts";
+import { fromStudio, join, promise, served, settle, standing, template, worked, type Armed, type Check, type Wanted } from "../src/fault.ts";
 
 const wanted = (more: Partial<Wanted> = {}): Wanted => ({ host: "api.example.com", method: "GET", path: "/v1/bills/{id}", fault: { kind: "error", status: 503 }, once: true, ...more });
 const slow = { kind: "slow", ms: 5000 } as const;
@@ -44,6 +44,22 @@ test("what comes after is what zesty says, not a guess", () => {
   assert.match(promise(wanted({ method: "POST" }), now("handled by stub", { write_blocked: true })).after, /handled by stub/);
 });
 
+test("with a changed path it promises nothing about the one after, or about what the session lets through", () => {
+  assert.equal(promise(wanted({ path: "/v1/**" }), forwarded, true).after, "The one after that is up to the other rules.");
+  assert.match(promise(wanted({ path: "/v1/**", once: false }), forwarded, true).after, /until you undo it/);
+  const post = promise(wanted({ method: "POST", path: "/v1/**", fault: slow }), blocked, true);
+  assert.equal(post.possible, true);
+  assert.match(post.write!, /If this session doesn’t let it through/);
+});
+
+test("a very long path keeps both ends, so the words and Undo stay in reach", () => {
+  const path = `/start/${"x".repeat(27_000)}/end`;
+  for (const words of [promise(wanted({ path }), forwarded).text, standing(armed({ rule: rule(0, 1) }, { wanted: wanted({ path }) })).text]) {
+    assert.match(words, /\/start\/x+…x+\/end on api/);
+    assert.ok(words.length < 260, String(words.length));
+  }
+});
+
 test("a write says plainly whether the real API is called", () => {
   for (const method of ["GET", "HEAD", "OPTIONS", "get"]) assert.equal(promise(wanted({ method, fault: slow }), forwarded).write, undefined);
   assert.match(promise(wanted({ method: "POST" }), blocked).write!, /doesn’t reach the real API/);
@@ -57,7 +73,7 @@ test("a write says plainly whether the real API is called", () => {
 
 const rule = (hits: number, remaining: number | null): RuleStatus => ({ id: "studio-1", arm: 7, matches: hits, hits, remaining });
 const armed = (check?: Partial<Check>, more: Partial<Armed> = {}): Armed => ({
-  id: "studio-1", session: "phone", flow: 3, wanted: wanted(), ...more,
+  id: "studio-1", arm: 7, session: "phone", flow: 3, wanted: wanted(), ...more,
   ...(check && { check: { rule: null, served: null, explained: now("handled by studio-1", { rules: [{ id: "studio-1", verdict: "matches (at most 1 times)" }] }), ...check } }),
 });
 
@@ -72,6 +88,22 @@ test("an armed fault waits, is served, and is then used up", () => {
   assert.equal(standing(armed({ rule: rule(1, 0) })).text, "Your app’s request is here.");
 });
 
+test("a lost reply is shown as it is: perhaps armed, then what the check finds", () => {
+  const lost = (check?: Partial<Check>, more: Partial<Armed> = {}) => standing(armed(check, { arm: null, ...more }));
+  assert.deepEqual(lost(), { live: true, text: "This may be armed: zesty didn’t answer." });
+  assert.equal(lost(undefined, { problem: "unsure" }).live, true);
+  assert.match(lost({ rule: rule(0, 1) }).text, /^Armed\. Waiting/);
+  assert.deepEqual(lost({}), { live: false, text: "This was not armed: zesty never got it." });
+  assert.equal(lost({ served: flow("served") }).text, "Served: your app got a 503. It isn’t armed any more.");
+});
+
+test("a fault that is armed and not on screen comes back, once", () => {
+  const known = armed({ rule: rule(0, 1) });
+  const other = { ...armed(), id: "studio-2" };
+  assert.deepEqual(join([known], [{ ...known, check: undefined }, other]), [{ ...other, left: true }, known]);
+  assert.deepEqual(join([], [known]).map(a => [a.id, a.left]), [["studio-1", true]]);
+});
+
 test("each way of being served has its own words", () => {
   assert.equal(served(flow("failed:reset", { status: null })), "Served: your app’s connection was cut.");
   assert.equal(served(flow("throttled", { status: 200 })), "Served: your app waited 5.2 s for the real answer (200).");
@@ -80,7 +112,7 @@ test("each way of being served has its own words", () => {
   assert.match(served(flow("something-new")), /something-new/);
   assert.deepEqual(["served", "failed:reset", "throttled", "abandoned", "upstream-error", "something-new"].map(o => worked(armed({ served: flow(o) }))), [true, true, true, true, false, false]);
   assert.equal(worked(armed()), false);
-  assert.deepEqual(["studio-1", "bills-down", null].map(armedHere), [true, false, false]);
+  assert.deepEqual(["studio-1", "bills-down", null].map(fromStudio), [true, false, false]);
 });
 
 test("undone, removed, ended: it is no longer armed, and says which", () => {

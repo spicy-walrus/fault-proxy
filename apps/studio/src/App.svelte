@@ -35,10 +35,7 @@
 
 <main>
   <h1><img src={mark} alt="" width="28" height="28" />zesty Studio</h1>
-  {#if known && (daemon?.state === "connected" || daemon?.state === "missing")}
-    <Traffic sessions={known.sessions} refresh={check} />
-    <footer>zesty {known.version} · proxy {known.proxy}</footer>
-  {:else}
+  {#if !known || (daemon?.state !== "connected" && daemon?.state !== "missing")}
     <div class="card" role="status">
       {#if !daemon || daemon.state === "connected"}
         <p>Looking for zesty…</p>
@@ -58,8 +55,15 @@
       {/if}
     </div>
   {/if}
+  <!-- Once there, always there: it holds the only Undo for what was armed. -->
+  {#if known}
+    <Traffic sessions={known.sessions} refresh={check} />
+    <footer>zesty {known.version} · proxy {known.proxy}</footer>
+  {/if}
 </main>
 <Closing />
+<!-- Its one entry is Reload. A field keeps its own, for cut and paste. -->
+<svelte:document oncontextmenu={e => (e.target as Element).closest("input") || e.preventDefault()} />
 
 <style>
   /* Zest dark and Orange, from docs/design/desktop-app.md. */

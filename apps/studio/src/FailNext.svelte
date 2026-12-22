@@ -21,7 +21,7 @@
   const WHY: Record<Problem, string> = {
     ended: "This session has ended, so nothing can be armed in it.",
     refused: "zesty refused this, so nothing was armed. Check the path: it starts with /, {id} stands for one part, and ** at the end for the rest.",
-    unsure: "zesty didn’t answer, so this may or may not be armed. Closing the app takes it back.",
+    unsure: "zesty didn’t answer. Try again.",
   };
 
   // svelte-ignore state_referenced_locally (the sheet is made anew for each request)
@@ -41,7 +41,7 @@
     fault: kind === "error" ? { kind, status } : kind === "slow" ? { kind, ms } : { kind },
   });
   const over = $derived(ended || problem === "ended");
-  const will = $derived(now === undefined ? undefined : promise(wanted, now));
+  const will = $derived(now === undefined ? undefined : promise(wanted, now, wanted.path !== template(seen!)));
 
   // svelte-ignore state_referenced_locally
   invoke<Check>("check", { session, flow: id, id: null }).then(
@@ -99,7 +99,6 @@
     {#if over}
       <p>{WHY.ended}</p>
     {:else if will}
-      {#if will.write}<p><strong>{will.write}</strong></p>{/if}
       <p>{will.text}</p>
       <p>{will.after}</p>
     {:else}
@@ -107,6 +106,7 @@
     {/if}
   </div>
   <div class="buttons">
+    {#if will?.write && !over}<p class="write"><strong>{will.write}</strong></p>{/if}
     {#if problem && !over}<p class="problem" role="alert">{WHY[problem]}</p>{/if}
     <button class="main" type="submit" disabled={!will?.possible || busy || over}>Arm it</button>
     <button type="button" onclick={onclose}>Cancel</button>
@@ -188,9 +188,13 @@
     padding-left: 12px;
     overflow-wrap: anywhere;
   }
+  .write,
   .problem {
     flex: 1 0 100%;
     box-sizing: border-box;
+    margin: 0;
+  }
+  .problem {
     border: 1px solid var(--text);
     border-radius: 8px;
     padding: 8px 12px;

@@ -58,18 +58,18 @@ fn watch(session: String, to: Channel<Event>, watching: tauri::State<'_, Watchin
         last.abort();
     }
     // The daemon sends a comment every 15 seconds, so 40 of silence is a lost connection.
-    *current = Some(tauri::async_runtime::spawn(async move { relay(&client(), &session, |e| to.send(e).is_ok(), Duration::from_secs(40), Duration::from_secs(1)).await }));
+    *current = Some(tauri::async_runtime::spawn(async move { relay(client, &session, |e| to.send(e).is_ok(), Duration::from_secs(40), Duration::from_secs(1)).await }));
     Ok(())
 }
 
 /// Pass a session's events on until it ends, the session is gone or nobody listens (`send` says no). A lost
-/// connection is opened again after `retry`, from the last event received.
-async fn relay(client: &Client, session: &str, send: impl Fn(Event) -> bool, silence: Duration, retry: Duration) {
+/// connection is opened again after `retry`, from the last event received, with the secret as it is by then.
+async fn relay(client: impl Fn() -> Client, session: &str, send: impl Fn(Event) -> bool, silence: Duration, retry: Duration) {
     let path = format!("/v1/sessions/{session}/flows/stream");
     let own = |event: &str| send(Event { event: event.into(), data: Value::Null });
     let mut last = None;
     loop {
-        match tokio::time::timeout(silence, client.stream(&path, last)).await {
+        match tokio::time::timeout(silence, client().stream(&path, last)).await {
             Ok(Ok((404, _))) => {
                 own("missing");
                 return;
@@ -205,7 +205,7 @@ async fn arm_in(client: &Client, faults: &Faults, session: &str, flow: u64, want
     let id = format!("{OURS}{now}");
     let rule = rule(&id, &wanted).ok_or(Problem::Refused)?.to_string();
     let mut entry = Entry { control: client.addr, session: session.into(), id, arm: None, flow, wanted };
-    // Written down first: if no clear answer comes, it may be armed, and closing the app takes it back.
+    // Written down first, for a crash that comes before the answer.
     faults.journal().armed(entry.clone());
     let problem = match ask(client, "POST", &format!("/v1/sessions/{session}/rules"), Some(&rule)).await {
         Ok((201, reply)) => {
@@ -215,7 +215,8 @@ async fn arm_in(client: &Client, faults: &Faults, session: &str, flow: u64, want
         }
         Ok((404, _)) => Problem::Ended,
         Ok((400..500, _)) => Problem::Refused,
-        _ => return Err(Problem::Unsure),
+        // It may be armed all the same. Without a token it is shown, checked and undone by its id, which is ours alone.
+        _ => return Ok(entry),
     };
     faults.journal().gone(&entry.id);
     Err(problem)
@@ -276,7 +277,8 @@ async fn waiting(client: &Client, faults: &Faults, limit: Duration) -> Vec<Entry
     found
 }
 
-/// Faults that an earlier copy of the app left armed. The page asks once, when it opens.
+/// The faults of this copy, and those it took over from one that crashed. The page asks each time a stream opens, so that
+/// none can be armed and out of its sight.
 #[tauri::command]
 async fn left(faults: State<'_, Faults>) -> Result<Vec<Entry>, Problem> {
     Ok(waiting(&client(), &faults, Duration::from_secs(5)).await)
@@ -356,8 +358,12 @@ async fn check(session: String, flow: u64, id: Option<String>) -> Result<Check, 
 }
 
 const QUIT: &str = "quit";
+/// Menu id, words, key, and what it does to the size of the page. The built-in keys would need the page to have a permission.
+type Zoom = (&'static str, &'static str, &'static str, fn(f64) -> f64);
+const ZOOM: [Zoom; 3] =
+    [("larger", "Larger", "CmdOrCtrl+=", |z| (z + 0.2).min(3.0)), ("smaller", "Smaller", "CmdOrCtrl+-", |z| (z - 0.2).max(0.6)), ("actual", "Actual Size", "CmdOrCtrl+0", |_| 1.0)];
 
-/// The usual menu, but Quit closes the window like its close button does: the system's own Quit asks nobody.
+/// The usual menu, with sizes for the page. Quit closes the window like its close button does: the system's own asks nobody.
 fn menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let menu = Menu::default(app)?;
     if let Some(first) = menu.items()?.first().and_then(|item| item.as_submenu().cloned()) {
@@ -366,19 +372,30 @@ fn menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         }
         first.append(&MenuItem::with_id(app, QUIT, "Quit zesty Studio", true, Some("CmdOrCtrl+Q"))?)?;
     }
+    let view = menu.items()?.iter().filter_map(|item| item.as_submenu().cloned()).find(|m| m.text().is_ok_and(|t| t == "View"));
+    if let Some(view) = view {
+        for (id, words, key, _) in ZOOM {
+            view.append(&MenuItem::with_id(app, id, words, true, Some(key))?)?;
+        }
+    }
     Ok(menu)
 }
 
 fn main() {
+    let zoom = Mutex::new(1.0);
     tauri::Builder::default()
         .manage(Watching::default())
         .menu(menu)
-        .on_menu_event(|app, event| {
-            if event.id() == QUIT
-                && let Some(window) = app.get_webview_window("main")
-            {
+        .on_menu_event(move |app, event| {
+            let Some(window) = app.get_webview_window("main") else { return };
+            if event.id() == QUIT {
                 let _ = window.unminimize().and(window.set_focus());
                 let _ = window.close();
+            } else if let Some((.., change)) = ZOOM.iter().find(|(id, ..)| event.id() == id)
+                && let Ok(mut zoom) = zoom.lock()
+            {
+                *zoom = change(*zoom);
+                let _ = window.set_zoom(*zoom);
             }
         })
         .on_window_event(|window, event| {
@@ -518,7 +535,7 @@ mod tests {
         };
         let client = Client::new(addr, SECRET.into());
         tauri::async_runtime::block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), relay(&client, "phone", send, Duration::from_millis(300), Duration::from_millis(10))).await.expect("it stops")
+            tokio::time::timeout(Duration::from_secs(5), relay(|| client.clone(), "phone", send, Duration::from_millis(300), Duration::from_millis(10))).await.expect("it stops")
         });
         (told.into_inner().unwrap(), server.join().unwrap())
     }
@@ -600,22 +617,34 @@ mod tests {
 
     #[test]
     fn a_rule_that_was_not_armed_says_why_and_never_in_the_daemons_words() {
-        // What may be armed after all stays in the journal, so that closing the app takes it back.
-        for (status, why, kept) in [(404, Problem::Ended, 0), (422, Problem::Refused, 0), (500, Problem::Unsure, 1)] {
+        for (status, why) in [(404, Problem::Ended), (422, Problem::Refused)] {
             let faults = Faults::default();
             let (armed, requests) = answered(vec![(status, json!({"detail": SECRET}))], async |c| arm_in(&c, &faults, "phone", 3, wanted(json!({"kind": "no_connection"}), true)).await);
             assert!(requests[0].contains(SECRET), "the stand-in never saw it, so this proves nothing");
             assert_eq!(armed, Err(why));
             assert!(!serde_json::to_string(&armed.unwrap_err()).unwrap().contains(SECRET));
-            assert_eq!(faults.journal().entries.len(), kept, "{status}");
+            assert_eq!(faults.journal().entries, []);
         }
         let faults = Faults::default();
         assert_eq!(answered(vec![], async |c| arm_in(&c, &faults, "../default", 3, wanted(json!({"kind": "no_connection"}), true)).await).0, Err(Problem::Refused));
         assert_eq!(faults.journal().entries, []);
-        // Nobody answers at all.
-        let nobody = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-        let armed = tauri::async_runtime::block_on(arm_in(&Client::new(nobody, SECRET.into()), &faults, "phone", 3, wanted(json!({"kind": "no_connection"}), true)));
-        assert_eq!(armed, Err(Problem::Unsure));
+    }
+
+    #[test]
+    fn a_rule_whose_reply_was_lost_is_given_back_so_that_it_can_be_undone() {
+        // The daemon read the request, and may well have armed it: a cut connection, and an answer that says nothing.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cut = Client::new(listener.local_addr().unwrap(), SECRET.into());
+        let server = std::thread::spawn(move || listener.accept().unwrap().0.read(&mut [0; 4096]).unwrap());
+        let faults = Faults::default();
+        let armed = tauri::async_runtime::block_on(arm_in(&cut, &faults, "phone", 3, wanted(json!({"kind": "no_connection"}), true))).unwrap();
+        assert!(server.join().unwrap() > 0);
+        assert!(ours(&armed.id) && armed.arm.is_none(), "{armed:?}");
+        assert_eq!(faults.at(&cut), [armed]);
+
+        let faults = Faults::default();
+        let (armed, _) = answered(vec![(500, json!({}))], async |c| arm_in(&c, &faults, "phone", 3, wanted(json!({"kind": "no_connection"}), true)).await);
+        assert_eq!(faults.journal().entries, [armed.unwrap()]);
     }
 
     /// A journal that holds one fault for each (id, token), in the daemon `client` talks to.
@@ -732,6 +761,32 @@ mod tests {
         );
         assert_eq!(told, ["open", "flows 1", "gap {}", "lost", "lost", "open", "lost", "missing"]);
         assert_eq!(asked, [None, Some("7".into()), Some("7".into()), Some("7".into())]);
+    }
+
+    #[test]
+    fn each_try_uses_the_secret_as_it_is_by_then() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            ["HTTP/1.0 401 No\r\n\r\n", "HTTP/1.0 404 Not Found\r\n\r\n"].map(|reply| {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut request = [0; 1024];
+                let n = sock.read(&mut request).unwrap();
+                sock.write_all(reply.as_bytes()).unwrap();
+                String::from_utf8_lossy(&request[..n]).lines().find_map(|l| l.strip_prefix("Authorization: Bearer ").map(str::to_string)).unwrap()
+            })
+        });
+        let tries = std::sync::atomic::AtomicUsize::new(0);
+        let client = || Client::new(addr, format!("secret-{}", tries.fetch_add(1, Ordering::Relaxed)));
+        tauri::async_runtime::block_on(relay(client, "phone", |_| true, Duration::from_secs(5), Duration::from_millis(1)));
+        assert_eq!(server.join().unwrap(), ["secret-0", "secret-1"]);
+    }
+
+    #[test]
+    fn the_page_gets_larger_and_smaller_within_reason() {
+        let after = |id: &str, times: usize| (0..times).fold(1.0, |z, _| ZOOM.iter().find(|(name, ..)| *name == id).unwrap().3(z));
+        assert_eq!([after("larger", 1), after("larger", 99), after("smaller", 1), after("smaller", 99), after("actual", 1)], [1.2, 3.0, 0.8, 0.6, 1.0]);
+        assert_eq!(ZOOM[2].3(2.4), 1.0);
     }
 
     #[test]

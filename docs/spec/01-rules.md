@@ -123,7 +123,7 @@ and a port; the path and query stay as the app sent them. `delay_ms`, `response_
 |---|---|
 | `reset` | TCP RST right after the request arrives (or after `after_bytes` of response) |
 | `close` | Clean close with no response |
-| `hang` | Accept and never answer; `for_ms` bounds it (default: until the client gives up) |
+| `hang` | Accept and never answer; `for_ms` bounds it (default: until the client gives up, at most 10 minutes). The outcome is `abandoned` if the client gives up first, `failed:hang` if it was still waiting at the end |
 | `truncate` | Send headers and `after_bytes` (at most 8 MB) of the real or fixture body, then close. Reads only up to the cut, so a large or endless body is cut at once; promises the upstream's length, or one byte past the cut. The app has the headers and those bytes before the reply breaks off (over HTTP/2, a stream error). The backend is asked for an uncompressed reply, so `after_bytes` counts bytes of the text (not for a `Range`). A reply that ends before the cut, or to a HEAD, arrives whole: the outcome is `forwarded`, with a `reason` |
 | `slow_body` | Drip the body at `bytes_per_sec` |
 | `malformed` | Valid headers, body replaced with invalid JSON (or `body_text`) |
@@ -183,5 +183,21 @@ Expectation results report counts and pass/fail only. Values never appear in res
 
 Each rule may have an `id` (generated if absent). Every flow records the rule `id` that handled it and the
 outcome: `served`, `forwarded` (to the real host, also for `pass`), `rerouted` (to a rule's `to`), `rewritten`, `rewrite-skipped`, `rewrite-failed`, `throttled-pending`, `throttled`, `throttled-incomplete`,
-`failed:<kind>`, `blocked`, `tunnelled`, `refused`, `upstream-error`. Flows keep the path, never the query. The
+`failed:<kind>`, `blocked`, `tunnelled`, `refused`, `upstream-error`, `abandoned`, `dropped`. Flows keep the path, never the query. The
 run summary aggregates these per rule and per session.
+
+**`abandoned`: the app left before it had an answer.** Its own time-out ran out, it cancelled, or it closed its sending side, during a delay, a `hang` or
+while the server was still answering. `duration_ms` is how long it waited, and `status` is null. This row answers "did my slow fault make the
+app give up?". `reached` says how far the request had got, which matters most for a write:
+
+| `reached` | Known |
+|---|---|
+| `not_sent` | It was sent to no server |
+| `sent` | It was handed to a connection to the server. The server may or may not have received it and acted on it |
+| `answered` | The server had answered, so it did receive it. The app never saw that answer |
+
+The rule's hit stays counted, so a rule with `times: 1` is used up and a retry gets the next rule or the real answer. An app that leaves
+once the answer has begun is not `abandoned`: a slowed body then ends as `throttled-incomplete`, and any other keeps its outcome. A
+request cancelled while still being uploaded reaches no rule and leaves no flow.
+
+`dropped` is the same, but not the app's doing: a fault on another request closed the HTTP/2 connection the two shared.

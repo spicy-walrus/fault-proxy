@@ -937,7 +937,7 @@
             ]
           },
           "outcome": {
-            "description": "`served`, `forwarded` (to the real host), `rerouted` (to `to`), `rewritten`, `rewrite-skipped`, `failed:<kind>`,\n`blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.\nA tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.",
+            "description": "`served`, `forwarded` (to the real host), `rerouted` (to `to`), `rewritten`, `rewrite-skipped`, `failed:<kind>`,\n`blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.\nA tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.\n`abandoned`: the app left before it had an answer (its own time-out, or it cancelled), `duration_ms` after it asked.\n`dropped`: a fault on another request closed the connection the two shared.",
             "type": "string"
           },
           "path": {
@@ -954,6 +954,17 @@
             "type": [
               "integer"
             ]
+          },
+          "reached": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Reached"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For `abandoned` and `dropped`: how far the request had got."
           },
           "reason": {
             "description": "Why a rewrite was skipped or failed.",
@@ -1017,6 +1028,26 @@
           "flows"
         ],
         "type": "object"
+      },
+      "Reached": {
+        "description": "How far a request with no answer got.",
+        "oneOf": [
+          {
+            "const": "not_sent",
+            "description": "It was sent to no server.",
+            "type": "string"
+          },
+          {
+            "const": "sent",
+            "description": "It was handed to a connection to the server, which may or may not have received it and acted on it.",
+            "type": "string"
+          },
+          {
+            "const": "answered",
+            "description": "The server had answered: it did receive it. The app never saw that answer.",
+            "type": "string"
+          }
+        ]
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1179,7 +1210,7 @@
             ]
           },
           "outcome": {
-            "description": "`served`, `forwarded` (to the real host), `rerouted` (to `to`), `rewritten`, `rewrite-skipped`, `failed:<kind>`,\n`blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.\nA tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.",
+            "description": "`served`, `forwarded` (to the real host), `rerouted` (to `to`), `rewritten`, `rewrite-skipped`, `failed:<kind>`,\n`blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.\nA tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.\n`abandoned`: the app left before it had an answer (its own time-out, or it cancelled), `duration_ms` after it asked.\n`dropped`: a fault on another request closed the connection the two shared.",
             "type": "string"
           },
           "path": {
@@ -1196,6 +1227,17 @@
             "type": [
               "integer"
             ]
+          },
+          "reached": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Reached"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For `abandoned` and `dropped`: how far the request had got."
           },
           "reason": {
             "description": "Why a rewrite was skipped or failed.",
@@ -1245,6 +1287,26 @@
           "duration_ms"
         ],
         "type": "object"
+      },
+      "Reached": {
+        "description": "How far a request with no answer got.",
+        "oneOf": [
+          {
+            "const": "not_sent",
+            "description": "It was sent to no server.",
+            "type": "string"
+          },
+          {
+            "const": "sent",
+            "description": "It was handed to a connection to the server, which may or may not have received it and acted on it.",
+            "type": "string"
+          },
+          {
+            "const": "answered",
+            "description": "The server had answered: it did receive it. The app never saw that answer.",
+            "type": "string"
+          }
+        ]
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -2152,6 +2214,26 @@
           }
         ]
       },
+      "Reached": {
+        "description": "How far a request with no answer got.",
+        "oneOf": [
+          {
+            "const": "not_sent",
+            "description": "It was sent to no server.",
+            "type": "string"
+          },
+          {
+            "const": "sent",
+            "description": "It was handed to a connection to the server, which may or may not have received it and acted on it.",
+            "type": "string"
+          },
+          {
+            "const": "answered",
+            "description": "The server had answered: it did receive it. The app never saw that answer.",
+            "type": "string"
+          }
+        ]
+      },
       "RunHeader": {
         "properties": {
           "daemon_version": {
@@ -2297,6 +2379,17 @@
               "integer",
               "null"
             ]
+          },
+          "reached": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Reached"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How far a request the app didn't wait for had got."
           },
           "rule": {
             "description": "One-based position in rules, distinguishing re-armed IDs.",

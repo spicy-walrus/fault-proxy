@@ -89,7 +89,8 @@ forwards the request unchanged, unless it is a write: those need that session's 
 - **`armed`** leaves out a rule whose `times` are used up or whose `window_ms` has passed. A reset arms it again.
 - **`faults_served`** counts the requests a rule answered, changed, slowed or failed since the session was created or
   last reset. A block rule counts. A missing write grant, a plain pass-through, a reroute on its own or a backend
-  failure does not count. A delayed reroute counts because the rule slowed it down.
+  failure does not count. A delayed reroute counts because the rule slowed it down, and so
+  does a request the app abandoned (or that was dropped) once a rule had held it back.
 - **`started_ms`** is when the session started, in milliseconds since the Unix epoch. `at_ms` in a flow and in a mark
   counts from it, so `started_ms + at_ms` is the clock time. A reset doesn't move it. shortcut: `at_ms` follows the
   machine's steady clock, so after a sleep or a clock change the sum can be off by that much; compare `at_ms` values.
@@ -207,7 +208,7 @@ A secret under any other name stays visible. So does one inside a longer string,
 | POST | `/v1/sessions/{id}/flows/{flow}/change` | Give the app a changed answer to its next request like this one: see [Changing an answer](#changing-an-answer) |
 | POST | `/v1/sessions/{id}/capture` | `{on: true}` keeps answers from now on, `{on: false}` stops and drops the kept ones → `{capture_bodies}` |
 | — | `http://fault-proxy.test/` through the proxy | The CA certificate as a download, for a device whose proxy is set to fault-proxy (`.test` never resolves elsewhere). Over WireGuard, `http://<gateway>/` or `/ca.crt` (GET or HEAD; anything else there is a 404) |
-| GET | `/v1/sessions/{id}/har` | HAR 1.2 export: method, URL (path only, never the query), status, timing (a throttled flow's time runs to the end of its paced body), `_outcome` and `_rule` per request, and `_to` when a rule sent it to another server (connection-only flows left out); response content only for captured bodies (already redacted); no header values or request bodies. `?share=1`: id-like path segments (all digits, a UUID, or 16+ letters-and-digits with a digit) become `{id}`, and no bodies or `_to` are included |
+| GET | `/v1/sessions/{id}/har` | HAR 1.2 export: method, URL (path only, never the query), status, timing (a throttled flow's time runs to the end of its paced body), `_outcome`, `_rule` and, where there was no answer, `_reached` per request, and `_to` when a rule sent it to another server (connection-only flows left out); response content only for captured bodies (already redacted); no header values or request bodies. `?share=1`: id-like path segments (all digits, a UUID, or 16+ letters-and-digits with a digit) become `{id}`, and no bodies or `_to` are included |
 | GET | `/v1/sessions/{id}/summary` | Counts per rule and outcome, expectation results |
 
 When a session targets a host, the proxy closes existing unread tunnels to it. On WireGuard either
@@ -270,7 +271,8 @@ request with that method, host and path. `body` is an edited copy of what `.../b
 
 - **A read** (GET, HEAD, OPTIONS) gets the API's next answer with only the edited places changed (`how: next_answer`). Values masked
   in the copy and left alone stay real. If that answer has another status than this one had, it passes unchanged. If an
-  edited place is no longer there, it passes too, as `rewrite-skipped` with the `reason`. Either way the rule is used up. The
+  edited place is no longer there, it passes too, as `rewrite-skipped` with the `reason`. Either way the rule is used up. So
+  is one whose request the app gave up on: its row reads `abandoned` with the change as its `rule`, and the next answer is unchanged. The
   request loses `If-None-Match` and `If-Modified-Since`: a 304 has nothing in it to change.
 - **In a list, a change lands on the item that was edited or on none.** The answer must have as many items, and each edited item
   must still show what the copy shows, the old value of the edited field too. If the API added an order on top meanwhile, the answer
@@ -326,7 +328,7 @@ each flow as it is recorded and again when a paced body finishes or a tunnel clo
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `/v1/sessions/{id}/mark` | `{mark, at_ms}`: a point in the session's time (`at_ms`: the same moment as a flow's `at_ms` counts it). Take it right before an action; `flows/wait?after=MARK` then counts only requests that started after it, so a request already in flight (a background refresh) can't stand in, however late it finishes. It shows a request started after the mark, not that the action sent it. A mark is daemon time, not tied to one session: hold the same session from the mark to the wait (a replacement started in between isn't refused until the wait begins). Arming tokens likewise hold for one daemon's life |
-| POST | `/v1/sessions/{id}/flows/wait` | Block until `count` (default 1, at least 1) flows with a final outcome match the flow filters (`rule`, `status`, `outcome`, `path`, `method`, `host`; query string) → `{matched, flows: [ids]}`, or 408; `timeout_ms` (default 5000, max 120000). Only flows of this run: requests that started at or after the last arm or reset (exact times) and, with `since`, after that flow id too (a log position); with `after`, only requests started after that mark (see `mark`). 409 if the session ends, is replaced or is reset meanwhile. "The fault was served", where `wait` is "a request arrived" |
+| POST | `/v1/sessions/{id}/flows/wait` | Block until `count` (default 1, at least 1) flows with a final outcome ([`abandoned`](01-rules.md#identity-and-evidence) included: add `status` or `outcome` to tell it from an answered one) match the flow filters (`rule`, `status`, `outcome`, `path`, `method`, `host`; query string) → `{matched, flows: [ids]}`, or 408; `timeout_ms` (default 5000, max 120000). Only flows of this run: requests that started at or after the last arm or reset (exact times) and, with `since`, after that flow id too (a log position); with `after`, only requests started after that mark (see `mark`). 409 if the session ends, is replaced or is reset meanwhile. "The fault was served", where `wait` is "a request arrived" |
 | POST | `/v1/sessions/{id}/wait` | Block until `count` requests match: `{match, count?: 1, timeout_ms?: 5000}` (max 120000) → `{matched}`, or 408. Counts requests since the session's last arm or reset; `?since=<ms>` reaches that far back instead |
 | POST | `/v1/sessions/{id}/expect` | Add expectations |
 | POST | `/v1/sessions/{id}/verify` | Check expectations now → pass/fail with counts |

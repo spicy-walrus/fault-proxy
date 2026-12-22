@@ -139,6 +139,16 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 74. A change that no rule of its session could make is refused.
 75. A later change for the same request replaces the earlier one. A new field whose parent is gone is not added.
 
+## Requests the app gives up on
+
+76. An app that leaves before its answer leaves one `abandoned` flow, over HTTP/1.1 and HTTP/2, with how long it waited and whether
+    the request was sent, may have been received, or was answered.
+77. It uses up the rule, counts for expectations as any request does, and ends a wait that doesn't ask for a status.
+78. An unused connection or a cancelled upload leaves none. A connection closed by a fault on another request is `dropped`, never `abandoned`.
+79. A changed answer the app gave up on is used up. Its row reads `abandoned` and names the change, and the next answer is unchanged.
+80. A write changed to an error stays changed when the app leaves, and none is sent.
+81. A `truncate` that cut nothing leaves one row when the app leaves meanwhile: `forwarded` with a `reason`, or `abandoned`.
+
 ## MCP
 
 23. Every tool in [03](03-mcp.md)'s tables (not its planned list) is listed with the documented annotations.

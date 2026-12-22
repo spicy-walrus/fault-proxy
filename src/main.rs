@@ -665,8 +665,8 @@ fn text(v: &Value) -> &str {
 
 /// A rules file for the daemon. It gets JSON, so what only the file shows is said here.
 fn read_rules(file: &std::path::Path) -> Result<String> {
-    let document = client::read_document(file)?;
-    for w in fault_proxy::yaml::warnings(&std::fs::read_to_string(file)?) {
+    let (document, warnings) = client::read_document(file)?;
+    for w in warnings {
         eprintln!("WARNING: {}: {w}", file.display());
     }
     Ok(document)

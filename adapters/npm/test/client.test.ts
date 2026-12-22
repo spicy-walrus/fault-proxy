@@ -450,6 +450,11 @@ test("a flow's answer is changed for the app's next request, once", async () => 
     assert.equal(await getVia(s.port!, "api.example.test", "/real"), "HTTP/1.1 500 Internal Server Error");
     assert.equal(await getVia(s.port!, "api.example.test", "/real"), "HTTP/1.1 200 OK");
     assert.equal((await s.changeAnswer(1, { status: 404, arm: false })).id, undefined);
+    const named = await s.changeAnswer(1, { status: 500, id: "ann-1" });
+    assert.ok(ajv.validate(replies.ChangeReply, named), ajv.errorsText());
+    assert.equal(named.id, "ann-1");
+    await assert.rejects(s.changeAnswer(1, { status: 404 }), (e: FaultProxyError) => e.status === 409 && e.message.includes("ann-1"));
+    assert.equal((await s.changeAnswer(1, { status: 404, id: "ann-1" })).replaced, "ann-1");
     await assert.rejects(s.changeAnswer(2, { status: 500 }), /the API didn't give this answer/);
     await s.end();
   } finally {

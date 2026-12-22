@@ -309,15 +309,30 @@ impl Engine {
         self.targets.is_empty() || self.is_target(host)
     }
 
-    /// Arm a rule made from a flow ahead of everything, in place of an earlier one for the same request.
-    pub fn arm_from_flow(&mut self, rule: Rule, now: Instant) -> Result<String, String> {
-        let earlier: Vec<String> = self.rules.iter().filter(|r| r.from_flow && r.rule.matcher == rule.matcher).map(|r| r.id.clone()).collect();
-        for id in earlier {
-            self.disarm(&id);
+    /// Arm `rule`, made from a flow, ahead of everything. It takes the place of an earlier one for the same request that has
+    /// its id, or if neither has an id of its own. Any other that still waits holds the request: an error, and nothing
+    /// changes. Returns the id of one it replaced that still waited.
+    pub fn arm_from_flow(&mut self, rule: Rule, now: Instant) -> Result<Option<String>, String> {
+        let id = rule.id.clone().unwrap_or_default();
+        let unnamed = |id: &str| id.starts_with(crate::change::UNNAMED);
+        let mut earlier = None; // never more than one
+        for r in &self.rules {
+            let same_request = r.from_flow && r.rule.matcher == rule.matcher;
+            let waits = r.skip(now).is_none();
+            if same_request && (r.id == id || unnamed(&r.id) && unnamed(&id)) {
+                earlier = Some((r.id.clone(), waits));
+            } else if same_request && waits {
+                return Err(format!("the next answer to this request is already changed by {}: undo that one first or, if it is yours, send its id to replace it", r.id));
+            } else if r.id == id {
+                return Err(format!("a rule with id {id} is already armed, and it isn't a change of this request"));
+            }
         }
-        let id = self.arm(rule, true, now)?;
+        if let Some((id, _)) = &earlier {
+            self.disarm(id);
+        }
+        self.arm(rule, true, now)?;
         self.rules[0].from_flow = true;
-        Ok(id)
+        Ok(earlier.filter(|(_, waited)| *waited).map(|(id, _)| id))
     }
 
     /// Arm rules (after the ones already armed) and expectations, all or nothing. Returns the rule ids.

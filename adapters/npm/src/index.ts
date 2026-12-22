@@ -283,9 +283,10 @@ export class Session {
    * Give the app a changed answer to its next request like flow `id`: `body` is an edited copy of the kept one, `status` works
    * without a copy. Values hidden in the copy and left alone stay real. A write is answered with this and not sent; changed to
    * an error, it stays so until disarmed (`until_undone`), as an app may retry.
-   * With `arm: false`, only returns a rule to keep.
+   * With an `id` of your own, no other change for the same request replaces it: that one is refused (409), and so is yours
+   * if one with another id is there. With `arm: false`, only returns a rule to keep.
    */
-  async changeAnswer(id: number, change: { body?: unknown; status?: number; arm?: boolean }): Promise<ChangeReply> {
+  async changeAnswer(id: number, change: { body?: unknown; status?: number; id?: string; arm?: boolean }): Promise<ChangeReply> {
     const made = await this.#fp.call<ChangeReply>("POST", this.#path(`/flows/${id}/change`), change, "change answer");
     if (made.id) this.#owned.set(made.id, made.arm);
     return made;

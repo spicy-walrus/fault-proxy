@@ -137,7 +137,7 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 72. An app that revalidates gets the change, not a 304. A request for a range keeps its `Accept-Encoding`.
 73. A write changed to a status of 400 or more is never sent, however often the app retries, until it is undone.
 74. A change that no rule of its session could make is refused.
-75. A later change for the same request replaces the earlier one. A new field whose parent is gone is not added.
+75. A later change for the same request replaces the earlier one if neither has an id of its own, and says so. A new field whose parent is gone is not added.
 
 ## Requests the app gives up on
 
@@ -149,6 +149,10 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 80. A write changed to an error stays changed when the app leaves, and none is sent.
 81. A `truncate` that cut nothing leaves one row when the app leaves meanwhile: `forwarded` with a `reason`, or `abandoned`.
 82. A request made while a change is being compared came before it: a wait doesn't count it.
+83. A change with an id of its own is replaced only by one with that id. Any other for the same request is a 409 that names it,
+    and changes nothing. One that is used up holds nothing.
+84. A change with an id doesn't replace one without.
+85. A change refused because another rule has its id leaves the one that was there armed.
 
 ## MCP
 

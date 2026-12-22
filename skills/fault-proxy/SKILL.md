@@ -78,7 +78,7 @@ for now), `throttle` (`latency_ms`, `up_kbps`, `down_kbps`), `block`, `pass`. Li
 
 To mock with real data, create the session with `capture_bodies` (redacted JSON copies only), drive the app once,
 then `fixture_from_flow` (MCP) or `fault-proxy fixture from-flow ID --out f.json` gives a ready `respond` rule. To change one real answer once, edit that file and run `fault-proxy change ID --body f.json`: values it
-masks stay real. `fault-proxy capture on` starts keeping answers in a running session.
+masks stay real. `fault-proxy capture on` starts keeping answers in a running session. In a session others use too, add `--id NAME`: nobody's change then replaces yours.
 
 MCP shortcuts arm one rule and return exactly what they armed: `fault_status`, `fault_delay`, `fault_connection`,
 `fault_flaky`, `mock_response`, `rewrite_response`. Each returns an `id` for `rule_disarm`.

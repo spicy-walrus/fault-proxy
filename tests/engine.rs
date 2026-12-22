@@ -927,3 +927,28 @@ fn only_near_words_are_suggested() {
         assert_eq!(near, !["dis", "machttt"].contains(&typed), "{typed}: {}", says(typed));
     }
 }
+
+#[test]
+fn a_change_holds_its_request_however_the_host_is_written() {
+    // [93] A rule matches `api.example.com.` and `API.example.com` as it does `api.example.com`.
+    let (mut e, now) = engine("version: 1\n");
+    let change = |id: &str, host: &str, path: &str| rules::parse(&format!("version: 1\nrules: [{{ id: {id}, match: {{ host: {host}, method: GET, path: {path} }}, respond: {{ status: 500 }}, limits: {{ times: 1 }} }}]")).unwrap().rules.remove(0);
+    e.arm_from_flow(change("ann", "api.example.com", "/a"), now).unwrap();
+    for host in ["api.example.com.", "API.example.com"] {
+        assert!(e.arm_from_flow(change("bob", host, "/a"), now).unwrap_err().contains("ann"), "{host}");
+    }
+    e.arm_from_flow(change("bob", "other.example.com", "/a"), now).unwrap();
+    e.arm_from_flow(change("cat", "api.example.com", "/b"), now).unwrap();
+    assert_eq!(e.arm_from_flow(change("ann", "api.example.com.", "/a"), now).unwrap().as_deref(), Some("ann"));
+    assert_eq!(e.rules().iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["ann", "cat", "bob"]);
+}
+
+#[test]
+fn a_used_up_rule_that_somebody_wrote_is_never_removed_for_a_change() {
+    // [95]
+    let (mut e, now) = engine("version: 1\nrules: [{ id: mine, match: { host: api.example.com, path: /a }, respond: { status: 503 }, limits: { times: 1 } }]");
+    assert_eq!(rule_id(&e.decide(&get("/a"), now)), Some("mine"));
+    let change = rules::parse("version: 1\nrules: [{ id: mine, match: { host: api.example.com, path: /a }, respond: { status: 500 } }]").unwrap().rules.remove(0);
+    assert!(e.arm_from_flow(change, now).unwrap_err().contains("mine is already armed"));
+    assert_eq!(e.rules().iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["mine"]);
+}

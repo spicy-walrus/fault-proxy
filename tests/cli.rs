@@ -355,6 +355,8 @@ fn a_flows_answer_is_changed_from_the_command_line() {
         assert!(!run(&["change", "1"]).status.success(), "a body or a status");
         let missing = run(&["change", "1", "--status", "500"]);
         assert!(String::from_utf8_lossy(&missing.stderr).contains("no flow 1"), "{missing:?}");
+        let unnamed = run(&["change", "1", "--status", "500", "--id", "a b"]);
+        assert!(String::from_utf8_lossy(&unnamed.stderr).contains("400: id"), "{unnamed:?}");
         std::fs::write(&edited, "{ not json").expect("write");
         let bad = run(&["change", "1", "--body", edited.to_str().expect("utf-8")]);
         assert!(String::from_utf8_lossy(&bad.stderr).contains("is not JSON"), "{bad:?}");

@@ -4252,6 +4252,107 @@ async fn a_rule_to_keep_and_a_change_of_the_same_flow_are_armed_side_by_side() {
 }
 
 #[tokio::test]
+async fn a_change_under_the_callers_own_id_is_never_replaced_by_another() {
+    // [93] [94] [95]
+    let h = harness("version: 1\n", false).await;
+    let e = Editing::new(&h, r#"{"n":1}"#).await;
+    let change = async |id: Option<&str>, status: u16| {
+        let mut body = serde_json::json!({"status": status});
+        if let Some(id) = id {
+            body["id"] = id.into();
+        }
+        e.call("/flows/1/change", body).await
+    };
+    let ids = async || {
+        let rules = h.control.ok("GET", "/v1/sessions/lane", None).await.unwrap()["rules"].clone();
+        rules.as_array().unwrap().iter().map(|r| (r["id"].as_str().unwrap().to_string(), r["arm"].as_u64().unwrap())).collect::<Vec<_>>()
+    };
+
+    // Two more real answers to the same request.
+    e.ask("").await;
+    let newer = e.flow().await["id"].as_u64().unwrap();
+    e.ask("").await;
+    let newest = e.flow().await["id"].as_u64().unwrap();
+
+    let (status, ann) = change(Some("ann.1"), 500).await;
+    assert_eq!((status, &ann["id"], &ann["rule"]["id"], ann.get("replaced")), (201, &"ann.1".into(), &"ann.1".into(), None), "{ann}");
+    let before = ids().await;
+    for id in [Some("bob-1"), None, Some("change-flow-1")] {
+        let (status, refused) = change(id, 404).await;
+        assert!(status == 409 && refused["detail"].as_str().unwrap().contains("ann.1"), "{id:?}: {refused}");
+        assert_eq!(ids().await, before, "{id:?} changed nothing");
+    }
+    // Her own id replaces her own, and says so.
+    let (status, again) = change(Some("ann.1"), 501).await;
+    assert_eq!((status, &again["replaced"]), (201, &"ann.1".into()), "{again}");
+    assert_ne!(again["arm"], ann["arm"]);
+    assert!(e.ask("").await.starts_with("HTTP/1.1 501"));
+
+    // Used up, it holds nothing and is gone once another is armed.
+    let (status, bob) = change(Some("bob-1"), 502).await;
+    assert_eq!((status, bob.get("replaced")), (201, None), "{bob}");
+    assert_eq!(ids().await.iter().map(|(id, _)| id.as_str()).filter(|id| ["bob-1", "ann.1"].contains(id)).collect::<Vec<_>>(), ["bob-1"]);
+    assert!(e.ask("").await.starts_with("HTTP/1.1 502"));
+
+    // Without an id: one that nobody named is replaced as before, and the reply says which. One with a name doesn't replace it.
+    assert_eq!(change(None, 500).await.0, 201);
+    let unnamed = async |flow: u64, status: u16| e.call(&format!("/flows/{flow}/change"), serde_json::json!({"status": status})).await;
+    let (status, made) = unnamed(newer, 503).await;
+    assert_eq!((status, &made["id"], &made["replaced"]), (201, &format!("change-flow-{newer}").into(), &"change-flow-1".into()), "{made}");
+    let (status, refused) = change(Some("ann.1"), 404).await;
+    assert!(status == 409 && refused["detail"].as_str().unwrap().contains(&format!("change-flow-{newer}")), "{refused}");
+    assert!(e.ask("").await.starts_with("HTTP/1.1 503"), "the one that was there");
+
+    // An id that some other rule has is refused too, and the change that was there stays.
+    for id in ["taken", &format!("change-flow-{newest}")] {
+        assert_eq!(e.call("/rules", serde_json::json!({"id": id, "match": {"path": "/x"}, "respond": {"status": 418}})).await.0, 201);
+    }
+    let (status, refused) = change(Some("taken"), 404).await;
+    assert!(status == 409 && refused["detail"].as_str().unwrap().contains("taken"), "{refused}");
+    let (status, made) = change(None, 500).await;
+    assert_eq!((status, made.get("replaced")), (201, None), "the one that was used up had nothing left to lose: {made}");
+    let before = ids().await;
+    let (status, refused) = unnamed(newest, 404).await;
+    assert!(status == 409 && refused["detail"].as_str().unwrap().contains(&format!("change-flow-{newest}")), "{refused}");
+    assert_eq!(ids().await, before, "neither lost");
+    for bad in ["", "a b", "../rules", "-x"] {
+        assert_eq!(change(Some(bad), 500).await.0, 400, "{bad:?}");
+    }
+    assert_eq!(ids().await, before);
+    let (status, kept) = e.call("/flows/1/change", serde_json::json!({"status": 500, "arm": false, "id": "bills-down"})).await;
+    assert_eq!((status, &kept["rule"]["id"]), (200, &"bills-down".into()), "{kept}");
+}
+
+#[tokio::test]
+async fn used_up_changes_do_not_come_back_or_hold_their_id() {
+    // [96]
+    let h = harness("version: 1\n", false).await;
+    let e = Editing::new(&h, r#"{"n":1}"#).await;
+    let change = async |flow: u64, id: &str, status: u16| e.call(&format!("/flows/{flow}/change"), serde_json::json!({"status": status, "id": id})).await;
+    // Four in turn, each under a name of its own. After a reset only the last can come back.
+    for n in 0..4 {
+        assert_eq!(change(1, &format!("c{n}"), 510 + n).await.0, 201);
+        assert!(e.ask("").await.starts_with(&format!("HTTP/1.1 51{n}")));
+    }
+    assert_eq!(e.call("/reset", serde_json::json!({})).await.0, 200);
+    let got = [e.ask("").await, e.ask("").await].map(|r| r[9..12].to_string());
+    assert_eq!(got, ["513", "200"]);
+
+    // One name for everything: free again once its change is used up, not before.
+    https_via(&h, e.1, &h.proxy_ca, &get("/v1/other")).await.unwrap();
+    let other = e.flow().await["id"].as_u64().unwrap();
+    e.ask("").await;
+    let first = e.flow().await["id"].as_u64().unwrap();
+    assert_eq!(change(first, "studio", 500).await.0, 201);
+    let (status, refused) = change(other, "studio", 501).await;
+    assert!(status == 409 && refused["detail"].as_str().unwrap().contains("studio"), "{refused}");
+    assert!(e.ask("").await.starts_with("HTTP/1.1 500"));
+    let (status, made) = change(other, "studio", 501).await;
+    assert_eq!((status, made.get("replaced")), (201, None), "{made}");
+    assert!(https_via(&h, e.1, &h.proxy_ca, &get("/v1/other")).await.unwrap().starts_with("HTTP/1.1 501"));
+}
+
+#[tokio::test]
 async fn a_change_counts_requests_from_when_it_was_armed_not_from_when_it_was_asked_for() {
     // [82] A long list takes a while to compare, and the app goes on meanwhile.
     let h = harness("version: 1\n", false).await;

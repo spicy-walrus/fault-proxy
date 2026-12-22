@@ -309,6 +309,10 @@ export interface ChangeReply {
    * What happens next, for the person.
    */
   note: string;
+  /**
+   * The id of a change for the same request that was still waiting and is gone now.
+   */
+  replaced?: string;
   rule: Rule;
   /**
    * It answers every later request like it too, not only the next: a write changed to an error, which an app may retry.

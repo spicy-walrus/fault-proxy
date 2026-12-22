@@ -153,6 +153,9 @@ enum Command {
         body: Option<PathBuf>,
         #[arg(long)]
         status: Option<u16>,
+        /// A name of your own for it, unlike anyone else's: no other change for the same request then takes its place.
+        #[arg(long = "id", value_name = "NAME")]
+        name: Option<String>,
         /// Print a rule to keep instead of arming one for the next request.
         #[arg(long)]
         print: bool,
@@ -835,12 +838,12 @@ async fn main() -> Result<()> {
                         (false, _) => print(&v["flow"]),
                     }
                 }
-                Command::Change { id, body, status, print: only_print } => {
+                Command::Change { id, body, status, name, print: only_print } => {
                     let body: Option<Value> = match body {
                         Some(f) => Some(serde_json::from_str(&std::fs::read_to_string(&f).with_context(|| format!("read {}", f.display()))?).with_context(|| format!("{} is not JSON", f.display()))?),
                         None => None,
                     };
-                    let mut change = json!({"status": status, "arm": !only_print});
+                    let mut change = json!({"status": status, "id": name, "arm": !only_print});
                     if let Some(body) = body {
                         change["body"] = body;
                     }

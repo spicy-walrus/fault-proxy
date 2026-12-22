@@ -185,6 +185,8 @@ struct Change {
     #[serde(default, deserialize_with = "given")]
     body: Option<Value>,
     status: Option<u16>,
+    /// The caller's own, so that no other change for the same request takes its place.
+    id: Option<String>,
     #[serde(default = "yes")]
     arm: bool,
 }
@@ -212,6 +214,9 @@ pub struct ChangeReply {
     id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     arm: Option<u64>,
+    /// The id of a change for the same request that was still waiting and is gone now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replaced: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -739,10 +744,13 @@ async fn route(req: Request, c: &Control) -> Response {
         (&Method::POST, ["v1", "sessions", name, "flows", id, "change"]) => {
             let change: Change = match serde_json::from_slice(&body) {
                 Ok(c) => c,
-                Err(e) => return problem(StatusCode::BAD_REQUEST, format!("expected {{body?, status?, arm?}}: {e}")),
+                Err(e) => return problem(StatusCode::BAD_REQUEST, format!("expected {{body?, status?, id?, arm?}}: {e}")),
             };
             if change.status.is_some_and(|s| !(200..=599).contains(&s)) {
                 return problem(StatusCode::BAD_REQUEST, "status must be 200 to 599");
+            }
+            if change.id.as_deref().is_some_and(|id| !rules::valid_id(id)) {
+                return problem(StatusCode::BAD_REQUEST, "id must be 1-64 letters, digits, ., - and _, starting with a letter or digit");
             }
             // Copied out under the lock, compared after it (up to 256 KB of JSON to walk).
             let (flow, kept, capturing, keys, instance, seen) = {
@@ -767,7 +775,7 @@ async fn route(req: Request, c: &Control) -> Response {
             let (edited, status, arm) = (change.body, change.status, change.arm);
             let made = tokio::task::spawn_blocking(move || crate::change::rule(&flow, kept.map(|k| k.redacted_again(&keys)).as_ref(), edited, status, arm)).await;
             let rule = match made {
-                Ok(Ok(r)) => r,
+                Ok(Ok(r)) => Rule { id: change.id.or(r.id), ..r },
                 Ok(Err(e)) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e),
                 Err(e) => return problem(StatusCode::INTERNAL_SERVER_ERROR, format!("comparing the edit failed: {e}")),
             };
@@ -779,7 +787,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 (_, _, true) => "every request like it is answered with this and not sent, until you undo it: an app may retry after an error",
                 (_, _, false) => "the next request like it is answered with this and not sent; the one after that goes to the API, if allow_writes allows it",
             };
-            let mut out = ChangeReply { how: if instead { "instead" } else { "next_answer" }, until_undone, note: note.into(), rule: rule.clone(), id: None, arm: None };
+            let mut out = ChangeReply { how: if instead { "instead" } else { "next_answer" }, until_undone, note: note.into(), rule: rule.clone(), id: None, arm: None, replaced: None };
             if !change.arm {
                 return reply(StatusCode::OK, json!(out));
             }
@@ -789,8 +797,10 @@ async fn route(req: Request, c: &Control) -> Response {
             };
             // Not `now`: comparing took a while, and waits count from the last arming.
             match s.engine.arm_from_flow(rule, Instant::now()) {
-                Ok(id) => {
-                    (out.arm, out.id) = (s.engine.arm_of(&id), Some(id));
+                Ok(replaced) => {
+                    out.id = out.rule.id.clone();
+                    out.arm = out.id.as_deref().and_then(|id| s.engine.arm_of(id));
+                    out.replaced = replaced;
                     shared.retarget();
                     reply(StatusCode::CREATED, json!(out))
                 }

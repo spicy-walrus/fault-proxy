@@ -108,6 +108,13 @@ async fn upstream(scope: &rama::graceful::Scope, connections: Arc<AtomicUsize>, 
                             if let Some((coding, _)) = body {
                                 resp.headers_mut().insert("content-encoding", coding.parse().unwrap());
                             }
+                            if forced == "picky" && asked.as_deref() == Some("identity") {
+                                *resp.status_mut() = rama::http::StatusCode::NOT_ACCEPTABLE;
+                            }
+                            if coding == "odd" {
+                                *resp.body_mut() = Body::from("not json");
+                                resp.headers_mut().insert("content-encoding", "CANARY-user-7".parse().unwrap());
+                            }
                             return Ok::<_, Infallible>(resp);
                         }
                         if req.uri().request_target() == "/big" {
@@ -3348,7 +3355,7 @@ async fn a_rewrite_that_is_skipped_says_why() {
         assert!(head.starts_with("http/1.1 200") && head.contains(&format!("content-encoding: {coding}")), "{head}");
         assert!(hex::encode(&body).contains(compressed), "passed on as it came");
         let flow = newest(&h).await;
-        assert_eq!((&flow["outcome"], &flow["reason"]), (&"rewrite-skipped".into(), &format!("the backend compressed its reply ({coding}) although it was asked not to").into()));
+        assert_eq!((&flow["outcome"], &flow["reason"]), (&"rewrite-skipped".into(), &format!("the backend compressed its reply ({coding}), so its body can't be changed").into()));
     }
     for (path, outcome, reason) in [
         ("/coded/missing/gzip", "rewrite-failed", "pointer /no/such not found"),
@@ -3409,4 +3416,126 @@ async fn a_compressed_reply_of_another_server_is_rewritten_and_told_on_one_flow(
     }
     let list = h.control.ok("GET", "/v1/sessions", None).await.unwrap();
     assert_eq!(list["sessions"][0]["faults_served"], 4, "the four rewritten ones");
+}
+
+/// What an app gets of `path`: curl's exit code, the status, the promised length and the bytes.
+async fn cut_get(h: &Harness, args: &[&str], path: &str) -> (i32, u16, Option<usize>, Vec<u8>) {
+    let out = tokio::process::Command::new("curl")
+        .args(["-sk", "-m", "20", "--noproxy", "", "--suppress-connect-headers", "-i", "--proxy", &format!("http://{}", h.proxy)])
+        .args(args)
+        .arg(format!("https://localhost:{}{path}", h.upstream_port))
+        .output()
+        .await
+        .unwrap();
+    let Some(at) = out.stdout.windows(4).position(|w| w == b"\r\n\r\n") else { return (out.status.code().unwrap(), 0, None, vec![]) };
+    let head = String::from_utf8_lossy(&out.stdout[..at]).to_ascii_lowercase();
+    let length = head.lines().find_map(|l| l.strip_prefix("content-length: ")).map(|n| n.parse().unwrap());
+    (out.status.code().unwrap(), head.split(' ').nth(1).unwrap().parse().unwrap(), length, out.stdout[at + 4..].to_vec())
+}
+
+#[tokio::test]
+async fn a_cut_reply_brings_its_head_and_every_promised_byte_before_it_breaks_off() {
+    let cuts: String = [0usize, 1, 60, 231, 232, 100_000, 300_000].iter().map(|n| format!("  - {{ match: {{ path: '/coded/cut{n}/**' }}, fail: {{ kind: truncate, after_bytes: {n} }} }}\n")).collect();
+    let h = harness(&format!("{TARGET}rules:\n{cuts}  - {{ match: {{ path: /big }}, fail: {{ kind: truncate, after_bytes: 300000 }} }}\n"), false).await;
+    for version in ["--http1.1", "--http2"] {
+        for n in [0, 1, 60, 231, 232] {
+            for _ in 0..10 {
+                let (exit, status, length, body) = cut_get(&h, &[version], &format!("/coded/cut{n}/gzip")).await;
+                assert_eq!((status, length, body.len()), (200, Some(if n == 232 { 233 } else { 232 }), n), "{version} {n}");
+                assert!(exit != 0 && body == coded_plain()[..n], "{version} {n}: broken off, exit {exit}");
+            }
+            assert_eq!(newest(&h).await["outcome"], "failed:truncate");
+        }
+        // More than HTTP/2 lets a client be sent at once, to one that reads slowly.
+        for slow in [&[version][..], &[version, "--limit-rate", "400k"]] {
+            let (exit, status, length, body) = cut_get(&h, slow, "/big").await;
+            assert!(exit != 0 && (status, length, body.len()) == (200, Some(300_001), 300_000), "{slow:?}: {exit} {status} {length:?} {}", body.len());
+        }
+        // Shorter than the cut: the real reply, whole, and the flow doesn't claim a fault.
+        let (exit, status, _, body) = cut_get(&h, &[version], "/coded/cut100000/gzip").await;
+        assert_eq!((exit, status, body), (0, 200, coded_plain()), "{version}");
+        let flow = newest(&h).await;
+        assert_eq!((&flow["outcome"], &flow["reason"]), (&"forwarded".into(), &"the reply ended after 232 bytes, before the cut at 100000".into()));
+    }
+}
+
+#[tokio::test]
+async fn a_cut_reply_is_whole_up_to_the_cut_on_a_slow_link() {
+    const CUT: usize = 4_000_000;
+    let h = harness(&format!("{TARGET}rules:\n  - {{ match: {{ path: /huge }}, fail: {{ kind: truncate, after_bytes: {CUT} }} }}\n"), false).await;
+    // Between the app and the proxy, about 8 MB a second: far more is waiting than the sockets hold.
+    let link = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = link.local_addr().unwrap();
+    let proxy = h.proxy;
+    tokio::spawn(async move {
+        while let Ok((app, _)) = link.accept().await {
+            let (mut down, mut up) = app.into_split();
+            let (mut from, mut to) = TcpStream::connect(proxy).await.unwrap().into_split();
+            tokio::spawn(async move { tokio::io::copy(&mut down, &mut to).await });
+            tokio::spawn(async move {
+                let mut buf = vec![0; 80_000];
+                while let Ok(n @ 1..) = from.read(&mut buf).await {
+                    if up.write_all(&buf[..n]).await.is_err() { break }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+        }
+    });
+    for version in ["--http1.1", "--http2"] {
+        let (exit, status, _, body) = cut_get(&h, &[version, "--proxy", &format!("http://{address}")], "/huge").await;
+        assert!(exit != 0 && (status, body.len()) == (200, CUT), "{version}: {exit} {status} {}", body.len());
+    }
+}
+
+#[tokio::test]
+async fn a_cut_reply_is_whole_up_to_the_cut_beside_other_traffic_on_its_connection() {
+    let h = harness(&format!("{TARGET}rules:\n  - {{ match: {{ path: '/coded/cut/**' }}, fail: {{ kind: truncate, after_bytes: 60 }} }}\n"), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = tokio::process::Command::new("curl");
+    c.args(["-sk", "-m", "20", "--http2", "--parallel", "--noproxy", "", "--proxy", &format!("http://{}", h.proxy)]);
+    for i in 0..20 {
+        for (name, path) in [("big", "/big"), ("cut", "/coded/cut/gzip")] {
+            c.arg("-o").arg(dir.path().join(format!("{name}{i}"))).arg(format!("https://localhost:{}{path}", h.upstream_port));
+        }
+    }
+    c.output().await.unwrap();
+    let len = |name: &str, i: usize| std::fs::metadata(dir.path().join(format!("{name}{i}"))).map_or(0, |m| m.len());
+    let cut: Vec<_> = (0..20).map(|i| len("cut", i)).collect();
+    assert_eq!(cut, vec![60; 20]);
+    assert!((0..20).all(|i| len("big", i) > 300_000), "the others are not disturbed");
+}
+
+#[tokio::test]
+async fn what_the_backend_did_with_an_uncompressed_wish_is_told_in_our_words_only() {
+    let rules = "rules:
+  - { match: { path: /coded/picky/** }, forward: { rewrite: { merge: { a: 1 } } } }
+  - { match: { path: /coded/odd/** }, forward: { rewrite: { merge: { a: 1 } } } }
+  - { match: { path: /coded/both/** }, forward: { on_error: fail, rewrite: { status: 418, merge: { a: 1 } } } }
+  - { match: { path: /coded/body/** }, forward: { on_error: fail, rewrite: { merge: { a: 1 } } } }
+  - { match: { path: /coded/cut/** }, fail: { kind: truncate, after_bytes: 5 } }
+";
+    let h = harness(&format!("{TARGET}{rules}"), false).await;
+    let told = async || {
+        let f = newest(&h).await;
+        (f["status"].as_u64().unwrap(), f["outcome"].as_str().unwrap().to_string(), f["reason"].as_str().unwrap_or_default().to_string())
+    };
+    let row = |status, outcome: &str, reason: &str| (status, outcome.to_string(), reason.to_string());
+    get_coded(&h, "--http2", "/coded/picky/gzip", "gzip").await;
+    assert_eq!(told().await, row(406, "forwarded", "the backend answered 406, perhaps because the rule had it asked for an uncompressed reply"));
+    get_coded(&h, "--http2", "/coded/odd/odd", "gzip").await;
+    assert_eq!(told().await, row(200, "rewrite-skipped", "the backend compressed its reply (another encoding), so its body can't be changed"));
+
+    // A HEAD has no body: what the rule changes of the head it changes, and nothing fails.
+    for (path, status, outcome, reason) in [("/coded/both/gzip", 418, "rewritten", ""), ("/coded/body/gzip", 200, "forwarded", ""), ("/coded/cut/gzip", 200, "forwarded", "a HEAD reply has no body to cut")] {
+        let (exit, got, _, _) = cut_get(&h, &["--http2", "--head", "-H", "Accept-Encoding: gzip"], path).await;
+        assert_eq!((exit, got as u64), (0, status), "{path}");
+        assert_eq!(told().await, row(status, outcome, reason), "{path}");
+    }
+    // A download that resumes gets bytes of the same file as before.
+    let (head, _) = {
+        let out = tokio::process::Command::new("curl").args(["-sk", "--http2", "--noproxy", "", "--suppress-connect-headers", "-i", "-H", "Accept-Encoding: gzip", "-H", "Range: bytes=5-", "--proxy", &format!("http://{}", h.proxy), &format!("https://localhost:{}/coded/body/gzip", h.upstream_port)]).output().await.unwrap();
+        (String::from_utf8_lossy(&out.stdout).to_ascii_lowercase(), out.status)
+    };
+    assert_eq!(told().await.1, "rewrite-failed", "{head}");
+    assert!(told().await.2.contains("(gzip)"), "asked as the app asked");
 }

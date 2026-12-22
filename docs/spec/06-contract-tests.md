@@ -116,6 +116,13 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 59. Each request uses a connection of its own, through an upstream proxy too.
 60. The flow, summary and HAR say `rerouted` and where to. A saved run and a share-safe HAR leave the address out.
 
+## A reply cut short, or not rewritten
+
+61. `truncate` gives the client the headers and exactly `after_bytes` before the reply breaks off, over HTTP/1.1 and HTTP/2, also to a
+    slow reader and beside other streams. A reply that ends before the cut arrives whole and is `forwarded`, with a `reason`.
+62. A `reason` never holds text from the backend: an encoding is named only if it is a well-known one.
+63. A HEAD or a `Range` request is not asked for differently because of a rule that works on the body.
+
 ## MCP
 
 23. Every tool in [03](03-mcp.md)'s tables (not its planned list) is listed with the documented annotations.

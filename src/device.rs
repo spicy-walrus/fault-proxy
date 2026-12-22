@@ -71,11 +71,13 @@ fn locked<T>(dir: &Path, f: impl FnOnce() -> T) -> Result<T> {
     Ok(f())
 }
 
+const DEVICES: &str = ".local/state/fault-proxy/devices";
+
 /// Where every config home of this user keeps per-device locks and owner records: `$HOME/.local/state/fault-proxy/
 /// devices`. shortcut: per user, not machine-wide; two users driving one device need one account.
 fn devices_dir() -> Result<PathBuf> {
     let home = std::env::var_os("HOME").context("HOME is not set")?;
-    let dir = PathBuf::from(home).join(".local/state/fault-proxy/devices");
+    let dir = PathBuf::from(home).join(DEVICES);
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     Ok(dir)
 }
@@ -99,6 +101,12 @@ fn device_file_name(serial: &str) -> String {
 /// same device and later have the first home's detach undo it (or remove the CA) underneath it.
 fn owner_path(devices: &Path, serial: &str) -> PathBuf {
     devices.join(format!("{}.owner", device_file_name(serial)))
+}
+
+/// The other home that has `serial` attached, for `doctor`: it only looks, so no folder is made.
+pub fn attached_elsewhere(dir: &Path, serial: &str) -> Option<PathBuf> {
+    let devices = PathBuf::from(std::env::var_os("HOME")?).join(DEVICES);
+    other_owner(&devices, &std::fs::canonicalize(dir).unwrap_or_else(|_| dir.into()), serial).ok().flatten()
 }
 
 /// The other home that has `serial` attached, if any. A record whose home no longer journals the device is stale.

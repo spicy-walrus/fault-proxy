@@ -98,7 +98,8 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
     connection opened before it was attached or its port was opened.
 49. A client that refuses the certificate shows its TLS alert; one that just hangs up shows none. An unused connection and
     a fault of ours are not failed handshakes.
-50. `doctor` is content with a device in use, and its fix for one left behind detaches that one alone. It offers to run nothing
+50. `doctor` is content with a device in use, and its fix for one left behind detaches that one alone. While it can't ask the daemon,
+    or for a device another home attached, it says it can't tell and advises no undoing. It offers to run nothing
     that would change a setting something else made. No text from a device is put in a command to
     paste unless it is harmless to a shell.
 51. Serials and peer names are in no flow, HAR, saved run or log line.

@@ -717,7 +717,7 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Doctor { json } => {
-            let client = Client::from_env(&dir).ok();
+            let client = Client::from_env(&dir);
             let checks = fault_proxy::doctor::run(&dir, client.as_ref(), &std::env::current_exe()?).await;
             if json {
                 print(&fault_proxy::doctor::as_json(checks.clone()));

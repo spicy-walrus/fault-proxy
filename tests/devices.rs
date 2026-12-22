@@ -509,6 +509,54 @@ fn a_device_in_use_is_fine_and_one_left_behind_is_detached_alone() {
 }
 
 #[test]
+fn a_doctor_that_cannot_ask_the_daemon_tells_nobody_to_detach_a_device_in_use() {
+    let b = Bench::new("unasked", &[SERIAL]);
+    let d = b.serve();
+    b.attach(&d, "a", SERIAL);
+    let doctor = |env: &[(&str, &str)]| -> Vec<Value> {
+        let out = b.command(&["doctor", "--json"]).env("FAULT_PROXY_CONTROL", &d.control).envs(env.iter().copied()).output().unwrap();
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["checks"].as_array().unwrap().clone()
+    };
+    let of = |checks: &[Value], kind: &str| checks.iter().find(|c| c["kind"] == kind).unwrap().clone();
+    // Another program there, which answers yes to everything.
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let elsewhere = other.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        while let Ok((mut sock, _)) = other.accept() {
+            let _ = sock.read(&mut [0; 1024]);
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        }
+    });
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    for (env, running, evidence) in [
+        (("FAULT_PROXY_SECRET", "wrong"), true, "401"),
+        (("FAULT_PROXY_CONTROL", elsewhere.as_str()), true, "doesn't look like fault-proxy"),
+        (("FAULT_PROXY_CONTROL", "nonsense"), true, "FAULT_PROXY_CONTROL"),
+        (("FAULT_PROXY_CONTROL", closed.as_str()), false, closed.as_str()),
+    ] {
+        let checks = doctor(&[env]);
+        let daemon = of(&checks, "daemon");
+        assert_eq!(daemon["status"], "fail");
+        assert_eq!(daemon["problem"].as_str().unwrap().contains("isn't running"), !running, "{env:?}: {daemon}");
+        assert!(daemon["detail"].as_str().unwrap().contains(evidence), "{env:?}: {daemon}");
+        for kind in ["android_proxy", "attached_device"] {
+            let c = of(&checks, kind);
+            assert!(c["status"] == "warn" && c["problem"].as_str().unwrap().contains("can't tell"), "{env:?}: {c}");
+            assert!(c["run"].is_null() && c["undo"].is_null() && !c["fix"].as_str().unwrap().contains("detach") && !c["fix"].as_str().unwrap().contains("adb"), "{env:?}: {c}");
+        }
+    }
+
+    // A second home with a daemon of its own: the device is the first one's.
+    let second = b.dir.join("second");
+    let theirs = b.start(b.command(&["serve", "--port", "0", "--control-port", "0"]).env("FAULT_PROXY_HOME", &second));
+    let checks = doctor(&[("FAULT_PROXY_HOME", second.to_str().unwrap()), ("FAULT_PROXY_CONTROL", &theirs.control)]);
+    assert_eq!(of(&checks, "daemon")["status"], "ok");
+    let c = of(&checks, "android_proxy");
+    assert!(c["status"] == "warn" && c["detail"].as_str().unwrap().contains(b.dir.join("home").to_str().unwrap()), "{c}");
+    assert!(c["run"].is_null() && c["undo"].is_null() && !c["fix"].as_str().unwrap().contains("adb"), "{c}");
+}
+
+#[test]
 fn a_connection_opened_before_a_device_was_attached_is_never_its_own() {
     let b = Bench::new("before", &[SERIAL, "emulator-5554"]);
     let d = b.serve();

@@ -531,7 +531,7 @@ impl FaultProxyMcp {
     #[tool(description = "Pre-flight checks on this machine (daemon, CA, the Mac's proxy and firewall, Android devices' proxy settings, WireGuard peer endpoints), each ok/warn/fail with a one-line fix. Run it first when a device gets no traffic or every request fails.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn doctor(&self) -> Result<CallToolResult, McpError> {
         let binary = std::env::current_exe().unwrap_or_default();
-        let checks = crate::doctor::run(&crate::client::config_dir(), Some(&self.client), &binary).await;
+        let checks = crate::doctor::run(&crate::client::config_dir(), Ok(&self.client), &binary).await;
         Ok(CallToolResult::structured(crate::doctor::as_json(checks)))
     }
 

@@ -100,7 +100,7 @@ impl Mac {
             assert!(!Path::new(folder).join("networksetup").exists(), "the real networksetup must be out of reach");
         }
         let mut c = Command::new(env!("CARGO_BIN_EXE_fault-proxy"));
-        c.args(args).env_clear().env("PATH", format!("{}:/usr/bin:/bin", self.bin().display())).env("HOME", &self.dir).env("FAULT_PROXY_HOME", self.dir.join("home"));
+        c.args(args).env_clear().env("PATH", format!("{}:/usr/bin:/bin", self.bin().display())).env("HOME", &self.dir).env("XDG_CONFIG_HOME", self.dir.join("config")).env("FAULT_PROXY_HOME", self.dir.join("home"));
         c
     }
 
@@ -491,7 +491,7 @@ fn an_unreadable_journal_is_never_nothing_to_undo() {
     assert!(mac.refused(&d, &["restore"]).contains("NOT restored"));
     assert_eq!(mac.doctor(&d)[0].0, "fail");
     // Nor is one that names a setting there is no such thing as.
-    std::fs::write(mac.dir.join("home/simulator-journal.json"), format!(r#"{{"location":"Automatic","service":"{WIFI}","device":"en0","pac":"http://127.0.0.1:1/fault-proxy.pac","previous":{{"url":null,"on":false}},"session":"sim","hosts":[],"switched_off":[{{"kind":"htp","server":"a","port":"1"}}],"restoring":false}}"#)).unwrap();
+    std::fs::write(mac.dir.join("home/simulator-journal.json"), format!(r#"{{"location":"Automatic","service":"{WIFI}","device":"en0","pac":"http://127.0.0.1:1/fault-proxy.pac","previous":{{"url":null,"on":false}},"session":"sim","hosts":[],"newest_flow":0,"switched_off":[{{"kind":"htp","server":"a","port":"1"}}],"restoring":false}}"#)).unwrap();
     assert!(mac.refused(&d, &["restore"]).contains("unreadable"));
     // Nor is one that can't be read at all.
     std::fs::remove_file(mac.dir.join("home/simulator-journal.json")).unwrap();
@@ -806,7 +806,7 @@ fn another_network_location_is_left_alone_until_the_mac_is_back() {
         let out = mac.run(&d, undo);
         let said = String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout);
         assert!(mac.journaled(), "{undo:?}: {said}");
-        assert!(undo[0] == "session" || said.contains("\"Automatic\"") && said.contains("\"Office\""), "{undo:?}: {said}");
+        assert!(undo[0] == "session" || said.contains("\"Automatic\"") && said.contains("\"Office\"") && said.contains("renamed or removed") && said.contains("simulator-journal.json"), "{undo:?}: {said}");
     }
     assert!(Command::new("kill").args(["-TERM", &d.child.id().to_string()]).status().unwrap().success());
     d.exited();
@@ -905,11 +905,27 @@ fn web_pages_that_remember_an_http3_route_to_a_target_are_named() {
         v["checks"].as_array().unwrap().iter().filter(|c| c["name"] == name).map(|c| c["status"].as_str().unwrap().to_string()).collect::<Vec<_>>()
     };
     assert_eq!((doctor("simulator route"), doctor("simulator http/3")), (vec!["ok".to_string()], vec!["warn".to_string(); 2]));
+    // The person's own settings for sqlite3 don't change what is found.
+    std::fs::create_dir_all(mac.dir.join("config/sqlite3")).unwrap();
+    for mode in ["box", "quote", "json"] {
+        std::fs::write(mac.dir.join("config/sqlite3/sqliterc"), format!(".mode {mode}\n")).unwrap();
+        assert_eq!(doctor("simulator http/3"), ["warn"; 2], ".mode {mode}");
+    }
     // Not being able to look is said, never taken for "none".
     let broken = home.join(web("test.broken"));
     std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
     std::fs::write(&broken, "not a database").unwrap();
     assert_eq!(doctor("simulator http/3"), ["warn"; 3], "and hides nothing else");
+    // Many are counted, not listed: 3 so far.
+    let shown = || String::from_utf8(mac.run(&d, &["doctor"]).stdout).unwrap();
+    for n in 0..2 {
+        store(&web(&format!("test.many{n}")), &[("api.example.test", 1, "+1 day")]);
+    }
+    assert!(doctor("simulator http/3").len() == 5 && !shown().contains("more like these"));
+    for n in 2..9 {
+        store(&web(&format!("test.many{n}")), &[("api.example.test", 1, "+1 day")]);
+    }
+    assert!(doctor("simulator http/3").len() == 6 && shown().contains("and 7 more like these"), "{}", shown());
     std::fs::write(mac.bin().join("booted"), "no json").unwrap();
     assert_eq!(doctor("simulator http/3"), ["warn"]);
     mac.ok(&d, DETACH);
@@ -936,6 +952,12 @@ fn doctor_says_so_until_the_session_has_seen_a_decrypted_request() {
     request("https://127.0.0.1:1/"); // not a target: refused unread
     assert!(mac.ok(&d, &["--session", "sim", "flows"]).contains("refused"));
     assert_eq!(doctor(), ["warn"], "a connection that was not decrypted proves nothing");
+    request("https://one.test/");
+    assert!(doctor().is_empty());
+    // Attached again: what came before proves nothing about this time.
+    mac.ok(&d, DETACH);
+    mac.ok(&d, ATTACH);
+    assert_eq!(doctor(), ["warn"], "an older request");
     request("https://one.test/");
     assert!(doctor().is_empty());
 }

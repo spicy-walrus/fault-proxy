@@ -237,10 +237,10 @@ async fn simulator(dir: &Path, client: Option<&Client>) -> Vec<Check> {
     let mut out = simulator_route(journal, held, simulator::primary_device().ok().as_deref(), &pacs);
     let Some(attached) = attached else { return out };
     if let Some(c) = client
-        && let Ok(seen) = c.ok("GET", &format!("/v1/sessions/{}/flows?limit=1&path=/**", attached.session), None).await // only a decrypted request has a path
+        && let Ok(seen) = c.ok("GET", &format!("/v1/sessions/{}/flows?limit=1&path=/**&since={}", attached.session, attached.newest_flow), None).await // only a decrypted request has a path
         && seen["flows"].as_array().is_some_and(Vec::is_empty)
     {
-        out.push(bad(Kind::SimulatorTraffic, "simulator traffic", Status::Warn, "No traffic from the Simulator has been read yet.", format!("session {} has not seen one decrypted request yet: the app may be going past fault-proxy, to the real API", attached.session), "open the app on a screen that calls a target, then run doctor again. Still nothing: try a new Simulator, and check that the app trusts the CA").on("simulator".into()));
+        out.push(bad(Kind::SimulatorTraffic, "simulator traffic", Status::Warn, "No traffic from the Simulator has been read yet.", format!("session {} has not seen one decrypted request since the Simulator was attached: the app may be going past fault-proxy, to the real API", attached.session), "open the app on a screen that calls a target, then run doctor again. Still nothing: try a new Simulator, and check that the app trusts the CA").on("simulator".into()));
     }
     out.extend(simulator::remembered(&attached.hosts).into_iter().map(|w| bad(Kind::SimulatorHttp3, "simulator http/3", Status::Warn, "Web pages in the Simulator may go past fault-proxy.", w, "trust no result without a flow that shows it").on("simulator".into())));
     out
@@ -453,7 +453,7 @@ mod tests {
     fn the_simulator_route_is_fine_only_with_its_daemon_and_on_the_service_in_use() {
         let pac = |url: &str, on| simulator::Pac { url: Some(url.into()), on };
         let ours = "http://127.0.0.1:8790/fault-proxy.pac?v=1";
-        let journal = |service: &str| Some(simulator::Journal { location: "Automatic".into(), service: service.into(), device: if service == "Wi-Fi" { "en0" } else { "en7" }.into(), pac: ours.into(), session: "sim".into(), hosts: vec![], previous: simulator::Pac { url: None, on: false }, switched_off: vec![], restoring: false });
+        let journal = |service: &str| Some(simulator::Journal { location: "Automatic".into(), service: service.into(), device: if service == "Wi-Fi" { "en0" } else { "en7" }.into(), pac: ours.into(), session: "sim".into(), hosts: vec![], newest_flow: 0, previous: simulator::Pac { url: None, on: false }, switched_off: vec![], restoring: false });
         let see = |journal, held, primary, pacs: &[(simulator::Pac, &str, &str)]| {
             let pacs: Vec<_> = pacs.iter().map(|(p, n, d)| (p.clone(), n.to_string(), d.to_string())).collect();
             simulator_route(Ok(journal), held, primary, &pacs).into_iter().map(|c| (c.status, c.fix.unwrap_or_default())).collect::<Vec<_>>()

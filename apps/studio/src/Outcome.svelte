@@ -1,7 +1,7 @@
 <script lang="ts">
   import { outcome } from "./flows.ts";
 
-  let { name, pop = false }: { name: string; pop?: boolean } = $props();
+  let { name, pop = false, bare = false }: { name: string; pop?: boolean; bare?: boolean } = $props();
   const shown = $derived(outcome(name));
 </script>
 
@@ -44,7 +44,7 @@
       {/if}
     </svg>
   {/key}
-  {shown.word}
+  {#if !bare}{shown.word}{/if}
 </span>
 
 <style>

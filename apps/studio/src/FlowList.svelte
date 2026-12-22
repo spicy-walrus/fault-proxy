@@ -1,7 +1,8 @@
 <script lang="ts">
   import type { Flow } from "../../../adapters/npm/src/contract.ts";
   import { fromStudio } from "./fault.ts";
-  import { find, host, took } from "./flows.ts";
+  import { find, host, outcome, step, took } from "./flows.ts";
+  import { clock, middle, oneHost } from "./list.ts";
   import Outcome from "./Outcome.svelte";
 
   interface Props {
@@ -11,13 +12,32 @@
     selected: Flow | undefined;
     /** The rules armed in this window. */
     mine: Set<string>;
+    /** A wide sheet is open: only the columns that tell one request from another. */
+    narrow: boolean;
+    /** Any sheet is open. */
+    tight: boolean;
+    /** When the session began, in Unix ms. */
+    started: number;
     onselect: (flow: Flow, open: boolean) => void;
   }
-  let { rows, follow = $bindable(), selected, mine, onselect }: Props = $props();
+  let { rows, follow = $bindable(), selected, mine, narrow, tight, started, onselect }: Props = $props();
 
   const ROW = 28; // also the header's height: `.row` below
   const SPARE = 6; // rows drawn beyond each edge
-  const COLUMNS = ["Outcome", "Method", "Host", "Path", "Status", "Time"];
+  // One host is said once, in the header. In a wide sheet's company the column goes too.
+  const only = $derived(oneHost(rows));
+  const hosts = $derived(!only && !narrow);
+  const when = $derived(!narrow && !(hosts && tight));
+  // Room for a long outcome and its tag, once a row has both.
+  const long = $derived(rows.some(f => fromStudio(f.rule) && outcome(f.outcome).word.length > 8));
+  const PATH = $derived(only ? `Path on ${only}` : "Path");
+  const COLUMNS = $derived([...(when ? ["When"] : []), "Outcome", "Method", ...(hosts ? ["Host"] : []), PATH, "Status", ...(narrow ? [] : ["Time"])]);
+  // How many characters of a path fit: they are all as wide as each other, whichever of the fonts there is.
+  const pen = document.createElement("canvas").getContext("2d")!;
+  pen.font = '12px "JetBrains Mono", ui-monospace, monospace';
+  const wide = pen.measureText("0".repeat(100)).width / 100;
+  let pathWidth = $state(0);
+  const room = $derived(Math.max(8, Math.floor(pathWidth / wide)));
 
   let grid: HTMLElement;
   let top = $state(0);
@@ -87,7 +107,7 @@
     if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
     e.preventDefault();
     const inView = Math.floor((top + height) / ROW) - 1;
-    const next = selected ? find(rows, selected.id) + (e.key === "ArrowDown" ? 1 : -1) : inView;
+    const next = selected ? step(rows, selected.id, e.key === "ArrowDown") : inView;
     const at = Math.max(0, Math.min(rows.length - 1, next));
     const flow = rows[at];
     if (!flow) return;
@@ -101,10 +121,10 @@
 </script>
 
 <div
-  class="grid" role="grid" aria-label="Requests" aria-rowcount={rows.length + 1} aria-colcount={COLUMNS.length} tabindex="0"
+  class={{ grid: true, narrow, hosts, tight, long }} role="grid" aria-label="Requests" aria-rowcount={rows.length + 1} aria-colcount={COLUMNS.length} tabindex="0"
   aria-activedescendant={active} bind:this={grid} {onscroll} {onkeydown} onwheel={e => e.deltaY < 0 && follow && hold()}>
   <div class="row head" role="row" aria-rowindex={1}>
-    {#each COLUMNS as name (name)}<span role="columnheader" class={{ number: name === "Status" || name === "Time" }}>{name}</span>{/each}
+    {#each COLUMNS as name (name)}{#if name === PATH}<span role="columnheader" title={name} bind:clientWidth={pathWidth}>{name}</span>{:else}<span role="columnheader" class={{ number: name === "Status" || name === "Time" }}>{name}</span>{/if}{/each}
   </div>
   <div class="view" role="presentation" bind:clientHeight={height}></div>
   <div role="rowgroup" style:height="{rows.length * ROW}px">
@@ -115,12 +135,13 @@
         <div
           class="row" role="row" id="flow-{flow.id}" tabindex="-1" aria-rowindex={start + i + 2} aria-selected={flow.id === selected?.id}
           onclick={() => { select(flow, true); grid.focus(); }}>
-          <span role="gridcell"><Outcome name={flow.outcome} pop={flow.id === pop} /></span>
+          {#if when}<span role="gridcell" class="when">{started ? clock(started, flow.at_ms) : "—"}</span>{/if}
+          <span role="gridcell" class="outcome"><Outcome name={flow.outcome} pop={flow.id === pop} />{#if fromStudio(flow.rule)}<b class={{ tag: true, yours: mine.has(flow.rule!) }} title={mine.has(flow.rule!) ? "Armed in this window" : "Armed in zesty Studio, not in this window"}>{mine.has(flow.rule!) ? "yours" : "Studio"}</b>{/if}</span>
           <span role="gridcell">{flow.method ?? "—"}</span>
-          <span role="gridcell" title={host(flow)}>{host(flow)}</span>
-          <span role="gridcell" title={flow.path}>{#if fromStudio(flow.rule)}<b class={{ tag: true, yours: mine.has(flow.rule!) }} title={mine.has(flow.rule!) ? "Armed in this window" : "Armed in zesty Studio, not in this window"}>{mine.has(flow.rule!) ? "yours" : "Studio"}</b>{/if}{flow.path ?? "—"}</span>
+          {#if hosts}<span role="gridcell" title={host(flow)}>{host(flow)}</span>{/if}
+          <span role="gridcell" title={flow.path}>{flow.path ? middle(flow.path, room) : "—"}</span>
           <span role="gridcell" class="number">{flow.status ?? "—"}</span>
-          <span role="gridcell" class="number">{took(flow.duration_ms)}</span>
+          {#if !narrow}<span role="gridcell" class="number">{took(flow.duration_ms)}</span>{/if}
         </div>
       {/each}
     </div>
@@ -133,6 +154,10 @@
     flex: 1 1 0;
     min-width: 0;
     overflow: auto;
+    --outcome: 142px;
+  }
+  .long {
+    --outcome: 200px;
   }
   .grid:focus-visible {
     outline: 2px solid var(--brand);
@@ -147,22 +172,42 @@
   }
   .row {
     display: grid;
-    grid-template-columns: 152px 60px minmax(110px, 1fr) minmax(140px, 2fr) 46px 58px;
-    gap: 12px;
+    grid-template-columns: 62px var(--outcome) 52px minmax(150px, 1fr) 40px 58px;
+    gap: 10px;
     align-items: center;
     box-sizing: border-box;
     height: 28px;
-    min-width: 654px;
+    min-width: calc(440px + var(--outcome));
     border-bottom: 1px solid var(--line);
     padding: 0 14px;
     font-size: 12px;
+  }
+  .hosts .row {
+    grid-template-columns: 62px var(--outcome) 52px minmax(100px, 0.6fr) minmax(150px, 1fr) 40px 58px;
+    min-width: calc(550px + var(--outcome));
+  }
+  .hosts.tight .row {
+    grid-template-columns: var(--outcome) 52px minmax(90px, 0.6fr) minmax(150px, 1fr) 40px 58px;
+    min-width: calc(468px + var(--outcome));
+  }
+  .grid.narrow .row {
+    grid-template-columns: var(--outcome) 52px minmax(100px, 1fr) 40px;
+    min-width: 0;
   }
   .row > span {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .row:not(.head) > span:not(:first-child) {
+  .outcome {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .when {
+    color: var(--muted);
+  }
+  .row:not(.head) > span:not(.outcome) {
     font-family: "JetBrains Mono", ui-monospace, monospace;
   }
   .head {
@@ -173,9 +218,9 @@
     color: var(--muted);
   }
   .tag {
+    flex: none;
     border: 1px solid var(--muted);
     border-radius: 6px;
-    margin-right: 6px;
     padding: 1px 6px;
     font: 600 11px Inter, system-ui, sans-serif;
   }

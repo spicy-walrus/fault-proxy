@@ -2,6 +2,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import type { Flow, FlowExplained } from "../../../adapters/npm/src/contract.ts";
   import { holds, promise, template, type Armed, type Check, type Fault, type Problem, type Wanted } from "./fault.ts";
+  import { STATUSES } from "./flows.ts";
 
   interface Props {
     /** One with a method and a path. */
@@ -14,10 +15,6 @@
   }
   let { flow, session, ended, onarmed, onclose }: Props = $props();
 
-  const STATUSES: [number, string][] = [
-    [503, "Service Unavailable"], [500, "Internal Server Error"], [502, "Bad Gateway"], [504, "Gateway Timeout"],
-    [429, "Too Many Requests"], [401, "Unauthorized"], [403, "Forbidden"], [404, "Not Found"],
-  ];
   const WHY: Record<Problem, string> = {
     ended: "This session has ended, so nothing can be armed in it.",
     refused: "zesty refused this, so nothing was armed. Check the path: it starts with /, {id} stands for one part, and ** at the end for the rest.",
@@ -26,7 +23,7 @@
 
   // svelte-ignore state_referenced_locally (the sheet is made anew for each request)
   const { id, host, method, path: seen } = flow;
-  let kind = $state<Fault["kind"]>("error");
+  let kind = $state<Exclude<Fault["kind"], "answer">>("error");
   let status = $state(503);
   let ms = $state(5000);
   let path = $state(template(seen!));
@@ -38,7 +35,7 @@
 
   const fault = $derived<Fault>(kind === "error" ? { kind, status } : kind === "slow" ? { kind, ms } : { kind });
   const edited = $derived(path.trim() !== template(seen!));
-  const held = $derived(holds({ method: method!, fault }, now ?? null, edited));
+  const held = $derived(holds({ method: method!, fault }));
   const wanted = $derived<Wanted>({ host, method: method!, path: path.trim(), once: once && !held, fault });
   const over = $derived(ended || problem === "ended");
   const will = $derived(now === undefined ? undefined : promise(wanted, now, edited));
@@ -204,28 +201,5 @@
     border-left: 3px solid var(--brand);
     padding-left: 12px;
     overflow-wrap: anywhere;
-  }
-  .write,
-  .problem {
-    flex: 1 0 100%;
-    box-sizing: border-box;
-    margin: 0;
-  }
-  .problem {
-    border: 1px solid var(--text);
-    border-radius: 8px;
-    padding: 8px 12px;
-  }
-  /* In reach however long the words above are. */
-  .buttons {
-    position: sticky;
-    bottom: -14px;
-    display: flex;
-    flex-wrap: wrap;
-    gap: 10px;
-    margin-bottom: -14px;
-    border-top: 1px solid var(--line);
-    padding: 10px 0 14px;
-    background: var(--side);
   }
 </style>

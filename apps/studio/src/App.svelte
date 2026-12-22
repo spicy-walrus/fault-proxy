@@ -34,7 +34,8 @@
 </script>
 
 <main>
-  <h1><img src={mark} alt="" width="28" height="28" />zesty Studio</h1>
+  {#snippet name()}<h1><img src={mark} alt="" width="28" height="28" />zesty Studio</h1>{/snippet}
+  {#if !known}{@render name()}{/if}
   {#if !known || (daemon?.state !== "connected" && daemon?.state !== "missing")}
     <div class="card" role="status">
       {#if !daemon || daemon.state === "connected"}
@@ -57,7 +58,7 @@
   {/if}
   <!-- Once there, always there: it holds the only Undo for what was armed. -->
   {#if known}
-    <Traffic sessions={known.sessions} refresh={check} />
+    <Traffic sessions={known.sessions} proxy={known.proxy} refresh={check} {name} />
     <footer>zesty {known.version} · proxy {known.proxy}</footer>
   {/if}
 </main>
@@ -99,8 +100,10 @@
     align-items: center;
     gap: 10px;
     margin: 0;
-    padding: 12px 14px;
     font-size: 16px;
+  }
+  main > h1 {
+    padding: 12px 14px;
   }
   .card {
     margin: 12px 14px;
@@ -172,5 +175,22 @@
   :global(:is(button, select, input):focus-visible) {
     outline: 3px solid var(--brand);
     outline-offset: 2px;
+  }
+  :global(dialog) {
+    max-width: 400px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 20px 24px;
+    background: var(--panel);
+    color: var(--text);
+  }
+  :global(dialog::backdrop) {
+    background: rgb(0 0 0 / 0.55);
+  }
+  :global(dialog form) {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 16px;
   }
 </style>

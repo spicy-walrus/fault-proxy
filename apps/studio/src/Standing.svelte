@@ -5,12 +5,14 @@
 
   interface Props {
     fault: Armed;
+    /** What the app did next, in short. */
+    more?: string | undefined;
     onundo: () => void;
     ondone: () => void;
     /** Take the focus when it appears: the button that armed it is gone. */
     focus?: boolean;
   }
-  let { fault, onundo, ondone, focus = false }: Props = $props();
+  let { fault, more, onundo, ondone, focus = false }: Props = $props();
   const now = $derived(standing(fault));
 </script>
 
@@ -25,6 +27,7 @@
   <div class="words" role="status">
     <p><strong>{now.text}</strong></p>
     {#if now.but}<p>{now.but}</p>{/if}
+    {#if more}<p>{more}.</p>{/if}
     {#if fault.left && now.live}<p>It was armed earlier, in the session {fault.session}.</p>{/if}
     {#if fault.stuck && now.live}<p>zesty didn’t answer, so this may still be armed. Try again.</p>{/if}
   </div>

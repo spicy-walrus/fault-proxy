@@ -1,6 +1,6 @@
 # The desktop app: design
 
-**Status:** 23 Dec 2026. Three steps are built: [a window that finds the daemon, lists a session's requests as they happen, and makes one fail](#what-is-built).
+**Status:** 23 Dec 2026. Four steps are built: [a window that finds the daemon, lists a session's requests as they happen, makes one fail, and changes a real answer](#what-is-built).
 Everything else here is design only. This page records what is decided and why, and [what is still open](#still-open). Some of it needs daemon work that [doesn't exist yet](#what-the-daemon-must-offer-first).
 
 - [What is built](#what-is-built) · [Purpose](#purpose) · [Who it is for](#who-it-is-for) · [Places](#places)
@@ -15,11 +15,17 @@ Everything else here is design only. This page records what is decided and why, 
 refused secret, or another program on that port), and when the daemon is older than 0.4.0. It starts and stops nothing, and
 never tells you to stop a daemon that something else may be using.
 
-**The list.** Pick a session and its requests appear as they happen, newest last: outcome, method, host, path, status and time. The list follows the
-newest until you scroll up, press Pause or select a row, and then stays where it is. Enter or a click opens what is known about a request,
+**The list.** Pick a session and its requests appear as they happen, newest last: time of day, outcome, method, host, path, status and how long it
+took. With one host, that is said once, in the column's head. A path that doesn't fit loses its middle, not its end. The list follows the newest until you scroll up, press Pause or select a row, and then stays where it is. Enter or a click opens what is known about a request,
 and Escape closes it. The window says when a session was reset or has ended, when requests are missing, and when the connection is lost, which it
 then tries again. It holds the 10,000 requests the daemon keeps, and up to 20,000 while you have scrolled up. It opens on `default`, which never
 expires, so looking keeps no other session alive.
+
+- **Search** looks for every word in the path, method, status and outcome. "zesty did it" and "Went wrong" narrow the list too. Neither hides that a fault
+  is armed or was served: that has its own strip.
+- **Connections that passed by unread** are folded into one line with their number, and "Show" lists them.
+- **A session that never had a request** shows how to point an emulator, a phone or a browser at it, with the commands for this session and this Mac.
+  Copy copies one; the app runs none of them. A session that nothing can be pointed at says why.
 
 **Fail this next time.** From a request, pick what goes wrong: an error (503 first), a slow answer, or no connection. The sheet says in words
 what will happen, to which requests, and whether the real API is called, which matters most for a write. Parts of the path that look like
@@ -28,22 +34,42 @@ ids become `{id}`, and the path can be changed. It happens once, or every time u
 - It arms an ordinary rule, ahead of the others, with an id that starts with `studio-`. Rows it handled are marked "yours", and those another window or an earlier opening armed "Studio".
 - Before arming, the daemon says what its rules do with that request now ([dry run](../spec/02-control-api.md#dry-run-of-a-flow)), so the sheet can say
   what the request after that will get. A slow answer isn't offered for a write that the session blocks: there is no real answer to slow.
-- A request that changes something is never cut off just once. A browser sends it again by itself when its connection breaks, and that one would be real,
-  so it goes on until undone. So does an error, unless the session stops such a request anyway.
+- A request that changes something is never failed or cut off just once: that goes on until undone. A browser sends it again by itself when its
+  connection breaks, a tap on Try again does so after an error, and that one could be real.
 - While it is armed the mark listens and Undo is in reach, whichever session is on screen. The window asks the daemon every second, and at once
   when a row arrives, and says when it was served, when something else gets the request first, and when the rule, the session or the daemon is gone.
+- Once served, it follows the next request with the same method, host and exact path: when it came, and what it got. It says "asked again", never
+  "recovered", because zesty sees requests and not the screen. One that was already under way when the fault was served doesn't count.
+- "Do it again" arms the same fault. "Copy for a ticket" copies what was armed, served and asked next as plain text, with `{id}` for the parts of the path that look like ids and without the host.
 - One at a time.
+
+**Change this answer.** Open a real answer, edit it as text, and the app under test gets the next real answer with only those edits, once. The daemon does the work
+([Changing an answer](../spec/02-control-api.md#changing-an-answer)); the app lists each edit under the text (where, from, to) and says on which line it
+stops being JSON.
+
+- **A session keeps no answers by default.** The app asks before it turns that on, because it is on for everyone who uses the session. The next answer
+  like it then opens by itself. When the app closes it is done with them, and the daemon keeps them only while somebody else has asked for them too.
+- Values that the daemon hides stay hidden here. In a read they can be left alone, and the app under test still gets the real ones. A request that changes
+  something on the server is answered by zesty and not sent, so there the sheet names the ones to fill in.
+- Such a request changed to an error stays so until it is undone, because an app may try again by itself. The sheet says so. An error alone is sent with
+  an empty answer, so that nothing hidden has to be filled in.
+- A request that a rule sends to another server gets that server's answer changed, and the sheet says that the real API isn't called.
+- An edit is dropped only after a question, closing the window included; Cancel, beside Arm, doesn't ask. It stays when the session is reset or
+  zesty is restarted, but can't be armed then: flow numbers begin again, so its number may be another request's. Before it arms an edit the app
+  checks that the flow still has the edit's method, host and path.
+- An answer that no longer looks like the edited one is passed on as it is. The window says where they differ, and waits for a newer one to edit.
+- It has an id of the app's own, so nobody else's change takes its place, and it takes nobody else's.
 
 **Closing undoes it.** Closing the window or choosing Quit takes back every fault this copy of the app armed, and asks first if one is still
 waiting. Closing again while it asks counts as a yes. Quit from the Dock and logging out can't be asked about: they undo it straight away.
 If that isn't possible, because the app crashed or zesty didn't answer in time, the next opening shows what was left, with Undo. A fault still
 on its way to zesty is waited for, and one that got no answer stays on the list for a minute, as it may yet be armed.
 
-To know its own faults from anyone else's, each open copy keeps a private list of what it armed (session, rule id, host, method, path) in
+To know its own faults from anyone else's, each open copy keeps a private list of what it armed (session, rule id, host, method, path, never what was typed into an answer) in
 `~/Library/Application Support/dev.zesty.studio/armed`, and holds a lock on it. A list that is locked belongs to a copy that is still open, and
 is left alone. A list is deleted once its faults are undone.
 
-The page can ask for these three faults only. It can't send a rule of its own, or undo one that its copy of the app didn't arm. It can arm them for any host and path of any
+The page can ask for these three faults and one changed answer only. It can't send a rule of its own, or undo one that its copy of the app didn't arm. It can arm them for any host and path of any
 session, not only for the request on screen: that would take hostile code in the page, and nothing in the app loads any.
 
 To build and open it on a Mac, with Rust, CMake and Node 24:
@@ -82,7 +108,7 @@ One window with six places. It opens on **Traffic**.
 
 | Place | Its job |
 |---|---|
-| **Traffic** | The flow list with a timing waterfall and a strip of armed rules. A flow's detail shows the request, the response, real against served, timing and the rule. Also a timeline view, "What would the rules do now?", and pausing the next match |
+| **Traffic** | The flow list with a timing waterfall and a strip of armed rules. A flow's detail shows the request, the response, real against served, timing and the rule. "Fail this next time" and "Change this answer". Also a timeline view, and "What would the rules do now?" |
 | **Overview** | The dashboard: what is ready, what needs you, the last 15 minutes by outcome, armed faults, devices, latest runs |
 | **Rules** | Armed and saved rules, a builder, and an explanation of why a rule would or wouldn't fire |
 | **Runs** | Saved runs: a row for each, its checks and verdict, and text to paste into a ticket |
@@ -217,7 +243,7 @@ as [the API describes](../spec/02-control-api.md#following-flows), and tells the
 - stop, restart or replace a daemon it didn't start;
 - change a device or the Mac with code of its own: fault-proxy does that, and journals each change first so that it can be undone;
 - turn off the write block, which has no switch, or widen `allow_writes` without the user writing the entry;
-- count a run that used "pause the next match" as a pass or a fail. Such a run is marked exploratory.
+- count a run in which an answer was changed by hand as a pass or a fail. Such a run is marked exploratory.
 
 Agreed for later: starting a load script or a passive security scan with a tool the user already has. The app will name the target
 hosts and ask first, run only scripts the user picked, and not offer active scanning.
@@ -230,11 +256,13 @@ hosts and ask first, run only scripts the user picked, and not offer active scan
 - Runs are saved only when asked for. They hold what the tester wrote (rule names, check names, patterns, an optional label), with
   aliases for real hosts and paths. They have no headers, bodies, screenshots, marks or HAR.
 - Runs stay on this computer, never in a repository.
-- The app writes down the faults it armed until they are undone, so that a crash can't leave one behind unseen. Parts of a path that look
+- The app writes down the faults it armed and the sessions it asked to keep answers, until they are undone, so that a crash can't leave one behind unseen. Parts of a path that look
   like ids are already `{id}` there, unless the tester put them back.
 - The app sends the control secret to whatever answers at the control address, every two seconds, as the CLI does when it is run. A program
   on this computer that takes the port while no daemon runs would get it.
-- No analytics. Fonts ship inside the app, so opening it fetches nothing.
+- No analytics, and the fonts ship inside the app. It talks only to the daemon, with one exception, decided but **not built**: a check for a newer
+  version, once a day, against this repository's releases on GitHub. It sends nothing about the user. GitHub sees the address it comes from, as any site does.
+  A switch turns it off.
 
 ## Outcomes
 
@@ -361,6 +389,7 @@ Space Grotesk for titles, Inter for reading, and JetBrains Mono for paths, ids a
 
 | Decision | Reason |
 |---|---|
+| "Change this answer" instead of pausing a request while the tester edits it | The app under test gives up on a paused request after a while, perhaps before the edit is done. Edited first and armed once, the change is ready when the request comes |
 | The app is a client of the control API, like the CLI, MCP server and npm client ([0003](../decisions/0003-cli-api-mcp.md)) | One engine: a fault behaves the same however it was armed |
 | Tauri: a Rust shell with a web page | An empty window used about 160 MB and opened in half a second. The alternative tried uses the same web view and cost much the same |
 | Svelte 5 with strict TypeScript | Three frameworks were tried on the same screen. Speed and memory were a tie, and Svelte needed the least code |
@@ -376,6 +405,10 @@ Space Grotesk for titles, Inter for reading, and JetBrains Mono for paths, ids a
 | Every solid outcome shape gets an edge in the mood's text colour, and the colours stay as they are | In nine of the twelve moods at least one outcome colour falls short of 3:1 on some surface (the lowest is blocked in Graphite, 1.8:1). Text passes 4.5:1 in all of them. One rule fixes every mood, and a colour keeps its meaning |
 | Five MPL-2.0 crates that Tauri needs are allowed, by name, in the app's own `deny.toml` only | The app doesn't change them, and the daemon keeps its permissive-only rule |
 | A Developer ID signs the app before its first download, not before | Local builds don't need it, and macOS blocks unsigned downloads |
+| **Updates (not built):** a button, never silent. The app checks once a day, on by default, with a switch and "Check now" | An old version misses fixes, and an app that changes by itself in the middle of a test can't be trusted |
+| An update waits while a fault is armed or a run is going on (not built) | Installing one restarts the app, and closing it undoes the fault |
+| Updates are signed with a key of their own (not built) | The app can then refuse a download that isn't ours, wherever it came from |
+| No updates from inside the app when Homebrew installed it (not built) | `brew upgrade` does that, and two updaters would get in each other's way |
 
 ## What the daemon must offer first
 
@@ -384,7 +417,6 @@ The app can't do these through the control API on `main` today. Each is daemon w
 | Needed for | Missing |
 |---|---|
 | Pending rows | A flow is recorded once it is answered or fails, so a request being held isn't visible |
-| Pausing the next match | Everything |
 | Agents | The daemon can't tell an MCP client from any other, and keeps no log of its calls |
 
 ## Still open
@@ -400,5 +432,5 @@ The app can't do these through the control API on `main` today. Each is daemon w
 6. **Quitting with a device attached.** The device would keep pointing at a stopped proxy. Undoing it first is the likely answer.
 7. **A daemon on another control port** isn't found. The CLI has `FAULT_PROXY_CONTROL`, which an app opened from the Dock doesn't see.
 8. **Read-only mode:** what exactly still works with an older daemon.
-9. **Updates.** Checking for one means contacting a server, an exception to talking only to the daemon. Whether it is on by default is not decided.
+9. **The key that signs updates:** where it lives, and how it is backed up. If it is lost, installed copies can't be updated any more. The rest is [decided](#decisions), and not built.
 10. **Following the system's light and dark setting,** and which two moods that would use.

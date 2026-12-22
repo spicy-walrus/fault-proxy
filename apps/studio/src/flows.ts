@@ -14,6 +14,12 @@ export function find(rows: Flow[], id: number): number {
   return low;
 }
 
+/** Where an arrow goes from flow `id`, which a filter may hide. */
+export function step(rows: Flow[], id: number, down: boolean): number {
+  const at = find(rows, id);
+  return down ? (rows[at]?.id === id ? at + 1 : at) : at - 1;
+}
+
 /** `rows` (oldest first) with `changes` made to it: a flow already there is replaced, a new one takes its place by id.
  * The oldest go once there are more than `keep`. */
 export function merge(rows: Flow[], changes: Flow[], keep = KEEP): Flow[] {
@@ -29,6 +35,12 @@ export function merge(rows: Flow[], changes: Flow[], keep = KEEP): Flow[] {
 export const took = (ms: number) => (ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`);
 
 export const host = (flow: Flow) => (flow.port ? `${flow.host}:${flow.port}` : flow.host);
+
+/** The statuses offered, with the most wanted first. */
+export const STATUSES: [number, string][] = [
+  [503, "Service Unavailable"], [500, "Internal Server Error"], [502, "Bad Gateway"], [504, "Gateway Timeout"],
+  [429, "Too Many Requests"], [401, "Unauthorized"], [403, "Forbidden"], [404, "Not Found"],
+];
 
 export interface Outcome {
   word: string;

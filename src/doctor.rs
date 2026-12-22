@@ -167,10 +167,15 @@ pub async fn run(dir: &Path, client: Result<&Client, &anyhow::Error>, binary: &P
 
 /// Why the daemon couldn't be asked. "Not running" only when nothing listens there: any other may be in use.
 fn daemon_problem(e: &anyhow::Error) -> Check {
-    if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) {
+    let kind = e.downcast_ref::<std::io::Error>().map(std::io::Error::kind);
+    if kind == Some(std::io::ErrorKind::NotFound) {
+        // The secret's file: the first start makes it.
+        return bad(Kind::Daemon, "daemon", Status::Fail, "The fault-proxy daemon hasn't been started here yet.", format!("{e:#}"), "start it: fault-proxy serve. If it was started with another folder, name that in FAULT_PROXY_HOME");
+    }
+    if kind == Some(std::io::ErrorKind::ConnectionRefused) {
         return bad(Kind::Daemon, "daemon", Status::Fail, "The fault-proxy daemon isn't running.", format!("{e:#}"), "start it: fault-proxy serve. If it runs on another control port, say where in FAULT_PROXY_CONTROL");
     }
-    bad(Kind::Daemon, "daemon", Status::Fail, "The fault-proxy daemon can't be asked.", format!("{e:#}"), "check FAULT_PROXY_CONTROL (its address) and FAULT_PROXY_HOME (the folder with its secret). If you never started one: fault-proxy serve")
+    bad(Kind::Daemon, "daemon", Status::Fail, "The fault-proxy daemon can't be asked.", format!("{e:#}"), "check FAULT_PROXY_CONTROL (its address) and FAULT_PROXY_HOME (the folder with its secret)")
 }
 
 /// What to do about a device while the daemon doesn't say which ports are its own.
@@ -438,8 +443,8 @@ pub fn android_proxy(serial: &str, proxy: &str, global: bool, lan: Option<IpAddr
     let clear = if global && !paste { "clear the device's global http_proxy setting with adb; no command is shown, because its serial or proxy has characters a shell would act on".to_string() } else if global { put(":0") } else { "on the device: Wi-Fi → this network → Proxy → None (or this machine's address)".to_string() };
     let parts = proxy.rsplit_once(':');
     let here = parts.is_some_and(|(host, _)| host == "10.0.2.2" || host == "127.0.0.1" || lan.is_some_and(|ip| ip.to_string() == host));
-    let Some(ports) = ports.or((!here).then_some(&[])) else {
-        return bad(KIND, &name, Status::Warn, "doctor can't tell whether this device is in use.", format!("proxy {proxy} is this machine, and the daemon didn't say which ports are its own"), ASK_FIRST).on(id);
+    let Some(ports) = ports else {
+        return bad(KIND, &name, Status::Warn, "doctor can't tell whether this device is in use.", format!("proxy {proxy}, and the daemon didn't say which ports are its own"), ASK_FIRST).on(id);
     };
     let live = parts.and_then(|(_, port)| port.parse::<u16>().ok()).is_some_and(|p| ports.contains(&p));
     let check = match (parts, here, live) {

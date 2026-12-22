@@ -829,12 +829,8 @@
         },
         "type": "array"
       },
-      "evicted_flows": {
-        "format": "uint64",
-        "minimum": 0,
-        "type": "integer"
-      },
       "flows": {
+        "description": "The newest 10,000; `header.total` counts them all. Last, so a file cut short doesn't end like a whole one.",
         "items": {
           "$ref": "#/$defs/SavedFlow"
         },
@@ -854,8 +850,7 @@
       "header",
       "rules",
       "checks",
-      "flows",
-      "evicted_flows"
+      "flows"
     ],
     "title": "SavedRun",
     "type": "object"

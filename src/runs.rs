@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Component, Path};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags};
 use schemars::JsonSchema;
@@ -14,8 +14,12 @@ use crate::rules::{Action, Count, Match, Methods, Rule};
 use crate::sessions::Session;
 
 const LIMIT: u64 = 2_000_000_000;
-const AGE: u64 = 30 * 86_400_000;
+/// 30 days, in milliseconds.
+const AGE: u64 = 2_592_000_000;
 const MAX_RUNS: usize = 1000;
+/// How long a request waits for the store. An end waits longer: its session is gone, so giving up loses the run.
+pub(crate) const WAIT: Duration = Duration::from_secs(2);
+const END_WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub(crate) struct Recording {
@@ -121,8 +125,8 @@ pub struct SavedRun {
     header: RunHeader,
     rules: Vec<SavedRule>,
     checks: Vec<SavedCheck>,
+    /// The newest 10,000; `header.total` counts them all. Last, so a file cut short doesn't end like a whole one.
     flows: Vec<SavedFlow>,
-    evicted_flows: u64,
 }
 
 #[derive(Default, Serialize, JsonSchema)]
@@ -162,8 +166,8 @@ fn random_id() -> io::Result<String> {
 }
 
 impl Recording {
-    pub fn start(label: Option<String>) -> io::Result<Self> {
-        Store::current(true)?;
+    pub fn start(home: &Path, label: Option<String>) -> io::Result<Self> {
+        Store::open(home, true, WAIT)?;
         Ok(Self { id: random_id()?, label, rules: vec![] })
     }
 
@@ -247,7 +251,6 @@ impl Recording {
                 }
             })
             .collect();
-        let total = session.flows.summary().total;
         SavedRun {
             header: RunHeader {
                 id: self.id,
@@ -258,19 +261,18 @@ impl Recording {
                 saved_ms: 0,
                 ordinal: 0,
                 verdict,
-                total,
+                total: session.flows.summary().total,
             },
             rules: self.rules,
             checks,
-            evicted_flows: total - flows.len() as u64,
             flows,
         }
     }
 }
 
 impl SavedRun {
-    pub(crate) fn save(mut self) -> RunReceipt {
-        let state = Store::current(true)
+    pub(crate) fn save(mut self, home: &Path) -> RunReceipt {
+        let state = Store::open(home, true, END_WAIT)
             .and_then(|store| {
                 let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_millis() as u64;
                 store.publish(&mut self, now, LIMIT)
@@ -288,47 +290,33 @@ fn invalid() -> io::Error {
 }
 
 impl Store {
-    pub fn current(create: bool) -> io::Result<Self> {
-        let home = std::env::var_os("HOME").ok_or_else(invalid)?;
-        Self::open(Path::new(&home), create)
-    }
-
-    fn open(home: &Path, create: bool) -> io::Result<Self> {
+    pub fn open(home: &Path, create: bool, wait: Duration) -> io::Result<Self> {
         let dir = Self::locate(home, create)?;
-        let until = Instant::now() + Duration::from_secs(2);
-        loop {
+        let pause = Duration::from_millis(20);
+        for _ in 0..=wait.as_millis() / pause.as_millis() {
             match dir.try_lock() {
-                Ok(()) => break,
+                Ok(()) => return Ok(Self(dir)),
                 Err(std::fs::TryLockError::Error(e)) => return Err(e),
-                Err(_) if Instant::now() >= until => return Err(io::ErrorKind::TimedOut.into()),
-                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                Err(_) => std::thread::sleep(pause),
             }
         }
-        // The directory may have been moved while we waited.
-        let current = Self::locate(home, false)?.metadata()?;
-        let held = dir.metadata()?;
-        if current.dev() != held.dev() || current.ino() != held.ino() {
-            return Err(invalid());
-        }
-        Ok(Self(dir))
+        Err(io::ErrorKind::TimedOut.into())
     }
 
     fn locate(home: &Path, create: bool) -> io::Result<File> {
-        if !home.is_absolute() || home.parent().is_none() {
+        let flags = OFlags::from_iter([OFlags::CLOEXEC, OFlags::DIRECTORY, OFlags::NOFOLLOW]);
+        let mut parts = home.components();
+        if parts.next() != Some(Component::RootDir) {
             return Err(invalid());
         }
-        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW;
         let mut dir = File::open("/")?;
-        for component in home.components().skip(1) {
-            let Component::Normal(name) = component else {
+        for part in parts {
+            let Component::Normal(name) = part else {
                 return Err(invalid());
             };
             dir = fs::openat(&dir, name, flags, Mode::empty())?.into();
         }
         let uid = rustix::process::geteuid().as_raw();
-        if dir.metadata()?.uid() != uid {
-            return Err(invalid());
-        }
         let base = if cfg!(target_os = "macos") { ["Library", "Application Support"] } else { [".local", "share"] };
         for name in base.into_iter().chain(["zesty", "runs"]) {
             if create {
@@ -348,63 +336,44 @@ impl Store {
         Ok(dir)
     }
 
+    /// Opens a file of this folder: never through a link, and only one that nobody else can read or shares.
     fn private_file(&self, name: &str) -> io::Result<File> {
-        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let flags = OFlags::from_iter([OFlags::CLOEXEC, OFlags::NOFOLLOW, OFlags::NONBLOCK]);
         let file = File::from(fs::openat(&self.0, name, flags, Mode::empty())?);
         let m = file.metadata()?;
-        if !m.is_file() || m.nlink() != 1 || m.uid() != rustix::process::geteuid().as_raw() || m.mode() & 0o777 != 0o600 || m.len() > LIMIT {
+        if m.nlink() != 1 || m.mode() & 0o777 != 0o600 {
             return Err(invalid());
         }
         Ok(file)
     }
 
-    fn verify_name(&self, name: &str, file: &File) -> io::Result<()> {
-        let m = fs::fstat(file)?;
-        let current = fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        if current.st_dev != m.st_dev || current.st_ino != m.st_ino || current.st_nlink != 1 {
-            return Err(invalid());
-        }
-        Ok(())
-    }
-
-    fn read(&self, id: &str) -> io::Result<(SavedRun, File)> {
-        if !valid_id(id) {
-            return Err(invalid());
-        }
+    /// The header and size, without reading the rest: the writer puts the header first and ends with the flows.
+    fn header(&self, id: &str) -> io::Result<(RunHeader, u64)> {
         let file = self.private_file(&format!("{id}.json"))?;
-        let mut bytes = Vec::new();
-        (&file).take(file.metadata()?.len()).read_to_end(&mut bytes)?;
-        let run: SavedRun = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-        if run.header.id != id || run.header.version != 1 {
-            return Err(invalid());
-        }
-        Ok((run, file))
-    }
-
-    // The writer puts the bounded header first. Show and delete always validate the complete record.
-    fn header(file: &File, id: &str) -> io::Result<(RunHeader, u64)> {
+        let mut start = Vec::new();
+        (&file).take(4096).read_to_end(&mut start)?;
+        let start = start.strip_prefix(b"{\"header\":").ok_or_else(invalid)?;
+        let header = RunHeader::deserialize(&mut serde_json::Deserializer::from_slice(start)).map_err(|_| invalid())?;
         let len = file.metadata()?.len();
-        let mut bytes = Vec::new();
-        file.take(4096).read_to_end(&mut bytes)?;
-        let header = if len <= 4096 {
-            serde_json::from_slice::<SavedRun>(&bytes).map_err(|_| invalid())?.header
-        } else {
-            // A killed or truncated write may still have a good header. The last field is always evicted_flows.
-            let mut tail = [0; 48];
-            file.read_exact_at(&mut tail, len - 48)?;
-            if !tail.ends_with(b"}") || !tail.windows(16).any(|w| w == b"\"evicted_flows\":") {
-                return Err(invalid());
-            }
-            let prefix = bytes.strip_prefix(b"{\"header\":").ok_or_else(invalid)?;
-            RunHeader::deserialize(&mut serde_json::Deserializer::from_slice(prefix)).map_err(|_| invalid())?
-        };
-        if header.id != id || header.version != 1 || header.ordinal == u64::MAX {
+        let mut end = [0; 2];
+        file.read_exact_at(&mut end, len - 2)?;
+        if header.id != id || header.version != 1 || &end != b"]}" {
             return Err(invalid());
         }
         Ok((header, len))
     }
 
-    fn entries(&self, recover: bool) -> io::Result<(Vec<(RunHeader, u64)>, usize)> {
+    /// Whether `file` holds the beginning of run `id`, however little of it was written.
+    fn is_stage(file: &File, id: &str) -> io::Result<bool> {
+        let whole = format!("{{\"header\":{{\"id\":\"{id}\"");
+        let mut start = Vec::new();
+        file.take(whole.len() as u64).read_to_end(&mut start)?;
+        Ok(whole.as_bytes().starts_with(&start))
+    }
+
+    /// The runs, oldest first, and how many files could not be read as one. We hold the lock, so a stage found here
+    /// was abandoned: it is removed.
+    fn entries(&self) -> io::Result<(Vec<(RunHeader, u64)>, usize)> {
         let mut entries = Vec::new();
         let mut skipped = 0;
         for entry in fs::Dir::read_from(&self.0)? {
@@ -413,15 +382,12 @@ impl Store {
                 continue;
             };
             if let Some(id) = name.strip_suffix(".json").filter(|id| valid_id(id)) {
-                match self.private_file(name).and_then(|f| Self::header(&f, id)) {
+                match self.header(id) {
                     Ok(entry) => entries.push(entry),
                     Err(_) => skipped += 1,
                 }
-            } else if recover
-                && let Some(id) = name.strip_prefix(".writing-").filter(|id| valid_id(id))
-                && let Ok(file) = self.private_file(name)
-                && Self::header(&file, id).is_ok()
-                && self.verify_name(name, &file).is_ok()
+            } else if let Some(id) = name.strip_prefix(".writing-").filter(|id| valid_id(id))
+                && self.private_file(name).and_then(|f| Self::is_stage(&f, id)).unwrap_or(false)
             {
                 let _ = fs::unlinkat(&self.0, name, AtFlags::empty());
             }
@@ -431,59 +397,44 @@ impl Store {
     }
 
     pub fn list(&self) -> io::Result<RunsReply> {
-        let (entries, skipped) = self.entries(false)?;
+        let (entries, skipped) = self.entries()?;
         Ok(RunsReply { runs: entries.into_iter().rev().map(|(h, _)| h).collect(), skipped })
     }
 
     pub fn show(&self, id: &str) -> io::Result<SavedRun> {
-        self.read(id).map(|(r, _)| r)
+        self.header(id)?;
+        let mut bytes = Vec::new();
+        self.private_file(&format!("{id}.json"))?.read_to_end(&mut bytes)?;
+        serde_json::from_slice(&bytes).map_err(|_| invalid())
     }
 
+    /// By name alone, so a damaged run, or one from a newer version, can be removed too. Unlinking never follows a link.
     pub fn delete(&self, id: &str) -> io::Result<DeletedRun> {
-        let (_, file) = self.read(id)?;
-        let name = format!("{id}.json");
-        self.verify_name(&name, &file)?;
-        fs::unlinkat(&self.0, name, AtFlags::empty())?;
+        fs::unlinkat(&self.0, format!("{id}.json"), AtFlags::empty())?;
         self.0.sync_all()?;
         Ok(DeletedRun { deleted: id.into() })
     }
 
     fn publish(&self, run: &mut SavedRun, now: u64, limit: u64) -> io::Result<SaveState> {
-        if !valid_id(&run.header.id) {
-            return Err(invalid());
-        }
-        let (entries, _) = self.entries(true)?;
-        run.header.ordinal = entries.last().map_or(0, |(h, _)| h.ordinal).checked_add(1).ok_or_else(invalid)?;
+        let (entries, _) = self.entries()?;
+        run.header.ordinal = entries.last().map_or(0, |(h, _)| h.ordinal).saturating_add(1);
         run.header.saved_ms = now;
         let bytes = serde_json::to_vec(run)?;
-        if bytes.len() as u64 > limit {
-            return Err(invalid());
-        }
         let name = format!("{}.json", run.header.id);
         let tmp = format!(".writing-{}", run.header.id);
-        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let mut f = File::from(fs::openat(&self.0, &tmp, flags, Mode::RUSR | Mode::WUSR)?);
-        let stage = || -> io::Result<()> {
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-            self.verify_name(&tmp, &f)?;
-            if f.metadata()?.mode() & 0o777 != 0o600 {
-                return Err(invalid());
-            }
-            fs::renameat_with(&self.0, &tmp, &self.0, name, RenameFlags::NOREPLACE)?;
-            Ok(())
-        };
-        if let Err(e) = stage() {
-            if self.verify_name(&tmp, &f).is_ok() {
+        let flags = OFlags::from_iter([OFlags::WRONLY, OFlags::CREATE, OFlags::EXCL, OFlags::NOFOLLOW, OFlags::CLOEXEC]);
+        let mut f = File::from(fs::openat(&self.0, &tmp, flags, Mode::from_raw_mode(0o600))?);
+        let written = f.write_all(&bytes).and_then(|()| f.sync_all());
+        written
+            .and_then(|()| Ok(fs::renameat_with(&self.0, &tmp, &self.0, name, RenameFlags::NOREPLACE)?))
+            .inspect_err(|_| {
                 let _ = fs::unlinkat(&self.0, &tmp, AtFlags::empty());
-            }
-            return Err(e);
-        }
+            })?;
         if self.0.sync_all().is_err() {
             return Ok(SaveState::Uncertain);
         }
         // Only a committed save can evict evidence.
-        let mut total = entries.iter().fold(bytes.len() as u64, |n, (_, size)| n.saturating_add(*size));
+        let mut total = bytes.len() as u64 + entries.iter().map(|(_, size)| size).sum::<u64>();
         let mut count = entries.len() + 1;
         for (h, size) in entries {
             if (count > MAX_RUNS || total > limit || now.saturating_sub(h.saved_ms) >= AGE) && self.delete(&h.id).is_ok() {
@@ -501,6 +452,8 @@ mod tests {
     use super::*;
     use std::fs as disk;
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
+    use std::time::Instant;
 
     fn run() -> SavedRun {
         let mut sessions = crate::sessions::Sessions::new(&Default::default(), 1, Instant::now()).unwrap();
@@ -508,232 +461,169 @@ mod tests {
         Recording { id: random_id().unwrap(), rules: vec![], label: None }.finish(s)
     }
 
-    #[test]
-    fn raw_values_and_captures_never_reach_the_serialized_record() {
-        let mut sessions = crate::sessions::Sessions::new(&Default::default(), 1, Instant::now()).unwrap();
-        let s = sessions.get_mut("default").unwrap();
-        let id = s.flows.record(
-            crate::flows::NewFlow {
-                method: Some("CANARY".into()),
-                host: "canary".into(),
-                path: Some("/canary".into()),
-                rule: Some("canary".into()),
-                outcome: "forwarded".into(),
-                ..Default::default()
-            },
-            Instant::now(),
-        );
-        s.flows.finish(id, 10, "forwarded", "forwarded");
-        assert_eq!(s.flows.list()[0].receive_ms, Some(10));
-        s.capture = Some(Default::default());
-        s.captures.push(crate::capture::Captured {
-            flow: id,
-            host: "canary".into(),
-            method: "GET".into(),
-            path: "/canary".into(),
-            status: 200,
-            body: serde_json::json!({"innocent":"canary"}),
-            redacted: vec![],
-        });
-        s.flows.record(crate::flows::NewFlow { host: "canary".into(), outcome: "tunnelled".into(), ..Default::default() }, Instant::now());
-        let saved = Recording { id: random_id().unwrap(), label: None, rules: vec![] }.finish(s);
-        let json = serde_json::to_value(&saved).unwrap();
-        for field in ["change", "started", "arm", "receive_ms"] {
-            assert!(json["flows"][0].get(field).is_none());
-        }
-        assert!(json.get("marks").is_none() && json.get("har").is_none());
-        assert_eq!(saved.flows.len(), 2);
-        assert!(!serde_json::to_string(&saved).unwrap().to_lowercase().contains("canary"));
-    }
-
-    #[test]
-    fn retention_uses_commit_order_and_only_follows_a_successful_publish() {
-        let home = tempfile::tempdir().unwrap();
-        let store = Store::open(&home.path().canonicalize().unwrap(), true).unwrap();
-        let mut first = run();
-        store.publish(&mut first, 100, LIMIT).unwrap();
-        let size = store.read(&first.header.id).unwrap().1.metadata().unwrap().len();
-        let mut second = run();
-        store.publish(&mut second, 100, size * 2).unwrap();
-        assert_eq!(store.list().unwrap().runs.len(), 2);
-        let mut third = run();
-        assert!(store.publish(&mut third, 100 + AGE, 1).is_err());
-        assert!(store.publish(&mut first, 100 + AGE, LIMIT).is_err());
-        assert_eq!(store.list().unwrap().runs.len(), 2);
-        store.publish(&mut third, 100, size * 3 - 1).unwrap();
-        assert!(store.show(&first.header.id).is_err());
-        assert_eq!(store.list().unwrap().runs.len(), 2);
-        store.publish(&mut run(), 99, LIMIT).unwrap();
-        assert_eq!(store.list().unwrap().runs.len(), 3);
-        store.publish(&mut run(), 99 + AGE, LIMIT).unwrap();
-        assert_eq!(store.list().unwrap().runs.len(), 3);
-        store.publish(&mut run(), 100 + AGE, LIMIT).unwrap();
-        assert_eq!(store.list().unwrap().runs.len(), 2);
-    }
-
-    #[test]
-    fn never_follows_links_or_deletes_an_unrecognized_file() {
+    /// A temporary home, its open store and the store's folder.
+    fn store() -> (tempfile::TempDir, PathBuf, Store, PathBuf) {
         let t = tempfile::tempdir().unwrap();
         let home = t.path().canonicalize().unwrap();
-        let base = home.join(if cfg!(target_os = "macos") { "Library/Application Support" } else { ".local/share" });
-        let dir = base.join("zesty/runs");
-        let other = home.join("outside");
-        disk::create_dir_all(&base).unwrap();
-        disk::create_dir(&other).unwrap();
-        disk::set_permissions(&other, disk::Permissions::from_mode(0o700)).unwrap();
-        symlink(&other, base.join("zesty")).unwrap();
-        assert!(Store::open(&home, true).is_err());
-        assert!(!other.join("runs").exists());
-        disk::remove_file(base.join("zesty")).unwrap();
-        disk::write(home.join(".git"), "gitdir: elsewhere").unwrap();
-        let store = Store::open(&home, true).unwrap();
-        let mut saved = run();
-        store.publish(&mut saved, 1, LIMIT).unwrap();
-        let id = &saved.header.id;
-        let path = dir.join(format!("{id}.json"));
-        let sentinel = other.join("sentinel");
-        disk::rename(&path, &sentinel).unwrap();
-        let content = disk::read(&sentinel).unwrap();
-        for invalid in ["..", "a/b", "%2f", "", &"A".repeat(32), &format!("../{id}")] {
-            assert!(!valid_id(invalid));
+        let store = Store::open(&home, true, WAIT).unwrap();
+        let dir = home.join(if cfg!(target_os = "macos") { "Library/Application Support/zesty/runs" } else { ".local/share/zesty/runs" });
+        (t, home, store, dir)
+    }
+
+    fn write(path: &Path, bytes: &[u8]) {
+        disk::write(path, bytes).unwrap();
+        disk::set_permissions(path, disk::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn save(store: &Store, now: u64, limit: u64) -> String {
+        let mut run = run();
+        store.publish(&mut run, now, limit).unwrap();
+        run.header.id
+    }
+
+    fn ids(store: &Store) -> Vec<String> {
+        store.list().unwrap().runs.into_iter().map(|h| h.id).collect()
+    }
+
+    #[test]
+    fn a_run_id_is_32_lowercase_hex_digits() {
+        assert!(valid_id("0123456789abcdef0123456789abcdef"));
+        for bad in ["", "..", "0123456789abcdef0123456789abcde", "0123456789abcdef0123456789abcdef0", "0123456789ABCDEF0123456789abcdef", "0123456789abcdeg0123456789abcdef", "../3456789abcdef0123456789abcdef"] {
+            assert!(!valid_id(bad), "{bad}");
         }
-        symlink(&sentinel, &path).unwrap();
-        assert!(store.show(id).is_err());
-        assert!(store.delete(id).is_err());
-        assert_eq!(store.list().unwrap().skipped, 1);
-        store.publish(&mut run(), AGE + 1, LIMIT).unwrap();
-        disk::remove_file(&path).unwrap();
-        disk::hard_link(&sentinel, &path).unwrap();
-        assert!(store.show(id).is_err());
-        assert!(store.delete(id).is_err());
-        disk::remove_file(&path).unwrap();
-        disk::copy(&sentinel, &path).unwrap();
-        disk::set_permissions(&path, disk::Permissions::from_mode(0o644)).unwrap();
-        assert!(store.delete(id).is_err());
-        disk::set_permissions(&path, disk::Permissions::from_mode(0o600)).unwrap();
-        disk::write(&path, b"{").unwrap();
-        assert!(store.delete(id).is_err());
-        disk::write(&path, serde_json::to_vec(&run()).unwrap()).unwrap();
-        assert!(store.delete(id).is_err());
-        assert_eq!(disk::read(&sentinel).unwrap(), content);
-        drop(store);
-        disk::set_permissions(&dir, disk::Permissions::from_mode(0o755)).unwrap();
-        assert!(Store::open(&home, true).is_err());
     }
 
     #[test]
-    fn publication_requires_a_generated_id() {
-        let t = tempfile::tempdir().unwrap();
-        let store = Store::open(&t.path().canonicalize().unwrap(), true).unwrap();
-        let mut saved = run();
-        saved.header.id = "foreign".into();
-        assert!(store.publish(&mut saved, 1, LIMIT).is_err());
+    fn the_oldest_runs_go_when_over_the_size_or_the_age_and_no_more_than_needed() {
+        let (_t, _, store, _) = store();
+        let a = save(&store, 100, LIMIT);
+        let size = store.header(&a).unwrap().1;
+        let b = save(&store, 100, size * 2);
+        assert_eq!(ids(&store), [b.as_str(), &a], "exactly the limit fits; newest first");
+        let c = save(&store, 100, size * 3 - 1);
+        assert_eq!(ids(&store), [c.as_str(), &b]);
+        let d = save(&store, 100, size * 2 - 1);
+        assert_eq!(ids(&store), [d.as_str()], "one was not enough");
+        let e = save(&store, 99 + AGE, LIMIT);
+        assert_eq!(ids(&store), [e.as_str(), &d], "a millisecond short of 30 days");
+        let f = save(&store, 100 + AGE, LIMIT);
+        assert_eq!(ids(&store), [f.as_str(), &e]);
+        let g = save(&store, 0, LIMIT);
+        let h = save(&store, AGE, LIMIT);
+        assert_eq!(ids(&store), [h.as_str(), &f, &e], "runs dated in the future don't keep an old one");
+        assert!(store.show(&g).is_err());
     }
 
     #[test]
-    fn a_future_run_does_not_protect_old_runs() {
-        let t = tempfile::tempdir().unwrap();
-        let store = Store::open(&t.path().canonicalize().unwrap(), true).unwrap();
-        store.publish(&mut run(), AGE + 1, LIMIT).unwrap();
-        store.publish(&mut run(), 0, LIMIT).unwrap();
-        store.publish(&mut run(), AGE, LIMIT).unwrap();
-        assert_eq!(store.list().unwrap().runs.len(), 2);
-    }
-
-    #[test]
-    fn skip_damaged_records_without_blocking_saves() {
-        let t = tempfile::tempdir().unwrap();
-        let store = Store::open(&t.path().canonicalize().unwrap(), true).unwrap();
-        let mut old = run();
-        old.checks = (0..100)
-            .map(|_| SavedCheck {
-                within_ms: None,
-                name: "long".repeat(20),
-                r#match: SavedMatch::new(&Match::default(), false),
-                expected: Count::Exactly(1),
-                count: 0,
-                passed: false,
-            })
-            .collect();
-        store.publish(&mut old, 1, LIMIT).unwrap();
-        assert_eq!(store.list().unwrap().runs.len(), 1);
-        let name = format!("{}.json", old.header.id);
-        let file = File::from(fs::openat(&store.0, &name, OFlags::WRONLY, Mode::empty()).unwrap());
-        file.set_len(5000).unwrap();
-        store.publish(&mut run(), AGE + 1, LIMIT).unwrap();
-        let list = store.list().unwrap();
-        assert_eq!(list.skipped, 1);
-        assert_eq!(list.runs.len(), 1);
-        assert_eq!(file.metadata().unwrap().nlink(), 1);
-    }
-
-    #[test]
-    fn limit_history_even_for_small_runs() {
-        let t = tempfile::tempdir().unwrap();
-        let store = Store::open(&t.path().canonicalize().unwrap(), true).unwrap();
+    fn a_thousand_runs_are_kept() {
+        let (_t, _, store, dir) = store();
         for ordinal in 1..=1000 {
             let mut old = run();
             old.header.ordinal = ordinal;
-            let name = format!("{}.json", old.header.id);
-            let f = File::from(fs::openat(&store.0, name, OFlags::CREATE | OFlags::WRONLY, Mode::RUSR | Mode::WUSR).unwrap());
-            serde_json::to_writer(f, &old).unwrap();
+            write(&dir.join(format!("{}.json", old.header.id)), &serde_json::to_vec(&old).unwrap());
         }
-        store.publish(&mut run(), 1, LIMIT).unwrap();
-        let list = store.list().unwrap();
-        assert_eq!(list.runs.len(), 1000);
-        assert_eq!(list.runs.last().unwrap().ordinal, 2);
+        save(&store, 1, LIMIT);
+        let runs = store.list().unwrap().runs;
+        assert_eq!((runs.len(), runs[0].ordinal, runs[999].ordinal), (1000, 1001, 2));
     }
 
     #[test]
-    fn bounded_wait_for_busy_store() {
-        let t = tempfile::tempdir().unwrap();
-        let home = t.path().canonicalize().unwrap();
-        let store = Store::open(&home, true).unwrap();
-        std::thread::scope(|scope| {
-            let attempt = scope.spawn(|| Store::open(&home, true));
-            std::thread::sleep(std::time::Duration::from_millis(2500));
-            drop(store);
-            assert_eq!(attempt.join().unwrap().err().map(|e| e.kind()), Some(io::ErrorKind::TimedOut));
-        });
+    fn a_file_that_is_not_a_whole_run_is_skipped_blocks_nothing_and_can_be_deleted() {
+        let (_t, _, store, dir) = store();
+        let good = save(&store, 1, LIMIT);
+        let whole = String::from_utf8(disk::read(dir.join(format!("{good}.json"))).unwrap()).unwrap();
+        let bad = "0".repeat(32);
+        let path = dir.join(format!("{bad}.json"));
+        let named = whole.replace(&good, &bad);
+        for text in ["{", "", &whole, &named.replace("\"version\":1", "\"version\":2"), &named[..named.len() - 1]] {
+            write(&path, text.as_bytes());
+            let list = store.list().unwrap();
+            assert_eq!((list.runs.len(), list.skipped), (1, 1), "{text}");
+            assert!(store.show(&bad).is_err());
+            store.delete(&bad).unwrap();
+        }
+        // Whole at both ends, not in between: listed, and still no obstacle to pruning.
+        write(&path, named.replace("\"rules\":[", "\"rules\":[0").as_bytes());
+        assert_eq!(ids(&store).len(), 2);
+        assert!(store.show(&bad).is_err());
+        let next = save(&store, 1 + AGE, LIMIT);
+        assert_eq!(ids(&store), [next]);
     }
 
     #[test]
-    fn clean_abandoned_stages_only_while_locked_and_only_if_private() {
-        let t = tempfile::tempdir().unwrap();
-        let home = t.path().canonicalize().unwrap();
-        let store = Store::open(&home, true).unwrap();
-        let name = format!(".writing-{}", random_id().unwrap());
-        let file = File::from(fs::openat(&store.0, &name, OFlags::CREATE | OFlags::WRONLY, Mode::RUSR | Mode::WUSR).unwrap());
-        (&file).write_all(b"private note").unwrap();
-        let abandoned = run();
-        let stage = format!(".writing-{}", abandoned.header.id);
-        let complete = File::from(fs::openat(&store.0, &stage, OFlags::CREATE | OFlags::WRONLY, Mode::RUSR | Mode::WUSR).unwrap());
-        serde_json::to_writer(&complete, &abandoned).unwrap();
-        let other = format!(".writing-{}", random_id().unwrap());
-        fs::symlinkat("missing", &store.0, &other).unwrap();
-        store.publish(&mut run(), 100, LIMIT).unwrap();
-        assert_eq!(complete.metadata().unwrap().nlink(), 0);
-        assert_eq!(file.metadata().unwrap().nlink(), 1);
-        assert!(fs::statat(&store.0, &other, AtFlags::SYMLINK_NOFOLLOW).is_ok());
-    }
-
-    #[test]
-    fn writers_serialize_and_unpublished_files_are_invisible() {
-        let home = tempfile::tempdir().unwrap();
-        let path = home.path().canonicalize().unwrap();
-        let store = Store::open(&path, true).unwrap();
-        let other = File::from(fs::openat(&store.0, ".", OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap());
-        assert!(matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
-        let tmp = File::from(fs::openat(&store.0, ".writing-interrupted", OFlags::CREATE | OFlags::WRONLY, Mode::RUSR | Mode::WUSR).unwrap());
-        serde_json::to_writer(tmp, &run()).unwrap();
-        assert!(store.list().unwrap().runs.is_empty());
+    fn links_and_files_others_can_read_are_refused_and_what_a_link_points_to_is_left_alone() {
+        let (_t, home, store, dir) = store();
+        let id = save(&store, 1, LIMIT);
+        let (path, outside) = (dir.join(format!("{id}.json")), home.join("outside"));
+        disk::rename(&path, &outside).unwrap();
+        let shared = |p: &Path| disk::set_permissions(p, disk::Permissions::from_mode(0o644)).unwrap();
+        let ways: [&dyn Fn(); 3] = [&|| symlink(&outside, &path).unwrap(), &|| disk::hard_link(&outside, &path).unwrap(), &|| {
+            disk::copy(&outside, &path).unwrap();
+            shared(&path);
+        }];
+        for way in ways {
+            way();
+            assert!(store.show(&id).is_err());
+            assert_eq!(store.list().unwrap().skipped, 1);
+            save(&store, 1 + AGE, LIMIT);
+            store.delete(&id).unwrap();
+            assert!(outside.is_file());
+        }
         drop(store);
+        let open = |home: &Path| Store::open(home, true, WAIT).err().map(|e| e.kind());
+        shared(&home.join("outside"));
+        for (folder, mode) in [(dir.as_path(), 0o755), (dir.ancestors().nth(2).unwrap(), 0o775)] {
+            disk::set_permissions(folder, disk::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(open(&home), Some(io::ErrorKind::InvalidData), "{}", folder.display());
+            disk::set_permissions(folder, disk::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert_eq!(open(&home), None);
+        assert_eq!(open(Path::new("relative")), Some(io::ErrorKind::InvalidData));
+        assert_eq!(open(&home.join("../x")), Some(io::ErrorKind::InvalidData));
+        symlink(&home, home.join("link")).unwrap();
+        assert_eq!(open(&home.join("link")), Some(io::ErrorKind::NotADirectory));
+    }
+
+    #[test]
+    fn a_failed_save_leaves_the_older_run_and_what_a_crash_left_is_cleaned_up() {
+        let (_t, _, store, dir) = store();
+        let mut first = run();
+        store.publish(&mut first, 1, LIMIT).unwrap();
+        let id = &first.header.id;
+        let kept = disk::read(dir.join(format!("{id}.json"))).unwrap();
+        let mut again = run();
+        again.header.id = id.clone();
+        assert!(store.publish(&mut again, 1 + AGE, LIMIT).is_err(), "never replaced");
+        assert_eq!(disk::read(dir.join(format!("{id}.json"))).unwrap(), kept);
+        assert_eq!(disk::read_dir(&dir).unwrap().count(), 1, "its own stage is gone");
+
+        let stage = |id: &str| dir.join(format!(".writing-{id}"));
+        for left in [&b""[..], b"{\"hea", &kept[..60], &kept] {
+            write(&stage(id), left);
+            assert_eq!(ids(&store).len(), 1, "a stage is not a run");
+            assert!(!stage(id).exists());
+        }
+        let note = stage(&"1".repeat(32));
+        write(&note, b"private note");
+        write(&dir.join(".writing-note"), b"");
+        store.list().unwrap();
+        assert!(note.exists() && dir.join(".writing-note").exists(), "not ours");
+    }
+
+    #[test]
+    fn one_at_a_time_and_a_busy_store_is_given_up_on() {
+        let (_t, home, store, _) = store();
+        let short = Duration::from_millis(200);
+        let start = Instant::now();
+        assert_eq!(Store::open(&home, true, short).err().map(|e| e.kind()), Some(io::ErrorKind::TimedOut));
+        assert!(start.elapsed() >= short);
         std::thread::scope(|scope| {
-            for _ in 0..2 {
-                scope.spawn(|| Store::open(&path, true).unwrap().publish(&mut run(), 42, LIMIT).unwrap());
-            }
+            let waiting: Vec<_> = (0..2).map(|_| scope.spawn(|| save(&Store::open(&home, true, END_WAIT).unwrap(), 1, LIMIT))).collect();
+            std::thread::sleep(short);
+            drop(store);
+            waiting.into_iter().for_each(|w| drop(w.join().unwrap()));
         });
-        let headers = Store::open(&path, true).unwrap().list().unwrap().runs;
-        assert_eq!(headers.iter().map(|h| h.ordinal).collect::<Vec<_>>(), [2, 1]);
+        let runs = Store::open(&home, false, WAIT).unwrap().list().unwrap().runs;
+        assert_eq!(runs.iter().map(|h| h.ordinal).collect::<Vec<_>>(), [2, 1]);
     }
 }

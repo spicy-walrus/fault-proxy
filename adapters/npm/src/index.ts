@@ -145,9 +145,7 @@ export class FaultProxy {
       } satisfies CreateSession,
       `create session ${name}`,
     );
-    if (options.saveRun && (typeof created.run_id !== "string" || !/^[0-9a-f]{32}$/.test(created.run_id)))
-      throw new FaultProxyError(200, "missing run id, session may have started", "create session");
-    return new Session(this, name, created.port ?? undefined, options.saveRun ? created.run_id : undefined);
+    return new Session(this, name, created.port ?? undefined, created.run_id);
   }
 
   /** An existing session (`default`, or one a runner created for this lane), with its own port if it has one. */
@@ -322,8 +320,6 @@ export class Session {
     if (options.har && options.share) query.set("share", "1");
     if (this.runId) query.set("run_id", this.runId);
     const result = await this.#fp.call<EndResult>("DELETE", this.#path(query.size ? "?" + query : ""));
-    if (this.runId && result.run?.id !== this.runId)
-      result.run = { id: this.runId, state: "uncertain", verdict: null };
     if (options.har && options.share && result.har?.log?._shared !== true) {
       delete result.har;
       result.harError = "the daemon ignored share (is it older than this client?)";

@@ -335,7 +335,9 @@ export interface RunHeader {
 }
 export interface SavedRun {
   checks: SavedCheck[];
-  evicted_flows: number;
+  /**
+   * The newest 10,000; `header.total` counts them all. Last, so a file cut short doesn't end like a whole one.
+   */
   flows: SavedFlow[];
   header: RunHeader;
   rules: SavedRule[];

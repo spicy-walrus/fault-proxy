@@ -1,5 +1,5 @@
 //! The control API (docs/spec/02-control-api.md): JSON over HTTP on loopback, bearer secret from a 0600 file.
-//! Session routes live under `/v1/sessions/{name}/…`.
+//! Every route but health, CA, lint and saved runs acts on one session: `/v1/sessions/{name}/…`.
 
 use std::convert::Infallible;
 use std::io::Read as _;
@@ -198,12 +198,17 @@ fn run_problem(e: std::io::Error) -> Response {
     problem(StatusCode::SERVICE_UNAVAILABLE, reason)
 }
 
-async fn run_reply<T: serde::Serialize>(op: impl FnOnce() -> std::io::Result<T> + Send + 'static) -> Response {
-    match tokio::task::spawn_blocking(move || op().map(|value| json!(value))).await {
-        Ok(Ok(value)) => reply(StatusCode::OK, value),
-        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => problem(StatusCode::NOT_FOUND, "no such run"),
-        Ok(Err(e)) => run_problem(e),
-        Err(_) => problem(StatusCode::SERVICE_UNAVAILABLE, "saved runs worker failed"),
+/// Runs file work off the async threads.
+async fn blocking<T: Send + 'static>(op: impl FnOnce() -> std::io::Result<T> + Send + 'static) -> std::io::Result<T> {
+    tokio::task::spawn_blocking(op).await.unwrap_or_else(|e| Err(std::io::Error::other(e)))
+}
+
+async fn run_reply<T: serde::Serialize>(shared: &Shared, op: impl FnOnce(Store) -> std::io::Result<T> + Send + 'static) -> Response {
+    let home = shared.config.home.clone();
+    match blocking(move || Ok(json!(op(Store::open(&home, false, crate::runs::WAIT)?)?))).await {
+        Ok(value) => reply(StatusCode::OK, value),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => problem(StatusCode::NOT_FOUND, "no such run"),
+        Err(e) => run_problem(e),
     }
 }
 
@@ -269,21 +274,19 @@ async fn route(req: Request, c: &Control) -> Response {
     }
 
     match (&method, segments.as_slice()) {
-        (&Method::GET, ["v1", "runs"]) => run_reply(|| match Store::current(false) {
-            Ok(store) => store.list(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
-            Err(e) => Err(e),
-        }).await,
-        (&Method::GET | &Method::DELETE, ["v1", "runs", id]) => {
-            if !crate::runs::valid_id(id) {
-                return problem(StatusCode::BAD_REQUEST, "invalid run id");
-            }
+        (&Method::GET, ["v1", "runs"]) => {
+            let found = run_reply(shared, |store| store.list()).await;
+            // Nobody saved a run yet: no folder, which only a save makes.
+            if found.status() == StatusCode::NOT_FOUND { reply(StatusCode::OK, json!(crate::runs::RunsReply::default())) } else { found }
+        }
+        (&Method::GET | &Method::DELETE, ["v1", "runs", id]) if !crate::runs::valid_id(id) => problem(StatusCode::BAD_REQUEST, "invalid run id"),
+        (&Method::GET, ["v1", "runs", id]) => {
             let id = id.to_string();
-            if method == Method::GET {
-                run_reply(move || Store::current(false)?.show(&id)).await
-            } else {
-                run_reply(move || Store::current(false)?.delete(&id)).await
-            }
+            run_reply(shared, move |store| store.show(&id)).await
+        }
+        (&Method::DELETE, ["v1", "runs", id]) => {
+            let id = id.to_string();
+            run_reply(shared, move |store| store.delete(&id)).await
         }
         (&Method::GET, ["v1", "health"]) => {
             let (sessions, orphaned_flows, active_sessions, open_connections) = {
@@ -330,10 +333,10 @@ async fn route(req: Request, c: &Control) -> Response {
                 if req.name == SESSION {
                     return problem(StatusCode::CONFLICT, "default cannot be saved");
                 }
-                match tokio::task::spawn_blocking(move || Recording::start(req.label)).await {
-                    Ok(Ok(r)) => Some(r),
-                    Ok(Err(e)) => return run_problem(e),
-                    Err(_) => return problem(StatusCode::SERVICE_UNAVAILABLE, "saved runs worker failed"),
+                let home = shared.config.home.clone();
+                match blocking(move || Recording::start(&home, req.label)).await {
+                    Ok(r) => Some(r),
+                    Err(e) => return run_problem(e),
                 }
             } else {
                 None
@@ -397,8 +400,8 @@ async fn route(req: Request, c: &Control) -> Response {
                 }
                 s.engine.snapshot_rules(false, None);
                 if let Some(recording) = s.engine.recording.take() {
-                    let id = recording.id.clone();
-                    out.run = Some(tokio::task::spawn_blocking(move || recording.finish(&s).save()).await
+                    let (id, home) = (recording.id.clone(), shared.config.home.clone());
+                    out.run = Some(tokio::task::spawn_blocking(move || recording.finish(&s).save(&home)).await
                         .unwrap_or(RunReceipt { id, state: crate::runs::SaveState::Uncertain, verdict: None }));
                 }
                 reply(StatusCode::OK, json!(out))
@@ -594,8 +597,7 @@ async fn route(req: Request, c: &Control) -> Response {
             // Take this right before an action; `flows/wait?after=MARK` then counts only requests started after it.
             let mut g = sessions!();
             let s = session!(g, name);
-            let mark = s.flows.mark(Instant::now());
-            reply(StatusCode::OK, json!({"mark": mark}))
+            reply(StatusCode::OK, json!({"mark": s.flows.mark(Instant::now())}))
         }
         (&Method::POST, ["v1", "sessions", name, "flows", "wait"]) => {
             // Until `count` flows match the filter with a final outcome (a paced one still pending doesn't count):
@@ -807,9 +809,6 @@ fn check_query(method: &Method, segments: &[&str], query: &str) -> Result<(), St
         // without its export.
         if matches!(key, "har" | "share") && value != "1" {
             return Err(format!("{key} is a switch: {key}=1 (got {value:?})"));
-        }
-        if key == "run_id" && !crate::runs::valid_id(value) {
-            return Err("invalid run_id".into());
         }
         if !allowed.contains(&key) {
             return Err(if allowed.is_empty() { format!("this route takes no query (got {key:?})") } else { format!("unknown query key {key:?} (this route takes: {})", allowed.join(", ")) });

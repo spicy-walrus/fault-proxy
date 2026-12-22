@@ -202,8 +202,14 @@ enum Command {
 #[derive(Subcommand)]
 enum RunAction {
     List,
-    Show { id: String },
-    Delete { id: String },
+    Show {
+        #[arg(value_parser = run_id)]
+        id: String,
+    },
+    Delete {
+        #[arg(value_parser = run_id)]
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -247,7 +253,7 @@ enum SessionAction {
     End {
         name: String,
         /// Required for a recording session. Use the run_id returned by session new.
-        #[arg(long)]
+        #[arg(long, value_parser = run_id)]
         run_id: Option<String>,
         /// Save the session's flows as a HAR file, from the same step that ends it.
         #[arg(long)]
@@ -310,6 +316,10 @@ fn label(s: &str) -> Result<String, String> {
         return Err("use 1 to 32 letters, digits, - or _".into());
     }
     Ok(s.into())
+}
+
+fn run_id(s: &str) -> Result<String, String> {
+    if fault_proxy::runs::valid_id(s) { Ok(s.into()) } else { Err("use the 32 hex digits session new printed".into()) }
 }
 
 fn endpoint(s: &str) -> Result<SocketAddr> {
@@ -510,10 +520,8 @@ async fn main() -> Result<()> {
             let c = Client::from_env(&dir)?;
             let (method, path) = match action {
                 RunAction::List => ("GET", "/v1/runs".to_string()),
-                RunAction::Show { ref id } | RunAction::Delete { ref id } => {
-                    anyhow::ensure!(fault_proxy::runs::valid_id(id), "invalid run id");
-                    (if matches!(action, RunAction::Delete { .. }) { "DELETE" } else { "GET" }, format!("/v1/runs/{id}"))
-                }
+                RunAction::Show { id } => ("GET", format!("/v1/runs/{id}")),
+                RunAction::Delete { id } => ("DELETE", format!("/v1/runs/{id}")),
             };
             print(&c.ok(method, &path, None).await?);
             Ok(())
@@ -525,33 +533,22 @@ async fn main() -> Result<()> {
                     anyhow::ensure!(!save_run || client::supports(&c, "saved_runs_v1").await?, "daemon does not support saved runs");
                     let document = file.map(|f| client::read_document(&f)).transpose()?;
                     let body = json!({"name": name, "save_run": save_run, "label": label, "client": {"wireguard_peer": peer, "source": source, "port": port}, "seed": seed, "document": document, "ttl_secs": ttl, "capture_bodies": capture_bodies, "no_cache": no_cache});
-                    let created = c.ok("POST", "/v1/sessions", Some(&body.to_string())).await?;
-                    anyhow::ensure!(!save_run || created["run_id"].as_str().is_some_and(fault_proxy::runs::valid_id), "missing run id, session may have started");
-                    print(&created);
+                    print(&c.ok("POST", "/v1/sessions", Some(&body.to_string())).await?);
                 }
                 SessionAction::List => print(&c.ok("GET", "/v1/sessions", None).await?),
                 SessionAction::End { name, har, share, run_id } => {
-                    if let Some(id) = &run_id {
-                        anyhow::ensure!(fault_proxy::runs::valid_id(id), "invalid run id");
-                        anyhow::ensure!(client::supports(&c, "saved_runs_v1").await?, "daemon does not support saved runs");
-                    }
                     // The HAR comes back with the end itself, from the same flow log as the summary. It is staged first
                     // (a bad path fails while the session still exists) and only a complete file replaces one at the path.
                     let staged = har.as_ref().map(|p| client::Staged::stage(p, true).with_context(|| format!("{} (the session was not ended)", p.display()))).transpose()?;
                     if share && !client::supports(&c, "har_share").await? {
                         anyhow::bail!("this daemon can't make a share-safe HAR (it is older than this CLI); the session was not ended");
                     }
-                    let query = match (staged.is_some(), share) {
-                        (false, _) => "",
-                        (true, false) => "?har=1",
-                        (true, true) => "?har=1&share=1",
-                    };
-                    let mut query = query.to_string();
-                    if let Some(id) = &run_id {
-                        query.push(if query.is_empty() { '?' } else { '&' });
-                        query.push_str(&format!("run_id={id}"));
-                    }
-                    let mut v = c.ok("DELETE", &format!("/v1/sessions/{name}{query}"), None).await?;
+                    let query = client::query(&[
+                        ("har", staged.is_some().then(|| "1".into())),
+                        ("share", share.then(|| "1".into())),
+                        ("run_id", run_id.clone()),
+                    ]);
+                    let mut v = c.ok("DELETE", &format!("/v1/sessions/{name}?{query}"), None).await?;
                     let doc = v.as_object_mut().and_then(|o| o.remove("har"));
                     if !client::is_end_summary(&v, &name) {
                         // Not echoed: a malformed reply can hold evidence (a partial HAR).
@@ -559,17 +556,9 @@ async fn main() -> Result<()> {
                     }
                     let mut summary = client::summary_fields(&v);
                     let mut failed = v["expectations"].as_array().is_some_and(|e| e.iter().any(|x| x["passed"] == false));
-                    if let Some(id) = run_id {
-                        match serde_json::from_value::<fault_proxy::runs::RunReceipt>(v["run"].take()) {
-                            Ok(receipt) if receipt.id == id => {
-                                failed |= receipt.state != fault_proxy::runs::SaveState::Saved;
-                                summary["run"] = json!(receipt);
-                            }
-                            _ => {
-                                failed = true;
-                                eprintln!("session ended, save outcome unknown");
-                            }
-                        }
+                    if run_id.is_some() {
+                        summary["run"] = v["run"].take();
+                        failed |= summary["run"]["state"] != "saved";
                     }
                     print(&summary);
                     if let (Some(path), Some(staged)) = (har, staged) {

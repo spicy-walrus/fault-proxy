@@ -59,6 +59,8 @@ pub struct ProxyConfig {
     pub upstream_proxy: Option<String>,
     /// An extra CA (DER) to trust for upstream TLS: the upstream proxy's own CA when it decrypts too.
     pub upstream_ca: Option<Vec<u8>>,
+    /// The user's home, where saved runs are kept (see `runs`).
+    pub home: PathBuf,
     /// Who started the daemon (`--started-by`), as `/v1/health` reports it.
     pub started_by: String,
 }
@@ -72,6 +74,7 @@ impl Default for ProxyConfig {
             bind: std::net::Ipv4Addr::LOCALHOST.into(),
             upstream_proxy: None,
             upstream_ca: None,
+            home: std::env::var_os("HOME").unwrap_or_default().into(),
             started_by: "cli".into(),
         }
     }

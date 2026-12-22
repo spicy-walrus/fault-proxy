@@ -66,9 +66,10 @@ The daemon stores one private JSON file per run under `~/Library/Application Sup
 on macOS or `~/.local/share/zesty/runs` on Linux, independent of the configuration directory.
 All daemons of the same OS user share this history. A control bearer grants read and delete
 access. Keep it private. Directories for zesty and runs are 0700, files 0600. Linked paths are
-refused. If you version your home directory, exclude this folder. Publication is atomic. A busy
-store times out after two seconds of lock contention. Requests to create a recording session or access history then
-return 503. Ending a recording session returns `failed` alongside its summary.
+refused. If you version your home directory, exclude this folder. Publication is atomic. One request
+uses the store at a time. While it is busy, creating a recording session or reading history waits two
+seconds, then returns 503. Ending a recording session waits up to 30 seconds, since the session is
+already gone, then returns `failed` alongside its summary.
 
 **Whatever you put in rule IDs, check names, match patterns or the optional label is stored as written.**
 Keep secrets out of them. Set `label` at creation only with `save_run: true` (1–80 characters,
@@ -79,15 +80,18 @@ The header includes daemon version, session start and save times in Unix millise
 order, verdict and flow total. Active rules appear in final priority order, followed by disarmed
 rules. Each flow's `rule` is a one-based position in that list, so reused IDs remain distinct.
 Checks record expected and observed counts, the time limit if given, and the result.
-The newest 10,000 flows include unfinished streams and connections. `at_ms` is relative to session
-start. `evicted_flows` counts earlier rows. Traffic hosts and paths use aliases within this run.
+The newest 10,000 flows include unfinished streams and connections. The header's `total` counts earlier
+ones too. `at_ms` is relative to session start. Traffic hosts and paths use aliases within this run.
 No headers, queries, bodies, screenshots, marks or HAR copy are saved. Explicit HAR export is separate.
 
-Listing creates no folders. `skipped` counts run files that failed the scan. For files over 4 KiB
-the scan reads the header and checks the ending. Show and delete validate the whole record.
+Listing creates no folders. It reads each file's header and checks its ending. `skipped` counts the files
+that failed. Show reads the whole record, so a listed run damaged in the middle returns 503. Delete goes
+by name alone and also removes a damaged run, or one from a newer version, if you know its ID. The
+file names are the IDs.
 After publication the daemon prunes readable runs oldest first at 30 days, over 2,000,000,000
 bytes or over 1,000 runs. A future timestamp defers aging only that run. Cleanup is best effort
-and recurs on the next save. Skipped files stay on disk outside these limits. Nothing can be pinned yet.
+and recurs on the next save. A write cut short by a crash is removed the next time the history is read or
+saved to. Skipped files stay on disk outside these limits. Nothing can be pinned yet.
 
 ## Rules and scenarios
 

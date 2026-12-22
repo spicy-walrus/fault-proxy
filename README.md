@@ -42,7 +42,7 @@ do
 done
 ```
 
-Expect `503` followed by `200`. Only these curl calls use the exported test certificate. Inspect the failed request, then close the session and save the run.
+Expect `503` followed by `200`. Only these curl calls use the exported test certificate. Inspect the failed request, then close the session and export a shared HAR.
 
 ```sh
 fault-proxy --session demo wait-flow --rule retry --status 200   # the retry was answered too
@@ -89,6 +89,21 @@ expectations make `session end` exit 1. Maestro: [example flow](adapters/maestro
 
 Not built, on purpose: a traffic-inspection UI, persistent raw recording, and packet loss (a proxy sees requests,
 not packets: use `limits.probability` for a share of failed requests).
+
+## Saved runs
+
+For a private record, use `fault-proxy session new demo --port 0 --rules retry.yaml --save-run --label "Retry build 42"`.
+Keep the returned `run_id` and use `fault-proxy session end demo --run-id ID` after the test.
+Check `run.state` in the end summary. A verdict covers final proxy expectations only. With no
+expectations the verdict is null, even when the command succeeds.
+
+Use `fault-proxy runs list`, `fault-proxy runs show ID` and `fault-proxy runs delete ID`.
+The daemon stores rule IDs, check names, host and path patterns and labels as written. Keep
+secrets out of them, and replace ids in a rule made with `fixture from-flow`: it holds the real path.
+Traffic uses host and path aliases. Bodies and screenshots stay out of the file.
+Only explicitly ended sessions are saved. Idle expiry, shutdown and crashes before publication
+leave no saved run. On each save the daemon prunes runs at 30 days, 2 GB or 1,000 runs, oldest first.
+Nothing can be pinned yet. See [storage, privacy and failure states](docs/spec/02-control-api.md#saved-runs).
 
 ## Before using real traffic
 

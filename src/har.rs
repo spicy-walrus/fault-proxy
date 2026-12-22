@@ -120,6 +120,7 @@ mod tests {
             outcome: "served".into(),
             rule: Some("bills-down".into()),
             duration_ms: 42,
+            arm: None,
             started: None,
             receive_ms: None,
             change: 0,

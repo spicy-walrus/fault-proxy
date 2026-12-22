@@ -32,7 +32,7 @@ pub struct Request<'a> {
 #[allow(clippy::large_enum_variant)] // one per request, never stored in bulk
 pub enum Decision {
     /// A rule handles it. For `respond`, `answer` is the one to send (sequences already advanced).
-    Rule { rule_id: String, action: Action, answer: Option<Answer> },
+    Rule { arm: u64, rule_id: String, action: Action, answer: Option<Answer> },
     /// No rule: forward unchanged.
     Forward,
     /// A write (POST, PUT, PATCH, DELETE) to a target host that no rule answers and nothing allows.
@@ -116,14 +116,14 @@ struct Seen {
     size: usize,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq, schemars::JsonSchema)]
 pub struct ExpectationResult {
     pub name: String,
     pub count: u64,
     pub passed: bool,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq, schemars::JsonSchema)]
 pub struct RuleStatus {
     pub id: String,
     pub arm: u64,
@@ -144,6 +144,7 @@ fn next_arm() -> u64 {
 }
 
 pub struct Engine {
+    pub(crate) recording: Option<crate::runs::Recording>,
     rules: Vec<Armed>,
     targets: Vec<String>,
     allow_writes: Vec<(WriteAllowance, PathPattern)>,
@@ -213,6 +214,7 @@ impl Engine {
     /// A session engine from a document. Rules keep file order; ids are generated where missing.
     pub fn new(doc: &Document, seed: u64, now: Instant) -> Result<Self, String> {
         let mut engine = Engine {
+            recording: None,
             rules: Vec::new(),
             targets: doc.targets.clone(),
             allow_writes: Vec::new(),
@@ -272,7 +274,16 @@ impl Engine {
         Ok(new_ids)
     }
 
+    pub(crate) fn snapshot_rules(&mut self, removing: bool, id: Option<&str>) {
+        if let Some(recording) = &mut self.recording {
+            for r in self.rules.iter().filter(|r| id.is_none_or(|id| r.id == id)) {
+                recording.rule(r.arm, &r.id, &r.rule, r.matches, r.hits, removing);
+            }
+        }
+    }
+
     pub fn disarm(&mut self, id: &str) -> bool {
+        self.snapshot_rules(true, Some(id));
         let before = self.rules.len();
         self.rules.retain(|r| r.id != id);
         self.rules.len() != before
@@ -280,9 +291,7 @@ impl Engine {
 
     /// Disarm rule `id` only if it is still the arming `arm` (see `arm_of`): a rule re-armed since is left alone.
     pub fn disarm_arm(&mut self, id: &str, arm: u64) -> bool {
-        let before = self.rules.len();
-        self.rules.retain(|r| !(r.id == id && r.arm == arm));
-        self.rules.len() != before
+        self.arm_of(id) == Some(arm) && self.disarm(id)
     }
 
     /// The arming token of armed rule `id`.
@@ -291,6 +300,7 @@ impl Engine {
     }
 
     pub fn disarm_all(&mut self) {
+        self.snapshot_rules(true, None);
         self.rules.clear();
     }
 
@@ -436,7 +446,7 @@ impl Engine {
                 Action::Respond(resp) => Some(resp.answer.clone()),
                 _ => None,
             };
-            return Decision::Rule { rule_id: r.id.clone(), action: r.rule.action.clone(), answer };
+            return Decision::Rule { arm: r.arm, rule_id: r.id.clone(), action: r.rule.action.clone(), answer };
         }
         if write_blocked {
             return Decision::Blocked;
@@ -489,9 +499,14 @@ impl Engine {
         json!({"decrypted": decrypted, "write_blocked": write_blocked, "rules": rules, "result": result})
     }
 
-    /// Every expectation's count since it was armed (or the last reset), and whether it passes.
+    /// Every expectation, with its count since it was armed (or the last reset).
+    pub(crate) fn checks(&self) -> impl Iterator<Item = (&Expectation, u64)> {
+        self.expectations.iter().map(|x| (&x.e, x.count))
+    }
+
+    /// Every expectation's count, and whether it passes.
     pub fn verify(&self) -> Vec<ExpectationResult> {
-        self.expectations.iter().map(|x| ExpectationResult { name: x.e.name.clone(), count: x.count, passed: x.e.count.accepts(x.count) }).collect()
+        self.checks().map(|(e, count)| ExpectationResult { name: e.name.clone(), count, passed: e.count.accepts(count) }).collect()
     }
 
     /// How many recorded requests match `m` (for the control API's `wait`).

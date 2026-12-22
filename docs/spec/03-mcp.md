@@ -52,7 +52,7 @@ Client config example (Claude Code / Codex):
 | `session_list` | read-only | Sessions with rule and flow counts, and which one this connection uses |
 | `session_summary` | read-only | Counts per rule and outcome, expectation results, blocked writes |
 | `session_reset` | idempotent | Clear counters and flows, keep rules |
-| `session_end` | destructive | Disarm everything in it and return the final summary; `har_path` (+ `har_share`) also writes its HAR to a new file, and a failed write keeps the summary with `har_error` |
+| `session_end` | destructive | Disarm everything in it and return the final summary; `har_path` (+ `har_share`) also writes its HAR to a new file, and a failed write keeps the summary with `har_error`. It can't end a session that records a [saved run](02-control-api.md#saved-runs): use the CLI |
 
 ### Rules and scenarios
 
@@ -102,7 +102,7 @@ segment, a trailing `**`), and optionally `method`, `host` and `times`; probabil
 
 | Tool | Hints | Purpose |
 |---|---|---|
-| `fixture_from_flow` | read-only | A captured flow's response as a ready `respond` rule with the (redacted) body inline, to arm with `rule_arm` |
+| `fixture_from_flow` | read-only | A captured flow's response as a ready `respond` rule with the (redacted) body inline, to arm with `rule_arm`. Its match holds the real host and path, which a saved run stores as written |
 
 ### Devices and certificates
 

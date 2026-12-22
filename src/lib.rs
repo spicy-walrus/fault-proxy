@@ -15,6 +15,7 @@ pub mod mcp;
 pub mod nocache;
 pub mod proxy;
 pub mod rules;
+pub mod runs;
 pub mod sessions;
 pub mod sniff;
 pub mod upstream;

@@ -106,7 +106,7 @@ fn deadline_for(method: &str, path: &str, body: Option<&str>) -> std::time::Dura
 
 /// Status and JSON body (or the raw text as a JSON string) of a raw HTTP/1.1 response.
 fn parse_response(raw: &[u8]) -> Result<(u16, Value)> {
-    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| anyhow!("malformed response"))?;
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| anyhow!("the daemon stopped before it answered, so the outcome is unknown (a run being saved then may be in `runs list`)"))?;
     let head = std::str::from_utf8(&raw[..split])?;
     let status: u16 = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).ok_or_else(|| anyhow!("no status"))?;
     let mut payload = raw[split + 4..].to_vec();

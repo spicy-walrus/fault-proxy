@@ -1,4 +1,17 @@
 {
+  "DeletedRun": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "deleted": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "deleted"
+    ],
+    "title": "DeletedRun",
+    "type": "object"
+  },
   "FlowEvent": {
     "$defs": {
       "Flow": {
@@ -361,6 +374,681 @@
       "detail"
     ],
     "title": "Problem",
+    "type": "object"
+  },
+  "RunsReply": {
+    "$defs": {
+      "RunHeader": {
+        "properties": {
+          "daemon_version": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ordinal": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "saved_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "started_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "verdict": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Verdict"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "version": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "version",
+          "label",
+          "started_ms",
+          "daemon_version",
+          "saved_ms",
+          "ordinal",
+          "verdict",
+          "total"
+        ],
+        "type": "object"
+      },
+      "Verdict": {
+        "enum": [
+          "pass",
+          "fail"
+        ],
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "runs": {
+        "items": {
+          "$ref": "#/$defs/RunHeader"
+        },
+        "type": "array"
+      },
+      "skipped": {
+        "format": "uint",
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "runs",
+      "skipped"
+    ],
+    "title": "RunsReply",
+    "type": "object"
+  },
+  "SavedRun": {
+    "$defs": {
+      "Count": {
+        "anyOf": [
+          {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          {
+            "properties": {
+              "max": {
+                "default": null,
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "min": {
+                "default": null,
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "min",
+              "max"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "RunHeader": {
+        "properties": {
+          "daemon_version": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ordinal": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "saved_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "started_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "verdict": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Verdict"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "version": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "version",
+          "label",
+          "started_ms",
+          "daemon_version",
+          "saved_ms",
+          "ordinal",
+          "verdict",
+          "total"
+        ],
+        "type": "object"
+      },
+      "SavedCheck": {
+        "properties": {
+          "count": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expected": {
+            "$ref": "#/$defs/Count"
+          },
+          "match": {
+            "$ref": "#/$defs/SavedMatch"
+          },
+          "name": {
+            "type": "string"
+          },
+          "passed": {
+            "type": "boolean"
+          },
+          "within_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "match",
+          "expected",
+          "within_ms",
+          "count",
+          "passed"
+        ],
+        "type": "object"
+      },
+      "SavedFlow": {
+        "properties": {
+          "at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "duration_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "host": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "method": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "type": "string"
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "port": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "rule": {
+            "description": "One-based position in rules, distinguishing re-armed IDs.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "at_ms",
+          "host",
+          "port",
+          "method",
+          "path",
+          "status",
+          "outcome",
+          "rule",
+          "duration_ms"
+        ],
+        "type": "object"
+      },
+      "SavedMatch": {
+        "properties": {
+          "body": {
+            "type": "boolean"
+          },
+          "headers": {
+            "type": "boolean"
+          },
+          "host": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "methods": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path_regex": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "query": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "host",
+          "path",
+          "path_regex",
+          "methods",
+          "headers",
+          "query",
+          "body"
+        ],
+        "type": "object"
+      },
+      "SavedRule": {
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "after": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "disarmed": {
+            "type": "boolean"
+          },
+          "hits": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "match": {
+            "$ref": "#/$defs/SavedMatch"
+          },
+          "matches": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "probability": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "status": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "times": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "window_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "match",
+          "action",
+          "status",
+          "times",
+          "after",
+          "probability",
+          "window_ms",
+          "matches",
+          "hits",
+          "disarmed"
+        ],
+        "type": "object"
+      },
+      "Verdict": {
+        "enum": [
+          "pass",
+          "fail"
+        ],
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "checks": {
+        "items": {
+          "$ref": "#/$defs/SavedCheck"
+        },
+        "type": "array"
+      },
+      "flows": {
+        "description": "The newest 10,000; `header.total` counts them all. Last, so a file cut short doesn't end like a whole one.",
+        "items": {
+          "$ref": "#/$defs/SavedFlow"
+        },
+        "type": "array"
+      },
+      "header": {
+        "$ref": "#/$defs/RunHeader"
+      },
+      "rules": {
+        "items": {
+          "$ref": "#/$defs/SavedRule"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "header",
+      "rules",
+      "checks",
+      "flows"
+    ],
+    "title": "SavedRun",
+    "type": "object"
+  },
+  "SessionCreated": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "name": {
+        "type": "string"
+      },
+      "port": {
+        "format": "uint16",
+        "maximum": 65535,
+        "minimum": 0,
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "run_id": {
+        "type": [
+          "string"
+        ]
+      }
+    },
+    "required": [
+      "name",
+      "port"
+    ],
+    "title": "SessionCreated",
+    "type": "object"
+  },
+  "SessionEnded": {
+    "$defs": {
+      "ExpectationResult": {
+        "properties": {
+          "count": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "passed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "count",
+          "passed"
+        ],
+        "type": "object"
+      },
+      "RuleStatus": {
+        "properties": {
+          "arm": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "hits": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "matches": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "remaining": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "arm",
+          "matches",
+          "hits",
+          "remaining"
+        ],
+        "type": "object"
+      },
+      "RunReceipt": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/$defs/SaveState"
+          },
+          "verdict": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Verdict"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "state",
+          "verdict"
+        ],
+        "type": "object"
+      },
+      "SaveState": {
+        "enum": [
+          "saved",
+          "failed",
+          "uncertain"
+        ],
+        "type": "string"
+      },
+      "Summary": {
+        "properties": {
+          "by_outcome": {
+            "additionalProperties": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "object"
+          },
+          "by_rule": {
+            "additionalProperties": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "object"
+          },
+          "total": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "by_outcome",
+          "by_rule"
+        ],
+        "type": "object"
+      },
+      "Verdict": {
+        "enum": [
+          "pass",
+          "fail"
+        ],
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "ended": {
+        "type": "string"
+      },
+      "expectations": {
+        "items": {
+          "$ref": "#/$defs/ExpectationResult"
+        },
+        "type": "array"
+      },
+      "flows": {
+        "$ref": "#/$defs/Summary"
+      },
+      "har": true,
+      "rules": {
+        "items": {
+          "$ref": "#/$defs/RuleStatus"
+        },
+        "type": "array"
+      },
+      "run": {
+        "$ref": "#/$defs/RunReceipt"
+      }
+    },
+    "required": [
+      "ended",
+      "flows",
+      "rules",
+      "expectations"
+    ],
+    "title": "SessionEnded",
     "type": "object"
   }
 }

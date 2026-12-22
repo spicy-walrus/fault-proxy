@@ -25,6 +25,7 @@ x509-parser = "0.18.1"
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 regex = "1.13.2"
 rmcp = { version = "3.16.0", features = ["server", "macros", "transport-io"] }
+rustix = { version = "1.1.6", features = ["fs", "process"] }
 schemars = "1.2.3"
 serde = { version = "1.0.230", features = ["derive"] }
 serde-saphyr = "3.1.0"
@@ -38,6 +39,7 @@ tokio = { version = "1.54.2", features = ["full"] }
 unwrap_used = "warn"
 
 [dev-dependencies]
+tempfile = "3.27.0"
 # Paused time for the pacing tests.
 tokio = { version = "1.54.2", features = ["test-util"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }

@@ -188,30 +188,77 @@ fn lint_finds_fixtures_next_to_a_rules_file_named_without_a_folder() {
     }
 }
 
-/// Starts the real daemon with `args`, returns the health `status` prints, and stops it.
-fn health_of(home: &std::path::Path, args: &[&str]) -> serde_json::Value {
+/// Runs `f` against the real daemon started with `args`, handing it a way to run the CLI, then stops the daemon.
+fn with_daemon<T>(home: &std::path::Path, args: &[&str], f: impl FnOnce(&dyn Fn(&[&str]) -> std::process::Output) -> T) -> T {
     use std::io::BufRead as _;
-    let mut daemon = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
-        .args(["serve", "--port", "0", "--control-port", "0"])
-        .args(args)
-        .env("FAULT_PROXY_HOME", home)
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .expect("start the daemon");
+    let command = || {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"));
+        c.env("FAULT_PROXY_HOME", home).env("HOME", home).env_remove("FAULT_PROXY_SECRET").env_remove("FAULT_PROXY_SESSION");
+        c
+    };
+    let mut daemon = command().args(["serve", "--port", "0", "--control-port", "0"]).args(args).stdout(std::process::Stdio::piped()).spawn().expect("start the daemon");
     let mut lines = std::io::BufReader::new(daemon.stdout.take().expect("stdout")).lines().map_while(Result::ok);
-    let addr = lines.find_map(|l| l.trim().strip_prefix("control ").and_then(|r| r.split_whitespace().next().map(str::to_string)));
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
-        .arg("status")
-        .env("FAULT_PROXY_HOME", home)
-        .env("FAULT_PROXY_CONTROL", addr.unwrap_or_default())
-        .env_remove("FAULT_PROXY_SECRET")
-        .env_remove("FAULT_PROXY_SESSION")
-        .output();
+    let addr = lines.find_map(|l| l.trim().strip_prefix("control ").and_then(|r| r.split_whitespace().next().map(str::to_string))).unwrap_or_default();
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&|args| command().args(args).env("FAULT_PROXY_CONTROL", &addr).output().expect("run fault-proxy"))));
     let _ = daemon.kill();
     let _ = daemon.wait();
-    let out = out.expect("run status");
+    out.unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
+/// What a command that succeeded printed.
+fn printed(out: &std::process::Output) -> serde_json::Value {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    serde_json::from_slice::<serde_json::Value>(&out.stdout).expect("status prints JSON")["health"].clone()
+    serde_json::from_slice(&out.stdout).expect("prints JSON")
+}
+
+fn health_of(home: &std::path::Path, args: &[&str]) -> serde_json::Value {
+    with_daemon(home, args, |run| printed(&run(&["status"]))["health"].clone())
+}
+
+#[test]
+fn a_saved_run_from_the_command_line() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = tempfile::tempdir().expect("home");
+    let home = tmp.path().canonicalize().expect("path");
+    let har = home.join("run.har");
+    with_daemon(&home, &[], |run| {
+        assert!(printed(&run(&["session", "new", "plain"])).get("run_id").is_none());
+        assert!(printed(&run(&["session", "end", "plain"])).get("run").is_none());
+        assert!(!run(&["session", "new", "s", "--label", "x"]).status.success(), "a label needs --save-run");
+        let new = || printed(&run(&["session", "new", "s", "--save-run", "--label", "Build 42"]))["run_id"].as_str().expect("an id").to_string();
+        let id = new();
+        assert!(!run(&["session", "end", "s"]).status.success(), "it needs the id");
+        for args in [["session", "end", "s", "--run-id", "../x"].as_slice(), &["runs", "show", "../x"], &["runs", "delete", "../x"]] {
+            assert!(String::from_utf8_lossy(&run(args).stderr).contains("32 hex digits"), "{args:?}");
+        }
+        let ended = printed(&run(&["session", "end", "s", "--run-id", &id, "--har", har.to_str().expect("utf-8"), "--share"]));
+        assert_eq!(ended["run"], serde_json::json!({"id": id, "state": "saved", "verdict": null}));
+        assert!(har.is_file());
+        assert_eq!(printed(&run(&["runs", "list"]))["runs"][0]["id"], id.as_str());
+        assert_eq!(printed(&run(&["runs", "show", &id]))["header"]["label"], "Build 42");
+        assert_eq!(printed(&run(&["runs", "delete", &id])), serde_json::json!({"deleted": id}));
+        assert!(!run(&["runs", "show", &id]).status.success());
+
+        let id = new();
+        let data = home.join(if cfg!(target_os = "macos") { "Library/Application Support/zesty" } else { ".local/share/zesty" });
+        std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let out = run(&["session", "end", "s", "--run-id", &id]);
+        assert_eq!(out.status.code(), Some(1), "the run was asked for and is not there");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("\"state\": \"failed\""), "after the summary");
+    });
+}
+
+#[test]
+fn an_older_daemon_is_not_asked_to_save_a_run_it_would_silently_drop() {
+    let (addr, seen) = stub_daemon(|_, _| r#"{"version":"0.3.0","features":["har_share"]}"#.into());
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
+        .args(["session", "new", "s", "--save-run"])
+        .env("FAULT_PROXY_CONTROL", &addr)
+        .env("FAULT_PROXY_SECRET", "x")
+        .output()
+        .expect("run fault-proxy");
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("does not support"));
+    assert_eq!(*seen.lock().expect("log"), ["GET /v1/health"]);
 }
 
 #[test]
@@ -236,4 +283,40 @@ fn serve_reports_who_started_it_and_refuses_a_bad_label() {
         assert!(!out.status.success() && err.contains("1 to 32 letters"), "{bad:?}: {err}");
     }
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_rule_made_from_a_flow_warns_that_it_holds_the_real_path() {
+    let (addr, _) = stub_daemon(|_, _| r#"{"host":"api.example.com","method":"GET","path":"/accounts/123456","status":200,"body":{},"redacted":[]}"#.into());
+    let dir = tempfile::tempdir().expect("dir");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
+        .args(["fixture", "from-flow", "1", "--out"])
+        .arg(dir.path().join("f.json"))
+        .env("FAULT_PROXY_CONTROL", &addr)
+        .env("FAULT_PROXY_SECRET", "x")
+        .output()
+        .expect("run fault-proxy");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let warning = text.lines().find(|l| l.contains("real host and path")).expect(&text);
+    assert!(warning.starts_with("# ") && warning.contains("{id}"), "still YAML: {text}");
+}
+
+#[test]
+fn a_daemon_stopped_before_it_answers_is_named_as_the_reason() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr").to_string();
+    std::thread::spawn(move || {
+        use std::io::Read as _;
+        for mut conn in listener.incoming().flatten() {
+            let _ = conn.read(&mut [0; 4096]);
+        }
+    });
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
+        .args(["session", "end", "s", "--run-id", &"a".repeat(32)])
+        .env("FAULT_PROXY_CONTROL", &addr)
+        .env("FAULT_PROXY_SECRET", "x")
+        .output()
+        .expect("run fault-proxy");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("the daemon stopped") && err.contains("runs list"), "{err}");
 }

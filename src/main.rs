@@ -62,6 +62,11 @@ enum Command {
         #[command(subcommand)]
         action: SessionAction,
     },
+    /// Private saved runs on this machine.
+    Runs {
+        #[command(subcommand)]
+        action: RunAction,
+    },
     /// Android devices over adb: point one at a session's port, and undo it. Every change is journaled.
     Device {
         #[command(subcommand)]
@@ -195,6 +200,19 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+enum RunAction {
+    List,
+    Show {
+        #[arg(value_parser = run_id)]
+        id: String,
+    },
+    Delete {
+        #[arg(value_parser = run_id)]
+        id: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum SessionAction {
     /// Start a session. It claims traffic from a WireGuard peer or a source IP; with neither, only requests carrying
     /// `X-Fault-Session: NAME` reach it.
@@ -214,6 +232,12 @@ enum SessionAction {
         /// Seed for this session's probability limits, at most 2^53 - 1. Default: the daemon's.
         #[arg(long)]
         seed: Option<u64>,
+        /// Save a private run when explicitly ended. Keep the returned run_id.
+        #[arg(long)]
+        save_run: bool,
+        /// Label stored as written in the run (up to 80 characters).
+        #[arg(long, requires = "save_run")]
+        label: Option<String>,
         /// End it after this many idle seconds (no traffic, no API calls). Default 1800; 0 = never.
         #[arg(long)]
         ttl: Option<u64>,
@@ -228,6 +252,9 @@ enum SessionAction {
     /// End a session and print its final summary. Exits 1 if any expectation failed.
     End {
         name: String,
+        /// Required for a recording session. Use the run_id returned by session new.
+        #[arg(long, value_parser = run_id)]
+        run_id: Option<String>,
         /// Save the session's flows as a HAR file, from the same step that ends it.
         #[arg(long)]
         har: Option<PathBuf>,
@@ -289,6 +316,10 @@ fn label(s: &str) -> Result<String, String> {
         return Err("use 1 to 32 letters, digits, - or _".into());
     }
     Ok(s.into())
+}
+
+fn run_id(s: &str) -> Result<String, String> {
+    if fault_proxy::runs::valid_id(s) { Ok(s.into()) } else { Err("use the 32 hex digits session new printed".into()) }
 }
 
 fn endpoint(s: &str) -> Result<SocketAddr> {
@@ -459,7 +490,7 @@ async fn main() -> Result<()> {
             std::fs::write(&out, serde_json::to_string_pretty(&cap["body"])? + "\n").with_context(|| format!("write {}", out.display()))?;
             let redacted: Vec<&str> = cap["redacted"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect();
             println!(
-                "# {} written{}\n- id: fixture-{id}\n  match: {{ host: {}, method: {}, path: {} }}\n  respond: {{ status: {}, body_file: {} }}",
+                "# {} written{}\n# The match holds the real host and path: put {{id}} in place of an id before arming this in a session you save.\n- id: fixture-{id}\n  match: {{ host: {}, method: {}, path: {} }}\n  respond: {{ status: {}, body_file: {} }}",
                 out.display(),
                 if redacted.is_empty() { String::new() } else { format!("; redacted: {}", redacted.join(", ")) },
                 // JSON strings are valid YAML, quoted and escaped whatever the path holds.
@@ -485,35 +516,51 @@ async fn main() -> Result<()> {
             if failed { std::process::exit(1); }
             Ok(())
         }
+        Command::Runs { action } => {
+            let c = Client::from_env(&dir)?;
+            let (method, path) = match action {
+                RunAction::List => ("GET", "/v1/runs".to_string()),
+                RunAction::Show { id } => ("GET", format!("/v1/runs/{id}")),
+                RunAction::Delete { id } => ("DELETE", format!("/v1/runs/{id}")),
+            };
+            print(&c.ok(method, &path, None).await?);
+            Ok(())
+        }
         Command::Session { action } => {
             let c = Client::from_env(&dir)?;
             match action {
-                SessionAction::New { name, peer, source, port, rules: file, seed, ttl, capture_bodies, no_cache } => {
+                SessionAction::New { name, peer, source, port, rules: file, seed, ttl, capture_bodies, no_cache, save_run, label } => {
+                    anyhow::ensure!(!save_run || client::supports(&c, "saved_runs_v1").await?, "daemon does not support saved runs");
                     let document = file.map(|f| client::read_document(&f)).transpose()?;
-                    let body = json!({"name": name, "client": {"wireguard_peer": peer, "source": source, "port": port}, "seed": seed, "document": document, "ttl_secs": ttl, "capture_bodies": capture_bodies, "no_cache": no_cache});
+                    let body = json!({"name": name, "save_run": save_run, "label": label, "client": {"wireguard_peer": peer, "source": source, "port": port}, "seed": seed, "document": document, "ttl_secs": ttl, "capture_bodies": capture_bodies, "no_cache": no_cache});
                     print(&c.ok("POST", "/v1/sessions", Some(&body.to_string())).await?);
                 }
                 SessionAction::List => print(&c.ok("GET", "/v1/sessions", None).await?),
-                SessionAction::End { name, har, share } => {
+                SessionAction::End { name, har, share, run_id } => {
                     // The HAR comes back with the end itself, from the same flow log as the summary. It is staged first
                     // (a bad path fails while the session still exists) and only a complete file replaces one at the path.
                     let staged = har.as_ref().map(|p| client::Staged::stage(p, true).with_context(|| format!("{} (the session was not ended)", p.display()))).transpose()?;
                     if share && !client::supports(&c, "har_share").await? {
                         anyhow::bail!("this daemon can't make a share-safe HAR (it is older than this CLI); the session was not ended");
                     }
-                    let query = match (staged.is_some(), share) {
-                        (false, _) => "",
-                        (true, false) => "?har=1",
-                        (true, true) => "?har=1&share=1",
-                    };
-                    let mut v = c.ok("DELETE", &format!("/v1/sessions/{name}{query}"), None).await?;
+                    let query = client::query(&[
+                        ("har", staged.is_some().then(|| "1".into())),
+                        ("share", share.then(|| "1".into())),
+                        ("run_id", run_id.clone()),
+                    ]);
+                    let mut v = c.ok("DELETE", &format!("/v1/sessions/{name}?{query}"), None).await?;
                     let doc = v.as_object_mut().and_then(|o| o.remove("har"));
                     if !client::is_end_summary(&v, &name) {
                         // Not echoed: a malformed reply can hold evidence (a partial HAR).
                         anyhow::bail!("the daemon's reply is not the summary of session {name}, so the outcome is unknown (the session may have ended)");
                     }
-                    print(&client::summary_fields(&v));
+                    let mut summary = client::summary_fields(&v);
                     let mut failed = v["expectations"].as_array().is_some_and(|e| e.iter().any(|x| x["passed"] == false));
+                    if run_id.is_some() {
+                        summary["run"] = v["run"].take();
+                        failed |= summary["run"]["state"] != "saved";
+                    }
+                    print(&summary);
                     if let (Some(path), Some(staged)) = (har, staged) {
                         match doc.ok_or("the daemon returned no HAR (is it older than this CLI?)").and_then(|d| client::har_problem(&d, share).map_or(Ok(d), Err)) {
                             Ok(doc) => match staged.publish(&(serde_json::to_string_pretty(&doc)? + "\n")) {

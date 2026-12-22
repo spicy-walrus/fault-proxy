@@ -59,6 +59,8 @@ pub struct ProxyConfig {
     pub upstream_proxy: Option<String>,
     /// An extra CA (DER) to trust for upstream TLS: the upstream proxy's own CA when it decrypts too.
     pub upstream_ca: Option<Vec<u8>>,
+    /// The user's home, where saved runs are kept (see `runs`).
+    pub home: PathBuf,
     /// Who started the daemon (`--started-by`), as `/v1/health` reports it.
     pub started_by: String,
 }
@@ -72,6 +74,7 @@ impl Default for ProxyConfig {
             bind: std::net::Ipv4Addr::LOCALHOST.into(),
             upstream_proxy: None,
             upstream_ca: None,
+            home: std::env::var_os("HOME").unwrap_or_default().into(),
             started_by: "cli".into(),
         }
     }
@@ -320,7 +323,12 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     if no_cache {
         crate::nocache::request(&method, &mut parts.headers);
     }
+    let arm = match &decision {
+        Decision::Rule { arm, .. } => Some(*arm),
+        _ => None,
+    };
     let flow = |status: Option<u16>, outcome: &str, rule: Option<&str>| NewFlow {
+        arm,
         host: host.clone(),
         port: (port != 443).then_some(port),
         method: Some(method.clone()),
@@ -396,7 +404,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 Err(e) => upstream_error(e, rule.as_deref()),
             }
         }
-        Decision::Rule { rule_id, action, answer } => match action {
+        Decision::Rule { rule_id, action, answer, .. } => match action {
             Action::Respond(_) => {
                 let answer = answer.unwrap_or_default();
                 if let Some(ms) = answer.delay_ms {

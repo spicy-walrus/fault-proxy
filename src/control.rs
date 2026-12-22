@@ -903,8 +903,12 @@ async fn route(req: Request, c: &Control) -> Response {
                 let s = session!(g, name);
                 (s.instance, s.engine.resets, back.unwrap_or(s.engine.last_armed))
             };
+            let mut counter = match crate::engine::Counter::new(&w.matcher, since) {
+                Ok(c) => c,
+                Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e),
+            };
             loop {
-                let seen = {
+                {
                     let mut g = sessions!();
                     let Some(s) = g.by_instance_mut(instance) else {
                         return problem(StatusCode::CONFLICT, format!("session {name} ended (or was replaced) while waiting"));
@@ -912,11 +916,9 @@ async fn route(req: Request, c: &Control) -> Response {
                     if s.engine.resets != resets {
                         return problem(StatusCode::CONFLICT, format!("session {name} was reset while waiting"));
                     }
-                    match s.engine.count_matching(&w.matcher, since) {
-                        Ok(n) => n,
-                        Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e),
-                    }
-                };
+                    counter.look(&s.engine);
+                }
+                let seen = counter.matched();
                 if seen >= w.count {
                     return reply(StatusCode::OK, json!({"matched": seen}));
                 }

@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
@@ -10,7 +11,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::rules::{
-    Action, Answer, Count, Destination, Document, Expectation, HeaderMatch, Match, PathPattern, QueryMatch, Rule, WriteAllowance, climbs, host_matches,
+    Action, Answer, BodyCheck, Count, Destination, Document, Expectation, HeaderMatch, Match, PathPattern, QueryMatch, Rule, WriteAllowance, climbs, host_matches,
 };
 
 /// What the proxy knows about a request when it asks the engine.
@@ -136,7 +137,8 @@ struct Seen {
     path: String,
     query: Option<String>,
     headers: Vec<(String, String)>,
-    body: Option<Value>,
+    /// The JSON body as text: parsed, it can take 40 times the memory.
+    body: Option<Arc<[u8]>>,
     /// The body was too big to keep: a body check (for or against) can't be answered from this row.
     body_dropped: bool,
     at: Instant,
@@ -145,8 +147,60 @@ struct Seen {
 }
 
 impl Seen {
+    /// The request without its body.
     fn request(&self) -> Request<'_> {
-        Request { host: &self.host, method: &self.method, path: &self.path, query: self.query.as_deref(), headers: &self.headers, body: self.body.as_ref(), body_len: 0 }
+        Request { host: &self.host, method: &self.method, path: &self.path, query: self.query.as_deref(), headers: &self.headers, body: None, body_len: 0 }
+    }
+}
+
+fn parsed(body: Option<&[u8]>) -> Option<Value> {
+    body.and_then(|b| serde_json::from_slice(b).ok())
+}
+
+/// Counts the recorded requests that match, looking at each one once: `wait` asks again and again.
+pub struct Counter {
+    /// The match without its body checks, which come after.
+    matcher: Match,
+    compiled: Compiled,
+    body: Vec<BodyCheck>,
+    since: Instant,
+    /// The first request not looked at yet.
+    next: u64,
+    /// Bodies still to check, of requests that match otherwise.
+    unread: Vec<Option<Arc<[u8]>>>,
+    matched: u64,
+}
+
+impl Counter {
+    pub fn new(m: &Match, since: Instant) -> Result<Self, String> {
+        if let Some(p) = crate::rules::history_match_problem(m) {
+            return Err(p);
+        }
+        let mut matcher = m.clone();
+        let body = std::mem::take(&mut matcher.body);
+        Ok(Self { compiled: Compiled::new(&matcher)?, matcher, body, since, next: 0, unread: Vec::new(), matched: 0 })
+    }
+
+    /// Take in what `engine` has recorded since the last look. Quick: the engine is locked meanwhile.
+    pub fn look(&mut self, engine: &Engine) {
+        let first = engine.recorded - engine.seen.len() as u64;
+        for s in engine.seen.iter().skip(self.next.saturating_sub(first) as usize).filter(|s| s.at >= self.since && matches(&self.matcher, &self.compiled, &s.request())) {
+            if self.body.is_empty() {
+                self.matched += 1;
+            } else if !s.body_dropped {
+                self.unread.push(s.body.clone());
+            }
+        }
+        self.next = engine.recorded;
+    }
+
+    /// How many match so far. Parses the bodies taken in, so not while the engine is locked.
+    pub fn matched(&mut self) -> u64 {
+        for body in self.unread.drain(..) {
+            let body = parsed(body.as_deref());
+            self.matched += u64::from(self.body.iter().all(|check| check.holds(body.as_ref())));
+        }
+        self.matched
     }
 }
 
@@ -206,6 +260,8 @@ pub struct Engine {
     /// drops old requests: a violation must not vanish because newer traffic pushed it out).
     expectations: Vec<ArmedExpectation>,
     seen: VecDeque<Seen>,
+    /// How many requests `seen` was given, those dropped since included.
+    recorded: u64,
     /// Bytes held by `seen` (approximate), kept under SEEN_BUDGET.
     seen_bytes: usize,
     rng: SplitMix64,
@@ -281,6 +337,7 @@ impl Engine {
             allow_writes: Vec::new(),
             expectations: Vec::new(),
             seen: VecDeque::new(),
+            recorded: 0,
             seen_bytes: 0,
             resets: 0,
             rng: SplitMix64(seed),
@@ -474,7 +531,7 @@ impl Engine {
         self.targets.iter().map(String::as_str).chain(named)
     }
 
-    /// Decide what happens to `req`, and record it for expectations.
+    /// Decide what happens to `req`, and record it for expectations and `wait`.
     pub fn decide(&mut self, req: &Request<'_>, now: Instant) -> Decision {
         for x in &mut self.expectations {
             // A request that started before the expectation was armed (or last reset) is not its to count, even if
@@ -487,20 +544,21 @@ impl Engine {
             }
         }
         let headers = kept_headers(req.headers);
-        let body = req.body.filter(|_| req.body_len <= SEEN_BODY_MAX);
-        // Raw bytes (an estimate of the memory held, not an exact measure).
+        let body: Option<Arc<[u8]>> = req.body.filter(|_| req.body_len <= SEEN_BODY_MAX).and_then(|b| serde_json::to_vec(b).ok()).map(Into::into);
+        // An estimate of the memory held, not an exact measure.
         let size = req.host.len()
             + req.method.len()
             + req.path.len()
             + req.query.map_or(0, str::len)
             + headers.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
-            + body.map_or(0, |_| req.body_len);
+            + body.as_ref().map_or(0, |b| b.len().max(req.body_len));
         while self.seen.len() >= SEEN_KEEP || (!self.seen.is_empty() && self.seen_bytes + size > SEEN_BUDGET) {
             if let Some(old) = self.seen.pop_front() {
                 self.seen_bytes -= old.size;
             }
         }
         self.seen_bytes += size;
+        self.recorded += 1;
         self.seen.push_back(Seen {
             size,
             host: req.host.to_ascii_lowercase(),
@@ -508,8 +566,8 @@ impl Engine {
             path: req.path.to_string(),
             query: req.query.map(str::to_string),
             headers,
-            body: body.cloned(),
             body_dropped: req.body.is_some() && body.is_none(),
+            body,
             at: now,
         });
         // The write block comes first: a rule that would send a write to the real backend applies only when
@@ -573,7 +631,8 @@ impl Engine {
         let (Some(s), None) = (kept.next(), kept.next()) else {
             return Err(format!("the request of flow {} is not kept: it is too old (the newest 10,000 or about 8 MB stay), or this session didn't target its host then", f.id));
         };
-        Ok(self.explained(&s.request(), s.body_dropped, now))
+        let body = parsed(s.body.as_deref());
+        Ok(self.explained(&Request { body: body.as_ref(), ..s.request() }, s.body_dropped, now))
     }
 
     /// What this engine would do with `req`, and why: whether its host is decrypted, whether the write block
@@ -662,21 +721,11 @@ impl Engine {
         self.checks().map(|(e, count)| ExpectationResult { name: e.name.clone(), count, passed: e.count.accepts(count) }).collect()
     }
 
-    /// How many recorded requests match `m` (for the control API's `wait`).
+    /// How many recorded requests match `m` now.
     pub fn count_matching(&self, m: &Match, since: Instant) -> Result<u64, String> {
-        if let Some(p) = crate::rules::history_match_problem(m) {
-            return Err(p);
-        }
-        let compiled = Compiled::new(m)?;
-        Ok(self
-            .seen
-            .iter()
-            .filter(|s| s.at >= since)
-            .filter(|s| !(s.body_dropped && !m.body.is_empty()))
-            .filter(|s| {
-                matches(m, &compiled, &s.request())
-            })
-            .count() as u64)
+        let mut counter = Counter::new(m, since)?;
+        counter.look(self);
+        Ok(counter.matched())
     }
 
     /// Forget recorded requests and counters; keep the rules (control API `reset`).

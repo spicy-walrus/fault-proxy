@@ -107,7 +107,7 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
    credentials, personal data and the session's own keys [masked by name](02-control-api.md#what-is-masked) (at capture and again when read or exported). Expectations are counted as each
    request is decided, so nothing they saw can be lost. For `wait`, a targeted session keeps its newest decrypted
    requests in memory (at most 10,000 and about 8 MB of raw request bytes, oldest dropped first; a body over 1 MB
-   is kept without its body), and nothing is written out. Credential headers keep only that they were sent, never
+   is kept without its body, and bodies stay text until a `wait` asks about them), and nothing is written out. Credential headers keep only that they were sent, never
    their value: any whose name contains `auth` (as in `Authorization`), `cookie`, `token`, `secret`, `password`, `passwd`,
    `passcode`, `pwd`, `otp`, `key`, `session`, `signature`, `credential`, `jwt`, `csrf` or `bearer`. It goes by name: a
    secret under any other name is kept. A `wait` can only ask that such a

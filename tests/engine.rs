@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use fault_proxy::engine::{Decision, Engine, Explained, Request};
+use fault_proxy::engine::{Counter, Decision, Engine, Explained, Request};
 use fault_proxy::flows::{Flow, FlowLog, NewFlow};
 use fault_proxy::rules::{self, Action};
 use serde_json::json;
@@ -860,6 +860,34 @@ fn explain_lists_every_failed_field_once_even_with_several_patterns() {
 "));
     let x = e.explain(&get("/other"), now);
     assert_eq!(x["rules"][0]["verdict"], "no match: body, headers, host, method, path_regex, query");
+}
+
+#[test]
+fn a_wait_looks_at_each_request_once_and_keeps_what_it_counted() {
+    let (mut e, now) = engine(API);
+    let body = |n: u64| json!({"n": n});
+    let mut see = |e: &mut Engine, n: u64| {
+        let b = body(n);
+        e.decide(&Request { host: "api.example.com", method: "POST", path: "/track", body: Some(&b), body_len: 1_000_000, ..Default::default() }, now);
+    };
+    let count = |m: serde_json::Value| Counter::new(&serde_json::from_value(m).unwrap(), now).unwrap();
+    let (mut ones, mut all) = (count(json!({"body": [{"pointer": "/n", "equals": 1}]})), count(json!({"path": "/track"})));
+    see(&mut e, 1);
+    see(&mut e, 2);
+    for _ in 0..2 {
+        ones.look(&e);
+        all.look(&e);
+        assert_eq!((ones.matched(), all.matched()), (1, 2), "asking again counts nothing twice");
+    }
+    see(&mut e, 1);
+    ones.look(&e);
+    assert_eq!(ones.matched(), 2);
+    for _ in 0..8 {
+        see(&mut e, 1); // drops the three before
+    }
+    ones.look(&e);
+    all.look(&e);
+    assert_eq!((ones.matched(), all.matched()), (10, 10), "what was dropped since is still counted, and only what came between two looks can be missed");
 }
 
 #[test]

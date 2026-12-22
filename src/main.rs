@@ -76,7 +76,7 @@ enum Command {
         #[arg(long)]
         upstream_proxy: Option<String>,
         /// PEM file of a CA to trust for upstream TLS: the upstream proxy's own CA, if it decrypts too.
-        /// Without an upstream proxy, for an API with a private certificate: start serve with `SSL_CERT_FILE=ca.pem`.
+        /// Without an upstream proxy, for an API with a private certificate: start serve with `SSL_CERT_EXTRA_FILE=ca.pem`.
         #[arg(long, requires = "upstream_proxy")]
         upstream_ca: Option<PathBuf>,
         /// Who is starting this daemon, shown in its health: 1 to 32 letters, digits, - or _.
@@ -761,15 +761,18 @@ async fn main() -> Result<()> {
             let (folder, fixture) = if below { ("this folder".into(), out.clone()) } else {
                 (out.parent().unwrap_or(&out).display().to_string(), out.file_name().map(PathBuf::from).unwrap_or_default())
             };
+            let path = match cap["path"].as_str().and_then(|p| fault_proxy::change::literal(p, |_| false)) {
+                Some(pattern) => format!("path_regex: {}", Value::String(pattern)),
+                None => format!("path: {}", cap["path"]),
+            };
             println!(
-                "# {} written{}\n# Save these rules in {folder}: body_file is looked up from there.\n# The match holds the real host and path: put {{id}} in place of an id before arming this in a session you save.\nversion: 1\ntargets: [{}]\nrules:\n  - id: fixture-{id}\n    match: {{ host: {}, method: {}, path: {} }}\n    respond: {{ status: {}, body_file: {} }}",
+                "# {} written{}\n# Save these rules in {folder}: body_file is looked up from there.\n# The match holds the real host and path: put {{id}} in place of an id before arming this in a session you save.\nversion: 1\ntargets: [{}]\nrules:\n  - id: fixture-{id}\n    match: {{ host: {}, method: {}, {path} }}\n    respond: {{ status: {}, body_file: {} }}",
                 out.display(),
                 if redacted.is_empty() { String::new() } else { format!("; redacted: {}", redacted.join(", ")) },
                 // JSON strings are valid YAML, quoted and escaped whatever the path holds.
                 cap["host"],
                 cap["host"],
                 cap["method"],
-                cap["path"],
                 cap["status"],
                 Value::String(fixture.display().to_string())
             );

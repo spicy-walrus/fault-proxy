@@ -664,15 +664,16 @@ impl Engine {
     /// or recorded.
     pub fn explain_flow(&self, f: &crate::flows::Flow, now: Instant) -> Result<Explained, String> {
         let (Some(method), Some(path)) = (&f.method, &f.path) else {
-            if self.is_target(&f.host) {
+            let decrypted = self.is_target(&f.host);
+            if decrypted && f.reason.is_none() {
                 return Err(format!("flow {} was not decrypted, so its request was never read. {} is a target now: send the request again", f.id, f.host));
             }
             let unread = |r: &Armed| RuleVerdict { id: r.id.clone(), verdict: "can't tell: the request was not read".into() };
             return Ok(Explained {
-                decrypted: false,
+                decrypted,
                 write_blocked: false,
                 rules: self.rules.iter().map(unread).collect(),
-                result: format!("not read: {} is not a target of this session, so no rule sees its requests. Create the session with that host in `targets`", f.host),
+                result: f.reason.as_ref().map(|why| format!("not read: {why}")).unwrap_or_else(|| format!("not read: {} is not a target of this session, so no rule sees its requests. Create the session with that host in `targets`", f.host)),
             });
         };
         // The history and the flow row share the request's exact start.

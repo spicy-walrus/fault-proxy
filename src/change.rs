@@ -51,19 +51,26 @@ pub fn rule(flow: &Flow, kept: Option<&Captured>, body: Option<Value>, status: O
         let rewrite = Rewrite { status, merge: edit.merge, set: edit.set, headers: Default::default(), only_status: vec![was], only_if };
         Action::Forward(Forward { to: flow.to.clone(), rewrite: Some(rewrite), ..Default::default() })
     };
-    let path = if armed { path.clone() } else { crate::har::share_path(path) };
-    // `{x}` and `*` mean something in `path`: a real path that holds them is matched as a pattern that doesn't.
-    let literal = armed && path.contains(['{', '*']);
+    // One to keep is for any id.
+    let any_id = |segment: &str| !armed && crate::har::share_path(segment) != segment;
+    let path_regex = literal(path, any_id);
     let matcher = Match {
         host: Some(flow.host.clone()),
         method: Some(Methods::One(method.clone())),
-        path: (!literal).then(|| path.clone()),
-        path_regex: literal.then(|| regex::escape(&path)),
+        path: path_regex.is_none().then(|| if armed { path.clone() } else { crate::har::share_path(path) }),
+        path_regex,
         ..Default::default()
     };
     // Another id, so that both can be armed, and a kept rule never passes for a change.
     let id = if armed { UNNAMED } else { "from-flow-" };
     Ok(Rule { id: Some(format!("{id}{}", flow.id)), description: None, matcher, action, limits: Limits { times, ..Default::default() } })
+}
+
+/// The pattern for a real path that holds `{x}` or `*`, which mean something in a rule's `path`. A segment that is `any` matches
+/// whatever is there.
+pub fn literal(path: &str, any: impl Fn(&str) -> bool) -> Option<String> {
+    let pattern = |segment: &str| if any(segment) { "[^/]+".into() } else { regex::escape(segment) };
+    path.contains(['{', '*']).then(|| path.split('/').map(pattern).collect::<Vec<_>>().join("/"))
 }
 
 /// Equal, numbers by their value: an editor in JavaScript reads 10.0 as 10, and rounds an integer past 2^53.
@@ -451,6 +458,8 @@ mod tests {
 
         let odd = rule(&flow("GET", "/a/{x}/*.json"), None, None, Some(500), true).unwrap();
         assert_eq!((odd.matcher.path, odd.matcher.path_regex.as_deref()), (None, Some(r"/a/\{x\}/\*\.json")), "taken literally");
+        let kept = rule(&flow("GET", "/a/{x}/*.json/123456"), None, None, Some(500), false).unwrap();
+        assert_eq!((kept.matcher.path, kept.matcher.path_regex.as_deref()), (None, Some(r"/a/\{x\}/\*\.json/[^/]+")), "one to keep still leaves the id out");
         assert_eq!(rule(&f, None, None, Some(200), true).unwrap_err(), "nothing was changed");
         assert!(rule(&Flow { status: None, ..f.clone() }, None, None, Some(500), true).unwrap_err().contains("no answer to change"));
         for outcome in ["served", "rewritten", "upstream-error", "failed:truncate", "throttled-pending"] {

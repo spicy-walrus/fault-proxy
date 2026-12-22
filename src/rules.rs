@@ -402,6 +402,11 @@ pub fn validate(doc: &Document) -> Vec<String> {
     }
     for (i, rule) in doc.rules.iter().enumerate() {
         out.extend(check_rule(rule, &format!("rules[{i}]")));
+        if let Some(id) = &rule.id
+            && doc.rules[..i].iter().any(|r| r.id.as_ref() == Some(id))
+        {
+            out.push(format!("rules[{i}]: id {id} is used twice in this document"));
+        }
     }
     for (i, a) in doc.allow_writes.iter().enumerate() {
         let host = a.host.as_deref().and_then(host_problem).map(|p| format!("allow_writes[{i}].host: {p}"));

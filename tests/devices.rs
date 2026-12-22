@@ -186,6 +186,16 @@ fn a_phone_whose_reversed_port_is_gone_and_one_attached_by_an_earlier_run_are_no
     let after = attached(&d);
     assert!(after["status"] == "ok" && after["detail"].as_str().unwrap().contains("earlier run"), "{after}");
     assert_eq!(b.devices(&d.control)[0]["attached_earlier"], true);
+    // The very moment the session began is not before it.
+    let sessions: Value = serde_json::from_str(&b.ok(&d, &["session", "list"])).unwrap();
+    let journal = b.dir.join("home/device-journal.json");
+    let text = std::fs::read_to_string(&journal).unwrap();
+    let mut entries: Value = serde_json::from_str(&text).unwrap();
+    entries[0]["attached_unix_ms"] = sessions["sessions"][0]["started_ms"].clone();
+    assert!(entries[0]["attached_unix_ms"].is_u64(), "{sessions}");
+    std::fs::write(&journal, entries.to_string()).unwrap();
+    assert_eq!(b.devices(&d.control)[0]["attached_earlier"], false);
+    std::fs::write(&journal, text).unwrap();
 
     let state = b.dir.join("bin/adb-state").join(SERIAL);
     std::fs::rename(&state, b.dir.join("unplugged")).unwrap();

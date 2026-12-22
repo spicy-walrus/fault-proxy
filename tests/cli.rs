@@ -738,6 +738,33 @@ fn an_empty_host_in_allow_writes_is_refused_wherever_a_file_is_read() {
 }
 
 #[test]
+fn serve_checks_its_rules_file_as_arm_does() {
+    let tmp = tempfile::tempdir().expect("home");
+    let home = tmp.path().canonicalize().expect("path");
+    std::fs::write(home.join("picture.png"), [0xff, 0, 0xfe]).expect("write");
+    let file = |name: &str, fixture: &str| {
+        let text = format!("version: 1\ntargets: [api.example.com]\nrules:\n  - {{ id: late, match: {{ method: POST, path: /pay }}, throttle: {{ latency_ms: 5 }} }}\n  - {{ id: mock, match: {{ path: /a }}, respond: {{ sequence: [{{ status: 200 }}, {{ status: 200, body_file: {fixture} }}] }} }}\n");
+        std::fs::write(home.join(name), text).expect("write");
+        home.join(name).to_str().expect("utf-8").to_string()
+    };
+    // Its control port is taken, so it always ends.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = taken.local_addr().expect("address").port().to_string();
+    let serve = |rules: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy")).env("FAULT_PROXY_HOME", &home).env("HOME", &home)
+            .args(["serve", "--port", "0", "--control-port", &port, "--rules", rules]).output().expect("run fault-proxy");
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        stderr(&out)
+    };
+    let (gone, there) = (serve(&file("gone.yaml", "gone.json")), serve(&file("there.yaml", "picture.png")));
+    for said in [&gone, &there] {
+        assert!(said.contains("yaml: late: it needs the backend, but matches only writes"), "a rule that can never work: {said}");
+    }
+    assert!(gone.contains("gone.yaml: mock") && gone.contains("read fixture gone.json") && !gone.contains("bind control"), "it doesn't start: {gone}");
+    assert!(there.contains("bind control"), "a file that is no text is fine here: {there}");
+}
+
+#[test]
 fn a_word_in_a_rules_file_reaches_the_app_as_it_was_written() {
     let tmp = tempfile::tempdir().expect("home");
     let home = tmp.path().canonicalize().expect("path");

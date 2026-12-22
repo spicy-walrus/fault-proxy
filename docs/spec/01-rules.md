@@ -73,6 +73,9 @@ respond:
     - { status: 200, body_file: fixtures/bills.json }
 ```
 
+A missing `body_file` is an error when the rules are read: `serve --rules`, `arm`, `session new` and `lint` name it. If an answer
+can't be made later, because its file was moved, the app gets a 500 with the outcome `answer-failed`, and the flow's `reason` says why.
+
 ### `forward` — send to the backend, optionally changing things
 
 ```yaml
@@ -199,7 +202,7 @@ Expectation results report counts and pass/fail only. Values never appear in res
 ## Identity and evidence
 
 Each rule may have an `id` (generated if absent), used once in a document. Every flow records the rule `id` that handled it and the
-outcome: `served`, `forwarded` (to the real host, also for `pass`), `rerouted` (to a rule's `to`), `rewritten`, `rewrite-skipped`, `rewrite-failed`, `throttled-pending`, `throttled`, `throttled-incomplete`,
+outcome: `served`, `answer-failed` (a `respond` whose answer could not be made), `forwarded` (to the real host, also for `pass`), `rerouted` (to a rule's `to`), `rewritten`, `rewrite-skipped`, `rewrite-failed`, `throttled-pending`, `throttled`, `throttled-incomplete`,
 `failed:<kind>`, `blocked`, `tunnelled`, `refused`, `upstream-error`, `abandoned`, `dropped`. Flows keep the path, never the query. The
 run summary aggregates these per rule and per session.
 

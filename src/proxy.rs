@@ -755,8 +755,16 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 if let Some(ms) = answer.delay_ms {
                     tokio::time::sleep(Duration::from_millis(ms)).await;
                 }
-                let resp = respond(&answer, &shared.config.rules_dir)?;
-                shared.record(session, flow(Some(resp.status().as_u16()), "served", Some(&rule_id)), started);
+                // Not `served`: the app gets nothing that the rule describes, and a dropped connection would look like a planned one.
+                let (resp, outcome, reason) = match respond(&answer, &shared.config.rules_dir) {
+                    Ok(resp) => (resp, "served", None),
+                    Err(e) => {
+                        let why = format!("the answer of rule {rule_id} can't be made: {e:#}");
+                        (json_response(StatusCode::INTERNAL_SERVER_ERROR, &serde_json::json!({"error": "answer-failed", "by": "fault-proxy", "reason": why}).to_string()), "answer-failed", Some(why))
+                    }
+                };
+                let flow = flow(Some(resp.status().as_u16()), outcome, Some(&rule_id));
+                shared.record(session, NewFlow { reason: reason.or(flow.reason), ..flow }, started);
                 Ok(resp)
             }
             Action::Block(b) => {
@@ -875,7 +883,7 @@ fn fail_name(kind: FailKind) -> &'static str {
 }
 
 /// Build a local answer. `body_file` is read from the rules folder and may not leave it.
-pub fn respond(answer: &Answer, rules_dir: &Path) -> Result<Response, BoxError> {
+pub fn respond(answer: &Answer, rules_dir: &Path) -> Result<Response> {
     let (body, default_type) = if let Some(v) = &answer.body {
         (Bytes::from(serde_json::to_vec(v)?), "application/json")
     } else if let Some(t) = &answer.body_text {

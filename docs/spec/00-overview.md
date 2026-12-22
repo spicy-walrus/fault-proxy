@@ -67,7 +67,7 @@ HTTP/3, and the MCP HTTP transport.
 person can watch a run in Proxyman's window while fault-proxy does the faulting.
 
 **Inside the WireGuard tunnel** fault-proxy also answers DNS (forwarding to this machine's resolver, the first `nameserver` in
-`/etc/resolv.conf`, else 1.1.1.1; refusing DNS-over-TLS on
+`/etc/resolv.conf` at that moment, so phones follow this machine to another network, else 1.1.1.1; refusing DNS-over-TLS on
 853 and answering resolver discovery with NXDOMAIN so phones stay on plain DNS), drops QUIC so apps fall back to
 TCP, treats connections to a phone's configured Wi-Fi proxy as explicit-proxy traffic, and serves its CA
 certificate at `http://10.66.0.1/ca.crt` so a phone can install it.

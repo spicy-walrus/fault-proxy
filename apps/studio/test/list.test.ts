@@ -17,7 +17,7 @@ test("a search finds every word, in the path, method, status or outcome", () => 
 });
 
 test("zesty did it, and went wrong", () => {
-  const all = ["forwarded", "served", "rewritten", "rewrite-skipped", "rewrite-failed", "rerouted", "throttled", "throttled-pending", "throttled-incomplete", "blocked", "refused", "failed:reset", "upstream-error", "tunnelled", "tunnelled-closed", "abandoned", "dropped"];
+  const all = ["forwarded", "served", "answer-failed", "rewritten", "rewrite-skipped", "rewrite-failed", "rerouted", "throttled", "throttled-pending", "throttled-incomplete", "blocked", "refused", "failed:reset", "upstream-error", "tunnelled", "tunnelled-closed", "abandoned", "dropped"];
   assert.deepEqual(all.filter(o => !byZesty(of(o))), ["forwarded", "rewrite-skipped", "upstream-error", "tunnelled", "abandoned", "dropped"]);
   assert.deepEqual(all.filter(o => wentWrong(of(o))), ["rewrite-failed", "throttled-incomplete", "blocked", "refused", "failed:reset", "upstream-error", "abandoned", "dropped"]);
   assert.deepEqual([399, 400, null].map(s => wentWrong(of("forwarded", s))), [false, true, false]);

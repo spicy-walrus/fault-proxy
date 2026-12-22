@@ -331,8 +331,7 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
     let mut config = IpStackConfig::default();
     config.mtu(MTU).map_err(|e| anyhow!("{e}"))?;
     let mut stack = IpStack::new(config, TunnelDevice { inbound: in_rx, outbound: out_tx });
-    let resolver = dns_upstream(&std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default());
-    crate::log::out(format!("  wireguard dns -> {resolver}"));
+    crate::log::out(format!("  wireguard dns -> {}", resolver()));
 
     {
         let (core, socket) = (core.clone(), socket.clone());
@@ -380,7 +379,7 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
             IpStackStream::Tcp(tcp) => {
                 let shared = shared.clone();
                 if tcp.peer_addr().port() == 53 {
-                    tokio::spawn(dns_tcp(tcp, resolver));
+                    tokio::spawn(dns_tcp(tcp, resolver()));
                     continue;
                 }
                 let client = Client { source: tcp.local_addr().ip(), wireguard_peer: core.peer_name(tcp.local_addr().ip()), port: None };
@@ -398,31 +397,35 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
     }
 }
 
-async fn dns(mut udp: ipstack::IpStackUdpStream, resolver: SocketAddr) {
-    let Ok(upstream) = UdpSocket::bind(if resolver.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await else { return };
+/// The one in use now: it changes with the network, and a phone's questions must follow.
+fn resolver() -> SocketAddr {
+    dns_upstream(&std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default())
+}
+
+async fn dns(mut udp: impl AsyncRead + AsyncWrite + Unpin, resolver: impl Fn() -> SocketAddr) {
     let mut buf = vec![0u8; 4096];
     while let Ok(Ok(n)) = timeout(Duration::from_secs(10), udp.read(&mut buf)).await {
         if n == 0 {
             break;
         }
         let query = &buf[..n];
-        let own = dns_own_answer(query);
-        let answer = if own.is_some() {
-            own
-        } else {
-            let mut a = vec![0u8; 4096];
-            match upstream.send_to(query, resolver).await {
-                Ok(_) => match timeout(Duration::from_secs(3), upstream.recv(&mut a)).await {
-                    Ok(Ok(m)) => Some(a[..m].to_vec()),
-                    _ => None,
-                },
-                Err(_) => None,
-            }
+        let answer = match dns_own_answer(query) {
+            None => ask(query, resolver()).await,
+            own => own,
         };
         if let Some(a) = answer.and_then(|a| fits(query, a)) {
             let _ = udp.write_all(&a).await;
         }
     }
+}
+
+async fn ask(query: &[u8], resolver: SocketAddr) -> Option<Vec<u8>> {
+    let upstream = UdpSocket::bind(if resolver.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await.ok()?;
+    upstream.send_to(query, resolver).await.ok()?;
+    let mut answer = vec![0u8; 4096];
+    let n = timeout(Duration::from_secs(3), upstream.recv(&mut answer)).await.ok()?.ok()?;
+    answer.truncate(n);
+    Some(answer)
 }
 
 /// An answer as it goes to the phone: one too long for a packet in the tunnel becomes a call to ask again over TCP.
@@ -937,6 +940,27 @@ mod tests {
         let tls = tokio::time::timeout(Duration::from_secs(10), handshake).await.expect("in time");
         assert!(tls.is_ok(), "decrypted with a leaf for api.example.com: {:?}", tls.as_ref().err());
         assert_eq!(shared.open_connections(), 1, "a connected phone counts before any request");
+    }
+
+    #[tokio::test]
+    async fn a_phones_dns_follows_the_mac_to_another_network() {
+        let query = [&[7, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 4][..], b"long", &[4], b"test", &[0, 0, 1, 0, 1]].concat();
+        let (home, office) = (UdpSocket::bind("127.0.0.1:0").await.unwrap(), UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let now = Arc::new(Mutex::new(home.local_addr().unwrap()));
+        let (mut phone, io) = tokio::io::duplex(4096);
+        let set = now.clone();
+        tokio::spawn(dns(io, move || *set.lock().unwrap()));
+        // Asked over the same socket all along, as a phone may.
+        for (server, answer) in [(&home, 1), (&office, 2)] {
+            *now.lock().unwrap() = server.local_addr().unwrap();
+            phone.write_all(&query).await.unwrap();
+            let mut got = [0; 512];
+            let (n, from) = timeout(Duration::from_secs(5), server.recv_from(&mut got)).await.expect("the resolver of now is asked").unwrap();
+            assert_eq!(got[..n], query);
+            server.send_to(&[answer; 40], from).await.unwrap();
+            let n = timeout(Duration::from_secs(5), phone.read(&mut got)).await.expect("answered").unwrap();
+            assert_eq!(got[..n], [answer; 40]);
+        }
     }
 
     #[tokio::test]

@@ -597,9 +597,14 @@ impl FaultProxyMcp {
 
     #[tool(description = "A kept answer (see capture_set) as a respond rule with the body inline (sensitive keys masked). Arm it with rule_arm to give the app that answer from here on.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn fixture_from_flow(&self, Parameters(p): Parameters<FlowId>) -> Result<CallToolResult, McpError> {
+        // A real path may hold `{x}` or `*`, which mean something in a rule's `path`.
+        let matcher = |c: &Value| match c["path"].as_str().and_then(|p| crate::change::literal(p, |_| false)) {
+            Some(regex) => json!({"host": c["host"], "method": c["method"], "path_regex": regex}),
+            None => json!({"host": c["host"], "method": c["method"], "path": c["path"]}),
+        };
         match self.client.call("GET", &format!("{}/flows/{}/body", self.s(), p.flow), None).await {
             Ok((200, c)) => Ok(CallToolResult::structured(json!({
-                "rule": {"match": {"host": c["host"], "method": c["method"], "path": c["path"]}, "respond": {"status": c["status"], "body": c["body"]}},
+                "rule": {"match": matcher(&c), "respond": {"status": c["status"], "body": c["body"]}},
                 "redacted": c["redacted"],
             }))),
             Ok((_, v)) => Ok(CallToolResult::structured_error(v)),

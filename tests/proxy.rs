@@ -1305,6 +1305,26 @@ async fn an_agent_waits_for_an_arrival_and_sees_the_counts_with_the_tools_that_a
 }
 
 #[tokio::test]
+async fn an_agents_fixture_can_be_armed_whatever_the_path_holds_and_answers_that_path_only() {
+    use serde_json::json;
+    let h = harness(TARGET, false).await;
+    let mut agent = Agent::new(&h).await;
+    agent.call("capture_set", json!({"on": true})).await.unwrap();
+    for (path, other, field) in [("/v1/json", "/v1/jsonx", "path"), ("/v1/{x}/a.b", "/v1/7/a.b", "path"), ("/v1/a*/b", "/v1/aa/b", "path_regex"), ("/v1/**", "/v1/z", "path_regex")] {
+        https(&h, &h.proxy_ca, &get(path)).await.unwrap();
+        let flow = agent.call("flows_list", json!({"limit": 1})).await.unwrap()["flows"][0].clone();
+        assert_eq!(flow["path"], path.replace('{', "%7B").replace('}', "%7D"), "a brace is kept encoded, and means itself");
+        let mut rule = agent.call("fixture_from_flow", json!({"flow": flow["id"]})).await.unwrap()["rule"].clone();
+        assert!(rule["match"][field].is_string() && rule["match"].as_object().unwrap().len() == 3, "{rule}");
+        rule["respond"]["body"] = json!("FIXTURE");
+        let id = agent.call("rule_arm", json!({"rule": rule})).await.unwrap()["id"].clone();
+        assert!(https(&h, &h.proxy_ca, &get(path)).await.unwrap().contains("FIXTURE"), "{path}");
+        assert!(!https(&h, &h.proxy_ca, &get(other)).await.unwrap().contains("FIXTURE"), "{other} is another");
+        agent.call("rule_disarm", json!({"id": id})).await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn an_agent_saves_a_run_and_reads_it_back_without_its_flows() {
     use serde_json::json;
     let h = harness(TARGET, false).await;

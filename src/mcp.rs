@@ -642,7 +642,8 @@ impl ServerHandler for FaultProxyMcp {
              Typical loop: arm a fault (fault_status, fault_connection, mock_response…) with `times: 1`, drive the app, \
              `wait_for_flow` with the rule's id and status (proof it was served), check the UI, then `rule_disarm` and \
              `verify`. `flows_list` shows what happened; `rules_explain` says why a rule would or wouldn't match. \
-             Writes to target hosts are blocked unless a rule answers them locally or allow_writes opens them. \
+             Writes to a host any session targets are blocked unless the session they arrive in answers them with a rule or \
+             opens them with allow_writes. Create the session before the app starts: a connection already open is not covered. \
              With several devices, `session_create` one session per device (by WireGuard peer or source IP) so faults \
              and counts stay apart; tools act on this connection's current session (`session_list`).",
         )

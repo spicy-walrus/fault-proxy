@@ -542,9 +542,43 @@ impl PathPattern {
     }
 }
 
-/// `*.example.com` matches subdomains only; anything else matches exactly. Case-insensitive.
+/// Whether a server could read `path` as a different one: a `.` or `..` segment, also percent-encoded, behind an
+/// encoded slash, a backslash or path parameters (`..;x`). Encoded over and over counts too: nobody needs that.
+pub fn climbs(path: &str) -> bool {
+    let mut path = path.as_bytes().to_vec();
+    for _ in 0..4 {
+        let decoded = percent_decoded(&path);
+        if decoded == path {
+            return path.split(|b| matches!(b, b'/' | b'\\')).any(|s| matches!(s.split(|b| *b == b';').next(), Some(b"." | b"..")));
+        }
+        path = decoded;
+    }
+    true
+}
+
+fn percent_decoded(s: &[u8]) -> Vec<u8> {
+    let hex = |b: Option<&u8>| b.and_then(|b| char::from(*b).to_digit(16));
+    let (mut out, mut i) = (Vec::with_capacity(s.len()), 0);
+    while let Some(b) = s.get(i) {
+        match (b, hex(s.get(i + 1)), hex(s.get(i + 2))) {
+            (b'%', Some(high), Some(low)) => {
+                out.push((high * 16 + low) as u8);
+                i += 3;
+            }
+            _ => {
+                out.push(*b);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// `*.example.com` matches subdomains only; anything else matches exactly. Case-insensitive, and `example.com.` is
+/// `example.com`: a trailing dot names the same host.
 pub fn host_matches(pattern: &str, host: &str) -> bool {
-    let (pattern, host) = (pattern.to_ascii_lowercase(), host.to_ascii_lowercase());
+    let plain = |name: &str| name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+    let (pattern, host) = (plain(pattern), plain(host));
     match pattern.strip_prefix("*.") {
         Some(base) => host.ends_with(&format!(".{base}")),
         None => pattern == host,

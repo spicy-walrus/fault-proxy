@@ -289,8 +289,10 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         Some((p, q)) => (p.to_string(), Some(q.to_string())),
         None => (target.clone(), None),
     };
-    let headers: Vec<(String, String)> =
-        req.headers().iter().map(|(k, v)| (k.as_str().to_ascii_lowercase(), v.to_str().unwrap_or_default().to_string())).collect();
+    // HTTP/2 names its host in the URI: added as the header it stands for.
+    let headers: Vec<(String, String)> = (req.headers().iter().map(|(k, v)| (k.as_str().to_ascii_lowercase(), v.to_str().unwrap_or_default().to_string())))
+        .chain(req.uri().host().map(|h| ("host".into(), h.to_string())))
+        .collect();
     let (mut parts, body) = req.into_parts();
     let header = parts.headers.remove(HEADER).and_then(|v| v.to_str().ok().map(str::to_string)); // ours: never forwarded
     let session = shared.pick(&client, header.as_deref());
@@ -302,16 +304,13 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
 
     let (decision, no_cache) = {
         let mut sessions = shared.sessions.lock().map_err(|_| anyhow!("sessions lock poisoned"))?;
+        let req = engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: json.as_ref(), body_len: bytes.len() };
         match sessions.by_instance_mut(session) {
-            // Decrypted because another session targets this host: this session forwards it untouched.
-            Some(s) if s.engine.is_target(&host) => (
-                s.engine.decide(
-                    &engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: json.as_ref(), body_len: bytes.len() },
-                    started,
-                ),
-                s.no_cache,
-            ),
-            Some(_) => (Decision::Forward, false),
+            Some(s) if s.engine.is_target(&host) => (s.engine.decide(&req, started), s.no_cache),
+            // Decrypted because another session targets this host: this one's rules don't apply, but the write block
+            // does. A device whose own session has ended lands here while other tests still run.
+            Some(s) if s.engine.may_send(&req) => (Decision::Forward, false),
+            Some(_) => (Decision::Blocked, false),
             // The session ended (or was replaced) while this request was arriving: never send a write on without the
             // policy it came in under, and never judge it by another session's rules.
             None if write => (Decision::Blocked, false),
@@ -347,7 +346,16 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     match decision {
         Decision::Blocked => {
             shared.record(session, flow(Some(403), "blocked", None), started);
-            Ok(json_response(StatusCode::FORBIDDEN, r#"{"error":"blocked-by-fault-proxy","reason":"writes to target hosts are blocked unless a rule allows them"}"#))
+            let Some((name, targets)) = shared.sessions.lock().ok().and_then(|mut s| s.by_instance_mut(session).map(|s| (s.name.clone(), s.engine.is_target(&host)))) else {
+                return Ok(ended_reply());
+            };
+            let fix = if targets {
+                "answer it with a rule, or list it under allow_writes in the document the session is created with"
+            } else {
+                "the session doesn't target this host, though this connection is decrypted because another one did: send the write through a session that lists it under allow_writes"
+            };
+            let reason = format!("session {name:?} doesn't allow this write: {fix}. No entry covers a path with a . or .. segment or encoded several times, or a Host header that names another host.");
+            Ok(json_response(StatusCode::FORBIDDEN, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": reason}).to_string()))
         }
         Decision::Forward | Decision::Rule { action: Action::Pass(_), .. } => {
             let rule = if let Decision::Rule { rule_id, .. } = &decision { Some(rule_id.clone()) } else { None };

@@ -92,7 +92,7 @@ not packets: use `limits.probability` for a share of failed requests).
 
 ## Before using real traffic
 
-- Use test accounts. On the selected session's targets, methods other than GET, HEAD and OPTIONS are blocked unless answered locally or allowed by `allow_writes`. Other hosts can still receive writes.
+- Use test accounts. While any session targets a host, methods other than GET, HEAD and OPTIONS to it are blocked in every session, unless that session answers them locally or allows them with `allow_writes`. Other hosts can still receive writes, and so can a target over a connection that was already open: start the session before the app.
 - Keep the CA private key, control secret and WireGuard keys private. The [control API](docs/spec/02-control-api.md) listens on loopback port 8790.
 - `wait` uses recent requests held in memory, including queries, header values and JSON bodies (credential-like headers, by name, keep only that they were sent: `Authorization`, `Cookie`, and names with `auth`, `token`, `key`, `secret`, `session` and the like; a custom name outside that list keeps its value); that history rolls over at 10,000 requests or roughly 8 MiB per session. Expectations (`verify`) count each request as it happens, so nothing rolls out of them.
 - Regular HAR files include literal paths and can include captured JSON when `--capture-bodies` is enabled. Redaction masks matching keys. `--share` omits bodies and masks likely IDs in paths. Review names, paths and rule IDs before sharing.

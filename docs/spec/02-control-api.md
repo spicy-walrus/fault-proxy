@@ -38,7 +38,7 @@ fields give reasons to ask, never proof that it is safe. A daemon too old to sen
 A default session (`default`) always exists for clients that never create one, and can't be ended. Routing: own proxy
 port, then WireGuard peer, then source address; an `X-Fault-Session: NAME` request header naming an existing session wins (browsers) and
 is stripped before forwarding. A host is decrypted if any session targets it; a session that doesn't target it
-forwards the request unchanged.
+forwards the request unchanged, unless it is a write: those need that session's own `allow_writes`.
 
 ## Rules and scenarios
 

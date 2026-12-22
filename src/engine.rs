@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::rules::{
-    Action, Answer, Count, Document, Expectation, HeaderMatch, Match, PathPattern, QueryMatch, Rule, WriteAllowance, host_matches,
+    Action, Answer, Count, Document, Expectation, HeaderMatch, Match, PathPattern, QueryMatch, Rule, WriteAllowance, climbs, host_matches,
 };
 
 /// What the proxy knows about a request when it asks the engine.
@@ -192,6 +192,14 @@ pub fn is_write(method: &str) -> bool {
     !SAFE_METHODS.iter().any(|m| m.eq_ignore_ascii_case(method))
 }
 
+/// Whether a `Host` header names a host other than the one the connection was made to: a server may route by it.
+fn names_another_host(req: &Request<'_>) -> bool {
+    req.headers.iter().filter(|(k, _)| k == "host").any(|(_, name)| {
+        let bare = name.rsplit_once(':').filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit())).map_or(name.as_str(), |(h, _)| h);
+        !host_matches(req.host, bare.trim_matches(['[', ']']))
+    })
+}
+
 /// Whether an action sends the request to the real backend (and so must pass the write block).
 fn contacts_backend(action: &Action) -> bool {
     match action {
@@ -322,7 +330,7 @@ impl Engine {
                     out.push(format!("{at}: names no host, and neither the session's targets nor any rule does, so it will never see a request (add match.host)"))
                 }
                 Some(h) if !self.targets.is_empty() && !self.targets.iter().any(|t| host_matches(t, h) || host_matches(h, t)) => {
-                    out.push(format!("{at}: host {h} isn't one of this session's targets, so it is never decrypted"))
+                    out.push(format!("{at}: host {h} isn't one of this session's targets, so this rule never applies to it"))
                 }
                 _ => {}
             }
@@ -330,15 +338,21 @@ impl Engine {
         out
     }
 
-    /// Whether the write block stops `req` from reaching the backend: a write to a target host that no
-    /// `allow_writes` entry lets through. The one place this is decided (`decide` and `explain` both ask).
+    /// Whether the write block stops `req` from reaching the backend. The one place this is decided for a target
+    /// (`decide` and `explain` both ask).
     fn write_blocked(&self, req: &Request<'_>) -> bool {
-        self.write_block
-            && is_write(req.method)
-            && self.is_target(req.host)
-            && !self.allow_writes.iter().any(|(a, pattern)| {
+        self.is_target(req.host) && !self.may_send(req)
+    }
+
+    /// Whether `req` may go on to its real backend: anything but a write, or a write an `allow_writes` entry lets
+    /// through. The host needn't be a target of this session: another one may have had it decrypted.
+    pub fn may_send(&self, req: &Request<'_>) -> bool {
+        !self.write_block
+            || !is_write(req.method)
+            // A path that climbs (`/pay/../admin`) could match an entry here and be another path to the server.
+            || self.allow_writes.iter().any(|(a, pattern)| {
                 a.host.as_deref().is_none_or(|h| host_matches(h, req.host)) && a.method.contains(req.method) && pattern.matches(req.path)
-            })
+            }) && !climbs(req.path) && !names_another_host(req)
     }
 
     /// Is this host one we decrypt? With no targets listed, any host a rule names counts.
@@ -464,7 +478,7 @@ impl Engine {
             })
             .collect();
         let result = if !decrypted {
-            "tunnelled unread: the host is not a target, so no rule sees it".to_string()
+            "tunnelled unread: the host is not a target, so no rule sees it (unless another session targets it: then it is forwarded, and a write needs this session's allow_writes)".to_string()
         } else {
             match self.decide(req, now) {
                 Decision::Rule { rule_id, .. } => format!("handled by {rule_id}"),

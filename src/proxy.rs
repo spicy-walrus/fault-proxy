@@ -356,13 +356,11 @@ where
     let http = HttpServer::auto(shared.scope.clone())
         .service((RemoveRequestHeaderLayer::hop_by_hop(), RemoveResponseHeaderLayer::hop_by_hop()).into_layer(handler));
     let http = Shaken { http, sent: sent.clone() };
-    let mut served = TlsAcceptorLayer::new(tls).into_layer(http).serve(io).await;
+    let served = TlsAcceptorLayer::new(tls).into_layer(http).serve(io).await;
     // A client can also refuse the certificate once the handshake is over (OkHttp's pins, newer curl): it leaves unheard.
+    // No error, so no line in the log: a browser's spare connections end like this too.
     if hello.load(Ordering::Relaxed) && sent.get().is_none_or(|sent| sent.read() == 0) {
-        served = served.and(Err("the connection ended after the TLS handshake, before a request".into()));
-        if let Err(e) = &served {
-            visit.handshake_failed(&host, &**e);
-        }
+        visit.handshake_failed(&host, served.as_ref().err().map(|e| &**e as _));
     }
     served.map_err(|e| anyhow!("{e}"))
 }

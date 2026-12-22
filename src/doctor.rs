@@ -208,7 +208,8 @@ fn traffic(d: &Device) -> Vec<Check> {
         }
     }
     if let Some(f) = &d.handshake_failed
-        && d.decrypted.as_ref().is_none_or(|ok| f.ms_ago < ok.ms_ago)
+        // An app that works leaves unused connections behind too: without an alert, those are no problem.
+        && d.decrypted.as_ref().is_none_or(|ok| f.ms_ago < ok.ms_ago && (f.alert.is_some() || f.host != ok.host))
     {
         let ago = f.ms_ago / 1000;
         const TRUST: &str = "trust the CA on the device, and in the app's debug build on Android (docs/testable-apps.md); an app that pins its certificate can't be decrypted";
@@ -591,6 +592,10 @@ mod tests {
             assert_eq!(c.problem.as_ref().unwrap().contains("refused our certificate"), blames_it, "{alert}");
             assert!(c.detail.contains(alert), "{c:?}");
         }
+        assert!(traffic(&device(Some((4000, None)), Some(9000))).is_empty(), "a spare connection of an app that works");
+        let mut elsewhere = device(Some((4000, None)), Some(9000));
+        elsewhere.decrypted.as_mut().unwrap().host = "other.test".into();
+        assert_eq!(traffic(&elsewhere).len(), 1, "a request to another host says nothing of this one");
         let ended = &traffic(&device(Some((4000, None)), None))[0];
         assert!(ended.detail.contains("gave no reason") && !ended.problem.as_ref().unwrap().contains("certificate"), "{ended:?}");
     }

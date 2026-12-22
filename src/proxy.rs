@@ -423,11 +423,11 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         let req = request(reuse);
         let probe = reuse.filter(|_| bytes.is_empty()).map(|_| req.extensions().insert_arc(Arc::<Attempt>::default()));
         let result = client.serve(req).await;
-        if probe.is_some_and(|p| p.retry(&result)) {
-            client.serve(request(None)).await
-        } else {
-            result
-        }.map_err(|e| anyhow!("{e}").into())
+        let mut resp = if probe.is_some_and(|p| p.retry(&result)) { client.serve(request(None)).await } else { result }.map_err(|e| anyhow!("{e}"))?;
+        // "I also speak HTTP/3": the app would remember that for a day or more, and HTTP/3 goes past an HTTP proxy. (The
+        // HTTP/2 frame that says the same never gets here: Rama's client drops it unless an observer asks for it.)
+        resp.headers_mut().remove(header::ALT_SVC);
+        Ok(resp)
     };
 
     let result: Result<Response, BoxError> = async {

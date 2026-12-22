@@ -80,6 +80,9 @@ long-lived. A `merge` or `set` needs the whole body, up to 8 MB. If it can't be 
 pointer is missing, the body is over 8 MB or ends with an error), the original is passed on whole (what was read
 first, then the rest) and the flow is marked `rewrite-skipped`; the rule's `on_error: fail` turns that into a 502.
 
+Every reply passed on from a backend, with a rule or without, loses its `Alt-Svc` header: it invites the app to HTTP/3,
+which goes past the proxy. One that a rule sets stays.
+
 ### `fail` — connection-level faults
 
 | `fail.kind` | Effect |

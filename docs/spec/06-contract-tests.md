@@ -88,6 +88,7 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
     undone too.
 46. Attaching names the apps in running Simulators that remember an HTTP/3 route to a target, and says when it can't look.
     `doctor` also warns until the session has seen a decrypted request.
+47. A forwarded reply never carries the backend's `Alt-Svc`, whatever a rule does with it; one a rule sets itself stays.
 
 ## MCP
 

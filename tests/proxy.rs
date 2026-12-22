@@ -147,6 +147,7 @@ async fn upstream(scope: &rama::graceful::Scope, connections: Arc<AtomicUsize>, 
                         if req.uri().request_target() == "/close" {
                             resp.headers_mut().insert("connection", "close".parse().unwrap());
                         }
+                        resp.headers_mut().insert("alt-svc", rama::http::HeaderValue::from_static("h3=\":443\"; ma=86400"));
                         resp.headers_mut().insert("etag", rama::http::HeaderValue::from_static("\"v1\""));
                         Ok::<_, Infallible>(resp)
                     }
@@ -2476,4 +2477,32 @@ async fn retarget_after_dial_before_the_first_byte_still_decrypts() {
     assert!(tokio::time::timeout(Duration::from_secs(2), upstream.read_u8()).await.unwrap().is_err());
     let _tls = tls_on(client, &h.proxy_ca).await.unwrap();
     assert_eq!(default_summary(&h).total, 0, "nothing tunnelled");
+}
+
+#[tokio::test]
+async fn an_app_is_never_told_to_go_past_the_proxy_over_http3() {
+    // [47] Every way a real reply is passed on, over both versions. What a rule sets itself is the tester's.
+    let rules = "rules:
+  - { match: { path: /rewritten }, forward: { rewrite: { status: 202 } } }
+  - { match: { path: /body }, forward: { rewrite: { merge: { items: [] } } } }
+  - { match: { path: /throttled }, throttle: { down_kbps: 640 } }
+  - { match: { path: /latency }, throttle: { latency_ms: 1 } }
+  - { match: { path: /drip }, fail: { kind: slow_body, bytes_per_sec: 100000 } }
+  - { match: { path: /set }, forward: { rewrite: { headers: { alt-svc: clear } } } }
+  - { match: { path: /own }, respond: { status: 200, headers: { alt-svc: clear } } }
+";
+    let h = harness(&format!("{TARGET}{rules}"), false).await;
+    for version in ["--http1.1", "--http2"] {
+        for (path, own) in [("/plain", false), ("/rewritten", false), ("/body", false), ("/throttled", false), ("/latency", false), ("/drip", false), ("/set", true), ("/own", true)] {
+            let out = tokio::process::Command::new("curl")
+                .args(["-sk", "-m", "10", version, "--noproxy", "", "--suppress-connect-headers", "-D", "-", "-o", "/dev/null", "--proxy", &format!("http://{}", h.proxy), &format!("https://localhost:{}{path}", h.upstream_port)])
+                .output()
+                .await
+                .unwrap();
+            let head = String::from_utf8(out.stdout).unwrap().to_ascii_lowercase();
+            assert!(head.starts_with(if version == "--http2" { "http/2 20" } else { "http/1.1 20" }), "{version} {path}: {head}");
+            let told: Vec<_> = head.lines().filter(|l| l.starts_with("alt-svc")).collect();
+            assert_eq!(told, if own { vec!["alt-svc: clear"] } else { vec![] }, "{version} {path}");
+        }
+    }
 }

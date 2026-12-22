@@ -212,11 +212,11 @@ fn traffic(d: &Device) -> Vec<Check> {
     {
         let ago = f.ms_ago / 1000;
         const TRUST: &str = "trust the CA on the device, and in the app's debug build on Android (docs/testable-apps.md); an app that pins its certificate can't be decrypted";
-        const ENDED: &str = "A TLS connection ended before it was set up.";
+        const ENDED: &str = "A TLS connection ended before the app sent a request.";
         let (problem, detail, fix) = match f.alert.as_deref() {
             Some(alert) if REFUSALS.contains(&alert) => ("An app refused our certificate.", format!("{} {ago} s ago: the app answered with the TLS alert {alert}", f.host), TRUST.to_string()),
             Some(alert) => (ENDED, format!("{} {ago} s ago: the app sent the TLS alert {alert}, which doesn't blame the certificate", f.host), "try the request again; if it keeps failing, look up that alert".into()),
-            None => (ENDED, format!("{} {ago} s ago, and the app gave no reason: it may have refused our certificate, cancelled the request, or offered no TLS version or cipher we have", f.host), format!("try the request again. If every one ends like this: {TRUST}")),
+            None => (ENDED, format!("{} {ago} s ago, and the app gave no reason: it may have refused our certificate (one that pins its own often leaves like this), cancelled the request, never used the connection, or offered no TLS version or cipher we have", f.host), format!("try the request again. If every one ends like this: {TRUST}")),
         };
         out.push(bad(Kind::TlsHandshake, &format!("tls {}", d.id), Status::Warn, problem, detail, &fix));
     }

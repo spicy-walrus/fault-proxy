@@ -372,15 +372,15 @@ export interface Decrypted {
   ms_ago: number;
 }
 /**
- * A TLS handshake the client began and didn't finish.
+ * A TLS connection that ended before the client sent anything in it: during the handshake, or right after.
  */
 export interface HandshakeFailed {
   /**
    * The TLS alert the client answered with. `UnknownCA`, `BadCertificate`, `CertificateUnknown`, `CertificateExpired`,
    * `CertificateRevoked`, `UnsupportedCertificate` and `AccessDenied` mean the app refused the certificate: it
    * doesn't trust the CA, or pins its own. Any other means something else went wrong. Absent: the app gave no
-   * reason. Some refuse a certificate that way, any app that cancels a request looks the same, and so does one that
-   * offers no TLS version or cipher we have.
+   * reason. Some refuse a certificate that way, often those that pin their own. An app that cancels a request, never
+   * uses a connection it opened, or offers no TLS version or cipher we have looks the same.
    */
   alert?: string;
   host: string;

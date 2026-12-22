@@ -2770,7 +2770,7 @@ async fn a_refused_certificate_shows_the_clients_alert_and_a_decrypted_request_i
 }
 
 #[tokio::test]
-async fn a_handshake_that_just_ends_has_no_alert_and_an_unused_connection_or_a_reset_fault_is_no_failure() {
+async fn a_client_that_leaves_without_a_word_has_no_alert_and_an_unused_connection_or_a_reset_fault_is_no_failure() {
     let h = harness("version: 1\ntargets: [localhost]\nrules:\n  - id: r\n    match: { path: /reset }\n    fail: { kind: reset }\n", true).await;
     let connected = async || {
         let mut sock = TcpStream::connect(h.proxy).await.unwrap();
@@ -2789,8 +2789,8 @@ async fn a_handshake_that_just_ends_has_no_alert_and_an_unused_connection_or_a_r
     assert_eq!(d.handshake_failed, None, "our own fault, after the handshake");
     assert!(d.decrypted.is_some(), "and the request was read");
 
-    // The certificate accepted, then no request, or none that can be read: not a failed handshake either.
-    for sent in [&b""[..], b"\0nonsense\r\n\r\n", b"GET / HT"] {
+    // The certificate accepted, then a request that can't be read: not a failed handshake either.
+    for sent in [&b"\0nonsense\r\n\r\n"[..], b"GET / HT"] {
         let mut tls = tls_via(h.proxy, 443, &h.proxy_ca).await.unwrap();
         tls.write_all(sent).await.unwrap();
         tls.flush().await.unwrap();
@@ -2809,6 +2809,18 @@ async fn a_handshake_that_just_ends_has_no_alert_and_an_unused_connection_or_a_r
     drop(sock);
     let failed = the_device(&h, |d| d.handshake_failed.is_some()).await.handshake_failed.unwrap();
     assert_eq!(failed.alert, None);
+}
+
+#[tokio::test]
+async fn a_client_that_finishes_the_handshake_and_leaves_without_a_byte_is_reported() {
+    // OkHttp checks its pins, and curl 8.18 the certificate, only once the handshake is over. They then hang up.
+    let h = harness(TARGET, true).await;
+    let tls = tls_via(h.proxy, 443, &h.proxy_ca).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(the_device(&h, |_| true).await.handshake_failed, None, "it is still there, and may yet ask");
+    drop(tls);
+    let failed = the_device(&h, |d| d.open_connections == 0).await.handshake_failed.unwrap();
+    assert_eq!((failed.host.as_str(), failed.alert), ("localhost", None));
 }
 
 #[tokio::test]

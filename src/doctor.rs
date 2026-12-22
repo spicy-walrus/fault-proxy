@@ -437,8 +437,8 @@ pub fn android_proxy(serial: &str, proxy: &str, global: bool, lan: Option<IpAddr
     let clear = if global && !paste { "clear the device's global http_proxy setting with adb; no command is shown, because its serial or proxy has characters a shell would act on".to_string() } else if global { put(":0") } else { "on the device: Wi-Fi → this network → Proxy → None (or this machine's address)".to_string() };
     let parts = proxy.rsplit_once(':');
     let here = parts.is_some_and(|(host, _)| host == "10.0.2.2" || host == "127.0.0.1" || lan.is_some_and(|ip| ip.to_string() == host));
-    let Some(ports) = ports.or((!here).then_some(&[])) else {
-        return bad(KIND, &name, Status::Warn, "doctor can't tell whether this device is in use.", format!("proxy {proxy} is this machine, and the daemon didn't say which ports are its own"), ASK_FIRST).on(id);
+    let Some(ports) = ports else {
+        return bad(KIND, &name, Status::Warn, "doctor can't tell whether this device is in use.", format!("proxy {proxy}, and the daemon didn't say which ports are its own"), ASK_FIRST).on(id);
     };
     let live = parts.and_then(|(_, port)| port.parse::<u16>().ok()).is_some_and(|p| ports.contains(&p));
     let check = match (parts, here, live) {

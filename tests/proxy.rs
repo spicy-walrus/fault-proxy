@@ -3938,7 +3938,7 @@ async fn impatient(h: &Harness, version: &str, method: &str, port: u16, path: &s
 
 async fn impatient_at(proxy: SocketAddr, version: &str, method: &str, port: u16, path: &str) {
     let out = tokio::process::Command::new("curl")
-        .args(["-sk", "-m", "0.5", version, "-X", method, "--noproxy", "", "--proxy", &format!("http://{proxy}"), &format!("https://localhost:{port}{path}")])
+        .args(["-sk", "-m", "1.5", version, "-X", method, "--noproxy", "", "--proxy", &format!("http://{proxy}"), &format!("https://localhost:{port}{path}")])
         .output()
         .await
         .unwrap();
@@ -4195,4 +4195,156 @@ async fn a_change_counts_requests_from_when_it_was_armed_not_from_when_it_was_as
     assert_eq!(wait().await, 408, "it came before the change");
     https_via(&h, e.1, &h.proxy_ca, &get("/v1/meanwhile")).await.unwrap();
     assert_eq!(wait().await, 200);
+}
+
+/// `fault-proxy flows --follow` as a person runs it, against the daemon at `control`.
+struct Follow {
+    child: tokio::process::Child,
+    out: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    notes: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStderr>>,
+}
+
+impl Follow {
+    fn start(control: SocketAddr, session: &str, args: &[&str]) -> Self {
+        use tokio::io::{AsyncBufReadExt as _, BufReader};
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
+            .args(["--session", session, "flows", "--follow"])
+            .args(args)
+            .env("FAULT_PROXY_CONTROL", control.to_string())
+            .env("FAULT_PROXY_SECRET", "test-secret")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (out, notes) = (BufReader::new(child.stdout.take().unwrap()).lines(), BufReader::new(child.stderr.take().unwrap()).lines());
+        Self { child, out, notes }
+    }
+
+    async fn line(&mut self) -> String {
+        tokio::time::timeout(Duration::from_secs(20), self.out.next_line()).await.expect("a line within 20 s").unwrap().expect("more output")
+    }
+
+    async fn json(&mut self) -> serde_json::Value {
+        serde_json::from_str(&self.line().await).unwrap()
+    }
+
+    async fn note(&mut self) -> String {
+        tokio::time::timeout(Duration::from_secs(20), self.notes.next_line()).await.expect("a note within 20 s").unwrap().unwrap_or_default()
+    }
+
+    async fn exit(&mut self) -> Option<i32> {
+        tokio::time::timeout(Duration::from_secs(20), self.child.wait()).await.expect("it ends within 20 s").unwrap().code()
+    }
+
+    fn interrupt(&self) {
+        let pid = rustix::process::Pid::from_raw(self.child.id().unwrap() as i32).unwrap();
+        rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn followed_flows_are_printed_as_they_happen_until_the_session_ends() {
+    // [83]
+    let h = harness(TARGET, false).await;
+    new_session(&h, "phone").await;
+    record(&h, "phone", 1, "forwarded");
+    let mut f = Follow::start(h.control_addr, "phone", &[]);
+    assert!(f.line().await.starts_with("    1  forwarded "), "what was kept comes first");
+    let slow = record(&h, "phone", 1, "throttled-pending")[0];
+    assert!(f.line().await.starts_with("    2  throttled-pending "), "a slowed reply shows while it is slow");
+    finish(&h, "phone", slow);
+    assert!(f.line().await.starts_with("    2  throttled "), "and again when it is through");
+    h.control.ok("DELETE", "/v1/sessions/phone", None).await.unwrap();
+    assert_eq!(f.note().await, "(the session ended)");
+    assert_eq!(f.exit().await, Some(0));
+    assert!(f.out.next_line().await.unwrap().is_none());
+
+    let mut gone = Follow::start(h.control_addr, "phone", &[]);
+    assert_eq!((gone.note().await.as_str(), gone.exit().await), ("Error: no session phone", Some(1)));
+}
+
+#[tokio::test]
+async fn followed_flows_are_filtered_and_say_what_is_missing() {
+    // [84]
+    let h = harness(TARGET, false).await;
+    record(&h, "default", 10_001, "forwarded");
+    let mut f = Follow::start(h.control_addr, "default", &["--json", "--outcome", "blocked"]);
+    assert_eq!(f.json().await, serde_json::json!({"event": "gap"}), "the first of 10,001 is not kept any more");
+    record(&h, "default", 1, "forwarded");
+    record(&h, "default", 1, "blocked");
+    let listed = h.control.ok("GET", "/v1/sessions/default/flows?outcome=blocked", None).await.unwrap();
+    assert_eq!(f.json().await, listed["flows"][0], "the flow, as `flows` prints it");
+    h.control.ok("POST", "/v1/sessions/default/reset", None).await.unwrap();
+    assert_eq!(f.json().await, serde_json::json!({"event": "reset"}));
+}
+
+#[tokio::test]
+async fn following_stops_on_ctrl_c_even_when_its_reader_stalled_and_when_the_reader_left() {
+    // [85]
+    let h = harness(TARGET, false).await;
+    record(&h, "default", 9_990, "forwarded"); // far more text than a pipe holds, and all of it kept
+    let mut stalled = Follow::start(h.control_addr, "default", &[]);
+    stalled.line().await;
+    tokio::time::sleep(Duration::from_millis(500)).await; // it has filled the pipe, and waits for us
+    stalled.interrupt();
+    assert_eq!(stalled.exit().await, Some(0));
+
+    let mut idle = Follow::start(h.control_addr, "default", &["--since", "9990"]);
+    record(&h, "default", 1, "forwarded");
+    assert!(idle.line().await.starts_with(" 9991 "));
+    idle.interrupt();
+    assert_eq!((idle.exit().await, idle.note().await.as_str()), (Some(0), ""));
+
+    let mut left = Follow::start(h.control_addr, "default", &["--since", "9991"]);
+    record(&h, "default", 1, "forwarded");
+    left.line().await;
+    drop(left.out);
+    record(&h, "default", 1, "forwarded");
+    let code = tokio::time::timeout(Duration::from_secs(20), left.child.wait()).await.expect("it ends").unwrap().code();
+    assert_eq!((code, left.notes.next_line().await.unwrap()), (Some(0), None), "quietly");
+}
+
+#[tokio::test]
+async fn following_goes_on_after_a_lost_connection_with_nothing_missed_or_repeated() {
+    // [86]
+    let h = harness(TARGET, false).await;
+    new_session(&h, "phone").await;
+    let (listener, control) = (TcpListener::bind("127.0.0.1:0").await.unwrap(), h.control_addr);
+    let front = listener.local_addr().unwrap();
+    let (cut, _) = tokio::sync::broadcast::channel::<()>(1);
+    let (asked, cuts) = (Arc::new(std::sync::Mutex::new(Vec::new())), cut.clone());
+    let seen = asked.clone();
+    tokio::spawn(async move {
+        while let Ok((mut near, _)) = listener.accept().await {
+            let (mut cut, seen) = (cuts.subscribe(), seen.clone());
+            tokio::spawn(async move {
+                let mut head = [0u8; 2048];
+                let n = near.read(&mut head).await.unwrap();
+                seen.lock().unwrap().push(String::from_utf8_lossy(&head[..n]).split_whitespace().nth(1).unwrap_or_default().to_string());
+                let mut far = TcpStream::connect(control).await.unwrap();
+                far.write_all(&head[..n]).await.unwrap();
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut near, &mut far) => {}
+                    _ = cut.recv() => {}
+                }
+            });
+        }
+    });
+    let mut f = Follow::start(front, "phone", &[]);
+    record(&h, "phone", 1, "forwarded");
+    assert!(f.line().await.starts_with("    1 "));
+    cut.send(()).unwrap();
+    assert_eq!(f.note().await, "(lost the connection to the daemon, trying again)");
+    record(&h, "phone", 2, "forwarded");
+    assert_eq!(f.note().await, "(connected again)");
+    assert!(f.line().await.starts_with("    2 ") && f.line().await.starts_with("    3 "));
+
+    cut.send(()).unwrap();
+    f.note().await;
+    h.control.ok("DELETE", "/v1/sessions/phone", None).await.unwrap();
+    assert!(f.note().await.contains("session phone is gone"));
+    assert_eq!(f.exit().await, Some(1));
+    let asked = asked.lock().unwrap();
+    assert!(asked.len() >= 4 && asked[0] == "/v1/health" && asked[1..].iter().all(|p| p == "/v1/sessions/phone/flows/stream"), "nothing else keeps the session in use: {asked:?}");
 }

@@ -14,6 +14,7 @@ One binary, `fault-proxy`. Every command that talks to a running daemon uses the
 | `fault-proxy rules explain FILE METHOD URL [--header 'Name: value']... [--body JSON]` | Which rule would handle that request, and why the others don't (no daemon, no counters) |
 | `fault-proxy rules explain --flow ID` | What the session's armed rules would do now with a request already seen. [Nothing is sent or counted](02-control-api.md#dry-run-of-a-flow) |
 | `fault-proxy flows [--path P] [--method M] [--status N] [--rule R] [--outcome O] [--since ID] [--limit N]` / `flow ID [--curl]` | Flows, newest first (redacted); with `--since`, the oldest page after that id, so polling skips nothing still kept (the newest 10,000 per session; a paced flow changes in place, re-read it by id) |
+| `fault-proxy flows --follow [filters] [--since ID] [--json]` | A line per request as it happens, after those still kept: see [Following](#flows---follow) |
 | `fault-proxy wait --path P [--method M] [--count n] [--timeout-ms 30000]` | Until requests matching arrive (from the last arm or reset) |
 | `fault-proxy mark` | A mark in the session's time, to take right before an action |
 | `fault-proxy wait-flow [--rule R] [--host H] [--status N] [--outcome O] [--path P] [--method M] [--since ID] [--after MARK] [--count n] [--timeout-ms 30000]` | Until flows with a final outcome match: the fault was served by that rule, the retry forwarded. `--after MARK`: only requests started after the mark |
@@ -31,8 +32,31 @@ One binary, `fault-proxy`. Every command that talks to a running daemon uses the
 
 The global `--session S` (or `FAULT_PROXY_SESSION`) picks the session commands act on; `default` otherwise.
 
-Planned, not built: `summary --junit`, `flows --follow`, `record start|stop`, lint warnings for overlapping or
+Planned, not built: `summary --junit`, `record start|stop`, lint warnings for overlapping or
 unreachable rules, `doctor --device`.
+
+## What `serve` prints
+
+The addresses go to stdout, problems to stderr. A program that starts `serve` may leave either unread: a line never holds the
+daemon up. Up to 256 KB of text waits for each; past that the oldest lines go, and `(N line(s) dropped: ...)` stands where
+they were, also for lines that could not be written (a full disk). When it stops, `serve` keeps only the last 8 KB of what
+still waits, and gives each stream up to a second to take it: a slow reader gets the end. One that starts to read after the
+exit gets what the pipe held, and if that was full (about 64 KB), those are its oldest lines.
+
+## `flows --follow`
+
+```
+   12  served            GET     503      12 ms  api.example.com/v1/bills
+```
+
+Id, outcome, method, status, time taken, address. A slowed reply and a tunnel are shown when they start and get a second line, with the
+same id, when they end. The filters are those of `flows`; `--limit` is refused.
+
+- Missed requests, a reset, a lost connection and the session's end are said on stderr. The command connects again by itself and goes on where it was.
+- `--json`: each line is a flow, as `flows` prints it. `{"event": "gap"}` (requests are missing here; also said at the start of a session with more than 10,000, whatever `--since` is), `{"event": "reset"}` (a new run: ids may start
+  again) and `{"event": "end"}` stand between them.
+- Exit 0 when the session ends, on Ctrl+C, and when the reader of the output has gone (noticed at the next line). Exit 1 without such a session.
+- Like any [stream](02-control-api.md#following-flows), it keeps its session from expiring for as long as it runs.
 
 ## `doctor` checks
 

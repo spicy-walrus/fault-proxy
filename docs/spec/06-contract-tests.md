@@ -150,6 +150,13 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 81. A `truncate` that cut nothing leaves one row when the app leaves meanwhile: `forwarded` with a `reason`, or `abandoned`.
 82. A request made while a change is being compared came before it: a wait doesn't count it.
 
+## Following on the command line
+
+83. `flows --follow` prints what is kept, then each request as it happens; a slowed one again when it ends. It exits 0 when the session ends.
+84. It takes the filters of `flows`, says where requests are missing, and prints with `--json` what `flows` prints.
+85. Ctrl+C ends it with 0, also while its reader has stalled. So does a reader that left, at the next line.
+86. After a lost connection it goes on with nothing missed or repeated, and asks the session for nothing but its stream. A session gone meanwhile is an error.
+
 ## MCP
 
 23. Every tool in [03](03-mcp.md)'s tables (not its planned list) is listed with the documented annotations.

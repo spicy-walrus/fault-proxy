@@ -72,7 +72,11 @@ impl Bench {
     }
 
     fn serve_with(&self, port: &str, stderr: Stdio) -> Daemon {
-        let mut child = self.command(&["serve", "--port", port, "--control-port", "0"]).stdout(Stdio::piped()).stderr(stderr).spawn().unwrap();
+        self.start(self.command(&["serve", "--port", port, "--control-port", "0"]).stderr(stderr))
+    }
+
+    fn start(&self, serve: &mut Command) -> Daemon {
+        let mut child = serve.stdout(Stdio::piped()).spawn().unwrap();
         let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok);
         let control = lines.find_map(|l| l.trim().strip_prefix("control ").and_then(|r| r.split_whitespace().next().map(str::to_string))).unwrap();
         Daemon { child, _stdout: Box::new(lines), control }
@@ -121,9 +125,9 @@ impl Bench {
         trusting(roots)
     }
 
-    /// GET https://api.example.test/x by the session's port, trusting the CA.
-    fn curl(&self, port: &Value) -> bool {
-        Command::new("/usr/bin/curl").env_clear().arg("--cacert").arg(self.dir.join("home/ca.pem")).args(["-sS", "-m", "10", "-o", "/dev/null", "--noproxy", "", "--proxy", &format!("http://127.0.0.1:{port}"), "https://api.example.test/x"]).output().unwrap().status.success()
+    /// GET https://api.example.test/`path` by the session's port, trusting the CA.
+    fn curl(&self, port: &Value, path: &str) -> bool {
+        Command::new("/usr/bin/curl").env_clear().arg("--cacert").arg(self.dir.join("home/ca.pem")).args(["-sS", "--fail-early", "-m", "10", "-o", "/dev/null", "--noproxy", "", "--proxy", &format!("http://127.0.0.1:{port}"), &format!("https://api.example.test/{path}")]).output().unwrap().status.success()
     }
 }
 
@@ -164,8 +168,90 @@ fn spare_connections_never_fill_a_log_nobody_reads() {
             s.spawn(|| (0..150).try_for_each(|_| handshake(port, &config)).unwrap());
         }
     });
-    assert!(b.curl(port), "still answering");
+    assert!(b.curl(port, "x"), "still answering");
     assert_eq!(b.devices(&d.control)[0]["handshake_failed"]["host"], "api.example.test", "and they were seen");
+}
+
+#[test]
+fn a_log_nobody_reads_never_stops_the_daemon_and_a_slow_reader_still_gets_its_end() {
+    // Lines of about 200 bytes; how long the reader waits after SIGTERM, and what it reads each 100 ms until the exit.
+    let (soon, slow, after_exit) = ((300, u64::MAX), (0, 2048), (0, 0));
+    for (lines, (wait, pace)) in [(1000, soon), (1000, slow), (200, after_exit), (1000, after_exit)] {
+        let case = format!("{lines}-{wait}-{pace}");
+        let b = Bench::new(&format!("log-{case}"), &[]);
+        // Every request but /x fails, with a line: nothing listens at its next proxy.
+        let mut d = b.start(b.command(&["serve", "--port", "0", "--control-port", "0", "--upstream-proxy", "127.0.0.1:1"]).stderr(Stdio::piped()));
+        let made: Value = serde_json::from_str(&b.ok(&d, &["session", "new", "a", "--port", "0", "--rules", b.dir.join("rules.yaml").to_str().unwrap()])).unwrap();
+        let port = &made["port"];
+        assert!(b.curl(port, &format!("y[1-{lines}]")), "{case}: failed requests are answered"); // over one connection
+        assert!(b.curl(port, "x"), "{case}: the proxy answers");
+        assert_eq!(b.devices(&d.control)[0]["decrypted"]["host"], "api.example.test", "{case}: and the control API");
+
+        assert!(Command::new("kill").args(["-TERM", &d.child.id().to_string()]).status().unwrap().success());
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+        let (mut pipe, mut said) = (d.child.stderr.take().unwrap(), vec![]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while d.child.try_wait().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "{case}: it never ended");
+            (&mut pipe).take(pace).read_to_end(&mut said).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(d.child.wait().unwrap().code(), Some(0));
+        pipe.read_to_end(&mut said).unwrap();
+        let said = String::from_utf8(said).unwrap();
+        let arrived = said.lines().filter(|l| l.starts_with("upstream GET api.example.test: ")).count();
+        let dropped: usize = said.lines().filter_map(|l| l.strip_prefix('(')?.split_once(" line(s) dropped")?.0.parse::<usize>().ok()).sum();
+        if (lines, pace) == (1000, 0) {
+            assert!(said.len() > 60_000 && dropped == 0, "{case}: a full pipe takes no more, so its oldest lines are all there is: {arrived}, {dropped}");
+        } else {
+            assert_eq!(arrived + dropped, lines, "{case}: the last line arrived, and what is missing is counted");
+        }
+    }
+}
+
+#[test]
+fn a_daemon_starts_and_stops_when_its_output_is_stuck_or_closed() {
+    let b = Bench::new("stuck", &[]);
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = |l: &std::net::TcpListener| l.local_addr().unwrap().port().to_string();
+    let serve = |port: &str| b.command(&["serve", "--port", "0", "--control-port", port]);
+    let ends = |child: &mut Child| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status.code();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        child.kill().unwrap();
+        panic!("it never ended");
+    };
+    // A pipe that is full before the daemon starts: whoever fills it waits, until the reader goes.
+    let (_unread, full) = std::io::pipe().unwrap();
+    let mut filler = full.try_clone().unwrap();
+    std::thread::spawn(move || while filler.write_all(&[b'x'; 4096]).is_ok() {});
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let mut taken = serve(&port(&free)).stdout(Stdio::null()).stderr(full.try_clone().unwrap()).spawn().unwrap();
+    assert_eq!(ends(&mut taken), Some(1), "the control port is taken");
+
+    let (gone, closed) = std::io::pipe().unwrap();
+    drop(gone);
+    for (what, stdout) in [("stuck", full), ("closed", closed)] {
+        // It can't say which port it got, so it is given a free one. Another program may take that first: then the next.
+        let (mut child, answers) = (1..=5)
+            .find_map(|attempt| {
+                let port = port(&std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+                let mut child = serve(&port).stdout(stdout.try_clone().unwrap()).stderr(Stdio::null()).spawn().unwrap();
+                let answers = (0..200).any(|_| {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    child.try_wait().unwrap().is_none() && b.run(&format!("127.0.0.1:{port}"), &["device", "list"]).status.success()
+                });
+                (answers || attempt == 5 || child.try_wait().unwrap().is_none()).then_some((child, answers))
+            })
+            .unwrap();
+        let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
+        assert_eq!((answers, ends(&mut child)), (true, Some(0)), "{what}");
+    }
 }
 
 #[test]
@@ -190,7 +276,7 @@ fn a_spare_connection_hides_no_refusal_and_is_no_problem_beside_a_request_that_w
     spare();
     assert_eq!((problem().as_deref(), alert()), (Some("A TLS connection ended before the app sent a request."), Value::Null));
 
-    assert!(b.curl(&port));
+    assert!(b.curl(&port, "x"));
     spare();
     assert_eq!(problem(), None, "an app that works leaves spares behind too");
     let seen = b.devices(&d.control).remove(0);
@@ -343,7 +429,7 @@ fn traffic_is_a_devices_only_while_its_port_is_its_own() {
     refuse(&one["port"]);
     let refused = &b.checks(&d, "tls_handshake")[0];
     assert!(refused["problem"] == "An app refused our certificate." && refused["detail"].as_str().unwrap().contains("UnknownCA"), "{refused}");
-    assert!(b.curl(&one["port"]));
+    assert!(b.curl(&one["port"], "x"));
     assert_eq!(b.checks(&d, "tls_handshake"), Vec::<Value>::new(), "a newer request was read");
     let all = b.devices(&d.control);
     assert!(all.len() == 1 && all[0]["decrypted"]["host"] == "api.example.test", "one row, not another for its port: {all:?}");
@@ -360,7 +446,7 @@ fn traffic_is_a_devices_only_while_its_port_is_its_own() {
     b.ok(&d, &["device", "detach", SERIAL]);
     let left = b.devices(&d.control).remove(0);
     assert!(left["shared"] == false && left["decrypted"].is_null(), "{left}");
-    assert!(b.curl(&left["port"]));
+    assert!(b.curl(&left["port"], "x"));
     assert_eq!(b.devices(&d.control)[0]["decrypted"]["host"], "api.example.test");
 }
 
@@ -396,7 +482,7 @@ fn a_devices_name_stays_out_of_the_log_the_har_and_the_saved_run() {
     assert!(peer["status"] == "warn" && peer["device"] == "wireguard:privatepeer", "{peer}");
     let port = listed.iter().find(|x| x["kind"] == "android").unwrap()["port"].clone();
     refuse(&port);
-    assert!(b.curl(&port));
+    assert!(b.curl(&port, "x"));
     let har = b.ok(&d, &["--session", "a", "har"]) + &b.ok(&d, &["--session", "a", "flows"]);
     assert!(har.contains("api.example.test"), "{har}");
     let log = std::fs::read_to_string(b.dir.join("log")).unwrap();

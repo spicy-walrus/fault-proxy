@@ -126,6 +126,7 @@ mod tests {
             to: None,
             duration_ms: 42,
             arm: None,
+            reason: None,
             started: None,
             receive_ms: None,
             change: 0,

@@ -411,6 +411,11 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     if no_cache {
         crate::nocache::request(&method, &mut parts.headers);
     }
+    if let Decision::Rule { action, .. } = &decision
+        && works_on_text(action)
+    {
+        parts.headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+    }
     let arm = match &decision {
         Decision::Rule { arm, .. } | Decision::NotAllowedThere { arm, .. } => Some(*arm),
         _ => None,
@@ -433,6 +438,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         to: to.as_ref().map(ToString::to_string),
         delayed: false,
         write_refused: false,
+        reason: None,
     };
     let upstream_error = |e: BoxError, rule: Option<&str>| -> Result<Response, BoxError> {
         if write && e.has_cause::<EndedWrite>() {
@@ -597,10 +603,10 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 if let Some(to) = &to {
                     name_real_host(resp.headers_mut(), to, &real);
                 }
-                let (resp, outcome) = rewrite_response(resp, &fw).await?;
+                let (resp, outcome, reason) = rewrite_response(resp, &fw).await?;
                 let outcome = if to.is_some() && outcome == "forwarded" { "rerouted" } else { outcome };
                 let delayed = fw.delay_ms > 0 || fw.response_delay_ms > 0;
-                shared.record(session, NewFlow { delayed, ..flow(Some(resp.status().as_u16()), outcome, Some(&rule_id)) }, started);
+                shared.record(session, NewFlow { delayed, reason, ..flow(Some(resp.status().as_u16()), outcome, Some(&rule_id)) }, started);
                 Ok(resp)
             }
             Action::Fail(f) => {
@@ -803,11 +809,21 @@ fn name_real_host(headers: &mut HeaderMap, to: &Destination, real: &str) {
     }
 }
 
-/// A `forward` rule's rewrite, applied to the real response.
-async fn rewrite_response(resp: Response, fw: &Forward) -> Result<(Response, &'static str), BoxError> {
-    let Some(rw) = &fw.rewrite else { return Ok((resp, "forwarded")) };
+/// Whether an action needs the real body as text: to change it, or to cut it at a byte the tester counted. The backend
+/// is then asked not to compress. Throttling is about the network, so it counts what is really sent.
+fn works_on_text(action: &Action) -> bool {
+    match action {
+        Action::Forward(fw) => fw.rewrite.as_ref().is_some_and(Rewrite::changes_body),
+        Action::Fail(f) => f.kind == FailKind::Truncate,
+        _ => false,
+    }
+}
+
+/// A `forward` rule's rewrite, applied to the real response: the outcome, and why the body was not rewritten.
+async fn rewrite_response(resp: Response, fw: &Forward) -> Result<(Response, &'static str, Option<String>), BoxError> {
+    let Some(rw) = &fw.rewrite else { return Ok((resp, "forwarded", None)) };
     if !rw.only_status.contains(&resp.status().as_u16()) {
-        return Ok((resp, "forwarded"));
+        return Ok((resp, "forwarded", None));
     }
     let (mut parts, body) = resp.into_parts();
     let apply_head = |parts: &mut rama::http::response::Parts| -> Result<(), BoxError> {
@@ -824,32 +840,38 @@ async fn rewrite_response(resp: Response, fw: &Forward) -> Result<(Response, &'s
         Ok(())
     };
     // Status and headers only: the body streams through untouched, however big or long-lived.
-    if rw.merge.is_none() && rw.set.is_empty() {
+    if !rw.changes_body() {
         apply_head(&mut parts)?;
-        return Ok((Response::from_parts(parts, body), "rewritten"));
+        return Ok((Response::from_parts(parts, body), "rewritten", None));
     }
     // A body rewrite needs the whole body: at most MAX_BODY of it, within REWRITE_READ_LIMIT. Too big (declared or
     // read), too slow, or an error: a rewrite that can't be done, handled like any other (`on_error`), with the body
     // passed on unchanged: what was read first, then the rest, then its trailers.
     let declared = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
     let read = if declared.is_some_and(|n| n > MAX_BODY) { Read { data: Bytes::new(), trailers: None, rest: Some(body), whole: false } } else { read_up_to(body, MAX_BODY, REWRITE_READ_LIMIT).await };
-    let rewritten = if read.whole { rewrite_body(&read.data, rw).ok() } else { None };
+    let rewritten = if read.whole { rewrite_body(&read.data, rw) } else { Err(anyhow!("the reply is over 8 MB, broke off, or took over 30 seconds")) };
     match rewritten {
-        Some(new_body) => {
+        Ok(new_body) => {
             apply_head(&mut parts)?;
             parts.headers.remove(header::CONTENT_LENGTH);
             // Trailers describe the original body (a checksum, say): not sent with a rewritten one.
-            Ok((Response::from_parts(parts, Body::from(new_body)), "rewritten"))
+            Ok((Response::from_parts(parts, Body::from(new_body)), "rewritten", None))
         }
-        None if fw.on_error == OnError::Fail => Ok((json_response(StatusCode::BAD_GATEWAY, r#"{"error":"rewrite-failed","by":"fault-proxy"}"#), "rewrite-failed")),
-        None => Ok((Response::from_parts(parts, read.into_body()), "rewrite-skipped")),
+        Err(e) => {
+            let coding = parts.headers.get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).filter(|c| read.whole && !c.eq_ignore_ascii_case("identity"));
+            let why = Some(coding.map_or_else(|| e.to_string(), |c| format!("the backend compressed its reply ({c}) although it was asked not to")));
+            if fw.on_error == OnError::Fail {
+                return Ok((json_response(StatusCode::BAD_GATEWAY, r#"{"error":"rewrite-failed","by":"fault-proxy"}"#), "rewrite-failed", why));
+            }
+            Ok((Response::from_parts(parts, read.into_body()), "rewrite-skipped", why))
+        }
     }
 }
 
 
 /// Apply a JSON merge patch (RFC 7386) and JSON Pointer sets to a JSON body.
 pub fn rewrite_body(body: &[u8], rw: &Rewrite) -> Result<Vec<u8>> {
-    if rw.merge.is_none() && rw.set.is_empty() {
+    if !rw.changes_body() {
         return Ok(body.to_vec());
     }
     let mut doc: Value = serde_json::from_slice(body).context("upstream body is not JSON")?;

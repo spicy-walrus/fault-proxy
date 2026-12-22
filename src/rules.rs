@@ -191,6 +191,13 @@ pub struct Rewrite {
     pub only_status: Vec<u16>,
 }
 
+impl Rewrite {
+    /// Whether it changes the body, not only the status and headers.
+    pub fn changes_body(&self) -> bool {
+        self.merge.is_some() || !self.set.is_empty()
+    }
+}
+
 fn only_200() -> Vec<u16> {
     vec![200]
 }

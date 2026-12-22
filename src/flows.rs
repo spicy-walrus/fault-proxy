@@ -28,6 +28,9 @@ pub struct Flow {
     /// `blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.
     /// A tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.
     pub outcome: String,
+    /// Why a rewrite was skipped or failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub rule: Option<String>,
     /// The server a rule sent this to instead of `host` (`forward.to`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -153,6 +156,7 @@ pub struct NewFlow {
     pub write_refused: bool,
     /// A rule held this request back.
     pub delayed: bool,
+    pub reason: Option<String>,
 }
 
 /// The daemon's time origin for marks: set when the first flow log is made (before any flow can be recorded), so
@@ -187,6 +191,7 @@ impl FlowLog {
             outcome: f.outcome,
             rule: f.rule,
             to: f.to,
+            reason: f.reason,
             duration_ms: started.elapsed().as_millis() as u64,
             started: Some(started),
             receive_ms: None,
@@ -643,6 +648,7 @@ mod tests {
             to: None,
             duration_ms: 1,
             arm: None,
+            reason: None,
             started: None,
             receive_ms: None,
             change: 0,

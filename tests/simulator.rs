@@ -76,7 +76,7 @@ impl Mac {
         std::fs::write(bin.join("order"), order).unwrap();
         std::fs::write(bin.join("location"), "Automatic\n").unwrap();
         std::fs::write(bin.join("booted"), r#"{"devices": {"iOS": []}}"#).unwrap();
-        for (name, text) in [("networksetup", include_str!("fake-networksetup.sh")), ("route", "#!/bin/sh\necho '   route to: default'\necho \"  interface: $(cat \"$(dirname \"$0\")/device\")\"\n"), ("xcrun", "#!/bin/sh\ncat \"$(dirname \"$0\")/booted\"\n")] {
+        for (name, text) in [("networksetup", include_str!("fake-networksetup.sh")), ("route", "#!/bin/sh\necho '   route to: default'\necho \"  interface: $(cat \"$(dirname \"$0\")/device\")\"\n"), ("xcrun", include_str!("fake-xcrun.sh"))] {
             std::fs::write(bin.join(name), text).unwrap();
             std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
         }
@@ -981,6 +981,37 @@ fn the_route_is_listed_as_one_device_while_attached() {
     assert!(now.len() == 1 && now[0]["id"] == "simulator" && now[0]["kind"] == "simulator" && now[0]["session"] == "sim" && now[0]["port"].is_u64(), "{now:?}");
     mac.ok(&d, DETACH);
     assert!(listed().is_empty());
+}
+
+#[test]
+fn attaching_with_ca_trusts_the_certificate_and_never_the_key_in_each_running_simulator() {
+    const WITH_CA: &[&str] = &["--session", "sim", "simulator", "attach", "--ca"];
+    let mac = Mac::new(NOTHING);
+    let d = mac.ready();
+    let given = |id: &str| std::fs::read_to_string(mac.bin().join("trusted").join(id)).unwrap_or_default();
+    // None runs: nobody could get it, so nothing is changed.
+    let said = mac.refused(&d, WITH_CA);
+    assert!(said.contains("No Simulator is running") && said.contains("without --ca"), "{said}");
+    assert!(mac.changes() == 0 && !mac.journaled());
+
+    std::fs::write(mac.bin().join("booted"), r#"{"devices": {"iOS 27": [{"name": "Phone one", "udid": "ID-1"}], "iOS 26": [{"name": "Pad", "udid": "ID-2"}]}}"#).unwrap();
+    let said = mac.ok(&d, WITH_CA);
+    assert!(said.contains("Phone one") && said.contains("Pad") && said.contains("detach leaves it there") && said.contains("PAC on"), "{said}");
+    for id in ["ID-1", "ID-2"] {
+        assert!(given(id).starts_with("-----BEGIN CERTIFICATE-----") && !given(id).contains("PRIVATE KEY"), "{id}");
+    }
+    mac.ok(&d, DETACH);
+
+    // One that won't take it is named, and the others are of use.
+    std::fs::write(mac.bin().join("untrusting"), "ID-2").unwrap();
+    let out = mac.run(&d, WITH_CA);
+    let (said, warned) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && said.contains("Phone one") && !said.contains("Pad") && warned.contains("Pad"), "{said}{warned}");
+    mac.ok(&d, DETACH);
+    let before = mac.changes();
+    std::fs::write(mac.bin().join("booted"), r#"{"devices": {"iOS 26": [{"name": "Pad", "udid": "ID-2"}]}}"#).unwrap();
+    assert!(mac.refused(&d, WITH_CA).contains("Pad"));
+    assert!(mac.changes() == before && !mac.journaled(), "none took it: the Mac is left alone");
 }
 
 #[test]

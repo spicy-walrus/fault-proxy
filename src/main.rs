@@ -461,6 +461,10 @@ enum SimulatorAction {
         /// Switch off a proxy or PAC that something else turned on; it is put back afterwards.
         #[arg(long)]
         replace: bool,
+        /// Also trust the CA's certificate in each running Simulator. `detach` leaves it there: macOS can only empty a
+        /// Simulator's whole keychain.
+        #[arg(long)]
+        ca: bool,
     },
     /// Put the Mac's settings back as they were.
     Detach,
@@ -824,8 +828,16 @@ async fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Command::Simulator { action: SimulatorAction::Attach { replace } } => {
+        Command::Simulator { action: SimulatorAction::Attach { replace, ca } } => {
             let c = Client::from_env(&dir)?;
+            // First: when no Simulator takes it, the Mac's settings are left alone.
+            if ca {
+                let (trusted, refused) = simulator::trust(&std::fs::read_to_string(dir.join("ca.pem")).context("read the CA")?)?;
+                println!("Certificate trusted in {}. detach leaves it there: macOS can only empty a Simulator's whole keychain (xcrun simctl keychain UDID reset).", trusted.join(", "));
+                for w in refused {
+                    eprintln!("WARNING: {w}");
+                }
+            }
             let r = c.ok("POST", "/v1/simulator", Some(&json!({"session": cli.session, "replace": replace}).to_string())).await?;
             let hosts: Vec<&str> = r["hosts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             println!("{}: PAC on, {} → {} (session {})  — undo: fault-proxy simulator detach", text(&r["service"]), hosts.join(", "), text(&r["proxy"]), cli.session);

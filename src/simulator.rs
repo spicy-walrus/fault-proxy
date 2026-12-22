@@ -464,6 +464,26 @@ fn booted() -> Result<Vec<serde_json::Value>> {
     Ok(list["devices"].as_object().into_iter().flat_map(|o| o.values()).filter_map(|v| v.as_array()).flatten().cloned().collect())
 }
 
+/// Trust the certificate in `pem` in each running Simulator: the names of those that took it, and why any other didn't. An error
+/// when none did. simctl can only empty a whole keychain, so nothing here takes it out again.
+pub fn trust(pem: &str) -> Result<(Vec<String>, Vec<String>)> {
+    let running = booted()?;
+    ensure!(!running.is_empty(), "No Simulator is running, so none can be given the certificate. Nothing was changed: start one first, or attach without --ca");
+    let file = std::env::temp_dir().join(format!("fault-proxy-ca-{}-{}.pem", std::process::id(), std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos())));
+    let (mut trusted, mut refused) = (Vec::new(), Vec::new());
+    std::fs::write(&file, crate::device::cert_only(pem)?).with_context(|| format!("write {}", file.display()))?;
+    for device in &running {
+        let (name, id) = (device["name"].as_str().unwrap_or("?"), device["udid"].as_str().unwrap_or_default());
+        match run("xcrun", &["simctl", "keychain", id, "add-root-cert", &file.to_string_lossy()], None) {
+            Ok(_) => trusted.push(name.to_string()),
+            Err(e) => refused.push(format!("{name} didn't take the certificate: {e:#}")),
+        }
+    }
+    let _ = std::fs::remove_file(&file);
+    ensure!(!trusted.is_empty(), "{}. Nothing was changed", refused.join("; "));
+    Ok((trusted, refused))
+}
+
 fn look(hosts: &[String]) -> Result<Vec<String>> {
     let mut out = std::collections::BTreeSet::new();
     for device in booted()? {

@@ -172,6 +172,9 @@ limits:
   window_ms: 60000    # only match within this long after arming
 ```
 
+A browser sends a request again by itself when a used connection breaks (seen in Chromium). So `fail: { kind: reset }` with `times: 1` is used up
+without the page noticing, and if `allow_writes` lets the write through, **the second one is real**. Leave out `times` and remove the rule afterwards.
+
 ## Expectations
 
 ```yaml

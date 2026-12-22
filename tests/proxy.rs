@@ -382,7 +382,7 @@ async fn connection_faults() {
     // [12]
     let h = harness(
         &format!(
-            "{TARGET}rules:\n  - match: {{ path: /alert }}\n    fail: {{ kind: tls_alert }}\n  - match: {{ path: /hang }}\n    fail: {{ kind: hang, for_ms: 10 }}\n  - match: {{ path: /pace }}\n    throttle: {{ latency_ms: 1 }}\n  - id: drop\n    match: {{ path: /reset }}\n    fail: {{ kind: reset }}\n  - id: cut\n    match: {{ path: /cut }}\n    fail: {{ kind: truncate, after_bytes: 10 }}\n  - id: junk\n    match: {{ path: /junk }}\n    fail: {{ kind: malformed }}\n  - id: drip\n    match: {{ path: /drip }}\n    fail: {{ kind: slow_body, bytes_per_sec: 200 }}\n"
+            "{TARGET}rules:\n  - match: {{ path: /close }}\n    fail: {{ kind: close }}\n  - match: {{ path: /hang }}\n    fail: {{ kind: hang, for_ms: 10 }}\n  - match: {{ path: /pace }}\n    throttle: {{ latency_ms: 1 }}\n  - id: drop\n    match: {{ path: /reset }}\n    fail: {{ kind: reset }}\n  - id: cut\n    match: {{ path: /cut }}\n    fail: {{ kind: truncate, after_bytes: 10 }}\n  - id: junk\n    match: {{ path: /junk }}\n    fail: {{ kind: malformed }}\n  - id: drip\n    match: {{ path: /drip }}\n    fail: {{ kind: slow_body, bytes_per_sec: 200 }}\n"
         ),
         false,
     )
@@ -391,7 +391,7 @@ async fn connection_faults() {
     let reset = https(&h, &h.proxy_ca, &get("/reset")).await;
     assert!(reset.is_err(), "reset must not deliver a response: {reset:?}");
 
-    assert!(https(&h, &h.proxy_ca, &get("/alert")).await.is_err());
+    assert!(https(&h, &h.proxy_ca, &get("/close")).await.is_err());
     assert!(https(&h, &h.proxy_ca, &get("/hang")).await.is_err());
     assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 1);
     let cut = https(&h, &h.proxy_ca, &get("/cut")).await;

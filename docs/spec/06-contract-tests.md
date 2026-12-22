@@ -30,8 +30,8 @@ src/, and adapters/npm/test. A case marked **planned** describes something not b
 
 ## Faults
 
-12. `reset`, `close`, `hang` (bounded by `for_ms`), `truncate`, `slow_body`, `malformed`, `tls_alert`,
-    `h2_rst_stream` each produce the documented client-side error.
+12. `reset`, `close`, `hang` (bounded by `for_ms`), `truncate`, `slow_body`, `malformed`
+    each produce the documented client-side error.
 13. `delay_ms` delays without changing the response.
 
 ## Safety

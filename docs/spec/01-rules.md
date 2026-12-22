@@ -157,15 +157,15 @@ and a port; the path and query stay as the app sent them. `delay_ms`, `response_
 
 | `fail.kind` | Effect |
 |---|---|
-| `reset` | TCP RST right after the request arrives (or after `after_bytes` of response) |
+| `reset` | TCP RST right after the request arrives |
 | `close` | Clean close with no response |
 | `hang` | Accept and never answer; `for_ms` bounds it (default: until the client gives up, at most 10 minutes). The outcome is `abandoned` if the client gives up first, `failed:hang` if it was still waiting at the end |
 | `truncate` | Send headers and `after_bytes` (at most 8 MB) of the real or fixture body, then close. Reads only up to the cut, so a large or endless body is cut at once; promises the upstream's length, or one byte past the cut. The app has the headers and those bytes before the reply breaks off (over HTTP/2, a stream error). The backend is asked for an uncompressed reply, so `after_bytes` counts bytes of the text (not for a `Range`). A reply that ends before the cut, or to a HEAD, arrives whole: the outcome is `forwarded`, with a `reason` |
 | `slow_body` | Drip the body at `bytes_per_sec` |
 | `malformed` | Valid headers, body replaced with invalid JSON (or `body_text`) |
-| `tls_alert` | Close the connection (shortcut: no real TLS alert record is sent yet, so a client sees a closed connection) |
-| `h2_rst_stream` | Close the connection (shortcut: a real HTTP/2 `RST_STREAM` is not sent yet) |
-| `dns_fail` | Close the connection (shortcut: the planned WireGuard-mode `SERVFAIL`/`NXDOMAIN` answer is not built yet) |
+
+An option that its `kind` doesn't use is refused: `for_ms` is only for `hang`, `after_bytes` for `truncate`, `bytes_per_sec` for `slow_body`, `body_text` for
+`malformed`.
 
 ### `throttle`
 

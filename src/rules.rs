@@ -254,9 +254,6 @@ pub enum FailKind {
     Truncate,
     SlowBody,
     Malformed,
-    TlsAlert,
-    H2RstStream,
-    DnsFail,
 }
 
 #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -271,12 +268,6 @@ pub struct Fail {
     pub bytes_per_sec: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_text: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub alert: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error_code: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dns_answer: Option<String>,
 }
 
 #[derive(schemars::JsonSchema, Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -369,6 +360,12 @@ pub fn raw_problems(rule: &Value, at: &str) -> Vec<String> {
     // Read as "not given", which matches everything.
     let matcher = rule.get("match").unwrap_or(&Value::Null);
     out.extend(empty_keys(matcher, &["host", "method", "path", "path_regex"]).map(|key| format!("{at}.match: {key} is empty: write it, or leave the line out to match any")));
+    // Gone in the version after 0.4.1.
+    let fail = rule.get("fail").unwrap_or(&Value::Null);
+    if let Some(kind) = fail.get("kind").and_then(Value::as_str).filter(|k| ["tls_alert", "h2_rst_stream", "dns_fail"].contains(k)) {
+        out.push(format!("{at}: fail.kind {kind} only ever closed the connection: write close"));
+    }
+    out.extend(["alert", "error_code", "dns_answer"].iter().filter(|key| fail.get(key).is_some()).map(|key| format!("{at}: fail.{key} never did anything: take it out")));
     // Read as "no limit": a fault meant for once would go on.
     let limits = rule.get("limits").unwrap_or(&Value::Null);
     out.extend(empty_keys(limits, &["times", "window_ms", "probability"]).map(|key| format!("{at}.limits: {key} is empty: write it, or leave it out for no such limit")));
@@ -539,13 +536,14 @@ fn check_fail(f: &Fail) -> Vec<String> {
     if f.for_ms.is_some_and(|ms| !(1..=MAX_WAIT_MS).contains(&ms)) {
         out.push(format!("fail.for_ms is 1 to {MAX_WAIT_MS} (10 minutes)"));
     }
-    for (name, given, known) in [
-        ("alert", &f.alert, ["handshake_failure", "bad_certificate", "unknown_ca", "protocol_version", "internal_error"].as_slice()),
-        ("error_code", &f.error_code, &["NO_ERROR", "PROTOCOL_ERROR", "INTERNAL_ERROR", "REFUSED_STREAM", "CANCEL", "ENHANCE_YOUR_CALM"]),
-        ("dns_answer", &f.dns_answer, &["SERVFAIL", "NXDOMAIN"]),
+    for (name, given, kind, word) in [
+        ("after_bytes", f.after_bytes.is_some(), FailKind::Truncate, "truncate"),
+        ("for_ms", f.for_ms.is_some(), FailKind::Hang, "hang"),
+        ("bytes_per_sec", f.bytes_per_sec.is_some(), FailKind::SlowBody, "slow_body"),
+        ("body_text", f.body_text.is_some(), FailKind::Malformed, "malformed"),
     ] {
-        if given.as_deref().is_some_and(|g| !known.contains(&g)) {
-            out.push(format!("fail.{name} is one of {}", known.join(", ")));
+        if given && f.kind != kind {
+            out.push(format!("fail.{name} is only for kind {word}: take it out"));
         }
     }
     out

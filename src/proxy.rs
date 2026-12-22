@@ -951,9 +951,6 @@ fn fail_name(kind: FailKind) -> &'static str {
         FailKind::Truncate => "truncate",
         FailKind::SlowBody => "slow_body",
         FailKind::Malformed => "malformed",
-        FailKind::TlsAlert => "tls_alert",
-        FailKind::H2RstStream => "h2_rst_stream",
-        FailKind::DnsFail => "dns_fail",
     }
 }
 
@@ -1281,9 +1278,8 @@ fn until_gone(data: Vec<u8>) -> (Bytes, tokio::sync::oneshot::Receiver<()>) {
 async fn fail(f: &Fail, real: Option<Response>, head: bool) -> Result<(Response, Option<String>), BoxError> {
     match f.kind {
         // No response at all: the server drops the connection.
-        // Explicit mode can't send a TLS alert, an HTTP/2 stream reset or a DNS failure yet: those drop the connection.
         FailKind::Reset => Err(Box::new(DropConnection { reset: true })),
-        FailKind::Close | FailKind::TlsAlert | FailKind::H2RstStream | FailKind::DnsFail => Err(Box::new(DropConnection { reset: false })),
+        FailKind::Close => Err(Box::new(DropConnection { reset: false })),
         FailKind::Hang => {
             tokio::time::sleep(Duration::from_millis(f.for_ms.unwrap_or(10 * 60 * 1000))).await;
             Err(Box::new(DropConnection { reset: false }))

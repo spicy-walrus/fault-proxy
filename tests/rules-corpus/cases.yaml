@@ -14,7 +14,7 @@ valid:
   - rule: { match: {}, forward: { delay_ms: 600000, rewrite: { merge: [1], only_status: [200, 404] } } }
   - rule: { match: {}, forward: { to: "http://172.16.0.1:65535" } }
   - rule: { match: {}, respond: { status: 200, body_file: "a../b.json" } }
-  - rule: { match: {}, fail: { kind: tls_alert, alert: unknown_ca, error_code: CANCEL, dns_answer: NXDOMAIN, for_ms: 600000 }, limits: { times: 1, after: 0, window_ms: 1, probability: 1 } }
+  - rule: { match: {}, fail: { kind: hang, for_ms: 600000 }, limits: { times: 1, after: 0, window_ms: 1, probability: 1 } }
 invalid:
   # Written but left empty: it would allow that write to every target, or match everything.
   - { rejects: "allow_writes[0]: host is empty: write the host, or leave the line out to allow every target", doc: { version: 1, targets: [a.test, b.test], allow_writes: [{ host: , method: POST, path: /pay }] } }
@@ -68,9 +68,17 @@ invalid:
   - { rejects: 'not a method: ""', rule: { match: { method: [GET, ""] }, pass: true } }
   - { rejects: "method: an empty list matches nothing", rule: { match: { method: [] }, pass: true } }
   - { rejects: 'allow_writes[0]: not a method: "POST /pay"', doc: { version: 1, allow_writes: [{ method: "POST /pay", path: / }] } }
-  - { rejects: "fail.alert", rule: { match: {}, fail: { kind: tls_alert, alert: nope } } }
-  - { rejects: "fail.error_code", rule: { match: {}, fail: { kind: h2_rst_stream, error_code: nope } } }
-  - { rejects: "fail.dns_answer", rule: { match: {}, fail: { kind: dns_fail, dns_answer: nope } } }
+  # Settings that did nothing of their own.
+  - { rejects: "rules[0]: fail.kind tls_alert only ever closed the connection: write close", rule: { match: {}, fail: { kind: tls_alert } } }
+  - { rejects: "fail.kind h2_rst_stream only ever closed the connection: write close", rule: { match: {}, fail: { kind: h2_rst_stream } } }
+  - { rejects: "fail.kind dns_fail only ever closed the connection: write close", rule: { match: {}, fail: { kind: dns_fail } } }
+  - { rejects: "fail.alert never did anything: take it out", rule: { match: {}, fail: { kind: close, alert: unknown_ca } } }
+  - { rejects: "fail.error_code never did anything: take it out", rule: { match: {}, fail: { kind: close, error_code: CANCEL } } }
+  - { rejects: "fail.dns_answer never did anything: take it out", rule: { match: {}, fail: { kind: dns_fail, dns_answer: NXDOMAIN } } }
+  - { rejects: "fail.after_bytes is only for kind truncate", rule: { match: {}, fail: { kind: reset, after_bytes: 20 } } }
+  - { rejects: "fail.for_ms is only for kind hang", rule: { match: {}, fail: { kind: close, for_ms: 5000 } } }
+  - { rejects: "fail.bytes_per_sec is only for kind slow_body", rule: { match: {}, fail: { kind: hang, bytes_per_sec: 3 } } }
+  - { rejects: "fail.body_text is only for kind malformed", rule: { match: {}, fail: { kind: close, body_text: x } } }
   # A value that makes the rule do nothing, or something else than it says.
   - { rejects: "use path_regex", rule: { match: { path: "/items/{id}.json" }, pass: true } }
   - { rejects: "use path_regex", rule: { match: { path: "/items/{a}-{b}" }, pass: true } }

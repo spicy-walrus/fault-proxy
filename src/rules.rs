@@ -852,6 +852,12 @@ impl PathPattern {
         Ok(Self { segments, rest })
     }
 
+    /// Could one path match both?
+    pub fn overlaps(&self, other: &Self) -> bool {
+        let fits = |a: &Self, b: &Self| a.segments.len() >= b.segments.len() || a.rest;
+        fits(self, other) && fits(other, self) && self.segments.iter().zip(&other.segments).all(|(a, b)| *a == Segment::Any || *b == Segment::Any || a == b)
+    }
+
     /// Does `path` (no query string) match?
     pub fn matches(&self, path: &str) -> bool {
         let stripped = path.strip_prefix('/').unwrap_or(path);

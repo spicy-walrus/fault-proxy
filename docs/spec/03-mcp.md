@@ -25,9 +25,10 @@ Client config example (Claude Code / Codex):
 - **Annotations**: `read_only_hint` on every read; `destructive_hint` on tools that end a session, disarm everything or drop kept
   answers; `idempotent_hint` where repeating is harmless; `open_world_hint: false` throughout (the server only talks to the
   local daemon, and `doctor` to local tools).
-- **Arguments** a tool doesn't have are refused, and nothing is done: a misspelt `times` would arm a fault that never stops.
+- **Arguments** a tool doesn't have, and those that exclude each other, are refused, and nothing is done: a misspelt `times` would arm a fault that never stops.
 - **Errors** are the tool's own answer (`isError`), always `{detail, status?}`: `detail` says why, `status` is the control API's.
-- **Undo**: rule tools return the rule `id`, for `rule_disarm`, the `session` it is armed in, and `warnings` when it will never see a request there.
+- **Undo**: rule tools return the rule `id`, for `rule_disarm`, the `session` it is armed in, and `warnings` when it will never be served there. `session_create` says the same of its document, and, like
+  `status`, when the daemon is of another version than this server.
 - **Paging**: `flows_list` takes `limit` (default 20, max 1000) and `since` (a flow id) to page.
 - **Redaction**: outputs never contain the control secret or the CA private key. Arming returns a summary of the
   rule (match host, method and path; header and query names; the action and its status; limits), never header

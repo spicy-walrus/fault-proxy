@@ -74,7 +74,7 @@ read is a 500 with the reason, never an empty list. The list holds serials, peer
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/v1/sessions` | List: `name`, `client`, `rules` (all of them, used-up ones too), `armed` (those that can still handle a request), `flows`, [`faults_served`](#counts-and-clocks), [`started_ms`](#counts-and-clocks), `ttl_secs`, `run_id` when recording. Reading it keeps no session alive |
-| POST | `/v1/sessions` | Create `{name, client?: {wireguard_peer?, source?, port?}, seed?, document?, ttl_secs?, save_run?, label?}`; `port` opens a proxy listener for the session (0 = any free port, returned), closed when it ends; `seed` is at most 2^53 - 1, so every JSON client sends it exactly; `ttl_secs` ends it after that long idle (0 = never; default 1800 for a session with only a `port`, which closes, else never), and a device or browser still connected then goes on in `default`, without its rules and write block; 409 if the name, client or port is taken |
+| POST | `/v1/sessions` | Create `{name, client?: {wireguard_peer?, source?, port?}, seed?, document?, ttl_secs?, save_run?, label?}`; `port` opens a proxy listener for the session (0 = any free port, returned), closed when it ends; `seed` is at most 2^53 - 1, so every JSON client sends it exactly; `ttl_secs` ends it after that long idle (0 = never; default 1800 for a session with only a `port`, which closes, else never), and a device or browser still connected then goes on in `default`, without its rules and write block; 409 if the name, client or port is taken. The reply has `warnings` when a rule of the document will never be served in it |
 | GET | `/v1/sessions/{id}` | Rule counts, expectation status, `started_ms`, `run_id` when recording, `write_block`, `no_cache`, `capture_bodies` |
 | DELETE | `/v1/sessions/{id}` | End: returns the session summary, with `passed` and `requests` as in [`verify`](#waiting-and-asserting), and disarms its rules. `?har=1` adds `har`, built in the same step from the same flow log: the summary counts every flow since the session was created or last reset, the HAR holds the request flows still kept (the newest 10,000; connection-only ones have no request line). `&share=1` makes it share-safe as for `/har`. A paced flow still streaming at the end shows as `throttled-pending` |
 | POST | `/v1/sessions/{id}/reset` | Clear counters and flows, keep rules |
@@ -154,7 +154,7 @@ saved to. Skipped files stay on disk outside these limits. Nothing can be pinned
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/v1/sessions/{id}/rules` | Arm one rule (body = a rule from [01](01-rules.md)); `?position=first\|last` → `{id, arm, warnings}` (`arm`: this arming's token, for `DELETE ...?arm=`; `warnings`: why it will never see a request in this session, when it won't) |
+| POST | `/v1/sessions/{id}/rules` | Arm one rule (body = a rule from [01](01-rules.md)); `?position=first\|last` → `{id, arm, warnings}` (`arm`: this arming's token, for `DELETE ...?arm=`; `warnings`: why it will never be served in this session, when it won't: its host is no target, or it needs the backend for a write that `allow_writes` doesn't cover) |
 | GET | `/v1/sessions/{id}/rules` | List with hit counts, remaining limits and [the rule itself](#reading-a-rule-back) |
 | DELETE | `/v1/sessions/{id}/rules/{rule}` | Disarm one. `?arm=N` (the token arming returned): only that arming, so a rule someone re-armed since under the same id is left alone (404) |
 | DELETE | `/v1/sessions/{id}/rules` | Disarm all |

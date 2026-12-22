@@ -647,6 +647,10 @@ export interface SessionCreated {
   name: string;
   port: number | null;
   run_id?: string;
+  /**
+   * Rules of its document that will never be served in it, and why.
+   */
+  warnings?: string[];
 }
 export interface SessionEnded {
   ended: string;

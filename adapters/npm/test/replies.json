@@ -2623,6 +2623,13 @@
         "type": [
           "string"
         ]
+      },
+      "warnings": {
+        "description": "Rules of its document that will never be served in it, and why.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
       }
     },
     "required": [

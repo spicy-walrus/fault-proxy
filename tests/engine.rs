@@ -549,6 +549,36 @@ rules:
 }
 
 #[test]
+fn a_fault_that_needs_the_backend_warns_when_its_write_may_never_go_there() {
+    let base = "version: 1\ntargets: [api.example.com]\n";
+    let allow = "allow_writes:\n  - { host: api.example.com, method: POST, path: \"/v1/{id}/pay\" }\n  - { host: localhost, method: PUT, path: /to }\n";
+    let warned = |doc: &str, matcher: &str, action: &str| {
+        let rules = rules::parse(&format!("version: 1\nrules:\n  - id: r\n    match: {{ {matcher} }}\n    {action}\n")).unwrap().rules;
+        engine(doc).0.rule_warnings(&rules).iter().any(|w| w.starts_with("r: ") && w.contains("allow_writes"))
+    };
+    for action in ["forward: { delay_ms: 10 }", "fail: { kind: truncate, after_bytes: 1 }", "forward: { rewrite: { status: 500 } }", "throttle: { latency_ms: 1 }", "pass: true"] {
+        assert!(warned(base, "method: POST, path: /pay", action), "{action}");
+    }
+    for action in ["respond: { status: 402 }", "fail: { kind: reset }", "block: {}"] {
+        assert!(!warned(base, "method: POST, path: /pay", action), "answered here: {action}");
+    }
+    let slow = "forward: { delay_ms: 10 }";
+    assert!(!warned(base, "path: /pay", slow) && !warned(base, "method: [GET, POST], path: /pay", slow), "it can still see a read");
+    let allowed = format!("version: 1\ntargets: [api.example.com, other.example.com]\n{allow}");
+    for (matcher, warns) in [
+        ("method: POST, path: /v1/7/pay", false), ("method: [PUT, POST], path: \"/v1/**\"", false), ("method: POST, path_regex: \"/v1/.*\"", false), ("method: POST, path: \"/{a}/{b}/{c}\"", false),
+        ("host: \"*.example.com\", method: POST, path: /v1/7/pay", false),
+        ("method: PUT, path: /v1/7/pay", true), ("method: POST, path: /v2/7/pay", true), ("method: POST, path: /v1/7", true), ("method: POST, path: /v1/7/pay/now", true), ("method: POST, path: \"/v2/**\"", true),
+        ("host: other.example.com, method: POST, path: /v1/7/pay", true),
+    ] {
+        assert_eq!(warned(&allowed, matcher, slow), warns, "{matcher}");
+    }
+    // Another server needs an entry that names it.
+    assert!(!warned(&allowed, "method: PUT, path: /to", "forward: { to: \"http://localhost:3000\" }"));
+    assert!(warned(&allowed, "method: POST, path: /v1/7/pay", "forward: { to: \"http://localhost:3000\" }"));
+}
+
+#[test]
 fn explain_names_the_rule_and_why_the_others_dont_match() {
     let (e, now) = engine("version: 1\ntargets: [api.example.com]\nrules:\n  - id: bills\n    match: { method: GET, path: /v2/bills }\n    respond: { status: 503 }\n    limits: { times: 1, after: 0 }\n  - id: post-only\n    match: { method: POST, path: /v2/bills }\n    block: {}\n");
     let x = e.explain(&get("/v2/bills"), now);

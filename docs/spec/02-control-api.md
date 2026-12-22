@@ -126,14 +126,23 @@ The daemon owns the proxy and TLS trust settings. A decrypted target can be on l
 network. A chained HTTP proxy receives its hostname in CONNECT. Tunnels to other hosts still use a
 checked address and refuse private destinations by default.
 
-If a bodyless read on a reused connection fails before any response bytes arrive, the proxy tries
-once more on a fresh connection. A fresh connection failure or a partial response header gives a
-502. A body interrupted after headers stays incomplete. On HTTP/2, bytes from another stream can
-suppress a retry because the counter covers the connection. Writes, upgrades, throttles, failures
-and modified forwards use dedicated connections when they reach the upstream and are never retried.
+A bodyless GET, HEAD or OPTIONS on a reused connection gets at most one retry, on a fresh
+connection. The proxy retries if the send fails without any incoming bytes, if Rama reports
+that the request was never processed (including an HTTP/2 refusal or a GOAWAY excluding the
+stream), or if the server returns 408 with `Connection: close`. A GET may reach the server twice
+when the first reply is lost. The flow log records it once.
 
-The pool keeps at most 32 idle connections and retires every 30 seconds from first use. Active
-response bodies can finish. The health endpoint counts incoming proxy connections only.
+A fresh connection failure or a partial HTTP/1.1 response header gives a 502. A body interrupted
+after headers stays incomplete. Writes, upgrades, throttles, failures and modified forwards use
+dedicated connections when they reach the upstream and are never retried.
+
+Each upstream connection serves one request at a time, including on HTTP/2, so a stalled
+download cannot hold up another stream on that connection. Overlapping requests can open
+more connections. The pool keeps at most 32 idle connections and checks for five seconds
+of inactivity on checkout. A longer pause can cost another TLS handshake. This narrows the
+window for reusing a silently lost connection. It does not set a request deadline.
+The pool retires every 30 seconds from first use. Active response bodies can finish.
+The health endpoint counts incoming proxy connections only.
 
 Flow and HAR timings include any retry in the same request. An ordinary forward is timed
 through receipt of the response headers. Reuse saves TCP and TLS setup, so a warm request can appear

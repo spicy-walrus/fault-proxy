@@ -2084,7 +2084,13 @@ async fn one_reply(h: &Harness) -> u16 {
                         if line.contains("/die ") {
                             break;
                         }
-                        if first {
+                        if line.contains("/always408 ") || !first && line.contains("/timeout ") {
+                            io.write_all(b"HTTP/1.1 408 Request Timeout\r\nConnection: Close\r\nContent-Length: 0\r\n\r\n").await?;
+                        } else if line.contains("/keep408 ") {
+                            io.write_all(b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\n\r\n").await?;
+                        } else if !first && line.contains("/silent ") {
+                            return std::future::pending().await;
+                        } else if first {
                             io.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await?;
                         } else if line.contains("/partial ") {
                             io.write_all(b"HTTP/1.1 20").await?;
@@ -2183,4 +2189,163 @@ async fn a_modified_forward_is_dedicated_and_never_retried() {
     assert!(https_to(h.proxy, port, &h.proxy_ca, &get("/die")).await.unwrap().starts_with("HTTP/1.1 502"));
     assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 2);
     assert_eq!(h.connections.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn pool_timeout_retries_only_a_reused_bodyless_read_with_close() {
+    let h = harness(TARGET, false).await;
+    let port = one_reply(&h).await;
+    let send = async |req: String| https_to(h.proxy, port, &h.proxy_ca, &req).await.unwrap();
+    for (path, body, status, attempts) in [
+        ("/timeout", false, 204, 2),
+        ("/always408", false, 408, 2),
+        ("/keep408", false, 408, 1),
+        ("/timeout", true, 408, 1),
+    ] {
+        assert!(send(get("/warm")).await.starts_with("HTTP/1.1 204"));
+        let before = h.upstream_hits.load(Ordering::SeqCst);
+        let req = if body { get(path).replace("\r\n\r\n", "\r\nContent-Length: 1\r\n\r\nx") } else { get(path) };
+        assert!(send(req).await.starts_with(&format!("HTTP/1.1 {status}")), "{path}");
+        assert_eq!(h.upstream_hits.load(Ordering::SeqCst) - before, attempts);
+    }
+    assert_eq!(default_summary(&h).total, 8, "one flow per request, including retries");
+}
+
+#[tokio::test]
+async fn pool_avoids_a_silent_socket_after_idle_timeout() {
+    let h = harness(TARGET, false).await;
+    let port = one_reply(&h).await;
+    let send = async |path: &str| https_to(h.proxy, port, &h.proxy_ca, &get(path)).await.unwrap();
+    assert!(send("/warm").await.starts_with("HTTP/1.1 204"));
+    tokio::time::sleep(Duration::from_millis(5100)).await;
+    let reply = tokio::time::timeout(Duration::from_secs(2), send("/silent")).await.unwrap();
+    assert!(reply.starts_with("HTTP/1.1 204"));
+    assert_eq!(h.connections.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn pool_paused_download_does_not_share_its_http2_window() {
+    let h = harness(TARGET, false).await;
+    let mut tls = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap();
+    tls.write_all(get("/huge").as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(tls.read_u8().await.unwrap());
+    }
+    assert!(String::from_utf8_lossy(&head).contains("200"));
+    let req = get("/other");
+    let reply = tokio::time::timeout(Duration::from_secs(2), https(&h, &h.proxy_ca, &req)).await.unwrap().unwrap();
+    assert!(reply.contains("x-version: HTTP/2.0") && reply.contains("/other"));
+    assert_eq!(h.connections.load(Ordering::SeqCst), 2);
+    drop(tls);
+}
+
+#[tokio::test]
+async fn pool_http2_connection_loss_spares_waiting_downloads() {
+    let h = harness(TARGET, false).await;
+    let mut waiting = Vec::new();
+    for _ in 0..2 {
+        let mut tls = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap();
+        tls.write_all(get("/stream").as_bytes()).await.unwrap();
+        let mut frame = Vec::new();
+        while !frame.ends_with(b"first-frame\n") {
+            frame.push(tls.read_u8().await.unwrap());
+        }
+        waiting.push(tls);
+    }
+    assert!(https(&h, &h.proxy_ca, &get("/lost")).await.unwrap().starts_with("HTTP/1.1 502"));
+    for mut tls in waiting {
+        let mut rest = String::new();
+        tls.read_to_string(&mut rest).await.unwrap();
+        assert!(rest.contains("second-frame"));
+    }
+    assert_eq!(h.connections.load(Ordering::SeqCst), 3);
+}
+
+// Hold the server's shutdown frame until the next HEADERS arrives. This forces a
+// checkout racing GOAWAY without relying on a scheduler to hit the idle boundary.
+async fn h2_goaway_after(h: &Harness, limit: usize, idle: bool) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_cert_resolver(h.shared.ca.clone());
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let connections = h.connections.clone();
+    let hits = h.upstream_hits.clone();
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            connections.fetch_add(1, Ordering::SeqCst);
+            let mut io = acceptor.accept(sock).await.unwrap();
+            let mut preface = [0; 24];
+            io.read_exact(&mut preface).await.unwrap();
+            assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+            io.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap(); // SETTINGS
+            let mut last = 0;
+            let mut served = 0;
+            loop {
+                let mut frame = [0; 9];
+                if io.read_exact(&mut frame).await.is_err() { break; }
+                let len = u32::from_be_bytes([0, frame[0], frame[1], frame[2]]) as usize;
+                io.read_exact(&mut vec![0; len]).await.unwrap();
+                if frame[3] == 4 && frame[4] == 0 {
+                    io.write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0]).await.unwrap(); // SETTINGS ACK
+                }
+                if frame[3] != 1 { continue; }
+                if served == limit {
+                    io.write_all(&[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, last, 0, 0, 0, 0]).await.unwrap();
+                    io.shutdown().await.unwrap();
+                    break;
+                }
+                hits.fetch_add(1, Ordering::SeqCst);
+                served += 1;
+                last = frame[8]; // only the first few streams
+                io.write_all(&[0, 0, 1, 1, 5, 0, 0, 0, last, 0x89]).await.unwrap(); // END_STREAM, indexed :status 204
+                io.flush().await.unwrap();
+                if idle { tokio::time::sleep(Duration::from_millis(50)).await; }
+            }
+        }
+    });
+    port
+}
+
+async fn check_goaway(limit: usize, idle: bool) {
+    let h = harness(TARGET, false).await;
+    let port = h2_goaway_after(&h, limit, idle).await;
+    for i in 0..=limit {
+        if idle && i > 0 { tokio::time::sleep(Duration::from_millis(75)).await; }
+        let req = get("/ok");
+        let reply = tokio::time::timeout(Duration::from_secs(3), https_to(h.proxy, port, &h.proxy_ca, &req)).await.unwrap().unwrap();
+        assert!(reply.starts_with("HTTP/1.1 204"), "request {i}: {reply}");
+    }
+    assert_eq!(h.connections.load(Ordering::SeqCst), 2);
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), limit + 1);
+}
+
+#[tokio::test]
+async fn pool_http2_idle_close() {
+    check_goaway(1, true).await;
+}
+
+#[tokio::test]
+async fn pool_http2_request_limit() {
+    check_goaway(3, false).await;
+}
+
+#[tokio::test]
+async fn pool_fresh_timeout_is_final() {
+    let h = harness(TARGET, false).await;
+    let port = one_reply(&h).await;
+    let reply = https_to(h.proxy, port, &h.proxy_ca, &get("/always408")).await.unwrap();
+    assert!(reply.starts_with("HTTP/1.1 408"));
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn pool_http2_fresh_refusal_is_final() {
+    let h = harness(TARGET, false).await;
+    let port = h2_goaway_after(&h, 0, false).await;
+    let reply = https_to(h.proxy, port, &h.proxy_ca, &get("/ok")).await.unwrap();
+    assert!(reply.starts_with("HTTP/1.1 502"));
+    assert_eq!(h.connections.load(Ordering::SeqCst), 1);
 }

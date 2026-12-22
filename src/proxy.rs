@@ -3,6 +3,7 @@
 
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -14,7 +15,7 @@ use anyhow::{Context as _, Result, anyhow};
 use bytes::Bytes;
 use futures_util::stream;
 use rama::{Layer, Service};
-use rama::error::BoxError;
+use rama::error::{BoxError, extra::OpaqueError};
 use rama::extensions::{Egress, Extension, Extensions, ExtensionsRef};
 use rama::graceful::WeakScope;
 use rama::http::body::util::BodyExt as _;
@@ -81,7 +82,7 @@ impl Default for ProxyConfig {
     }
 }
 
-type Upstream = rama::service::BoxService<Request, Response, rama::error::extra::OpaqueError>;
+type Upstream = rama::service::BoxService<Request, Response, OpaqueError>;
 
 /// Everything the proxy and the control API share.
 pub struct Shared {
@@ -367,9 +368,11 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         };
         let req = request(reuse);
         let probe = reuse.filter(|_| bytes.is_empty()).map(|_| req.extensions().insert_arc(Arc::<Attempt>::default()));
-        match client.serve(req).await {
-            Err(_) if probe.is_some_and(|p| p.stale()) => client.serve(request(None)).await,
-            result => result,
+        let result = client.serve(req).await;
+        if probe.is_some_and(|p| p.retry(&result)) {
+            client.serve(request(None)).await
+        } else {
+            result
         }.map_err(|e| anyhow!("{e}").into())
     };
 
@@ -558,15 +561,27 @@ pub fn respond(answer: &Answer, rules_dir: &Path) -> Result<Response, BoxError> 
 }
 
 // The dial layer runs only on a pool miss. Snapshot plaintext reads just before dispatch.
-// On HTTP/2 even unrelated frames suppress retry, since the counter covers the connection.
 #[derive(Debug, Default)]
 struct Attempt(OnceLock<Option<(BytesRWTrackerHandle, usize)>>);
 impl Extension for Attempt {}
 
 impl Attempt {
-    fn stale(&self) -> bool {
-        matches!(self.0.get(), Some(Some((io, before))) if io.read() == *before)
+    fn retry(&self, result: &Result<Response, OpaqueError>) -> bool {
+        let Some(Some((io, before))) = self.0.get() else { return false };
+        match result {
+            Err(e) => io.read() == *before || never_processed(e),
+            // RFC 9110 §15.5.9 permits repeating an outstanding request after 408.
+            Ok(resp) => resp.status() == StatusCode::REQUEST_TIMEOUT
+                && header::hop_by_hop::connection_header_names(resp.headers()).any(|name| name == "close"),
+        }
     }
+}
+
+// Rama's unprocessed signals include a GOAWAY excluding our stream, even though the frame counted as bytes.
+fn never_processed(err: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(err), |e| e.source()).any(|e| {
+        e.downcast_ref::<rama::http::core::Error>().is_some_and(|e| e.is_canceled() || e.is_closed() || e.is_refused())
+    })
 }
 
 fn set_reuse(ext: &Extensions, version: Version, reuse: Option<u64>) {
@@ -601,7 +616,13 @@ fn upstream_client(shared: &Arc<Shared>) -> Result<Upstream, BoxError> {
             HttpConnectorLayer::<Body>::new(shared.scope.clone()),
             OutgoingBytesTrackerLayer::new(),
         ))
-        .with_connection_pool(HttpPooledConnectorConfig { max_idle_total: std::num::NonZeroUsize::new(32), http1_body_drain: None, ..Default::default() })
+        .with_connection_pool(HttpPooledConnectorConfig {
+            max_streams_per_connection: NonZeroUsize::new(1), // isolate stalled downloads and connection loss
+            max_idle_total: NonZeroUsize::new(32),
+            idle_timeout: Some(Duration::from_secs(5)),
+            http1_body_drain: None,
+            ..Default::default()
+        })
         .build_client()
         .with_jit_layer(MapInputLayer::new(|req: Request| {
             if let Some(p) = req.extensions().get_ref::<Attempt>()

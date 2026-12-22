@@ -9,6 +9,8 @@ Make the first HTTPS request fail and the retry succeed. `fault-proxy` lets you 
 
 [Download a release](https://github.com/spicy-walrus/zesty-fault-proxy/releases) for Apple silicon macOS or x86_64 Linux, or build from a checkout with Rust and CMake (on Linux, libclang too) using `cargo install --locked --path .`. For CI and services in containers, see [the Docker guide](docs/containers.md).
 
+This page describes 0.4.0, which is **not released yet**. For now, build it from a checkout; the latest release is 0.3.0.
+
 ## Try a retry
 
 In one terminal, start the proxy. Leave it running.

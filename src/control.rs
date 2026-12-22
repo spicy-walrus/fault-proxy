@@ -602,11 +602,13 @@ async fn route(req: Request, c: &Control) -> Response {
             };
             let first = !query.contains("position=last");
             let mut g = sessions!();
-            match session!(g, name).engine.arm(rule, first, now) {
+            let engine = &mut session!(g, name).engine;
+            let warnings = engine.arm_warnings(&rules::Document { rules: vec![rule.clone()], ..Default::default() });
+            match engine.arm(rule, first, now) {
                 Ok(id) => {
                     shared.retarget();
-                    let arm = session!(g, name).engine.arm_of(&id);
-                    reply(StatusCode::CREATED, json!({"id": id, "arm": arm}))
+                    let arm = engine.arm_of(&id);
+                    reply(StatusCode::CREATED, json!({"id": id, "arm": arm, "warnings": warnings}))
                 }
                 Err(e) => problem(StatusCode::CONFLICT, e),
             }
@@ -737,7 +739,7 @@ async fn route(req: Request, c: &Control) -> Response {
             };
             match found {
                 Some(c) => reply(StatusCode::OK, serde_json::to_value(c.redacted_again(&keys)).unwrap_or_default()),
-                None if !capturing => problem(StatusCode::NOT_FOUND, format!("session {name} doesn't capture bodies: create it with capture_bodies")),
+                None if !capturing => problem(StatusCode::NOT_FOUND, format!("session {name} keeps no answers: turn capture on, and make the app ask again")),
                 None => problem(StatusCode::NOT_FOUND, format!("no captured body for flow {id}: only forwarded JSON responses up to 256 KB, last 50 kept")),
             }
         }

@@ -17,6 +17,9 @@ rules: [...]
 expect: [...]                   # optional expectations, checked at session end or on demand
 ```
 
+**List the hosts in `targets`.** In a session without any, a host counts as a target only while a rule that names it is armed: before and after that its
+requests go by unread, past the write block too. A rule that will never see a request is armed all the same, with a warning in the reply.
+
 ## Evaluation
 
 - Rules are evaluated **in file order; the first match wins**. Rules armed later through the API are

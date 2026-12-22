@@ -1050,6 +1050,200 @@ async fn mcp_lists_annotated_tools_and_a_shortcut_arms_exactly_what_it_returns()
     assert_eq!(reply(&mut lines, 8).await["result"]["structuredContent"]["current"], "agent-1");
 }
 
+/// An agent's connection to `fault-proxy mcp`.
+struct Agent {
+    _child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    id: u64,
+    /// What the server said about itself.
+    info: serde_json::Value,
+}
+
+impl Agent {
+    async fn new(h: &Harness) -> Self {
+        use tokio::io::AsyncBufReadExt as _;
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
+            .arg("mcp")
+            .env("FAULT_PROXY_CONTROL", h.control.addr.to_string())
+            .env("FAULT_PROXY_SECRET", "test-secret")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        let mut agent = Self { _child: child, stdin, lines: tokio::io::BufReader::new(stdout).lines(), id: 0, info: serde_json::Value::Null };
+        agent.info = agent.ask("initialize", serde_json::json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}})).await["result"].take();
+        agent.stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n").await.unwrap();
+        agent
+    }
+
+    async fn ask(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        self.id += 1;
+        let msg = serde_json::json!({"jsonrpc": "2.0", "id": self.id, "method": method, "params": params});
+        self.stdin.write_all(format!("{msg}\n").as_bytes()).await.unwrap();
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(10), self.lines.next_line()).await.unwrap().unwrap().unwrap();
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if v["id"] == self.id {
+                return v;
+            }
+        }
+    }
+
+    /// A tool's answer, or what it said was wrong.
+    async fn call(&mut self, tool: &str, args: serde_json::Value) -> Result<serde_json::Value, String> {
+        let v = self.ask("tools/call", serde_json::json!({"name": tool, "arguments": args})).await;
+        if v["result"]["isError"] == false { Ok(v["result"]["structuredContent"].clone()) } else { Err(v.to_string()) }
+    }
+}
+
+#[tokio::test]
+async fn an_agent_keeps_an_answer_reads_it_and_changes_the_next_one() {
+    use serde_json::json;
+    let h = harness(TARGET, false).await;
+    let mut agent = Agent::new(&h).await;
+    https(&h, &h.proxy_ca, &get("/v1/json")).await.unwrap();
+    let id = agent.call("flows_list", json!({"path": "/v1/json"})).await.unwrap()["flows"][0]["id"].clone();
+    assert_eq!(agent.call("flow_get", json!({"flow": id})).await.unwrap().get("answer"), None, "not asked for");
+    let none = agent.call("flow_get", json!({"flow": id, "include_body": true})).await.unwrap();
+    assert!(none["flow"]["id"] == id && none["answer"].is_null() && none["no_answer"].as_str().unwrap().contains("capture"), "the flow all the same, and why: {none}");
+
+    assert_eq!(agent.call("capture_set", json!({"on": true})).await.unwrap()["capture_bodies"], true);
+    https(&h, &h.proxy_ca, &get("/v1/json")).await.unwrap();
+    let id = agent.call("flows_list", json!({"path": "/v1/json"})).await.unwrap()["flows"][0]["id"].clone();
+    let flow = agent.call("flow_get", json!({"flow": id, "include_body": true})).await.unwrap();
+    assert_eq!(flow["answer"]["status"], 200, "{flow}");
+    let mut body = flow["answer"]["body"].clone();
+    assert!(body["leaked"].is_boolean(), "{flow}");
+    body["leaked"] = json!("CHANGED");
+
+    // One to keep: the rule itself, and nothing armed.
+    let kept = agent.call("change_answer", json!({"flow": id, "body": body, "arm": false})).await.unwrap();
+    assert!(kept["rule"]["match"].is_object() && kept.get("id").is_none(), "{kept}");
+    let changed = agent.call("change_answer", json!({"flow": id, "body": body})).await.unwrap();
+    assert!(!changed.to_string().contains("CHANGED"), "what the agent sent isn't sent back: {changed}");
+    assert_eq!((&changed["how"], &changed["until_undone"], &changed["armed"]["action"]), (&json!("next_answer"), &json!(false), &json!("forward")));
+    let says = agent.call("rules_explain", json!({"flow": id})).await.unwrap();
+    assert!(says["result"].as_str().unwrap().contains(changed["id"].as_str().unwrap()), "{says}");
+    assert!(https(&h, &h.proxy_ca, &get("/v1/json")).await.unwrap().contains("CHANGED"));
+    assert!(!https(&h, &h.proxy_ca, &get("/v1/json")).await.unwrap().contains("CHANGED"), "only the next one");
+
+    assert!(agent.call("change_answer", json!({"flow": id})).await.is_err(), "nothing to change");
+    assert_eq!(agent.call("change_answer", json!({"flow": id, "status": 500, "id": "mine"})).await.unwrap()["id"], "mine");
+    assert!(agent.call("change_answer", json!({"flow": id, "status": 404})).await.unwrap_err().contains("mine"), "nobody else's takes its place");
+    agent.call("rule_disarm", json!({"id": "mine"})).await.unwrap();
+    for unclear in [json!({}), json!({"document": TARGET}), json!({"flow": id, "document": TARGET, "method": "GET", "url": "https://localhost/"})] {
+        let no = agent.call("rules_explain", unclear).await.unwrap_err();
+        assert!(no.contains("either"), "{no}");
+    }
+    assert!(agent.call("rules_explain", json!({"document": TARGET, "method": "GET", "url": "https://localhost/"})).await.is_ok());
+
+    assert_eq!(agent.call("capture_set", json!({"on": false})).await.unwrap()["capture_bodies"], false);
+    assert!(agent.call("flow_get", json!({"flow": id, "include_body": true})).await.unwrap()["answer"].is_null(), "dropped");
+}
+
+#[tokio::test]
+async fn an_agent_is_told_when_a_fault_can_never_fire_and_when_an_argument_means_nothing() {
+    use serde_json::json;
+    let h = harness("version: 1\n", false).await;
+    let mut agent = Agent::new(&h).await;
+    assert_eq!(agent.info["serverInfo"]["name"], "fault-proxy");
+    agent.call("session_create", json!({"name": "a"})).await.unwrap();
+    let lost = agent.call("fault_status", json!({"path": "/x", "status": 503})).await.unwrap();
+    assert!(lost["warnings"][0].as_str().unwrap().contains("never see a request") && lost["session"] == "a", "{lost}");
+    let raw = agent.ask("tools/call", json!({"name": "fault_status", "arguments": {"path": "/x", "status": 503}})).await;
+    assert!(raw["result"]["content"][0]["text"].as_str().unwrap().contains("never see a request"), "in the text as well: {raw}");
+    let named = agent.call("fault_status", json!({"path": "/x", "status": 503, "host": "localhost"})).await.unwrap();
+    assert!(named.get("warnings").is_none(), "nothing to say: {named}");
+    agent.call("session_create", json!({"name": "b", "document": TARGET})).await.unwrap();
+    let elsewhere = agent.call("fault_status", json!({"path": "/x", "status": 503, "host": "other.example"})).await.unwrap();
+    assert!(elsewhere["warnings"][0].as_str().unwrap().contains("never applies") && elsewhere["session"] == "b", "{elsewhere}");
+    assert_eq!(agent.call("scenario_arm", json!({"document": TARGET})).await.unwrap()["session"], "b");
+
+    // Meant for another session, or a fault that would never stop: nothing is armed.
+    let armed = async |s: &str| h.control.ok("GET", &format!("/v1/sessions/{s}/rules"), None).await.unwrap()["rules"].as_array().unwrap().len();
+    let before = (armed("a").await, armed("b").await);
+    let no = agent.call("fault_status", json!({"path": "/x", "status": 503, "session": "a"})).await.unwrap_err();
+    assert!(no.contains("session_use"), "{no}");
+    let no = agent.call("fault_status", json!({"path": "/x", "status": 503, "time": 1})).await.unwrap_err();
+    assert!(no.contains("`time`") && no.contains("times"), "what it does take: {no}");
+    assert_eq!((armed("a").await, armed("b").await), before);
+    assert!(agent.call("verify", json!({"session": "a"})).await.is_err(), "also a tool that takes nothing");
+}
+
+#[tokio::test]
+async fn an_agent_gets_each_reply_once_and_every_error_in_one_shape() {
+    use serde_json::json;
+    let h = harness(TARGET, false).await;
+    let mut agent = Agent::new(&h).await;
+    for _ in 0..25 {
+        https(&h, &h.proxy_ca, &get("/v1/json")).await.unwrap();
+    }
+    let raw = agent.ask("tools/call", json!({"name": "flows_list", "arguments": {}})).await["result"].take();
+    let flows = raw["structuredContent"]["flows"].as_array().unwrap();
+    assert_eq!((flows.len(), raw["content"].as_array().unwrap().len(), raw["content"][0]["text"].as_str()), (20, 1, Some("flows: 20")));
+    assert!(flows.iter().all(|f| f.as_object().unwrap().values().all(|v| !v.is_null()) && f["path"] == "/v1/json"), "{}", flows[0]);
+    let checked = agent.ask("tools/call", json!({"name": "verify", "arguments": {}})).await["result"].take();
+    assert!(checked["structuredContent"]["passed"].is_null() && checked["content"][0]["text"].as_str().unwrap().contains("passed: null"), "nothing was checked: {checked}");
+    let ca = agent.call("ca_info", json!({})).await.unwrap();
+    assert_eq!(ca.as_object().unwrap().keys().collect::<Vec<_>>(), ["sha256"]);
+
+    for (tool, args) in [
+        ("flow_get", json!({"flow": 999})),
+        ("rule_arm", json!({"rule": {"match": {"path": "/a"}, "respond": {"status": 1}}})),
+        ("rule_arm", json!({"rule": "x"})),
+        ("rule_disarm", json!({"id": "no-such"})),
+        ("rule_disarm", json!({"id": "a b"})),
+        ("rules_lint", json!({})),
+        ("fault_status", json!({"path": "/x", "status": 503, "time": 1})),
+        ("session_end", json!({"name": "lane", "har_share": true})),
+        ("har_export", json!({"path": "/no/such/folder/x.har"})),
+    ] {
+        let raw = agent.ask("tools/call", json!({"name": tool, "arguments": args})).await;
+        let error = &raw["result"]["structuredContent"];
+        assert!(raw["result"]["isError"] == true && error["detail"].is_string(), "{tool} {args}: {raw}");
+        assert_eq!(raw["result"]["content"][0]["text"], error["detail"], "the reason, as text too");
+        assert!(error.as_object().unwrap().keys().all(|k| ["detail", "status"].contains(&k.as_str())), "{tool}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn an_agent_saves_a_run_and_reads_it_back_without_its_flows() {
+    use serde_json::json;
+    let h = harness(TARGET, false).await;
+    let mut agent = Agent::new(&h).await;
+    let made = agent.call("session_create", json!({"name": "lane", "document": TARGET, "save_run": true, "label": "build 42"})).await.unwrap();
+    let run = made["run_id"].clone();
+    for _ in 0..2 {
+        https(&h, &h.proxy_ca, &get("/x").replace("Connection:", "X-Fault-Session: lane\r\nConnection:")).await.unwrap();
+    }
+    let no = agent.call("session_end", json!({"name": "lane"})).await.unwrap_err();
+    assert!(no.contains(run.as_str().unwrap()), "which run it records: {no}");
+    assert_eq!(agent.call("session_list", json!({})).await.unwrap()["current"], "lane", "not ended");
+    let ended = agent.call("session_end", json!({"name": "lane", "run_id": run})).await.unwrap();
+    assert_eq!((&ended["run"]["state"], &ended["run"]["id"]), (&json!("saved"), &run), "{ended}");
+
+    agent.call("session_create", json!({"name": "second", "save_run": true})).await.unwrap();
+    let id = agent.call("session_list", json!({})).await.unwrap()["sessions"].as_array().unwrap().iter().find(|s| s["name"] == "second").unwrap()["run_id"].clone();
+    agent.call("session_end", json!({"name": "second", "run_id": id})).await.unwrap();
+    let all = agent.call("runs_list", json!({})).await.unwrap();
+    assert_eq!((all["runs"].as_array().unwrap().len(), &all["left_out"]), (2, &json!(0)), "{all}");
+    let one = agent.call("runs_list", json!({"limit": 1})).await.unwrap();
+    assert_eq!((&one["runs"][0]["id"], one["runs"].as_array().unwrap().len(), &one["left_out"]), (&id, 1, &json!(1)), "the newest: {one}");
+
+    let saved = agent.call("run_get", json!({"id": run})).await.unwrap();
+    assert_eq!((&saved["header"]["label"], &saved["header"]["total"]), (&json!("build 42"), &json!(2)));
+    assert_eq!((saved["flows"].as_array().unwrap().len(), &saved["flows_left_out"]), (0, &json!(2)), "{saved}");
+    let saved = agent.call("run_get", json!({"id": run, "flows": 1})).await.unwrap();
+    assert_eq!((&saved["flows"][0]["id"], &saved["flows_left_out"]), (&json!(2), &json!(1)), "the newest: {saved}");
+    for bad in ["", "../default", "0 HTTP/1.1\r\nX: y"] {
+        assert!(agent.call("run_get", json!({"id": bad})).await.unwrap_err().contains("runs_list"), "{bad}: not sent on");
+    }
+    assert!(agent.call("devices_list", json!({})).await.unwrap()["devices"].is_array());
+}
+
 #[tokio::test]
 async fn sessions_keep_rules_and_flows_apart_and_the_header_never_leaks() {
     // Session "b" targets localhost with a 503; `default` targets nothing. The host is decrypted for everyone because

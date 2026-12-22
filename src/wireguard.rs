@@ -133,8 +133,9 @@ fn last_address(config: &Path, peers: &[PeerFile]) -> u8 {
 pub fn add_peer(config: &Path, name: &str) -> Result<PeerFile> {
     check_name(name).map_err(anyhow::Error::msg)?;
     let peers = list_peers(config)?;
-    if peers.iter().any(|p| p.name == name) {
-        bail!("a peer named {name} already exists");
+    // Without capitals: on a Mac, `iPhone` and `iphone` are one file.
+    if let Some(p) = peers.iter().find(|p| p.name.eq_ignore_ascii_case(name)) {
+        bail!("a peer named {} already exists", p.name);
     }
     let last = last_address(config, &peers);
     let host = (last.saturating_add(1).max(2)..=254).chain(2..=last.min(254)).find(|h| !peers.iter().any(|p| p.address.octets()[3] == *h)).context("no free tunnel addresses")?;
@@ -156,11 +157,12 @@ pub fn add_peer(config: &Path, name: &str) -> Result<PeerFile> {
 pub fn remove_peer(config: &Path, name: &str) -> Result<bool> {
     let path = peer_file(config, name);
     if path.exists() {
-        // An unreadable peer file must not keep this one in.
-        if let Ok(peers) = list_peers(config) {
-            write_private(&wg_dir(config).join("last-address"), &last_address(config, &peers).to_string())?;
-        }
+        let last = list_peers(config).map(|peers| last_address(config, &peers));
         std::fs::remove_file(path)?;
+        // Only a note: nothing about it may keep the phone in.
+        if let Ok(last) = last {
+            let _ = write_private(&wg_dir(config).join("last-address"), &last.to_string());
+        }
         Ok(true)
     } else {
         Ok(false)

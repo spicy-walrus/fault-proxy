@@ -200,6 +200,8 @@ fn peers_get_their_own_keys_and_addresses() {
     let config = wireguard::client_config(&b, &PublicKey::from(&wireguard::server_secret(&dir).unwrap()), "192.0.2.1:51820".parse().unwrap());
     assert!(config.contains("Address = 10.66.0.3/32, fd10:6600::3/128\n") && config.contains("AllowedIPs = 0.0.0.0/0, ::/0\n"), "no way around the tunnel: {config}");
     assert!(wireguard::add_peer(&dir, "iphone").is_err(), "names are unique");
+    assert!(wireguard::add_peer(&dir, "iPhone").is_err(), "on a Mac that is the same file");
+    assert_eq!(wireguard::list_peers(&dir).unwrap(), [a.clone(), b.clone()], "both as they were");
     assert!(wireguard::add_peer(&dir, "../evil").is_err(), "names can't escape the folder");
     use std::os::unix::fs::PermissionsExt as _;
     let mode = std::fs::metadata(dir.join("wireguard/peers/iphone.json")).unwrap().permissions().mode() & 0o777;
@@ -366,6 +368,11 @@ fn a_removed_phones_address_is_not_the_next_ones() {
     assert_eq!(add("g"), 8);
     std::fs::write(dir.join("wireguard/last-address"), "254").unwrap();
     assert_eq!((add("h"), add("i")), (2, 4), "3 is b's");
+    // Where it can't be written (a full disk), a phone still gets out.
+    std::fs::remove_file(dir.join("wireguard/last-address")).unwrap();
+    std::fs::create_dir(dir.join("wireguard/last-address")).unwrap();
+    assert!(wireguard::remove_peer(&dir, "h").unwrap());
+    assert!(wireguard::list_peers(&dir).unwrap().iter().all(|p| p.name != "h"));
     std::fs::remove_dir_all(dir).ok();
 }
 

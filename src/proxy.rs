@@ -2,7 +2,7 @@
 //! the CA) and every request goes through the engine; other hosts are tunnelled unread, to public addresses only.
 
 use std::convert::Infallible;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -118,11 +118,11 @@ impl Shared {
         self.sessions.lock().ok().and_then(|mut s| s.record(instance, flow, started))
     }
 
-    /// A write held during a rule delay or connection setup is orphaned if its original session ended.
-    pub fn ended_since(&self, instance: u64) -> bool {
+    /// A write held during a rule delay or connection setup is orphaned if its original session ended or was reset.
+    pub fn ended_since(&self, instance: u64, started: Instant) -> bool {
         // A poisoned lock can't prove the session is still there: fail closed (the write is not sent).
         self.sessions.lock().map_or(true, |mut s| {
-            let gone = s.by_instance_mut(instance).is_none();
+            let gone = s.by_instance_mut(instance).is_none_or(|s| s.engine.before_reset(started));
             if gone {
                 s.orphaned += 1;
             }
@@ -150,9 +150,10 @@ impl Shared {
         self.retargeted.send_replace(());
     }
 
-    /// Decrypt this host? Yes if any session targets it.
+    /// Decrypt this host? Yes if any session targets it. After a crash that broke the sessions nobody can say any more what
+    /// may pass unread: then every host is one, and its requests are refused.
     pub fn any_targets(&self, host: &str) -> bool {
-        self.sessions.lock().map(|s| s.any_targets(host)).unwrap_or(false)
+        self.sessions.lock().map_or(true, |s| s.any_targets(host))
     }
 }
 
@@ -248,9 +249,25 @@ pub fn is_public(ip: IpAddr) -> bool {
         IpAddr::V6(v6) => {
             let s = v6.segments();
             !(v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80)
-                && v6.to_ipv4_mapped().is_none_or(|v4| is_public(IpAddr::V4(v4)))
+                && embedded(s).is_none_or(|v4| is_public(IpAddr::V4(v4)))
         }
     }
+}
+
+/// The IPv4 address an IPv6 one stands for: mapped, compatible, translated (NAT64) or 6to4.
+fn embedded(v6: [u16; 8]) -> Option<Ipv4Addr> {
+    let (a, b) = match v6 {
+        [0, 0, 0, 0, 0, 0 | 0xffff, a, b] | [0x64, 0xff9b, 0, 0, 0, 0, a, b] | [0x2002, a, b, ..] => (a, b),
+        _ => return None,
+    };
+    Some(Ipv4Addr::from(u32::from(a) << 16 | u32::from(b)))
+}
+
+/// Whether an address is one of this machine's, public ones too. Nothing is sent: the system only picks the address that it
+/// would send from, and to its own that is the same one.
+fn is_ours(ip: IpAddr) -> bool {
+    let any: IpAddr = if ip.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
+    std::net::UdpSocket::bind((any, 0)).and_then(|s| s.connect((ip, 9)).and_then(|()| s.local_addr())).is_ok_and(|a| a.ip() == ip)
 }
 
 /// Prefer the TLS name, but a WireGuard CONNECT can name a second host to watch.
@@ -381,7 +398,7 @@ async fn dial(host: &str, port: u16, dst: Option<SocketAddr>, shared: &Shared) -
     };
     let mut failure = "refused";
     for addr in addrs {
-        if !shared.config.allow_private_tunnels && !is_public(addr.ip()) { continue; }
+        if !shared.config.allow_private_tunnels && (!is_public(addr.ip()) || is_ours(addr.ip())) { continue; }
         failure = "upstream-error";
         if let Ok(upstream) = crate::upstream::dial(shared.config.upstream_proxy.as_deref(), addr).await { return Ok(upstream) }
     }
@@ -572,13 +589,21 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     let bytes = read.data;
     let json: Option<Value> = serde_json::from_slice(&bytes).ok();
     let write = engine::is_write(&method);
-    // A refused write has no flow to record once its session is gone.
-    let ended_reply = || json_response(StatusCode::FORBIDDEN, r#"{"error":"blocked-by-fault-proxy","reason":"the session ended before this write was sent"}"#);
+    // A refused write has no flow to record once its session, or its run, is over.
+    let over_reply = |what: &str| json_response(StatusCode::FORBIDDEN, &format!(r#"{{"error":"blocked-by-fault-proxy","reason":"the session {what} before this write was sent"}}"#));
+    let ended_reply = || over_reply("ended or was reset");
 
     let (decision, no_cache, capture) = {
         let mut sessions = shared.sessions.lock().map_err(|_| anyhow!("sessions lock poisoned"))?;
         let req = engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: json.as_ref(), body_len: bytes.len() };
         match sessions.by_instance_mut(session) {
+            // Reset while this request was arriving: it must not use up a fault of the new run, nor pass without one.
+            Some(s) if s.engine.before_reset(started) => {
+                if write {
+                    return Ok(over_reply("was reset"));
+                }
+                (Decision::Forward, false, false)
+            }
             Some(s) if s.engine.is_target(&host) => (s.engine.decide(&req, started), s.no_cache, s.capturing()),
             // Decrypted because another session targets this host: this one's rules don't apply, but the write block
             // does. A device whose own session has ended lands here while other tests still run.
@@ -673,7 +698,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         };
         let req = request(reuse);
         if write {
-            req.extensions().insert(WriteSession(session));
+            req.extensions().insert(WriteSession(session, started));
         }
         req.extensions().insert_arc(progress.clone());
         let probe = reuse.filter(|_| bytes.is_empty()).map(|_| req.extensions().insert_arc(Arc::<Attempt>::default()));
@@ -755,8 +780,16 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 if let Some(ms) = answer.delay_ms {
                     tokio::time::sleep(Duration::from_millis(ms)).await;
                 }
-                let resp = respond(&answer, &shared.config.rules_dir)?;
-                shared.record(session, flow(Some(resp.status().as_u16()), "served", Some(&rule_id)), started);
+                // Not `served`: the app gets nothing that the rule describes, and a dropped connection would look like a planned one.
+                let (resp, outcome, reason) = match respond(&answer, &shared.config.rules_dir) {
+                    Ok(resp) => (resp, "served", None),
+                    Err(e) => {
+                        let why = format!("the answer of rule {rule_id} can't be made: {e:#}");
+                        (json_response(StatusCode::INTERNAL_SERVER_ERROR, &serde_json::json!({"error": "answer-failed", "by": "fault-proxy", "reason": why}).to_string()), "answer-failed", Some(why))
+                    }
+                };
+                let flow = flow(Some(resp.status().as_u16()), outcome, Some(&rule_id));
+                shared.record(session, NewFlow { reason: reason.or(flow.reason), ..flow }, started);
                 Ok(resp)
             }
             Action::Block(b) => {
@@ -769,7 +802,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 // Packet loss needs packets: a rule with loss_pct fails to deserialize (unknown field), so none gets here.
                 let upload_ms = t.up_kbps.map_or(0, |kbps| crate::rules::transfer_ms(bytes.len(), kbps));
                 tokio::time::sleep(Duration::from_millis(t.latency_ms.saturating_add(upload_ms))).await;
-                if write && shared.ended_since(session) {
+                if write && shared.ended_since(session, started) {
                     return Ok(ended_reply());
                 }
                 let resp = match forward(None).await {
@@ -802,7 +835,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             }
             Action::Forward(fw) => {
                 tokio::time::sleep(Duration::from_millis(fw.delay_ms)).await;
-                if write && shared.ended_since(session) {
+                if write && shared.ended_since(session, started) {
                     return Ok(ended_reply());
                 }
                 let mut resp = match forward(reusable.filter(|_| fw == Forward::default())).await {
@@ -875,7 +908,7 @@ fn fail_name(kind: FailKind) -> &'static str {
 }
 
 /// Build a local answer. `body_file` is read from the rules folder and may not leave it.
-pub fn respond(answer: &Answer, rules_dir: &Path) -> Result<Response, BoxError> {
+pub fn respond(answer: &Answer, rules_dir: &Path) -> Result<Response> {
     let (body, default_type) = if let Some(v) = &answer.body {
         (Bytes::from(serde_json::to_vec(v)?), "application/json")
     } else if let Some(t) = &answer.body_text {
@@ -934,7 +967,7 @@ impl Drop for Unanswered {
 }
 
 #[derive(Debug)]
-struct WriteSession(u64);
+struct WriteSession(u64, Instant);
 impl Extension for WriteSession {}
 
 #[derive(Debug, thiserror::Error)]
@@ -992,7 +1025,7 @@ fn upstream_client(shared: &Arc<Shared>) -> Result<Upstream, BoxError> {
     let guard = HijackLayer::new(
         match_fn(move |req: &Request| {
             req.extensions().get_ref::<WriteSession>()
-                .is_some_and(|session| owner.upgrade().is_none_or(|shared| shared.ended_since(session.0)))
+                .is_some_and(|session| owner.upgrade().is_none_or(|shared| shared.ended_since(session.0, session.1)))
         }),
         service_fn(|_: Request| async { Err::<Response, _>(EndedWrite) }),
     );
@@ -1372,6 +1405,14 @@ async fn a_client_that_sends_no_whole_head_is_let_go() {
     let (mut client, mut io) = duplex(64 * 1024);
     client.write_all(&[b'x'; MAX_HEAD + 1]).await.unwrap();
     assert!(request_head(&mut io).await.unwrap().is_some(), "answered with an error, not waited for");
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn this_machines_own_addresses_are_known() {
+    for (ip, ours) in [("127.0.0.1", true), ("::1", true), ("192.0.2.1", false), ("2001:db8::1", false)] {
+        assert_eq!(is_ours(ip.parse().unwrap()), ours, "{ip}");
+    }
 }
 
 #[test]

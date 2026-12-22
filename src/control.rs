@@ -29,19 +29,12 @@ pub use crate::sessions::DEFAULT as SESSION;
 
 /// Read the control secret, creating it (32 random bytes, hex, mode 0600) on first use.
 pub fn load_or_create_secret(path: &Path) -> Result<String> {
-    if let Ok(s) = std::fs::read_to_string(path) {
-        return Ok(s.trim().to_string());
-    }
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    let secret = hex::encode(bytes);
-    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?.write_all(secret.as_bytes())?;
-    Ok(secret)
+    let secret = crate::private::read_or_make(path, || {
+        let mut bytes = [0u8; 32];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        Ok(hex::encode(bytes))
+    })?;
+    Ok(secret.trim().to_string())
 }
 
 /// SHA-256 fingerprint of a DER certificate, as `AB:CD:…`.
@@ -702,7 +695,8 @@ async fn route(req: Request, c: &Control) -> Response {
             if s.engine.recording.is_some() {
                 return problem(StatusCode::CONFLICT, "end the saved run before starting a new one");
             }
-            s.engine.reset(now);
+            // Not `now`: a request may have come while this waited for the lock, and is cleared with the rest.
+            s.engine.reset(Instant::now());
             s.flows.clear();
             s.captures.clear();
             reply(StatusCode::OK, json!({"reset": true}))
@@ -1063,6 +1057,7 @@ struct AttachSimulator {
 type FlowsChanged = tokio::sync::watch::Receiver<Option<Arc<crate::flows::Kept>>>;
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CreateSession {
     #[serde(default)]
     save_run: bool,
@@ -1111,6 +1106,9 @@ fn check_query(method: &Method, segments: &[&str], query: &str) -> Result<(), St
         // without its export.
         if matches!(key, "har" | "share") && value != "1" {
             return Err(format!("{key} is a switch: {key}=1 (got {value:?})"));
+        }
+        if key == "position" && !matches!(value, "first" | "last") {
+            return Err(format!("position is first or last (got {value:?})"));
         }
         if !allowed.contains(&key) {
             return Err(if allowed.is_empty() { format!("this route takes no query (got {key:?})") } else { format!("unknown query key {key:?} (this route takes: {})", allowed.join(", ")) });

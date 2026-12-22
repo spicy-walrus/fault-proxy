@@ -505,16 +505,7 @@ fn show_peer(dir: &std::path::Path, peer: &fault_proxy::wireguard::PeerFile, end
     let config = wireguard::client_config(peer, &server, endpoint);
     let qr = qrcode::QrCode::new(config.as_bytes())?.render::<qrcode::render::unicode::Dense1x2>().quiet_zone(true).build();
     let file = dir.join("wireguard").join(format!("{}.conf", peer.name));
-    {
-        // A fresh private file every time, moved into place: an older copy with looser permissions is replaced,
-        // never written into (the file holds the phone's private key).
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let tmp = file.with_extension(format!("conf.tmp-{}", std::process::id()));
-        let _ = std::fs::remove_file(&tmp);
-        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?.write_all(config.as_bytes())?;
-        std::fs::rename(&tmp, &file)?;
-    }
+    fault_proxy::private::write(&file, &config)?;
     println!("{qr}
 Peer {} ({}): scan in the WireGuard app, or import {}
 The QR code and file hold this phone's private key; don't share them.", peer.name, peer.address, file.display());
@@ -717,7 +708,7 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Doctor { json } => {
-            let client = Client::from_env(&dir).ok();
+            let client = Client::from_env(&dir);
             let checks = fault_proxy::doctor::run(&dir, client.as_ref(), &std::env::current_exe()?).await;
             if json {
                 print(&fault_proxy::doctor::as_json(checks.clone()));
@@ -1145,6 +1136,18 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port
     };
     let scope = rama::graceful::Scope::new();
     let sessions = Sessions::new(&doc, seed, Instant::now()).map_err(anyhow::Error::msg)?;
+    if let (Some(f), Some(s)) = (&rules_file, sessions.get("default")) {
+        for w in s.engine.rule_warnings(&doc.rules) {
+            log::err(format!("WARNING: {}: {w}", f.display()));
+        }
+        // Each answer is made once, to find a missing file now and not in a test. The files are still read when they are served.
+        for (i, rule) in doc.rules.iter().enumerate() {
+            let rules::Action::Respond(r) = &rule.action else { continue };
+            for answer in std::iter::once(&r.answer).chain(&r.sequence) {
+                proxy::respond(answer, &rules_dir).with_context(|| format!("{}: {}", f.display(), rule.id.clone().unwrap_or_else(|| format!("rules[{i}]"))))?;
+            }
+        }
+    }
     let shared = Arc::new(Shared::new(sessions, ca.clone(), ProxyConfig { rules_dir, ..base }, scope.clone_weak()));
     {
         // End idle sessions so a crashed runner's sessions and ports don't linger.
@@ -1255,10 +1258,12 @@ mod tests {
     }
 
     #[test]
-    fn the_skill_and_the_mcp_page_name_only_what_exists() {
+    fn the_skill_the_readme_and_the_mcp_page_name_only_what_exists() {
         let skill = include_str!("../skills/fault-proxy/SKILL.md");
         let page = include_str!("../docs/spec/03-mcp.md");
+        let (readme, install) = (include_str!("../README.md"), include_str!("../docs/install.md"));
         assert!(skill.contains(concat!("**", env!("CARGO_PKG_VERSION"), "**")), "the skill says which version it describes: check it against this one");
+        assert!(readme.contains(concat!("zesty-fault-proxy:", env!("CARGO_PKG_VERSION"), " ")) && install.contains(concat!("v=v", env!("CARGO_PKG_VERSION"), ";")), "the README's image and the download in docs/install.md are of another version");
         assert_eq!([wrong("fault-proxy flows --follow"), wrong("x"), wrong("fault-proxy --session S mark  # now")], [None, None, None]);
         assert!(wrong("fault-proxy flow --follow").is_some() && wrong("fault-proxy session begin x").is_some() && wrong("fault-proxy --session S marks").is_some());
 
@@ -1269,7 +1274,7 @@ mod tests {
         let names = |text: &str| code(text).iter().flat_map(|c| c.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')).filter(|w| w.contains('_') && w.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')).map(str::to_string).collect::<std::collections::BTreeSet<_>>();
         let unknown: Vec<_> = names(skill).into_iter().filter(|n| !tools.iter().any(|t| t.name == *n) && !words.iter().any(|w| w.contains(&format!("\"{n}\"")))).collect();
         assert!(unknown.is_empty(), "the skill names a tool or a field that doesn't exist: {unknown:?}");
-        let broken: Vec<_> = code(skill).iter().chain(&code(page)).filter_map(|l| wrong(l)).collect();
+        let broken: Vec<_> = [skill, page, readme, install].iter().flat_map(|text| code(text)).filter_map(|l| wrong(&l)).collect();
         assert!(broken.is_empty(), "{broken:#?}");
         // A command without `fault-proxy` in front wouldn't be checked.
         let bare: Vec<_> = code(skill).into_iter().filter(|l| l.split_once(' ').is_some_and(|(first, rest)| Cli::command().get_subcommands().any(|c| c.get_name() == first) && (rest.contains("--") || rest.split(' ').next().is_some_and(|w| w.chars().all(char::is_alphabetic))))).collect();

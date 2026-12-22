@@ -11,8 +11,9 @@ src/, and adapters/npm/test. A case marked **planned** describes something not b
 ## Routing and TLS
 
 1. CONNECT to a target host is decrypted; the client sees a leaf certificate for that host signed by the CA.
-2. CONNECT to a non-target host is tunnelled without decryption (the client sees the upstream certificate).
-3. CONNECT to loopback, link-local or private addresses is refused unless allowed; a hostname that resolves to
+2. CONNECT to a non-target host is tunnelled without decryption (the client sees the upstream certificate). After a crash
+   inside fault-proxy that leaves it unable to say which hosts are targets, nothing is, and the Simulator's route stays.
+3. CONNECT to loopback, link-local or private addresses, or to this machine by its public one, is refused unless allowed; a hostname that resolves to
    one is refused too (DNS rebinding).
 4. A plain-HTTP request to the proxy port that is not CONNECT gets 400.
 5. HTTP/2 is negotiated with clients that offer it; HTTP/1.1 clients still work.
@@ -97,7 +98,8 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
     connection opened before it was attached or its port was opened.
 49. A client that refuses the certificate shows its TLS alert; one that just hangs up shows none. An unused connection and
     a fault of ours are not failed handshakes.
-50. `doctor` is content with a device in use, and its fix for one left behind detaches that one alone. It offers to run nothing
+50. `doctor` is content with a device in use, and its fix for one left behind detaches that one alone. While it can't ask the daemon,
+    or for a device another home attached, it says it can't tell and advises no undoing. It offers to run nothing
     that would change a setting something else made. No text from a device is put in a command to
     paste unless it is harmless to a shell.
 51. Serials and peer names are in no flow, HAR, saved run or log line.

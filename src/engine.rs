@@ -278,6 +278,8 @@ pub struct Engine {
     pub last_armed: Instant,
     /// How many times the session was reset: a wait that started before a reset belongs to the run before it.
     pub resets: u64,
+    /// The last reset: a request that began before it is none of this run's.
+    reset_at: Option<Instant>,
     /// Requests of this session's targets since it began or was last reset: what a verdict rests on.
     pub requests: u64,
 }
@@ -360,6 +362,7 @@ impl Engine {
             recorded: 0,
             seen_bytes: 0,
             resets: 0,
+            reset_at: None,
             requests: 0,
             rng: SplitMix64(seed),
             write_block: true,
@@ -599,8 +602,16 @@ impl Engine {
         self.targets.iter().map(String::as_str).chain(named)
     }
 
+    /// Whether a request that started then belongs to the run before the last reset. Arming a rule starts no new run.
+    pub fn before_reset(&self, started: Instant) -> bool {
+        self.reset_at.is_some_and(|reset| started < reset)
+    }
+
     /// Record `req` for expectations and `wait`. `decide` does; on its own for a request no rule can judge.
     pub fn note(&mut self, req: &Request<'_>, now: Instant) {
+        if self.before_reset(now) {
+            return;
+        }
         self.requests += 1;
         for x in &mut self.expectations {
             // A request that started before the expectation was armed (or last reset) is not its to count, even if
@@ -816,6 +827,7 @@ impl Engine {
     /// Forget recorded requests and counters; keep the rules (control API `reset`).
     pub fn reset(&mut self, now: Instant) {
         self.resets += 1;
+        self.reset_at = Some(now);
         self.requests = 0;
         self.seen.clear();
         self.seen_bytes = 0;

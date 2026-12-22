@@ -105,39 +105,46 @@ impl Check {
     }
 }
 
-/// Every check, in order. `client` is None when no control secret exists yet.
-pub async fn run(dir: &Path, client: Option<&Client>, binary: &Path) -> Vec<Check> {
+/// Every check, in order. `client`: or why there is none, such as no control secret yet.
+pub async fn run(dir: &Path, client: Result<&Client, &anyhow::Error>, binary: &Path) -> Vec<Check> {
     let mut out = Vec::new();
-    let daemon = match client {
-        Some(c) => c.ok("GET", "/v1/health", None).await.ok(),
-        None => None,
+    // Its main proxy port, once it has said yes.
+    let main = match client {
+        Ok(c) => match c.ok("GET", "/v1/health", None).await {
+            Ok(h) => h["proxy"].as_str().and_then(|p| p.rsplit(':').next()?.parse::<u16>().ok().map(|port| (p.to_string(), port))).ok_or_else(|| daemon_problem(&anyhow::anyhow!("what answers at {} doesn't look like fault-proxy", c.addr))),
+            Err(e) => Err(daemon_problem(&e)),
+        },
+        Err(e) => Err(daemon_problem(e)),
     };
-    out.push(match &daemon {
-        Some(h) => good(Kind::Daemon, "daemon", format!("running, proxy {}", h["proxy"].as_str().unwrap_or("?"))),
-        None => bad(Kind::Daemon, "daemon", Status::Fail, "The fault-proxy daemon isn't running.", "not reachable", "start it: fault-proxy serve"),
-    });
+    let client = client.ok();
+    let (main, daemon) = match main {
+        Ok((proxy, port)) => (Some(port), good(Kind::Daemon, "daemon", format!("running, proxy {proxy}"))),
+        Err(problem) => (None, problem),
+    };
+    out.push(daemon);
     out.extend(files(dir));
-    // Ports a device may legitimately point at: the main proxy and every session's own port.
-    let mut ports: Vec<u16> = Vec::new();
-    if let (Some(c), Some(h)) = (client, &daemon) {
-        ports.extend(h["proxy"].as_str().and_then(|p| p.rsplit(':').next()).and_then(|p| p.parse::<u16>().ok()));
-        if let Ok(list) = c.ok("GET", "/v1/sessions", None).await {
-            ports.extend(list["sessions"].as_array().into_iter().flatten().filter_map(|s| s["client"]["port"].as_u64()).map(|p| p as u16));
-        }
+    // Ports a device may legitimately point at: the main proxy and every session's own port. None: the daemon didn't say, so
+    // nobody knows whether a device is in use.
+    let mut ports: Option<Vec<u16>> = None;
+    if let (Some(c), Some(main)) = (client, main)
+        && let Ok(list) = c.ok("GET", "/v1/sessions", None).await
+    {
+        ports = Some(list["sessions"].as_array().into_iter().flatten().filter_map(|s| s["client"]["port"].as_u64()).map(|p| p as u16).chain([main]).collect());
     }
+    let ports = ports.as_deref();
     let lan = lan_ip();
     if cfg!(target_os = "macos") {
         out.push(mac_proxy(&run_cmd("scutil", &["--proxy"]).await.unwrap_or_default()));
         out.push(firewall(binary).await);
     }
     // A daemon that can't answer (an older one, or a file it can't read) has nothing to add.
-    let seen: Vec<Device> = match (client, &daemon) {
+    let seen: Vec<Device> = match (client, main) {
         (Some(c), Some(_)) => c.ok("GET", "/v1/devices", None).await.ok().and_then(|v| serde_json::from_value::<DevicesReply>(v).ok()).map_or_else(Vec::new, |r| r.devices),
         _ => Vec::new(),
     };
     let journal = crate::device::journal(dir);
     let ours: Vec<&str> = journal.iter().flatten().map(|e| e.serial.as_str()).collect();
-    out.extend(android(lan, &ports, &ours).await);
+    out.extend(android(dir, lan, ports, &ours).await);
     out.extend(wireguard_endpoints(dir, lan));
     out.extend(simulator(dir, client).await);
     match &journal {
@@ -149,7 +156,7 @@ pub async fn run(dir: &Path, client: Option<&Client>, binary: &Path) -> Vec<Chec
                     None => Some(true),
                 };
                 let earlier = seen.iter().any(|d| d.id == devices::android_id(&e.serial) && d.attached_earlier);
-                out.push(attached(e, &ports, reversed, earlier));
+                out.push(attached(e, ports, reversed, earlier));
             }
         }
         Err(e) => out.push(bad(Kind::DeviceJournal, "device journal", Status::Fail, "The record of changed devices can't be read.", format!("{e:#}"), "undo its devices by hand, then move the file aside")),
@@ -158,10 +165,29 @@ pub async fn run(dir: &Path, client: Option<&Client>, binary: &Path) -> Vec<Chec
     out
 }
 
+/// Why the daemon couldn't be asked. "Not running" only when nothing listens there: any other may be in use.
+fn daemon_problem(e: &anyhow::Error) -> Check {
+    let kind = e.downcast_ref::<std::io::Error>().map(std::io::Error::kind);
+    if kind == Some(std::io::ErrorKind::NotFound) {
+        // The secret's file: the first start makes it.
+        return bad(Kind::Daemon, "daemon", Status::Fail, "The fault-proxy daemon hasn't been started here yet.", format!("{e:#}"), "start it: fault-proxy serve. If it was started with another folder, name that in FAULT_PROXY_HOME");
+    }
+    if kind == Some(std::io::ErrorKind::ConnectionRefused) {
+        return bad(Kind::Daemon, "daemon", Status::Fail, "The fault-proxy daemon isn't running.", format!("{e:#}"), "start it: fault-proxy serve. If it runs on another control port, say where in FAULT_PROXY_CONTROL");
+    }
+    bad(Kind::Daemon, "daemon", Status::Fail, "The fault-proxy daemon can't be asked.", format!("{e:#}"), "check FAULT_PROXY_CONTROL (its address) and FAULT_PROXY_HOME (the folder with its secret)")
+}
+
+/// What to do about a device while the daemon doesn't say which ports are its own.
+const ASK_FIRST: &str = "nothing yet, as a test may be using it: get the daemon check above to ok, then run doctor again";
+
 /// A device `attach` changed: fine while its port is live, else left behind. Only that device is detached: others may
 /// be in use.
-fn attached(e: &crate::device::Entry, ports: &[u16], reversed: Option<bool>, earlier: bool) -> Check {
+fn attached(e: &crate::device::Entry, ports: Option<&[u16]>, reversed: Option<bool>, earlier: bool) -> Check {
     let name = format!("attached {}", e.serial);
+    let Some(ports) = ports else {
+        return bad(Kind::AttachedDevice, &name, Status::Warn, "doctor can't tell whether this device is in use.", format!("its proxy is {}, and the daemon didn't say which ports are its own", e.proxy), ASK_FIRST).on(devices::android_id(&e.serial));
+    };
     let live = e.proxy.rsplit(':').next().and_then(|p| p.parse().ok()).is_some_and(|p| ports.contains(&p));
     let detach = ["device", "detach", "--", &e.serial];
     let check = match (live, reversed) {
@@ -239,6 +265,7 @@ fn files(dir: &Path) -> Vec<Check> {
             Ok(m) if m.permissions().mode() & 0o077 != 0 => {
                 bad(kind, name, Status::Fail, "Other users of this machine can read a secret.", format!("{} is readable by others", path.display()), &format!("chmod 600 {}", path.display()))
             }
+            Ok(m) if m.len() == 0 => bad(kind, name, Status::Fail, "A file fault-proxy needs is empty: the start that made it was cut short.", format!("{} is empty", path.display()), "start fault-proxy serve again: it makes a new one"),
             Ok(_) => good(kind, name, format!("{} (0600)", path.display())),
         });
     }
@@ -346,7 +373,7 @@ async fn firewall(binary: &Path) -> Check {
 }
 
 /// Each adb device's global proxy: empty, or pointing at a live fault-proxy port on this Mac. `ours`: the attached ones.
-async fn android(lan: Option<IpAddr>, ports: &[u16], ours: &[&str]) -> Vec<Check> {
+async fn android(dir: &Path, lan: Option<IpAddr>, ports: Option<&[u16]>, ours: &[&str]) -> Vec<Check> {
     let Some(list) = run_cmd("adb", &["devices"]).await else { return Vec::new() };
     let mut out = Vec::new();
     for serial in list.lines().skip(1).filter_map(|l| l.strip_suffix("\tdevice")) {
@@ -357,8 +384,12 @@ async fn android(lan: Option<IpAddr>, ports: &[u16], ours: &[&str]) -> Vec<Check
             continue;
         };
         let check = android_proxy(serial, &proxy, global, lan, ports);
+        if global && check.status != Status::Ok && let Some(home) = crate::device::attached_elsewhere(dir, serial) {
+            out.push(bad(Kind::AndroidProxy, &check.name, Status::Warn, "This device is attached from another fault-proxy home, so doctor can't tell here whether it is in use.", format!("proxy {proxy}, set from {}", home.display()), "run doctor with FAULT_PROXY_HOME set to that folder").on(devices::android_id(serial)));
+            continue;
+        }
         // A global proxy on a device we attached is undone by detaching, which knows what was there before.
-        let detach = global && check.status != Status::Ok && ours.contains(&serial);
+        let detach = global && ports.is_some() && check.status != Status::Ok && ours.contains(&serial);
         out.push(if detach { check.run(&["device", "detach", "--", serial]) } else { check });
     }
     out
@@ -400,7 +431,7 @@ pub fn effective_proxy(dumpsys: &str, settings: Option<&str>) -> Option<(String,
     link.split_once("HttpProxy:").map_or(Some(String::new()), |(_, p)| read(p)).map(|p| (p, false))
 }
 
-pub fn android_proxy(serial: &str, proxy: &str, global: bool, lan: Option<IpAddr>, ports: &[u16]) -> Check {
+pub fn android_proxy(serial: &str, proxy: &str, global: bool, lan: Option<IpAddr>, ports: Option<&[u16]>) -> Check {
     const KIND: Kind = Kind::AndroidProxy;
     let name = format!("android {serial}");
     let id = devices::android_id(serial);
@@ -412,6 +443,9 @@ pub fn android_proxy(serial: &str, proxy: &str, global: bool, lan: Option<IpAddr
     let clear = if global && !paste { "clear the device's global http_proxy setting with adb; no command is shown, because its serial or proxy has characters a shell would act on".to_string() } else if global { put(":0") } else { "on the device: Wi-Fi → this network → Proxy → None (or this machine's address)".to_string() };
     let parts = proxy.rsplit_once(':');
     let here = parts.is_some_and(|(host, _)| host == "10.0.2.2" || host == "127.0.0.1" || lan.is_some_and(|ip| ip.to_string() == host));
+    let Some(ports) = ports else {
+        return bad(KIND, &name, Status::Warn, "doctor can't tell whether this device is in use.", format!("proxy {proxy}, and the daemon didn't say which ports are its own"), ASK_FIRST).on(id);
+    };
     let live = parts.and_then(|(_, port)| port.parse::<u16>().ok()).is_some_and(|p| ports.contains(&p));
     let check = match (parts, here, live) {
         (None, ..) => bad(KIND, &name, Status::Warn, "This device's proxy setting can't be read.", format!("unreadable proxy {proxy}"), &clear),
@@ -504,25 +538,25 @@ mod tests {
     #[test]
     fn android_proxy_flags_stale_and_dead_settings() {
         let lan: Option<IpAddr> = "192.168.68.56".parse().ok();
-        let ports = [8899, 8901];
-        assert_eq!(android_proxy("s", ":0", true, lan, &ports).status, Status::Ok);
-        assert_eq!(android_proxy("s", "10.0.2.2:8901", true, lan, &ports).status, Status::Ok);
-        assert_eq!(android_proxy("s", "192.168.68.56:8899", false, lan, &ports).status, Status::Ok);
+        let ports = Some(&[8899, 8901][..]);
+        assert_eq!(android_proxy("s", ":0", true, lan, ports).status, Status::Ok);
+        assert_eq!(android_proxy("s", "10.0.2.2:8901", true, lan, ports).status, Status::Ok);
+        assert_eq!(android_proxy("s", "192.168.68.56:8899", false, lan, ports).status, Status::Ok);
         // The Samsung case: a Wi-Fi proxy left at an old DHCP address.
-        let stale = android_proxy("s", "192.168.68.53:9090", false, lan, &ports);
+        let stale = android_proxy("s", "192.168.68.53:9090", false, lan, ports);
         assert_eq!(stale.status, Status::Fail);
         assert!(stale.detail.contains("not this machine"), "{}", stale.detail);
         assert!(stale.fix.unwrap().contains("Wi-Fi"), "a Wi-Fi proxy can't be cleared with the global setting");
         // Right host, but no session listens there any more.
-        assert_eq!(android_proxy("s", "10.0.2.2:8902", true, lan, &ports).status, Status::Fail);
+        assert_eq!(android_proxy("s", "10.0.2.2:8902", true, lan, ports).status, Status::Fail);
         // A shell character in either one, and there is no command to paste.
         for (serial, proxy) in [("s", "10.0.2.2$(x):1"), ("s;x", "10.0.2.2:1")] {
-            let c = android_proxy(serial, proxy, true, lan, &ports);
+            let c = android_proxy(serial, proxy, true, lan, ports);
             assert!(c.undo.is_none() && c.fix.as_ref().unwrap().contains("no command is shown"), "{c:?}");
         }
         // The command is there when it is safe, and a Wi-Fi proxy is always cleared on the device.
         for (proxy, global, fix) in [("10.0.2.2:1", true, "http_proxy :0"), ("10.0.2.2$(x):1", false, "on the device")] {
-            let c = android_proxy("s", proxy, global, lan, &ports);
+            let c = android_proxy("s", proxy, global, lan, ports);
             assert!(c.fix.as_ref().unwrap().contains(fix), "{c:?}");
         }
     }
@@ -602,7 +636,11 @@ mod tests {
         std::fs::set_permissions(dir.join("ca.pem"), std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::set_permissions(dir.join("control-secret"), std::fs::Permissions::from_mode(0o640)).unwrap();
         let checks = files(&dir);
+        std::fs::write(dir.join("control-secret"), "").unwrap();
+        std::fs::set_permissions(dir.join("control-secret"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        let empty = files(&dir).into_iter().find(|c| c.name == "control secret").unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+        assert!(empty.status == Status::Fail && empty.detail.contains("is empty"), "{}", empty.detail);
         let by = |n: &str| checks.iter().find(|c| c.name == n).unwrap();
         assert_eq!(by("ca").status, Status::Ok);
         assert_eq!(by("control secret").status, Status::Fail, "group-readable secret");

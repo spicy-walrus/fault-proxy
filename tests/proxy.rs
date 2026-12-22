@@ -677,10 +677,10 @@ async fn plain_http_that_is_not_connect_gets_400() {
 #[test]
 fn public_address_check() {
     use fault_proxy::proxy::is_public;
-    for private in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.1.1", "100.64.0.1", "::1", "fc00::1", "fe80::1", "::ffff:10.0.0.1"] {
+    for private in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.1.1", "100.64.0.1", "::1", "fc00::1", "fe80::1", "::ffff:10.0.0.1", "64:ff9b::a00:1", "2002:c0a8:101::1", "::10.0.0.1"] {
         assert!(!is_public(private.parse().unwrap()), "{private}");
     }
-    for public in ["1.1.1.1", "104.18.8.84", "2606:4700::1111"] {
+    for public in ["1.1.1.1", "104.18.8.84", "2606:4700::1111", "64:ff9b::101:101", "2002:101:101::1"] {
         assert!(is_public(public.parse().unwrap()), "{public}");
     }
 }
@@ -706,6 +706,43 @@ async fn control_api_needs_the_secret() {
     assert_eq!(status, 401, "{body}");
     let health = h.control.ok("GET", "/v1/health", None).await.unwrap();
     assert_eq!(health["ca_sha256"].as_str().unwrap().len(), 95, "SHA-256 as AB:CD:… is 32×3−1 chars");
+}
+
+#[tokio::test]
+async fn a_misspelt_option_is_refused_and_nothing_is_done() {
+    let h = harness(TARGET, false).await;
+    let sessions = async || h.control.ok("GET", "/v1/sessions", None).await.unwrap()["sessions"].as_array().unwrap().len();
+    let rules = async || h.control.ok("GET", "/v1/sessions/default", None).await.unwrap()["rules"].clone();
+    let rule = r#"{"id":"new","match":{"path":"/x"},"respond":{"status":500}}"#;
+    // One that is there already: without it, first and last are the same place.
+    h.control.ok("POST", "/v1/sessions/default/rules", Some(&rule.replace("new", "middle"))).await.unwrap();
+    let before = rules().await;
+    for (path, body, named) in [
+        // Read as "no document", this session would protect nothing.
+        ("/v1/sessions", r#"{"name":"lane","doc":"version: 1"}"#, "doc"),
+        ("/v1/sessions", r#"{"name":"lane","client":{"prot":0}}"#, "prot"),
+        ("/v1/simulator", r#"{"session":"default","replaec":true}"#, "replaec"),
+        // Read as "first", it would override every other rule.
+        ("/v1/sessions/default/rules?position=lsat", rule, "lsat"),
+        ("/v1/sessions/default/rules?position=", rule, "position"),
+        ("/v1/sessions/default/rules?postion=last", rule, "postion"),
+        ("/v1/sessions/default/scenarios", r#"{"version":1,"rule":[]}"#, "rule"),
+        ("/v1/sessions/default/expect", r#"[{"name":"e","match":{"path":"/x"},"count":1,"within":5}]"#, "within"),
+        ("/v1/sessions/default/capture", r#"{"on":true,"trun":1}"#, "trun"),
+        ("/v1/sessions/default/wait", r#"{"match":{"path":"/x"},"timeout":1}"#, "timeout"),
+        ("/v1/sessions/default/flows/1/change", r#"{"stauts":500}"#, "stauts"),
+    ] {
+        let (status, reply) = h.control.call("POST", path, Some(body)).await.unwrap();
+        assert!((400..500).contains(&status) && reply["detail"].as_str().unwrap().contains(named), "{path} {body}: {status} {reply}");
+    }
+    assert_eq!((sessions().await, rules().await), (1, before));
+    for position in ["last", "first"] {
+        let rule = rule.replace("new", position);
+        h.control.ok("POST", &format!("/v1/sessions/default/rules?position={position}"), Some(&rule)).await.unwrap();
+        let now = rules().await;
+        let ids: Vec<_> = now.as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(ids.iter().position(|id| *id == position), Some(if position == "first" { 0 } else { ids.len() - 1 }), "{ids:?}");
+    }
 }
 
 #[tokio::test]
@@ -1073,6 +1110,57 @@ async fn mcp_lists_annotated_tools_and_a_shortcut_arms_exactly_what_it_returns()
     assert_eq!(rules_in("default").await, 1, "default keeps only the earlier /v1/bills rule");
     send(serde_json::json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"session_list","arguments":{}}})).await;
     assert_eq!(reply(&mut lines, 8).await["result"]["structuredContent"]["current"], "agent-1");
+}
+
+#[tokio::test]
+async fn what_began_before_a_reset_leaves_nothing_in_the_new_run() {
+    let doc = format!(
+        "{TARGET}allow_writes: [{{ method: POST, path: \"/up\" }}]\nrules:\n  - {{ id: once, match: {{ path: /up }}, limits: {{ times: 1 }}, respond: {{ status: 503 }} }}\n  - {{ id: late, match: {{ path: /late }}, respond: {{ status: 500, delay_ms: 600 }} }}\nexpect:\n  - {{ name: one upload, match: {{ path: /up }}, count: 1 }}\n"
+    );
+    let h = harness(&doc, false).await;
+    let summary = async || h.control.ok("GET", "/v1/sessions/default/summary", None).await.unwrap();
+    let post = "POST /up HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nConnection: close\r\n\r\n";
+
+    // Half an upload, and a fault that is still to be answered.
+    let mut upload = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap();
+    upload.write_all(format!("{post}ab").as_bytes()).await.unwrap();
+    let (proxy, port, ca) = (h.proxy, h.upstream_port, h.proxy_ca.clone());
+    let late = tokio::spawn(async move { https_to(proxy, port, &ca, &get("/late")).await });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while summary().await["rules"][1]["hits"] != 1 {
+        assert!(Instant::now() < deadline, "the read arrived");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    h.control.ok("POST", "/v1/sessions/default/reset", None).await.unwrap();
+
+    // The upload's end takes no fault from the new run, and isn't sent either.
+    upload.write_all(b"cd").await.unwrap();
+    let mut reply = String::new();
+    upload.read_to_string(&mut reply).await.unwrap();
+    assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("the session was reset before this write was sent"), "{reply}");
+    assert!(late.await.unwrap().unwrap().starts_with("HTTP/1.1 500"), "its fault was decided before");
+    let s = summary().await;
+    assert_eq!((&s["flows"]["total"], &s["rules"][0]["hits"], &s["rules"][1]["hits"]), (&0.into(), &0.into(), &0.into()), "{s}");
+    let sessions = h.control.ok("GET", "/v1/sessions", None).await.unwrap();
+    assert_eq!(sessions["sessions"][0]["faults_served"], 0);
+
+    // The new run's own write gets its fault, and is the only one counted.
+    assert!(https(&h, &h.proxy_ca, &format!("{post}abcd")).await.unwrap().starts_with("HTTP/1.1 503"));
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0, "nothing was real");
+    let v = h.control.ok("POST", "/v1/sessions/default/verify", None).await.unwrap();
+    assert_eq!((&v["requests"], &v["expectations"][0]["count"]), (&1.into(), &1.into()), "{v}");
+    assert_eq!(summary().await["flows"]["total"], 1);
+
+    // Arming a rule is no reset: what is on its way still counts.
+    let (proxy, port, ca) = (h.proxy, h.upstream_port, h.proxy_ca.clone());
+    let late = tokio::spawn(async move { https_to(proxy, port, &ca, &get("/late")).await });
+    while summary().await["rules"][1]["hits"] != 1 {
+        assert!(Instant::now() < deadline + Duration::from_secs(5), "the read arrived");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    h.control.ok("POST", "/v1/sessions/default/rules", Some(r#"{"match":{"path":"/other"},"respond":{"status":500}}"#)).await.unwrap();
+    late.await.unwrap().unwrap();
+    assert_eq!(summary().await["flows"]["total"], 2);
 }
 
 /// An agent's connection to `fault-proxy mcp`.
@@ -1940,7 +2028,7 @@ async fn check_write_after_tls(reroute: bool) {
         let create = async || h.control.ok("POST", "/v1/sessions", Some(&session)).await.unwrap();
         create().await;
         let post = "POST /check HTTP/1.1\r\nHost: localhost\r\nX-Fault-Session: lane\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
-        for replace in [false, true] {
+        for (round, over) in ["live", "replaced", "reset"].into_iter().enumerate() {
             let send = https_to(h.proxy, if reroute { h.upstream_port } else { via }, &h.proxy_ca, post);
             let relay = async {
                 let (mut front, _) = gate.accept().await.unwrap();
@@ -1948,19 +2036,21 @@ async fn check_write_after_tls(reroute: bool) {
                 let mut first = [0];
                 front.peek(&mut first).await.unwrap();
                 assert_eq!(first[0], 0x16);
-                if replace {
+                if over == "replaced" {
                     h.control.ok("DELETE", "/v1/sessions/lane", None).await.unwrap();
                     create().await;
+                } else if over == "reset" {
+                    h.control.ok("POST", "/v1/sessions/lane/reset", None).await.unwrap();
                 }
                 let mut back = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
                 tokio::spawn(async move { tokio::io::copy_bidirectional(&mut front, &mut back).await });
             };
             let (reply, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(send, relay) }).await.unwrap();
             let reply = reply.unwrap();
-            if replace {
-                assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("the session ended before this write was sent"), "{reply}");
+            if over != "live" {
+                assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("the session ended or was reset before this write was sent"), "{over}: {reply}");
                 assert_eq!(h.control.ok("GET", "/v1/sessions/lane/flows", None).await.unwrap()["flows"], serde_json::json!([]));
-                assert_eq!(h.control.ok("GET", "/v1/health", None).await.unwrap()["orphaned_flows"], 1);
+                assert_eq!(h.control.ok("GET", "/v1/health", None).await.unwrap()["orphaned_flows"], round);
             } else {
                 assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
                 assert!(!reply.to_ascii_lowercase().contains("alt-svc"));
@@ -1973,16 +2063,16 @@ async fn check_write_after_tls(reroute: bool) {
 }
 
 #[tokio::test]
-async fn a_write_held_by_a_rules_delay_is_not_sent_once_its_session_ends() {
-    for action in ["forward: { delay_ms: 400 }", "throttle: { latency_ms: 400 }"] {
+async fn a_write_held_by_a_rules_delay_is_not_sent_once_its_session_ends_or_is_reset() {
+    for (action, reset) in [("forward: { delay_ms: 400 }", false), ("throttle: { latency_ms: 400 }", false), ("forward: { delay_ms: 400 }", true), ("throttle: { latency_ms: 400 }", true)] {
         let h = harness("version: 1\n", false).await;
         let doc = format!("version: 1\ntargets: [localhost]\nallow_writes:\n  - {{ method: PUT, path: /put }}\nrules:\n  - id: slow\n    match: {{ method: PUT, path: /put }}\n    {action}\n");
         let body = serde_json::json!({"name": "held", "client": {"port": 0}, "document": doc});
         let port = h.control.ok("POST", "/v1/sessions", Some(&body.to_string())).await.unwrap()["port"].as_u64().unwrap() as u16;
         let put = "PUT /put HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
         let (h_ca, via) = (h.proxy_ca.clone(), SocketAddr::from(([127, 0, 0, 1], port)));
-        let sent = tokio::spawn({
-            let up = h.upstream_port;
+        let send = || {
+            let (up, h_ca) = (h.upstream_port, h_ca.clone());
             async move {
                 let mut tls = tls_via(via, up, &h_ca).await.unwrap();
                 tls.write_all(put.as_bytes()).await.unwrap();
@@ -1990,8 +2080,9 @@ async fn a_write_held_by_a_rules_delay_is_not_sent_once_its_session_ends() {
                 let _ = tls.read_to_string(&mut out).await;
                 out
             }
-        });
-        // The rule has been used (the request is in its delay), then the session ends.
+        };
+        let sent = tokio::spawn(send());
+        // The rule has been used (the request is in its delay), then the session ends or is reset.
         let mut hit = false;
         for _ in 0..50 {
             let rules = h.control.ok("GET", "/v1/sessions/held/rules", None).await.unwrap();
@@ -2001,12 +2092,19 @@ async fn a_write_held_by_a_rules_delay_is_not_sent_once_its_session_ends() {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(hit, "{action}: the rule was used before the session ended (else this proves nothing)");
-        h.control.ok("DELETE", "/v1/sessions/held", None).await.unwrap();
+        assert!(hit, "{action}: the rule was used before the session was over (else this proves nothing)");
+        if reset { h.control.ok("POST", "/v1/sessions/held/reset", None).await.unwrap() } else { h.control.ok("DELETE", "/v1/sessions/held", None).await.unwrap() };
         let out = sent.await.unwrap();
-        assert!(out.starts_with("HTTP/1.1 403") && out.contains("session ended"), "{action}: {out}");
+        assert!(out.starts_with("HTTP/1.1 403") && out.contains("the session ended or was reset before this write was sent"), "{action}, reset {reset}: {out}");
         assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0, "{action}: never reached the server");
+        assert_eq!(h.connections.load(Ordering::SeqCst), 0, "{action}: not even a connection");
         assert_eq!(h.control.ok("GET", "/v1/health", None).await.unwrap()["orphaned_flows"], 1, "{action}");
+        if reset {
+            // The new run's own write is as allowed as ever, and the only one in its results.
+            assert!(send().await.starts_with("HTTP/1.1 200"), "{action}");
+            assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 1, "{action}");
+            assert_eq!(h.control.ok("GET", "/v1/sessions/held/summary", None).await.unwrap()["flows"]["total"], 1, "{action}");
+        }
     }
 }
 
@@ -5029,4 +5127,71 @@ async fn a_number_that_loses_its_last_zero_is_armed_with_a_warning() {
     assert_eq!(made["warnings"], armed["warnings"]);
     let plain = h.control.ok("POST", "/v1/sessions", Some(&serde_json::json!({"name": "t", "document": doc.replace("1.10", "1.1")}).to_string())).await.unwrap();
     assert!(plain.get("warnings").is_none(), "{plain}");
+}
+
+#[tokio::test]
+async fn an_answer_that_cannot_be_made_is_a_500_that_says_why() {
+    let h = harness(&format!("{TARGET}rules:\n  - {{ id: mock, match: {{ path: /a }}, respond: {{ status: 200, body_file: gone.json }} }}\n"), false).await;
+    let got = https(&h, &h.proxy_ca, &get("/a")).await.expect("an answer, no dropped connection");
+    assert!(got.starts_with("HTTP/1.1 500") && got.contains("answer-failed") && got.contains("read fixture gone.json"), "{got}");
+    let flows = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap();
+    let flow = &flows["flows"][0];
+    assert_eq!((&flow["outcome"], &flow["status"], &flow["rule"]), (&"answer-failed".into(), &500.into(), &"mock".into()), "{flows}");
+    assert!(flow["reason"].as_str().unwrap().contains("rule mock can't be made: read fixture gone.json"), "{flow}");
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0);
+
+    // The app, the flow and a shared HAR get these words: the file as the rule names it, and no folder of this machine.
+    let tmp = tempfile::tempdir().unwrap();
+    let rules = tmp.path().join("rules");
+    std::fs::create_dir(&rules).unwrap();
+    std::fs::write(tmp.path().join("outside.json"), "{}").unwrap();
+    std::os::unix::fs::symlink(tmp.path().join("outside.json"), rules.join("link.json")).unwrap();
+    let why = |file: &str, folder: &std::path::Path| {
+        let answer = fault_proxy::rules::Answer { body_file: Some(file.into()), ..Default::default() };
+        format!("{:#}", fault_proxy::proxy::respond(&answer, folder).unwrap_err())
+    };
+    for (file, folder, says) in [("gone.json", &rules, "read fixture gone.json: No such file"), ("link.json", &rules, "link.json leads outside it"), ("a.json", &tmp.path().join("moved"), "rules folder: No such file")] {
+        let why = why(file, folder);
+        assert!(why.contains(says) && !why.contains(tmp.path().file_name().unwrap().to_str().unwrap()), "{file}: {why}");
+    }
+}
+
+#[tokio::test]
+async fn after_a_crash_that_breaks_the_sessions_nothing_is_passed_on_unread() {
+    let h = harness(TARGET, true).await;
+    let post = "POST /pay HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    assert!(https(&h, &h.proxy_ca, post).await.unwrap().starts_with("HTTP/1.1 403"));
+    let shared = h.shared.clone();
+    std::thread::spawn(move || {
+        let _held = shared.sessions.lock().unwrap();
+        panic!("on purpose");
+    })
+    .join()
+    .unwrap_err();
+    // Decrypted and then refused, or not let through at all: either way no answer, whichever certificate the app trusts.
+    for root in [&h.proxy_ca, &h.upstream_ca] {
+        https(&h, root, post).await.unwrap_err();
+    }
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+/// This machine's own public address, if it has one. Nothing is sent: the system only picks what it would send from.
+fn own_public_address() -> Option<std::net::IpAddr> {
+    [("0.0.0.0:0", "192.0.2.1:9"), ("[::]:0", "[2001:db8::1]:9")].into_iter().find_map(|(from, to)| {
+        let s = std::net::UdpSocket::bind(from).ok()?;
+        s.connect(to).ok()?;
+        s.local_addr().ok().map(|a| a.ip()).filter(|ip| fault_proxy::proxy::is_public(*ip))
+    })
+}
+
+#[tokio::test]
+async fn a_tunnel_does_not_reach_this_machine_by_its_public_address() {
+    let Some(ip) = own_public_address() else { return }; // most build machines have none: see `is_ours` in the unit tests
+    let service = TcpListener::bind((ip, 0)).await.unwrap();
+    let h = harness(TARGET, false).await;
+    let mut sock = TcpStream::connect(h.proxy).await.unwrap();
+    sock.write_all(format!("CONNECT {} HTTP/1.1\r\n\r\nhello", service.local_addr().unwrap()).as_bytes()).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(500), service.accept()).await.is_err(), "it was reached");
+    let flows = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap();
+    assert_eq!(flows["flows"][0]["outcome"], "refused");
 }

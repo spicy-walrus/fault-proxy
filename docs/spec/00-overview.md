@@ -67,7 +67,8 @@ HTTP/3, and the MCP HTTP transport.
 person can watch a run in Proxyman's window while fault-proxy does the faulting.
 
 **Inside the WireGuard tunnel** fault-proxy also answers DNS (forwarding to this machine's resolver, the first `nameserver` in
-`/etc/resolv.conf`, else 1.1.1.1; refusing DNS-over-TLS on
+`/etc/resolv.conf` at that moment, so phones follow this machine to another network, else 1.1.1.1; a DNS connection over TCP that is already open
+keeps the one it began with; refusing DNS-over-TLS on
 853 and answering resolver discovery with NXDOMAIN so phones stay on plain DNS), drops QUIC so apps fall back to
 TCP, treats connections to a phone's configured Wi-Fi proxy as explicit-proxy traffic, and serves its CA
 certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
@@ -106,7 +107,7 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
    A browser sends a request again by itself when a used connection breaks (seen in Chromium). So `fail: { kind: reset }` with `times: 1` is used up
    without the page noticing, and if `allow_writes` lets the write through, **the second one is real**. Leave out `times` and remove the rule afterwards.
 2. **No blind decryption.** Only `targets` are decrypted. Tunnels to other hosts go to public addresses only
-   (never loopback, link-local or private ranges), and resolved addresses are re-checked
+   (never loopback, link-local or private ranges, nor a public address of this machine itself), and resolved addresses are re-checked
    to stop DNS rebinding.
 3. **Loopback-only control.** The control API binds to `127.0.0.1` and needs a bearer
    secret from a `0600` file. The proxy listener binds to loopback unless a LAN or WireGuard mode is chosen.
@@ -128,9 +129,9 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
    Each request uses the session matched when it arrives, so a later request on the same connection can use a replacement session’s write grants.
    If the original session ends before the decision, a read goes through without rules and a write gets 403.
    The proxy checks writes again after a rule delay and once the upstream connection is ready, just before dispatch.
-   If the session has ended, the proxy returns 403 without sending the write. It counts the orphan in
+   If the session has ended or was reset, the proxy returns 403 without sending the write. It counts the orphan in
    `orphaned_flows` in `/v1/health`. A write already handed to the connection, such as one waiting for an
-   HTTP/2 stream, can still go out after the session ends. The proxy finishes sending a body already in progress.
+   HTTP/2 stream, can still go out after the session ends or is reset. The proxy finishes sending a body already in progress.
    A streamed flow still going when its session ends keeps the row the summary
    and HAR were built from (`throttled-pending`); its completion, with no session left, is counted there too.
 6. **One CA per home folder**, stored there with `0600` permissions, never in a repository. Its SHA-256

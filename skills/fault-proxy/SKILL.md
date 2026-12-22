@@ -5,7 +5,7 @@ description: Make chosen HTTPS requests from a phone, emulator, simulator, brows
 
 # fault-proxy
 
-This describes **0.4.0**: check `fault-proxy --version`. An older one lacks some of it: `fault-proxy --help` says what it has.
+This describes **0.4.1**: check `fault-proxy --version`. An older one lacks some of it: `fault-proxy --help` says what it has.
 
 It is a local HTTPS proxy with rules. A device reaches it as its HTTP proxy or over WireGuard. It decrypts only the **target** hosts (the device
 must trust its CA) and passes everything else on unread. Rules belong to a **session**: one per device or test.

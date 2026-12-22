@@ -99,6 +99,7 @@ If the real API is needed but can't be reached, the app gets a 502 and the outco
 ```mermaid
 flowchart LR
   R[respond] --> R1[served]
+  R -->|its file is gone| R2[answer-failed, 500]
   K[block] --> K1[blocked]
   F[fail] --> F1[failed:reset,<br/>failed:hang, ...]
   P[pass] --> P1[forwarded]

@@ -579,7 +579,10 @@ pub async fn detach(shared: &Shared) -> Result<Option<Undone>> {
 pub async fn sync(shared: &Shared) {
     let mut slot = shared.simulator.attached.lock().await;
     let Some(a) = &mut *slot else { return };
-    let hosts = shared.sessions.lock().ok().and_then(|mut g| g.by_instance_mut(a.instance).map(|s| s.engine.hosts()));
+    let hosts = match shared.sessions.lock() {
+        Ok(mut g) => g.by_instance_mut(a.instance).map(|s| s.engine.hosts()),
+        Err(_) => return, // broken by a crash, not ended: the route stays, and what comes by it is refused
+    };
     let Some(hosts) = hosts else {
         let session = a.session.clone();
         drop(slot);
@@ -671,5 +674,25 @@ mod tests {
         for no in ["http://127.0.0.1:8790/other.pac", "http://127.0.0.1:8790/x/fault-proxy.pac", "http://pac.corp.test/fault-proxy.pac", "http://127.0.0.1:8790", ""] {
             assert!(!is_ours(no), "{no}");
         }
+    }
+
+    #[tokio::test]
+    async fn after_a_crash_that_breaks_the_sessions_the_route_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = Arc::new(crate::ca::Ca::from_pem(&crate::ca::generate_pem("simulator test CA").unwrap()).unwrap());
+        let sessions = crate::sessions::Sessions::new(&crate::rules::parse("version: 1\ntargets: [api.example.com]\n").unwrap(), 1, Instant::now()).unwrap();
+        let config = crate::proxy::ProxyConfig { config_dir: dir.path().into(), ..Default::default() };
+        let shared = Arc::new(Shared::new(sessions, ca, config, rama::graceful::Scope::new().clone_weak()));
+        let held = Arc::new(lock(dir.path()).unwrap().unwrap());
+        *shared.simulator.attached.lock().await = Some(Attached { session: "app".into(), instance: 0, proxy: "127.0.0.1:1".into(), url: String::new(), trouble: String::new(), since: Instant::now(), lock: held });
+        let breaks = shared.clone();
+        std::thread::spawn(move || {
+            let _held = breaks.sessions.lock().unwrap();
+            panic!("on purpose");
+        })
+        .join()
+        .unwrap_err();
+        sync(&shared).await;
+        assert!(shared.simulator.attached().await.is_some(), "taken back, the Simulator would talk to the real API");
     }
 }

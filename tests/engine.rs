@@ -584,7 +584,7 @@ fn explain_names_the_rule_and_why_the_others_dont_match() {
     let x = e.explain(&get("/v2/bills"), now);
     assert_eq!(x["result"], "handled by bills");
     assert_eq!(x["rules"][0]["verdict"], "matches (at most 1 times)");
-    assert_eq!(x["rules"][1]["verdict"], "no match: method");
+    assert_eq!(x["rules"][1]["verdict"], "no match: method (rule POST, request GET)");
     let w = e.explain(&Request { host: "api.example.com", method: "PUT", path: "/v2/bills", ..Default::default() }, now);
     assert!(w["write_blocked"] == true && w["result"].as_str().unwrap().starts_with("blocked"), "{w}");
     let t = e.explain(&Request { host: "cdn.example.net", method: "GET", path: "/x", ..Default::default() }, now);
@@ -669,7 +669,7 @@ fn a_dry_run_says_cant_tell_instead_of_guessing_at_what_is_not_kept() {
     let f = seen(&mut e, &Request { headers: &token, ..get("/pay") }, now);
     let x = e.explain_flow(&f, now).unwrap();
     assert_eq!(x.result, "can't tell: rule token could handle it, but matches on header Authorization, which is not kept");
-    assert_eq!(verdicts(&x), ["no match: path", "can't tell: it matches on header Authorization, which is not kept", "matches"]);
+    assert_eq!(verdicts(&x), ["no match: path (rule /sent, request /pay)", "can't tell: it matches on header Authorization, which is not kept", "matches"]);
     assert!(!json!(x).to_string().contains("Bearer"), "no value in the reply");
     // It was sent: that much is kept. So is that it was not, or was empty.
     let f = seen(&mut e, &Request { headers: &token, ..get("/sent") }, now + Duration::from_millis(1));
@@ -697,7 +697,7 @@ fn a_dry_run_cant_tell_about_a_body_too_big_to_keep() {
     let f = seen(&mut e, &post("/big", 1024 * 1024 + 1), now);
     assert_eq!(e.explain_flow(&f, now).unwrap().result, "can't tell: rule b could handle it, but matches on the body, which is not kept");
     let f = seen(&mut e, &post("/other", 1024 * 1024 + 1), now + Duration::from_millis(1));
-    assert_eq!(verdicts(&e.explain_flow(&f, now).unwrap()), ["no match: path"], "another part already says no");
+    assert_eq!(verdicts(&e.explain_flow(&f, now).unwrap()), ["no match: path (rule /big, request /other)"], "another part already says no");
     let f = seen(&mut e, &post("/big", 7), now + Duration::from_millis(2));
     assert_eq!(verdicts(&e.explain_flow(&f, now).unwrap()), ["no match: body"], "a kept body is read");
 }
@@ -773,7 +773,7 @@ fn a_dry_run_refuses_a_request_it_does_not_have() {
     let f = seen(&mut e, &req, now);
     assert!(e.explain_flow(&f, now).is_ok());
     let tunnelled = Flow { method: None, path: None, ..f.clone() };
-    assert!(e.explain_flow(&tunnelled, now).unwrap_err().contains("not decrypted"));
+    assert!(e.explain_flow(&tunnelled, now).unwrap_err().contains("is a target now"), "it wasn't then");
     // Never another request's: each part of the link has to fit.
     for other in [row(&req, now + Duration::from_nanos(1)), row(&Request { method: "HEAD", ..req.clone() }, now), row(&Request { host: "x.example.com", ..req.clone() }, now), row(&get("/b"), now)] {
         assert!(e.explain_flow(&other, now).unwrap_err().contains("not kept"), "{other:?}");
@@ -889,7 +889,7 @@ fn explain_lists_every_failed_field_once_even_with_several_patterns() {
     block: {{}}
 "));
     let x = e.explain(&get("/other"), now);
-    assert_eq!(x["rules"][0]["verdict"], "no match: body, headers, host, method, path_regex, query");
+    assert_eq!(x["rules"][0]["verdict"], "no match: body, headers, host (rule other.example.com, request api.example.com), method (rule PUT, request GET), path_regex (rule /orders/[0-9]+, request /other), query");
 }
 
 #[test]
@@ -995,4 +995,21 @@ fn a_body_check_counts_fields_and_can_ask_for_null() {
     for check in [json!({"pointer": "/o", "equals": null}), json!({"pointer": "/o", "fields": 2}), json!({"pointer": "/o", "exists": true})] {
         assert_eq!(serde_json::to_value(serde_json::from_value::<rules::BodyCheck>(check.clone()).unwrap()).unwrap(), check);
     }
+}
+
+#[test]
+fn a_dry_run_of_an_unread_connection_says_that_its_host_is_no_target() {
+    let (e, now) = engine("version: 1\ntargets: [api.example.com]\nrules:\n  - id: down\n    match: { path: /a }\n    respond: { status: 503 }\n");
+    let unread = Flow { method: None, path: None, ..row(&Request { host: "other.example.com", ..get("/a") }, now) };
+    let x = e.explain_flow(&unread, now).unwrap();
+    assert!(!x.decrypted && !x.write_blocked && x.result.starts_with("not read: other.example.com is not a target of this session"), "{x:?}");
+    assert_eq!(verdicts(&x), ["can't tell: the request was not read"]);
+}
+
+#[test]
+fn a_method_list_is_named_whole_and_an_armed_id_says_what_to_do() {
+    let (mut e, now) = engine(&format!("{API}rules:\n  - id: many\n    match: {{ method: [PUT, POST], path: '/a/{{id}}' }}\n    block: {{}}\n"));
+    assert_eq!(e.explain(&get("/b"), now)["rules"][0]["verdict"], "no match: method (rule PUT or POST, request GET), path (rule /a/{id}, request /b)");
+    let again = rules::parse("version: 1\nrules: [{ id: many, match: { path: /x }, block: {} }]\n").unwrap();
+    assert_eq!(e.arm_all(again.rules, vec![], now).unwrap_err(), "a rule with id many is already armed: disarm it first");
 }

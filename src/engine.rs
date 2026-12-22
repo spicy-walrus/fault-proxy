@@ -228,6 +228,8 @@ pub struct RuleVerdict {
 pub struct ExpectationResult {
     pub name: String,
     pub count: u64,
+    /// The `count` the expectation asks for.
+    pub wanted: crate::rules::Count,
     pub passed: bool,
 }
 
@@ -421,7 +423,7 @@ impl Engine {
         for rule in rules {
             let compiled = Compiled::new(&rule.matcher)?;
             let id = match &rule.id {
-                Some(id) if ids.contains(id) => return Err(format!("a rule with id {id} is already armed")),
+                Some(id) if ids.contains(id) => return Err(format!("a rule with id {id} is already armed: disarm it first")),
                 Some(id) => id.clone(),
                 None => {
                     // The next free `rN`: numbers are never reused, even after a disarm, and skip ids a user chose. One of
@@ -697,7 +699,16 @@ impl Engine {
     /// or recorded.
     pub fn explain_flow(&self, f: &crate::flows::Flow, now: Instant) -> Result<Explained, String> {
         let (Some(method), Some(path)) = (&f.method, &f.path) else {
-            return Err(format!("flow {} was not decrypted, so its request was never read", f.id));
+            if self.is_target(&f.host) {
+                return Err(format!("flow {} was not decrypted, so its request was never read. {} is a target now: send the request again", f.id, f.host));
+            }
+            let unread = |r: &Armed| RuleVerdict { id: r.id.clone(), verdict: "can't tell: the request was not read".into() };
+            return Ok(Explained {
+                decrypted: false,
+                write_blocked: false,
+                rules: self.rules.iter().map(unread).collect(),
+                result: format!("not read: {} is not a target of this session, so no rule sees its requests. Create the session with that host in `targets`", f.host),
+            });
         };
         // The history and the flow row share the request's exact start.
         let mut kept = self.seen.iter().filter(|s| Some(s.at) == f.started && s.host.eq_ignore_ascii_case(&f.host) && s.method.eq_ignore_ascii_case(method) && s.path == *path);
@@ -729,7 +740,7 @@ impl Engine {
             let l = &r.rule.limits;
             let to = reroute(&r.rule.action);
             let verdict = if !failed.is_empty() {
-                format!("no match: {}", failed.join(", "))
+                format!("no match: {}", failed.iter().map(|field| mismatch(field, &r.rule.matcher, req)).collect::<Vec<_>>().join(", "))
             } else if write_blocked && to.is_none() && contacts_backend(&r.rule.action) {
                 "matches, but would send a write to the backend that allow_writes doesn't allow: skipped".into()
             } else if let Some(skip) = r.skip(now) {
@@ -791,7 +802,7 @@ impl Engine {
 
     /// Every expectation's count, and whether it passes.
     pub fn verify(&self) -> Vec<ExpectationResult> {
-        self.checks().map(|(e, count)| ExpectationResult { name: e.name.clone(), count, passed: e.count.accepts(count) }).collect()
+        self.checks().map(|(e, count)| ExpectationResult { name: e.name.clone(), count, wanted: e.count, passed: e.count.accepts(count) }).collect()
     }
 
     /// How many recorded requests match `m` now.
@@ -878,6 +889,21 @@ fn split_known(m: &Match, req: &Request<'_>, body_dropped: bool) -> (Match, Vec<
 
 fn matches(m: &Match, c: &Compiled, req: &Request<'_>) -> bool {
     check_fields(m, c, req, |_| ControlFlow::Break(())).is_continue()
+}
+
+/// A part of a match that failed, with both sides where they are no secret: a query, header or body is only named.
+fn mismatch(field: &str, m: &Match, req: &Request<'_>) -> String {
+    let (rule, request) = match field {
+        "host" => (m.host.clone(), req.host),
+        "path" => (m.path.clone(), req.path),
+        "path_regex" => (m.path_regex.clone(), req.path),
+        "method" => (m.method.as_ref().map(|ms| match ms {
+            crate::rules::Methods::One(one) => one.clone(),
+            crate::rules::Methods::Many(many) => many.join(" or "),
+        }), req.method),
+        _ => (None, ""),
+    };
+    rule.map_or_else(|| field.to_string(), |rule| format!("{field} (rule {rule}, request {request})"))
 }
 
 // Decisions stop at the first mismatch. Explanations collect all of them with the same compiled patterns.

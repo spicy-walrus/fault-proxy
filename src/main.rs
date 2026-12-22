@@ -18,8 +18,26 @@ use fault_proxy::simulator;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
+/// Std's `println!` panics when its reader has gone (`har | head`). That is no failure, and a check's exit code still counts.
+macro_rules! println {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        match writeln!(std::io::stdout(), $($arg)*) {
+            Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+                eprintln!("can't write the output: {e}");
+                std::process::exit(1)
+            }
+            _ => {}
+        }
+    }};
+}
+
+const ENVIRONMENT: &str = "Environment:
+  FAULT_PROXY_CONTROL  Where the other commands find the daemon, if not at 127.0.0.1:8790 (see serve --control-port)
+  FAULT_PROXY_HOME     Folder of the CA, the control secret and saved runs, if not ~/.config/fault-proxy. The same for serve and the others";
+
 #[derive(Parser)]
-#[command(name = "fault-proxy", version, about = "Programmable HTTPS fault proxy for mobile and web tests")]
+#[command(name = "fault-proxy", version, about = "Programmable HTTPS fault proxy for mobile and web tests", after_help = ENVIRONMENT)]
 struct Cli {
     /// Session the client commands act on (one per device or test).
     #[arg(long, global = true, env = "FAULT_PROXY_SESSION", default_value = SESSION)]
@@ -38,7 +56,8 @@ enum Command {
         /// The main proxy port, for traffic no session claims (0 = any free port).
         #[arg(long, default_value_t = 8899)]
         port: u16,
-        /// The control API's port, on this machine only.
+        /// The control API's port, on this machine only. With another than 8790, the other commands need
+        /// `FAULT_PROXY_CONTROL=127.0.0.1:PORT`.
         #[arg(long, default_value_t = 8790)]
         control_port: u16,
         /// Rules document to start with (YAML or JSON).
@@ -57,6 +76,7 @@ enum Command {
         #[arg(long)]
         upstream_proxy: Option<String>,
         /// PEM file of a CA to trust for upstream TLS: the upstream proxy's own CA, if it decrypts too.
+        /// Without an upstream proxy, for an API with a private certificate: start serve with `SSL_CERT_FILE=ca.pem`.
         #[arg(long, requires = "upstream_proxy")]
         upstream_ca: Option<PathBuf>,
         /// Who is starting this daemon, shown in its health: 1 to 32 letters, digits, - or _.
@@ -85,8 +105,8 @@ enum Command {
     },
     /// Undo every journaled change: devices (proxies, adb reverse, emulator CAs) and this Mac's PAC.
     Restore,
-    /// Turn a captured (redacted) response into a fixture file and print a `respond` rule for it.
-    /// The session needs `--capture-bodies`; flow ids come from `flows`.
+    /// Turn a captured (redacted) response into a fixture file and print a rules document that serves it.
+    /// The session needs `--capture-bodies`, or `capture on` before the request; flow ids come from `flows`.
     Fixture {
         #[command(subcommand)]
         action: FixtureAction,
@@ -177,7 +197,7 @@ enum Command {
         /// A name of your own for it, unlike anyone else's: no other change for the same request then takes its place.
         #[arg(long = "id", value_name = "NAME")]
         name: Option<String>,
-        /// Print a rule to keep instead of arming one for the next request.
+        /// Print a rules document to keep instead of arming the change for the next request.
         #[arg(long)]
         print: bool,
     },
@@ -334,10 +354,11 @@ enum SessionAction {
     },
     /// The sessions there are now, each with its port, rules and flow count.
     List,
-    /// End a session and print its final summary. Exits 1 if any expectation failed.
+    /// End sessions and print each one's final summary. Exits 1 if any expectation failed, or a session couldn't be ended.
     End {
-        /// The session's name.
-        name: String,
+        /// The session's name, or several.
+        #[arg(required = true)]
+        names: Vec<String>,
         /// Required for a recording session. Use the run_id returned by session new.
         #[arg(long, value_parser = run_id)]
         run_id: Option<String>,
@@ -352,11 +373,11 @@ enum SessionAction {
 
 #[derive(Subcommand)]
 enum FixtureAction {
-    /// Write a flow's kept answer to a file, and print the rule that serves it.
+    /// Write a flow's kept answer to a new file, and print a rules document that serves it.
     FromFlow {
         /// The flow's id, from `flows`.
         id: u64,
-        /// Where to write the JSON body (the printed rule refers to it by this path).
+        /// Where to write the JSON body: a new file, never over one that is there.
         #[arg(long)]
         out: PathBuf,
     },
@@ -540,6 +561,51 @@ fn undone(u: &simulator::Undone) -> String {
     format!("{}: settings put back{}", u.service, u.notes.iter().map(|n| format!("\n  {n}")).collect::<String>())
 }
 
+/// End session `name` and print its summary. Whether something failed: an expectation, saving its run, or writing its HAR.
+async fn end_session(c: &Client, name: &str, har: Option<&std::path::Path>, share: bool, run_id: Option<&str>) -> Result<bool> {
+    // The HAR comes back with the end itself, from the same flow log as the summary. It is staged first
+    // (a bad path fails while the session still exists) and only a complete file replaces one at the path.
+    let staged = har.map(|p| client::Staged::stage(p, true).with_context(|| format!("{} (the session was not ended)", p.display()))).transpose()?;
+    if share && !client::supports(c, "har_share").await? {
+        anyhow::bail!("this daemon can't make a share-safe HAR (it is older than this CLI); the session was not ended");
+    }
+    let query = client::query(&[
+        ("har", staged.is_some().then(|| "1".into())),
+        ("share", share.then(|| "1".into())),
+        ("run_id", run_id.map(str::to_string)),
+    ]);
+    let mut v = c.ok("DELETE", &format!("/v1/sessions/{name}?{query}"), None).await?;
+    let doc = v.as_object_mut().and_then(|o| o.remove("har"));
+    if !client::is_end_summary(&v, name) {
+        // Not echoed: a malformed reply can hold evidence (a partial HAR).
+        anyhow::bail!("the daemon's reply is not the summary of session {name}, so the outcome is unknown (the session may have ended)");
+    }
+    let mut summary = client::summary_fields(&v);
+    let mut failed = v["expectations"].as_array().is_some_and(|e| e.iter().any(|x| x["passed"] == false));
+    if run_id.is_some() {
+        summary["run"] = v["run"].take();
+        failed |= summary["run"]["state"] != "saved";
+    }
+    print(&summary);
+    client::nothing_seen(&summary).iter().for_each(|w| eprintln!("{w}"));
+    if let (Some(path), Some(staged)) = (har, staged) {
+        match doc.ok_or("the daemon returned no HAR (is it older than this CLI?)").and_then(|d| client::har_problem(&d, share).map_or(Ok(d), Err)) {
+            Ok(doc) => match staged.publish(&(serde_json::to_string_pretty(&doc)? + "\n")) {
+                Ok(()) => eprintln!("{} entries -> {}", doc["log"]["entries"].as_array().map_or(0, Vec::len), path.display()),
+                Err(e) => {
+                    eprintln!("could not write {}: {e}", path.display());
+                    failed = true;
+                }
+            },
+            Err(why) => {
+                eprintln!("{why}; {} was not written", path.display());
+                failed = true;
+            }
+        }
+    }
+    Ok(failed)
+}
+
 fn text(v: &Value) -> &str {
     v.as_str().unwrap_or("?")
 }
@@ -552,10 +618,11 @@ fn print(v: &Value) {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     // Every session name the CLI sends ends up in a URL: refuse anything the daemon wouldn't accept, up front.
-    let named = match &cli.command {
-        Command::Session { action: SessionAction::New { name, .. } | SessionAction::End { name, .. } } => Some(name.as_str()),
-        Command::Device { action: DeviceAction::Attach { session, .. } } => session.as_deref(),
-        _ => None,
+    let named: Vec<&str> = match &cli.command {
+        Command::Session { action: SessionAction::New { name, .. } } => vec![name],
+        Command::Session { action: SessionAction::End { names, .. } } => names.iter().map(String::as_str).collect(),
+        Command::Device { action: DeviceAction::Attach { session, .. } } => session.iter().map(String::as_str).collect(),
+        _ => vec![],
     };
     for name in std::iter::once(cli.session.as_str()).chain(named) {
         fault_proxy::sessions::check_name(name).map_err(anyhow::Error::msg)?;
@@ -687,19 +754,27 @@ async fn main() -> Result<()> {
         }
         Command::Fixture { action: FixtureAction::FromFlow { id, out } } => {
             let c = Client::from_env(&dir)?;
+            // Staged first: a file already there may hold an edit.
+            let staged = client::Staged::stage(&out, false).with_context(|| format!("{}", out.display()))?;
             let cap = c.ok("GET", &format!("{session}/flows/{id}/body"), None).await?;
-            std::fs::write(&out, serde_json::to_string_pretty(&cap["body"])? + "\n").with_context(|| format!("write {}", out.display()))?;
+            staged.publish(&(serde_json::to_string_pretty(&cap["body"])? + "\n")).with_context(|| format!("write {}", out.display()))?;
             let redacted: Vec<&str> = cap["redacted"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect();
+            // A rules file finds its fixtures under its own folder only.
+            let below = out.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+            let (folder, fixture) = if below { ("this folder".into(), out.clone()) } else {
+                (out.parent().unwrap_or(&out).display().to_string(), out.file_name().map(PathBuf::from).unwrap_or_default())
+            };
             println!(
-                "# {} written{}\n# The match holds the real host and path: put {{id}} in place of an id before arming this in a session you save.\n- id: fixture-{id}\n  match: {{ host: {}, method: {}, path: {} }}\n  respond: {{ status: {}, body_file: {} }}",
+                "# {} written{}\n# Save these rules in {folder}: body_file is looked up from there.\n# The match holds the real host and path: put {{id}} in place of an id before arming this in a session you save.\nversion: 1\ntargets: [{}]\nrules:\n  - id: fixture-{id}\n    match: {{ host: {}, method: {}, path: {} }}\n    respond: {{ status: {}, body_file: {} }}",
                 out.display(),
                 if redacted.is_empty() { String::new() } else { format!("; redacted: {}", redacted.join(", ")) },
                 // JSON strings are valid YAML, quoted and escaped whatever the path holds.
                 cap["host"],
+                cap["host"],
                 cap["method"],
                 cap["path"],
                 cap["status"],
-                Value::String(out.display().to_string())
+                Value::String(fixture.display().to_string())
             );
             Ok(())
         }
@@ -743,46 +818,15 @@ async fn main() -> Result<()> {
                     print(&c.ok("POST", "/v1/sessions", Some(&body.to_string())).await?);
                 }
                 SessionAction::List => print(&c.ok("GET", "/v1/sessions", None).await?),
-                SessionAction::End { name, har, share, run_id } => {
-                    // The HAR comes back with the end itself, from the same flow log as the summary. It is staged first
-                    // (a bad path fails while the session still exists) and only a complete file replaces one at the path.
-                    let staged = har.as_ref().map(|p| client::Staged::stage(p, true).with_context(|| format!("{} (the session was not ended)", p.display()))).transpose()?;
-                    if share && !client::supports(&c, "har_share").await? {
-                        anyhow::bail!("this daemon can't make a share-safe HAR (it is older than this CLI); the session was not ended");
-                    }
-                    let query = client::query(&[
-                        ("har", staged.is_some().then(|| "1".into())),
-                        ("share", share.then(|| "1".into())),
-                        ("run_id", run_id.clone()),
-                    ]);
-                    let mut v = c.ok("DELETE", &format!("/v1/sessions/{name}?{query}"), None).await?;
-                    let doc = v.as_object_mut().and_then(|o| o.remove("har"));
-                    if !client::is_end_summary(&v, &name) {
-                        // Not echoed: a malformed reply can hold evidence (a partial HAR).
-                        anyhow::bail!("the daemon's reply is not the summary of session {name}, so the outcome is unknown (the session may have ended)");
-                    }
-                    let mut summary = client::summary_fields(&v);
-                    let mut failed = v["expectations"].as_array().is_some_and(|e| e.iter().any(|x| x["passed"] == false));
-                    if run_id.is_some() {
-                        summary["run"] = v["run"].take();
-                        failed |= summary["run"]["state"] != "saved";
-                    }
-                    print(&summary);
-                    client::nothing_seen(&summary).iter().for_each(|w| eprintln!("{w}"));
-                    if let (Some(path), Some(staged)) = (har, staged) {
-                        match doc.ok_or("the daemon returned no HAR (is it older than this CLI?)").and_then(|d| client::har_problem(&d, share).map_or(Ok(d), Err)) {
-                            Ok(doc) => match staged.publish(&(serde_json::to_string_pretty(&doc)? + "\n")) {
-                                Ok(()) => eprintln!("{} entries -> {}", doc["log"]["entries"].as_array().map_or(0, Vec::len), path.display()),
-                                Err(e) => {
-                                    eprintln!("could not write {}: {e}", path.display());
-                                    failed = true;
-                                }
-                            },
-                            Err(why) => {
-                                eprintln!("{why}; {} was not written", path.display());
-                                failed = true;
-                            }
-                        }
+                SessionAction::End { names, har, share, run_id } => {
+                    anyhow::ensure!(names.len() == 1 || (har.is_none() && run_id.is_none()), "--har and --run-id are for one session at a time");
+                    let mut failed = false;
+                    for name in &names {
+                        // One that can't be ended doesn't keep the others open.
+                        failed |= end_session(&c, name, har.as_deref(), share, run_id.as_deref()).await.unwrap_or_else(|e| {
+                            eprintln!("Error: {e:?}");
+                            true
+                        });
                     }
                     if failed {
                         std::process::exit(1);
@@ -905,7 +949,11 @@ async fn main() -> Result<()> {
                         });
                         return fault_proxy::follow::print(&c, &cli.session, filter, json, std::io::stdout(), std::io::stderr()).await;
                     }
-                    print(&c.ok("GET", &format!("{session}/flows?{q}"), None).await?)
+                    let v = c.ok("GET", &format!("{session}/flows?{q}"), None).await?;
+                    print(&v);
+                    if v["flows"].as_array().is_some_and(Vec::is_empty) {
+                        eprintln!("session {} has no such request", cli.session);
+                    }
                 }
                 Command::Flow { id, curl } => {
                     let v = c.ok("GET", &format!("{session}/flows/{id}"), None).await?;
@@ -925,7 +973,11 @@ async fn main() -> Result<()> {
                         change["body"] = body;
                     }
                     let v = c.ok("POST", &format!("{session}/flows/{id}/change"), Some(&change.to_string())).await?;
-                    print(if only_print { &v["rule"] } else { &v });
+                    if only_print {
+                        print(&json!({"version": 1, "targets": [v["rule"]["match"]["host"]], "rules": [v["rule"]]}));
+                    } else {
+                        print(&v);
+                    }
                 }
                 Command::Capture { state, turn } => print(&c.ok("POST", &format!("{session}/capture"), Some(&json!({"on": state == "on", "turn": turn}).to_string())).await?),
                 Command::Har { out, share } => {

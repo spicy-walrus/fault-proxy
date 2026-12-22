@@ -371,7 +371,7 @@ fn a_flows_answer_is_changed_from_the_command_line() {
         printed(&out)
     };
     assert_eq!(change(&[])["how"], "next_answer");
-    assert_eq!(change(&["--print"]), serde_json::json!({"id": "from-flow-1"}), "the rule alone, to keep");
+    assert_eq!(change(&["--print"])["rules"], serde_json::json!([{"id": "from-flow-1"}]), "the rule, to keep");
     assert_eq!(*seen.lock().expect("log"), ["POST /v1/sessions/default/flows/1/change"; 2]);
 }
 
@@ -419,4 +419,182 @@ fn verify_fails_when_nothing_was_expected_and_warns_when_nothing_was_seen() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy")).arg("verify").env("FAULT_PROXY_CONTROL", &addr).env("FAULT_PROXY_SECRET", "x").output().expect("run");
     let (code, err) = said(&out);
     assert!(code == Some(1) && err.contains("no expectations") && !err.contains("no request was decrypted"), "{code:?} {err}");
+}
+
+/// The command line against a stand-in daemon, in `dir`.
+fn against(addr: &str, dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
+        .args(args)
+        .current_dir(dir)
+        .env("FAULT_PROXY_HOME", dir)
+        .env("FAULT_PROXY_CONTROL", addr)
+        .env("FAULT_PROXY_SECRET", "x")
+        .env_remove("FAULT_PROXY_SESSION")
+        .output()
+        .expect("run fault-proxy")
+}
+
+fn stderr(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+const CAPTURED: &str = r#"{"host":"api.example.com","method":"GET","path":"/bills","status":200,"body":{"bills":[1]},"redacted":[]}"#;
+
+#[test]
+fn a_fixture_never_replaces_an_edited_file() {
+    let (addr, seen) = stub_daemon(|_, _| CAPTURED.into());
+    let dir = tempfile::tempdir().expect("dir");
+    let file = dir.path().join("bills.json");
+    let from_flow = || against(&addr, dir.path(), &["fixture", "from-flow", "1", "--out", "bills.json"]);
+    assert!(from_flow().status.success());
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(&file).expect("read")).expect("JSON"), serde_json::json!({"bills": [1]}));
+    std::fs::write(&file, "my edit").expect("write");
+    let again = from_flow();
+    assert!(!again.status.success() && again.stdout.is_empty() && stderr(&again).contains("bills.json") && stderr(&again).contains("already there"), "{again:?}");
+    assert_eq!(std::fs::read_to_string(&file).expect("read"), "my edit");
+    assert_eq!(seen.lock().expect("log").len(), 1, "refused before the daemon is asked");
+    // Nothing is left behind when the daemon has no such body.
+    let gone = std::net::TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr").to_string();
+    assert!(!against(&gone, dir.path(), &["fixture", "from-flow", "1", "--out", "other.json"]).status.success());
+    let files: Vec<_> = std::fs::read_dir(dir.path()).expect("read").flatten().map(|e| e.file_name()).collect();
+    assert_eq!(files, ["bills.json"]);
+}
+
+#[test]
+fn a_printed_rule_is_a_document_that_lint_and_arm_take() {
+    let (addr, _) = stub_daemon(|_, path| {
+        if path.ends_with("/change") {
+            r#"{"how":"keep","rule":{"id":"from-flow-1","match":{"host":"api.example.com","method":"GET","path":"/bills"},"forward":{"rewrite":{"set":[{"pointer":"/bills","value":[]}]}}}}"#.into()
+        } else {
+            CAPTURED.into()
+        }
+    });
+    let dir = tempfile::tempdir().expect("dir");
+    let dir = dir.path().canonicalize().expect("path");
+    std::fs::create_dir(dir.join("sub")).expect("dir");
+    let absolute = dir.join("sub/abs.json");
+    let mut printed = Vec::new();
+    // Where the rules file belongs, for its `body_file` to be found.
+    for (out, folder) in [("plain.json", "."), ("./dot.json", "."), ("sub/in.json", "."), ("sub/../up.json", "."), (absolute.to_str().expect("utf-8"), "sub")] {
+        let made = against(&addr, &dir, &["fixture", "from-flow", "1", "--out", out]);
+        assert!(made.status.success(), "{made:?}");
+        printed.push((folder, made.stdout));
+    }
+    printed.push((".", against(&addr, &dir, &["change", "1", "--status", "500", "--print"]).stdout));
+    for (i, (folder, text)) in printed.iter().enumerate() {
+        let file = dir.join(folder).join(format!("rules-{i}.yaml"));
+        std::fs::write(&file, text).expect("write");
+        let text = String::from_utf8_lossy(text);
+        let lint = against(&addr, &dir, &["lint", file.to_str().expect("utf-8")]);
+        assert!(lint.status.success(), "{text}\n{lint:?}");
+        with_daemon(&dir, &[], |run| {
+            // Its targets come with it, so a session can start from it.
+            let new = run(&["session", "new", "s", "--rules", file.to_str().expect("utf-8")]);
+            assert!(new.status.success(), "{text}\n{new:?}");
+            let again = run(&["--session", "s", "arm", file.to_str().expect("utf-8")]);
+            assert!(!again.status.success() && stderr(&again).contains("already armed: disarm it first"), "{again:?}");
+        });
+        assert!(text.contains("api.example.com") && text.contains("targets"), "{text}");
+    }
+}
+
+#[test]
+fn an_empty_list_of_flows_names_the_session() {
+    let home = tempfile::tempdir().expect("home");
+    with_daemon(home.path(), &[], |run| {
+        let none = run(&["flows"]);
+        assert_eq!((none.status.code(), stderr(&none).as_str()), (Some(0), "session default has no such request\n"));
+        assert_eq!(printed(&none), serde_json::json!({"flows": []}), "stdout stays as it was");
+    });
+    let (addr, _) = stub_daemon(|_, _| r#"{"flows":[{"id":1}]}"#.into());
+    assert_eq!(stderr(&against(&addr, home.path(), &["flows"])), "");
+}
+
+#[test]
+fn a_reader_that_goes_away_is_no_crash() {
+    let (addr, _) = stub_daemon(|_, _| format!(r#"{{"log":{{"entries":[]}},"expectations":[{{"name":"e","count":0,"passed":false}}],"passed":false,"pad":"{}"}}"#, "x".repeat(300_000)));
+    let home = tempfile::tempdir().expect("home");
+    // A check that failed still says so.
+    for (command, code) in [("har", 0), ("verify", 1)] {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
+            .arg(command)
+            .env("FAULT_PROXY_HOME", home.path())
+            .env("FAULT_PROXY_CONTROL", &addr)
+            .env("FAULT_PROXY_SECRET", "x")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("run fault-proxy");
+        drop(child.stdout.take());
+        let out = child.wait_with_output().expect("wait");
+        assert_eq!((out.status.code(), stderr(&out).as_str()), (Some(code), ""), "{command}");
+    }
+}
+
+#[test]
+fn a_failed_check_says_how_many_it_wanted() {
+    let tmp = tempfile::tempdir().expect("home");
+    let rules = tmp.path().join("rules.yaml");
+    std::fs::write(&rules, "version: 1\ntargets: [api.example.test]\nexpect:\n  - { name: twice, match: { path: /a }, count: 2 }\n  - { name: some, match: { path: /a }, count: { min: 1, max: 3 } }\n").expect("write");
+    with_daemon(tmp.path(), &[], |run| {
+        run(&["session", "new", "lane", "--rules", rules.to_str().expect("utf-8")]);
+        let said = |out: std::process::Output| serde_json::from_slice::<serde_json::Value>(&out.stdout).expect("JSON")["expectations"].clone();
+        let wanted = serde_json::json!([{"name": "twice", "count": 0, "wanted": 2, "passed": false}, {"name": "some", "count": 0, "wanted": {"min": 1, "max": 3}, "passed": false}]);
+        assert_eq!(said(run(&["--session", "lane", "verify"])), wanted);
+        assert_eq!(said(run(&["session", "end", "lane"])), wanted, "the end says the same");
+    });
+}
+
+#[test]
+fn a_mistake_is_shown_where_the_file_has_it() {
+    let dir = tempfile::tempdir().expect("dir");
+    std::fs::write(dir.path().join("body.json"), "{}").expect("write");
+    std::fs::write(
+        dir.path().join("app.yaml"),
+        "version: 1\ntargets: [api.example.com]\nrules:\n  - id: a\n    match: { path: /a }\n    respond: { status: 200, body_file: body.json }\n  - id: slow\n    match: { path: /b }\n    throttle: { delay_ms: 3 }\n",
+    )
+    .expect("write");
+    let (addr, seen) = stub_daemon(|_, _| "{}".into());
+    for args in [&["lint", "app.yaml"][..], &["arm", "app.yaml"], &["session", "new", "s", "--rules", "app.yaml"], &["rules", "explain", "app.yaml", "GET", "https://api.example.com/a"]] {
+        let out = against(&addr, dir.path(), args);
+        let err = stderr(&out);
+        assert!(!out.status.success() && err.contains("app.yaml") && err.contains("line 9") && err.contains("latency_ms") && err.contains("throttle: { delay_ms: 3 }"), "{args:?}: {err}");
+    }
+    assert!(seen.lock().expect("log").is_empty(), "the daemon isn't asked");
+}
+
+#[test]
+fn several_sessions_end_in_one_command() {
+    let tmp = tempfile::tempdir().expect("home");
+    let rules = tmp.path().join("rules.yaml");
+    std::fs::write(&rules, "version: 1\ntargets: [api.example.test]\nexpect: [{ name: once, match: { path: /a }, count: 1 }]\n").expect("write");
+    with_daemon(tmp.path(), &[], |run| {
+        let new = |name: &str| assert!(run(&["session", "new", name]).status.success());
+        let left = || printed(&run(&["session", "list"]))["sessions"].as_array().map(Vec::len);
+        ["a", "b", "c"].iter().for_each(|n| new(n));
+        for alone in [&["--har", "x.har"][..], &["--run-id", &"a".repeat(32)]] {
+            let out = run(&[&["session", "end", "a", "b"], alone].concat());
+            assert!(!out.status.success() && stderr(&out).contains("one session at a time"), "{out:?}");
+        }
+        assert!(!run(&["session", "end"]).status.success() && left() == Some(4), "nothing ended");
+        let out = run(&["session", "end", "a", "b"]);
+        let ended: Vec<_> = serde_json::Deserializer::from_slice(&out.stdout).into_iter::<serde_json::Value>().map(|v| v.expect("JSON")["ended"].clone()).collect();
+        assert!(out.status.success() && ended == ["a", "b"], "{out:?}");
+        // One that can't be ended doesn't keep the rest open, and the command still fails.
+        let out = run(&["session", "end", "gone", "c"]);
+        assert!(out.status.code() == Some(1) && stderr(&out).contains("no session gone") && left() == Some(1), "{out:?}");
+        assert!(run(&["session", "new", "strict", "--rules", rules.to_str().expect("utf-8")]).status.success());
+        new("z");
+        assert_eq!((run(&["session", "end", "strict", "z"]).status.code(), left()), (Some(1), Some(1)), "a failed check of any of them");
+    });
+}
+
+#[test]
+fn the_help_says_how_to_reach_a_daemon_that_is_not_at_the_usual_place() {
+    let dir = tempfile::tempdir().expect("dir");
+    for (args, names) in [(&["--help"][..], &["FAULT_PROXY_CONTROL", "FAULT_PROXY_HOME"][..]), (&["serve", "--help"], &["FAULT_PROXY_CONTROL", "SSL_CERT_FILE"])] {
+        let out = against("127.0.0.1:9", dir.path(), args);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(names.iter().all(|n| text.contains(n)), "{args:?}: {text}");
+    }
 }

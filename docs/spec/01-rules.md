@@ -91,6 +91,7 @@ page may send it. That is no request of the app's, so it uses up no rule and no 
   the request's headers and body, so a rule that matches on them, or has a `probability`, leaves it open. So does one with `times` or `window_ms`, which
   may have run out when the request comes. Nothing changes for a page whose API allows it. If the API says no, the page sees a network error: arm the
   fault until undone, without `times`. For an API that doesn't exist yet, leave all of these out, or add a rule for `OPTIONS`.
+  With `forward.to`, the question goes to that server only if none of these is in the rule; otherwise the real API is asked.
 - **A rule that names `OPTIONS`** answers it as any other request.
 
 ### `forward` — send to the backend, optionally changing things

@@ -49,12 +49,12 @@ All present fields must match (AND). A key that doesn't exist is refused, here a
 | `host` | Exact host, `*.example.com` (its subdomains) or an IP address. A URL or a port is refused: no host would ever equal it |
 | `method` | One method or a list, in any case. Any word is allowed, but a slip such as `GETT` is refused. Default: any |
 | `path` | Exact path. `{name}` matches one segment, `**` matches the rest (only at the end) |
-
-In YAML, quote any path that contains `{name}` (`path: "/v1/accounts/{id}/bills"`); unquoted braces start a map.
 | `path_regex` | Alternative to `path`; anchored |
 | `query` | Map of name → exact value, or `{present: true}` / `{absent: true}` |
 | `headers` | Map of lowercase name → exact value or `{regex: ...}` |
 | `body` | List of JSON Pointer checks: `{pointer: /items/0/id, equals: ...}` (`null` is a value too), `{pointer: ..., exists: true}` or `{pointer: ..., fields: 3}` (an object with exactly three fields) |
+
+In YAML, quote any path that contains `{name}` (`path: "/v1/accounts/{id}/bills"`); unquoted braces start a map.
 
 ## Actions
 

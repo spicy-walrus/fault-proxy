@@ -13,14 +13,15 @@ case "$*" in "shell ln "*) if [ -f "$d/../adb-ln-fails" ]; then [ "$(cat "$d/../
 if [ -f "$d/../adb-dead" ]; then echo "error: device offline" >&2; exit 1; fi
 case "$*" in
   "shell settings get global http_proxy") cat "$s" ;;
-  "shell settings put global http_proxy "*) shift 5; echo "$1" > "$s" ;;
+  "shell settings put global http_proxy "*) shift 5; echo "$1" > "$s"; date +%s > "$d/../adb-put-at" ;;
   "shell dumpsys connectivity") [ -f "$d/../adb-dump/$n" ] && exec cat "$d/../adb-dump/$n"; p=$(cat "$s"); case "$p" in ""|:0) echo "  Global proxy: none" ;; *) echo "  Global proxy: [${p%:*}] ${p##*:} xl=" ;; esac; echo "  Default proxy: none" ;;
   # The proxy in effect (host, port), which `settings delete` leaves behind, then the setting: adb-effect holds the first two.
   "shell for k in "*) p=$(cat "$s"); if [ -f "$d/../adb-effect" ]; then cat "$d/../adb-effect"; else case "$p" in ""|null|:0) printf '\n0\n' ;; *) printf '%s\n%s\n' "${p%:*}" "${p##*:}" ;; esac; fi; echo "$p" ;;
   "reverse --list") cat "$r" 2>/dev/null || true ;;
   "reverse --remove "*) rm -f "$r" ;;
   "reverse "*) mkdir -p "$d/../adb-reverse"; echo "UsbFfs $2 $3" > "$r" ;;
-  "shell sync") ;;
+  # As Android: a setting is written up to 2 seconds later, and only what is written then gets to the disk (adb-saved).
+  "shell sync") [ -d "$d/../adb-saved" ] && [ $(($(date +%s) - $(cat "$d/../adb-put-at"))) -ge 2 ] && cp "$s" "$d/../adb-saved/$n"; true ;;
   # adb-names/SERIAL: what its settings say; adb-models/SERIAL: its model. Neither there: as on a device that says nothing.
   "shell settings get global device_name") cat "$d/../adb-names/$n" 2>/dev/null || echo null ;;
   "shell getprop ro.product.model") cat "$d/../adb-models/$n" 2>/dev/null || echo ;;

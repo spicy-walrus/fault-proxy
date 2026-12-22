@@ -656,6 +656,18 @@ fn an_adb_that_never_answers_keeps_no_other_device_waiting_for_ever() {
 }
 
 #[test]
+fn an_emulator_killed_right_after_detach_comes_back_without_our_proxy() {
+    let b = Bench::new("saved", &[EMULATOR]);
+    let d = b.serve();
+    b.attach(&d, "a", EMULATOR);
+    let saved = || std::fs::read_to_string(b.dir.join("bin/adb-saved").join(EMULATOR)).unwrap_or_default().trim().to_string();
+    std::fs::create_dir_all(b.dir.join("bin/adb-saved")).unwrap();
+    std::fs::write(b.dir.join("bin/adb-saved").join(EMULATOR), b.proxy_of(EMULATOR)).unwrap(); // long since
+    b.ok(&d, &["device", "detach", EMULATOR]);
+    assert_eq!(saved(), ":0", "what is on its disk when detach returns");
+}
+
+#[test]
 fn a_connection_opened_before_a_device_was_attached_is_never_its_own() {
     let b = Bench::new("before", &[SERIAL, "emulator-5554"]);
     let d = b.serve();

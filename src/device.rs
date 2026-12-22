@@ -375,6 +375,11 @@ fn undo(e: &Entry) -> Result<Option<String>> {
         // Not once another CA is in it.
         adb(&e.serial, &["shell", &format!("[ ! -d {CA_FOLDER} ] || [ -n \"$(ls -A {CA_FOLDER})\" ] || rmdir {CA_FOLDER}")])?;
     }
+    if is_emulator(&e.serial) {
+        // Android writes a setting up to 2 seconds later. An emulator killed before that would start with our proxy again, and
+        // by then nothing here remembers it.
+        std::thread::sleep(Duration::from_millis(2500));
+    }
     flush(&e.serial);
     Ok(note)
 }

@@ -117,7 +117,8 @@ failed. **Deferred:** 5, 6, 8, 12.
 `10.0.2.2`, USB phones via `adb reverse`), and `--ca` adds the CA to an emulator's user store. If that folder is missing it is made as Android makes it, and removed again
 on detach unless another CA is in it. One an earlier version left, which Chrome can't read, is repaired
 for good, so Chrome then sees any CA another tool put in it as well. Each change is journaled
-in `<config>/device-journal.json` before it is made; `device detach SERIAL` and `restore` put things back and flush.
+in `<config>/device-journal.json` before it is made; `device detach SERIAL` and `restore` put things back and flush. For an
+emulator they first wait 2.5 seconds, as Android saves a setting that late: it can be killed as soon as the command is done.
 An emulator's serial is only its port. When another emulator (by its AVD's name) has the serial now, neither touches it, the journal keeps the first one, and the
 message says how to undo that. The new one can be attached meanwhile. An `adb` command that takes over 15 seconds is stopped, and `restore` puts this Mac's settings back before it asks a device.
 

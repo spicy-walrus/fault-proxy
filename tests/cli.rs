@@ -507,6 +507,7 @@ fn a_fixture_of_an_odd_path_matches_that_path_only() {
     let (addr, _) = stub_daemon(|_, _| CAPTURED.replace("/bills", "/v1/a*b/{x}/c.json"));
     let dir = tempfile::tempdir().expect("dir");
     let made = against(&addr, dir.path(), &["fixture", "from-flow", "1", "--out", "odd.json"]);
+    assert!(String::from_utf8_lossy(&made.stdout).contains("put [^/]+ in place of an id"), "in a pattern `{{id}}` means itself: {made:?}");
     std::fs::write(dir.path().join("odd.yaml"), &made.stdout).expect("write");
     for (path, result) in [("/v1/a*b/{x}/c.json", "handled by fixture-1"), ("/v1/a*b/{x}/cxjson", "forwarded unchanged"), ("/v1/aab/1/c.json", "forwarded unchanged")] {
         let says = printed(&against(&addr, dir.path(), &["rules", "explain", "odd.yaml", "GET", &format!("https://api.example.com{path}")]));
@@ -672,6 +673,22 @@ fn a_wait_takes_a_mark_as_it_was_printed() {
         let out = run(&["session", "end", "default"]);
         assert!(!out.status.success() && stderr(&out).contains("fault-proxy disarm --all") && !stderr(&out).contains("reset"), "{out:?}");
         assert!(run(&["disarm", "--all"]).status.success());
+    });
+}
+
+#[test]
+fn a_session_can_be_reset_from_the_command_line() {
+    let (addr, seen) = stub_daemon(|_, _| r#"{"reset":true}"#.into());
+    let dir = tempfile::tempdir().expect("dir");
+    assert!(against(&addr, dir.path(), &["--session", "lane", "reset"]).status.success());
+    assert_eq!(seen.lock().expect("log").as_slice(), ["POST /v1/sessions/lane/reset"]);
+    with_daemon(&dir.path().canonicalize().expect("path"), &[], |run| {
+        let out = run(&["reset"]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(run(&["--session", "nobody", "reset"]).status.code(), Some(3));
+        assert!(run(&["session", "new", "kept", "--save-run"]).status.success());
+        let out = run(&["--session", "kept", "reset"]);
+        assert!(out.status.code() == Some(3) && stderr(&out).contains("end the saved run"), "{out:?}");
     });
 }
 

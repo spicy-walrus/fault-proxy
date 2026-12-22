@@ -322,6 +322,9 @@ enum Command {
         #[arg(long, default_value_t = 30_000)]
         timeout_ms: u64,
     },
+    /// Start a new run in the session: forget its requests and counts, keep its rules. A request still on its way counts for
+    /// nothing afterwards, and a write that is still arriving or held back is not sent. A session with a saved run can't: end it.
+    Reset,
     /// A mark in the session's time, to take right before an action; then `wait-flow --after MARK` counts only
     /// requests that started after it.
     Mark,
@@ -873,12 +876,13 @@ async fn run(cli: Cli) -> Result<()> {
             let (folder, fixture) = if below { ("this folder".into(), out.clone()) } else {
                 (out.parent().unwrap_or(&out).display().to_string(), out.file_name().map(PathBuf::from).unwrap_or_default())
             };
-            let path = match cap["path"].as_str().and_then(|p| fault_proxy::change::literal(p, |_| false)) {
-                Some(pattern) => format!("path_regex: {}", Value::String(pattern)),
-                None => format!("path: {}", cap["path"]),
+            // In a pattern, `{id}` would mean itself.
+            let (path, any) = match cap["path"].as_str().and_then(|p| fault_proxy::change::literal(p, |_| false)) {
+                Some(pattern) => (format!("path_regex: {}", Value::String(pattern)), "[^/]+"),
+                None => (format!("path: {}", cap["path"]), "{id}"),
             };
             println!(
-                "# {} written{}\n# Save these rules in {folder}: body_file is looked up from there.\n# The match holds the real host and path: put {{id}} in place of an id before arming this in a session you save.\nversion: 1\ntargets: [{}]\nrules:\n  - id: fixture-{id}\n    match: {{ host: {}, method: {}, {path} }}\n    respond: {{ status: {}, body_file: {} }}",
+                "# {} written{}\n# Save these rules in {folder}: body_file is looked up from there.\n# The match holds the real host and path: put {any} in place of an id before arming this in a session you save.\nversion: 1\ntargets: [{}]\nrules:\n  - id: fixture-{id}\n    match: {{ host: {}, method: {}, {path} }}\n    respond: {{ status: {}, body_file: {} }}",
                 out.display(),
                 if redacted.is_empty() { String::new() } else { format!("; redacted: {}", redacted.join(", ")) },
                 // JSON strings are valid YAML, quoted and escaped whatever the path holds.
@@ -1198,6 +1202,7 @@ async fn run(cli: Cli) -> Result<()> {
                     let body = json!({"match": matcher, "count": count, "timeout_ms": timeout_ms}).to_string();
                     print(&c.ok("POST", &format!("{session}/wait"), Some(&body)).await?);
                 }
+                Command::Reset => print(&c.ok("POST", &format!("{session}/reset"), None).await?),
                 Command::Mark => print(&c.ok("POST", &format!("{session}/mark"), None).await?),
                 Command::WaitFlow { rule, host, status, outcome, path, method, since, after, count, timeout_ms } => {
                     let q = client::query(&[

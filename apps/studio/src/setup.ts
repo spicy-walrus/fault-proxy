@@ -13,6 +13,8 @@ export interface Way {
   does: string;
   /** None: this session can't be reached that way, and `does` says why. */
   command?: string;
+  /** The command that trusts the certificate there, where the first one doesn't. */
+  trust?: string;
   then?: string;
 }
 
@@ -25,12 +27,12 @@ export function ways(session: string, proxy: string, about: About): Way[] {
   const phone: Way =
     main || about.peer
       ? {
-          name: "A phone on your Wi-Fi",
+          name: "An iPhone or Android phone on your Wi-Fi",
           does: about.peer ? "Shows the QR code of this session’s phone again, for the WireGuard app." : "Shows a QR code for the WireGuard app.",
           command: about.peer ? `fault-proxy wg peer config ${about.peer} --endpoint ${address}` : `fault-proxy wg peer add my-phone --endpoint ${address}`,
-          then: `zesty has to be started with fault-proxy serve --wireguard. Then trust the certificate on the phone.${about.address ? ` ${about.address} is the address this Mac uses now. With a VPN on, put its Wi-Fi address there instead.` : " ADDRESS is this Mac’s address on the Wi-Fi."}`,
+          then: `zesty has to be started with fault-proxy serve --wireguard. If --wg-port was used there, add that port to the address, as in ${address}:51821. Then trust the certificate on the phone.${about.address ? ` ${about.address} is the address this Mac uses now. With a VPN on, put its Wi-Fi address there instead.` : " ADDRESS is this Mac’s address on the Wi-Fi."}`,
         }
-      : { name: "A phone on your Wi-Fi", does: "This session isn’t bound to a phone. One made with --peer and the phone’s name is." };
+      : { name: "An iPhone or Android phone on your Wi-Fi", does: "This session isn’t bound to a phone. One made with --peer and the phone’s name is." };
   return [
     port
       ? {
@@ -40,6 +42,16 @@ export function ways(session: string, proxy: string, about: About): Way[] {
           then: "emulator-5554 is the first emulator that was started. adb devices lists yours.",
         }
       : { name: "Android emulator", does: none },
+    port
+      ? {
+          name: "iOS Simulator",
+          does: "Sets an automatic proxy (PAC) on this Mac’s network service. It sends only this session’s target hosts to zesty, and the Mac’s own apps follow it too.",
+          command: `fault-proxy${main ? "" : ` --session ${session}`} simulator attach`,
+          // A file of its own each time: an export never overwrites one, and ca.pem in zesty's folder also holds the key.
+          trust: "ca=$(mktemp -d)/ca.pem; fault-proxy ca export $ca --pem && xcrun simctl keychain booted add-root-cert $ca",
+          then: "The second command trusts the certificate in the running Simulator. The session’s rules have to name the target hosts. fault-proxy simulator detach puts the Mac’s setting back. If zesty stops, those hosts go straight to the real API, with no faults and no write block. Safari can go past the proxy over HTTP/3.",
+        }
+      : { name: "iOS Simulator", does: none },
     phone,
     port ? { name: "A browser or a test", does: "Use this as its proxy, and trust the certificate there.", command: `http://127.0.0.1:${port}` } : { name: "A browser or a test", does: none },
   ];

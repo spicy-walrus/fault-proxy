@@ -191,6 +191,7 @@ pub fn read_document(path: &Path) -> Result<String> {
 
 /// The path of fixture `rel` under `base`, if it really is inside: no absolute path or `..`, and, followed
 /// through any symlinks, still under `base` (a link in the rules folder must not reach a file outside it).
+/// An error goes to the app and into its flow: it names `rel` only, never where the folder is.
 pub fn fixture_path(base: &Path, rel: &str) -> Result<PathBuf> {
     // A rules file named without a folder (`app.yaml`) has an empty parent: that is the current folder.
     let base = if base.as_os_str().is_empty() { Path::new(".") } else { base };
@@ -198,7 +199,7 @@ pub fn fixture_path(base: &Path, rel: &str) -> Result<PathBuf> {
     if p.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
         bail!("body_file must stay inside the rules folder: {rel}");
     }
-    let (root, file) = (std::fs::canonicalize(base).with_context(|| format!("rules folder {}", base.display()))?, std::fs::canonicalize(base.join(p)).with_context(|| format!("read fixture {rel}"))?);
+    let (root, file) = (std::fs::canonicalize(base).context("rules folder")?, std::fs::canonicalize(base.join(p)).with_context(|| format!("read fixture {rel}"))?);
     if !file.starts_with(&root) {
         bail!("body_file must stay inside the rules folder: {rel} leads outside it");
     }

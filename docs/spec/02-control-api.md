@@ -120,17 +120,22 @@ saved to. Skipped files stay on disk outside these limits. Nothing can be pinned
 
 ### Forwarding and timings
 
-Ordinary GET, HEAD and OPTIONS requests, including pass-through matches and `forward: {}`, can reuse an upstream
-HTTP/1.1 or HTTP/2 connection within the same session instance. A different origin, route, checked
-address list or HTTP version gets a separate pool key. Proxy and TLS trust settings belong to the
-daemon. Upgrades, writes and requests handled by throttle, failure or modified forward rules use
-dedicated connections when they reach the upstream. The proxy never replays a failed send. A stale
-connection can therefore yield a 502.
+Ordinary GET, HEAD and OPTIONS requests, including pass-through matches and `forward: {}`, can reuse an
+upstream HTTP/1.1 or HTTP/2 connection within the same session instance, origin, route and HTTP version.
+The daemon owns the proxy and TLS trust settings. A decrypted target can be on loopback or a private
+network. A chained HTTP proxy receives its hostname in CONNECT. Tunnels to other hosts still use a
+checked address and refuse private destinations by default.
+
+If a bodyless read on a reused connection fails before any response bytes arrive, the proxy tries
+once more on a fresh connection. A fresh connection failure or a partial response header gives a
+502. A body interrupted after headers stays incomplete. On HTTP/2, bytes from another stream can
+suppress a retry because the counter covers the connection. Writes, upgrades, throttles, failures
+and modified forwards use dedicated connections when they reach the upstream and are never retried.
 
 The pool keeps at most 32 idle connections and retires every 30 seconds from first use. Active
 response bodies can finish. The health endpoint counts incoming proxy connections only.
 
-Flow and HAR timings include the work each request actually incurred. An ordinary forward is timed
+Flow and HAR timings include any retry in the same request. An ordinary forward is timed
 through receipt of the response headers. Reuse saves TCP and TLS setup, so a warm request can appear
 faster even when the backend takes just as long. Paced downloads still run through body completion.
 

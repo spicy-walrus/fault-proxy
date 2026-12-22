@@ -6,27 +6,27 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
 use bytes::Bytes;
 use futures_util::stream;
-use rama::Layer;
-use rama::Service;
+use rama::{Layer, Service};
 use rama::error::BoxError;
-use rama::extensions::{Extensions, ExtensionsRef};
+use rama::extensions::{Egress, Extension, Extensions, ExtensionsRef};
 use rama::graceful::WeakScope;
 use rama::http::body::util::BodyExt as _;
-use rama::http::client::{EasyHttpWebClient, HttpPooledConnectorConfig};
+use rama::http::client::{EasyHttpWebClient, HttpConnectorLayer, HttpPooledConnectorConfig};
 use rama::http::layer::remove_header::{RemoveRequestHeaderLayer, RemoveResponseHeaderLayer};
 use rama::http::server::HttpServer;
 use rama::http::{Body, HeaderName, HeaderValue, Request, Response, StatusCode, Version, header};
+use rama::layer::MapInputLayer;
 use rama::service::service_fn;
-use rama::net::address::Domain;
 use rama::net::client::pool::{PoolPartition, ReuseKey};
-use rama::net::client::{AddressCandidates, ConnectorTarget, ConnectorTargetStream, ProxyRoute};
+use rama::net::client::{ConnectRequest, ProxyRoute};
+use rama::net::stream::layer::{BytesRWTrackerHandle, OutgoingBytesTrackerLayer};
 use rama::tls::client::{ServerVerifyMode, TlsClientConfig, TlsPoolId};
 use rama::tls::rustls::dep::rustls::pki_types::CertificateDer;
 use rama::tls::rustls::server::{RustlsServerConfigExt, TlsAcceptorLayer};
@@ -50,7 +50,7 @@ const UPSTREAM_ERROR: &str = r#"{"error":"upstream-error","by":"fault-proxy"}"#;
 pub struct ProxyConfig {
     /// Folder that `body_file` paths are relative to.
     pub rules_dir: PathBuf,
-    /// Let forwards and tunnels reach loopback and private addresses. Off by default (DNS rebinding guard); tests turn it on.
+    /// Let tunnels reach loopback and private addresses. Off by default (DNS rebinding guard); tests turn it on.
     pub allow_private_tunnels: bool,
     /// Verify upstream certificates. Only tests with a self-signed upstream turn this off.
     pub verify_upstream: bool,
@@ -196,7 +196,7 @@ async fn handle_connection(mut sock: TcpStream, client: Client, shared: Arc<Shar
     }
 }
 
-/// Addresses a tunnel or forward may reach: public unicast only (no loopback, private, link-local, CGNAT or multicast).
+/// Addresses a tunnel may reach: public unicast only (no loopback, private, link-local, CGNAT or multicast).
 pub fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -217,15 +217,11 @@ pub fn is_public(ip: IpAddr) -> bool {
     }
 }
 
-// Resolve on every request and dial only those addresses, including through a CONNECT proxy.
-async fn allowed_addresses(host: &str, port: u16, shared: &Shared) -> Vec<SocketAddr> {
-    let addrs = tokio::net::lookup_host((host, port)).await;
-    addrs.into_iter().flatten().filter(|a| shared.config.allow_private_tunnels || is_public(a.ip())).collect()
-}
-
 async fn tunnel(mut sock: TcpStream, leftover: Vec<u8>, host: &str, port: u16, shared: &Shared, client: &Client, started: Instant) -> Result<()> {
     let session = shared.pick(client, None);
-    let allowed = allowed_addresses(host, port, shared).await;
+    // Resolve once and connect to a checked address, so a rebinding DNS answer can't sneak a private target in.
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await.map(Iterator::collect).unwrap_or_default();
+    let allowed: Vec<SocketAddr> = addrs.into_iter().filter(|a| shared.config.allow_private_tunnels || is_public(a.ip())).collect();
     let flow = |outcome: &str| NewFlow { host: host.to_string(), port: (port != 443).then_some(port), outcome: outcome.into(), ..Default::default() };
     if allowed.is_empty() {
         shared.record(session, flow("refused"), started);
@@ -306,10 +302,6 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         .collect();
     let upgrade = rama::http::utils::request_signals_upgrade(&req);
     let (mut parts, body) = req.into_parts();
-    // ConnectionClose belongs to the downstream hop. Upgrades need their original protocol metadata.
-    if !upgrade {
-        parts.extensions = Extensions::default();
-    }
     let header = parts.headers.remove(HEADER).and_then(|v| v.to_str().ok().map(str::to_string)); // ours: never forwarded
     let session = shared.pick(&client, header.as_deref());
     let bytes = Body::with_limit(body, MAX_BODY).collect().await.map_err(|e| anyhow!("read request body: {e}"))?.to_bytes();
@@ -356,14 +348,29 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         eprintln!("upstream {method} {host}: {e}"); // never the path: it can carry account ids
         Ok(json_response(StatusCode::BAD_GATEWAY, UPSTREAM_ERROR))
     };
-    let reusable = (!write && !upgrade).then_some(session);
-    let forward = async |reuse| -> Result<Response, BoxError> {
-        let mut r = Request::from_parts(parts.clone(), Body::from(bytes.clone()));
+    let reusable = (!upgrade && matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS")).then_some(session);
+    let forward = async |reuse: Option<u64>| -> Result<Response, BoxError> {
+        let client = upstream_client(&shared)?;
         let authority = if port == 443 { host.clone() } else { format!("{host}:{port}") };
-        *r.uri_mut() = format!("https://{authority}{target}").parse().map_err(|e| anyhow!("upstream uri: {e}"))?;
-        let addresses = allowed_addresses(&host, port, &shared).await;
-        set_route(&r, &host, addresses.into(), shared.config.upstream_proxy.as_deref(), reuse)?;
-        upstream_client(&shared)?.serve(r).await.map_err(|e| anyhow!("{e}").into())
+        let mut head = parts.clone();
+        head.uri = format!("https://{authority}{target}").parse().map_err(|e| anyhow!("upstream uri: {e}"))?;
+        // Downstream ConnectionClose is hop-local. Upgrades need the protocol metadata.
+        if !upgrade { head.extensions = Extensions::default(); }
+        if let Some(proxy) = &shared.config.upstream_proxy {
+            head.extensions.insert(ProxyRoute::Proxy(format!("http://{proxy}").parse()?));
+        }
+        let request = |pool| {
+            let mut next = head.clone();
+            next.extensions = head.extensions.fork();
+            set_reuse(&next.extensions, next.version, pool);
+            Request::from_parts(next, Body::from(bytes.clone()))
+        };
+        let req = request(reuse);
+        let probe = reuse.filter(|_| bytes.is_empty()).map(|_| req.extensions().insert_arc(Arc::<Attempt>::default()));
+        match client.serve(req).await {
+            Err(_) if probe.is_some_and(|p| p.stale()) => client.serve(request(None)).await,
+            result => result,
+        }.map_err(|e| anyhow!("{e}").into())
     };
 
     let result: Result<Response, BoxError> = async {
@@ -383,7 +390,6 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         }
         Decision::Forward | Decision::Rule { action: Action::Pass(_), .. } => {
             let rule = if let Decision::Rule { rule_id, .. } = &decision { Some(rule_id.clone()) } else { None };
-            // No replay on a stale socket. Writes, upgrades and faulted forwards always dial separately.
             let resp = forward(reusable).await;
             match resp {
                 Ok(resp) => {
@@ -551,38 +557,24 @@ pub fn respond(answer: &Answer, rules_dir: &Path) -> Result<Response, BoxError> 
     Ok(resp)
 }
 
-// Give Rama all approved direct routes so it can still fall back between IPv6 and IPv4.
-struct CheckedAddresses(Domain, Arc<[SocketAddr]>);
+// The dial layer runs only on a pool miss. Snapshot plaintext reads just before dispatch.
+// On HTTP/2 even unrelated frames suppress retry, since the counter covers the connection.
+#[derive(Debug, Default)]
+struct Attempt(OnceLock<Option<(BytesRWTrackerHandle, usize)>>);
+impl Extension for Attempt {}
 
-impl AddressCandidates for CheckedAddresses {
-    fn domain(&self) -> &Domain {
-        &self.0
-    }
-
-    fn stream<'a>(&'a self, _: &'a Extensions) -> stream::BoxStream<'a, Result<IpAddr, BoxError>> {
-        Box::pin(stream::iter(self.1.iter().map(|addr| Ok(addr.ip()))))
+impl Attempt {
+    fn stale(&self) -> bool {
+        matches!(self.0.get(), Some(Some((io, before))) if io.read() == *before)
     }
 }
 
-fn set_route(req: &Request, host: &str, addresses: Arc<[SocketAddr]>, proxy: Option<&str>, reuse: Option<u64>) -> Result<(), BoxError> {
-    let addr = addresses.iter().min_by_key(|a| a.is_ipv6()).context("no permitted upstream address")?;
-    if let Some(proxy) = proxy {
-        // CONNECT carries a single checked address. The request URI still supplies Host and SNI.
-        req.extensions().insert(ProxyRoute::Proxy(format!("http://{proxy}").parse()?));
-    }
-    if proxy.is_some() || addresses.len() == 1 {
-        req.extensions().insert(ConnectorTarget::from(*addr));
-    } else {
-        let domain: Domain = host.parse()?;
-        let target = (domain.clone(), addr.port()).into();
-        req.extensions().insert(ConnectorTargetStream::new(target, CheckedAddresses(domain, addresses.clone())));
-    }
+fn set_reuse(ext: &Extensions, version: Version, reuse: Option<u64>) {
     if let Some(instance) = reuse {
-        req.extensions().insert(PoolPartition::new(ReuseKey::new((instance, req.version(), addresses))));
+        ext.insert(PoolPartition::new(ReuseKey::new((instance, version))));
     } else {
-        req.extensions().insert(TlsPoolId::non_reusable());
+        ext.insert(TlsPoolId::non_reusable());
     }
-    Ok(())
 }
 
 fn upstream_client(shared: &Arc<Shared>) -> Result<Upstream, BoxError> {
@@ -591,8 +583,7 @@ fn upstream_client(shared: &Arc<Shared>) -> Result<Upstream, BoxError> {
         return Ok(client.clone());
     }
     // The upstream's CA is trusted only while an upstream proxy is in front of every forwarded connection.
-    let upstream_ca = shared.config.upstream_ca.as_ref().filter(|_| shared.config.upstream_proxy.is_some());
-    let verify = match (upstream_ca, shared.config.verify_upstream) {
+    let verify = match (shared.config.upstream_proxy.as_ref().and(shared.config.upstream_ca.as_ref()), shared.config.verify_upstream) {
         (_, false) => TlsClientConfig::default_http().with_server_verify(ServerVerifyMode::Disable),
         (Some(ca), true) => TlsClientConfig::default_http().try_with_extra_server_trust_anchors([CertificateDer::from(ca.clone())])?,
         (None, true) => TlsClientConfig::default_http(),
@@ -602,13 +593,25 @@ fn upstream_client(shared: &Arc<Shared>) -> Result<Upstream, BoxError> {
         .with_default_dns_connector()
         .with_default_proxy_support::<Body>()
         .with_tls_support_using_rustls_and_default_http_version(verify, Version::HTTP_11)
-        .with_default_http_connector()
-        .with_connection_pool(HttpPooledConnectorConfig {
-            max_idle_total: std::num::NonZeroUsize::new(32),
-            http1_body_drain: None,
-            ..Default::default()
-        })
+        .with_custom_http_connector((
+            MapInputLayer::new(|input: ConnectRequest| {
+                if let Some(p) = input.extensions().get_ref::<Attempt>() { p.0.get_or_init(|| None); }
+                input
+            }),
+            HttpConnectorLayer::<Body>::new(shared.scope.clone()),
+            OutgoingBytesTrackerLayer::new(),
+        ))
+        .with_connection_pool(HttpPooledConnectorConfig { max_idle_total: std::num::NonZeroUsize::new(32), http1_body_drain: None, ..Default::default() })
         .build_client()
+        .with_jit_layer(MapInputLayer::new(|req: Request| {
+            if let Some(p) = req.extensions().get_ref::<Attempt>()
+                && let Some(conn) = req.extensions().get_ref::<Egress<Extensions>>()
+                && let Some(io) = conn.0.get_ref::<BytesRWTrackerHandle>()
+            {
+                p.0.get_or_init(|| Some((io.clone(), io.read())));
+            }
+            req
+        }))
         .boxed();
     *slot = Some(client.clone());
     // Rama reaps on checkout. Retire even a completely quiet pool without interrupting active bodies.
@@ -844,22 +847,16 @@ impl<S: AsyncWrite + Linger + Unpin> AsyncWrite for PrefixedIo<S> {
 
 #[test]
 #[allow(clippy::unwrap_used)]
-fn reuse_requires_the_same_origin_protocol_and_checked_addresses() {
+fn reuse_requires_the_same_origin_and_protocol() {
     use rama::http::client::HttpConnIdentifier;
-    use rama::net::client::{ConnectRequest, pool::ReqToConnID};
-
-    let key = |host: &str, port: u16, version, last| {
-        let mut req = Request::new(Body::empty());
-        *req.version_mut() = version;
-        let addrs = [SocketAddr::from(([192, 0, 2, 1], port)), SocketAddr::from(([192, 0, 2, last], port))];
-        set_route(&req, host, addrs.into(), None, Some(1)).unwrap();
-        let target = (host.parse::<Domain>().unwrap(), port).into();
-        let input = ConnectRequest::new_with_extensions(target, req.into_parts().0.extensions);
+    use rama::net::client::pool::ReqToConnID;
+    let key = |authority: &str, version| {
+        let input = ConnectRequest::new(authority.parse().unwrap());
+        set_reuse(input.extensions(), version, Some(1));
         HttpConnIdentifier::new().id(&input).unwrap()
     };
-    let warm = key("a.example", 443, Version::HTTP_11, 2);
-    assert_ne!(warm, key("a.example", 443, Version::HTTP_11, 3));
-    assert_ne!(warm, key("a.example", 443, Version::HTTP_2, 2));
-    assert_ne!(warm, key("b.example", 443, Version::HTTP_11, 2));
-    assert_ne!(warm, key("a.example", 8443, Version::HTTP_11, 2));
+    let warm = key("a.example:443", Version::HTTP_11);
+    assert_ne!(warm, key("a.example:443", Version::HTTP_2));
+    assert_ne!(warm, key("b.example:443", Version::HTTP_11));
+    assert_ne!(warm, key("a.example:8443", Version::HTTP_11));
 }

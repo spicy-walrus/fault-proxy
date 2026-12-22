@@ -518,6 +518,17 @@ fn a_device_in_use_is_fine_and_one_left_behind_is_detached_alone() {
     assert!(left["undo"].is_null(), "detaching is the undo: {left}");
     assert!(b.devices(&d.control).iter().find(|x| x["id"] == json!(id)).unwrap()["session"].is_null(), "nothing listens there");
 
+    // A person may write this machine as localhost. In use it is fine; left behind it points at a closed port, not elsewhere.
+    let port = |serial: &str| b.proxy_of(serial).rsplit(':').next().unwrap().to_string();
+    for (serial, status) in [("emulator-5554", "ok"), (SERIAL, "fail")] {
+        let was = b.proxy_of(serial);
+        let state = b.dir.join("bin/adb-state").join(serial);
+        std::fs::write(&state, format!("localhost:{}", port(serial))).unwrap();
+        let c = b.checks(&d, "android_proxy").into_iter().find(|c| c["device"] == json!(format!("android:{serial}"))).unwrap();
+        assert!(c["status"] == status && !c.to_string().contains("another machine"), "{c}");
+        std::fs::write(&state, was).unwrap();
+    }
+
     // The fix as doctor gives it.
     b.ok(&d, &["device", "detach", SERIAL]);
     assert_eq!(b.proxy_of(SERIAL), ":0");

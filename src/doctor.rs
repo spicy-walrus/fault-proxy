@@ -453,7 +453,7 @@ pub fn android_proxy(serial: &str, proxy: &str, global: bool, lan: Option<IpAddr
     let paste = pasteable(serial) && pasteable(proxy);
     let clear = if global && !paste { "clear the device's global http_proxy setting with adb; no command is shown, because its serial or proxy has characters a shell would act on".to_string() } else if global { put(":0") } else { "on the device: Wi-Fi → this network → Proxy → None (or this machine's address)".to_string() };
     let parts = proxy.rsplit_once(':');
-    let here = parts.is_some_and(|(host, _)| host == "10.0.2.2" || host == "127.0.0.1" || own(host, lan));
+    let here = parts.is_some_and(|(host, _)| host == "10.0.2.2" || host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || own(host, lan));
     let Some(ports) = ports else {
         return bad(KIND, &name, Status::Warn, "doctor can't tell whether this device is in use.", format!("proxy {proxy}, and the daemon didn't say which ports are its own"), ASK_FIRST).on(id);
     };

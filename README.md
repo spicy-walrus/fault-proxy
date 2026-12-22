@@ -108,8 +108,9 @@ expectations make `session end` exit 1. Maestro: [example flow](adapters/maestro
 
 A [desktop app for macOS](docs/design/desktop-app.md) that lists a session's requests as they happen, can make the next one fail and can change a real answer, is being built.
 
-Not built, on purpose: persistent raw recording, and packet loss (a proxy sees requests,
-not packets: use `limits.probability` for a share of failed requests).
+Planned, not built: lost and late packets for phones on WireGuard (with a plain proxy setting, `limits.probability` fails a share of requests), and
+recording a session once to replay it without the API, with hidden values masked. Raw recording isn't planned: it would keep logins and personal
+details in a file that is easily shared.
 
 ## Saved runs
 

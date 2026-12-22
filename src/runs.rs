@@ -177,7 +177,8 @@ impl Recording {
             Action::Fail(_) => ("fail", None),
             Action::Block(b) => ("block", b.status),
             Action::Pass(_) => ("pass", None),
-            Action::Forward(_) => ("forward", None),
+            // Never where to: the address was not one of the things the tester is told is saved.
+            Action::Forward(fw) => (if fw.to.is_some() { "reroute" } else { "forward" }, None),
             Action::Throttle(_) => ("throttle", None),
         };
         self.rules.push(SavedRule {

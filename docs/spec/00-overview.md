@@ -89,6 +89,8 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
    holds in every session, each with its own `allow_writes`. An entry never matches a path with a `.` or `..` segment,
    encoded or not, nor a request whose `Host` names another host. There is no switch to turn the block off, and a
    blocked write is in the flow log as `blocked`.
+   A rule that sends requests to another server (`forward.to`) needs an entry with that server's host written out,
+   not a wildcard, for a write. Without one the write stops there with a 403.
    **Start the session before the app when you can.** Targeting a host closes existing unread tunnels to it.
    A request under way fails, but a write may already have reached the API and the app may send it again.
    A later 403 only describes that attempt. If no data has passed yet, the proxy decrypts the connection instead.

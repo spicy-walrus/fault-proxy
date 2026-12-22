@@ -187,6 +187,7 @@ fn rule_summary(rule: &Value) -> Value {
         "action": action,
         "status": action.and_then(|a| rule[a].get("status")).cloned(),
         "kind": rule["fail"].get("kind").cloned(),
+        "to": rule["forward"].get("to").cloned(),
         "limits": rule.get("limits").cloned(),
     });
     // Only what is set, so it reads like the rule did.
@@ -703,6 +704,7 @@ mod tests {
             "respond": {"status": 503, "body": {"accountNumber": "12345678"}},
             "limits": {"times": 1}
         });
+        assert_eq!(rule_summary(&json!({"match": {"path": "/a"}, "forward": {"to": "http://localhost:3000"}})), json!({"match": {"path": "/a"}, "action": "forward", "to": "http://localhost:3000"}));
         let s = rule_summary(&rule);
         let text = s.to_string();
         for sample in ["SECRET", "T0K", "4111", "12345678"] {

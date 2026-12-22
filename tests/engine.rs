@@ -726,3 +726,89 @@ fn a_dry_run_refuses_a_request_it_does_not_have() {
     }
     assert!(e.explain_flow(&f, now).unwrap_err().contains("too old"), "pushed out by newer ones");
 }
+
+// ---- forward.to: another server ----
+
+fn rerouting(to: &str, allow_writes: &str) -> Engine {
+    engine(&format!("version: 1\ntargets: [api.example.com]\nallow_writes: [{allow_writes}]\nrules:\n  - {{ id: dev, match: {{ path: '/v2/**' }}, forward: {{ to: '{to}' }} }}\n  - {{ id: next, match: {{}}, forward: {{ delay_ms: 1 }} }}\n")).0
+}
+
+#[test]
+fn a_write_to_another_server_needs_an_entry_that_names_it() {
+    let to = "http://localhost:3000";
+    let named = "{ host: localhost, method: POST, path: /v2/orders }";
+    let real = "{ host: api.example.com, method: POST, path: /v2/orders }";
+    let any = "{ method: POST, path: /v2/orders }";
+    let post = |path: &'static str| Request { method: "POST", ..get(path) };
+    let now = Instant::now();
+    let refused = |d: Decision| matches!(d, Decision::NotAllowedThere { rule_id, host, .. } if rule_id == "dev" && host == "localhost");
+    assert_eq!(rule_id(&rerouting(to, named).decide(&post("/v2/orders"), now)), Some("dev"));
+    // The rule after it would send the write to the real API, which `real` and `any` allow: it must not be reached.
+    for entry in [real, any, "", "{ host: other.example.com, method: POST, path: /v2/orders }", "{ host: localhost, method: PUT, path: /v2/orders }"] {
+        assert!(refused(rerouting(to, entry).decide(&post("/v2/orders"), now)), "{entry}");
+    }
+    assert!(refused(rerouting(to, named).decide(&post("/v2/refunds"), now)), "another path");
+    assert!(refused(rerouting(to, "{ host: localhost, method: POST, path: '/v2/**' }").decide(&post("/v2/orders/../refunds"), now)), "a path that climbs");
+    assert_eq!(rule_id(&rerouting(to, "").decide(&get("/v2/orders"), now)), Some("dev"), "a read needs no entry");
+    // A wildcard was written for some other host of that name: it could let a later rule write to production.
+    let wild = rerouting("https://prod.example.com", "{ host: '*.example.com', method: POST, path: /v2/orders }").decide(&post("/v2/orders"), now);
+    assert!(matches!(wild, Decision::NotAllowedThere { .. }), "{wild:?}");
+    // A refused write does not use the rule up.
+    let mut e = rerouting(to, "");
+    e.decide(&post("/v2/orders"), now);
+    assert_eq!(e.rules()[0].hits, 0);
+}
+
+#[test]
+fn explain_says_where_a_request_goes_and_why_a_write_stops() {
+    let now = Instant::now();
+    let read = rerouting("http://localhost:3000", "").explain(&get("/v2/orders"), now);
+    assert_eq!(read["rules"][0]["verdict"], "matches (sends it to http://localhost:3000)");
+    assert_eq!(read["result"], "handled by dev");
+    let write = rerouting("http://localhost:3000", "").explain(&Request { method: "POST", ..get("/v2/orders") }, now);
+    assert!(write["rules"][0]["verdict"].as_str().unwrap().contains("no allow_writes entry names localhost"), "{write}");
+    assert!(write["result"].as_str().unwrap().starts_with("blocked by dev"), "{write}");
+    let allowed = rerouting("http://localhost:3000", "{ host: localhost, method: POST, path: /v2/orders }").explain(&Request { method: "POST", ..get("/v2/orders") }, now);
+    assert_eq!(allowed["result"], "handled by dev", "{allowed}");
+    // Limits come first, as in the decision: a rule that skips this request does not stop it.
+    let later = engine("version: 1\ntargets: [api.example.com]\nallow_writes: [{ host: api.example.com, method: POST, path: /v2/orders }]\nrules:\n  - { id: dev, match: {}, forward: { to: 'http://localhost:3000' }, limits: { after: 1 } }\n").0.explain(&Request { method: "POST", ..get("/v2/orders") }, now);
+    assert_eq!(later["result"], "forwarded unchanged: no rule handles it");
+    let verdict = later["rules"][0]["verdict"].as_str().unwrap();
+    assert!(verdict.starts_with("matches (") && verdict.contains("skips its first 1 matches") && verdict.contains("once it applies") && !verdict.contains("later rules are not tried"), "{verdict}");
+}
+
+#[test]
+fn a_destination_is_a_scheme_a_host_and_a_port_and_plain_http_stays_near() {
+    let read = |to: &str| rules::destination(to).map(|d| (d.to_string(), d.host.clone(), d.port, d.is_loopback()));
+    for (to, shown, host, port, loopback) in [
+        ("http://localhost:3000", "http://localhost:3000", "localhost", 3000, true),
+        ("http://LOCALHOST", "http://localhost", "localhost", 80, true),
+        ("http://127.0.0.2:80", "http://127.0.0.2", "127.0.0.2", 80, true),
+        ("http://[::1]:3000", "http://[::1]:3000", "::1", 3000, true),
+        ("http://[fd00::5]", "http://[fd00::5]", "fd00::5", 80, false),
+        ("http://10.1.2.3:8080", "http://10.1.2.3:8080", "10.1.2.3", 8080, false),
+        ("http://172.31.0.1", "http://172.31.0.1", "172.31.0.1", 80, false),
+        ("https://Staging.example.com:443", "https://staging.example.com", "staging.example.com", 443, false),
+        ("https://93.184.216.34:80", "https://93.184.216.34:80", "93.184.216.34", 80, false),
+    ] {
+        assert_eq!(read(to), Ok((shown.into(), host.into(), port, loopback)), "{to}");
+    }
+    for far in ["http://staging.example.com", "http://93.184.216.34", "http://172.32.0.1", "http://169.254.169.254", "http://0.0.0.0:3000", "http://[2001:db8::1]", "http://localhost.example.com", "http://127.1"] {
+        assert!(rules::destination(far).unwrap_err().contains("http only to"), "{far}");
+    }
+    for bad in ["localhost:3000", "ftp://localhost", "http://", "http://localhost:3000/", "http://localhost/v1", "http://localhost?x", "http://user:pw@localhost", "http://localhost:0", "http://localhost:99999", "http://::1:3000", "HTTP://localhost"] {
+        let why = rules::destination(bad).unwrap_err();
+        assert!(why.contains("expected http://host:port") && !why.contains("pw"), "{bad}: {why}");
+    }
+}
+
+#[test]
+fn a_flow_explains_the_destination_write_check_only_when_the_rule_can_fire() {
+    let (mut e, now) = engine(&format!("{API}rules:\n  - {{ id: dev, match: {{}}, forward: {{ to: 'http://localhost:3000' }}, limits: {{ after: 1, window_ms: 10 }} }}\n  - {{ id: next, match: {{}}, respond: {{ status: 200 }} }}\n"));
+    let request = Request { method: "POST", ..get("/orders") };
+    assert_eq!(e.explain(&request, now)["result"], "handled by next");
+    let flow = seen(&mut e, &request, now);
+    assert!(e.explain_flow(&flow, now).unwrap().result.starts_with("blocked by dev"));
+    assert_eq!(e.explain_flow(&flow, now + Duration::from_millis(11)).unwrap().result, "handled by next");
+    assert!(matches!(e.decide(&request, now), Decision::NotAllowedThere { .. }));
+}

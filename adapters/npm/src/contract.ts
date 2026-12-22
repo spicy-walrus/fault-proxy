@@ -133,6 +133,10 @@ export interface Forward {
   on_error?: "pass" | "fail";
   response_delay_ms?: number;
   rewrite?: Rewrite | null;
+  /**
+   * Send it to this server instead of the real one: `http://localhost:3000`. Scheme, host and port only.
+   */
+  to?: string | null;
 }
 export interface Rewrite {
   headers?: {
@@ -391,8 +395,8 @@ export interface Flow {
   id: number;
   method: string | null;
   /**
-   * `served`, `forwarded`, `rewritten`, `rewrite-skipped`, `failed:<kind>`, `blocked`, `tunnelled`, `refused`,
-   * `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.
+   * `served`, `forwarded` (to the real host), `rerouted` (to `to`), `rewritten`, `rewrite-skipped`, `failed:<kind>`,
+   * `blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.
    * A tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.
    */
   outcome: string;
@@ -407,6 +411,10 @@ export interface Flow {
   receive_ms?: number;
   rule: string | null;
   status: number | null;
+  /**
+   * The server a rule sent this to instead of `host` (`forward.to`).
+   */
+  to?: string;
 }
 /**
  * What the rules armed now would do with a flow's request (`flows/{flow}/explain`).

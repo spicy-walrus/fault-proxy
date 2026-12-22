@@ -11,7 +11,7 @@ Examples live in [`examples/`](../../examples/).
 version: 1
 name: billing-errors            # scenario name, used to arm it as a whole
 targets: [api.example.com]      # hosts to decrypt; everything else is tunnelled unread
-allow_writes: []                # method + path patterns allowed to reach the real backend
+allow_writes: []                # host + method + path patterns of writes allowed to leave
 redact: [accountNumber, email]  # extra JSON keys to redact in captured bodies (sessions with capture_bodies)
 rules: [...]
 expect: [...]                   # optional expectations, checked at session end or on demand
@@ -25,7 +25,8 @@ expect: [...]                   # optional expectations, checked at session end 
 - If nothing matches: safe methods are forwarded; non-safe methods hit the write block (see overview).
 - The write block comes before rules that would reach the real backend: a write to a target host skips any
   `forward`, `throttle`, `pass`, or `fail` of kind `truncate` / `slow_body` unless an `allow_writes` entry
-  permits it (the rule is not used up). Rules that answer locally (`respond`, `block`, other `fail` kinds)
+  permits it (the rule is not used up). A `forward` with [`to`](#to--another-server) is the exception: it stops the
+  write there. Rules that answer locally (`respond`, `block`, other `fail` kinds)
   apply to writes as usual.
 
 ## Match
@@ -82,6 +83,33 @@ first, then the rest) and the flow is marked `rewrite-skipped`; the rule's `on_e
 
 Every reply passed on from a backend, with a rule or without, loses its `Alt-Svc` header: it invites the app to HTTP/3,
 which goes past the proxy. One that a rule sets stays.
+
+#### `to` — another server
+
+```yaml
+targets: [api.example.com]
+allow_writes: [{ host: localhost, method: POST, path: /v2/orders }]   # only if writes should go there too
+rules:
+  - match: { host: api.example.com, path: "/v2/**" }
+    forward: { to: "http://localhost:3000" }
+```
+
+Sends matching requests to that server, such as one you are developing, instead of the real one. `to` is a scheme, a host
+and a port; the path and query stay as the app sent them. `delay_ms`, `response_delay_ms` and `rewrite` work as usual.
+
+- **`http` only goes to `localhost` or a loopback or private IP address.** Any other host needs `https`, and its certificate is
+  checked. `localhost` is the machine fault-proxy runs on, not the phone. With `--upstream-proxy` these requests go through that
+  proxy too, so `localhost` is then the proxy's machine.
+- **A write needs an `allow_writes` entry whose `host` names this server.** One for the real host, without a `host`, or
+  with a wildcard doesn't count: it may be older than the rule and meant for another server. Without it the write gets a 403 at this rule: later rules are not tried, since one could send it to the real API. An
+  entry covers every port on its host. What the other server then does with a write is up to that server.
+- **The app's login stays on this machine.** `Authorization`, cookies and other headers whose name says they hold a secret are
+  removed unless `to` is `localhost` or a loopback address, and any `--upstream-proxy` is too. A secret in a body, a query or another header still goes.
+- The server gets its own name as `Host`. Its answer goes back as it is, cookies included, so a cookie it sets can replace the
+  app's real login: use a test account. A redirect to that server itself is changed to name the real host; others stay.
+- **If it can't be reached, the app gets a 502 (`upstream-error`), never the real API's answer.** A rule used up by its `limits`
+  stops applying, as any rule does: the next request then goes to the real API.
+- A flow it answered reads `rerouted`, not `forwarded`, and carries `to`.
 
 ### `fail` — connection-level faults
 
@@ -147,6 +175,6 @@ Expectation results report counts and pass/fail only. Values never appear in res
 ## Identity and evidence
 
 Each rule may have an `id` (generated if absent). Every flow records the rule `id` that handled it and the
-outcome: `served`, `forwarded` (also for `pass`), `rewritten`, `rewrite-skipped`, `rewrite-failed`, `throttled-pending`, `throttled`, `throttled-incomplete`,
+outcome: `served`, `forwarded` (to the real host, also for `pass`), `rerouted` (to a rule's `to`), `rewritten`, `rewrite-skipped`, `rewrite-failed`, `throttled-pending`, `throttled`, `throttled-incomplete`,
 `failed:<kind>`, `blocked`, `tunnelled`, `refused`, `upstream-error`. Flows keep the path, never the query. The
 run summary aggregates these per rule and per session.

@@ -56,7 +56,8 @@ The cURL command shows the method and URL without the query, headers or body. Us
 ## Test your app
 
 Put your API hosts in `targets`, then add [rules](docs/spec/01-rules.md): return fixtures, reset connections,
-or slow a real response with `throttle: { down_kbps: 256 }`. See the [examples](examples/). `fault-proxy lint
+slow a real response with `throttle: { down_kbps: 256 }`, or send requests to a server you are developing with
+`forward: { to: "http://localhost:3000" }`. See the [examples](examples/). `fault-proxy lint
 app.yaml` checks a file; `fault-proxy rules explain app.yaml GET https://api.example.com/v2/bills` says which rule
 would handle a request and why the others don't. `fault-proxy rules explain --flow 42` asks the same about a request
 already seen, by the rules armed now. It sends nothing.

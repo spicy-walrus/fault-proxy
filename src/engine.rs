@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::rules::{
-    Action, Answer, Count, Document, Expectation, HeaderMatch, Match, PathPattern, QueryMatch, Rule, WriteAllowance, climbs, host_matches,
+    Action, Answer, Count, Destination, Document, Expectation, HeaderMatch, Match, PathPattern, QueryMatch, Rule, WriteAllowance, climbs, host_matches,
 };
 
 /// What the proxy knows about a request when it asks the engine.
@@ -35,6 +35,9 @@ pub enum Decision {
     Rule { arm: u64, rule_id: String, action: Action, answer: Option<Answer> },
     /// No rule: forward unchanged.
     Forward,
+    /// A write that a rule would send to another server (`forward.to`), which no `allow_writes` entry names. It stops
+    /// here: moving on to the next rule could send it to the real backend instead.
+    NotAllowedThere { arm: u64, rule_id: String, host: String },
     /// A write (POST, PUT, PATCH, DELETE) to a target host that no rule answers and nothing allows.
     Blocked,
 }
@@ -258,6 +261,12 @@ fn contacts_backend(action: &Action) -> bool {
     }
 }
 
+/// The other server a rule sends to, if it does.
+fn reroute(action: &Action) -> Option<Destination> {
+    let Action::Forward(fw) = action else { return None };
+    fw.to.as_deref().and_then(|to| crate::rules::destination(to).ok())
+}
+
 impl Engine {
     /// A session engine from a document. Rules keep file order; ids are generated where missing.
     pub fn new(doc: &Document, seed: u64, now: Instant) -> Result<Self, String> {
@@ -405,12 +414,18 @@ impl Engine {
     /// Whether `req` may go on to its real backend: anything but a write, or a write an `allow_writes` entry lets
     /// through. The host needn't be a target of this session: another one may have had it decrypted.
     pub fn may_send(&self, req: &Request<'_>) -> bool {
-        !self.write_block
-            || !is_write(req.method)
-            // A path that climbs (`/pay/../admin`) could match an entry here and be another path to the server.
-            || self.allow_writes.iter().any(|(a, pattern)| {
-                a.host.as_deref().is_none_or(|h| host_matches(h, req.host)) && a.method.contains(req.method) && pattern.matches(req.path)
-            }) && !climbs(req.path) && !names_another_host(req)
+        !self.write_block || !is_write(req.method) || self.granted(req, |host| host.is_none_or(|h| host_matches(h, req.host))) && !names_another_host(req)
+    }
+
+    /// Whether a rule may send `req` to `to` instead: a write needs an entry with that host written out. One for the real
+    /// host, for any, or with a wildcard was not written with this server in mind, and a rule can be armed long after the entry.
+    fn may_send_to(&self, req: &Request<'_>, to: &Destination) -> bool {
+        !self.write_block || !is_write(req.method) || self.granted(req, |host| host.is_some_and(|h| !h.starts_with("*.") && host_matches(h, &to.host)))
+    }
+
+    fn granted(&self, req: &Request<'_>, host: impl Fn(Option<&str>) -> bool) -> bool {
+        // A path that climbs (`/pay/../admin`) could match an entry here and be another path to the server.
+        self.allow_writes.iter().any(|(a, pattern)| host(a.host.as_deref()) && a.method.contains(req.method) && pattern.matches(req.path)) && !climbs(req.path)
     }
 
     /// Is this host one we decrypt? With no targets listed, any host a rule names counts.
@@ -471,7 +486,8 @@ impl Engine {
         let write_blocked = self.write_blocked(req);
         for i in 0..self.rules.len() {
             let r = &self.rules[i];
-            if !matches(&r.rule.matcher, &r.compiled, req) || (write_blocked && contacts_backend(&r.rule.action)) {
+            let to = reroute(&r.rule.action);
+            if !matches(&r.rule.matcher, &r.compiled, req) || (write_blocked && to.is_none() && contacts_backend(&r.rule.action)) {
                 continue;
             }
             let probability = r.rule.limits.probability;
@@ -487,6 +503,10 @@ impl Engine {
                 && self.rng.next_f64() >= p
             {
                 continue;
+            }
+            if let Some(to) = to.filter(|to| !self.may_send_to(req, to)) {
+                let r = &self.rules[i];
+                return Decision::NotAllowedThere { arm: r.arm, rule_id: r.id.clone(), host: to.host };
             }
             let r = &mut self.rules[i];
             r.hits += 1;
@@ -532,21 +552,24 @@ impl Engine {
     fn explained(&self, req: &Request<'_>, body_dropped: bool, now: Instant) -> Explained {
         let decrypted = self.is_target(req.host);
         let write_blocked = self.write_blocked(req);
-        let mut chances: Vec<&str> = Vec::new();
+        let mut chances = Vec::new();
         let mut result = None;
         let mut rules = Vec::new();
         for r in &self.rules {
             let (known, not_kept) = split_known(&r.rule.matcher, req, body_dropped);
             let failed = field_mismatches(&known, req);
             let l = &r.rule.limits;
+            let to = reroute(&r.rule.action);
             let verdict = if !failed.is_empty() {
                 format!("no match: {}", failed.join(", "))
-            } else if write_blocked && contacts_backend(&r.rule.action) {
+            } else if write_blocked && to.is_none() && contacts_backend(&r.rule.action) {
                 "matches, but would send a write to the backend that allow_writes doesn't allow: skipped".into()
             } else if let Some(skip) = r.skip(now) {
                 match skip {
                     Skip::Expired => "passed over: its window_ms is over".into(),
                     Skip::UsedUp => format!("passed over: used up ({} of {})", r.hits, l.times.unwrap_or_default()),
+                    Skip::After if let Some(to) = to.as_ref().filter(|to| !self.may_send_to(req, to)) =>
+                        format!("matches (skips its first {} matches, {} so far): once it applies, a write is blocked here (403), as no allow_writes entry names {}", l.after, r.matches, to.host),
                     Skip::After => format!("passed over: skips its first {} matches ({} so far)", l.after, r.matches),
                 }
             } else if !not_kept.is_empty() {
@@ -554,20 +577,25 @@ impl Engine {
                 result.get_or_insert_with(|| format!("can't tell: rule {} could handle it, but matches on {}, which is not kept", r.id, not_kept.join(", ")));
                 why
             } else {
-                let mut notes = Vec::new();
+                let mut notes: Vec<String> = to.iter().map(|to| format!("sends it to {to}")).collect();
+                let blocked = to.filter(|to| !self.may_send_to(req, to));
+                let outcome = if blocked.is_some() { "blocked" } else { "handled" };
                 match l.probability {
                     Some(p) if p < 1.0 => {
                         notes.push(format!("fires with probability {p} (seeded)"));
                         if result.is_none() {
-                            chances.push(&r.id);
+                            chances.push(format!("{outcome} by {}", r.id));
                         }
                     }
                     _ => {
-                        result.get_or_insert_with(|| format!("handled by {}", r.id));
+                        result.get_or_insert_with(|| format!("{outcome} by {}", r.id));
                     }
                 }
                 if let Some(t) = l.times {
                     notes.push(format!("at most {t} times"));
+                }
+                if let Some(to) = blocked {
+                    notes.push(format!("no allow_writes entry names {} for this write, so the rule blocks it (403) if it fires", to.host));
                 }
                 if notes.is_empty() { "matches".into() } else { format!("matches ({})", notes.join("; ")) }
             };
@@ -583,7 +611,7 @@ impl Engine {
                     "forwarded unchanged: no rule handles it".into()
                 }
             });
-            if chances.is_empty() { sure } else { format!("may be handled by {} (by chance); otherwise {sure}", chances.join(" or ")) }
+            if chances.is_empty() { sure } else { format!("may be {} (by chance); otherwise {sure}", chances.join(" or ")) }
         };
         Explained { decrypted, write_blocked, rules, result }
     }

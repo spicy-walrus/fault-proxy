@@ -2730,3 +2730,396 @@ async fn a_dry_run_of_a_flow_leaves_no_trace_even_in_a_saved_run() {
     assert_eq!(hits, [("paid", Some(0), Some(0)), ("once", Some(1), Some(1))]);
     assert_eq!((run["flows"].as_array().unwrap().len(), run["checks"][0]["count"].as_u64()), (2, Some(1)));
 }
+
+// ---- forward.to: another server [52-60] ----
+
+/// A server that logs each request that reaches it. `tls`: with a certificate from its own CA, over HTTP/2 when the
+/// client offers it. `/away` and `/back` redirect to another host and to itself.
+struct Other {
+    port: u16,
+    log: Arc<std::sync::Mutex<Vec<String>>>,
+    connections: Arc<AtomicUsize>,
+}
+
+#[derive(Debug)]
+struct NamedBy(Arc<Ca>, Arc<std::sync::Mutex<Vec<String>>>);
+impl rustls::server::ResolvesServerCert for NamedBy {
+    fn resolve(&self, hello: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        self.1.lock().unwrap().push(format!("TLS name {}", hello.server_name().unwrap_or("none")));
+        self.0.resolve(hello)
+    }
+}
+
+async fn other(h: &Harness, addr: &str, tls: bool) -> Other {
+    let listener = TcpListener::bind(addr).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let connections = Arc::new(AtomicUsize::new(0));
+    let (seen, count, scope) = (log.clone(), connections.clone(), h._scope.clone_weak());
+    let ca = Arc::new(Ca::from_pem(&ca::generate_pem("other test CA").unwrap()).unwrap());
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            let (seen, scope, ca) = (seen.clone(), scope.clone(), ca.clone());
+            let log = seen.clone();
+            let answer = service_fn(move |req: Request| {
+                let log = seen.clone();
+                async move {
+                    let (parts, body) = req.into_parts();
+                    let body = body.collect().await.unwrap().to_bytes();
+                    let header = |name: &str| parts.headers.get_all(name).iter().map(|v| v.to_str().unwrap()).collect::<Vec<_>>().join(",");
+                    let host = if header("host").is_empty() { parts.uri.authority().map(|a| a.to_string()).unwrap_or_default() } else { header("host") };
+                    let mut line = format!("{} {} {:?} host={host}", parts.method, parts.uri.request_target(), parts.version);
+                    for name in ["authorization", "cookie", "x-api-key", "accept"] {
+                        if !header(name).is_empty() {
+                            line += &format!(" {name}={}", header(name));
+                        }
+                    }
+                    log.lock().unwrap().push(line + &format!(" body={}", String::from_utf8_lossy(&body)));
+                    let scheme = if tls { "https" } else { "http" };
+                    let mut resp = Response::new(Body::from(r#"{"from":"other"}"#));
+                    resp.headers_mut().insert("content-type", "application/json".parse().unwrap());
+                    resp.headers_mut().insert("set-cookie", "sid=dev".parse().unwrap());
+                    let to = match parts.uri.path_or_root().as_ref() {
+                        "/away" => "https://login.example.com/a?b=c".to_string(),
+                        "/back" => format!("{scheme}://{host}/home?a=b#c"),
+                        "/back-short" => format!("//{host}/home"),
+                        "/back-bare" => format!("{scheme}://{host}"),
+                        "/port" => format!("{scheme}://localhost:1/home"),
+                        "/scheme" => format!("{}://{host}/home", if tls { "http" } else { "https" }),
+                        "/relative" => "/home".to_string(),
+                        _ => return Ok::<_, Infallible>(resp),
+                    };
+                    *resp.status_mut() = rama::http::StatusCode::FOUND;
+                    resp.headers_mut().insert("location", to.parse().unwrap());
+                    Ok(resp)
+                }
+            });
+            tokio::spawn(async move {
+                let http = HttpServer::auto(scope).service(answer);
+                if tls {
+                    let names = Arc::new(NamedBy(ca, log));
+                    let config = TlsServerConfig::new().with_alpn_http_auto().with_modify_rustls_config(move |mut c| {
+                        c.cert_resolver = names.clone();
+                        Ok(c)
+                    });
+                    let _ = TlsAcceptorLayer::new(config).into_layer(http).serve(PrefixedIo::new(sock, Vec::new())).await;
+                } else {
+                    let _ = http.serve(PrefixedIo::new(sock, Vec::new())).await;
+                }
+            });
+        }
+    });
+    Other { port, log, connections }
+}
+
+impl Other {
+    fn log(&self) -> Vec<String> {
+        self.log.lock().unwrap().clone()
+    }
+}
+
+/// The app: a real HTTP client whose proxy is ours, over HTTP/1.1 or HTTP/2.
+async fn app(h: &Harness, version: rama::http::Version, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, rama::http::HeaderMap, String) {
+    use rama::net::client::ProxyRoute;
+    use rama::{extensions::ExtensionsRef as _, net::tls::ApplicationProtocol, tls::client::TlsClientConfig};
+    let alpn = if version == rama::http::Version::HTTP_2 { ApplicationProtocol::HTTP_2 } else { ApplicationProtocol::HTTP_11 };
+    let tls = TlsClientConfig::new().with_alpn([alpn].into_iter().collect()).try_with_extra_server_trust_anchors([h.proxy_ca.clone().into()]).unwrap();
+    let client = rama::http::client::EasyHttpWebClient::connector_builder(h._scope.clone_weak())
+        .with_default_tcp_connector()
+        .with_default_dns_connector()
+        .with_default_proxy_support::<Body>()
+        .with_tls_support_using_rustls_and_default_http_version(tls, rama::http::Version::HTTP_11)
+        .with_default_http_connector::<Body>()
+        .without_connection_pool()
+        .build_client();
+    let mut req = Request::builder().method(method).uri(format!("https://localhost:{}{path}", h.upstream_port)).version(version);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let req = req.body(Body::from(body.to_string())).unwrap();
+    req.extensions().insert(ProxyRoute::Proxy(format!("http://{}", h.proxy).parse().unwrap()));
+    let resp = client.serve(req).await.unwrap();
+    assert_eq!(resp.version(), version, "the app really spoke it");
+    let (parts, body) = resp.into_parts();
+    (parts.status.as_u16(), parts.headers, String::from_utf8_lossy(&body.collect().await.unwrap().to_bytes()).into_owned())
+}
+
+const BOTH: [rama::http::Version; 2] = [rama::http::Version::HTTP_11, rama::http::Version::HTTP_2];
+
+/// A harness whose session was created with `allow_writes`, and a rule armed after it that sends `/v2/**` to `to`.
+async fn arm_to(h: &Harness, to: &str, more: serde_json::Value) {
+    let mut forward = serde_json::json!({"to": to});
+    forward.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    let _ = h.control.call("DELETE", "/v1/sessions/default/rules/dev", None).await.unwrap();
+    h.control.ok("POST", "/v1/sessions/default/rules", Some(&serde_json::json!({"id": "dev", "match": {"path": "/v2/**"}, "forward": forward}).to_string())).await.unwrap();
+}
+
+fn allowing(entries: &str) -> String {
+    format!("{TARGET}allow_writes: [{entries}]\n")
+}
+
+async fn newest(h: &Harness) -> serde_json::Value {
+    h.control.ok("GET", "/v1/sessions/default/flows?limit=1", None).await.unwrap()["flows"][0].clone()
+}
+
+#[tokio::test]
+async fn a_rule_sends_a_request_to_another_server_as_it_was() {
+    // [52] Path and query as sent, the new server's own Host, and the app sees only the answer.
+    let h = harness(TARGET, false).await;
+    let dev = other(&h, "127.0.0.1:0", false).await;
+    arm_to(&h, &format!("http://localhost:{}", dev.port), serde_json::json!({})).await;
+    for version in BOTH {
+        let (status, _, body) = app(&h, version, "GET", "/v2/bills?page=2&q=a%2Fb", &[("accept", "text/x")], "").await;
+        assert_eq!((status, body.as_str()), (200, r#"{"from":"other"}"#));
+        assert_eq!(dev.log().pop().unwrap(), format!("GET /v2/bills?page=2&q=a%2Fb HTTP/1.1 host=localhost:{} accept=text/x body=", dev.port), "{version:?}");
+    }
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0, "the real one saw nothing");
+    assert!(https(&h, &h.proxy_ca, &get("/v1/other")).await.unwrap().contains("/v1/other"));
+    assert_eq!((h.upstream_hits.load(Ordering::SeqCst), dev.log().len()), (1, 2), "what the rule doesn't match still goes to the real one");
+}
+
+#[tokio::test]
+async fn the_other_server_is_reached_by_loopback_v6_too() {
+    // [52] Private and loopback addresses are the user's to name; the tunnel guard doesn't apply.
+    let h = harness(TARGET, false).await;
+    let dev = other(&h, "[::1]:0", false).await;
+    arm_to(&h, &format!("http://[::1]:{}", dev.port), serde_json::json!({})).await;
+    assert!(https(&h, &h.proxy_ca, &get("/v2/bills")).await.unwrap().contains("other"));
+    assert!(dev.log()[0].contains(&format!("host=[::1]:{}", dev.port)), "{:?}", dev.log());
+}
+
+#[tokio::test]
+async fn a_write_reaches_the_other_server_only_when_an_entry_names_it() {
+    // [53] [54] The real host allows every write here, by name or not, and the rule is armed later. Both servers log.
+    let named = "{ host: 127.0.0.1, method: POST, path: '/v2/**' }";
+    for (entries, allowed) in [
+        ("{ host: localhost, method: POST, path: '/**' }", false),
+        ("{ method: POST, path: '/**' }", false),
+        ("{ host: 127.0.0.1, method: PUT, path: /v2/orders }, { host: localhost, method: POST, path: '/**' }", false),
+        (named, true),
+    ] {
+        let h = harness(&allowing(entries), false).await;
+        let dev = other(&h, "127.0.0.1:0", false).await;
+        arm_to(&h, &format!("http://127.0.0.1:{}", dev.port), serde_json::json!({})).await;
+        // A later rule and the plain default would both send it to the real one.
+        h.control.ok("POST", "/v1/sessions/default/rules?position=last", Some(r#"{"id":"next","match":{},"pass":true}"#)).await.unwrap();
+        for version in BOTH {
+            let (status, _, body) = app(&h, version, "POST", "/v2/orders", &[], "{\"n\":1}").await;
+            let row = newest(&h).await;
+            if allowed {
+                assert_eq!(status, 200, "{entries} {version:?}: {body}");
+                assert!(dev.log().pop().unwrap().starts_with("POST /v2/orders HTTP/1.1 host=127.0.0.1:") && dev.log().pop().unwrap().ends_with("body={\"n\":1}"));
+                assert_eq!(row["outcome"], "rerouted");
+            } else {
+                assert_eq!(status, 403, "{entries} {version:?}: {body}");
+                assert!(body.contains("rule dev") && body.contains("host: 127.0.0.1"), "says what is missing: {body}");
+                assert!(dev.log().is_empty(), "{entries}: {:?}", dev.log());
+                assert_eq!((&row["outcome"], &row["rule"], row.get("to")), (&"blocked".into(), &"dev".into(), None));
+            }
+            assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0, "{entries} {version:?}: never the real one instead");
+        }
+        // A path can't climb out of the entry, and a Host header can't stand in for one.
+        let (path, host) = if allowed { ("/v2/../admin", "localhost") } else { ("/v2/orders", "127.0.0.1") };
+        let before = dev.log().len();
+        let resp = https(&h, &h.proxy_ca, &format!("POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 403"), "{path} {host}: {resp}");
+        assert_eq!((dev.log().len(), h.upstream_hits.load(Ordering::SeqCst)), (before, 0));
+    }
+}
+
+#[tokio::test]
+async fn a_write_held_back_for_the_other_server_is_dropped_when_its_session_ends() {
+    // [53]
+    let h = harness(TARGET, false).await;
+    let dev = other(&h, "127.0.0.1:0", false).await;
+    let doc = format!("{}rules:\n  - match: {{}}\n    forward: {{ to: 'http://localhost:{}', delay_ms: 400 }}\n", allowing("{ host: localhost, method: POST, path: /v2/orders }"), dev.port);
+    let made = h.control.ok("POST", "/v1/sessions", Some(&serde_json::json!({"name": "lane", "client": {"port": 0}, "document": doc}).to_string())).await.unwrap();
+    let port = SocketAddr::from(([127, 0, 0, 1], made["port"].as_u64().unwrap() as u16));
+    let post = "POST /v2/orders HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let (resp, ()) = tokio::join!(https_via(&h, port, &h.proxy_ca, post), async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        h.control.ok("DELETE", "/v1/sessions/lane", None).await.unwrap();
+    });
+    assert!(resp.unwrap().starts_with("HTTP/1.1 403"));
+    assert!(dev.log().is_empty());
+}
+
+const LOGIN: [(&str, &str); 4] = [("authorization", "Bearer canary"), ("cookie", "sid=canary"), ("x-api-key", "canary"), ("accept", "text/x")];
+
+#[tokio::test]
+async fn credentials_go_to_this_machine_and_no_further() {
+    // [55] A name that is not loopback, reached through an upstream proxy that takes every name to our server.
+    let h = harness(TARGET, false).await;
+    let dev = other(&h, "127.0.0.1:0", false).await;
+    arm_to(&h, &format!("http://localhost:{}", dev.port), serde_json::json!({})).await;
+    for version in BOTH {
+        app(&h, version, "GET", "/v2/bills", &LOGIN, "").await;
+        assert!(dev.log().pop().unwrap().contains("authorization=Bearer canary cookie=sid=canary x-api-key=canary accept=text/x"), "{version:?}: {:?}", dev.log());
+    }
+    // An HTTP/2 app may split its cookies; the server gets the one HTTP/1.1 header it expects.
+    app(&h, rama::http::Version::HTTP_2, "GET", "/v2/bills", &[("cookie", "a=1"), ("cookie", "b=2")], "").await;
+    assert!(dev.log().pop().unwrap().contains(" cookie=a=1; b=2 "), "{:?}", dev.log());
+    let far = other(&h, "127.0.0.1:0", true).await;
+    let (up, dialled) = name_proxy(far.port).await;
+    let h = harness_via(TARGET, false, Some(up.to_string())).await;
+    arm_to(&h, "https://staging.example.test", serde_json::json!({})).await;
+    for version in BOTH {
+        assert_eq!(app(&h, version, "GET", "/v2/bills", &LOGIN, "").await.0, 200);
+        let line = far.log().pop().unwrap();
+        assert!(line.contains("host=staging.example.test accept=text/x") && !line.contains("canary"), "{version:?}: {line}");
+    }
+    // [56] It goes through the upstream proxy like everything else, by its own name, in TLS too.
+    assert_eq!(dialled.lock().unwrap().as_slice(), ["CONNECT staging.example.test:443 HTTP/1.1"; 2]);
+    assert_eq!(far.log()[0], "TLS name staging.example.test");
+    // Plain http and this machine's own name as well: never past the upstream proxy.
+    arm_to(&h, &format!("http://localhost:{}", dev.port), serde_json::json!({})).await;
+    let before = dev.log().len();
+    assert_eq!(app(&h, rama::http::Version::HTTP_11, "GET", "/v2/bills", &[], "").await.0, 502);
+    assert!(dialled.lock().unwrap().last().unwrap().contains(&format!("localhost:{}", dev.port)), "{dialled:?}");
+    assert_eq!(dev.log().len(), before);
+}
+
+/// An upstream proxy that takes every CONNECT to `port` on this machine.
+async fn name_proxy(port: u16) -> (SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = log.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(sock.read_u8().await.unwrap());
+            }
+            let line = String::from_utf8_lossy(&head).lines().next().unwrap_or_default().to_string();
+            seen.lock().unwrap().push(line.clone());
+            if !line.starts_with("CONNECT") {
+                continue; // plain http is sent to the proxy itself: logged, and the connection dropped
+            }
+            let mut up = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
+            tokio::spawn(async move { tokio::io::copy_bidirectional(&mut sock, &mut up).await });
+        }
+    });
+    (addr, log)
+}
+
+#[tokio::test]
+async fn the_other_servers_certificate_is_checked() {
+    // [56] Its own CA is unknown: nothing is sent, and there is no way round it.
+    let h = harness_full(TARGET, false, None, Verify::Roots).await;
+    let dev = other(&h, "127.0.0.1:0", true).await;
+    arm_to(&h, &format!("https://localhost:{}", dev.port), serde_json::json!({})).await;
+    assert!(https(&h, &h.proxy_ca, &get("/v2/bills")).await.unwrap().starts_with("HTTP/1.1 502"));
+    assert_eq!(dev.log(), ["TLS name localhost"], "the handshake, and no request");
+}
+
+#[tokio::test]
+async fn a_redirect_to_the_other_server_names_the_real_one_and_others_stay() {
+    // [57]
+    let h = harness(TARGET, false).await;
+    let real = format!("https://localhost:{}", h.upstream_port);
+    for tls in [false, true] {
+        let dev = other(&h, "127.0.0.1:0", tls).await;
+        let _ = h.control.call("DELETE", "/v1/sessions/default/rules/r", None).await.unwrap();
+        let rule = serde_json::json!({"id": "r", "match": {}, "forward": {"to": format!("{}://localhost:{}", if tls { "https" } else { "http" }, dev.port)}});
+        h.control.ok("POST", "/v1/sessions/default/rules", Some(&rule.to_string())).await.unwrap();
+        for (path, location) in [
+            ("/back", format!("{real}/home?a=b#c")),
+            ("/back-short", format!("{real}/home")),
+            ("/back-bare", real.clone()),
+            ("/away", "https://login.example.com/a?b=c".into()),
+            ("/port", format!("{}://localhost:1/home", if tls { "https" } else { "http" })),
+            ("/scheme", format!("{}://localhost:{}/home", if tls { "http" } else { "https" }, dev.port)),
+            ("/relative", "/home".into()),
+        ] {
+            let (status, headers, _) = app(&h, rama::http::Version::HTTP_11, "GET", path, &[], "").await;
+            assert_eq!((status, headers["location"].to_str().unwrap()), (302, location.as_str()), "{path}");
+            assert_eq!(headers["set-cookie"], "sid=dev", "passed on");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_other_server_being_down_is_an_error_and_never_the_real_one() {
+    // [58] A read, and a write the real host would accept.
+    let h = harness(&allowing("{ method: POST, path: '/**' }, { host: localhost, method: POST, path: '/**' }"), false).await;
+    let gone = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    let to = format!("http://localhost:{gone}");
+    arm_to(&h, &to, serde_json::json!({})).await;
+    for version in BOTH {
+        for method in ["GET", "POST"] {
+            assert_eq!(app(&h, version, method, "/v2/orders", &[], "").await.0, 502);
+            let row = newest(&h).await;
+            assert_eq!((&row["outcome"], &row["to"], &row["status"]), (&"upstream-error".into(), &to.clone().into(), &502.into()));
+        }
+    }
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn requests_to_the_other_server_use_a_connection_each() {
+    // [59]
+    let h = harness(TARGET, false).await;
+    let dev = other(&h, "127.0.0.1:0", false).await;
+    arm_to(&h, &format!("http://localhost:{}", dev.port), serde_json::json!({})).await;
+    for _ in 0..3 {
+        https(&h, &h.proxy_ca, &get("/v2/bills")).await.unwrap();
+    }
+    assert_eq!(dev.connections.load(Ordering::SeqCst), 3);
+    // Plain http through an upstream proxy too, writes included: one it has closed must not fail an allowed write.
+    let proxy = other(&h, "127.0.0.1:0", false).await;
+    let h = harness_via(&allowing("{ host: localhost, method: POST, path: '/v2/**' }"), false, Some(format!("127.0.0.1:{}", proxy.port))).await;
+    arm_to(&h, "http://localhost:3000", serde_json::json!({})).await;
+    for method in ["GET", "POST", "GET", "POST"] {
+        assert_eq!(app(&h, rama::http::Version::HTTP_11, method, "/v2/bills", &[], "").await.0, 200);
+    }
+    assert_eq!((proxy.log().len(), proxy.connections.load(Ordering::SeqCst)), (4, 4), "{:?}", proxy.log());
+}
+
+#[tokio::test]
+async fn an_upstream_proxy_elsewhere_makes_localhost_another_machine() {
+    // [55] `::ffff:127.0.0.1` reaches this machine, but is not a loopback address: it plays the proxy elsewhere.
+    let scope = harness(TARGET, false).await;
+    for (proxy_host, kept) in [("127.0.0.1", true), ("[::ffff:127.0.0.1]", false)] {
+        let proxy = other(&scope, "127.0.0.1:0", false).await;
+        let h = harness_via(TARGET, false, Some(format!("{proxy_host}:{}", proxy.port))).await;
+        arm_to(&h, "http://localhost:3000", serde_json::json!({})).await;
+        assert_eq!(app(&h, rama::http::Version::HTTP_11, "GET", "/v2/bills", &LOGIN, "").await.0, 200, "{proxy_host}");
+        assert_eq!(proxy.log()[0].contains("canary"), kept, "{proxy_host}: {:?}", proxy.log());
+    }
+}
+
+#[tokio::test]
+async fn the_evidence_says_which_server_answered() {
+    // [60] A rerouted request must never pass for one that reached the real host (`outcome: forwarded`).
+    let h = harness("version: 1\n", false).await;
+    let dev = other(&h, "127.0.0.1:0", false).await;
+    let to = format!("http://localhost:{}", dev.port);
+    let doc = format!("{TARGET}rules:\n  - {{ id: plain, match: {{ path: /plain }}, forward: {{ to: '{to}' }} }}\n  - {{ id: changed, match: {{ path: /changed }}, forward: {{ to: '{to}', rewrite: {{ merge: {{ x: 1 }} }} }} }}\n  - {{ id: failed, match: {{ path: /failed }}, forward: {{ to: '{to}', on_error: fail, rewrite: {{ set: [{{ pointer: /no/such, value: 1 }}] }} }} }}\n  - {{ id: real, match: {{ path: /real }}, forward: {{}} }}\n");
+    let made = h.control.ok("POST", "/v1/sessions", Some(&serde_json::json!({"name": "lane", "client": {"port": 0}, "document": doc, "save_run": true}).to_string())).await.unwrap();
+    let port = SocketAddr::from(([127, 0, 0, 1], made["port"].as_u64().unwrap() as u16));
+    let mut answers = Vec::new();
+    for path in ["/plain", "/changed", "/failed", "/real"] {
+        answers.push(https_via(&h, port, &h.proxy_ca, &get(path)).await.unwrap());
+    }
+    assert!(answers[1].contains(r#""x":1"#) && answers[1].contains("other"), "a rewrite works on its answer too: {}", answers[1]);
+    let flows = h.control.ok("GET", "/v1/sessions/lane/flows", None).await.unwrap();
+    let rows: Vec<_> = flows["flows"].as_array().unwrap().iter().rev().map(|f| (f["host"].as_str().unwrap(), f["outcome"].as_str().unwrap(), f.get("to").and_then(|t| t.as_str()))).collect();
+    assert_eq!(rows, [("localhost", "rerouted", Some(to.as_str())), ("localhost", "rewritten", Some(&to)), ("localhost", "rewrite-failed", Some(&to)), ("localhost", "forwarded", None)]);
+    let har = async |share: &str| h.control.ok("GET", &format!("/v1/sessions/lane/har{share}"), None).await.unwrap()["log"]["entries"][0].clone();
+    let full = har("").await;
+    assert_eq!((&full["_to"], &full["_outcome"], full["request"]["url"].as_str().unwrap()), (&to.clone().into(), &"rerouted".into(), format!("https://localhost:{}/plain", h.upstream_port).as_str()));
+    let shared = har("?share=1").await;
+    assert!(shared.get("_to").is_none() && shared["_outcome"] == "rerouted", "{shared}");
+
+    let id = made["run_id"].as_str().unwrap();
+    let ended = h.control.ok("DELETE", &format!("/v1/sessions/lane?run_id={id}"), None).await.unwrap();
+    assert_eq!(ended["flows"]["by_outcome"], serde_json::json!({"rerouted": 1, "rewritten": 1, "rewrite-failed": 1, "forwarded": 1}));
+    let text = std::fs::read_to_string(runs_dir(&h).join(format!("{id}.json"))).unwrap();
+    assert!(!text.contains(&dev.port.to_string()), "no address: {text}");
+    let run: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let actions: Vec<_> = run["rules"].as_array().unwrap().iter().map(|r| r["action"].as_str().unwrap()).collect();
+    assert_eq!((actions, run["flows"][0]["outcome"].as_str()), (vec!["reroute", "reroute", "reroute", "forward"], Some("rerouted")));
+}

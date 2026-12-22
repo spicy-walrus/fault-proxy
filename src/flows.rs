@@ -24,11 +24,14 @@ pub struct Flow {
     pub method: Option<String>,
     pub path: Option<String>,
     pub status: Option<u16>,
-    /// `served`, `forwarded`, `rewritten`, `rewrite-skipped`, `failed:<kind>`, `blocked`, `tunnelled`, `refused`,
-    /// `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.
+    /// `served`, `forwarded` (to the real host), `rerouted` (to `to`), `rewritten`, `rewrite-skipped`, `failed:<kind>`,
+    /// `blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.
     /// A tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.
     pub outcome: String,
     pub rule: Option<String>,
+    /// The server a rule sent this to instead of `host` (`forward.to`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
     pub duration_ms: u64,
     /// When the request started, exactly (not shown): which run a flow belongs to is decided on this, never on
     /// the rounded `at_ms`.
@@ -144,6 +147,7 @@ pub struct NewFlow {
     pub status: Option<u16>,
     pub outcome: String,
     pub rule: Option<String>,
+    pub to: Option<String>,
 }
 
 /// The daemon's time origin for marks: set when the first flow log is made (before any flow can be recorded), so
@@ -174,6 +178,7 @@ impl FlowLog {
             status: f.status,
             outcome: f.outcome,
             rule: f.rule,
+            to: f.to,
             duration_ms: started.elapsed().as_millis() as u64,
             started: Some(started),
             receive_ms: None,
@@ -596,6 +601,7 @@ mod tests {
             status: Some(503),
             outcome: "served".into(),
             rule: Some("bills-down".into()),
+            to: None,
             duration_ms: 1,
             arm: None,
             started: None,

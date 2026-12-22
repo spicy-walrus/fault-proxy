@@ -35,36 +35,36 @@ pub enum What {
     EmptyList,
 }
 
-#[derive(schemars::JsonSchema, Debug, Clone, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "FailRequest")]
 pub struct Ask {
     pub what: What,
     /// Absent: every method (`payment`: POST, `empty-list`: GET).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
     /// As in a rule. Absent: the whole host, for `slow`, `no-connection` and `login`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     /// Needed when the session has more than one target.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seconds: Option<f64>,
     /// Its name, or a JSON pointer (`""` when the answer itself is the list).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list: Option<String>,
     /// How often. Absent: once for a read that `path` names, else until undone.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub times: Option<u64>,
     #[serde(default)]
     pub until_undone: bool,
     /// With `times`, for a write the session lets through: yes, the one after that may be real.
     #[serde(default)]
     pub then_real: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     /// Fill in what is missing from the newest requests. Only to look at (`arm: false`).
     #[serde(default)]

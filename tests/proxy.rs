@@ -1031,9 +1031,9 @@ async fn mcp_lists_annotated_tools_and_a_shortcut_arms_exactly_what_it_returns()
     assert!(tools.len() >= 20, "{} tools", tools.len());
     assert_eq!(tool("flows_list")["annotations"]["readOnlyHint"], true);
     assert_eq!(tool("rule_disarm_all")["annotations"]["destructiveHint"], true);
-    assert!(tool("fault_status")["inputSchema"]["properties"]["status"].is_object());
+    assert!(tool("mock_response")["inputSchema"]["properties"]["status"].is_object());
 
-    send(serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fault_status","arguments":{"path":"/v1/bills","status":503,"times":1}}})).await;
+    send(serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mock_response","arguments":{"path":"/v1/bills","status":503,"times":1}}})).await;
     let armed = reply(&mut lines, 3).await["result"]["structuredContent"].clone();
     assert_eq!(armed["armed"], serde_json::json!({"match": {"path": "/v1/bills"}, "action": "respond", "status": 503, "limits": {"times": 1}}), "what was armed, as a summary: {armed}");
     let id = armed["id"].as_str().unwrap().to_string();
@@ -1052,7 +1052,7 @@ async fn mcp_lists_annotated_tools_and_a_shortcut_arms_exactly_what_it_returns()
     // session_create switches this connection: the next shortcut arms in the new session, not `default`.
     send(serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"session_create","arguments":{"name":"agent-1"}}})).await;
     assert_ne!(reply(&mut lines, 6).await["result"]["isError"], true);
-    send(serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"fault_status","arguments":{"path":"/only-here","status":500}}})).await;
+    send(serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"mock_response","arguments":{"path":"/only-here","status":500}}})).await;
     reply(&mut lines, 7).await;
     let rules_in = |s: &'static str| {
         let c = h.control.clone();
@@ -1238,14 +1238,14 @@ async fn an_agent_is_told_when_a_fault_can_never_fire_and_when_an_argument_means
     let mut agent = Agent::new(&h).await;
     assert_eq!(agent.info["serverInfo"]["name"], "fault-proxy");
     agent.call("session_create", json!({"name": "a"})).await.unwrap();
-    let lost = agent.call("fault_status", json!({"path": "/x", "status": 503})).await.unwrap();
+    let lost = agent.call("mock_response", json!({"path": "/x", "status": 503})).await.unwrap();
     assert!(lost["warnings"][0].as_str().unwrap().contains("never see a request") && lost["session"] == "a", "{lost}");
-    let raw = agent.ask("tools/call", json!({"name": "fault_status", "arguments": {"path": "/x", "status": 503}})).await;
+    let raw = agent.ask("tools/call", json!({"name": "mock_response", "arguments": {"path": "/x", "status": 503}})).await;
     assert!(raw["result"]["content"][0]["text"].as_str().unwrap().contains("never see a request"), "in the text as well: {raw}");
-    let named = agent.call("fault_status", json!({"path": "/x", "status": 503, "host": "localhost"})).await.unwrap();
+    let named = agent.call("mock_response", json!({"path": "/x", "status": 503, "host": "localhost"})).await.unwrap();
     assert!(named.get("warnings").is_none(), "nothing to say: {named}");
     agent.call("session_create", json!({"name": "b", "document": TARGET})).await.unwrap();
-    let elsewhere = agent.call("fault_status", json!({"path": "/x", "status": 503, "host": "other.example"})).await.unwrap();
+    let elsewhere = agent.call("mock_response", json!({"path": "/x", "status": 503, "host": "other.example"})).await.unwrap();
     assert!(elsewhere["warnings"][0].as_str().unwrap().contains("never applies") && elsewhere["session"] == "b", "{elsewhere}");
     assert_eq!(agent.call("scenario_arm", json!({"document": TARGET})).await.unwrap()["session"], "b");
 
@@ -1256,15 +1256,15 @@ async fn an_agent_is_told_when_a_fault_can_never_fire_and_when_an_argument_means
     assert!(agent.call("session_create", json!({"name": "d", "use": false, "document": TARGET})).await.unwrap().get("warnings").is_none());
     let unnamed = agent.call("session_create", json!({"name": "e", "use": false, "document": "version: 1\ntargets: [localhost]\nrules:\n  - { match: { path: /x }, respond: { status: 503 } }\n  - { match: { host: other.example, path: /x }, respond: { status: 503 } }\n"})).await.unwrap();
     assert!(unnamed["warnings"][0].as_str().unwrap().starts_with("r2: "), "by the id it got: {unnamed}");
-    let late = agent.call("fault_delay", json!({"path": "/pay", "method": "POST", "ms": 10})).await.unwrap();
+    let late = agent.call("rule_arm", json!({"rule": {"match": {"path": "/pay", "method": "POST"}, "forward": {"delay_ms": 10}}})).await.unwrap();
     assert!(late["warnings"][0].as_str().unwrap().starts_with(&format!("{}: ", late["id"].as_str().unwrap())), "by the id it got: {late}");
 
     // Meant for another session, or a fault that would never stop: nothing is armed.
     let armed = async |s: &str| h.control.ok("GET", &format!("/v1/sessions/{s}/rules"), None).await.unwrap()["rules"].as_array().unwrap().len();
     let before = (armed("a").await, armed("b").await);
-    let no = agent.call("fault_status", json!({"path": "/x", "status": 503, "session": "a"})).await.unwrap_err();
+    let no = agent.call("mock_response", json!({"path": "/x", "status": 503, "session": "a"})).await.unwrap_err();
     assert!(no.contains("session_use"), "{no}");
-    let no = agent.call("fault_status", json!({"path": "/x", "status": 503, "time": 1})).await.unwrap_err();
+    let no = agent.call("mock_response", json!({"path": "/x", "status": 503, "time": 1})).await.unwrap_err();
     assert!(no.contains("`time`") && no.contains("times"), "what it does take: {no}");
     assert_eq!((armed("a").await, armed("b").await), before);
     assert!(agent.call("verify", json!({"session": "a"})).await.unwrap_err().contains("It takes: nothing."), "also a tool that takes nothing");
@@ -1274,7 +1274,6 @@ async fn an_agent_is_told_when_a_fault_can_never_fire_and_when_an_argument_means
     // Nor does a value that means nothing, or two that exclude each other.
     let before = armed("b").await;
     for (tool, args, says) in [
-        ("fault_delay", json!({"path": "/x", "ms": 1, "phase": "respnse"}), "response"),
         ("rule_arm", json!({"rule": {"match": {"path": "/x"}, "block": {}}, "position": "lats"}), "last"),
         ("mock_response", json!({"path": "/x", "status": 200, "sequence": [{"status": 500}]}), "sequence"),
         ("mock_response", json!({"path": "/x", "body": {}, "sequence": [{"status": 500}]}), "sequence"),
@@ -1286,12 +1285,6 @@ async fn an_agent_is_told_when_a_fault_can_never_fire_and_when_an_argument_means
         assert!(no.contains(says), "{tool} {args}: {no}");
     }
     assert_eq!(armed("b").await, before);
-    for (phase, key) in [("request", "delay_ms"), ("response", "response_delay_ms")] {
-        let id = agent.call("fault_delay", json!({"path": "/x", "ms": 7, "phase": phase})).await.unwrap()["id"].clone();
-        let rules = h.control.ok("GET", "/v1/sessions/b/rules", None).await.unwrap();
-        let rule = rules["rules"].as_array().unwrap().iter().find(|r| r["id"] == id).unwrap();
-        assert!(rule.to_string().contains(&format!("\"{key}\":7")), "{phase}: {rule}");
-    }
 }
 
 #[tokio::test]
@@ -1323,7 +1316,7 @@ async fn an_agent_gets_each_reply_once_and_every_error_in_one_shape() {
         ("wait_for", json!({})),
         ("session_summary", json!({})),
         ("rules_lint", json!({})),
-        ("fault_status", json!({"path": "/x", "status": 503, "time": 1})),
+        ("mock_response", json!({"path": "/x", "status": 503, "time": 1})),
         ("session_end", json!({"name": "lane", "har_share": true})),
         ("har_export", json!({"path": "/no/such/folder/x.har"})),
     ] {
@@ -1343,14 +1336,14 @@ async fn an_agent_waits_for_an_arrival_and_sees_the_counts_with_the_tools_that_a
     let tools = agent.ask("tools/list", json!({})).await["result"]["tools"].as_array().unwrap().clone();
     assert!(tools.iter().all(|t| !["wait_for", "session_summary"].contains(&t["name"].as_str().unwrap())));
 
-    for (gone, now) in [("wait_for", "wait_for_flow"), ("session_summary", "status")] {
+    for (gone, now) in [("wait_for", "wait_for_flow"), ("session_summary", "status"), ("fault_status", "fail"), ("fault_delay", "fail"), ("fault_connection", "fail")] {
         let no = agent.call(gone, json!({"match": {"path": "/x"}})).await.unwrap_err();
         assert!(no.contains(&format!("{gone} is gone")) && no.contains(&format!("use {now}")) && no.contains("structuredContent"), "{no}");
     }
     assert!(agent.call("no_such", json!({})).await.unwrap_err().contains("no tool no_such"));
 
     // A request that is still held has arrived, told from others by its header, and has no outcome yet.
-    let held = agent.call("fault_delay", json!({"path": "/v1/json", "ms": 3000})).await.unwrap()["id"].clone();
+    let held = agent.call("rule_arm", json!({"rule": {"match": {"path": "/v1/json"}, "forward": {"delay_ms": 3000}}})).await.unwrap()["id"].clone();
     let request = get("/v1/json").replace("Connection:", "X-Try: 2\r\nConnection:");
     let (here, _) = tokio::join!(
         async {
@@ -1400,6 +1393,36 @@ async fn an_agents_fixture_can_be_armed_whatever_the_path_holds_and_answers_that
         assert!(!https(&h, &h.proxy_ca, &get(other)).await.unwrap().contains("FIXTURE"), "{other} is another");
         agent.call("rule_disarm", json!({"id": id})).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn an_agent_makes_a_payment_fail_and_says_so_in_the_daemons_words() {
+    use serde_json::json;
+    let h = harness(&format!("{TARGET}allow_writes: [{{ method: POST, path: \"/**\" }}]\n"), false).await;
+    let mut agent = Agent::new(&h).await;
+    let pay = "POST /v1/pay HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+    https(&h, &h.proxy_ca, pay).await.unwrap();
+    let hits = h.upstream_hits.load(Ordering::SeqCst);
+
+    let why = agent.call("fail", json!({"what": "payment"})).await.unwrap_err();
+    assert!(why.contains("POST /v1/pay"), "names what it could be: {why}");
+    let seen = agent.call("fail", json!({"what": "payment", "guess": true, "arm": false})).await.unwrap();
+    assert!(seen["guessed"]["path"] == "/v1/pay" && seen["rule"]["respond"]["status"] == 402 && seen.get("id").is_none(), "{seen}");
+    assert!(agent.call("rule_list", json!({})).await.unwrap()["rules"].as_array().unwrap().is_empty(), "only looked at");
+
+    let raw = agent.ask("tools/call", json!({"name": "fail", "arguments": {"what": "payment", "path": "/v1/pay"}})).await["result"].take();
+    let made = &raw["structuredContent"];
+    assert!(raw["content"][0]["text"].as_str().unwrap().contains(made["note"].as_str().unwrap()), "the sentence whole, in the text as well: {raw}");
+    assert!(made.get("rule").is_none() && made["armed"]["status"] == 402 && made["session"] == "default" && made["until_undone"] == true, "{made}");
+    for _ in 0..2 {
+        assert!(https(&h, &h.proxy_ca, pay).await.unwrap().starts_with("HTTP/1.1 402"));
+    }
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), hits, "none was real");
+    let served = agent.call("wait_for_flow", json!({"rule": made["id"], "outcome": made["outcome"], "count": 2, "timeout_ms": 2000})).await.unwrap();
+    assert_eq!(served["matched"], 2);
+    let no = agent.call("fail", json!({"what": "payment", "path": "/v1/pay", "times": 1})).await.unwrap_err();
+    assert!(no.contains("would be real"), "{no}");
+    assert!(agent.call("fail", json!({"what": "login", "time": 1})).await.unwrap_err().contains("no argument `time`"));
 }
 
 #[tokio::test]

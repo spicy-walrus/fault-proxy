@@ -18,10 +18,11 @@ The MCP tool first, then the command. Commands act on `--session S`, MCP tools o
 |---|---|---|
 | Is everything ready? | `doctor` | `fault-proxy doctor` |
 | Start a session, **with its targets** | `session_create` with `port: 0` and a `document` | `fault-proxy session new S --port 0 --rules app.yaml` |
-| An error, once | `fault_status` with `times: 1` | `fault-proxy arm FILE` |
-| Slow | `fault_delay` | the same, with `throttle` or `delay_ms` |
-| No connection | `fault_connection`, kind `reset` | the same, with `fail` |
-| A made-up answer | `mock_response` | the same, with `respond` |
+| An error | `fail` with `what: error` | `fault-proxy fail GET /v1/bills 503` |
+| Slow | `fail` with `what: slow` | `fault-proxy fail GET /v1/bills slow 3` |
+| No connection | `fail` with `what: no-connection` | `fault-proxy fail no-connection` |
+| A failed payment, an ended login, an empty list | `fail` with `what: payment`, `login` or `empty-list` | `fault-proxy fail payment /v1/payments`, `fault-proxy fail login`, `fault-proxy fail empty-list /v1/bills bills` |
+| A made-up answer | `mock_response` | `fault-proxy arm FILE`, with `respond` |
 | Empty a list, or change a value, in the real answer. Wait for `outcome: rewritten`; no copy of the changed answer is kept: the screen and that flow are the proof | `rewrite_response` with `set` | the same: `forward: { rewrite: { set: [{ pointer: /bills, value: [] }] } }` |
 | Edit one real answer you have seen | `flow_get` with `include_body`, edit it, `change_answer` | `fault-proxy fixture from-flow ID --out f.json`, edit it, `fault-proxy change ID --body f.json`. Others in the session? Give it an `id` (`--id NAME`), and nobody's change replaces yours |
 | Keep answers for that, before the app asks | `capture_set` | `fault-proxy capture on` |

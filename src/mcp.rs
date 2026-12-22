@@ -266,44 +266,6 @@ pub struct Target {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct FaultStatus {
-    #[serde(flatten)]
-    pub target: Target,
-    /// HTTP status to answer with, e.g. 500, 503, 429.
-    pub status: u16,
-    /// Optional JSON body.
-    pub body: Option<Value>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct FaultDelay {
-    #[serde(flatten)]
-    pub target: Target,
-    pub ms: u64,
-    /// `request` (before forwarding, default) or `response` (after the upstream answers).
-    pub phase: Option<Phase>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-#[schemars(inline)]
-pub enum Phase {
-    Request,
-    Response,
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct FaultConnection {
-    #[serde(flatten)]
-    pub target: Target,
-    /// reset | close | hang | truncate | slow_body | malformed
-    pub kind: String,
-    pub after_bytes: Option<u64>,
-    pub bytes_per_sec: Option<u64>,
-    pub for_ms: Option<u64>,
-}
-
-#[derive(Deserialize, JsonSchema)]
 pub struct FaultFlaky {
     #[serde(flatten)]
     pub target: Target,
@@ -762,36 +724,19 @@ impl FaultProxyMcp {
         Ok(result)
     }
 
-    #[tool(description = "Shortcut: answer matching requests with an HTTP status (and optional JSON body) without contacting the backend.", annotations(open_world_hint = false))]
-    async fn fault_status(&self, Parameters(p): Parameters<FaultStatus>) -> Result<CallToolResult, McpError> {
-        let mut rule = base_rule(&p.target);
-        let mut respond = json!({"status": p.status});
-        if let Some(b) = p.body {
-            respond["body"] = b;
-        }
-        rule.insert("respond".into(), respond);
-        self.arm(rule, None).await
-    }
-
-    #[tool(description = "Shortcut: forward matching requests, but hold them for `ms` before sending (`phase: request`) or before returning the response (`phase: response`).", annotations(open_world_hint = false))]
-    async fn fault_delay(&self, Parameters(p): Parameters<FaultDelay>) -> Result<CallToolResult, McpError> {
-        let mut rule = base_rule(&p.target);
-        let key = if matches!(p.phase, Some(Phase::Response)) { "response_delay_ms" } else { "delay_ms" };
-        rule.insert("forward".into(), json!({key: p.ms}));
-        self.arm(rule, None).await
-    }
-
-    #[tool(description = "Shortcut: a connection-level fault: reset, close, hang (for_ms), truncate (after_bytes), slow_body (bytes_per_sec), malformed.", annotations(open_world_hint = false))]
-    async fn fault_connection(&self, Parameters(p): Parameters<FaultConnection>) -> Result<CallToolResult, McpError> {
-        let mut rule = base_rule(&p.target);
-        let mut fail = json!({"kind": p.kind});
-        for (k, v) in [("after_bytes", p.after_bytes), ("bytes_per_sec", p.bytes_per_sec), ("for_ms", p.for_ms)] {
-            if let Some(v) = v {
-                fail[k] = json!(v);
+    #[tool(description = "Make one request fail or be slow: an error, slow, no-connection, payment (402), login (401 for everything), empty-list. It arms the rule, and `note` says what will happen and how long it holds: tell the person that. A read fails once; a write, or the whole host, until rule_disarm. Then wait_for_flow with the `id` and `outcome`.", annotations(open_world_hint = false))]
+    async fn fail(&self, Parameters(ask): Parameters<crate::fail::Ask>) -> Result<CallToolResult, McpError> {
+        let mut result = self.api("POST", &format!("{}/fail", self.s()), Some(json!(ask).to_string())).await?;
+        if result.is_error != Some(true)
+            && let Some(v) = &mut result.structured_content
+        {
+            v["session"] = json!(self.current());
+            if ask.arm {
+                v["armed"] = rule_summary(&v["rule"].take());
+                v.as_object_mut().map(|o| o.remove("rule"));
             }
         }
-        rule.insert("fail".into(), fail);
-        self.arm(rule, None).await
+        Ok(result)
     }
 
     #[tool(description = "Shortcut: fail a share of matching requests at random (reproducible with the daemon's seed): a status, or a connection fault.", annotations(open_world_hint = false))]
@@ -908,10 +853,13 @@ impl ServerHandler for FaultProxyMcp {
     async fn call_tool(&self, request: CallToolRequestParams, context: rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<CallToolResponse, McpError> {
         let router = Self::tool_router();
         let Some(tool) = router.get(&request.name) else {
-            // Tools of 0.3.0, which a prompt may still name.
+            // Tools of earlier versions, which a prompt may still name.
             let now = match &*request.name {
                 "wait_for" => ": use wait_for_flow with the same `match`, `count` and `timeout_ms`",
                 "session_summary" => ": use status, its `summary`",
+                "fault_status" => ": use fail with `what: error`, `path` and `status`, or mock_response for an answer of your own",
+                "fault_delay" => ": use fail with `what: slow` and `seconds`, or rule_arm with `forward: {response_delay_ms}` for a delay after the API has answered",
+                "fault_connection" => ": use fail with `what: no-connection`, or rule_arm with `fail: {kind}` for hang, close, truncate, slow_body or malformed",
                 _ => return Err(McpError::invalid_params(format!("no tool {}", request.name), None)),
             };
             return Ok(CallToolResponse::Complete(once(CallToolResult::structured_error(json!({"detail": format!("{} is gone{now}", request.name)})))));
@@ -934,7 +882,7 @@ impl ServerHandler for FaultProxyMcp {
             "fault-proxy makes chosen HTTPS requests fail, slow down or get another answer, for testing an app's error states. \
              First `session_create` with a `document` that names the API's hosts: `{version: 1, targets: [api.example.com]}`. Without a target no \
              fault is served: read the `warnings` when you arm one. \
-             Then: arm a fault (fault_status, fault_connection, mock_response…) with `times: 1`, drive the app, \
+             Then: arm a fault (`fail`, or mock_response, rewrite_response…), drive the app, \
              `wait_for_flow` with the rule's id and status (proof it was served), check the UI, then `rule_disarm` and \
              `verify`. `flows_list` shows what happened; `rules_explain` says why a rule would or wouldn't match. \
              To change one real answer: `capture_set` on, drive the app, `flow_get` with `include_body`, `change_answer`. \

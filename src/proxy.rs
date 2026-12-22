@@ -106,11 +106,13 @@ pub struct Shared {
     pub simulator: crate::simulator::Route,
     /// What each device's traffic has shown.
     pub devices: crate::devices::Seen,
+    /// What agents show in zesty Studio.
+    pub show: crate::show::Shown,
 }
 
 impl Shared {
     pub fn new(sessions: Sessions, ca: Arc<Ca>, config: ProxyConfig, scope: WeakScope) -> Self {
-        Self { sessions: Mutex::new(sessions), ca, config, scope, open: Arc::default(), upstream: Mutex::default(), retargeted: Default::default(), simulator: Default::default(), devices: Default::default() }
+        Self { sessions: Mutex::new(sessions), ca, config, scope, open: Arc::default(), upstream: Mutex::default(), retargeted: Default::default(), simulator: Default::default(), devices: Default::default(), show: Default::default() }
     }
 
     /// Record a flow in the session instance it arrived under (None if that instance has gone).

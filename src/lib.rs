@@ -26,6 +26,7 @@ pub mod rules;
 pub mod runs;
 pub mod sessions;
 pub mod simulator;
+pub mod show;
 pub mod shown;
 pub mod sniff;
 pub mod upstream;

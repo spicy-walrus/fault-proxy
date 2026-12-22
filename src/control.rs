@@ -436,11 +436,37 @@ async fn route(req: Request, c: &Control) -> Response {
                 ca_sha256: fingerprint(shared.ca.cert_der()),
                 sessions,
                 orphaned_flows,
-                features: vec!["har_share".into(), "flow_stream".into(), "saved_runs_v1".into(), "devices".into(), "change_answer".into(), "fail".into()],
+                features: vec!["har_share".into(), "flow_stream".into(), "saved_runs_v1".into(), "devices".into(), "change_answer".into(), "fail".into(), "show".into()],
                 started_by: shared.config.started_by.clone(),
                 open_connections,
                 active_sessions,
             }))
+        }
+        (&Method::POST, ["v1", "show"]) => {
+            let show: crate::show::Show = match serde_json::from_slice(&body) {
+                Ok(s) => s,
+                Err(e) => return problem(StatusCode::BAD_REQUEST, format!("expected {{session, flow? or search?}}: {e}")),
+            };
+            if let Err(e) = show.check() {
+                return problem(StatusCode::BAD_REQUEST, e);
+            }
+            {
+                let mut g = sessions!();
+                let s = session!(g, &show.session);
+                if let Some(id) = show.flow.filter(|id| s.flows.get(*id).is_none()) {
+                    return problem(StatusCode::NOT_FOUND, format!("no flow {id} in session {} (the newest 10000 are kept)", show.session));
+                }
+            }
+            match shared.show.send(show, now) {
+                Some(sent) => reply(StatusCode::OK, json!(sent)),
+                None => problem(StatusCode::TOO_MANY_REQUESTS, "something was shown less than 3 seconds ago: a person can't follow faster. Show only what matters"),
+            }
+        }
+        (&Method::GET, ["v1", "show", "stream"]) => {
+            let mut resp = Response::new(shared.show.events());
+            resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+            resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp
         }
         (&Method::GET, ["v1", "devices"]) => match crate::devices::list(shared, c.proxy_addr, now).await {
             Ok(devices) => reply(StatusCode::OK, json!(crate::devices::DevicesReply { devices })),

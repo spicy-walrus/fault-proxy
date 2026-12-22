@@ -70,6 +70,18 @@ newest 256 ways in and forgotten when the daemon stops. With more than 256 in us
 opens a new connection. A field with nothing to show is absent. A journal or peer file that can't be
 read is a 500 with the reason, never an empty list. The list holds serials, names and addresses; flows, HAR files, saved runs and the daemon's log don't.
 
+## Showing something in zesty Studio
+
+An agent beside a person can bring a session, one request or a search up in the app's window. It can't arm, undo, close or write anything there.
+
+| Method | Path | Does |
+|---|---|---|
+| POST | `/v1/show` | `{session, flow? or search?}` → `{windows, note}`. `search` is 1 to 100 characters on one line. 404 for a session or flow that isn't there, 429 within 3 seconds of the last one that was sent |
+| GET | `/v1/show/stream` | Server-sent events, `show`, with the same `{session, flow?, search?}`, from now on. A window listens only while its person lets agents show things |
+
+`windows` is how many listened. **It never says that anybody looked:** a window in use only offers what is shown. Nothing is kept for a window that opens later. A daemon that has
+this lists `show` in `/v1/health`'s `features`.
+
 ## Sessions
 
 | Method | Path | Purpose |

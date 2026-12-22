@@ -59,18 +59,32 @@ fn watch(session: String, to: Channel<Event>, watching: tauri::State<'_, Watchin
         last.abort();
     }
     // The daemon sends a comment every 15 seconds, so 40 of silence is a lost connection.
-    *current = Some(tauri::async_runtime::spawn(async move { relay(client, &session, |e| to.send(e).is_ok(), Duration::from_secs(40), Duration::from_secs(1)).await }));
+    *current = Some(tauri::async_runtime::spawn(async move { relay(client, &format!("/v1/sessions/{session}/flows/stream"), |e| to.send(e).is_ok(), Duration::from_secs(40), Duration::from_secs(1)).await }));
     Ok(())
 }
 
-/// Pass a session's events on until it ends, the session is gone or nobody listens (`send` says no). A lost
+/// The stream of what agents show. Without it the daemon tells them that nobody is listening.
+#[derive(Default)]
+struct Agents(Mutex<Option<tauri::async_runtime::JoinHandle<()>>>);
+
+/// Let agents show things in this window, or not.
+#[tauri::command]
+fn agents(on: bool, to: Channel<Event>, agents: tauri::State<'_, Agents>) -> Result<(), String> {
+    let mut current = agents.0.lock().map_err(|e| e.to_string())?;
+    if let Some(last) = current.take() {
+        last.abort();
+    }
+    *current = on.then(|| tauri::async_runtime::spawn(async move { relay(client, "/v1/show/stream", |e| to.send(e).is_ok(), Duration::from_secs(40), Duration::from_secs(1)).await }));
+    Ok(())
+}
+
+/// Pass the events of a stream on until it ends, its session is gone or nobody listens (`send` says no). A lost
 /// connection is opened again after `retry`, from the last event received, with the secret as it is by then.
-async fn relay(client: impl Fn() -> Client, session: &str, send: impl Fn(Event) -> bool, silence: Duration, retry: Duration) {
-    let path = format!("/v1/sessions/{session}/flows/stream");
+async fn relay(client: impl Fn() -> Client, path: &str, send: impl Fn(Event) -> bool, silence: Duration, retry: Duration) {
     let own = |event: &str| send(Event { event: event.into(), data: Value::Null });
     let mut last = None;
     loop {
-        match tokio::time::timeout(silence, client().stream(&path, last)).await {
+        match tokio::time::timeout(silence, client().stream(path, last)).await {
             Ok(Ok((404, _))) => {
                 own("missing");
                 return;
@@ -521,6 +535,7 @@ fn main() {
     let zoom = Mutex::new(1.0);
     tauri::Builder::default()
         .manage(Watching::default())
+        .manage(Agents::default())
         .menu(menu)
         .on_menu_event(move |app, event| {
             let Some(window) = app.get_webview_window("main") else { return };
@@ -544,7 +559,7 @@ fn main() {
             app.manage(Faults { journal: Mutex::new(journal), ..Default::default() });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![daemon, watch, check, arm, undo, left, close, stay, editing, about, answer::answer, answer::compare, answer::keep, answer::change])
+        .invoke_handler(tauri::generate_handler![daemon, watch, agents, check, arm, undo, left, close, stay, editing, about, answer::answer, answer::compare, answer::keep, answer::change])
         .build(tauri::generate_context!())
         .expect("zesty Studio could not start")
         .run(|app, event| {
@@ -635,6 +650,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn what_agents_show_is_passed_on_and_an_older_daemon_has_no_such_stream() {
+        let run = |reply: &'static str| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let client = Client::new(listener.local_addr().unwrap(), SECRET.into());
+            let server = std::thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut request = [0; 2048];
+                let n = sock.read(&mut request).unwrap();
+                sock.write_all(reply.as_bytes()).unwrap();
+                String::from_utf8_lossy(&request[..n]).into_owned()
+            });
+            let heard = Mutex::new(Vec::new());
+            tauri::async_runtime::block_on(relay(|| client.clone(), "/v1/show/stream", |e| { heard.lock().unwrap().push(e.event.clone()); e.event != "show" }, Duration::from_secs(2), Duration::from_millis(1)));
+            (heard.into_inner().unwrap(), server.join().unwrap())
+        };
+        let (heard, request) = run("HTTP/1.0 200 OK\r\n\r\nevent: show\ndata: {\"session\":\"phone\"}\n\n");
+        assert_eq!(heard, ["open", "show"]);
+        assert!(request.starts_with("GET /v1/show/stream ") && request.contains(SECRET));
+        assert_eq!(run("HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n").0, ["missing"]);
+    }
+
+    #[test]
     fn one_that_cannot_is_old() {
         assert!(matches!(found(Some((200, health(&["har_share"])))).0, Daemon::Old { version, .. } if version == "9.9.9"));
         let mut before_features = health(&[]);
@@ -701,7 +738,7 @@ pub(crate) mod tests {
         };
         let client = Client::new(addr, SECRET.into());
         tauri::async_runtime::block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), relay(|| client.clone(), "phone", send, Duration::from_millis(300), Duration::from_millis(10))).await.expect("it stops")
+            tokio::time::timeout(Duration::from_secs(5), relay(|| client.clone(), "/v1/sessions/phone/flows/stream", send, Duration::from_millis(300), Duration::from_millis(10))).await.expect("it stops")
         });
         (told.into_inner().unwrap(), server.join().unwrap())
     }
@@ -1081,7 +1118,7 @@ pub(crate) mod tests {
         });
         let tries = std::sync::atomic::AtomicUsize::new(0);
         let client = || Client::new(addr, format!("secret-{}", tries.fetch_add(1, Ordering::Relaxed)));
-        tauri::async_runtime::block_on(relay(client, "phone", |_| true, Duration::from_secs(5), Duration::from_millis(1)));
+        tauri::async_runtime::block_on(relay(client, "/v1/sessions/phone/flows/stream", |_| true, Duration::from_secs(5), Duration::from_millis(1)));
         assert_eq!(server.join().unwrap(), ["secret-0", "secret-1"]);
     }
 

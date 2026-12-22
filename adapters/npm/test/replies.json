@@ -3867,6 +3867,55 @@
     "title": "SessionsReply",
     "type": "object"
   },
+  "Show": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "A session, and in it one request or a search. The `show` event of `/v1/show/stream` is the same.",
+    "properties": {
+      "flow": {
+        "format": "uint64",
+        "minimum": 0,
+        "type": [
+          "integer"
+        ]
+      },
+      "search": {
+        "description": "Words to find in a path, method, status or outcome.",
+        "type": [
+          "string"
+        ]
+      },
+      "session": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "session"
+    ],
+    "title": "Show",
+    "type": "object"
+  },
+  "ShowReply": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "note": {
+        "description": "What that means, in words.",
+        "type": "string"
+      },
+      "windows": {
+        "description": "The open windows it was sent to.",
+        "format": "uint",
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "windows",
+      "note"
+    ],
+    "title": "ShowReply",
+    "type": "object"
+  },
   "SimulatorDetached": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "description": "What undoing did: the service, and what a person should know (a setting left as it is, or an address that stays).",

@@ -338,6 +338,8 @@ export interface ControlReplies {
   SessionEnded?: SessionEnded;
   SessionReply?: SessionReply;
   SessionsReply?: SessionsReply;
+  Show?: Show;
+  ShowReply?: ShowReply;
   SimulatorDetached?: SimulatorDetached;
   SimulatorReply?: SimulatorReply;
   VerifyReply?: VerifyReply;
@@ -845,6 +847,27 @@ export interface SessionInfo {
    */
   started_ms: number;
   ttl_secs?: number;
+}
+/**
+ * A session, and in it one request or a search. The `show` event of `/v1/show/stream` is the same.
+ */
+export interface Show {
+  flow?: number;
+  /**
+   * Words to find in a path, method, status or outcome.
+   */
+  search?: string;
+  session: string;
+}
+export interface ShowReply {
+  /**
+   * What that means, in words.
+   */
+  note: string;
+  /**
+   * The open windows it was sent to.
+   */
+  windows: number;
 }
 /**
  * What undoing did: the service, and what a person should know (a setting left as it is, or an address that stays).

@@ -19,6 +19,11 @@
   let known = $state.raw<Extract<Daemon, { state: "connected" }>>();
   let checking = false;
 
+  // Whether agents may show things in this window. Off stays off.
+  const NO = "no-agents";
+  let agents = $state(localStorage.getItem(NO) === null);
+  $effect(() => (agents ? localStorage.removeItem(NO) : localStorage.setItem(NO, "1")));
+
   async function check() {
     if (checking) return;
     checking = true;
@@ -59,8 +64,8 @@
   {/if}
   <!-- Once there, always there: it holds the only Undo for what was armed. -->
   {#if known}
-    <Traffic sessions={known.sessions} devices={known.devices} counts={known.counts} proxy={known.proxy} refresh={check} {name} />
-    <footer>zesty {known.version} · proxy {known.proxy}</footer>
+    <Traffic sessions={known.sessions} devices={known.devices} counts={known.counts} proxy={known.proxy} refresh={check} {name} bind:agents />
+    <footer>zesty {known.version} · proxy {known.proxy} <label><input type="checkbox" bind:checked={agents} /> Agents may show things here</label></footer>
   {/if}
 </main>
 <Closing />
@@ -116,6 +121,12 @@
     border-radius: 12px;
     padding: 16px 20px;
     background: var(--panel);
+  }
+  footer label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    float: right;
   }
   footer {
     border-top: 1px solid var(--line);

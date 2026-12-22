@@ -3,7 +3,8 @@
   import { tick } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
   import type { Snippet } from "svelte";
-  import type { Flow, FlowEvent } from "../../../adapters/npm/src/contract.ts";
+  import type { Flow, FlowEvent, Show } from "../../../adapters/npm/src/contract.ts";
+  import { free, says } from "./agent.ts";
   import { newer } from "./answer.ts";
   import ChangeAnswer from "./ChangeAnswer.svelte";
   import Detail from "./Detail.svelte";
@@ -23,7 +24,7 @@
   import Standing from "./Standing.svelte";
 
   /** `sessions` as last heard; `refresh` asks again. */
-  let { sessions, devices, counts, proxy, refresh, name }: { sessions: string[]; devices: Place[]; counts: Count[]; proxy: string; refresh: () => void; name: Snippet } = $props();
+  let { sessions, devices, counts, proxy, refresh, name, agents = $bindable() }: { sessions: string[]; devices: Place[]; counts: Count[]; proxy: string; refresh: () => void; name: Snippet; agents: boolean } = $props();
 
   // `Event` in src-tauri/src/main.rs.
   type Message = FlowEvent | { event: "open" | "lost" | "missing" };
@@ -74,6 +75,43 @@
   let connecting = $state(false);
   let width = $state(innerWidth);
 
+  // What an agent showed last: on screen, or only offered.
+  let agent = $state.raw<{ show: Show; on: boolean }>();
+  // The request it is about, until its row is here.
+  let aim = $state<number>();
+  let touched = 0;
+  // On screen until the person goes somewhere else.
+  const showing = $derived(agent && (!agent.on || (agent.show.session === session && query === (agent.show.search ?? "") && (aim ?? selected?.id) === agent.show.flow)) ? agent : undefined);
+  $effect(() => {
+    const to = new Channel<{ event: string; data: Show }>();
+    to.onmessage = ({ event, data }) => {
+      if (event !== "show" || !agents) return;
+      // What an agent opened itself may give way to its next.
+      const mayMove = free(Date.now(), touched, connecting || (!showing?.on && (!!panel || !!query)) || sheet);
+      if (mayMove) bring(data);
+      else agent = { show: data, on: false };
+    };
+    void invoke("agents", { on: agents, to });
+    if (!agents) agent = undefined;
+  });
+
+  function bring(show: Show) {
+    if (show.session !== session) watch(show.session);
+    if (!sessions.includes(show.session)) refresh();
+    [query, kind, selected, panel, connecting] = [show.search ?? "", "all", undefined, "", false];
+    [agent, aim] = [{ show, on: true }, show.flow];
+    reach();
+  }
+
+  /** Open the request an agent shows, once it is here. */
+  function reach() {
+    const flow = aim === undefined ? undefined : rows[find(rows, aim)];
+    if (!flow || flow.id !== aim) return;
+    if (unread(flow)) all = true;
+    [aim, selected, panel] = [undefined, flow, "detail"];
+    void tick().then(() => list.bring(flow.id));
+  }
+
   // The clock that the story of a fault runs on.
   let now = $state(Date.now());
 
@@ -86,6 +124,7 @@
     link = "opening";
     follow = true;
     connecting = false;
+    aim = undefined;
     clear("");
     const to = (current = new Channel<Message>());
     to.onmessage = message => {
@@ -110,6 +149,7 @@
         const now = rows[find(rows, selected.id)];
         if (now?.id === selected.id) selected = now;
       }
+      reach();
     } else if (message.event === "reset") {
       // Somebody else may have done it: an edit stays, though the answer it was made from is gone.
       const editing = panel === "change" && dirty ? selected : undefined;
@@ -232,7 +272,8 @@
   watch("default");
 </script>
 
-<svelte:window bind:innerWidth={width} onkeydown={e => {
+<svelte:window bind:innerWidth={width} onpointerdown={() => (touched = Date.now())} onwheel={() => (touched = Date.now())} onkeydown={e => {
+  touched = Date.now();
   if (e.key === "Escape" && connecting && !document.querySelector("dialog[open]")) return void (connecting = false);
   if (e.key !== "Escape" || !panel || document.querySelector("dialog[open]")) return;
   e.preventDefault(); // or the same press would answer the question it opens
@@ -254,6 +295,16 @@
   <input type="search" bind:value={query} placeholder="Find a path, status or outcome" aria-label="Find a request" spellcheck="false" autocomplete="off" autocapitalize="off" />
   <button aria-pressed={!follow} onclick={() => (follow ? list.hold() : (follow = true))}><Icon name={follow ? "pause" : "play"} />{follow ? "Pause" : "Follow"}</button>
   <span class="count">{searching ? `${shown.length.toLocaleString("en")} of ` : ""}{plural(read.length, "request")}</span>
+</div>
+<div role="status">
+  {#if showing}
+    <p class="agent">
+      <span>{says(showing.show, showing.on)}</span>
+      {#if !showing.on}<button onclick={() => { const { show } = showing; leave(() => bring(show)); }}>Show me</button>{/if}
+      <button onclick={() => (agent = undefined)}>{showing.on ? "Done" : "Not now"}</button>
+      <button onclick={() => (agents = false)}>Stop agents</button>
+    </p>
+  {/if}
 </div>
 <!-- Over the whole width: they may be of another session. -->
 {#each faults as fault (fault.id)}
@@ -439,6 +490,18 @@
     margin-top: 14px;
     color: var(--muted);
   }
+  .agent {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    border-left: 3px solid #7fe3d4;
+  }
+  .agent span {
+    flex: 1 1 240px;
+    overflow-wrap: anywhere;
+  }
+  .agent,
   .notes p,
   .again,
   .strip {

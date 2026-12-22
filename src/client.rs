@@ -388,12 +388,21 @@ pub fn summary_fields(v: &Value) -> Value {
     let flows = &v["flows"];
     serde_json::json!({
         "ended": text(&v["ended"]),
+        "passed": v["passed"].as_bool(),
+        "requests": number(&v["requests"]),
         "flows": {"total": number(&flows["total"]), "by_outcome": counts(&flows["by_outcome"]), "by_rule": counts(&flows["by_rule"])},
         "rules": items(v.get("rules"), &|r| Some(serde_json::json!({"id": text(&r["id"])?, "matches": number(&r["matches"]), "hits": number(&r["hits"]), "remaining": number(&r["remaining"])}))),
         // A result whose pass/fail is known is always shown, a failed one above all: a malformed name becomes a
         // placeholder rather than hiding the row.
         "expectations": items(v.get("expectations"), &|e| Some(serde_json::json!({"name": text(&e["name"]).unwrap_or_else(|| Value::String("(unnamed)".into())), "count": number(&e["count"]), "passed": e["passed"].as_bool()?}))),
     })
+}
+
+/// What to say when expectations were checked but the session saw no request: a `count: 0` passes then, whatever the app
+/// did. An older daemon doesn't count them.
+pub fn nothing_seen(v: &Value) -> Option<&'static str> {
+    let checked = v["expectations"].as_array().is_some_and(|e| !e.is_empty());
+    (checked && v["requests"] == 0).then_some("WARNING: no request was decrypted in this session, so an expectation of none proves nothing. Did the app use this proxy, and trust its CA?")
 }
 
 /// A session-end reply that is really the summary of session `name`: `ended` names it, `flows.total` is a count,
@@ -693,7 +702,7 @@ mod tests {
         assert!(har_problem(&json!({"log": {"entries": [{"request": {"method": "GET"}, "response": {"status": 200}}]}}), false).is_some(), "each of them: no URL");
         assert!(har_problem(&json!({"log": {"entries": [{"request": {"method": "GET", "url": "u"}, "response": {}}]}}), false).is_some(), "no status");
         let shown = summary_fields(&json!({"ended": "s", "flows": {"total": 1, "raw": "secret"}, "expectations": [{"name": "e", "count": 1, "passed": true, "evidence": "x"}], "har": {}}));
-        assert_eq!(shown, json!({"ended": "s", "flows": {"total": 1, "by_outcome": {}, "by_rule": {}}, "rules": [], "expectations": [{"name": "e", "count": 1, "passed": true}]}), "known fields only, at every level");
+        assert_eq!(shown, json!({"ended": "s", "passed": null, "requests": null, "flows": {"total": 1, "by_outcome": {}, "by_rule": {}}, "rules": [], "expectations": [{"name": "e", "count": 1, "passed": true}]}), "known fields only, at every level");
         let odd = summary_fields(&json!({"ended": "s", "flows": {"total": 1, "by_outcome": {"served": 1, "x": {"raw": "evidence"}}}, "expectations": [{"name": {"raw": "evidence"}, "passed": true}]}));
         assert!(!odd.to_string().contains("evidence"), "values of the wrong type are dropped: {odd}");
         let failed = summary_fields(&json!({"ended": "s", "flows": {"total": 0}, "expectations": [{"name": 7, "passed": false}]}));

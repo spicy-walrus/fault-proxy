@@ -161,6 +161,14 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 85. Ctrl+C ends it with 0, also while its reader has stalled. So does a reader that left, at the next line.
 86. After a lost connection it goes on with nothing missed or repeated, and asks the session for nothing but its stream. A session gone meanwhile is an error.
 
+## Nothing passes by mistake
+
+87. A target, `match.host` or `allow_writes.host` that is no host name is refused, with the right form, in a document, a rule and an expectation.
+    The daemon and the JSON Schema accept and refuse the same documents (`tests/rules-corpus/`).
+88. `verify` and `session end` give no pass without an expectation, and say how many requests they rest on.
+89. A `wait` for 0 requests, with an unknown field or with a `since` that is no number is refused.
+90. A request over 8 MB gets a 413 and a flow, is not sent on, and counts for expectations.
+
 ## MCP
 
 23. Every tool in [03](03-mcp.md)'s tables (not its planned list) is listed with the documented annotations.

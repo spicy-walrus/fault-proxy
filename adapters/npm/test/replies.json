@@ -188,6 +188,7 @@
             "type": "string"
           },
           {
+            "additionalProperties": false,
             "properties": {
               "regex": {
                 "type": "string"
@@ -325,6 +326,7 @@
             "type": "string"
           },
           {
+            "additionalProperties": false,
             "properties": {
               "present": {
                 "type": "boolean"
@@ -336,6 +338,7 @@
             "type": "object"
           },
           {
+            "additionalProperties": false,
             "properties": {
               "absent": {
                 "type": "boolean"
@@ -1682,6 +1685,7 @@
             "type": "string"
           },
           {
+            "additionalProperties": false,
             "properties": {
               "regex": {
                 "type": "string"
@@ -1819,6 +1823,7 @@
             "type": "string"
           },
           {
+            "additionalProperties": false,
             "properties": {
               "present": {
                 "type": "boolean"
@@ -1830,6 +1835,7 @@
             "type": "object"
           },
           {
+            "additionalProperties": false,
             "properties": {
               "absent": {
                 "type": "boolean"
@@ -2186,6 +2192,7 @@
             "type": "integer"
           },
           {
+            "additionalProperties": false,
             "properties": {
               "max": {
                 "default": null,
@@ -2768,6 +2775,18 @@
         "$ref": "#/$defs/Summary"
       },
       "har": true,
+      "passed": {
+        "description": "As in a `VerifyReply`, and so is `requests`.",
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "requests": {
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
       "rules": {
         "items": {
           "$ref": "#/$defs/RuleStatus"
@@ -2780,6 +2799,8 @@
     },
     "required": [
       "ended",
+      "passed",
+      "requests",
       "flows",
       "rules",
       "expectations"
@@ -3095,6 +3116,60 @@
       "warnings"
     ],
     "title": "SimulatorReply",
+    "type": "object"
+  },
+  "VerifyReply": {
+    "$defs": {
+      "ExpectationResult": {
+        "properties": {
+          "count": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "passed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "count",
+          "passed"
+        ],
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "expectations": {
+        "items": {
+          "$ref": "#/$defs/ExpectationResult"
+        },
+        "type": "array"
+      },
+      "passed": {
+        "description": "Null without expectations: nothing was checked.",
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "requests": {
+        "description": "Requests to this session's targets since it began or was last reset. With 0, a `count: 0` passes though the app\nmay never have reached the proxy.",
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "passed",
+      "expectations",
+      "requests"
+    ],
+    "title": "VerifyReply",
     "type": "object"
   }
 }

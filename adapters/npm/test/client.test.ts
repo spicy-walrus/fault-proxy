@@ -456,3 +456,17 @@ test("a flow's answer is changed for the app's next request, once", async () => 
     api.close();
   }
 });
+
+test("verify is no pass without an expectation, also from an older daemon", async () => {
+  const fp = await FaultProxy.connect();
+  const s = await fp.createSession("verdict");
+  const none = await s.verify();
+  assert.ok(ajv.validate(replies.VerifyReply, none), ajv.errorsText());
+  assert.deepEqual(none, { passed: null, expectations: [], requests: 0 });
+  await s.expect([{ name: "never paid", match: { path: "/pay" }, count: 0 }]);
+  assert.deepEqual(await s.verify(), { passed: true, expectations: [{ name: "never paid", count: 0, passed: true }], requests: 0 });
+  const ended = await s.end();
+  assert.deepEqual([ended.passed, ended.requests], [true, 0]);
+  const old = new Session({ call: async () => ({ passed: true, expectations: [] }) } as unknown as FaultProxy, "old", undefined);
+  assert.equal((await old.verify()).passed, null);
+});

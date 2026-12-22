@@ -29,7 +29,7 @@ matching request gets. Everything is scoped to a **session**: one per device or 
    that the tap sent it (a refresh starting between mark and tap would count too), so take the mark as close to the
    tap as you can, and check the app shows its recovered state, not only that the error went away.
 7. **`verify`**, then **clean up**: `session end` (or `rule_disarm` the rule you armed), and switch device tunnels
-   or proxies back off. A `verify` with no expectations proves nothing: add one (`expect_add`) for what the test
+   or proxies back off. A `verify` with no expectations proves nothing (`passed` is null), nor does a `count: 0` when `requests` is 0: add one (`expect_add`) for what the test
    claims, such as "the bills call was made twice".
 
 A fault whose rule id never shows up in a served flow did not happen: say so rather than reporting the UI result.

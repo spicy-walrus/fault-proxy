@@ -15,8 +15,8 @@ use crate::flows::{Flow, FlowFilter};
 pub const SILENCE: Duration = Duration::from_secs(40);
 pub const RETRY: Duration = Duration::from_secs(1);
 
-/// The daemon's own events (`flows`, `reset`, `gap`, `end`), and `open`, `lost` (trying again) and `missing` (no such
-/// session), which have no data.
+/// The daemon's own events (`flows`, `reset`, `gap`, `end`), and `open`, `lost` (trying again), `missing` (no such
+/// session) and `refused` (another secret), which have no data.
 #[derive(serde::Serialize, Clone, Debug, PartialEq)]
 pub struct Event {
     pub event: String,
@@ -33,6 +33,10 @@ pub async fn relay(client: &Client, session: &str, mut send: impl FnMut(Event) -
         match tokio::time::timeout(silence, client.stream(&path, last)).await {
             Ok(Ok((404, _))) => {
                 send(own("missing"));
+                return;
+            }
+            Ok(Ok((401, _))) => {
+                send(own("refused"));
                 return;
             }
             Ok(Ok((200, mut body))) => {
@@ -115,6 +119,7 @@ impl<O: Write, N: Write> Printer<'_, O, N> {
             "end" => self.between("end", "the session ended")?,
             "missing" if self.opened => return Err(anyhow!("session {} is gone: it ended, or the daemon restarted, while the connection was lost", self.session)),
             "missing" => return Err(anyhow!("no session {}", self.session)),
+            "refused" => return Err(anyhow!("the daemon no longer accepts this secret")),
             "lost" if !self.lost => {
                 self.lost = true;
                 self.note("lost the connection to the daemon, trying again");
@@ -147,7 +152,7 @@ impl<O: Write, N: Write> Printer<'_, O, N> {
 fn line(f: &Flow) -> String {
     let status = f.status.map_or("-".into(), |s| s.to_string());
     let port = f.port.map(|p| format!(":{p}")).unwrap_or_default();
-    let text = format!("{:>5}  {:<17} {:<7} {status:>3} {:>7} ms  {}{port}{}", f.id, f.outcome, f.method.as_deref().unwrap_or("-"), f.duration_ms, f.host, f.path.as_deref().unwrap_or_default());
+    let text = format!("{:>5}  {:<20} {:<7} {status:>3} {:>7} ms  {}{port}{}", f.id, f.outcome, f.method.as_deref().unwrap_or("-"), f.duration_ms, f.host, f.path.as_deref().unwrap_or_default());
     // What an app sent must not steer the terminal.
     text.chars().map(|c| if c.is_control() { c.escape_unicode().to_string() } else { c.to_string() }).collect()
 }
@@ -212,6 +217,12 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_daemon_back_with_another_secret_is_not_asked_for_ever() {
+        let (told, asked) = relayed(vec!["HTTP/1.0 200 OK\r\n\r\nevent: gap\ndata: {}\n\n", "HTTP/1.0 401 Unauthorized\r\n\r\n"], 5).await;
+        assert_eq!((told, asked.len()), (vec!["open".into(), "gap {}".into(), "lost".into(), "refused".into()], 2));
+    }
+
+    #[tokio::test]
     async fn it_stops_when_nobody_listens() {
         let stream = "HTTP/1.0 200 OK\r\n\r\nevent: gap\ndata: {}\n\nevent: gap\ndata: {}\n\n";
         assert_eq!(relayed(vec![stream], 1).await.0, ["open"]);
@@ -233,13 +244,13 @@ mod tests {
 
     #[test]
     fn a_line_has_straight_columns_and_cannot_steer_the_terminal() {
-        let tunnel = json!({"id": 12345, "at_ms": 5, "host": "h\u{1b}[2J", "port": 8443, "method": null, "path": null, "status": null, "outcome": "tunnelled-closed", "rule": null, "duration_ms": 61000});
+        let tunnel = json!({"id": 12345, "at_ms": 5, "host": "h\u{1b}[2J", "port": 8443, "method": null, "path": null, "status": null, "outcome": "failed:h2_rst_stream", "rule": null, "duration_ms": 61000});
         let other = json!({"id": 8, "at_ms": 5, "host": "h", "method": "GET", "path": "/caf\u{e9}\u{9b}2J\n", "status": 200, "outcome": "forwarded", "rule": null, "duration_ms": 3});
         assert_eq!(
             printed("", false, &[("flows", json!({"flows": [row(7, 503), tunnel, other]}))]).0,
-            "    7  served            GET     503      12 ms  api.example.com/v1/bills\n\
-             12345  tunnelled-closed  -         -   61000 ms  h\\u{1b}[2J:8443\n    \
-             8  forwarded         GET     200       3 ms  h/caf\u{e9}\\u{9b}2J\\u{a}\n"
+            "    7  served               GET     503      12 ms  api.example.com/v1/bills\n\
+             12345  failed:h2_rst_stream -         -   61000 ms  h\\u{1b}[2J:8443\n    \
+             8  forwarded            GET     200       3 ms  h/caf\u{e9}\\u{9b}2J\\u{a}\n"
         );
     }
 
@@ -268,6 +279,7 @@ mod tests {
         assert_eq!(printed("", false, &[own("open"), own("lost"), own("lost"), own("open"), own("lost")]).1.matches("(lost").count(), 2);
         assert_eq!(printed("", false, &[own("missing")]).2.unwrap(), "no session phone");
         assert!(printed("", false, &[own("open"), own("lost"), own("missing")]).2.unwrap().contains("phone is gone"));
+        assert_eq!(printed("", false, &[own("open"), own("lost"), own("refused")]).2.unwrap(), "the daemon no longer accepts this secret");
         assert!(printed("", false, &[("flows", json!({"flows": [{"id": "x"}]}))]).2.unwrap().contains("can't read"));
     }
 }

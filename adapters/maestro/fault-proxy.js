@@ -9,7 +9,7 @@
 //   wait-flow:  RULE_ID and/or STATUS, OUTCOME, FLOW_PATH, METHOD, HOST, AFTER (a mark), SINCE (a flow id);
 //               COUNT, TIMEOUT_MS -> output.faultFlows
 //               (the fault was served by that rule, or the retry was forwarded: prefer it to `wait`)
-//   verify:     fails the step if any expectation is unmet
+//   verify:     fails the step if any expectation is unmet, or there is none
 //   disarm:     the rule this flow armed (output.faultRuleId), or RULE_ID; nothing if it armed none (use it in
 //               onFlowComplete, so it runs even when the flow fails)
 //   disarm-all: removes every rule in the session (only in a session this flow owns)
@@ -63,6 +63,7 @@ if (ACTION === 'arm') {
   output.faultFlows = call('POST', '/flows/wait?' + q.join('&')).flows;
 } else if (ACTION === 'verify') {
   var result = call('POST', '/verify');
+  if (!result.expectations.length) throw new Error('fault-proxy: this session has no expectations, so nothing was checked');
   if (!result.passed) throw new Error('fault-proxy expectations failed: ' + JSON.stringify(result.expectations));
 } else if (ACTION === 'disarm') {
   var owned = ruleId || (output.faultRuleId ? String(output.faultRuleId) : '');

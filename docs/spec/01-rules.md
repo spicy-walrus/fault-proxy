@@ -1,7 +1,7 @@
 # 01 · Rules
 
 A rules file is YAML or JSON, validated by [`schema/rules.schema.json`](../../schema/rules.schema.json)
-(JSON Schema 2020-12). `fault-proxy lint <file>` validates it, fixtures included; `fault-proxy rules explain <file>
+(JSON Schema 2020-12); the daemon and `lint` refuse the same files. `fault-proxy lint <file>` validates it, fixtures included; `fault-proxy rules explain <file>
 <METHOD> <url>` says which rule would handle a request (overlap and unreachable-rule warnings are planned).
 Examples live in [`examples/`](../../examples/).
 
@@ -10,7 +10,7 @@ Examples live in [`examples/`](../../examples/).
 ```yaml
 version: 1
 name: billing-errors            # scenario name, used to arm it as a whole
-targets: [api.example.com]      # hosts to decrypt; everything else is tunnelled unread
+targets: [api.example.com]      # hosts to decrypt, without https:// or a port; everything else is tunnelled unread
 allow_writes: []                # host + method + path patterns of writes allowed to leave
 redact: [accountNumber, email]  # extra names to mask in captured bodies and in rules read back
 rules: [...]
@@ -31,12 +31,12 @@ expect: [...]                   # optional expectations, checked at session end 
 
 ## Match
 
-All present fields must match (AND). Strings are exact unless marked otherwise.
+All present fields must match (AND). A key that doesn't exist is refused, here and anywhere else in a rule. Strings are exact unless marked otherwise.
 
 | Field | Meaning |
 |---|---|
-| `host` | Exact host, or `*.example.com` |
-| `method` | One method or a list. Default: any |
+| `host` | Exact host, `*.example.com` (its subdomains) or an IP address. A URL or a port is refused: no host would ever equal it |
+| `method` | One method or a list, HTTP's or WebDAV's. Default: any |
 | `path` | Exact path. `{name}` matches one segment, `**` matches the rest (only at the end) |
 
 In YAML, quote any path that contains `{name}` (`path: "/v1/accounts/{id}/bills"`); unquoted braces start a map.
@@ -177,6 +177,9 @@ expect:
     count: { max: 5 }
 ```
 
+Without expectations nothing was checked: `passed` is `null`, and `fault-proxy verify` fails. A `count: 0` also holds when the app never
+reached the proxy, so results carry `requests`, how many the session saw, and the CLI warns when that is 0.
+
 Expectation results report counts and pass/fail only. Values never appear in results or logs.
 
 ## Identity and evidence
@@ -185,6 +188,9 @@ Each rule may have an `id` (generated if absent). Every flow records the rule `i
 outcome: `served`, `forwarded` (to the real host, also for `pass`), `rerouted` (to a rule's `to`), `rewritten`, `rewrite-skipped`, `rewrite-failed`, `throttled-pending`, `throttled`, `throttled-incomplete`,
 `failed:<kind>`, `blocked`, `tunnelled`, `refused`, `upstream-error`, `abandoned`, `dropped`. Flows keep the path, never the query. The
 run summary aggregates these per rule and per session.
+
+**A request with a body over 8 MB is answered with 413** and `blocked`, with a `reason`, whatever the rules and `allow_writes` say: fault-proxy
+reads a request whole before it decides, and 8 MB is the most it reads. It counts for expectations and `wait`, except those that check its body.
 
 **WebSockets don't work on a target yet.** The upgrade is passed on, but no message after it: the app may see `101`, then nothing, or
 a 502 from an API that speaks HTTP/2. The flow's `reason` says so. Leave a host out of `targets` if the app needs its WebSocket.

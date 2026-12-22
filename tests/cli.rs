@@ -384,3 +384,34 @@ fn following_an_older_daemon_is_refused_and_a_page_size_makes_no_sense() {
     assert!(run(&["--json"]).contains("--follow"));
     assert_eq!(*seen.lock().expect("log"), ["GET /v1/health"]);
 }
+
+#[test]
+fn verify_fails_when_nothing_was_expected_and_warns_when_nothing_was_seen() {
+    let tmp = tempfile::tempdir().expect("home");
+    let home = tmp.path().canonicalize().expect("path");
+    let rules = home.join("rules.yaml");
+    std::fs::write(&rules, "version: 1\ntargets: [api.example.test]\nexpect: [{ name: never paid, match: { path: /pay }, count: 0 }]\n").expect("write");
+    let said = |out: &std::process::Output| (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned());
+    with_daemon(&home, &[], |run| {
+        let (code, err) = said(&run(&["verify"]));
+        assert!(code == Some(1) && err.contains("session default has no expectations, so nothing was checked") && err.contains("--session"), "{code:?} {err}");
+        run(&["session", "new", "lane", "--rules", rules.to_str().expect("utf-8")]);
+        let (code, err) = said(&run(&["--session", "lane", "verify"]));
+        assert!(code == Some(0) && err.contains("no request was decrypted"), "{code:?} {err}");
+        let out = run(&["session", "end", "lane"]);
+        let (code, err) = said(&out);
+        assert!(code == Some(0) && err.contains("no request was decrypted"), "{code:?} {err}");
+        let summary: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
+        assert_eq!((&summary["passed"], &summary["requests"]), (&true.into(), &0.into()), "{summary}");
+        run(&["session", "new", "plain"]);
+        let (code, err) = said(&run(&["session", "end", "plain"]));
+        assert_eq!((code, err.as_str()), (Some(0), ""), "ending a session that expects nothing is no failure");
+        let (code, err) = said(&run(&["wait", "--path", "/x", "--count", "0"]));
+        assert!(code == Some(1) && err.contains("count must be at least 1"), "{code:?} {err}");
+    });
+    // An older daemon calls no expectations a pass, and counts no requests.
+    let (addr, _) = stub_daemon(|_, _| r#"{"passed":true,"expectations":[]}"#.into());
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy")).arg("verify").env("FAULT_PROXY_CONTROL", &addr).env("FAULT_PROXY_SECRET", "x").output().expect("run");
+    let (code, err) = said(&out);
+    assert!(code == Some(1) && err.contains("no expectations") && !err.contains("no request was decrypted"), "{code:?} {err}");
+}

@@ -89,7 +89,7 @@ pub struct Match {
 }
 
 #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields, expecting = "a query value is a text, {present: true} or {absent: true}")]
 pub enum QueryMatch {
     Equals(String),
     Present { present: bool },
@@ -97,7 +97,7 @@ pub enum QueryMatch {
 }
 
 #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields, expecting = "a header value is a text or {regex: ...}")]
 pub enum HeaderMatch {
     Equals(String),
     Regex { regex: String },
@@ -299,7 +299,7 @@ pub struct Expectation {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields, expecting = "count is a number or {min: 1, max: 3}")]
 pub enum Count {
     Exactly(u64),
     Range {
@@ -330,24 +330,65 @@ pub enum RulesError {
 /// The action keys; a rule has exactly one.
 const ACTIONS: [&str; 6] = ["respond", "forward", "fail", "throttle", "block", "pass"];
 
-/// A rule (as sent, before typing) with more than one action: the typed form keeps one, so a second would be
-/// dropped without a word. `at` names it when it has no id.
-pub fn action_problem(rule: &serde_json::Value, at: &str) -> Option<String> {
+/// What typing a rule would drop without a word: a second action, and any key a rule doesn't have. `at` names the rule
+/// when it has no id.
+pub fn raw_problems(rule: &Value, at: &str) -> Vec<String> {
+    let at = rule.get("id").and_then(Value::as_str).unwrap_or(at);
     let actions: Vec<&str> = ACTIONS.iter().copied().filter(|a| rule.get(*a).is_some()).collect();
-    let at = rule.get("id").and_then(serde_json::Value::as_str).unwrap_or(at);
-    (actions.len() > 1).then(|| format!("{at}: one action per rule, found {}", actions.join(" and ")))
+    let mut out: Vec<String> = (actions.len() > 1).then(|| format!("{at}: one action per rule, found {}", actions.join(" and "))).into_iter().collect();
+    let known: Vec<&str> = ["id", "description", "match", "limits"].into_iter().chain(ACTIONS).collect();
+    for key in rule.as_object().into_iter().flat_map(|r| r.keys()).filter(|k| !known.contains(&k.as_str())) {
+        out.push(format!("{at}: unknown key {key:?}{}", meant(key, &known, "a rule has")));
+    }
+    out
+}
+
+/// `: did you mean "limits"?`, or all there is to choose from.
+fn meant(typed: &str, known: &[&str], what: &str) -> String {
+    match known.iter().map(|k| (edits(typed, k), k)).min() {
+        Some((n, k)) if n <= 2 && n < k.len() - 1 => format!(": did you mean {k:?}?"),
+        _ => format!(" ({what} {})", known.join(", ")),
+    }
+}
+
+/// How many letters to change, add or remove to get from `a` to `b`.
+fn edits(a: &str, b: &str) -> usize {
+    let mut row: Vec<usize> = (0..=b.chars().count()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut corner = std::mem::replace(&mut row[0], i + 1);
+        for (j, y) in b.chars().enumerate() {
+            let changed = corner + usize::from(x != y);
+            corner = row[j + 1];
+            row[j + 1] = changed.min(corner + 1).min(row[j] + 1);
+        }
+    }
+    row[row.len() - 1]
 }
 
 /// Parse a rules document (YAML, which includes JSON) and check what the types can't.
 pub fn parse(text: &str) -> Result<Document, RulesError> {
-    let doc: Document = serde_saphyr::from_str(text).map_err(|e| RulesError::Parse(e.to_string()))?;
-    let mut problems = validate(&doc);
-    // Exactly one action per rule: the typed form keeps one action, so a second would be dropped without a word.
-    let raw: serde_json::Value = serde_saphyr::from_str(text).map_err(|e| RulesError::Parse(e.to_string()))?;
-    for (i, r) in raw.get("rules").and_then(serde_json::Value::as_array).into_iter().flatten().enumerate() {
-        problems.extend(action_problem(r, &format!("rules[{i}]")));
+    let bad = |e: serde_saphyr::Error| RulesError::Parse(e.to_string());
+    let raw: Value = serde_saphyr::from_str(text).map_err(bad)?;
+    let mut problems: Vec<String> = raw.get("rules").and_then(Value::as_array).into_iter().flatten().enumerate().flat_map(|(i, r)| raw_problems(r, &format!("rules[{i}]"))).collect();
+    match serde_saphyr::from_str::<Document>(text) {
+        Ok(doc) => {
+            problems.extend(validate(&doc));
+            if problems.is_empty() { Ok(doc) } else { Err(RulesError::Invalid(problems)) }
+        }
+        // A misspelt action leaves the rule without one: the spelling is the better thing to say.
+        Err(e) => Err(if problems.is_empty() { bad(e) } else { RulesError::Invalid(problems) }),
     }
-    if problems.is_empty() { Ok(doc) } else { Err(RulesError::Invalid(problems)) }
+}
+
+/// One rule as JSON, checked as in a document.
+pub fn parse_rule(raw: Value) -> Result<Rule, RulesError> {
+    let mut problems = raw_problems(&raw, "the rule");
+    if !problems.is_empty() {
+        return Err(RulesError::Invalid(problems));
+    }
+    let rule: Rule = serde_json::from_value(raw).map_err(|e| RulesError::Parse(format!("not a rule: {e}")))?;
+    problems.extend(check_rule(&rule, "the rule"));
+    if problems.is_empty() { Ok(rule) } else { Err(RulesError::Invalid(problems)) }
 }
 
 /// Checks beyond the types, mirroring the JSON Schema. Each problem names the rule it belongs to.
@@ -356,69 +397,191 @@ pub fn validate(doc: &Document) -> Vec<String> {
     if doc.version != 1 {
         out.push(format!("version must be 1, found {}", doc.version));
     }
+    for (i, host) in doc.targets.iter().enumerate() {
+        out.extend(host_problem(host).map(|p| format!("targets[{i}]: {p}")));
+    }
     for (i, rule) in doc.rules.iter().enumerate() {
-        let at = rule.id.clone().unwrap_or_else(|| format!("rules[{i}]"));
-        if let Some(id) = &rule.id
-            && !valid_id(id)
-        {
-            out.push(format!("rules[{i}]: id {id:?}: 1-64 letters, digits, '.', '-' and '_', starting with a letter or digit"));
-        }
-        out.extend(check_match(&rule.matcher).into_iter().map(|p| format!("{at}: {p}")));
-        match &rule.action {
-            Action::Respond(r) => {
-                if r.answer.status.is_none() && r.sequence.is_empty() {
-                    out.push(format!("{at}: respond needs a status or a sequence"));
-                }
-                for a in std::iter::once(&r.answer).chain(&r.sequence) {
-                    out.extend(check_answer(a).into_iter().map(|p| format!("{at}: {p}")));
-                }
-            }
-            Action::Fail(f) => {
-                if f.kind == FailKind::Truncate && f.after_bytes.is_some_and(|n| n > MAX_TRUNCATE_AFTER) {
-                    out.push(format!("{at}: fail.after_bytes is at most {MAX_TRUNCATE_AFTER} (8 MB)"));
-                }
-                if f.kind == FailKind::Truncate && f.after_bytes.is_none() {
-                    out.push(format!("{at}: fail.kind truncate needs after_bytes"));
-                }
-                if f.kind == FailKind::SlowBody && f.bytes_per_sec.unwrap_or(0) == 0 {
-                    out.push(format!("{at}: fail.kind slow_body needs bytes_per_sec > 0"));
-                }
-            }
-            Action::Forward(fw) => {
-                if let Some(Err(p)) = fw.to.as_deref().map(destination) {
-                    out.push(format!("{at}: {p}"));
-                }
-                // Framing belongs to the proxy: a rewritten length or encoding would no longer match the body sent.
-                for h in fw.rewrite.iter().flat_map(|rw| rw.headers.keys()) {
-                    if ["content-length", "transfer-encoding"].contains(&h.to_ascii_lowercase().as_str()) {
-                        out.push(format!("{at}: rewrite.headers can't set {h} (the proxy frames the body)"));
-                    }
-                }
-            }
-            Action::Pass(false) => out.push(format!("{at}: pass must be true")),
-            Action::Throttle(t) if t.down_kbps == Some(0) || t.up_kbps == Some(0) => {
-                out.push(format!("{at}: throttle down_kbps and up_kbps must be at least 1"));
-            }
-            Action::Throttle(t) if t.down_kbps.is_none() && t.up_kbps.is_none() && t.latency_ms == 0 => {
-                out.push(format!("{at}: throttle does nothing: set latency_ms (at least 1), up_kbps or down_kbps"));
-            }
-            _ => {}
-        }
-        if let Some(p) = rule.limits.probability
-            && !(p > 0.0 && p <= 1.0)
-        {
-            out.push(format!("{at}: limits.probability must be in (0, 1]"));
-        }
+        out.extend(check_rule(rule, &format!("rules[{i}]")));
     }
     for (i, a) in doc.allow_writes.iter().enumerate() {
-        if let Err(e) = PathPattern::parse(&a.path) {
-            out.push(format!("allow_writes[{i}]: {e}"));
+        let host = a.host.as_deref().and_then(host_problem).map(|p| format!("allow_writes[{i}].host: {p}"));
+        let rest = [method_problem(&a.method), PathPattern::parse(&a.path).err()].into_iter().flatten().map(|p| format!("allow_writes[{i}]: {p}"));
+        out.extend(host.into_iter().chain(rest));
+    }
+    for (i, key) in doc.redact.iter().enumerate() {
+        if key.is_empty() {
+            out.push(format!("redact[{i}] is empty"));
         }
     }
-    for e in &doc.expect {
+    out.extend(check_expectations(&doc.expect));
+    out
+}
+
+pub fn check_expectations(list: &[Expectation]) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in list {
         out.extend(check_match(&e.matcher).into_iter().map(|p| format!("expect {}: {p}", e.name)));
+        if matches!(e.count, Count::Range { min: None, max: None }) {
+            out.push(format!("expect {}: count needs min or max", e.name));
+        }
+        if e.within_ms == Some(0) {
+            out.push(format!("expect {}: within_ms must be at least 1", e.name));
+        }
     }
     out
+}
+
+fn check_rule(rule: &Rule, place: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let at = rule.id.as_deref().unwrap_or(place);
+    if let Some(id) = &rule.id
+        && !valid_id(id)
+    {
+        out.push(format!("{place}: id {id:?}: 1-64 letters, digits, '.', '-' and '_', starting with a letter or digit"));
+    }
+    let mut say = |p: String| out.push(format!("{at}: {p}"));
+    check_match(&rule.matcher).into_iter().for_each(&mut say);
+    match &rule.action {
+        Action::Respond(r) => {
+            if r.answer.status.is_none() && r.sequence.is_empty() {
+                say("respond needs a status or a sequence".into());
+            }
+            std::iter::once(&r.answer).chain(&r.sequence).flat_map(check_answer).for_each(&mut say);
+        }
+        Action::Fail(f) => check_fail(f).into_iter().for_each(&mut say),
+        Action::Forward(fw) => check_forward(fw).into_iter().for_each(&mut say),
+        Action::Block(b) if b.status.is_some_and(|s| !(400..=599).contains(&s)) => say("block.status is 400 to 599".into()),
+        Action::Pass(false) => say("pass must be true".into()),
+        Action::Throttle(t) if t.down_kbps == Some(0) || t.up_kbps == Some(0) => say("throttle down_kbps and up_kbps must be at least 1".into()),
+        Action::Throttle(t) if t.down_kbps.is_none() && t.up_kbps.is_none() && t.latency_ms == 0 => {
+            say("throttle does nothing: set latency_ms (at least 1), up_kbps or down_kbps".into());
+        }
+        _ => {}
+    }
+    let l = &rule.limits;
+    if l.probability.is_some_and(|p| !(p > 0.0 && p <= 1.0)) {
+        say("limits.probability must be in (0, 1]".into());
+    }
+    if l.times == Some(0) {
+        say("limits.times must be at least 1".into());
+    }
+    if l.window_ms == Some(0) {
+        say("limits.window_ms must be at least 1".into());
+    }
+    out
+}
+
+/// The longest wait a rule can ask for: 10 minutes.
+const MAX_WAIT_MS: u64 = 600_000;
+
+fn check_fail(f: &Fail) -> Vec<String> {
+    let mut out = Vec::new();
+    if f.kind == FailKind::Truncate && f.after_bytes.is_none() {
+        out.push("fail.kind truncate needs after_bytes".into());
+    }
+    if f.after_bytes.is_some_and(|n| n > MAX_TRUNCATE_AFTER) {
+        out.push(format!("fail.after_bytes is at most {MAX_TRUNCATE_AFTER} (8 MB)"));
+    }
+    if f.kind == FailKind::SlowBody && f.bytes_per_sec.is_none() || f.bytes_per_sec == Some(0) {
+        out.push("fail.kind slow_body needs bytes_per_sec > 0".into());
+    }
+    if f.for_ms.is_some_and(|ms| !(1..=MAX_WAIT_MS).contains(&ms)) {
+        out.push(format!("fail.for_ms is 1 to {MAX_WAIT_MS} (10 minutes)"));
+    }
+    for (name, given, known) in [
+        ("alert", &f.alert, ["handshake_failure", "bad_certificate", "unknown_ca", "protocol_version", "internal_error"].as_slice()),
+        ("error_code", &f.error_code, &["NO_ERROR", "PROTOCOL_ERROR", "INTERNAL_ERROR", "REFUSED_STREAM", "CANCEL", "ENHANCE_YOUR_CALM"]),
+        ("dns_answer", &f.dns_answer, &["SERVFAIL", "NXDOMAIN"]),
+    ] {
+        if given.as_deref().is_some_and(|g| !known.contains(&g)) {
+            out.push(format!("fail.{name} is one of {}", known.join(", ")));
+        }
+    }
+    out
+}
+
+fn check_forward(fw: &Forward) -> Vec<String> {
+    let mut out: Vec<String> = fw.to.as_deref().and_then(|to| destination(to).err()).into_iter().collect();
+    for (name, ms) in [("delay_ms", fw.delay_ms), ("response_delay_ms", fw.response_delay_ms)] {
+        if ms > MAX_WAIT_MS {
+            out.push(format!("forward.{name} is at most {MAX_WAIT_MS} (10 minutes)"));
+        }
+    }
+    let Some(rw) = &fw.rewrite else { return out };
+    if rw.status.is_none() && rw.merge.is_none() && rw.set.is_empty() && rw.headers.is_empty() {
+        out.push("rewrite does nothing: set status, merge, set or headers".into());
+    }
+    out.extend(rw.status.iter().chain(&rw.only_status).filter_map(|s| status_problem(*s)));
+    out.extend(rw.set.iter().map(|s| s.pointer.as_str()).filter_map(pointer_problem));
+    out.extend(check_body(&rw.only_if));
+    // Framing belongs to the proxy: a rewritten length or encoding would no longer match the body sent.
+    for h in rw.headers.keys().filter(|h| ["content-length", "transfer-encoding"].contains(&h.to_ascii_lowercase().as_str())) {
+        out.push(format!("rewrite.headers can't set {h} (the proxy frames the body)"));
+    }
+    out
+}
+
+/// Why `text` can never equal the host of a request: it isn't a name, `*.` and a name, or an IP address. A target like
+/// that would leave its host unread and its writes unblocked. The value itself is not echoed, as a URL can hold a password.
+fn host_problem(text: &str) -> Option<String> {
+    if is_host(text) {
+        return None;
+    }
+    let rest = text.trim().split_once("://").map_or(text.trim(), |(_, rest)| rest);
+    let rest = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let rest = rest.rsplit('@').next().unwrap_or_default();
+    let bare = match (rest.strip_prefix('[').and_then(|r| r.split_once(']')), rest.split_once(':')) {
+        (Some((v6, _)), _) => v6,
+        (None, Some((name, port))) if !port.contains(':') => name,
+        _ => rest,
+    };
+    let bare = bare.parse::<IpAddr>().map_or(bare.to_string(), |ip| ip.to_string());
+    Some(if is_host(&bare) {
+        format!("not a host name: write {bare}, without https:// or a port")
+    } else {
+        "not a host name: write one like api.example.com, *.example.com or 192.0.2.1 (a name with letters like \u{fc} in its xn-- form)".into()
+    })
+}
+
+fn is_host(text: &str) -> bool {
+    if let Ok(ip) = text.parse::<IpAddr>() {
+        return ip.to_string().eq_ignore_ascii_case(text); // hosts are compared as text
+    }
+    let name = text.strip_prefix("*.").unwrap_or(text);
+    let name = name.strip_suffix('.').unwrap_or(name);
+    let mark = |b: u8| b == b'_' || b.is_ascii_alphanumeric();
+    name.len() <= 253
+        && name.split('.').all(|l| l.len() <= 63 && l.bytes().all(|b| b == b'-' || mark(b)) && l.bytes().next().is_some_and(mark) && l.bytes().last().is_some_and(mark))
+        // No top-level domain is a number: `10.0.0.256` is a mistyped address.
+        && !name.rsplit('.').next().is_some_and(|l| l.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The methods a rule can name, in any case: HTTP's own and WebDAV's.
+const METHODS: [&str; 18] =
+    ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE", "TRACE", "QUERY", "PROPFIND", "PROPPATCH", "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK", "REPORT", "SEARCH"];
+
+fn method_problem(m: &Methods) -> Option<String> {
+    let list = match m {
+        Methods::One(m) => std::slice::from_ref(m),
+        Methods::Many(list) if list.is_empty() => return Some("method: an empty list matches nothing".into()),
+        Methods::Many(list) => list,
+    };
+    list.iter().find(|m| !METHODS.contains(&m.to_ascii_uppercase().as_str())).map(|m| format!("no such method {m:?}{}", meant(&m.to_ascii_uppercase(), &METHODS, "known are")))
+}
+
+fn status_problem(s: u16) -> Option<String> {
+    (!(100..=599).contains(&s)).then(|| format!("status {s} is not an HTTP status"))
+}
+
+fn pointer_problem(p: &str) -> Option<String> {
+    let escaped = p.split('~').skip(1).all(|rest| rest.starts_with(['0', '1']));
+    (!escaped || !(p.is_empty() || p.starts_with('/'))).then(|| format!("pointer {p:?}: a pointer starts with /, as in /items/0/id (~1 for a / in a name, ~0 for a ~)"))
+}
+
+fn check_body(checks: &[BodyCheck]) -> Vec<String> {
+    let empty = |c: &&BodyCheck| c.equals.is_none() && c.exists.is_none();
+    let nothing = checks.iter().filter(empty).map(|c| format!("the check of {:?} needs equals or exists", c.pointer));
+    checks.iter().filter_map(|c| pointer_problem(&c.pointer)).chain(nothing).collect()
 }
 
 /// The server a `forward` with `to` sends to.
@@ -473,6 +636,9 @@ pub fn destination(to: &str) -> Result<Destination, String> {
     };
     if !https && !private && !to.is_loopback() {
         return Err("forward.to: http only to localhost or a loopback or private IP address; use https for any other host".into());
+    }
+    if !is_host(&to.host) && to.host.parse::<IpAddr>().is_err() {
+        return Err(bad());
     }
     Ok(to)
 }
@@ -582,9 +748,11 @@ pub fn kbps_to_bytes_per_sec(kbps: u64) -> u64 {
     kbps.saturating_mul(125) // 1000 bits / 8
 }
 
-
-fn check_match(m: &Match) -> Vec<String> {
-    let mut out = Vec::new();
+/// What is wrong with a `match`, beyond its types.
+pub fn check_match(m: &Match) -> Vec<String> {
+    let mut out: Vec<String> = m.host.as_deref().and_then(host_problem).map(|p| format!("host: {p}")).into_iter().collect();
+    out.extend(m.method.as_ref().and_then(method_problem));
+    out.extend(check_body(&m.body));
     if m.path.is_some() && m.path_regex.is_some() {
         out.push("use path or path_regex, not both".into());
     }
@@ -594,6 +762,9 @@ fn check_match(m: &Match) -> Vec<String> {
         out.push(e);
     }
     // The engine compiles these when it arms the rule; check them here so lint agrees with it.
+    if m.path_regex.as_deref() == Some("") {
+        out.push("path_regex is empty".into());
+    }
     if let Some(r) = &m.path_regex
         && let Err(e) = regex::Regex::new(r)
     {
@@ -614,19 +785,18 @@ fn check_answer(a: &Answer) -> Vec<String> {
     if [a.body.is_some(), a.body_text.is_some(), a.body_file.is_some()].iter().filter(|x| **x).count() > 1 {
         out.push("use one of body, body_text, body_file".into());
     }
-    if a.delay_ms.is_some_and(|ms| ms > 600_000) {
-        out.push("delay_ms is at most 600000 (10 minutes)".into());
+    if a.delay_ms.is_some_and(|ms| ms > MAX_WAIT_MS) {
+        out.push(format!("delay_ms is at most {MAX_WAIT_MS} (10 minutes)"));
     }
     if let Some(f) = &a.body_file
         && (f.starts_with('/') || f.split('/').any(|seg| seg == ".."))
     {
         out.push(format!("body_file must stay inside the rules folder: {f}"));
     }
-    if let Some(s) = a.status
-        && !(100..=599).contains(&s)
-    {
-        out.push(format!("status {s} is not an HTTP status"));
+    if a.body_file.as_deref() == Some("") {
+        out.push("body_file is empty".into());
     }
+    out.extend(a.status.and_then(status_problem));
     out
 }
 

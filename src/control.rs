@@ -112,8 +112,21 @@ pub struct SessionCreated {
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct VerifyReply {
+    /// Null without expectations: nothing was checked.
+    passed: Option<bool>,
+    expectations: Vec<crate::engine::ExpectationResult>,
+    /// Requests to this session's targets since it began or was last reset. With 0, a `count: 0` passes though the app
+    /// may never have reached the proxy.
+    requests: u64,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct SessionEnded {
     ended: String,
+    /// As in a `VerifyReply`, and so is `requests`.
+    passed: Option<bool>,
+    requests: u64,
     flows: crate::flows::Summary,
     rules: Vec<crate::engine::RuleStatus>,
     expectations: Vec<crate::engine::ExpectationResult>,
@@ -255,6 +268,7 @@ fn problem(status: StatusCode, detail: impl Into<String>) -> Response {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WaitBody {
     #[serde(rename = "match")]
     matcher: Match,
@@ -526,8 +540,10 @@ async fn route(req: Request, c: &Control) -> Response {
             };
             match ended {
             Ok(mut s) => {
+                let expectations = s.engine.verify();
                 let mut out = SessionEnded {
-                    ended: name.to_string(), flows: s.flows.summary(), rules: s.engine.rules(), expectations: s.engine.verify(),
+                    ended: name.to_string(), passed: crate::engine::passed(&expectations), requests: s.engine.requests,
+                    flows: s.flows.summary(), rules: s.engine.rules(), expectations,
                     har: None, run: None,
                 };
                 if query_param(&query, "har").as_deref() == Some("1") {
@@ -574,17 +590,11 @@ async fn route(req: Request, c: &Control) -> Response {
                 Ok(v) => v,
                 Err(e) => return problem(StatusCode::BAD_REQUEST, format!("not a rule: {e}")),
             };
-            if let Some(p) = rules::action_problem(&raw, "the rule") {
-                return problem(StatusCode::UNPROCESSABLE_ENTITY, p);
-            }
-            let rule: Rule = match serde_json::from_value(raw) {
+            let rule = match rules::parse_rule(raw) {
                 Ok(r) => r,
-                Err(e) => return problem(StatusCode::BAD_REQUEST, format!("not a rule: {e}")),
+                Err(e @ rules::RulesError::Parse(_)) => return problem(StatusCode::BAD_REQUEST, e.to_string()),
+                Err(rules::RulesError::Invalid(problems)) => return problem(StatusCode::UNPROCESSABLE_ENTITY, problems.join("; ")),
             };
-            let problems = rules::validate(&rules::Document { version: 1, rules: vec![rule.clone()], ..Default::default() });
-            if !problems.is_empty() {
-                return problem(StatusCode::UNPROCESSABLE_ENTITY, problems.join("; "));
-            }
             let first = !query.contains("position=last");
             let mut g = sessions!();
             match session!(g, name).engine.arm(rule, first, now) {
@@ -642,6 +652,10 @@ async fn route(req: Request, c: &Control) -> Response {
                 Ok(l) => l,
                 Err(e) => return problem(StatusCode::BAD_REQUEST, format!("expected a list of expectations: {e}")),
             };
+            let problems = rules::check_expectations(&list);
+            if !problems.is_empty() {
+                return problem(StatusCode::UNPROCESSABLE_ENTITY, problems.join("; "));
+            }
             let mut g = sessions!();
             let s = session!(g, name);
             match s.engine.arm_all(Vec::new(), list, now) {
@@ -651,9 +665,9 @@ async fn route(req: Request, c: &Control) -> Response {
         }
         (&Method::POST, ["v1", "sessions", name, "verify"]) => {
             let mut g = sessions!();
-            let results = session!(g, name).engine.verify();
-            let passed = results.iter().all(|r| r.passed);
-            reply(StatusCode::OK, json!({"passed": passed, "expectations": results}))
+            let engine = &session!(g, name).engine;
+            let expectations = engine.verify();
+            reply(StatusCode::OK, json!(VerifyReply { passed: crate::engine::passed(&expectations), expectations, requests: engine.requests }))
         }
         (&Method::POST, ["v1", "sessions", name, "reset"]) => {
             let mut g = sessions!();
@@ -882,10 +896,21 @@ async fn route(req: Request, c: &Control) -> Response {
                 Ok(w) => w,
                 Err(e) => return problem(StatusCode::BAD_REQUEST, format!("expected {{match, count?, timeout_ms?}}: {e}")),
             };
+            let problems = rules::check_match(&w.matcher);
+            if !problems.is_empty() {
+                return problem(StatusCode::UNPROCESSABLE_ENTITY, problems.join("; "));
+            }
+            if w.count == 0 {
+                return problem(StatusCode::BAD_REQUEST, "count must be at least 1: a wait can't show that no request came. Add an expectation with count 0 and verify it");
+            }
             let deadline = now + Duration::from_millis(w.timeout_ms.min(120_000));
             // Count from the last arm (or reset) unless `?since=<ms>` reaches back: a request the app made before the
             // test armed its fault must not end the wait.
-            let back = query_param(&query, "since").and_then(|v| v.parse::<u64>().ok()).and_then(|ms| now.checked_sub(Duration::from_millis(ms)));
+            let back = match query_param(&query, "since").map(|v| v.parse::<u64>().map_err(|_| v)) {
+                Some(Err(v)) => return problem(StatusCode::BAD_REQUEST, format!("since must be a whole number of milliseconds, got {v}")),
+                Some(Ok(ms)) => now.checked_sub(Duration::from_millis(ms)),
+                None => None,
+            };
             // The wait belongs to this session instance: if it ends (or another of the same name replaces it) while
             // waiting, the wait ends too, and never counts the replacement's requests.
             let (instance, resets, since) = {
@@ -893,8 +918,12 @@ async fn route(req: Request, c: &Control) -> Response {
                 let s = session!(g, name);
                 (s.instance, s.engine.resets, back.unwrap_or(s.engine.last_armed))
             };
+            let mut counter = match crate::engine::Counter::new(&w.matcher, since) {
+                Ok(c) => c,
+                Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e),
+            };
             loop {
-                let seen = {
+                {
                     let mut g = sessions!();
                     let Some(s) = g.by_instance_mut(instance) else {
                         return problem(StatusCode::CONFLICT, format!("session {name} ended (or was replaced) while waiting"));
@@ -902,11 +931,9 @@ async fn route(req: Request, c: &Control) -> Response {
                     if s.engine.resets != resets {
                         return problem(StatusCode::CONFLICT, format!("session {name} was reset while waiting"));
                     }
-                    match s.engine.count_matching(&w.matcher, since) {
-                        Ok(n) => n,
-                        Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e),
-                    }
-                };
+                    counter.look(&s.engine);
+                }
+                let seen = counter.matched();
                 if seen >= w.count {
                     return reply(StatusCode::OK, json!({"matched": seen}));
                 }

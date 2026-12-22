@@ -4413,3 +4413,111 @@ async fn following_goes_on_after_a_lost_connection_with_nothing_missed_or_repeat
     let asked = asked.lock().unwrap();
     assert!(asked.len() >= 4 && asked[0] == "/v1/health" && asked[1..].iter().all(|p| p == "/v1/sessions/phone/flows/stream"), "nothing else keeps the session in use: {asked:?}");
 }
+
+#[tokio::test]
+async fn a_target_that_is_no_host_name_is_refused_before_anything_can_reach_the_api() {
+    // [87]
+    let h = harness("version: 1\n", true).await;
+    let up = h.upstream_port;
+    let create = |targets: &str| serde_json::json!({"name": "lane", "client": {"port": 0}, "document": format!("version: 1\ntargets: [\"{targets}\"]\n")}).to_string();
+    for typed in ["https://localhost", &format!("localhost:{up}"), &format!("https://localhost:{up}/pay")] {
+        let (status, refused) = h.control.call("POST", "/v1/sessions", Some(&create(typed))).await.unwrap();
+        assert!(status == 400 || status == 422, "{typed}: {refused}");
+        assert!(refused["detail"].as_str().unwrap().contains("write localhost, without https:// or a port"), "{refused}");
+    }
+    let made = h.control.ok("POST", "/v1/sessions", Some(&create("localhost"))).await.unwrap();
+    let port = SocketAddr::from(([127, 0, 0, 1], made["port"].as_u64().unwrap() as u16));
+    let hits = h.upstream_hits.load(Ordering::SeqCst);
+    let pay = "POST /pay HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+    let reply = https_via(&h, port, &h.proxy_ca, pay).await.unwrap();
+    assert!(reply.starts_with("HTTP/1.1 403") && h.upstream_hits.load(Ordering::SeqCst) == hits, "written as the message says, it is blocked: {reply}");
+
+    // One rule or expectation on its own is checked as a document is.
+    for (route, body, says) in [
+        ("rules", r#"{"match": {"host": "https://localhost"}, "respond": {"status": 503}}"#, "the rule: host: not a host name: write localhost"),
+        ("rules", r#"{"match": {}, "respond": {"status": 503}, "limit": {"times": 1}}"#, r#"unknown key "limit": did you mean "limits"?"#),
+        ("rules", r#"{"id": "x", "match": {"method": "GETT"}, "respond": {"status": 503}}"#, r#"x: no such method "GETT": did you mean "GET"?"#),
+        ("expect", r#"[{"name": "e", "match": {"host": "localhost:443"}, "count": 1}]"#, "expect e: host: not a host name: write localhost"),
+        ("expect", r#"[{"name": "e", "match": {}, "count": {"minimum": 1}}]"#, "min"),
+        ("wait", r#"{"match": {"method": "PSOT"}}"#, r#"no such method "PSOT": did you mean "POST"?"#),
+    ] {
+        let (status, refused) = h.control.call("POST", &format!("/v1/sessions/lane/{route}"), Some(body)).await.unwrap();
+        assert!((status == 400 || status == 422) && refused["detail"].as_str().unwrap().contains(says), "{body}: {status} {refused}");
+    }
+    let lane = h.control.ok("GET", "/v1/sessions/lane", None).await.unwrap();
+    assert_eq!((&lane["rules"], &lane["expectations"]), (&serde_json::json!([]), &serde_json::json!([])), "nothing was armed");
+}
+
+#[tokio::test]
+async fn a_verdict_needs_an_expectation_and_says_how_many_requests_it_rests_on() {
+    // [88]
+    let h = harness(TARGET, false).await;
+    let verify = async || h.control.ok("POST", "/v1/sessions/default/verify", None).await.unwrap();
+    assert_eq!(verify().await, serde_json::json!({"passed": null, "expectations": [], "requests": 0}));
+    let never_paid = r#"[{"name": "never paid", "match": {"path": "/pay"}, "count": 0}]"#;
+    h.control.ok("POST", "/v1/sessions/default/expect", Some(never_paid)).await.unwrap();
+    let v = verify().await;
+    assert_eq!((&v["passed"], &v["requests"]), (&true.into(), &0.into()), "it holds, but no request was seen");
+    https(&h, &h.proxy_ca, &get("/bills")).await.unwrap();
+    let v = verify().await;
+    assert_eq!((&v["passed"], &v["requests"]), (&true.into(), &1.into()));
+    https(&h, &h.proxy_ca, &get("/pay")).await.unwrap();
+    let v = verify().await;
+    assert_eq!((&v["passed"], &v["requests"]), (&false.into(), &2.into()));
+    h.control.ok("POST", "/v1/sessions/default/reset", None).await.unwrap();
+    assert_eq!(verify().await["requests"], 0, "a new run");
+
+    for (document, passed) in [("version: 1\n", serde_json::Value::Null), ("version: 1\nexpect: [{ name: e, match: {}, count: 0 }]\n", true.into()), ("version: 1\nexpect: [{ name: e, match: {}, count: 1 }]\n", false.into())] {
+        h.control.ok("POST", "/v1/sessions", Some(&serde_json::json!({"name": "s", "document": document}).to_string())).await.unwrap();
+        let ended = h.control.ok("DELETE", "/v1/sessions/s", None).await.unwrap();
+        assert_eq!((&ended["passed"], &ended["requests"]), (&passed, &0.into()), "the end says the same: {ended}");
+    }
+}
+
+#[tokio::test]
+async fn a_wait_that_could_not_fail_or_was_mistyped_is_refused() {
+    // [89]
+    let h = harness(TARGET, false).await;
+    https(&h, &h.proxy_ca, &get("/bills")).await.unwrap();
+    for (query, body, says) in [
+        ("", r#"{"match": {}, "count": 0}"#, "count must be at least 1"),
+        ("", r#"{"match": {}, "counts": 99}"#, "counts"),
+        ("?since=abc", r#"{"match": {}}"#, "since must be a whole number of milliseconds, got abc"),
+    ] {
+        let (status, refused) = h.control.call("POST", &format!("/v1/sessions/default/wait{query}"), Some(body)).await.unwrap();
+        assert!(status == 400 && refused["detail"].as_str().unwrap().contains(says), "{query} {body}: {status} {refused}");
+    }
+    assert_eq!(h.control.ok("POST", "/v1/sessions/default/wait?since=60000", Some(r#"{"match": {}, "count": 1}"#)).await.unwrap()["matched"], 1);
+}
+
+#[tokio::test]
+async fn an_upload_too_big_to_read_gets_an_answer_and_leaves_a_flow() {
+    // [90]
+    let h = harness("version: 1\ntargets: [localhost]\nallow_writes: [{ method: PUT, path: /put }]\nexpect: [{ name: sent, match: { method: PUT, path: /put }, count: 4 }]\n", false).await;
+    let big = tempfile::NamedTempFile::new().unwrap();
+    for (n, (version, size)) in [("--http1.1", 8 * 1024 * 1024 + 1), ("--http2", 30_000_000), ("--http1.1", 8 * 1024 * 1024)].into_iter().enumerate() {
+        std::fs::write(big.path(), vec![b'x'; size]).unwrap();
+        let out = tokio::process::Command::new("curl")
+            .args(["-sk", "-m", "30", version, "-w", "\n%{http_code}", "--noproxy", "", "--proxy", &format!("http://{}", h.proxy), "-T", big.path().to_str().unwrap(), &format!("https://localhost:{}/put", h.upstream_port)])
+            .output()
+            .await
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let flow = flow_number(&h, n + 1).await;
+        if size > 8 * 1024 * 1024 {
+            assert!(out.status.success() && said.ends_with("\n413") && said.contains("blocked-by-fault-proxy") && said.contains("8 MB"), "{version} {size}: {out:?}");
+            assert_eq!((&flow["outcome"], &flow["status"], &flow["path"]), (&"blocked".into(), &413.into(), &"/put".into()), "{flow}");
+            assert!(flow["reason"].as_str().unwrap().contains("8 MB"), "{flow}");
+        } else {
+            assert_eq!(flow["outcome"], "forwarded", "exactly 8 MB goes through: {flow} {out:?}");
+        }
+    }
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 1, "only the one that fits was sent");
+    // curl notices an answer while it sends. Many apps look only when they have sent everything.
+    let slow_to_look = format!("PUT /put HTTP/1.1\r\nHost: localhost\r\nContent-Length: 20000000\r\nConnection: close\r\n\r\n{}", "x".repeat(20_000_000));
+    let reply = https(&h, &h.proxy_ca, &slow_to_look).await.expect("the answer isn't lost");
+    assert!(reply.starts_with("HTTP/1.1 413"), "{reply}");
+    let v = h.control.ok("POST", "/v1/sessions/default/verify", None).await.unwrap();
+    assert_eq!((&v["passed"], &v["requests"]), (&true.into(), &4.into()), "the app did send them: {v}");
+    assert_eq!(h.control.ok("POST", "/v1/sessions/default/wait?since=60000", Some(r#"{"match": {"method": "PUT"}, "count": 4}"#)).await.unwrap()["matched"], 4);
+}

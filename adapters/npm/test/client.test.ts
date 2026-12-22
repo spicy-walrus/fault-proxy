@@ -69,9 +69,10 @@ test("health matches its contract and names the sessions in use", async () => {
   const health = await fp.health();
   assert.ok(isHealth(health), ajv.errorsText(isHealth.errors));
   assert.equal(health.started_by, "cli");
-  assert.ok(health.active_sessions.includes("npm-health"));
+  assert.equal(health.open_connections, 0);
+  assert.ok(health.active_sessions?.includes("npm-health"));
   await s.end();
-  assert.ok(!(await fp.health()).active_sessions.includes("npm-health"));
+  assert.ok(!(await fp.health()).active_sessions?.includes("npm-health"));
   assert.ok(!isHealth({ ...health, active_sessions: true }));
 });
 

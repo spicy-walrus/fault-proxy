@@ -7,6 +7,9 @@ import { join } from "node:path";
 import type { Flow, FlowsReply, HealthReply, Match, Rule } from "./contract.ts";
 export type { Flow, FlowsReply, HealthReply, Match, Problem, Rule } from "./contract.ts";
 
+type NewInHealth = "started_by" | "open_connections" | "active_sessions";
+export type Health = Omit<HealthReply, NewInHealth> & Partial<Pick<HealthReply, NewInHealth>>;
+
 export interface ConnectOptions {
   /** Control API address, default $FAULT_PROXY_CONTROL or 127.0.0.1:8790. */
   control?: string;
@@ -109,8 +112,8 @@ export class FaultProxy {
     return parsed as T;
   }
 
-  /** The reply of a daemon this client's age: an older one leaves out the newer fields (read them as unknown, not idle). */
-  health(): Promise<HealthReply> {
+  /** An older daemon leaves out the optional fields: read a missing one as unknown, not idle. */
+  health(): Promise<Health> {
     return this.call("GET", "/v1/health");
   }
 

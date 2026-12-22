@@ -12,19 +12,17 @@ The CLI and the MCP server are clients of this API. They cover most of it, with 
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/health` | `version`, `proxy` (its address), `ca_sha256`, `sessions` (names), `orphaned_flows` (requests and stream completions whose session had ended; recorded nowhere), `features` (e.g. `har_share`: clients check it before ending a session with a share-safe HAR), `started_by` (the `serve --started-by` label, `cli` without one), `active_sessions` (names of the sessions in use; empty = idle) |
+| GET | `/v1/health` | `version`, `proxy` (its address), `ca_sha256`, `sessions` (names), `orphaned_flows` (requests and stream completions whose session had ended; recorded nowhere), `features` (e.g. `har_share`: clients check it before ending a session with a share-safe HAR), `started_by` (the `serve --started-by` label, `cli` without one), `open_connections` (proxy connections open now), `active_sessions` (names of the sessions used lately) |
 
-A session is in `active_sessions` while a proxy connection to it is open, or when its last use is within its ttl (30
-minutes for `default`; with ttl 0, until it is ended). Use is proxied traffic, creating the session, and any other API
-call on it that isn't a GET. Reading isn't use, and `/v1/health` touches no session, so polling it neither makes the
-daemon look busy nor keeps a session alive.
+`active_sessions` lists the sessions used within their ttl (30 minutes for `default`; with ttl 0, until ended). Use is
+proxied traffic, creating the session, or any API call on it that isn't a GET. `open_connections` counts every proxy
+connection, over WireGuard too, including one whose session has ended: it is still served. Reading changes
+neither, so polling `/v1/health` never makes the daemon look busy or keeps a session alive.
 
-This is what the daemon sees, not who is there: every API client has the same secret, so it can't tell yours from
-another's. Before stopping a daemon you started, leave out the sessions you created (work in your own, not
-`default`); any other name means someone else may need it. It can't see a device that is set to use the proxy but
-has sent nothing lately, or rules loaded with `serve --rules` that no request has reached. An open connection counts for the session its
-port, peer or address picks, whatever `X-Fault-Session` its requests carry. A daemon too old to send the field is
-unknown, not idle.
+**Before stopping a daemon,** a program should be sure it started that process itself (`started_by` is a label, not proof),
+and ask its user if `open_connections` isn't 0, `active_sessions` isn't empty, or `sessions` has any name but `default`.
+Even with none of those, someone may be only watching, or a device may be set to use the proxy and quiet for now: these
+fields give reasons to ask, never proof that it is safe. A daemon too old to send them is unknown, not idle.
 
 ## Sessions
 

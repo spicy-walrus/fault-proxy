@@ -570,11 +570,10 @@ async fn health_names_the_sessions_in_use_and_looking_is_not_use() {
     assert_eq!(active().await, serde_json::json!(["default"]), "an API call that isn't a read");
     unuse("default");
     https(&h, &h.proxy_ca, &get("/v1/bills")).await.unwrap();
-    // The connection's own hold goes a moment after the client sees it close: wait it out, so only traffic is left.
-    let connected = || Arc::strong_count(&h.shared.sessions.lock().unwrap().get("default").unwrap().open) > 1;
+    // A connection is counted until the daemon sees it close, a moment after the client does.
     let closed = async || {
         for _ in 0..100 {
-            if !connected() {
+            if h.shared.open_connections() == 0 {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -584,28 +583,41 @@ async fn health_names_the_sessions_in_use_and_looking_is_not_use() {
     closed().await;
     assert_eq!(active().await, serde_json::json!(["default"]), "proxied traffic");
 
-    // Connected with nothing recent recorded, decrypted (a target) and tunnelled (not one): both still in use.
-    let decrypted = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap();
     unuse("default");
-    assert_eq!(active().await, serde_json::json!(["default"]), "an open connection to a target");
-    drop(decrypted);
-    closed().await;
     assert_eq!(active().await, serde_json::json!([]));
+}
 
-    let mut tunnel = TcpStream::connect(h.proxy).await.unwrap();
-    tunnel.write_all(format!("CONNECT 127.0.0.1:{} HTTP/1.1\r\n\r\n", h.upstream_port).as_bytes()).await.unwrap();
-    for _ in 0..100 {
-        if default_summary(&h).by_outcome.contains_key("tunnelled") {
-            break;
+#[tokio::test]
+async fn health_counts_every_open_connection_even_after_its_session_ends() {
+    let h = harness(TARGET, true).await;
+    let open = async || h.control.ok("GET", "/v1/health", None).await.unwrap()["open_connections"].as_u64().unwrap();
+    let becomes = async |n: u64| {
+        for _ in 0..100 {
+            if open().await == n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(default_summary(&h).by_outcome.get("tunnelled"), Some(&1));
-    unuse("default");
-    assert_eq!(active().await, serde_json::json!(["default"]), "an open tunnel");
-    drop(tunnel);
-    closed().await;
-    assert_eq!(active().await, serde_json::json!([]), "idle again");
+        panic!("open_connections is {}, not {n}", open().await);
+    };
+    assert_eq!(open().await, 0);
+
+    let unfinished = TcpStream::connect(h.proxy).await.unwrap();
+    becomes(1).await; // connected, nothing sent yet
+    drop(unfinished);
+    becomes(0).await;
+
+    let lane = serde_json::json!({"name": "lane", "client": {"port": 0}, "document": TARGET}).to_string();
+    let port = h.control.ok("POST", "/v1/sessions", Some(&lane)).await.unwrap()["port"].as_u64().unwrap() as u16;
+    let mut tls = tls_via(([127, 0, 0, 1], port).into(), h.upstream_port, &h.proxy_ca).await.unwrap();
+    h.control.ok("DELETE", "/v1/sessions/lane", None).await.unwrap();
+    assert_eq!(open().await, 1, "its session has ended, its connection hasn't");
+    tls.write_all(get("/v1/bills").as_bytes()).await.unwrap();
+    let mut first = [0; 12];
+    tls.read_exact(&mut first).await.unwrap();
+    assert_eq!(&first, b"HTTP/1.1 200", "still served");
+    drop(tls);
+    becomes(0).await;
 }
 
 #[tokio::test]

@@ -93,9 +93,10 @@ pub struct HealthReply {
     features: Vec<String>,
     /// The label `serve --started-by` was given; `cli` without one.
     started_by: String,
-    /// The sessions in use, by anyone: a proxy connection is open, or there was traffic or an API call that isn't
-    /// only a read within the session's ttl (30 minutes for `default`). Empty: idle. The daemon can't tell its API
-    /// clients apart, so leave out the sessions you created yourself.
+    /// Proxy connections open now, including any whose session has ended.
+    open_connections: usize,
+    /// The sessions used within their ttl (30 minutes for `default`), by anyone: proxied traffic, or an API call that
+    /// isn't only a read. Empty doesn't mean nobody needs the daemon.
     active_sessions: Vec<String>,
 }
 
@@ -214,6 +215,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 orphaned_flows,
                 features: vec!["har_share".into()],
                 started_by: shared.config.started_by.clone(),
+                open_connections: shared.open_connections(),
                 active_sessions,
             }))
         }

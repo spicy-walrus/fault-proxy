@@ -439,7 +439,7 @@ async fn route_stream<S>(mut phone: S, mut dst: SocketAddr, shared: Arc<Shared>,
 where
     S: AsyncRead + AsyncWrite + proxy::Linger + Unpin + Send + 'static,
 {
-    let _open = shared.hold(&client);
+    let _open = shared.hold();
     // Peek: a CONNECT (a Wi-Fi HTTP proxy still set on the phone) and/or a TLS ClientHello, read until either is
     // whole (a hello split across packets is still read for its name), within a size and time bound.
     let mut head = read_head(&mut phone, Vec::new()).await?;
@@ -590,7 +590,7 @@ mod tests {
         let handshake = tokio_rustls::TlsConnector::from(Arc::new(config)).connect(ServerName::try_from("api.example.com").unwrap(), client_io);
         let tls = tokio::time::timeout(Duration::from_secs(10), handshake).await.expect("in time");
         assert!(tls.is_ok(), "decrypted with a leaf for api.example.com: {:?}", tls.as_ref().err());
-        assert_eq!(shared.sessions.lock().unwrap().active(Instant::now()), ["default"], "a connected phone is use, before any request");
+        assert_eq!(shared.open_connections(), 1, "a connected phone counts before any request");
     }
 
     /// The same handshake carried in two TLS records, the first with `first` bytes of it.

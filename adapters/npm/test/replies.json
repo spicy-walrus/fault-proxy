@@ -104,7 +104,7 @@
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "properties": {
       "active_sessions": {
-        "description": "The sessions in use, by anyone: a proxy connection is open, or there was traffic or an API call that isn't\nonly a read within the session's ttl (30 minutes for `default`). Empty: idle. The daemon can't tell its API\nclients apart, so leave out the sessions you created yourself.",
+        "description": "The sessions used within their ttl (30 minutes for `default`), by anyone: proxied traffic, or an API call that\nisn't only a read. Empty doesn't mean nobody needs the daemon.",
         "items": {
           "type": "string"
         },
@@ -119,6 +119,12 @@
           "type": "string"
         },
         "type": "array"
+      },
+      "open_connections": {
+        "description": "Proxy connections open now, including any whose session has ended.",
+        "format": "uint",
+        "minimum": 0,
+        "type": "integer"
       },
       "orphaned_flows": {
         "description": "Requests and stream completions whose session had ended: recorded nowhere, only counted.",
@@ -153,6 +159,7 @@
       "orphaned_flows",
       "features",
       "started_by",
+      "open_connections",
       "active_sessions"
     ],
     "title": "HealthReply",

@@ -83,11 +83,13 @@ pub struct Shared {
     pub ca: Arc<Ca>,
     pub config: ProxyConfig,
     pub scope: WeakScope,
+    /// Each open proxy connection holds a clone from its first byte to its last, even after its session has ended.
+    open: Arc<()>,
 }
 
 impl Shared {
     pub fn new(sessions: Sessions, ca: Arc<Ca>, config: ProxyConfig, scope: WeakScope) -> Self {
-        Self { sessions: Mutex::new(sessions), ca, config, scope }
+        Self { sessions: Mutex::new(sessions), ca, config, scope, open: Arc::default() }
     }
 
     /// Record a flow in the session instance it arrived under (None if that instance has gone).
@@ -113,10 +115,14 @@ impl Shared {
         self.sessions.lock().map(|s| s.pick_instance(client, header)).unwrap_or(0)
     }
 
-    /// Marks the client's session as having an open connection until the result is dropped. A connection doesn't know
-    /// the session header its requests may carry, so those count for the session the connection itself lands in.
-    pub fn hold(&self, client: &Client) -> Option<Arc<()>> {
-        self.sessions.lock().ok().and_then(|s| s.get(&s.pick(client, None)).map(|s| s.open.clone()))
+    /// Counts a proxy connection as open until the result is dropped.
+    pub fn hold(&self) -> Arc<()> {
+        self.open.clone()
+    }
+
+    /// Proxy connections open now, in any session or one that has ended.
+    pub fn open_connections(&self) -> usize {
+        Arc::strong_count(&self.open) - 1
     }
 
     /// Decrypt this host? Yes if any session targets it.
@@ -152,6 +158,7 @@ pub fn parse_connect(head: &[u8]) -> Option<(String, u16, usize)> {
 }
 
 async fn handle_connection(mut sock: TcpStream, client: Client, shared: Arc<Shared>) -> Result<()> {
+    let _open = shared.hold();
     let started = Instant::now();
     let mut head = Vec::with_capacity(1024);
     let mut buf = [0u8; 2048];
@@ -173,7 +180,6 @@ async fn handle_connection(mut sock: TcpStream, client: Client, shared: Arc<Shar
         sock.write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\ncontent-length: 39\r\nconnection: close\r\n\r\nfault-proxy accepts only CONNECT here\r\n").await?;
         return Ok(());
     };
-    let _open = shared.hold(&client);
     let leftover = head[used..].to_vec();
     sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
     if shared.any_targets(&host) {

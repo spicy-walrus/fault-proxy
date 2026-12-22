@@ -198,9 +198,8 @@ export interface Flow {
 
 export interface HealthReply {
   /**
-   * The sessions in use, by anyone: a proxy connection is open, or there was traffic or an API call that isn't
-   * only a read within the session's ttl (30 minutes for `default`). Empty: idle. The daemon can't tell its API
-   * clients apart, so leave out the sessions you created yourself.
+   * The sessions used within their ttl (30 minutes for `default`), by anyone: proxied traffic, or an API call that
+   * isn't only a read. Empty doesn't mean nobody needs the daemon.
    */
   active_sessions: string[];
   ca_sha256: string;
@@ -208,6 +207,10 @@ export interface HealthReply {
    * What a client may need to check before a step it can't undo (ending a session).
    */
   features: string[];
+  /**
+   * Proxy connections open now, including any whose session has ended.
+   */
+  open_connections: number;
   /**
    * Requests and stream completions whose session had ended: recorded nowhere, only counted.
    */

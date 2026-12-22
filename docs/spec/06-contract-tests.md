@@ -148,7 +148,7 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 76. An app that leaves before its answer leaves one `abandoned` flow, over HTTP/1.1 and HTTP/2, with how long it waited and whether
     the request was sent, may have been received, or was answered.
 77. It uses up the rule, counts for expectations as any request does, and ends a wait that doesn't ask for a status.
-78. An unused connection or a cancelled upload leaves none. A connection closed by a fault on another request is `dropped`, never `abandoned`.
+78. An unused connection leaves none. A cancelled upload leaves one too, without a rule, and counts for no expectation. A connection closed by a fault on another request is `dropped`, never `abandoned`.
 79. A changed answer the app gave up on is used up. Its row reads `abandoned` and names the change, and the next answer is unchanged.
 80. A write changed to an error stays changed when the app leaves, and none is sent.
 81. A `truncate` that cut nothing leaves one row when the app leaves meanwhile: `forwarded` with a `reason`, or `abandoned`.

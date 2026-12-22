@@ -5,6 +5,7 @@ valid:
   - doc: { version: 1, name: "My scenario", targets: [API.example.com, "*.Shop.test.", localhost, my_host, 192.0.2.1, "::1", "2001:db8::1", api.example.com, 1password.com] }
   - doc: { version: 1, allow_writes: [{ host: localhost, method: [POST, put], path: "/**" }] }
   - doc: { version: 1, expect: [{ name: none, match: {}, count: 0 }, { name: some, match: { path: / }, count: { min: 1 } }] }
+  - rule: { match: { method: [PURGE, mkcalendar, Get, M-SEARCH] }, pass: true }
   - rule: { match: {}, pass: true }
   - rule: { match: { method: get, path: "/a/{id}/**", query: { a: x, b: { present: false } }, headers: { X-App: "1" }, body: [] }, block: { status: 451 } }
   - rule: { match: { method: PROPFIND, body: [{ pointer: "", exists: true }, { pointer: /a~1b/~0, equals: 1, exists: true }] }, respond: { sequence: [{ status: 503 }, { body: null }] } }
@@ -50,10 +51,10 @@ invalid:
   - { rejects: "count needs min or max", doc: { version: 1, expect: [{ name: e, match: {}, count: {} }] } }
   - { rejects: "regex", rule: { match: { headers: { a: { regex: x, flags: i } } }, pass: true } }
   - { rejects: "present", rule: { match: { query: { a: { present: true, value: x } } }, pass: true } }
-  - { rejects: 'no such method "GETT": did you mean "GET"?', rule: { match: { method: GETT }, pass: true } }
-  - { rejects: 'no such method "FETCHING" (', rule: { match: { method: [GET, FETCHING] }, pass: true } }
+  - { rejects: 'not a method: "GET, PUT"', rule: { match: { method: "GET, PUT" }, pass: true } }
+  - { rejects: 'not a method: ""', rule: { match: { method: [GET, ""] }, pass: true } }
   - { rejects: "method: an empty list matches nothing", rule: { match: { method: [] }, pass: true } }
-  - { rejects: 'allow_writes[0]: no such method "PSOT"', doc: { version: 1, allow_writes: [{ method: PSOT, path: / }] } }
+  - { rejects: 'allow_writes[0]: not a method: "POST /pay"', doc: { version: 1, allow_writes: [{ method: "POST /pay", path: / }] } }
   - { rejects: "fail.alert", rule: { match: {}, fail: { kind: tls_alert, alert: nope } } }
   - { rejects: "fail.error_code", rule: { match: {}, fail: { kind: h2_rst_stream, error_code: nope } } }
   - { rejects: "fail.dns_answer", rule: { match: {}, fail: { kind: dns_fail, dns_answer: nope } } }

@@ -556,9 +556,8 @@ fn is_host(text: &str) -> bool {
         && !name.rsplit('.').next().is_some_and(|l| l.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// The methods a rule can name, in any case: HTTP's own and WebDAV's.
-const METHODS: [&str; 18] =
-    ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE", "TRACE", "QUERY", "PROPFIND", "PROPPATCH", "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK", "REPORT", "SEARCH"];
+/// The methods whose typing slips are refused. Any other word may be a real method: `PURGE`, `MKCALENDAR`, or an API's own.
+const METHODS: [&str; 7] = ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"];
 
 fn method_problem(m: &Methods) -> Option<String> {
     let list = match m {
@@ -566,7 +565,22 @@ fn method_problem(m: &Methods) -> Option<String> {
         Methods::Many(list) if list.is_empty() => return Some("method: an empty list matches nothing".into()),
         Methods::Many(list) => list,
     };
-    list.iter().find(|m| !METHODS.contains(&m.to_ascii_uppercase().as_str())).map(|m| format!("no such method {m:?}{}", meant(&m.to_ascii_uppercase(), &METHODS, "known are")))
+    list.iter().find_map(|m| {
+        if !m.starts_with(|c: char| c.is_ascii_alphabetic()) || !m.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+            return Some(format!("not a method: {m:?} (write one, as in GET, or a list)"));
+        }
+        let of = METHODS.iter().find(|of| is_slip(&m.to_ascii_uppercase(), of))?;
+        Some(format!("no such method {m:?}: did you mean {of:?}?"))
+    })
+}
+
+/// Whether `typed` is `word` with one letter doubled, missing, or swapped with the next. Any more, and `LINK`, `LIST` or `SET` is one.
+fn is_slip(typed: &str, word: &str) -> bool {
+    (0..word.len()).any(|i| {
+        let (before, letter, after) = (&word[..i], &word[i..=i], &word[i + 1..]);
+        let swapped = after.get(..1).is_some_and(|next| typed == [before, next, letter, &after[1..]].concat());
+        swapped || typed == [before, after].concat() || typed == [before, letter, letter, after].concat()
+    })
 }
 
 fn status_problem(s: u16) -> Option<String> {

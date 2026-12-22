@@ -554,7 +554,15 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     let (mut parts, body) = req.into_parts();
     let header = parts.headers.remove(HEADER).and_then(|v| v.to_str().ok().map(str::to_string)); // ours: never forwarded
     let session = shared.pick(&client, header.as_deref());
+    // An app that leaves before all of it is here ends this, over HTTP/2 without a word.
+    let mut uploading = Unanswered {
+        flow: Some(NewFlow { host: host.clone(), port: (port != 443).then_some(port), method: Some(method.clone()), path: Some(path.clone()), outcome: "abandoned".into(), ..Default::default() }),
+        before: false, after: false, progress: Arc::default(), abort: abort.clone(), shared: shared.clone(), session, started,
+    };
     let read = read_up_to(body, MAX_BODY, UPLOAD_LIMIT).await;
+    if read.rest.is_some() || read.whole {
+        uploading.flow = None;
+    }
     if read.rest.is_some() {
         return Ok(too_big(&shared, session, engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: None, body_len: read.data.len() }, port, started));
     }

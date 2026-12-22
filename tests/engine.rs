@@ -906,6 +906,20 @@ fn an_address_written_another_way_is_refused_as_hosts_are_compared_as_text() {
 }
 
 #[test]
+fn an_unknown_method_is_only_refused_when_it_is_a_slip_of_a_common_one() {
+    let says = |m: &str| rules::parse(&format!("version: 1\nallow_writes: [{{ method: '{m}', path: / }}]\nrules: [{{ match: {{ method: '{m}' }}, pass: true }}]\n")).map_err(|e| e.to_string());
+    // Near a common one, some of them, and real: 0.3.0 let their writes through.
+    for real in ["PURGE", "MKCALENDAR", "LINK", "UNLINK", "PUSH", "PULL", "LIST", "SET", "MGET", "POLL", "SEND", "VERSION-CONTROL", "M-SEARCH", "purge", "X_1"] {
+        assert!(says(real).is_ok(), "{real}: {:?}", says(real));
+    }
+    // The schema accepts these: a pattern for every slip would say nothing to a reader.
+    for (slip, meant) in [("GETT", "GET"), ("PSOT", "POST"), ("PTU", "PUT"), ("DELET", "DELETE"), ("eDLETE", "DELETE"), ("pacth", "PATCH"), ("HEEAD", "HEAD"), ("OPTION", "OPTIONS")] {
+        let why = says(slip).unwrap_err();
+        assert_eq!(why.matches(&format!("no such method {slip:?}: did you mean {meant:?}?")).count(), 2, "{slip}: {why}");
+    }
+}
+
+#[test]
 fn only_near_words_are_suggested() {
     let says = |key: &str| rules::parse(&format!("version: 1\nrules: [{{ match: {{}}, pass: true, {key}: 1 }}]\n")).unwrap_err().to_string();
     for (typed, meant) in [("limist", "limits"), ("ilmits", "limits"), ("Limits", "limits"), ("dis", "id"), ("discription", "description"), ("machttt", "match"), ("throtle", "throttle")] {

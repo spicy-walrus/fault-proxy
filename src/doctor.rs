@@ -215,9 +215,14 @@ fn traffic(d: &Device) -> Vec<Check> {
         const TRUST: &str = "trust the CA on the device, and in the app's debug build on Android (docs/testable-apps.md); an app that pins its certificate can't be decrypted";
         const ENDED: &str = "A TLS connection ended before the app sent a request.";
         let (problem, detail, fix) = match f.alert.as_deref() {
+            Some(alert) if REFUSALS.contains(&alert) && d.ca_placed => (
+                "Our certificate was refused, though the CA is on this device.",
+                format!("{} {ago} s ago: the TLS alert was {alert}. device attach put the CA in the user store, but not every app looks there", f.host),
+                "If it was Chrome or a web page in an app: close that app fully and open it again, as it may have read the store before the CA was there. If it was an app of yours, its debug build must trust user CAs (docs/testable-apps.md); one that pins its certificate can't be decrypted".into(),
+            ),
             Some(alert) if REFUSALS.contains(&alert) => ("An app refused our certificate.", format!("{} {ago} s ago: the app answered with the TLS alert {alert}", f.host), TRUST.to_string()),
             Some(alert) => (ENDED, format!("{} {ago} s ago: the app sent the TLS alert {alert}, which doesn't blame the certificate", f.host), "try the request again; if it keeps failing, look up that alert".into()),
-            None => (ENDED, format!("{} {ago} s ago, and the app gave no reason: it may have refused our certificate (one that pins its own often leaves like this), cancelled the request, never used the connection, or offered no TLS version or cipher we have", f.host), format!("try the request again. If every one ends like this: {TRUST}")),
+            None => (ENDED, format!("{} {ago} s ago, and the app gave no reason: it may have refused our certificate (one that pins its own often leaves like this), cancelled the request, didn't need the connection, or offered no TLS version or cipher we have", f.host), format!("try the request again. If every one ends like this: {TRUST}")),
         };
         out.push(bad(Kind::TlsHandshake, &format!("tls {}", d.id), Status::Warn, problem, detail, &fix));
     }
@@ -345,10 +350,13 @@ async fn android(lan: Option<IpAddr>, ports: &[u16], ours: &[&str]) -> Vec<Check
     let Some(list) = run_cmd("adb", &["devices"]).await else { return Vec::new() };
     let mut out = Vec::new();
     for serial in list.lines().skip(1).filter_map(|l| l.strip_suffix("\tdevice")) {
-        // The proxy in effect, global or this Wi-Fi network's (Android keeps a Wi-Fi proxy per network).
-        let dump = run_cmd("adb", &["-s", serial, "shell", "dumpsys", "connectivity"]).await.unwrap_or_default();
-        let global = dump.lines().any(|l| l.trim().starts_with("Global proxy: [")); // a Wi-Fi proxy shows "none" here
-        let check = android_proxy(serial, &effective_proxy(&dump), global, lan, ports);
+        let (dumpsys, get) = (["-s", serial, "shell", "dumpsys", "connectivity"], ["-s", serial, "shell", "settings", "get", "global", "http_proxy"]);
+        let (dump, setting) = tokio::join!(run_cmd("adb", &dumpsys), run_cmd("adb", &get));
+        let Some((proxy, global)) = effective_proxy(&dump.unwrap_or_default(), setting.as_deref()) else {
+            out.push(bad(Kind::AndroidProxy, &format!("android {serial}"), Status::Warn, "This device's proxy can't be read.", "neither its settings nor its connectivity dump says whether it has one", "if its requests fail, look on the device: Wi-Fi → this network → Proxy").on(devices::android_id(serial)));
+            continue;
+        };
+        let check = android_proxy(serial, &proxy, global, lan, ports);
         // A global proxy on a device we attached is undone by detaching, which knows what was there before.
         let detach = global && check.status != Status::Ok && ours.contains(&serial);
         out.push(if detach { check.run(&["device", "detach", "--", serial]) } else { check });
@@ -356,15 +364,34 @@ async fn android(lan: Option<IpAddr>, ports: &[u16], ours: &[&str]) -> Vec<Check
     out
 }
 
-/// `ProxyTracker`'s "Default proxy: [host] port ..." line as `host:port`, or "" when there is none.
-pub fn effective_proxy(dumpsys: &str) -> String {
-    // A global proxy (settings global http_proxy) wins over the network's own; Android lists it first.
-    let read = |key: &str| {
-        let line = dumpsys.lines().find_map(|l| l.trim().strip_prefix(key))?.trim();
-        let (host, rest) = line.strip_prefix('[')?.split_once(']')?; // "none" / "null" has no brackets
-        rest.split_whitespace().next().map(|port| format!("{host}:{port}"))
+/// The proxy in effect as `host:port` ("" when there is none), and whether it is the global one (`settings global http_proxy`),
+/// not the network's own (Android keeps a Wi-Fi proxy per network). None: nothing here says.
+pub fn effective_proxy(dumpsys: &str, setting: Option<&str>) -> Option<(String, bool)> {
+    // "[host] port ..." when set, else "none" or "null". Anything else (a PAC script) can't be told.
+    let read = |value: &str| match value.trim() {
+        "none" | "null" => Some(String::new()),
+        set => {
+            let (host, rest) = set.strip_prefix('[')?.split_once(']')?;
+            rest.split_whitespace().next().map(|port| format!("{host}:{port}"))
+        }
     };
-    read("Global proxy:").or_else(|| read("Default proxy:")).unwrap_or_default()
+    let line = |key: &str| dumpsys.lines().find_map(|l| l.trim().strip_prefix(key));
+    let global = line("Global proxy:");
+    if let Some(proxy) = global.and_then(read).filter(|p| !p.is_empty()) {
+        return Some((proxy, true));
+    }
+    if let Some(default) = line("Default proxy:").or(global) {
+        return read(default).map(|p| (p, false));
+    }
+    // Some versions (Android 13 and 15, not 17) print neither line: the setting itself, then the entry of the network in use.
+    let setting = setting?.trim();
+    if !matches!(setting, "" | "null" | ":0") {
+        return Some((setting.into(), true));
+    }
+    let used = format!("NetworkAgentInfo{{network{{{}}}", line("Active default network:")?.trim());
+    let (_, link) = dumpsys.lines().find(|l| l.trim().starts_with(&used))?.split_once("lp{{")?;
+    let link = link.split("}}").next()?;
+    link.split_once("HttpProxy:").map_or(Some(String::new()), |(_, p)| read(p)).map(|p| (p, false))
 }
 
 pub fn android_proxy(serial: &str, proxy: &str, global: bool, lan: Option<IpAddr>, ports: &[u16]) -> Check {
@@ -372,7 +399,7 @@ pub fn android_proxy(serial: &str, proxy: &str, global: bool, lan: Option<IpAddr
     let name = format!("android {serial}");
     let id = devices::android_id(serial);
     if proxy.is_empty() || proxy == ":0" || proxy == "null" {
-        return good(KIND, &name, "no global proxy").on(id);
+        return good(KIND, &name, "no proxy").on(id);
     }
     let put = |value: &str| format!("adb -s {serial} shell settings put global http_proxy {value}");
     let paste = pasteable(serial) && pasteable(proxy);
@@ -489,11 +516,18 @@ mod tests {
 
     #[test]
     fn effective_proxy_reads_dumpsys() {
-        assert_eq!(effective_proxy("ProxyTracker:\n  Global proxy: none\n  Default proxy: [192.168.68.53] 9090 xl=\n"), "192.168.68.53:9090");
-        assert_eq!(effective_proxy("ProxyTracker:\n  Global proxy: none\n  Default proxy: null\n"), "");
-        assert_eq!(effective_proxy("nothing here"), "");
+        let read = |dump: &str| effective_proxy(dump, Some(":0")).map(|(proxy, global)| format!("{proxy} {global}"));
+        assert_eq!(read("ProxyTracker:\n  Global proxy: none\n  Default proxy: [192.168.68.53] 9090 xl=\n").unwrap(), "192.168.68.53:9090 false");
+        assert_eq!(read("ProxyTracker:\n  Global proxy: none\n  Default proxy: null\n").unwrap(), " false");
+        assert_eq!(read("nothing here"), None);
+        assert_eq!(read("  Global proxy: none\n  Default proxy: PAC Script: x\n"), None);
         // Set over adb: the global line wins.
-        assert_eq!(effective_proxy("ProxyTracker:\n  Global proxy: [127.0.0.1] 52062 xl=\n  Default proxy: none\n"), "127.0.0.1:52062");
+        assert_eq!(read("ProxyTracker:\n  Global proxy: [127.0.0.1] 52062 xl=\n  Default proxy: none\n").unwrap(), "127.0.0.1:52062 true");
+        // What is in effect, not what is stored; and a setting that couldn't be read is not "none".
+        assert_eq!(effective_proxy("Global proxy: none\nDefault proxy: none\n", Some("10.0.2.2:1")), Some((String::new(), false)));
+        assert_eq!(effective_proxy("Active default network: 1\nNetworkAgentInfo{network{1} lp{{}}", None), None);
+        // Another part of the network's line may say HttpProxy too.
+        assert_eq!(read("Active default network: 1\nNetworkAgentInfo{network{1} lp{{A}} HttpProxy: [h] 1}").unwrap(), " false");
     }
 
     #[test]

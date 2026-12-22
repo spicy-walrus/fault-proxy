@@ -281,7 +281,8 @@ export class Session {
 
   /**
    * Give the app a changed answer to its next request like flow `id`: `body` is an edited copy of the kept one, `status` works
-   * without a copy. Values hidden in the copy and left alone stay real. A write is answered with this and not sent again.
+   * without a copy. Values hidden in the copy and left alone stay real. A write is answered with this and not sent; changed to
+   * an error, it stays so until disarmed (`until_undone`), as an app may retry.
    * With `arm: false`, only returns a rule to keep.
    */
   async changeAnswer(id: number, change: { body?: unknown; status?: number; arm?: boolean }): Promise<ChangeReply> {

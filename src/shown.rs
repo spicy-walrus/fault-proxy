@@ -127,6 +127,11 @@ impl ArmedRule {
                     if let Some(v) = &mut rw.merge {
                         s.json("/forward/rewrite/merge", v);
                     }
+                    for (i, check) in rw.only_if.iter_mut().enumerate() {
+                        if let Some(v) = &mut check.equals {
+                            s.pointed(&format!("/forward/rewrite/only_if/{i}/equals"), &check.pointer, v);
+                        }
+                    }
                     for (i, set) in rw.set.iter_mut().enumerate() {
                         s.pointed(&format!("/forward/rewrite/set/{i}/value"), &set.pointer, &mut set.value);
                     }
@@ -181,6 +186,7 @@ mod tests {
             ("/respond/sequence/0/body".into(), json!({"match": {}, "respond": {"sequence": [{"body": nested}]}})),
             (format!("/forward/rewrite/headers/{name}"), rewrite(json!({"headers": {name: v}}))),
             ("/forward/rewrite/merge".into(), rewrite(json!({"merge": nested}))),
+            ("/forward/rewrite/only_if/0/equals".into(), rewrite(json!({"only_if": [{"pointer": "/user", "equals": nested}]}))),
             ("/forward/rewrite/set/0/value".into(), rewrite(json!({"set": [{"pointer": format!("/{name}"), "value": [v]}]}))),
             ("/forward/rewrite/set/0/value".into(), rewrite(json!({"set": [{"pointer": "/user", "value": nested}]}))),
         ]

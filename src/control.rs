@@ -168,11 +168,16 @@ pub struct MarkReply {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Change {
-    /// An edited copy of what `GET .../body` returned.
+    /// An edited copy of what `GET .../body` returned. `null` is a body too.
+    #[serde(default, deserialize_with = "given")]
     body: Option<Value>,
     status: Option<u16>,
     #[serde(default = "yes")]
     arm: bool,
+}
+
+fn given<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
 }
 
 fn yes() -> bool {
@@ -184,6 +189,10 @@ pub struct ChangeReply {
     /// `next_answer`: the API's next answer is changed on its way to the app. `instead`: a write is answered with this and
     /// not sent.
     how: &'static str,
+    /// It answers every later request like it too, not only the next: a write changed to an error, which an app may retry.
+    until_undone: bool,
+    /// What happens next, for the person.
+    note: String,
     rule: Rule,
     /// To disarm it: `DELETE .../rules/{id}?arm=`. Absent when it was not armed.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -722,14 +731,17 @@ async fn route(req: Request, c: &Control) -> Response {
                 return problem(StatusCode::BAD_REQUEST, "status must be 200 to 599");
             }
             // Copied out under the lock, compared after it (up to 256 KB of JSON to walk).
-            let (flow, kept, capturing, keys, instance) = {
+            let (flow, kept, capturing, keys, instance, seen) = {
                 let mut g = sessions!();
                 let s = session!(g, name);
                 let Some(flow) = id.parse::<u64>().ok().and_then(|id| s.flows.get(id)) else {
                     return problem(StatusCode::NOT_FOUND, format!("no flow {id} in session {name} (the newest 10000 are kept)"));
                 };
-                (flow, s.captures.get(id.parse().unwrap_or_default()).cloned(), s.capture, s.redact.clone(), s.instance)
+                (flow.clone(), s.captures.get(id.parse().unwrap_or_default()).cloned(), s.capture, s.redact.clone(), s.instance, s.engine.can_target(&flow.host))
             };
+            if change.arm && !seen {
+                return problem(StatusCode::UNPROCESSABLE_ENTITY, format!("session {name} doesn't target {}, so no rule of its own sees that host: change it in the session that does", flow.host));
+            }
             if change.body.is_some() && kept.is_none() {
                 return problem(StatusCode::CONFLICT, if capturing {
                     format!("no answer is kept for flow {id}, so only its status can be changed: only the last 50 forwarded JSON answers up to 256 KB are")
@@ -741,7 +753,15 @@ async fn route(req: Request, c: &Control) -> Response {
                 Ok(r) => r,
                 Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e),
             };
-            let mut out = ChangeReply { how: if matches!(rule.action, rules::Action::Respond(_)) { "instead" } else { "next_answer" }, rule: rule.clone(), id: None, arm: None };
+            let instead = matches!(rule.action, rules::Action::Respond(_));
+            let until_undone = change.arm && rule.limits.times.is_none();
+            let note = match (change.arm, instead, until_undone) {
+                (false, ..) => "not armed: a rule to keep",
+                (_, false, _) => "the app's next request like it gets the API's answer with this change",
+                (_, _, true) => "every request like it is answered with this and not sent, until you undo it: an app may retry after an error",
+                (_, _, false) => "the next request like it is answered with this and not sent; the one after that goes to the API, if allow_writes allows it",
+            };
+            let mut out = ChangeReply { how: if instead { "instead" } else { "next_answer" }, until_undone, note: note.into(), rule: rule.clone(), id: None, arm: None };
             if !change.arm {
                 return reply(StatusCode::OK, json!(out));
             }

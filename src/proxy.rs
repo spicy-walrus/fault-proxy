@@ -416,8 +416,12 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         Decision::Rule { action, .. } => works_on_text(action),
         _ => false,
     };
-    if as_text {
+    // A range counts bytes: in another encoding they would be other bytes.
+    if as_text && !parts.headers.contains_key(header::RANGE) {
         parts.headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+    }
+    if let Decision::Rule { from_flow: true, .. } = &decision {
+        crate::nocache::revalidate(&method, &mut parts.headers);
     }
     let arm = match &decision {
         Decision::Rule { arm, .. } | Decision::NotAllowedThere { arm, .. } => Some(*arm),
@@ -527,6 +531,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                         let Some(first) = crate::capture::redact_json(&bytes, &keys) else { return };
                         if let Ok(mut s) = shared.sessions.lock()
                             && let Some(s) = s.by_instance_mut(session)
+                            && s.capture // turned off meanwhile: nothing more is kept
                             && s.flows.get(id).is_some()
                         {
                             // Keys added while this ran (a scenario armed): redact again with them, rarely, under the lock.
@@ -876,6 +881,9 @@ pub fn rewrite_body(body: &[u8], rw: &Rewrite) -> Result<Vec<u8>> {
         return Ok(body.to_vec());
     }
     let mut doc: Value = serde_json::from_slice(body).context("upstream body is not JSON")?;
+    if let Some(check) = rw.only_if.iter().find(|check| !check.holds(Some(&doc))) {
+        return Err(anyhow!("the answer is not as the rule expects at {}", check.pointer));
+    }
     if let Some(patch) = &rw.merge {
         merge_patch(&mut doc, patch);
     }

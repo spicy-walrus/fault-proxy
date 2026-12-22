@@ -113,6 +113,13 @@ pub struct BodyCheck {
     pub exists: Option<bool>,
 }
 
+impl BodyCheck {
+    pub fn holds(&self, body: Option<&Value>) -> bool {
+        let found = body.and_then(|b| b.pointer(&self.pointer));
+        self.exists.is_none_or(|e| found.is_some() == e) && self.equals.as_ref().is_none_or(|want| found == Some(want))
+    }
+}
+
 /// Exactly one action per rule; the key names it (`respond:`, `forward:`, …).
 #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -189,12 +196,15 @@ pub struct Rewrite {
     pub headers: BTreeMap<String, Option<String>>,
     #[serde(default = "only_200")]
     pub only_status: Vec<u16>,
+    /// Only when the real body passes all of these; otherwise it is passed on as it came.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub only_if: Vec<BodyCheck>,
 }
 
 impl Rewrite {
-    /// Whether it changes the body, not only the status and headers.
+    /// Whether it needs the body: to change it, or to check it first.
     pub fn changes_body(&self) -> bool {
-        self.merge.is_some() || !self.set.is_empty()
+        self.merge.is_some() || !self.set.is_empty() || !self.only_if.is_empty()
     }
 }
 

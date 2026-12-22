@@ -143,6 +143,10 @@ export interface Rewrite {
     [k: string]: string | null;
   };
   merge?: unknown;
+  /**
+   * Only when the real body passes all of these; otherwise it is passed on as it came.
+   */
+  only_if?: BodyCheck[];
   only_status?: number[];
   set?: PointerSet[];
   status?: number | null;
@@ -294,7 +298,15 @@ export interface ChangeReply {
    * To disarm it: `DELETE .../rules/{id}?arm=`. Absent when it was not armed.
    */
   id?: string;
+  /**
+   * What happens next, for the person.
+   */
+  note: string;
   rule: Rule;
+  /**
+   * It answers every later request like it too, not only the next: a write changed to an error, which an app may retry.
+   */
+  until_undone: boolean;
 }
 export interface DeletedRun {
   deleted: string;

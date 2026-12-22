@@ -406,6 +406,13 @@
             "type": "object"
           },
           "merge": true,
+          "only_if": {
+            "description": "Only when the real body passes all of these; otherwise it is passed on as it came.",
+            "items": {
+              "$ref": "#/$defs/BodyCheck"
+            },
+            "type": "array"
+          },
           "only_status": {
             "default": [
               200
@@ -584,12 +591,22 @@
           "string"
         ]
       },
+      "note": {
+        "description": "What happens next, for the person.",
+        "type": "string"
+      },
       "rule": {
         "$ref": "#/$defs/Rule"
+      },
+      "until_undone": {
+        "description": "It answers every later request like it too, not only the next: a write changed to an error, which an app may retry.",
+        "type": "boolean"
       }
     },
     "required": [
       "how",
+      "until_undone",
+      "note",
       "rule"
     ],
     "title": "ChangeReply",
@@ -1821,6 +1838,13 @@
             "type": "object"
           },
           "merge": true,
+          "only_if": {
+            "description": "Only when the real body passes all of these; otherwise it is passed on as it came.",
+            "items": {
+              "$ref": "#/$defs/BodyCheck"
+            },
+            "type": "array"
+          },
           "only_status": {
             "default": [
               200

@@ -74,14 +74,16 @@ forward:
     set: [{ pointer: /data/items, value: [] }]
     headers: { x-debug: fault-proxy }
     only_status: [200]           # only rewrite when upstream returned one of these (default: 200)
+    only_if: [{ pointer: /data/id, equals: 7 }]   # only when the real body passes these checks, as in match.body
 ```
 
 A rewrite of `status` or `headers` only never reads the body: it streams through as it comes, however big or
 long-lived. A `merge` or `set` needs the whole body, up to 8 MB. If it can't be done (the body isn't JSON, a
 pointer is missing, the body is over 8 MB or ends with an error), the original is passed on whole (what was read
 first, then the rest) and the flow is marked `rewrite-skipped`; the rule's `on_error: fail` turns that into a 502.
+A body that fails `only_if` is passed on the same way.
 The flow's `reason` says why. For a `merge` or `set`, the backend is asked for an uncompressed reply
-(`Accept-Encoding: identity`), whatever the app asked for. If it compresses anyway, the rewrite can't be done.
+(`Accept-Encoding: identity`), whatever the app asked for, unless it asked for a range. If it compresses anyway, the rewrite can't be done.
 
 Every reply passed on from a backend, with a rule or without, loses its `Alt-Svc` header: it invites the app to HTTP/3,
 which goes past the proxy. One that a rule sets stays.

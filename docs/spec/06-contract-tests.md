@@ -124,6 +124,13 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 64. A change can be returned as a rule to keep, with `{id}` in its path and nothing armed.
 65. A saved run holds neither the host nor the path of a change.
 66. A session that keeps answers asks for uncompressed ones and keeps them, whatever the app asked for. Others ask as the app did.
+67. An edit in a list lands on the item that was edited, or the answer passes unchanged with a reason. Rows with hidden values
+    can't be reordered.
+68. Numbers that an editor in JavaScript rounds are not edits, and reach the app as the API sent them.
+69. An app that revalidates gets the change, not a 304. A request for a range keeps its `Accept-Encoding`.
+70. A write changed to a status of 400 or more is never sent, however often the app retries, until it is undone.
+71. A change that no rule of its session could make is refused.
+72. A later change for the same request replaces the earlier one. A new field whose parent is gone is not added.
 
 ## MCP
 

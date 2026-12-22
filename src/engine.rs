@@ -33,7 +33,8 @@ pub struct Request<'a> {
 #[allow(clippy::large_enum_variant)] // one per request, never stored in bulk
 pub enum Decision {
     /// A rule handles it. For `respond`, `answer` is the one to send (sequences already advanced).
-    Rule { arm: u64, rule_id: String, action: Action, answer: Option<Answer> },
+    /// `from_flow`: it was made from an answer, to change the next one.
+    Rule { arm: u64, rule_id: String, action: Action, answer: Option<Answer>, from_flow: bool },
     /// No rule: forward unchanged.
     Forward,
     /// A write that a rule would send to another server (`forward.to`), which no `allow_writes` entry names. It stops
@@ -303,10 +304,16 @@ impl Engine {
         Ok(id)
     }
 
-    /// Arm a rule made from a flow ahead of everything, in place of an earlier one from the same flow.
+    /// Whether a rule for `host` would see its requests here. Without a list of targets, the rule makes it one.
+    pub fn can_target(&self, host: &str) -> bool {
+        self.targets.is_empty() || self.is_target(host)
+    }
+
+    /// Arm a rule made from a flow ahead of everything, in place of an earlier one for the same request.
     pub fn arm_from_flow(&mut self, rule: Rule, now: Instant) -> Result<String, String> {
-        if let Some(id) = &rule.id {
-            self.disarm(id);
+        let earlier: Vec<String> = self.rules.iter().filter(|r| r.from_flow && r.rule.matcher == rule.matcher).map(|r| r.id.clone()).collect();
+        for id in earlier {
+            self.disarm(&id);
         }
         let id = self.arm(rule, true, now)?;
         self.rules[0].from_flow = true;
@@ -542,7 +549,7 @@ impl Engine {
                 Action::Respond(resp) => Some(resp.answer.clone()),
                 _ => None,
             };
-            return Decision::Rule { arm: r.arm, rule_id: r.id.clone(), action: r.rule.action.clone(), answer };
+            return Decision::Rule { arm: r.arm, rule_id: r.id.clone(), action: r.rule.action.clone(), answer, from_flow: r.from_flow };
         }
         if write_blocked {
             return Decision::Blocked;
@@ -799,12 +806,8 @@ fn check_fields(m: &Match, c: &Compiled, req: &Request<'_>, mut failed: impl FnM
             break;
         }
     }
-    for check in &m.body {
-        let found = req.body.and_then(|b| b.pointer(&check.pointer));
-        if check.exists.is_some_and(|e| found.is_some() != e) || check.equals.as_ref().is_some_and(|want| found != Some(want)) {
-            failed("body")?;
-            break;
-        }
+    if m.body.iter().any(|check| !check.holds(req.body)) {
+        failed("body")?;
     }
     ControlFlow::Continue(())
 }

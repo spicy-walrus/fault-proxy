@@ -136,8 +136,9 @@ enum Command {
         #[arg(long)]
         curl: bool,
     },
-    /// Change a flow's answer, for the app's next request only: edit the copy `fixture from-flow` wrote and give it here.
-    /// Hidden values you leave alone stay real. A write is answered with the edited copy and not sent again.
+    /// Change a flow's answer, for the app's next request: edit the copy `fixture from-flow` wrote and give it here.
+    /// Hidden values you leave alone stay real. A write is answered with the edited copy and not sent; changed to an error,
+    /// it stays so until you undo it.
     Change {
         id: u64,
         /// The edited JSON file (the session must keep answers: `capture on`).
@@ -804,7 +805,11 @@ async fn main() -> Result<()> {
                         Some(f) => Some(serde_json::from_str(&std::fs::read_to_string(&f).with_context(|| format!("read {}", f.display()))?).with_context(|| format!("{} is not JSON", f.display()))?),
                         None => None,
                     };
-                    let v = c.ok("POST", &format!("{session}/flows/{id}/change"), Some(&json!({"body": body, "status": status, "arm": !only_print}).to_string())).await?;
+                    let mut change = json!({"status": status, "arm": !only_print});
+                    if let Some(body) = body {
+                        change["body"] = body;
+                    }
+                    let v = c.ok("POST", &format!("{session}/flows/{id}/change"), Some(&change.to_string())).await?;
                     print(if only_print { &v["rule"] } else { &v });
                 }
                 Command::Capture { state } => print(&c.ok("POST", &format!("{session}/capture"), Some(&json!({"on": state == "on"}).to_string())).await?),

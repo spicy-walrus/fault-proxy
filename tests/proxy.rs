@@ -5474,3 +5474,17 @@ rules:
     assert!(reply.starts_with("HTTP/1.1 204"), "{reply}");
     assert_eq!(h.upstream_hits.load(Ordering::SeqCst), hits + 1);
 }
+
+#[tokio::test]
+async fn a_truncate_does_not_claim_a_break_that_was_the_apis() {
+    // The API sends 12 bytes and breaks off: behind that a cut never happens, before it, it does.
+    let h = harness(&format!("{TARGET}rules:\n  - {{ match: {{ path: /broken, method: GET }}, fail: {{ kind: truncate, after_bytes: 100 }} }}\n"), false).await;
+    let got = https(&h, &h.proxy_ca, &get("/broken")).await.unwrap();
+    assert!(got.starts_with("HTTP/1.1 502"), "{got}");
+    assert_eq!(newest(&h).await["outcome"], "upstream-error");
+    let h = harness(&format!("{TARGET}rules:\n  - {{ match: {{ path: /broken, method: GET }}, fail: {{ kind: truncate, after_bytes: 5 }} }}\n"), false).await;
+    let cut = https(&h, &h.proxy_ca, &get("/broken")).await.unwrap_or_else(|partly| partly);
+    assert!(cut.contains("content-length: 6\r\n") && cut.ends_with("\r\n\r\nfirst"), "{cut}");
+    assert_eq!(newest(&h).await["outcome"], "failed:truncate");
+}
+

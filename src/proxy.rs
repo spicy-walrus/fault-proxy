@@ -912,7 +912,8 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 let refused = plain && real.as_ref().is_some_and(|r| r.status() == StatusCode::NOT_ACCEPTABLE);
                 let (result, uncut) = match fail(&f, real, head).await {
                     Ok((resp, uncut)) => (Ok(resp), uncut),
-                    Err(e) => (Err(e), None),
+                    Err(e) if e.is::<DropConnection>() => (Err(e), None),
+                    Err(e) => return upstream_error(e, Some(&rule_id)), // the server broke off by itself, before the cut
                 };
                 let status = result.as_ref().ok().map(|r| r.status().as_u16());
                 // Nothing was cut: the app has the real reply, and no fault was served.

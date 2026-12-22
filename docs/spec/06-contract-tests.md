@@ -153,7 +153,8 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 78. An unused connection leaves none. A cancelled upload leaves one too, without a rule, and counts for no expectation. A connection closed by a fault on another request is `dropped`, never `abandoned`.
 79. A changed answer the app gave up on is used up. Its row reads `abandoned` and names the change, and the next answer is unchanged.
 80. A write changed to an error stays changed when the app leaves, and none is sent.
-81. A `truncate` that cut nothing leaves one row when the app leaves meanwhile: `forwarded` with a `reason`, or `abandoned`.
+81. A `truncate` that cut nothing leaves one row when the app leaves meanwhile: `forwarded` with a `reason`, or `abandoned`. One whose API
+    breaks off before the cut is an `upstream-error`.
 82. A request made while a change is being compared came before it: a wait doesn't count it.
 93. A change with an id of its own is replaced only by one with that id. Any other for the same request is a 409 that names it,
     and changes nothing. A trailing dot or capitals in the host don't make it another request.

@@ -33,8 +33,11 @@ test("bills fail once, then recover", async ({ browser, faultSession }) => {
 ```
 
 The daemon must be running (`fault-proxy serve`); the client reads its secret from the config folder, or
-`FAULT_PROXY_SECRET`. With `FAULT_PROXY_SESSION` set (a lane a runner created), the fixture uses that session and
-leaves verifying it to whoever ends the lane.
+`FAULT_PROXY_SECRET`.
+
+**In a lane a runner set up** (`FAULT_PROXY_SESSION`), tests share the lane's session. Each test's own armings are removed after it, by arming token: a
+rule that someone re-armed since under the same id stays. A daemon too old to give tokens is refused, not guessed. Whoever made the lane ends and
+verifies it.
 
 ### Dry run
 

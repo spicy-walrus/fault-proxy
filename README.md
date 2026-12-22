@@ -76,13 +76,10 @@ fault-proxy device detach SERIAL && fault-proxy session end app       # detach f
 ```
 
 **A phone on Wi-Fi** (any app, even ones that ignore the proxy): WireGuard, with the session bound to the
-phone's peer instead of a port. [Step by step](docs/testable-apps.md#wireguard-a-phone-on-wi-fi).
+phone's peer instead of a port. Start the daemon with `fault-proxy serve --wireguard`. [Step by step](docs/testable-apps.md#wireguard-a-phone-on-wi-fi).
 
 **A browser**: the [TypeScript client and Playwright fixture](adapters/npm/) give each test its own session and
-port, and fail the test on unmet expectations. In a lane a runner set up (`FAULT_PROXY_SESSION`), tests share the
-lane's session: each test's own armings are removed after it (by arming token: a rule someone re-armed since
-under the same id stays; a daemon too old to give tokens is refused, not guessed), and the lane's creator ends and
-verifies it.
+port, and fail the test on unmet expectations.
 
 On the device, trust the CA: open `http://fault-proxy.test/` through the proxy and compare the fingerprint with
 `fault-proxy ca show` ([per platform](docs/testable-apps.md)). Certificate pinning still applies. Failed

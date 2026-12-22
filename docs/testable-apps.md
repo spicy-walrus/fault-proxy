@@ -56,7 +56,16 @@ For a real phone that should send everything (even apps that ignore the Wi-Fi pr
 2. Import it into the phone's WireGuard app (scan the QR), and start `fault-proxy serve --wireguard`.
 3. `fault-proxy session new pixel --peer pixel --rules app.yaml`: the session follows the peer, not a port.
 4. Turn the tunnel on, open `http://10.66.0.1/ca.crt` to get the CA, and trust it (Android above, iOS below).
-5. When done: turn the tunnel off and `fault-proxy session end pixel`.
+5. When done: turn the tunnel off first, then `fault-proxy session end pixel`. Without the session, the phone's writes reach the real API.
+
+What is different for the phone while the tunnel is on:
+
+- **No IPv6.** Names get IPv4 addresses only, and the config takes IPv6 into the tunnel, where it is dropped, so that nothing goes around
+  fault-proxy. An app or a server that has only IPv6 doesn't work. **A config made by 0.3.0 lacks this:** print it again with
+  `fault-proxy wg peer config pixel --endpoint <LAN IP>` and import it in place of the old one.
+- **A target's plain `http://` is closed.** Use `https`.
+- **No `HTTPS` DNS records,** so apps don't use Encrypted Client Hello, which hides the host's name. An app that looks names up over HTTPS
+  by itself can still use it. If `flows` shows `cloudflare-ech.com` and not your host, that is why: turn off secure DNS in that app.
 
 ## iOS
 

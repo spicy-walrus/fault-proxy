@@ -23,7 +23,7 @@ use tokio::time::timeout;
 
 use crate::proxy::{self, Linger, Shared, Tunnel, parse_connect};
 use crate::sessions::Client;
-use crate::sniff::{dns_nxdomain, dns_qname, tls_sni};
+use crate::sniff::{PlainHttp, dns_own_answer, plain_http, tls_sni};
 
 /// The server's own address inside the tunnel: the phones' DNS server, and where they download the CA.
 pub const SERVER_IP: Ipv4Addr = Ipv4Addr::new(10, 66, 0, 1);
@@ -140,12 +140,14 @@ pub fn remove_peer(config: &Path, name: &str) -> Result<bool> {
     }
 }
 
-/// The wg-quick config for a phone (import it, or scan it as a QR code in the WireGuard app).
+/// The wg-quick config for a phone (import it, or scan it as a QR code in the WireGuard app). It takes IPv6 into the
+/// tunnel too, where it is dropped: outside it, a target could be reached unseen.
 pub fn client_config(peer: &PeerFile, server_public: &PublicKey, endpoint: SocketAddr) -> String {
     format!(
-        "[Interface]\nPrivateKey = {}\nAddress = {}/32\nDNS = {SERVER_IP}\n\n[Peer]\nPublicKey = {}\nAllowedIPs = 0.0.0.0/0\nEndpoint = {endpoint}\nPersistentKeepalive = 25\n",
+        "[Interface]\nPrivateKey = {}\nAddress = {}/32, fd10:6600::{}/128\nDNS = {SERVER_IP}\n\n[Peer]\nPublicKey = {}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = {endpoint}\nPersistentKeepalive = 25\n",
         peer.private_key,
         peer.address,
+        peer.address.octets()[3],
         b64(server_public.as_bytes()),
     )
 }
@@ -333,7 +335,11 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
         let (core, socket) = (core.clone(), socket.clone());
         tokio::spawn(async move {
             let mut buf = vec![0u8; 65_535];
-            while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+            loop {
+                let Ok((n, from)) = socket.recv_from(&mut buf).await else {
+                    tokio::time::sleep(Duration::from_millis(50)).await; // passing trouble must not end every phone's tunnel
+                    continue;
+                };
                 let r = core.receive(from, &buf[..n]);
                 for (to, d) in r.replies {
                     let _ = socket.send_to(&d, to).await;
@@ -393,9 +399,9 @@ async fn dns(mut udp: ipstack::IpStackUdpStream, resolver: SocketAddr) {
             break;
         }
         let query = &buf[..n];
-        // Answer resolver discovery ourselves so phones don't upgrade to encrypted DNS we can't see.
-        let answer = if dns_qname(query).as_deref() == Some("_dns.resolver.arpa") {
-            dns_nxdomain(query)
+        let own = dns_own_answer(query);
+        let answer = if own.is_some() {
+            own
         } else {
             let mut a = vec![0u8; 4096];
             match upstream.send_to(query, resolver).await {
@@ -463,18 +469,23 @@ where
         head.drain(..used);
         head = read_head(&mut phone, head).await?;
     }
-    let (host, connect) = match tls_sni(&head) {
-        Some(sni) => (sni, host),
+    let plain = match plain_http(&head) {
+        PlainHttp::Host(name) if !name.is_empty() => Some(name),
+        _ => None,
+    };
+    let is_plain = plain.is_some();
+    let (host, connect) = match tls_sni(&head).or(plain) {
+        Some(name) => (name, host),
         None => (host.unwrap_or_else(|| dst.ip().to_string()), None),
     };
-    Tunnel { host, connect, port: dst.port(), started }.route(phone, head, Some(dst), shared, client, visit).await
+    Tunnel { host, connect, plain: is_plain, port: dst.port(), started }.route(phone, head, Some(dst), shared, client, visit).await
 }
 
 /// The most read before deciding how to route a connection, and for how long.
 const HEAD_MAX: usize = 16 * 1024 + 5;
 const HEAD_WAIT: Duration = Duration::from_millis(3000);
 
-/// Whether `head` is an unfinished CONNECT request or an unfinished TLS record: reading more can change the route.
+/// Whether `head` is an unfinished request or an unfinished TLS record: reading more can change the route.
 fn needs_more(head: &[u8]) -> bool {
     if head.is_empty() {
         return true;
@@ -486,7 +497,7 @@ fn needs_more(head: &[u8]) -> bool {
         // TLS: until the first handshake message (the ClientHello) is whole, across as many records as it takes.
         return !crate::sniff::tls_handshake(head).1;
     }
-    false
+    plain_http(head) == PlainHttp::Unfinished
 }
 
 /// Read from `io` onto `head` until it can be routed (`needs_more` says no), the peer stops, HEAD_MAX bytes, or
@@ -524,7 +535,8 @@ mod tests {
         assert!(needs_more(&split[..split.len() - 3]), "the second record not yet whole");
         assert!(!needs_more(&split), "both records");
         assert_eq!(crate::sniff::tls_sni(&split).as_deref(), Some("api.example.com"), "the name, from the second record");
-        assert!(!needs_more(b"GET / HTTP/1.1\r\n"), "plain bytes: route on what is there");
+        assert!(needs_more(b"GET / HTTP/1.1\r\n"), "the Host is still to come");
+        assert!(!needs_more(b"NICK someone\r\n"), "other plain bytes: route on what is there");
     }
 
     /// A minimal TLS ClientHello record naming `host` (enough for `tls_sni`).
@@ -554,6 +566,65 @@ mod tests {
             client.write_all(format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
             client.write_all(&sent).await.unwrap();
             assert!(tokio::time::timeout(Duration::from_millis(500), backend.accept()).await.is_err(), "it went out unread");
+        }
+    }
+
+    /// A phone's connection to `dst`, with `doc` in the default session.
+    fn phone_to(dst: SocketAddr, doc: &str) -> (tokio::io::DuplexStream, Arc<Shared>, tokio::task::JoinHandle<Result<()>>) {
+        let ca = Arc::new(crate::ca::Ca::from_pem(&crate::ca::generate_pem("wg plain test CA").unwrap()).unwrap());
+        let config = proxy::ProxyConfig { allow_private_tunnels: true, ..Default::default() };
+        let sessions = crate::sessions::Sessions::new(&crate::rules::parse(doc).unwrap(), 1, Instant::now()).unwrap();
+        let shared = Arc::new(Shared::new(sessions, ca, config, rama::graceful::Scope::new().clone_weak()));
+        let (client, phone_io) = tokio::io::duplex(64 * 1024);
+        let phone = Client { source: "10.66.0.2".parse().unwrap(), wireguard_peer: Some("pixel".into()), port: None };
+        let routed = tokio::spawn(route_stream(phone_io, dst, shared.clone(), phone, Instant::now()));
+        (client, shared, routed)
+    }
+
+    fn only_flow(shared: &Shared) -> crate::flows::Flow {
+        let flows = shared.sessions.lock().unwrap().get("default").unwrap().flows.list();
+        assert_eq!(flows.len(), 1, "{flows:?}");
+        flows[0].clone()
+    }
+
+    #[tokio::test]
+    async fn plain_http_to_a_target_is_closed_and_says_why() {
+        for sent in [
+            &["POST /pay HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 0\r\n\r\n"][..],
+            &["POST /pay HT", "TP/1.1\r\nAccept: */*\r\nhOsT:", "  API.example.com.:80 \r\n\r\n"],
+            &["POST http://api.example.com/pay HTTP/1.1\r\nHost: other.example\r\n\r\n"],
+            &["PROPFIND /pay HTTP/1.0\r\nHost: api.example.com\r\n\r\n"],
+        ] {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (mut client, shared, _) = phone_to(backend.local_addr().unwrap(), "version: 1\ntargets: [api.example.com]\n");
+            for part in sent {
+                client.write_all(part.as_bytes()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(timeout(Duration::from_millis(300), backend.accept()).await.is_err(), "{sent:?} went out unread");
+            assert!(matches!(client.read(&mut [0; 16]).await, Ok(0) | Err(_)), "closed");
+            let flow = only_flow(&shared);
+            assert_eq!((flow.outcome.as_str(), flow.host.trim_end_matches('.')), ("refused", "api.example.com"));
+            assert!(flow.reason.unwrap().contains("plain http"));
+        }
+    }
+
+    #[tokio::test]
+    async fn other_plain_connections_pass_whole_and_close_when_their_host_becomes_a_target() {
+        for (sent, named) in [("GET / HTTP/1.1\r\nHost: other.example\r\n\r\nrest", "other.example"), ("NICK someone\r\n", "127.0.0.1"), ("GET / HTTP/1.0\r\n\r\n", "127.0.0.1")] {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (mut client, shared, routed) = phone_to(backend.local_addr().unwrap(), "version: 1\ntargets: [api.example.com]\n");
+            client.write_all(sent.as_bytes()).await.unwrap();
+            let (mut upstream, _) = timeout(Duration::from_secs(1), backend.accept()).await.expect("at once").unwrap();
+            let mut got = vec![0; sent.len()];
+            upstream.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, sent.as_bytes());
+            assert_eq!(only_flow(&shared).host, named);
+            let lane = crate::rules::parse(&format!("version: 1\ntargets: [{named}]\n")).unwrap();
+            shared.sessions.lock().unwrap().create("lane", Default::default(), &lane, None, Instant::now()).unwrap();
+            shared.retarget();
+            timeout(Duration::from_secs(2), routed).await.expect("closed").unwrap().unwrap();
+            assert_eq!(only_flow(&shared).outcome, "tunnelled-closed");
         }
     }
 

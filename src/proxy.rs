@@ -228,7 +228,7 @@ async fn handle_connection(mut sock: TcpStream, client: Client, shared: Arc<Shar
     };
     let leftover = head[used..].to_vec();
     sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
-    Tunnel { host, connect: None, port, started }.route(sock, leftover, None, shared, client, visit).await
+    Tunnel { host, connect: None, plain: false, port, started }.route(sock, leftover, None, shared, client, visit).await
 }
 
 /// Addresses a tunnel may reach: public unicast only (no loopback, private, link-local, CGNAT or multicast).
@@ -256,6 +256,8 @@ pub fn is_public(ip: IpAddr) -> bool {
 pub(crate) struct Tunnel {
     pub host: String,
     pub connect: Option<String>,
+    /// It began with a plain HTTP request, which `host` is read from.
+    pub plain: bool,
     pub port: u16,
     pub started: Instant,
 }
@@ -276,9 +278,10 @@ impl Tunnel {
         S: AsyncRead + AsyncWrite + Linger + Unpin + Send + 'static,
     {
         let session = shared.pick(&client, None);
-        let record = |outcome: &str| shared.record(session, NewFlow {
+        let flow = |outcome: &str| NewFlow {
             host: self.host.clone(), port: (self.port != 443).then_some(self.port), outcome: outcome.into(), ..Default::default()
-        }, self.started);
+        };
+        let record = |outcome: &str| shared.record(session, flow(outcome), self.started);
         let mut relayed = None;
         let target = tokio::select! {
             biased;
@@ -316,6 +319,11 @@ impl Tunnel {
         };
         // An ended session can leave a relay without a flow id. Never replay its bytes.
         let Some(id) = relayed else {
+            if self.plain {
+                let reason = Some("a target's plain http can't be faulted or write-blocked, so it is closed: use https".into());
+                shared.record(session, NewFlow { reason, ..flow("refused") }, self.started);
+                return Ok(());
+            }
             return intercept(PrefixedIo::new(io, head), target, self.port, shared, client, visit).await;
         };
         if let Some(id) = id && let Ok(mut sessions) = shared.sessions.lock() {

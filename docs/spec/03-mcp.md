@@ -54,7 +54,7 @@ Client config example (Claude Code / Codex):
 | `session_create` | — | `{name, wireguard_peer?, source?, port?, document?, ttl_secs?, capture_bodies?, no_cache?, save_run?, label?, use?: true}`; switches to it unless `use: false`. With `save_run`, keep the `run_id` it returns; with `capture_bodies`, the `capture_turn` |
 | `session_use` | idempotent | Make every other tool act on this session |
 | `session_list` | read-only | Sessions with rule and flow counts, and which one this connection uses |
-| `session_reset` | idempotent | Clear counters and flows, keep rules |
+| `session_reset` | idempotent | Clear counters and flows, keep rules. Requests that began before it count for nothing afterwards |
 | `session_end` | destructive | Disarm everything in it and return the final summary; `har_path` (+ `har_share`) also writes its HAR to a new file, and a failed write keeps the summary with `detail` saying why. A session that records a [saved run](02-control-api.md#saved-runs) needs its `run_id`; `run` then says whether it was saved |
 | `runs_list` | read-only | Saved runs on this machine, newest first: `{limit?: 20}` → `{runs, skipped, left_out}` |
 | `run_get` | read-only | One saved run: header, rules and checks. `flows: N` adds its newest N; `flows_left_out` counts the rest |

@@ -702,7 +702,8 @@ async fn route(req: Request, c: &Control) -> Response {
             if s.engine.recording.is_some() {
                 return problem(StatusCode::CONFLICT, "end the saved run before starting a new one");
             }
-            s.engine.reset(now);
+            // Not `now`: a request may have come while this waited for the lock, and is cleared with the rest.
+            s.engine.reset(Instant::now());
             s.flows.clear();
             s.captures.clear();
             reply(StatusCode::OK, json!({"reset": true}))

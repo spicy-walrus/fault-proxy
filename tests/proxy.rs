@@ -1075,6 +1075,57 @@ async fn mcp_lists_annotated_tools_and_a_shortcut_arms_exactly_what_it_returns()
     assert_eq!(reply(&mut lines, 8).await["result"]["structuredContent"]["current"], "agent-1");
 }
 
+#[tokio::test]
+async fn what_began_before_a_reset_leaves_nothing_in_the_new_run() {
+    let doc = format!(
+        "{TARGET}allow_writes: [{{ method: POST, path: \"/up\" }}]\nrules:\n  - {{ id: once, match: {{ path: /up }}, limits: {{ times: 1 }}, respond: {{ status: 503 }} }}\n  - {{ id: late, match: {{ path: /late }}, respond: {{ status: 500, delay_ms: 600 }} }}\nexpect:\n  - {{ name: one upload, match: {{ path: /up }}, count: 1 }}\n"
+    );
+    let h = harness(&doc, false).await;
+    let summary = async || h.control.ok("GET", "/v1/sessions/default/summary", None).await.unwrap();
+    let post = "POST /up HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nConnection: close\r\n\r\n";
+
+    // Half an upload, and a fault that is still to be answered.
+    let mut upload = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap();
+    upload.write_all(format!("{post}ab").as_bytes()).await.unwrap();
+    let (proxy, port, ca) = (h.proxy, h.upstream_port, h.proxy_ca.clone());
+    let late = tokio::spawn(async move { https_to(proxy, port, &ca, &get("/late")).await });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while summary().await["rules"][1]["hits"] != 1 {
+        assert!(Instant::now() < deadline, "the read arrived");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    h.control.ok("POST", "/v1/sessions/default/reset", None).await.unwrap();
+
+    // The upload's end takes no fault from the new run, and isn't sent either.
+    upload.write_all(b"cd").await.unwrap();
+    let mut reply = String::new();
+    upload.read_to_string(&mut reply).await.unwrap();
+    assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("the session was reset before this write was sent"), "{reply}");
+    assert!(late.await.unwrap().unwrap().starts_with("HTTP/1.1 500"), "its fault was decided before");
+    let s = summary().await;
+    assert_eq!((&s["flows"]["total"], &s["rules"][0]["hits"], &s["rules"][1]["hits"]), (&0.into(), &0.into(), &0.into()), "{s}");
+    let sessions = h.control.ok("GET", "/v1/sessions", None).await.unwrap();
+    assert_eq!(sessions["sessions"][0]["faults_served"], 0);
+
+    // The new run's own write gets its fault, and is the only one counted.
+    assert!(https(&h, &h.proxy_ca, &format!("{post}abcd")).await.unwrap().starts_with("HTTP/1.1 503"));
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0, "nothing was real");
+    let v = h.control.ok("POST", "/v1/sessions/default/verify", None).await.unwrap();
+    assert_eq!((&v["requests"], &v["expectations"][0]["count"]), (&1.into(), &1.into()), "{v}");
+    assert_eq!(summary().await["flows"]["total"], 1);
+
+    // Arming a rule is no reset: what is on its way still counts.
+    let (proxy, port, ca) = (h.proxy, h.upstream_port, h.proxy_ca.clone());
+    let late = tokio::spawn(async move { https_to(proxy, port, &ca, &get("/late")).await });
+    while summary().await["rules"][1]["hits"] != 1 {
+        assert!(Instant::now() < deadline + Duration::from_secs(5), "the read arrived");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    h.control.ok("POST", "/v1/sessions/default/rules", Some(r#"{"match":{"path":"/other"},"respond":{"status":500}}"#)).await.unwrap();
+    late.await.unwrap().unwrap();
+    assert_eq!(summary().await["flows"]["total"], 2);
+}
+
 /// An agent's connection to `fault-proxy mcp`.
 struct Agent {
     _child: tokio::process::Child,

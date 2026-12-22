@@ -548,6 +548,13 @@ impl Engine {
         self.arm_of(id) == Some(arm) && self.disarm(id)
     }
 
+    /// A change got an answer of another status, to a request that `started` then: it waits for the next.
+    pub fn give_back(&mut self, arm: u64, started: Instant) {
+        if !self.before_reset(started) && let Some(r) = self.rules.iter_mut().find(|r| r.arm == arm) {
+            r.hits = r.hits.saturating_sub(1);
+        }
+    }
+
     /// The arming token of armed rule `id`.
     pub fn arm_of(&self, id: &str) -> Option<u64> {
         self.rules.iter().find(|r| r.id == id).map(|r| r.arm)

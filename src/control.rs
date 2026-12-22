@@ -815,7 +815,7 @@ async fn route(req: Request, c: &Control) -> Response {
             let until_undone = change.arm && rule.limits.times.is_none();
             let note = match (change.arm, instead, until_undone) {
                 (false, ..) => "not armed: a rule to keep",
-                (_, false, _) => "the app's next request like it gets the API's answer with this change",
+                (_, false, _) => "the app's next request like it, whatever its query, gets the API's answer with this change. An answer with another status passes as it came, and the change waits for the next",
                 (_, _, true) => "every request like it is answered with this and not sent, until you undo it: an app may retry after an error",
                 (_, _, false) => "the next request like it is answered with this and not sent; the one after that goes to the API, if allow_writes allows it",
             };

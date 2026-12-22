@@ -89,7 +89,7 @@ async fn upstream(scope: &rama::graceful::Scope, connections: Arc<AtomicUsize>, 
                     let counter = counter.clone();
                     let lost = lost.clone();
                     async move {
-                        counter.fetch_add(1, Ordering::SeqCst);
+                        let before = counter.fetch_add(1, Ordering::SeqCst);
                         if req.uri().request_target().starts_with("/never") {
                             std::future::pending::<()>().await; // it has the request, and no answer comes
                         }
@@ -210,6 +210,9 @@ async fn upstream(scope: &rama::graceful::Scope, connections: Arc<AtomicUsize>, 
                         resp.headers_mut().insert("x-version", format!("{:?}", req.version()).parse().unwrap());
                         if let Some(value) = req.headers().get("upgrade") {
                             resp.headers_mut().insert("x-upgrade", value.clone());
+                        }
+                        if req.uri().request_target() == "/flaky" && before == 1 {
+                            *resp.status_mut() = rama::http::StatusCode::UNAUTHORIZED;
                         }
                         if req.uri().request_target() == "/close" {
                             resp.headers_mut().insert("connection", "close".parse().unwrap());
@@ -1358,6 +1361,28 @@ async fn a_rule_by_hand_says_when_it_goes_behind_or_ahead_of_a_fail() {
     }
     let v = h.control.ok("GET", "/v1/sessions/default/summary", None).await.unwrap();
     assert_eq!((v["rules"][0]["id"].as_str(), v["rules"][1]["id"].as_str()), (Some("next"), Some("mine")));
+}
+
+#[tokio::test]
+async fn a_change_waits_for_an_answer_it_can_change() {
+    let h = harness(TARGET, false).await;
+    h.control.ok("POST", "/v1/sessions/default/capture", Some(r#"{"on":true}"#)).await.unwrap();
+    let ask = async |path: &str| https(&h, &h.proxy_ca, &get(path)).await.unwrap();
+    let newest = async || h.control.ok("GET", "/v1/sessions/default/flows?limit=1", None).await.unwrap()["flows"][0].clone();
+    ask("/flaky").await; // a 200, then a 401, then 200s
+    let r = h.control.ok("POST", "/v1/sessions/default/flows/1/change", Some(r#"{"status":503}"#)).await.unwrap();
+    assert!(r["note"].as_str().unwrap().contains("whatever its query"), "{r}");
+    assert!(ask("/flaky").await.starts_with("HTTP/1.1 401"), "not an answer like the one that was changed");
+    let f = newest().await;
+    assert_eq!((&f["outcome"], &f["reason"]), (&"forwarded".into(), &"the answer's status is 401, and the rule changes only 200: passed on as it came".into()), "{f}");
+    assert!(ask("/flaky").await.starts_with("HTTP/1.1 503"), "still there for the next");
+    assert!(ask("/flaky").await.starts_with("HTTP/1.1 200"), "and used up by it");
+
+    // A rule written by hand counts every request it handles, as before.
+    let h = harness(&format!("{TARGET}rules:\n  - {{ id: r, match: {{ path: /flaky }}, limits: {{ times: 1 }}, forward: {{ rewrite: {{ status: 503, only_status: [401] }} }} }}\n"), false).await;
+    let ask = async |path: &str| https(&h, &h.proxy_ca, &get(path)).await.unwrap();
+    ask("/flaky").await;
+    assert!(ask("/flaky").await.starts_with("HTTP/1.1 401"));
 }
 
 /// An agent's connection to `fault-proxy mcp`.

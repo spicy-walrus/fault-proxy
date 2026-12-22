@@ -279,9 +279,9 @@ or body is only named.
 request with that method, host and path. `body` is an edited copy of what `.../body` returned. Health lists it as `change_answer`.
 
 - **A read** (GET, HEAD, OPTIONS) gets the API's next answer with only the edited places changed (`how: next_answer`). Values masked
-  in the copy and left alone stay real. If that answer has another status than this one had, it passes unchanged. If an
-  edited place is no longer there, it passes too, as `rewrite-skipped` with the `reason`. Either way the rule is used up. So
-  is one whose request the app gave up on: its row reads `abandoned` with the change as its `rule`, and the next answer is unchanged. The
+  in the copy and left alone stay real. If that answer has another status than this one had, it passes unchanged, with the
+  `reason` in its row, **and the change waits for the next:** after a 401 and a new token, the app gets it. If an edited place is no longer
+  there, it passes too, as `rewrite-skipped` with the `reason`, and the change is used up. So is one whose request the app gave up on: its row reads `abandoned` with the change as its `rule`, and the next answer is unchanged. The
   request loses `If-None-Match` and `If-Modified-Since`: a 304 has nothing in it to change.
 - **In a list, a change lands on the item that was edited or on none.** The answer must have as many items, and each edited item
   must still show what the copy shows, the old value of the edited field too, with the same fields and no more. If the API added an order on top meanwhile, the answer

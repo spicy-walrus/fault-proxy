@@ -1032,9 +1032,9 @@ fn an_unknown_method_is_only_refused_when_it_is_a_slip_of_a_common_one() {
 #[test]
 fn only_near_words_are_suggested() {
     let says = |key: &str| rules::parse(&format!("version: 1\nrules: [{{ match: {{}}, pass: true, {key}: 1 }}]\n")).unwrap_err().to_string();
-    for (typed, meant) in [("limist", "limits"), ("ilmits", "limits"), ("Limits", "limits"), ("dis", "id"), ("discription", "description"), ("machttt", "match"), ("throtle", "throttle")] {
+    for (typed, meant) in [("limist", "limits"), ("ilmits", "limits"), ("Limits", "limits"), ("dis", "id"), ("ids", "id"), ("abclimits", "limits"), ("lim", "limits"), ("discription", "description"), ("machttt", "match"), ("throtle", "throttle")] {
         let near = says(typed).contains(&format!("did you mean {meant:?}?"));
-        assert_eq!(near, !["dis", "machttt"].contains(&typed), "{typed}: {}", says(typed));
+        assert_eq!(near, !["dis", "ids", "abclimits", "lim", "machttt"].contains(&typed), "{typed}: {}", says(typed));
     }
 }
 

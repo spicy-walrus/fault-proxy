@@ -110,10 +110,13 @@ pub fn list_peers(config: &Path) -> Result<Vec<PeerFile>> {
 }
 
 /// Add a peer with a fresh key and the next free tunnel address (10.66.0.2 onwards).
+pub fn check_name(name: &str) -> Result<(), String> {
+    let ok = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    ok.then_some(()).ok_or_else(|| "peer names use letters, digits, - and _".into())
+}
+
 pub fn add_peer(config: &Path, name: &str) -> Result<PeerFile> {
-    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-        bail!("peer names use letters, digits, - and _");
-    }
+    check_name(name).map_err(anyhow::Error::msg)?;
     let peers = list_peers(config)?;
     if peers.iter().any(|p| p.name == name) {
         bail!("a peer named {name} already exists");

@@ -7,8 +7,8 @@ One binary, `fault-proxy`. Every command that talks to a running daemon uses the
 | `fault-proxy serve [--port 8899] [--bind 127.0.0.1] [--control-port 8790] [--rules file] [--seed N] [--wireguard [--wg-port 51820]] [--upstream-proxy host:port [--upstream-ca ca.pem]] [--started-by LABEL]` | Run the daemon in the foreground. `--started-by` (1 to 32 letters, digits, `-` or `_`; default `cli`) is shown in its health; it is a label, not proof of who started it. `--upstream-proxy` sends forwarded requests and tunnels on through another HTTP proxy (tunnels CONNECT to the address fault-proxy checked); `--upstream-ca` trusts that proxy's CA when it decrypts too: it is added to the trust store for every forwarded TLS connection, since the upstream sits in front of all of them |
 | `fault-proxy mcp` | MCP server on stdio; needs a running daemon |
 | `fault-proxy status` | Health, CA fingerprint and the session summary |
-| `fault-proxy session new NAME [--save-run [--label LABEL]] [--port 0] [--peer P] [--source IP] [--rules file] [--seed N] [--ttl SECS] [--capture-bodies] [--no-cache] / list / end NAME... [--run-id ID] [--har file [--share]]` | Sessions: one per device or test. `--ttl` ends an idle session (default 1800 s with only `--port`, which closes, else never): a device or browser still connected then carries on without its rules and write block. `end` saves the HAR from the same step, staged so an existing file is never left half-written; exits 1 if an expectation failed or the HAR could not be written |
-| `fault-proxy runs list` / `runs show ID` / `runs delete ID` | Manage [private runs](02-control-api.md#saved-runs). Use the ID from `session new --save-run` with `session end NAME --run-id ID`. An unconfirmed save exits 1 after printing the summary. |
+| `fault-proxy session new NAME [--save-run [--label LABEL]] [--port 0] [--peer P] [--source IP] [--rules file] [--seed N] [--ttl SECS] [--capture-bodies] [--no-cache] / list / end NAME... [--run-id ID] [--har file [--share]]` | Sessions: one per device or test. `--ttl` ends an idle session (default 1800 s with only `--port`, which closes, else never): a device or browser still connected then carries on without its rules and write block. `end` saves the HAR from the same step, staged so an existing file is never left half-written; exits 1 if an expectation failed, 3 if a session could not be ended or the HAR not written |
+| `fault-proxy runs list` / `runs show ID` / `runs delete ID` | Manage [private runs](02-control-api.md#saved-runs). Use the ID from `session new --save-run` with `session end NAME --run-id ID`. An unconfirmed save exits 3 after printing the summary. |
 | `fault-proxy arm FILE` / `disarm ID \| --all` | Arm a rules document into the session (warnings say what it won't do in a running session); disarm |
 | `fault-proxy lint FILE` | Validate a rules document, fixtures included (no daemon). A mistake in its form is shown with its place in the file (inside a rule often the rule's first line), here and in `arm`, `session new` and `rules explain` |
 | `fault-proxy rules explain FILE METHOD URL [--header 'Name: value']... [--body JSON]` | Which rule would handle that request, and why the others don't (no daemon, no counters) |
@@ -31,6 +31,11 @@ One binary, `fault-proxy`. Every command that talks to a running daemon uses the
 | `fault-proxy doctor [--json]` | Pre-flight checks |
 
 The global `--session S` (or `FAULT_PROXY_SESSION`) picks the session commands act on; `default` otherwise. An empty `flows` names that session on stderr.
+
+Exit codes: 1 when a check said no (an expectation failed or there was none, a wait ran out, `lint` or `doctor` found something), 2 when
+the command line is wrong, 3 when it couldn't be done (no daemon, no such session or file).
+A rules file with mistakes is a no from `lint` (1), and something `arm`, `session new` and `rules explain` can't do (3). `serve` that
+can't start is a 3 too. `session end` gives 1 if any expectation failed, whatever else went wrong. A `device detach` or `restore` that leaves something to look at, exit 1.
 
 `FAULT_PROXY_CONTROL=127.0.0.1:PORT` tells the commands where the daemon is when `serve` got another `--control-port`, and
 `FAULT_PROXY_HOME` moves the folder of the CA, the control secret and saved runs, for `serve` and the commands alike. An API with a
@@ -62,7 +67,7 @@ same id, when they end. The filters are those of `flows`; `--limit` is refused.
 - Missed requests, a reset, a lost connection and the session's end are said on stderr. The command connects again by itself and goes on where it was.
 - `--json`: each line is a flow, as `flows` prints it. `{"event": "gap"}` (requests are missing here; also said at the start of a session with more than 10,000, whatever `--since` is), `{"event": "reset"}` (a new run: ids may start
   again) and `{"event": "end"}` stand between them.
-- Exit 0 when the session ends, on Ctrl+C, and when the reader of the output has gone (noticed at the next line). Exit 1 without such a session, or when the daemon no longer accepts the secret.
+- Exit 0 when the session ends, on Ctrl+C, and when the reader of the output has gone (noticed at the next line). Exit 3 without such a session, or when the daemon no longer accepts the secret.
 - While the daemon is stopped it keeps trying. In a CI job that runs it in the background, end the session first (`session end` is enough) or stop the command.
 - Like any [stream](02-control-api.md#following-flows), it keeps its session from expiring for as long as it runs.
 
@@ -101,7 +106,7 @@ warns about each app whose web pages remember an HTTP/3 route to a target, and u
 
 `session end NAME --har FILE [--share]` saves the HAR from the same step that ends the session. The file is written
 next to its target and moved into place only when complete, so an existing file is never left half-written; the
-command exits 1 if an expectation failed or the HAR could not be written.
+command exits 1 if an expectation failed, and otherwise 3 if the HAR could not be written.
 
 1. Daemon reachable; ports free or owned by fault-proxy.
 2. CA exists, permissions `0600` on the key, fingerprint printed.

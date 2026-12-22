@@ -4633,7 +4633,7 @@ async fn followed_flows_are_printed_as_they_happen_until_the_session_ends() {
     assert!(f.out.next_line().await.unwrap().is_none());
 
     let mut gone = Follow::start(h.control_addr, "phone", &[]);
-    assert_eq!((gone.note().await.as_str(), gone.exit().await), ("Error: no session phone", Some(1)));
+    assert_eq!((gone.note().await.as_str(), gone.exit().await), ("Error: no session phone", Some(3)));
 }
 
 #[tokio::test]
@@ -4726,7 +4726,7 @@ async fn following_goes_on_after_a_lost_connection_with_nothing_missed_or_repeat
     f.note().await;
     h.control.ok("DELETE", "/v1/sessions/phone", None).await.unwrap();
     assert!(f.note().await.contains("session phone is gone"));
-    assert_eq!(f.exit().await, Some(1));
+    assert_eq!(f.exit().await, Some(3));
     let asked = asked.lock().unwrap();
     assert!(asked.len() >= 4 && asked[0] == "/v1/health" && asked[1..].iter().all(|p| p == "/v1/sessions/phone/flows/stream"), "nothing else keeps the session in use: {asked:?}");
 }

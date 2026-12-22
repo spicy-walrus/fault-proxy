@@ -94,10 +94,18 @@ impl Client {
     pub async fn ok(&self, method: &str, path: &str, body: Option<&str>) -> Result<Value> {
         let (status, value) = self.call(method, path, body).await?;
         if !(200..300).contains(&status) {
-            bail!("{status}: {}", value.get("detail").and_then(Value::as_str).unwrap_or(&value.to_string()));
+            bail!(Refused { status, detail: value.get("detail").and_then(Value::as_str).map_or_else(|| value.to_string(), str::to_string) });
         }
         Ok(value)
     }
+}
+
+/// The daemon's answer was no: a status that isn't 2xx, and why.
+#[derive(Debug, thiserror::Error)]
+#[error("{status}: {detail}")]
+pub struct Refused {
+    pub status: u16,
+    detail: String,
 }
 
 /// The most of a control reply read (a HAR of 10,000 flows with captured bodies is well under this).

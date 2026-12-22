@@ -243,7 +243,7 @@ fn a_saved_run_from_the_command_line() {
         let data = home.join(if cfg!(target_os = "macos") { "Library/Application Support/zesty" } else { ".local/share/zesty" });
         std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         let out = run(&["session", "end", "s", "--run-id", &id]);
-        assert_eq!(out.status.code(), Some(1), "the run was asked for and is not there");
+        assert_eq!(out.status.code(), Some(3), "the run was asked for and is not there");
         assert!(String::from_utf8_lossy(&out.stdout).contains("\"state\": \"failed\""), "after the summary");
     });
 }
@@ -408,7 +408,7 @@ fn verify_fails_when_nothing_was_expected_and_warns_when_nothing_was_seen() {
         let (code, err) = said(&run(&["session", "end", "plain"]));
         assert_eq!((code, err.as_str()), (Some(0), ""), "ending a session that expects nothing is no failure");
         let (code, err) = said(&run(&["wait", "--path", "/x", "--count", "0"]));
-        assert!(code == Some(1) && err.contains("count must be at least 1"), "{code:?} {err}");
+        assert!(code == Some(2) && err.contains("count must be at least 1"), "{code:?} {err}");
     });
     // An older daemon calls no expectations a pass, and counts no requests.
     let (addr, _) = stub_daemon(|_, _| r#"{"passed":true,"expectations":[]}"#.into());
@@ -626,7 +626,7 @@ fn several_sessions_end_in_one_command() {
         assert!(out.status.success() && ended == ["a", "b"], "{out:?}");
         // One that can't be ended doesn't keep the rest open, and the command still fails.
         let out = run(&["session", "end", "gone", "c"]);
-        assert!(out.status.code() == Some(1) && stderr(&out).contains("no session gone") && left() == Some(1), "{out:?}");
+        assert!(out.status.code() == Some(3) && stderr(&out).contains("no session gone") && left() == Some(1), "{out:?}");
         assert!(run(&["session", "new", "strict", "--rules", rules.to_str().expect("utf-8")]).status.success());
         new("z");
         assert_eq!((run(&["session", "end", "strict", "z"]).status.code(), left()), (Some(1), Some(1)), "a failed check of any of them");
@@ -641,4 +641,36 @@ fn the_help_says_how_to_reach_a_daemon_that_is_not_at_the_usual_place() {
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(names.iter().all(|n| text.contains(n)), "{args:?}: {text}");
     }
+}
+
+#[test]
+fn a_script_can_tell_a_failed_check_from_one_that_could_not_be_made() {
+    let tmp = tempfile::tempdir().expect("home");
+    let home = tmp.path();
+    std::fs::write(home.join("bad.yaml"), "version: 1\nrules: [{ id: a }]\n").expect("write");
+    std::fs::write(home.join("typo.yaml"), "version: 1\nrulez: []\n").expect("write");
+    std::fs::write(home.join("strict.yaml"), "version: 1\ntargets: [api.example.test]\nexpect: [{ name: once, match: { path: /a }, count: 1 }]\n").expect("write");
+    let path = |name: &str| home.join(name).to_str().expect("utf-8").to_string();
+    let gone = std::net::TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr").to_string();
+    for args in [&["flows"][..], &["verify"], &["wait", "--path", "/a"], &["session", "end", "s"], &["arm", "strict.yaml"]] {
+        assert_eq!(against(&gone, home, args).status.code(), Some(3), "no daemon: {args:?}");
+    }
+    with_daemon(home, &[], |run| {
+        let code = |args: &[&str]| run(args).status.code();
+        assert_eq!(code(&["session", "new", "s", "--rules", &path("strict.yaml")]), Some(0));
+        let checks: [&[&str]; 6] = [&["verify"], &["--session", "s", "verify"], &["wait", "--path", "/a", "--timeout-ms", "50"], &["wait-flow", "--timeout-ms", "50"], &["lint", &path("bad.yaml")], &["lint", &path("typo.yaml")]];
+        for args in checks {
+            assert_eq!(code(args), Some(1), "the answer is no: {args:?}");
+        }
+        for args in [&["disarm"][..], &["disarm", "a", "--all"], &["session", "end", "s", "x", "--har", "f.har"], &["session", "end"], &["--session", "a b", "status"], &["session", "new", "a b"],
+            &["flows", "--path", "x"], &["flows", "--follow", "--path", "x"], &["wait", "--path", "/a", "--count", "0"], &["disarm", "a/b"], &["serve", "--bind", "here"], &["serve", "--upstream-proxy", "x"],
+            &["rules", "explain", &path("strict.yaml"), "GET", "ftp://h/"], &["wg", "peer", "add", "p", "--endpoint", "here"]] {
+            assert_eq!(code(args), Some(2), "asked wrongly: {args:?}");
+        }
+        for args in [&["--session", "none", "flows"][..], &["--session", "none", "verify"], &["session", "end", "none"], &["lint", &path("none.yaml")], &["arm", &path("bad.yaml")], &["disarm", "none"], &["session", "end", "none", "s"]] {
+            assert_eq!(code(args), Some(3), "couldn't be asked: {args:?}");
+        }
+        assert_eq!(code(&["session", "new", "s", "--rules", &path("strict.yaml")]), Some(0));
+        assert_eq!(code(&["session", "end", "s"]), Some(1), "an expectation failed");
+    });
 }

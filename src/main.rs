@@ -25,14 +25,32 @@ macro_rules! println {
         match writeln!(std::io::stdout(), $($arg)*) {
             Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
                 eprintln!("can't write the output: {e}");
-                std::process::exit(1)
+                std::process::exit(COULD_NOT)
             }
             _ => {}
         }
     }};
 }
 
-const ENVIRONMENT: &str = "Environment:
+/// Exit codes. A check that said no: a failed expectation, a wait that
+/// ran out, a rules file with mistakes.
+const SAID_NO: i32 = 1;
+/// The command line makes no sense, as clap has it.
+const WRONGLY_ASKED: i32 = 2;
+/// What was asked couldn't be done: no daemon, no such session, no such file.
+const COULD_NOT: i32 = 3;
+
+/// Something on the command line that clap can't judge.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct Usage(String);
+
+const ENVIRONMENT: &str = "Exit codes:
+  1  A check said no: an expectation failed (or there was none), a wait ran out, lint or doctor found something
+  2  The command line is wrong
+  3  It couldn't be done: no daemon, no such session or file
+
+Environment:
   FAULT_PROXY_CONTROL  Where the other commands find the daemon, if not at 127.0.0.1:8790 (see serve --control-port)
   FAULT_PROXY_HOME     Folder of the CA, the control secret and saved runs, if not ~/.config/fault-proxy. The same for serve and the others";
 
@@ -126,6 +144,7 @@ enum Command {
     /// Disarm one rule, or all of them.
     Disarm {
         /// The rule's id.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
         id: Option<String>,
         /// Every rule in the session.
         #[arg(long)]
@@ -237,7 +256,7 @@ enum Command {
     },
     /// Wait until flows with a final outcome match: the fault was served by the rule you meant, not only "a request
     /// arrived" (e.g. `--rule bills-503 --status 503`, then `--outcome forwarded --status 200` for the retry).
-    /// Counts from the last arm or reset. Prints the matching flow ids; exits 1 on timeout.
+    /// Counts from the last arm or reset. Prints the matching flow ids; exits 1 when the time runs out.
     WaitFlow {
         /// The id of the rule that handled it.
         #[arg(long)]
@@ -351,7 +370,7 @@ enum SessionAction {
     },
     /// The sessions there are now, each with its port, rules and flow count.
     List,
-    /// End sessions and print each one's final summary. Exits 1 if any expectation failed, or a session couldn't be ended.
+    /// End sessions and print each one's final summary. Exits 1 if any expectation failed, 3 if a session couldn't be ended.
     End {
         /// The session's name, or several.
         #[arg(required = true)]
@@ -465,9 +484,9 @@ fn run_id(s: &str) -> Result<String, String> {
 fn endpoint(s: &str) -> Result<SocketAddr> {
     let a = match s.parse::<SocketAddr>() {
         Ok(a) => a,
-        Err(_) => SocketAddr::new(s.parse().with_context(|| format!("not an IP address: {s}"))?, 51820),
+        Err(_) => SocketAddr::new(s.parse().map_err(|_| Usage(format!("not an IP address: {s}")))?, 51820),
     };
-    anyhow::ensure!(a.port() != 0, "{s}: port 0 can't be reached; leave the port out for 51820");
+    anyhow::ensure!(a.port() != 0, Usage(format!("{s}: port 0 can't be reached; leave the port out for 51820")));
     Ok(a)
 }
 
@@ -558,8 +577,8 @@ fn undone(u: &simulator::Undone) -> String {
     format!("{}: settings put back{}", u.service, u.notes.iter().map(|n| format!("\n  {n}")).collect::<String>())
 }
 
-/// End session `name` and print its summary. Whether something failed: an expectation, saving its run, or writing its HAR.
-async fn end_session(c: &Client, name: &str, har: Option<&std::path::Path>, share: bool, run_id: Option<&str>) -> Result<bool> {
+/// End session `name` and print its summary. The exit code: whether an expectation failed, or its run or HAR could not be saved.
+async fn end_session(c: &Client, name: &str, har: Option<&std::path::Path>, share: bool, run_id: Option<&str>) -> Result<i32> {
     // The HAR comes back with the end itself, from the same flow log as the summary. It is staged first
     // (a bad path fails while the session still exists) and only a complete file replaces one at the path.
     let staged = har.map(|p| client::Staged::stage(p, true).with_context(|| format!("{} (the session was not ended)", p.display()))).transpose()?;
@@ -578,10 +597,12 @@ async fn end_session(c: &Client, name: &str, har: Option<&std::path::Path>, shar
         anyhow::bail!("the daemon's reply is not the summary of session {name}, so the outcome is unknown (the session may have ended)");
     }
     let mut summary = client::summary_fields(&v);
-    let mut failed = v["expectations"].as_array().is_some_and(|e| e.iter().any(|x| x["passed"] == false));
+    let mut code = if v["expectations"].as_array().is_some_and(|e| e.iter().any(|x| x["passed"] == false)) { SAID_NO } else { 0 };
     if run_id.is_some() {
         summary["run"] = v["run"].take();
-        failed |= summary["run"]["state"] != "saved";
+        if summary["run"]["state"] != "saved" {
+            code = COULD_NOT;
+        }
     }
     print(&summary);
     client::nothing_seen(&summary).iter().for_each(|w| eprintln!("{w}"));
@@ -591,16 +612,16 @@ async fn end_session(c: &Client, name: &str, har: Option<&std::path::Path>, shar
                 Ok(()) => eprintln!("{} entries -> {}", doc["log"]["entries"].as_array().map_or(0, Vec::len), path.display()),
                 Err(e) => {
                     eprintln!("could not write {}: {e}", path.display());
-                    failed = true;
+                    code = COULD_NOT;
                 }
             },
             Err(why) => {
                 eprintln!("{why}; {} was not written", path.display());
-                failed = true;
+                code = COULD_NOT;
             }
         }
     }
-    Ok(failed)
+    Ok(code)
 }
 
 fn text(v: &Value) -> &str {
@@ -612,8 +633,19 @@ fn print(v: &Value) {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    let cli = Cli::parse();
+async fn main() {
+    if let Err(e) = run(Cli::parse()).await {
+        eprintln!("Error: {e:?}");
+        std::process::exit(match e.downcast_ref::<client::Refused>().map(|r| r.status) {
+            Some(408) => SAID_NO, // a wait ran out
+            Some(400) => WRONGLY_ASKED,
+            None if e.is::<Usage>() => WRONGLY_ASKED,
+            _ => COULD_NOT,
+        });
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
     // Every session name the CLI sends ends up in a URL: refuse anything the daemon wouldn't accept, up front.
     let named: Vec<&str> = match &cli.command {
         Command::Session { action: SessionAction::New { name, .. } } => vec![name],
@@ -622,7 +654,7 @@ async fn main() -> Result<()> {
         _ => vec![],
     };
     for name in std::iter::once(cli.session.as_str()).chain(named) {
-        fault_proxy::sessions::check_name(name).map_err(anyhow::Error::msg)?;
+        fault_proxy::sessions::check_name(name).map_err(Usage)?;
     }
     let dir = client::config_dir();
     let session = format!("/v1/sessions/{}", cli.session);
@@ -636,10 +668,10 @@ async fn main() -> Result<()> {
                 None => None,
             };
             if let Some(up) = &upstream_proxy {
-                fault_proxy::upstream::check_address(up).map_err(anyhow::Error::msg)?;
+                fault_proxy::upstream::check_address(up).map_err(|e| Usage(e.to_string()))?;
             }
             let base = ProxyConfig {
-                bind: bind.parse().with_context(|| format!("--bind {bind}: not an IP address"))?,
+                bind: bind.parse().map_err(|_| Usage(format!("--bind {bind}: not an IP address")))?,
                 upstream_proxy,
                 upstream_ca,
                 started_by,
@@ -819,17 +851,20 @@ async fn main() -> Result<()> {
                 }
                 SessionAction::List => print(&c.ok("GET", "/v1/sessions", None).await?),
                 SessionAction::End { names, har, share, run_id } => {
-                    anyhow::ensure!(names.len() == 1 || (har.is_none() && run_id.is_none()), "--har and --run-id are for one session at a time");
-                    let mut failed = false;
+                    if names.len() > 1 && (har.is_some() || run_id.is_some()) {
+                        use clap::CommandFactory as _;
+                        Cli::command().error(clap::error::ErrorKind::ArgumentConflict, "--har and --run-id are for one session at a time").exit();
+                    }
+                    let mut code = 0;
                     for name in &names {
                         // One that can't be ended doesn't keep the others open.
-                        failed |= end_session(&c, name, har.as_deref(), share, run_id.as_deref()).await.unwrap_or_else(|e| {
+                        code = code.max(end_session(&c, name, har.as_deref(), share, run_id.as_deref()).await.unwrap_or_else(|e| {
                             eprintln!("Error: {e:?}");
-                            true
-                        });
+                            COULD_NOT
+                        }));
                     }
-                    if failed {
-                        std::process::exit(1);
+                    if code != 0 {
+                        std::process::exit(code);
                     }
                 }
             }
@@ -863,12 +898,16 @@ async fn main() -> Result<()> {
         Command::Rules { action: RulesAction::Explain { file, method, url, headers, body, flow: None } } => {
             let (Some(file), Some(method), Some(url)) = (file, method, url) else { anyhow::bail!("needs FILE METHOD URL, or --flow ID") };
             let doc = rules::parse(&client::read_document(&file)?).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
-            print(&fault_proxy::engine::explain_request(&doc, &method, &url, &headers, body.as_deref()).map_err(anyhow::Error::msg)?);
+            print(&fault_proxy::engine::explain_request(&doc, &method, &url, &headers, body.as_deref()).map_err(Usage)?);
             Ok(())
         }
         Command::Lint { file } => {
+            std::fs::read(&file).with_context(|| format!("read {}", file.display()))?;
             // The same reading as arm and session new: fixtures included, so a missing one fails here first.
-            let text = client::read_document(&file)?;
+            let text = client::read_document(&file).unwrap_or_else(|e| {
+                eprintln!("{e:#}");
+                std::process::exit(SAID_NO)
+            });
             match rules::parse(&text) {
                 Ok(doc) => {
                     println!("{}: valid, {} rules, {} expectations", file.display(), doc.rules.len(), doc.expect.len());
@@ -876,7 +915,7 @@ async fn main() -> Result<()> {
                 }
                 Err(e) => {
                     eprintln!("{}:\n{e}", file.display());
-                    std::process::exit(1);
+                    std::process::exit(SAID_NO);
                 }
             }
         }
@@ -917,14 +956,11 @@ async fn main() -> Result<()> {
                     let text = client::read_document(&file)?;
                     print(&c.ok("POST", &format!("{session}/scenarios"), Some(&text)).await?);
                 }
-                Command::Disarm { id, all } => match (id, all) {
-                    (Some(id), false) => {
-                        anyhow::ensure!(rules::valid_id(&id), "{id:?} is not a rule id");
-                        print(&c.ok("DELETE", &format!("{session}/rules/{id}"), None).await?)
-                    }
-                    (None, true) => print(&c.ok("DELETE", &format!("{session}/rules"), None).await?),
-                    _ => anyhow::bail!("give a rule id or --all"),
-                },
+                Command::Disarm { id: Some(id), .. } => {
+                    anyhow::ensure!(rules::valid_id(&id), Usage(format!("{id:?} is not a rule id")));
+                    print(&c.ok("DELETE", &format!("{session}/rules/{id}"), None).await?)
+                }
+                Command::Disarm { .. } => print(&c.ok("DELETE", &format!("{session}/rules"), None).await?),
                 Command::Flows { limit, host, outcome, path, method, status, rule, since, follow, json } => {
                     let q = fault_proxy::client::query(&[
                         ("limit", Some(limit.to_string())),
@@ -937,7 +973,7 @@ async fn main() -> Result<()> {
                         ("since", since.map(|s| s.to_string())),
                     ]);
                     if follow {
-                        let filter = fault_proxy::flows::FlowFilter::from_query(&q).map_err(anyhow::Error::msg)?;
+                        let filter = fault_proxy::flows::FlowFilter::from_query(&q).map_err(Usage)?;
                         if !client::supports(&c, "flow_stream").await? {
                             anyhow::bail!("this daemon is too old for --follow: restart it with this version");
                         }
@@ -1008,7 +1044,8 @@ async fn main() -> Result<()> {
                     client::nothing_seen(&v).iter().for_each(|w| eprintln!("{w}"));
                     // Asked of the list: an older daemon calls none a pass.
                     if v["expectations"].as_array().is_none_or(Vec::is_empty) {
-                        anyhow::bail!("session {} has no expectations, so nothing was checked: add one, or name the session with --session", cli.session);
+                        eprintln!("Error: session {} has no expectations, so nothing was checked: add one, or name the session with --session", cli.session);
+                        std::process::exit(SAID_NO);
                     }
                     if v.get("passed") != Some(&Value::Bool(true)) {
                         std::process::exit(1);

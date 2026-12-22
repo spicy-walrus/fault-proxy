@@ -81,8 +81,8 @@ read is a 500 with the reason, never an empty list. The list holds serials, name
 | POST | `/v1/sessions/{id}/reset` | Clear counters and flows, keep rules. A request that began before it touches no rule and no count of the new run, and gets no row: a read goes on, a write that is still arriving, or held back by a rule, gets a 403 and is not sent |
 
 A default session (`default`) always exists for clients that never create one, and can't be ended. Routing: own proxy
-port, then WireGuard peer (by name: a new phone under an old name gets its session, `allow_writes` included), then source address; an `X-Fault-Session: NAME` request header naming an existing session wins (browsers) and
-is stripped before forwarding. A host is decrypted if any session targets it; a session that doesn't target it
+port, then WireGuard peer (by name: a new phone under an old name gets its session, `allow_writes` included), then an `X-Fault-Session: NAME` request header that names an existing session (browsers), then source address. The header
+is stripped before forwarding. On a port or a phone with a session of its own, one that names another session is a 403, `blocked` with a `reason`, and nothing is sent. A host is decrypted if any session targets it; a session that doesn't target it
 forwards the request unchanged, unless it is a write: those need that session's own `allow_writes`.
 
 ### Counts and clocks

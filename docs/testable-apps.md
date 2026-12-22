@@ -90,7 +90,7 @@ What is different for the phone while the tunnel is on:
 On guest and office Wi-Fi the phone often can't reach this Mac. With a USB cable in, both have an address on the cable, and no setting of the Mac changes:
 
 1. `ifconfig | grep "inet 169.254"` shows the Mac's address there. Look again after the cable was out: it may be another one.
-2. `fault-proxy serve --bind 169.254.10.135`, with that address. The Wi-Fi network can't use the proxy then, only the cable.
+2. `fault-proxy serve --bind 169.254.10.135`, with that address. `serve` says that it is open to the network: here that is the cable, and the Wi-Fi can't use it.
 3. `fault-proxy session new app --port 8901 --rules app.yaml`.
 4. On the phone, joined to any Wi-Fi: Settings > Wi-Fi > (i) > Configure Proxy > Manual, that address and port 8901. Open `http://fault-proxy.test/` for the CA and trust it
    as above.

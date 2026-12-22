@@ -214,13 +214,15 @@ pub fn alert(error: &(dyn Error + 'static)) -> Option<String> {
 #[derive(Debug)]
 pub struct Hello {
     pub ca: Arc<crate::ca::Ca>,
+    /// Where the connection goes, for a client that names no server: one that connects to an IP address doesn't.
+    pub host: String,
     pub came: Arc<AtomicBool>,
 }
 
 impl rustls::server::ResolvesServerCert for Hello {
     fn resolve(&self, hello: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
         self.came.store(true, Ordering::Relaxed);
-        self.ca.resolve(hello)
+        if hello.server_name().is_none() { self.ca.leaf(&self.host).ok() } else { self.ca.resolve(hello) }
     }
 }
 

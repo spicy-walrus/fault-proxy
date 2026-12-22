@@ -77,7 +77,8 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 
 - **Target hosts**: hosts the proxy decrypts. Everything else is tunnelled without decryption.
 - **Session**: a named scope for one test or device. Holds armed rules, counters and the flow log. Sessions are
-  isolated by client: its own proxy port, WireGuard peer, source address, or an explicit `X-Fault-Session` header for browsers.
+  isolated by client: its own proxy port, WireGuard peer, source address, or an explicit `X-Fault-Session` header for browsers
+  (a client with a port or peer of its own can't pick another).
 - **Rule**: match → action, with limits. See [01 Rules](01-rules.md).
 - **Scenario**: a named, versioned bundle of rules loaded from a file and armed together.
 - **Expectation**: an assertion about traffic ("POST /x happened once with keys a, b"), checked on demand or at
@@ -113,6 +114,7 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
    fixture and the session's name in a 403 included. Use a browser of its own for tests.
 3. **Loopback-only control.** The control API binds to `127.0.0.1` and needs a bearer
    secret from a `0600` file. The proxy listener binds to loopback unless a LAN or WireGuard mode is chosen.
+   `serve --bind 0.0.0.0` has no password: anybody on the network can send traffic through this machine, under its address. For phones, use WireGuard.
 4. **Device changes are journaled.** Anything changed on a device (proxy setting, `adb reverse`, installed CA)
    is written to a journal before it happens. `fault-proxy restore` replays the journal after a crash.
 5. **Redaction.** Flow logs keep method, host, path (as sent), status and outcome: never the query, header values

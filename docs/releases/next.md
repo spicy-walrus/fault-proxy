@@ -26,6 +26,10 @@ that uses `fault-proxy mcp`: [three of its tools have a new name](#what-changed)
 - **A rule by hand that lets requests go on** is placed behind a `fail` for the same requests, unless `position` is `first` (in the API and the MCP tools). The reply says so.
 - **A browser's question before a request** (`OPTIONS`) uses up no rule and counts for no expectation or `wait`, except those that name `OPTIONS`.
 - **A removed phone's address** in the tunnel goes to another only after all the others have had their turn.
+- **A phone or a proxy port with a session of its own can't use another session.** A request there whose `X-Fault-Session` header names a different one gets a 403, isn't sent,
+  and is `blocked` with the reason in `flows`. It used to run under the other session's rules and `allow_writes`. Browsers that share the main port still pick by the header.
+- **`truncate` when the API breaks off first** is `upstream-error`, and the app gets a 502. It used to read `failed:truncate`, a fault that was never served.
+- **`serve --bind`** to more than this machine says at the start that anybody on the network can use the proxy, without a password.
 - **Maestro:** `disarm` takes back every rule the flow has armed. Before, it took back only the last one. If your flow arms two rules and drops one of them in the
   middle, name it: `RULE_ID: status-503-once`. A rule that somebody else has armed since under the same id stays.
 - **Playwright:** the session made for a test has a name that ends in 8 random characters. The same test can run twice at once, or again after a killed run.
@@ -37,4 +41,6 @@ that uses `fault-proxy mcp`: [three of its tools have a new name](#what-changed)
 - **npm:** `session.warnings` also says when a rule armed on its own can never be served. The warning used to be dropped.
 - **Saved runs** work when your home folder is behind a link.
 - **On a Mac, `wg peer rm phone`** no longer removes `Phone`.
+- **A target can be an IP address,** IPv4 or IPv6. No such target worked before.
+- **A phone's DNS question** is answered only by the resolver that was asked.
 <!-- list B: one line for each branch as it is merged -->

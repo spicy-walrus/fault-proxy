@@ -68,7 +68,7 @@ struct Cli {
 enum Command {
     /// Run the proxy and the control API in the foreground.
     Serve {
-        /// Address the proxy listens on. `0.0.0.0` lets other machines on the network use it; the control API stays local.
+        /// Address the proxy listens on. With `0.0.0.0` anybody on the network can use it, without a password; the control API stays local.
         #[arg(long, default_value = "127.0.0.1")]
         bind: String,
         /// The main proxy port, for traffic no session claims (0 = any free port).
@@ -687,6 +687,12 @@ fn tell(v: &Value) {
     }
 }
 
+/// Where the proxy listens, and who that lets in.
+fn listens(proxy: SocketAddr) -> String {
+    let open = if proxy.ip().is_loopback() { "" } else { "\n           Open to the network: anybody on it can send traffic through this machine. There is no password." };
+    format!("{proxy} (HTTP CONNECT){open}")
+}
+
 fn yes(question: &str) -> Result<bool> {
     eprint!("{question} [y/N] ");
     let mut line = String::new();
@@ -1285,8 +1291,9 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port
     let control_listener = TcpListener::bind(("127.0.0.1", control_port)).await.with_context(|| format!("bind control 127.0.0.1:{control_port}"))?;
     let control = Arc::new(Control { shared: shared.clone(), secret, proxy_addr, control_addr: control_listener.local_addr()? });
     log::out(format!(
-        "fault-proxy {}\n  proxy    {proxy_addr} (HTTP CONNECT)\n  control  {} (bearer secret in {})\n  CA       {} (sha256 {})\n  rules    {}",
+        "fault-proxy {}\n  proxy    {}\n  control  {} (bearer secret in {})\n  CA       {} (sha256 {})\n  rules    {}",
         env!("CARGO_PKG_VERSION"),
+        listens(proxy_addr),
         control_listener.local_addr()?,
         dir.join("control-secret").display(),
         dir.join("ca.pem").display(),
@@ -1326,6 +1333,14 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port
 mod tests {
     use super::*;
     use clap::CommandFactory as _;
+
+    #[test]
+    fn a_proxy_that_is_open_to_the_network_says_so() {
+        for (address, open) in [("127.0.0.1:8899", false), ("[::1]:8899", false), ("0.0.0.0:8899", true), ("[::]:8899", true), ("192.0.2.4:8899", true)] {
+            let said = listens(address.parse().unwrap());
+            assert!(said.starts_with(&format!("{address} (HTTP CONNECT)")) && said.contains("There is no password") == open, "{said}");
+        }
+    }
 
     #[test]
     fn every_command_and_argument_says_what_it_is_for() {

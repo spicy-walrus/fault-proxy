@@ -80,7 +80,8 @@ async fn upstream(scope: &rama::graceful::Scope, connections: Arc<AtomicUsize>, 
                 let tls = TlsServerConfig::new();
                 let tls = if h2 { tls.with_alpn_http_auto() } else { tls };
                 let tls = tls.with_modify_rustls_config(move |mut c| {
-                    c.cert_resolver = ca.clone();
+                    // As a real server: a certificate also for a client that names no server.
+                    c.cert_resolver = Arc::new(fault_proxy::devices::Hello { ca: ca.clone(), host: "localhost".into(), came: Arc::default() });
                     Ok(c)
                 });
                 let lost = Arc::new(tokio::sync::Notify::new());
@@ -319,6 +320,11 @@ async fn tls_via(proxy: SocketAddr, port: u16, root: &[u8]) -> Result<tokio_rust
 }
 
 async fn tls_on(sock: TcpStream, root: &[u8]) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
+    tls_to(sock, root, "localhost").await
+}
+
+/// With an IP address as its `name`, a client names no server in its hello.
+async fn tls_to(sock: TcpStream, root: &[u8], name: &'static str) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(root.to_vec().into()).unwrap();
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
@@ -327,7 +333,7 @@ async fn tls_on(sock: TcpStream, root: &[u8]) -> Result<tokio_rustls::client::Tl
         .with_root_certificates(roots)
         .with_no_client_auth();
     tokio_rustls::TlsConnector::from(Arc::new(config))
-        .connect(ServerName::try_from("localhost").unwrap(), sock)
+        .connect(ServerName::try_from(name).unwrap(), sock)
         .await
         .map_err(|e| format!("handshake: {e}"))
 }
@@ -388,7 +394,14 @@ async fn connection_faults() {
     let reset = https(&h, &h.proxy_ca, &get("/reset")).await;
     assert!(reset.is_err(), "reset must not deliver a response: {reset:?}");
 
-    assert!(https(&h, &h.proxy_ca, &get("/alert")).await.is_err());
+    // A reset is one on the wire too, which apps treat differently from a connection that just ends.
+    let ends = async |path: &str| {
+        let mut tls = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap();
+        tls.write_all(get(path).as_bytes()).await.unwrap();
+        tls.read_to_end(&mut Vec::new()).await.unwrap_err().kind()
+    };
+    assert_eq!(ends("/reset").await, std::io::ErrorKind::ConnectionReset);
+    assert_eq!(ends("/alert").await, std::io::ErrorKind::UnexpectedEof, "closed, not reset");
     assert!(https(&h, &h.proxy_ca, &get("/hang")).await.is_err());
     assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 1);
     let cut = https(&h, &h.proxy_ca, &get("/cut")).await;
@@ -5473,4 +5486,70 @@ rules:
     let reply = https_via(&h, SocketAddr::from(([127, 0, 0, 1], port)), &h.proxy_ca, &format!("OPTIONS /pay HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{from}{asks}\r\n")).await.unwrap();
     assert!(reply.starts_with("HTTP/1.1 204"), "{reply}");
     assert_eq!(h.upstream_hits.load(Ordering::SeqCst), hits + 1);
+}
+
+#[tokio::test]
+async fn a_truncate_does_not_claim_a_break_that_was_the_apis() {
+    // The API sends 12 bytes and breaks off: behind that a cut never happens, before it, it does.
+    let h = harness(&format!("{TARGET}rules:\n  - {{ match: {{ path: /broken, method: GET }}, fail: {{ kind: truncate, after_bytes: 100 }} }}\n"), false).await;
+    let got = https(&h, &h.proxy_ca, &get("/broken")).await.unwrap();
+    assert!(got.starts_with("HTTP/1.1 502"), "{got}");
+    assert_eq!(newest(&h).await["outcome"], "upstream-error");
+    let h = harness(&format!("{TARGET}rules:\n  - {{ match: {{ path: /broken, method: GET }}, fail: {{ kind: truncate, after_bytes: 5 }} }}\n"), false).await;
+    let cut = https(&h, &h.proxy_ca, &get("/broken")).await.unwrap_or_else(|partly| partly);
+    assert!(cut.contains("content-length: 6\r\n") && cut.ends_with("\r\n\r\nfirst"), "{cut}");
+    assert_eq!(newest(&h).await["outcome"], "failed:truncate");
+}
+
+#[tokio::test]
+async fn a_target_may_be_an_ip_address() {
+    let h = harness("version: 1\ntargets: [127.0.0.1, '::1']\n", false).await;
+    let ask = async |host: &str, name: &'static str, port: u16| {
+        let mut sock = TcpStream::connect(h.proxy).await.unwrap();
+        sock.write_all(format!("CONNECT {host}:{port} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+        sock.read_exact(&mut [0; 39]).await.unwrap();
+        let mut tls = tls_to(sock, &h.proxy_ca, name).await?;
+        tls.write_all(format!("GET /by-address HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut got = String::new();
+        tls.read_to_string(&mut got).await.map(|_| got).map_err(|e| e.to_string())
+    };
+    let got = ask("127.0.0.1", "127.0.0.1", h.upstream_port).await.unwrap();
+    assert!(got.starts_with("HTTP/1.1 200") && got.contains("/by-address"), "{got}");
+    // The test's API, also by an IPv6 address, where this machine has one.
+    let Ok(six) = TcpListener::bind("[::1]:0").await else { return };
+    let (port, api) = (six.local_addr().unwrap().port(), h.upstream_port);
+    tokio::spawn(async move {
+        let (mut from, _) = six.accept().await.unwrap();
+        let mut to = TcpStream::connect(("127.0.0.1", api)).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut from, &mut to).await;
+    });
+    let got = ask("[::1]", "::1", port).await.unwrap();
+    assert!(got.starts_with("HTTP/1.1 200") && got.contains("/by-address"), "{got}");
+}
+
+#[tokio::test]
+async fn a_client_with_a_session_of_its_own_cannot_pick_another() {
+    let h = harness("version: 1\n", false).await;
+    let new = async |v: serde_json::Value| h.control.ok("POST", "/v1/sessions", Some(&v.to_string())).await.unwrap();
+    let own = new(serde_json::json!({"name": "own", "document": TARGET, "client": {"port": 0}})).await;
+    new(serde_json::json!({"name": "loose", "document": format!("{TARGET}allow_writes: [{{ method: POST, path: /pay }}]\n")})).await;
+    let own_port: SocketAddr = format!("127.0.0.1:{}", own["port"]).parse().unwrap();
+    let pay = |name: &str| format!("POST /pay HTTP/1.1\r\nHost: localhost\r\nX-Fault-Session: {name}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+    let flows = async |session: &str| h.control.ok("GET", &format!("/v1/sessions/{session}/flows"), None).await.unwrap()["flows"].clone();
+
+    let got = https_via(&h, own_port, &h.proxy_ca, &pay("loose")).await.unwrap();
+    assert!(got.starts_with("HTTP/1.1 403") && got.contains("X-Fault-Session names session loose") && got.contains("own"), "{got}");
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0, "it was not sent");
+    let row = flows("own").await[0].clone();
+    assert_eq!((row["outcome"].as_str(), row["status"].as_u64()), (Some("blocked"), Some(403)));
+    assert!(row["reason"].as_str().unwrap().contains("X-Fault-Session names session loose"), "{row}");
+    assert_eq!(flows("loose").await, serde_json::json!([]));
+
+    // Its own name, or one that doesn't exist, changes nothing. By the main port the header picks, as browsers need.
+    for name in ["own", "no-such"] {
+        let got = https_via(&h, own_port, &h.proxy_ca, &pay(name).replace("POST", "GET")).await.unwrap();
+        assert!(got.starts_with("HTTP/1.1 200"), "{name}: {got}");
+    }
+    assert!(https(&h, &h.proxy_ca, &pay("loose")).await.unwrap().starts_with("HTTP/1.1 200"));
+    assert_eq!((flows("own").await.as_array().unwrap().len(), flows("loose").await.as_array().unwrap().len()), (3, 1));
 }

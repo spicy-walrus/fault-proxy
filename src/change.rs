@@ -145,9 +145,8 @@ impl Edit {
                 if !in_list {
                     self.length(at, o.len());
                 }
-                let hidden: Vec<bool> = o.iter().map(masked).collect();
                 for (i, (was, now)) in o.iter().zip(n).enumerate().filter(|(_, (was, now))| !alike(was, now)) {
-                    if moved(o, n, &hidden, i) {
+                    if masked(was) && moved(o, n, i) {
                         return Err(format!("rows with hidden values can't be reordered or copied ({}/{i}): each would show another one's. If you only edited them, change one row at a time", pointer(at)));
                     }
                     within(at, &i.to_string(), |at| {
@@ -223,18 +222,15 @@ fn pointer(at: &[String]) -> String {
     at.iter().map(|s| format!("/{}", s.replace('~', "~0").replace('/', "~1"))).collect()
 }
 
-/// Whether row `i` now looks more like another row than like itself, where one of them holds hidden values (`hidden`, by
-/// row): those stay in their place, so the rest of the row would be shown with another one's. An edit may repeat a value
-/// of another row: that one must have changed too, or nothing of this one be left, or this one be its copy.
-fn moved(old: &[Value], new: &[Value], hidden: &[bool], i: usize) -> bool {
+/// Whether row `i`, which holds hidden values, now looks more like another row than like itself: they stay in their place,
+/// so they would be shown with the other row's values. An edit may repeat a value of another row: that one must have
+/// changed too, or nothing of this one be left, or this one be its copy.
+fn moved(old: &[Value], new: &[Value], i: usize) -> bool {
     let (own, before, now) = (shared(&old[i], &new[i]), shared(&old[i], &old[i]), shared(&new[i], &new[i]));
-    old.iter().enumerate().any(|(j, other)| {
-        if j == i || !(hidden[i] || hidden[j]) {
-            return false;
-        }
+    old.iter().zip(new).any(|(other, other_now)| {
         let same = shared(other, &new[i]);
-        let copied = || before >= own + 2 && same == now && same == shared(other, other);
-        same > own && (own == 0 || !alike(other, &new[j]) || copied())
+        let copied = || before >= own + 2 && same == now;
+        same > own && (own == 0 || !alike(other, other_now) || copied())
     })
 }
 
@@ -357,10 +353,25 @@ mod tests {
             (|v| v[0]["x"] = json!(2), true),
             (|v| { v[0]["n"] = json!("Cy"); v[0]["x"] = json!(2); }, true), // like the third row, but still its own id
             (|v| { v[0]["x"] = json!(5); v[1]["n"] = json!("Bo"); }, true),
+            // Moved or copied, then edited further.
+            (|v| { v.as_array_mut().unwrap().swap(0, 1); v[0]["n"] = json!("Zed"); }, false),
+            (|v| { v[0] = v[2].clone(); v[0]["x"] = json!(9); }, false),
         ] {
             let got = next_answer(&rows, &rows, |v| edit(&mut v["rows"]));
             assert_eq!(got.as_ref().err().map(|e| e.contains("can't be reordered")), (!fine).then_some(true), "{got:?}");
         }
+        // Three of five fields are the same in both.
+        let alike = json!([{"a": 1, "b": 1, "c": 1, "n": "Ann", "id": 1, "email": "a"}, {"a": 1, "b": 1, "c": 1, "n": "Bob", "id": 2, "email": "b"}]);
+        assert!(next_answer(&alike, &alike, |v| v[0] = v[1].clone()).is_err());
+        // One field tells them apart: setting it is an edit like any other.
+        let near = json!([{"n": "Ann", "x": 1, "email": "a"}, {"n": "Bob", "x": 1, "email": "b"}]);
+        assert_eq!(next_answer(&near, &near, |v| v[0]["n"] = json!("Bob")).unwrap()[0], json!({"n": "Bob", "x": 1, "email": "a"}));
+        // Nothing hidden in the row: it may become any other.
+        let open = json!([{"id": 1, "n": "Ann"}, {"id": 2, "n": "Bob"}, {"id": 3, "n": "Cy", "email": "c"}]);
+        assert_eq!(next_answer(&open, &open, |v| v.as_array_mut().unwrap().swap(0, 1)).unwrap()[0], json!({"id": 2, "n": "Bob"}));
+        assert!(next_answer(&open, &open, |v| { v[2]["id"] = json!(1); v[2]["n"] = json!("Ann"); }).is_err(), "Ann with Cy's email");
+        let five = json!({"list": (0..6).map(|i| json!({"card": i})).collect::<Vec<_>>()});
+        assert!(next_answer(&five, &five, |v| drop(v["list"].as_array_mut().unwrap().pop())).unwrap_err().ends_with("/list/4/card"), "five are named, and no more are left");
         let many = json!({"list": (0..7).map(|i| json!({"card": i})).collect::<Vec<_>>()});
         let refused = next_answer(&many, &many, |v| drop(v["list"].as_array_mut().unwrap().pop())).unwrap_err();
         assert!(refused.ends_with("/list/4/card and 1 more"), "{refused}");
@@ -379,6 +390,7 @@ mod tests {
         };
         assert_eq!(checks(json!({"a": 1}), json!({"a": 2})), Vec::<String>::new(), "no list, nothing to mistake");
         assert_eq!(checks(json!([1, 2]), json!([1, 3])), ["/1 is there", "/2 is not", "/1 = 2"]);
+        assert_eq!(checks(json!([{"x": 1.0}, [1.0], 1]), json!([{"x": 1}, [1], 2])), ["/2 is there", "/3 is not", "/2 = 1"], "only the edited one, however the others are written");
         assert_eq!(
             checks(json!([{"id": 7, "card": REDACTED, "none": null, "due": 1, "tags": ["a", REDACTED, "c"]}]), json!([{"id": 7, "card": REDACTED, "none": null, "due": 2, "tags": ["a", REDACTED, "x"]}])),
             ["/0 is there", "/1 is not", "/0/due = 1", "/0/id = 7", "/0/none is there", "/0/tags/2 is there", "/0/tags/3 is not", "/0/tags/0 = \"a\"", "/0/tags/2 = \"c\""]

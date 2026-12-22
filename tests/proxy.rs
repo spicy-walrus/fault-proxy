@@ -4160,6 +4160,16 @@ async fn a_rule_to_keep_and_a_change_of_the_same_flow_are_armed_side_by_side() {
     let (status, made) = e.edit(1, |b| b["n"] = 2.into()).await;
     assert_eq!((status, &made["id"]), (201, &"change-flow-1".into()), "{made}");
     assert_eq!((&body_of(&e.ask("").await)["n"], &body_of(&e.ask("").await)["n"]), (&2.into(), &5.into()), "the change once, then the kept rule");
+    // Nor does a change replace a rule somebody wrote for the very same request, or a change of another one.
+    let mine = serde_json::json!({"id": "mine", "match": made["rule"]["match"], "respond": {"status": 503}});
+    assert_eq!(e.call("/rules", mine).await.0, 201);
+    https_via(&h, e.1, &h.proxy_ca, &get("/v1/other")).await.unwrap();
+    let other = e.flow().await["id"].as_u64().unwrap();
+    assert_eq!(e.edit(other, |b| b["n"] = 3.into()).await.0, 201);
+    assert_eq!(e.edit(1, |b| b["n"] = 4.into()).await.0, 201);
+    let armed = h.control.ok("GET", "/v1/sessions/lane", None).await.unwrap()["rules"].clone();
+    let ids: Vec<_> = armed.as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert!(["mine", "change-flow-1", "from-flow-1", &format!("change-flow-{other}")].iter().all(|id| ids.contains(id)), "{ids:?}");
 }
 
 #[tokio::test]

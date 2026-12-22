@@ -32,7 +32,7 @@ impl Client {
 
     /// Address from `$FAULT_PROXY_CONTROL` (default 127.0.0.1:8790); secret from `$FAULT_PROXY_SECRET` or the file.
     pub fn from_env(dir: &Path) -> Result<Self> {
-        let addr = std::env::var("FAULT_PROXY_CONTROL").unwrap_or_else(|_| DEFAULT_CONTROL.into()).parse()?;
+        let addr = std::env::var("FAULT_PROXY_CONTROL").unwrap_or_else(|_| DEFAULT_CONTROL.into()).parse().context("FAULT_PROXY_CONTROL isn't an IP address and port, such as 127.0.0.1:8790")?;
         let secret = match std::env::var("FAULT_PROXY_SECRET") {
             Ok(s) => s,
             Err(_) => std::fs::read_to_string(dir.join("control-secret"))

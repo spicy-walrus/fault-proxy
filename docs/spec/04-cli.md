@@ -85,7 +85,8 @@ program's arguments, given only when it undoes a change fault-proxy made: run it
 *effective* proxy — global or Wi-Fi — must be empty or a live fault-proxy port on this machine; the fix names which
 setting to change; one that can't be read is a warning, never `ok`), 11, and WireGuard peer configs still pointing at this machine's current address (DHCP drift).
 10 (an attached device whose port nothing listens on any more, and a Simulator route) is built too: the fix detaches only that one, since others may be in
-use. For a USB phone it also checks that `adb reverse` still carries
+use. When the daemon can't be asked (a wrong address or secret, or none there), or another `FAULT_PROXY_HOME` attached the device,
+`doctor` says that it can't tell and offers nothing to undo; it says "isn't running" only when nothing listens. For a USB phone it also checks that `adb reverse` still carries
 the port. So is 9 (a peer the running daemon doesn't serve, or that hasn't connected since it started), and a warning when a device's newest TLS handshake
 failed. **Deferred:** 5, 6, 8, 12.
 

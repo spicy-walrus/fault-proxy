@@ -45,6 +45,8 @@ pub struct ChangeAnswer {
     pub body: Option<Value>,
     /// Another status, 200 to 599.
     pub status: Option<u16>,
+    /// A name of your own for it: then no other change for the same request takes its place.
+    pub id: Option<String>,
     /// false: arm nothing, return a rule to keep.
     pub arm: Option<bool>,
 }
@@ -545,6 +547,9 @@ impl FaultProxyMcp {
         }
         if let Some(s) = p.status {
             body["status"] = json!(s);
+        }
+        if let Some(id) = p.id {
+            body["id"] = json!(id);
         }
         let mut result = self.api("POST", &format!("{}/flows/{}/change", self.s(), p.flow), Some(body.to_string())).await?;
         if result.is_error != Some(true) && p.arm != Some(false)

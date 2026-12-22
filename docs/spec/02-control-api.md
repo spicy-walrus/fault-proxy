@@ -269,7 +269,7 @@ not target the host at the time.
 
 ### Changing an answer
 
-`POST /v1/sessions/{id}/flows/{flow}/change` takes `{body?, status?, arm?}` and arms a rule, ahead of all others, for the app's next
+`POST /v1/sessions/{id}/flows/{flow}/change` takes `{body?, status?, id?, arm?}` and arms a rule, ahead of all others, for the app's next
 request with that method, host and path. `body` is an edited copy of what `.../body` returned. Health lists it as `change_answer`.
 
 - **A read** (GET, HEAD, OPTIONS) gets the API's next answer with only the edited places changed (`how: next_answer`). Values masked
@@ -295,9 +295,23 @@ request with that method, host and path. `body` is an edited copy of what `.../b
 - The query is not kept and the rule can't name a port, so a change meant for page 1 can reach page 2, or the same path on another port.
 - A session that lists other `targets` gets a 422: none of its rules would see this host.
 
-The reply is `{how, until_undone, note, rule, id, arm}`; `note` says in words what happens next. Undo it with `DELETE .../rules/{id}?arm=`.
-Another change for the same method, host and path replaces the first. With `arm: false` nothing is armed: `rule` is then one to keep, for any number of requests, with id-like parts of the path as
-`{id}`; in a list it goes by position. Its id is `from-flow-N`, so it can be armed beside a change of the same flow. In a saved run the armed rule shows its id, `change-flow-N`, but no host or path: they are real traffic.
+The reply is `{how, until_undone, note, rule, id, arm, replaced?}`; `note` says in words what happens next. Undo it with `DELETE .../rules/{id}?arm=`.
+
+**Two changes for the same method, host and path.** Send an `id` of your own (a rule id, unlike anyone else's) and nobody replaces your
+change by accident. It also lets you find the change again if the reply was lost.
+
+| Waiting now | A new change | Result |
+|---|---|---|
+| Any | With the same id | Replaces it |
+| With an id of its own | With another id, or none | 409, which names the id that holds it. Nothing changes |
+| Without one (`change-flow-N`) | With an id | The same 409 |
+| Without one | Without one | Replaces it: the daemon can't tell whose it was |
+
+`replaced` is the id of the change it took the place of. One that is used up holds neither its request nor its id. It is removed when a change
+for the same request, or with the same id, is armed. An id that starts with `change-flow-` counts as none. An id that is waiting for another request, or that any other rule has, is a 409 too.
+
+With `arm: false` nothing is armed: `rule` is then one to keep, for any number of requests, with id-like parts of the path as
+`{id}`; in a list it goes by position. Its id is yours or `from-flow-N`, so it can be armed beside a change of the same flow. In a saved run the armed rule shows its id, `change-flow-N` or yours as written, but no host or path: they are real traffic.
 
 ### Following flows
 

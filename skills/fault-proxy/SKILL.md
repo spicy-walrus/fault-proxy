@@ -23,7 +23,7 @@ The MCP tool first, then the command. Commands act on `--session S`, MCP tools o
 | No connection | `fault_connection`, kind `reset` | the same, with `fail` |
 | A made-up answer | `mock_response` | the same, with `respond` |
 | Empty a list, or change a value, in the real answer | `rewrite_response` with `set` | the same: `forward: { rewrite: { set: [{ pointer: /bills, value: [] }] } }` |
-| Edit one real answer you have seen | `flow_get` with `include_body`, edit it, `change_answer` | `fault-proxy fixture from-flow ID --out f.json`, edit it, `fault-proxy change ID --body f.json` |
+| Edit one real answer you have seen | `flow_get` with `include_body`, edit it, `change_answer` | `fault-proxy fixture from-flow ID --out f.json`, edit it, `fault-proxy change ID --body f.json`. Others in the session? Give it an `id` (`--id NAME`), and nobody's change replaces yours |
 | Keep answers for that, before the app asks | `capture_set` | `fault-proxy capture on` |
 | What did the app ask? | `flows_list` | `fault-proxy flows`, or live: `fault-proxy flows --follow` |
 | Was my fault served? | `wait_for_flow` | `fault-proxy wait-flow --rule ID --status 503` |

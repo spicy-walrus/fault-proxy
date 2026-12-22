@@ -12,6 +12,9 @@ use crate::capture::{Captured, REDACTED};
 use crate::flows::Flow;
 use crate::rules::{Action, Answer, BodyCheck, Forward, Limits, Match, Methods, PointerSet, Respond, Rewrite, Rule};
 
+/// How the id of an armed change starts when its caller gave none.
+pub const UNNAMED: &str = "change-flow-";
+
 /// The rule for `flow`, answering with `body` (an edited copy of `kept`) and `status` where given. `Err`: what the
 /// person can do about it. `armed`: for the next request like it; otherwise a rule to keep.
 pub fn rule(flow: &Flow, kept: Option<&Captured>, body: Option<Value>, status: Option<u16>, armed: bool) -> Result<Rule, String> {
@@ -59,8 +62,8 @@ pub fn rule(flow: &Flow, kept: Option<&Captured>, body: Option<Value>, status: O
         ..Default::default()
     };
     // Another id, so that both can be armed, and a kept rule never passes for a change.
-    let id = if armed { "change-flow" } else { "from-flow" };
-    Ok(Rule { id: Some(format!("{id}-{}", flow.id)), description: None, matcher, action, limits: Limits { times, ..Default::default() } })
+    let id = if armed { UNNAMED } else { "from-flow-" };
+    Ok(Rule { id: Some(format!("{id}{}", flow.id)), description: None, matcher, action, limits: Limits { times, ..Default::default() } })
 }
 
 /// Equal, numbers by their value: an editor in JavaScript reads 10.0 as 10, and rounds an integer past 2^53.

@@ -303,6 +303,12 @@ fn kept_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Whether two rules made from flows are for the same request. A trailing dot or capitals name the same host.
+fn same_request(a: &Match, b: &Match) -> bool {
+    let rest = |m: &Match| Match { host: None, ..m.clone() };
+    a.host.as_deref().zip(b.host.as_deref()).is_some_and(|(a, b)| host_matches(a, b)) && rest(a) == rest(b)
+}
+
 /// Methods that only read: everything else is a write, for the write block and the proxy's late-write checks.
 pub const SAFE_METHODS: [&str; 3] = ["GET", "HEAD", "OPTIONS"];
 
@@ -374,15 +380,32 @@ impl Engine {
         self.targets.is_empty() || self.is_target(host)
     }
 
-    /// Arm a rule made from a flow ahead of everything, in place of an earlier one for the same request.
-    pub fn arm_from_flow(&mut self, rule: Rule, now: Instant) -> Result<String, String> {
-        let earlier: Vec<String> = self.rules.iter().filter(|r| r.from_flow && r.rule.matcher == rule.matcher).map(|r| r.id.clone()).collect();
-        for id in earlier {
-            self.disarm(&id);
+    /// Arm `rule`, made from a flow, ahead of everything. It takes the place of an earlier one for the same request that has
+    /// its id, or if neither has an id of its own. Any other that still waits holds the request: an error, and nothing
+    /// changes. One that is used up holds neither its request nor its id, and goes, or a reset would bring it back.
+    /// Returns the id of one it replaced that still waited.
+    pub fn arm_from_flow(&mut self, rule: Rule, now: Instant) -> Result<Option<String>, String> {
+        let id = rule.id.clone().unwrap_or_default();
+        let unnamed = |id: &str| id.starts_with(crate::change::UNNAMED);
+        let (mut gone, mut replaced) = (Vec::new(), None);
+        for r in &self.rules {
+            let same_request = r.from_flow && same_request(&r.rule.matcher, &rule.matcher);
+            if r.from_flow && r.skip(now).is_some() && (same_request || r.id == id) {
+                gone.push(r.id.clone());
+            } else if same_request && (r.id == id || unnamed(&r.id) && unnamed(&id)) {
+                replaced = Some(r.id.clone());
+            } else if same_request {
+                return Err(format!("the next answer to this request is already changed by {}: undo that one first or, if it is yours, send its id to replace it", r.id));
+            } else if r.id == id {
+                return Err(format!("a rule with id {id} is already armed for something else"));
+            }
         }
-        let id = self.arm(rule, true, now)?;
+        for id in gone.iter().chain(&replaced) {
+            self.disarm(id);
+        }
+        self.arm(rule, true, now)?;
         self.rules[0].from_flow = true;
-        Ok(id)
+        Ok(replaced)
     }
 
     /// Arm rules (after the ones already armed) and expectations, all or nothing. Returns the rule ids.

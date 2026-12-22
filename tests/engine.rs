@@ -906,10 +906,49 @@ fn an_address_written_another_way_is_refused_as_hosts_are_compared_as_text() {
 }
 
 #[test]
+fn an_unknown_method_is_only_refused_when_it_is_a_slip_of_a_common_one() {
+    let says = |m: &str| rules::parse(&format!("version: 1\nallow_writes: [{{ method: '{m}', path: / }}]\nrules: [{{ match: {{ method: '{m}' }}, pass: true }}]\n")).map_err(|e| e.to_string());
+    // Near a common one, some of them, and real: 0.3.0 let their writes through.
+    for real in ["PURGE", "MKCALENDAR", "LINK", "UNLINK", "PUSH", "PULL", "LIST", "SET", "MGET", "POLL", "SEND", "VERSION-CONTROL", "M-SEARCH", "purge", "X_1"] {
+        assert!(says(real).is_ok(), "{real}: {:?}", says(real));
+    }
+    // The schema accepts these: a pattern for every slip would say nothing to a reader.
+    for (slip, meant) in [("GETT", "GET"), ("PSOT", "POST"), ("PTU", "PUT"), ("DELET", "DELETE"), ("eDLETE", "DELETE"), ("pacth", "PATCH"), ("HEEAD", "HEAD"), ("OPTION", "OPTIONS")] {
+        let why = says(slip).unwrap_err();
+        assert_eq!(why.matches(&format!("no such method {slip:?}: did you mean {meant:?}?")).count(), 2, "{slip}: {why}");
+    }
+}
+
+#[test]
 fn only_near_words_are_suggested() {
     let says = |key: &str| rules::parse(&format!("version: 1\nrules: [{{ match: {{}}, pass: true, {key}: 1 }}]\n")).unwrap_err().to_string();
     for (typed, meant) in [("limist", "limits"), ("ilmits", "limits"), ("Limits", "limits"), ("dis", "id"), ("discription", "description"), ("machttt", "match"), ("throtle", "throttle")] {
         let near = says(typed).contains(&format!("did you mean {meant:?}?"));
         assert_eq!(near, !["dis", "machttt"].contains(&typed), "{typed}: {}", says(typed));
     }
+}
+
+#[test]
+fn a_change_holds_its_request_however_the_host_is_written() {
+    // [93] A rule matches `api.example.com.` and `API.example.com` as it does `api.example.com`.
+    let (mut e, now) = engine("version: 1\n");
+    let change = |id: &str, host: &str, path: &str| rules::parse(&format!("version: 1\nrules: [{{ id: {id}, match: {{ host: {host}, method: GET, path: {path} }}, respond: {{ status: 500 }}, limits: {{ times: 1 }} }}]")).unwrap().rules.remove(0);
+    e.arm_from_flow(change("ann", "api.example.com", "/a"), now).unwrap();
+    for host in ["api.example.com.", "API.example.com"] {
+        assert!(e.arm_from_flow(change("bob", host, "/a"), now).unwrap_err().contains("ann"), "{host}");
+    }
+    e.arm_from_flow(change("bob", "other.example.com", "/a"), now).unwrap();
+    e.arm_from_flow(change("cat", "api.example.com", "/b"), now).unwrap();
+    assert_eq!(e.arm_from_flow(change("ann", "api.example.com.", "/a"), now).unwrap().as_deref(), Some("ann"));
+    assert_eq!(e.rules().iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["ann", "cat", "bob"]);
+}
+
+#[test]
+fn a_used_up_rule_that_somebody_wrote_is_never_removed_for_a_change() {
+    // [95]
+    let (mut e, now) = engine("version: 1\nrules: [{ id: mine, match: { host: api.example.com, path: /a }, respond: { status: 503 }, limits: { times: 1 } }]");
+    assert_eq!(rule_id(&e.decide(&get("/a"), now)), Some("mine"));
+    let change = rules::parse("version: 1\nrules: [{ id: mine, match: { host: api.example.com, path: /a }, respond: { status: 500 } }]").unwrap().rules.remove(0);
+    assert!(e.arm_from_flow(change, now).unwrap_err().contains("mine is already armed"));
+    assert_eq!(e.rules().iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["mine"]);
 }

@@ -101,9 +101,9 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
     that would change a setting something else made. No text from a device is put in a command to
     paste unless it is harmless to a shell.
 51. Serials and peer names are in no flow, HAR, saved run or log line.
-83. The user CA folder is made as Android makes it, or repaired when it is one `adb push` made, and what others keep in it stays. One
+97. The user CA folder is made as Android makes it, or repaired when it is one `adb push` made, and what others keep in it stays. One
     that attaching made goes when detaching, unless another CA is in it.
-84. A device whose proxy can't be read is never `ok`. A connection kept open unused for 5 seconds is no failed handshake,
+98. A device whose proxy can't be read is never `ok`. A connection kept open unused for 5 seconds is no failed handshake,
     unless it ends with an alert.
 
 ## Another server (`forward.to`)
@@ -141,18 +141,23 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 72. An app that revalidates gets the change, not a 304. A request for a range keeps its `Accept-Encoding`.
 73. A write changed to a status of 400 or more is never sent, however often the app retries, until it is undone.
 74. A change that no rule of its session could make is refused.
-75. A later change for the same request replaces the earlier one. A new field whose parent is gone is not added.
+75. A later change for the same request replaces the earlier one if neither has an id of its own, and says so. A new field whose parent is gone is not added.
 
 ## Requests the app gives up on
 
 76. An app that leaves before its answer leaves one `abandoned` flow, over HTTP/1.1 and HTTP/2, with how long it waited and whether
     the request was sent, may have been received, or was answered.
 77. It uses up the rule, counts for expectations as any request does, and ends a wait that doesn't ask for a status.
-78. An unused connection or a cancelled upload leaves none. A connection closed by a fault on another request is `dropped`, never `abandoned`.
+78. An unused connection leaves none. A cancelled upload leaves one too, without a rule, and counts for no expectation. A connection closed by a fault on another request is `dropped`, never `abandoned`.
 79. A changed answer the app gave up on is used up. Its row reads `abandoned` and names the change, and the next answer is unchanged.
 80. A write changed to an error stays changed when the app leaves, and none is sent.
 81. A `truncate` that cut nothing leaves one row when the app leaves meanwhile: `forwarded` with a `reason`, or `abandoned`.
 82. A request made while a change is being compared came before it: a wait doesn't count it.
+93. A change with an id of its own is replaced only by one with that id. Any other for the same request is a 409 that names it,
+    and changes nothing. A trailing dot or capitals in the host don't make it another request.
+94. A change with an id doesn't replace one without.
+95. A change refused because another rule has its id leaves the one that was there armed.
+96. A used-up change goes when another for the same request or with its id is armed: a reset doesn't bring it back, and its id is free.
 
 ## Following on the command line
 
@@ -169,11 +174,18 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 89. A `wait` for 0 requests, with an unknown field or with a `since` that is no number is refused.
 90. A request over 8 MB gets a 413 and a flow, is not sent on, and counts for expectations.
 
+## Late first bytes over WireGuard
+
+91. A phone that says nothing for a while, or stops half-way through a TLS hello or a CONNECT, has a target recognised as if it had come at once:
+    decrypted, or closed when it is plain `http`. The server gets none of it. Half of one is closed after 30 s, with the reason. A whole CONNECT that
+    comes late, or inside another, is closed at once, with the reason.
+92. A server that speaks first is heard, and what the phone then says is still looked at. A slow connection to any other host arrives whole.
+
 ## MCP
 
 23. Every tool in [03](03-mcp.md)'s tables (not its planned list) is listed with the documented annotations.
 24. Shortcut tools arm exactly the rule they describe in their summary (match, action, status, limits).
-93. An agent keeps answers, reads one, changes the next and sees it served; what it sent isn't sent back. A run it starts is saved when it
+99. An agent keeps answers, reads one, changes the next and sees it served; what it sent isn't sent back. A run it starts is saved when it
     ends it with the run's id, and read back without its flows. A daemon that can't save runs is not asked to. An argument a tool doesn't have is refused, and a fault that can never fire comes back with a warning.
-94. Every command and argument has a help text. The skill and the page on the MCP server name no command, flag or tool that doesn't exist, and the page lists every tool.
+100. Every command and argument has a help text. The skill and the page on the MCP server name no command, flag or tool that doesn't exist, and the page lists every tool.
 25. **Planned**: outputs over the size cap are truncated with `truncated: true`.

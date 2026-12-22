@@ -39,7 +39,7 @@ All present fields must match (AND). A key that doesn't exist is refused, here a
 | Field | Meaning |
 |---|---|
 | `host` | Exact host, `*.example.com` (its subdomains) or an IP address. A URL or a port is refused: no host would ever equal it |
-| `method` | One method or a list, HTTP's or WebDAV's. Default: any |
+| `method` | One method or a list, in any case. Any word is allowed, but a slip such as `GETT` is refused. Default: any |
 | `path` | Exact path. `{name}` matches one segment, `**` matches the rest (only at the end) |
 
 In YAML, quote any path that contains `{name}` (`path: "/v1/accounts/{id}/bills"`); unquoted braces start a map.
@@ -210,6 +210,6 @@ app give up?", while the app stays on the screen: Android cuts the network of on
 
 The rule's hit stays counted, so a rule with `times: 1` is used up and a retry gets the next rule or the real answer. An app that leaves
 once the answer has begun is not `abandoned`: a slowed body then ends as `throttled-incomplete`, and any other keeps its outcome. A
-request cancelled while still being uploaded reaches no rule and leaves no flow.
+request cancelled while still being uploaded is `abandoned` and `not_sent`, without a rule: it reached none, and counts for no expectation or `wait`.
 
 `dropped` is the same, but not the app's doing: a fault on another request closed the HTTP/2 connection the two shared.

@@ -507,16 +507,22 @@ where
         head.drain(..used);
         head = read_head(&mut phone, head).await?;
     }
-    let plain = match plain_http(&head) {
-        PlainHttp::Host(name) if !name.is_empty() => Some(name),
-        _ => None,
-    };
-    let is_plain = plain_http(&head) != PlainHttp::No;
-    let (host, connect) = match tls_sni(&head).or(plain) {
-        Some(name) => (name, host),
-        None => (host.unwrap_or_else(|| dst.ip().to_string()), None),
-    };
-    Tunnel { host, connect, plain: is_plain, port: dst.port(), started }.route(phone, head, Some(dst), shared, client, visit).await
+    let tunnel = Tunnel { host: host.clone().unwrap_or_else(|| dst.ip().to_string()), connect: host, plain: false, port: dst.port(), started };
+    tunnel.route(phone, head, Some(dst), shared, client, visit).await
+}
+
+impl Tunnel {
+    /// Named by what the phone sent first, when that names a host.
+    pub fn named_by(mut self, head: &[u8]) -> Self {
+        let plain = plain_http(head);
+        self.plain = plain != PlainHttp::No;
+        let plain = match plain {
+            PlainHttp::Host(name) if !name.is_empty() => Some(name),
+            _ => None,
+        };
+        self.host = tls_sni(head).or(plain).unwrap_or(self.host);
+        self
+    }
 }
 
 #[cfg(test)]
@@ -561,6 +567,178 @@ mod tests {
         let flows = shared.sessions.lock().unwrap().get("default").unwrap().flows.list();
         assert_eq!(flows.len(), 1, "{flows:?}");
         flows[0].clone()
+    }
+
+    /// Lets everything that can happen now happen, then moves the clock on.
+    async fn later(secs: f32) {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs_f32(secs)).await;
+        tokio::time::resume();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    /// Everything a server got on the one connection made to it, once that has ended. None: nobody connected.
+    async fn received(backend: &tokio::net::TcpListener) -> Option<Vec<u8>> {
+        let (mut sock, _) = timeout(Duration::from_millis(200), backend.accept()).await.ok()?.unwrap();
+        let mut got = Vec::new();
+        let _ = timeout(Duration::from_millis(200), sock.read_to_end(&mut got)).await;
+        Some(got)
+    }
+
+    const TARGET: &str = "version: 1\ntargets: [api.example.com]\n";
+
+    #[tokio::test]
+    async fn a_target_that_is_named_late_is_read_as_if_it_had_been_at_once() {
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, shared, _) = phone_to(backend.local_addr().unwrap(), TARGET);
+        later(3.5).await;
+        let mut tls = timeout(Duration::from_secs(5), handshake(&shared.ca, client)).await.unwrap().expect("decrypted");
+        tls.write_all(b"POST /pay HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        let mut reply = [0; 12];
+        tls.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"HTTP/1.1 403");
+        assert_eq!(received(&backend).await, Some(vec![]), "dialled, as the server may speak first, and told nothing");
+    }
+
+    #[tokio::test]
+    async fn a_late_plain_request_to_a_target_is_closed_and_says_why() {
+        for parts in [&["POST /pay HTTP/1.1\r\nHost: api.example.com\r\n\r\n"][..], &["POST /pay HTTP/1.1\r\n", "Host: api.example.com\r\n\r\n"]] {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (mut client, shared, _) = phone_to(backend.local_addr().unwrap(), TARGET);
+            later(3.5).await;
+            for part in parts {
+                client.write_all(part.as_bytes()).await.unwrap();
+                later(1.0).await;
+            }
+            assert!(matches!(timeout(Duration::from_secs(1), client.read(&mut [0; 16])).await, Ok(Ok(0) | Err(_))), "closed");
+            assert_eq!(received(&backend).await, Some(vec![]), "{parts:?}");
+            let flow = only_flow(&shared);
+            assert_eq!((flow.outcome.as_str(), flow.host.as_str()), ("refused", "api.example.com"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connect_that_comes_late_or_inside_another_is_closed_and_says_why() {
+        let hello = tls_hello("api.example.com");
+        let connect = |to: &str, more: &str| format!("CONNECT {to}:443 HTTP/1.1\r\n{more}\r\n").into_bytes();
+        for (silence, first, connect) in [
+            (3.5, None, connect("api.example.com", "")),
+            (3.5, None, connect("192.0.2.1", "")),
+            (3.5, None, connect("api.example.com", "Host: api.example.com:443\r\n")),
+            (0.0, Some(()), connect("api.example.com", "")),
+        ] {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let to = backend.local_addr().unwrap();
+            let (mut client, shared, routed) = phone_to(to, TARGET);
+            later(silence).await;
+            if first.is_some() {
+                client.write_all(format!("CONNECT {to} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+                later(0.0).await;
+            }
+            client.write_all(&connect).await.unwrap();
+            let _ = client.write_all(&hello).await;
+            timeout(Duration::from_secs(1), routed).await.expect("closed").unwrap().unwrap();
+            assert!(received(&backend).await.unwrap_or_default().is_empty(), "{}", String::from_utf8_lossy(&connect));
+            let flow = only_flow(&shared);
+            assert!(flow.outcome == "refused" && flow.reason.as_deref().unwrap().contains("CONNECT"), "{flow:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn half_a_hello_or_connect_is_waited_for_and_never_passed_on() {
+        let hello = tls_hello("api.example.com");
+        for silence in [0.0, 3.5] {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let to = backend.local_addr().unwrap();
+            let dialled = (silence > 0.0).then(Vec::new);
+            // The rest comes: the target is recognised, and it is ours that answers.
+            let (mut client, _, _) = phone_to(to, TARGET);
+            later(silence).await;
+            client.write_all(&hello[..20]).await.unwrap();
+            later(25.0).await;
+            client.write_all(&hello[20..]).await.unwrap();
+            let kind = timeout(Duration::from_secs(1), client.read_u8()).await.expect("answered").unwrap();
+            assert!([0x15, 0x16].contains(&kind), "a TLS record: {kind}");
+            assert_eq!(received(&backend).await, dialled);
+            // The rest never comes.
+            for half in [&hello[..20], b"CONNECT api.example.com:443 HTTP/1.1\r\n"] {
+                let (mut client, shared, routed) = phone_to(to, TARGET);
+                later(silence).await;
+                client.write_all(half).await.unwrap();
+                later(29.0).await;
+                assert!(!routed.is_finished(), "still waiting");
+                later(1.5).await;
+                timeout(Duration::from_secs(1), routed).await.expect("closed").unwrap().unwrap();
+                assert_eq!(received(&backend).await, dialled);
+                let flow = only_flow(&shared);
+                assert_eq!((flow.outcome.as_str(), flow.host.as_str()), ("refused", "127.0.0.1"));
+                assert!(flow.reason.unwrap().contains("half"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_speaks_first_is_heard_and_what_the_phone_then_says_is_still_looked_at() {
+        for (says, passes) in [(b"NICK someone\r\n".to_vec(), true), (tls_hello("other.example"), true), (tls_hello("api.example.com"), false), (b"POST /pay HTTP/1.1\r\nHost: api.example.com\r\n\r\n".to_vec(), false)] {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (mut client, shared, routed) = phone_to(backend.local_addr().unwrap(), TARGET);
+            later(3.5).await;
+            let (mut server, _) = timeout(Duration::from_secs(1), backend.accept()).await.expect("dialled").unwrap();
+            for greeting in [b"220 hi", b"221 yo"] {
+                server.write_all(greeting).await.unwrap();
+                let mut heard = [0; 6];
+                timeout(Duration::from_secs(1), client.read_exact(&mut heard)).await.expect("heard").unwrap();
+                assert_eq!(&heard, greeting);
+            }
+            assert_eq!(only_flow(&shared).outcome, "tunnelled");
+            client.write_all(&says).await.unwrap();
+            let mut got = vec![0; says.len()];
+            if passes {
+                timeout(Duration::from_secs(1), server.read_exact(&mut got)).await.expect("passed on").unwrap();
+                assert_eq!(got, says);
+                server.write_all(b"ok").await.unwrap();
+                client.read_exact(&mut [0; 2]).await.unwrap();
+                assert_eq!(only_flow(&shared).outcome, "tunnelled", "one flow");
+            } else {
+                timeout(Duration::from_secs(1), routed).await.expect("closed").unwrap().unwrap();
+                assert_eq!(server.read(&mut got).await.unwrap_or(0), 0, "{says:?}");
+                let flows = shared.sessions.lock().unwrap().get("default").unwrap().flows.list();
+                assert_eq!(flows[0].outcome, "tunnelled-closed", "{flows:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_finishes_first_ends_the_phones_side_too() {
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut client, _, routed) = phone_to(backend.local_addr().unwrap(), TARGET);
+        later(3.5).await;
+        let (mut server, _) = timeout(Duration::from_secs(1), backend.accept()).await.expect("dialled").unwrap();
+        server.write_all(b"the time").await.unwrap();
+        drop(server);
+        let mut heard = Vec::new();
+        timeout(Duration::from_secs(1), client.read_to_end(&mut heard)).await.expect("ended").unwrap();
+        assert_eq!(heard, b"the time");
+        drop(client);
+        timeout(Duration::from_secs(1), routed).await.expect("over").unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_host_that_is_slow_gets_every_byte() {
+        let (hello, plain) = (tls_hello("other.example"), b"GET / HTTP/1.1\r\nHost: other.example\r\n\r\n".to_vec());
+        for (sent, cut) in [(&hello, 0), (&hello, 20), (&plain, 0), (&plain, 20)] {
+            for silence in [0.0, 3.5] {
+                let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let (mut client, shared, _) = phone_to(backend.local_addr().unwrap(), TARGET);
+                later(silence).await;
+                client.write_all(&sent[..cut]).await.unwrap();
+                later(3.5).await;
+                client.write_all(&sent[cut..]).await.unwrap();
+                assert_eq!(received(&backend).await.as_ref(), Some(sent), "cut at {cut} after {silence} s");
+                assert_eq!(only_flow(&shared).outcome, "tunnelled");
+            }
+        }
     }
 
     #[tokio::test]

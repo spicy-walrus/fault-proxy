@@ -612,7 +612,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             Some(s) if s.engine.is_target(&host) => (s.engine.decide(&req, started), s.no_cache, s.capturing()),
             // Decrypted because another session targets this host: this one's rules don't apply, but the write block
             // does. A device whose own session has ended lands here while other tests still run.
-            Some(s) if s.engine.may_send(&req) => (Decision::Forward, false, s.capturing()),
+            Some(s) if s.engine.may_send(&req) => (s.engine.unjudged(&req), false, s.capturing()),
             Some(_) => (Decision::Blocked, false, false),
             // The session ended (or was replaced) while this request was arriving: never send a write on without the
             // policy it came in under, and never judge it by another session's rules.
@@ -740,6 +740,19 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             shared.record(session, NewFlow { write_refused: true, ..flow(Some(403), "blocked", Some(&rule_id)) }, started);
             let reason = format!("rule {rule_id} sends this to {there}, and no allow_writes entry names that host for this write. Add one with host: {there}, this method and this path to the document the session is created with. It was not sent anywhere.");
             Ok(json_response(StatusCode::FORBIDDEN, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": reason}).to_string()))
+        }
+        Decision::Question { method: asked } => {
+            let reason = format!("a browser asks this before a {asked}, which would be answered here: so is this, and no server was asked");
+            shared.record(session, NewFlow { reason: Some(reason), ..flow(Some(204), "served", None) }, started);
+            let mut resp = our_response(Body::empty());
+            *resp.status_mut() = StatusCode::NO_CONTENT;
+            let given = resp.headers_mut();
+            given.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_str(&asked)?);
+            if let Some(names) = parts.headers.get(header::ACCESS_CONTROL_REQUEST_HEADERS) {
+                given.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, names.clone());
+            }
+            given.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("0")); // the rule may be gone the next time
+            Ok(resp)
         }
         Decision::Forward | Decision::Rule { action: Action::Pass(_), .. } => {
             let rule = if let Decision::Rule { rule_id, .. } = &decision { Some(rule_id.clone()) } else { None };

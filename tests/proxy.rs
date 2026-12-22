@@ -5057,8 +5057,24 @@ rules:
     assert_eq!(ask("GET", "/other", from).await, is("402", "https://else.test", "", ""), "a rule's own word counts");
     assert_eq!(ask("GET", "/real", from).await, is("200", "", "", ""), "the server allows no page, so none can read it");
     assert_eq!(ask("GET", "/changed", from).await, is("500", "", "", ""), "a real answer that was changed is still the server's");
-    // The browser's question before a write is no write: it goes to the server, and its answer comes back as it is.
+    // The browser's question before a write that is stopped here is answered here.
     let hits = h.upstream_hits.load(Ordering::SeqCst);
-    assert_eq!(ask("OPTIONS", "/pay", &format!("{from}Access-Control-Request-Method: POST\r\n")).await, is("200", "", "", ""));
+    let asks = "Access-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: content-type,x-own\r\n";
+    let reply = https(&h, &h.proxy_ca, &format!("OPTIONS /pay HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{from}{asks}\r\n")).await.unwrap().to_lowercase();
+    for line in ["http/1.1 204", "access-control-allow-origin: https://app.test:8443\r\n", "access-control-allow-credentials: true\r\n", "access-control-allow-methods: post\r\n", "access-control-allow-headers: content-type,x-own\r\n", "access-control-max-age: 0\r\n"] {
+        assert!(reply.contains(line), "{line}: {reply}");
+    }
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), hits);
+    let row = h.control.ok("GET", "/v1/sessions/default/flows?limit=1", None).await.unwrap()["flows"][0].clone();
+    assert_eq!((&row["outcome"], &row["status"], &row["rule"], &row["method"]), (&"served".into(), &204.into(), &serde_json::Value::Null, &"OPTIONS".into()), "{row}");
+    assert!(row["reason"].as_str().unwrap().contains("before a POST"), "{row}");
+    // Before a read that no rule answers, the server is asked, and its answer comes back as it is.
+    assert_eq!(ask("OPTIONS", "/real", &format!("{from}Access-Control-Request-Method: GET\r\n")).await, is("200", "", "", ""));
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), hits + 1);
+    // Without a session of its own that targets the host, the write block answers all the same.
+    h.control.ok("POST", "/v1/sessions", Some(r#"{"name": "other", "client": {"port": 0}, "document": "version: 1\ntargets: [other.test]\n"}"#)).await.unwrap();
+    let port = h.control.ok("GET", "/v1/sessions/other", None).await.unwrap()["client"]["port"].as_u64().unwrap() as u16;
+    let reply = https_via(&h, SocketAddr::from(([127, 0, 0, 1], port)), &h.proxy_ca, &format!("OPTIONS /pay HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{from}{asks}\r\n")).await.unwrap();
+    assert!(reply.starts_with("HTTP/1.1 204"), "{reply}");
     assert_eq!(h.upstream_hits.load(Ordering::SeqCst), hits + 1);
 }

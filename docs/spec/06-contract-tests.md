@@ -192,7 +192,8 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 ## Web pages
 
 99. Our own answers name the page that asked (`Origin`) and allow its cookies, unless the rule names one itself. Real answers, changed ones included, the 502
-    for a server that can't be reached, and requests without an `Origin` get nothing added. The `OPTIONS` before a blocked write goes to the server.
+    for a server that can't be reached, and requests without an `Origin` get nothing added. The `OPTIONS` a browser sends before a request is answered here if that
+    request would be, and by the server if not. It uses up no rule and counts only where `OPTIONS` is named.
 
 ## MCP
 

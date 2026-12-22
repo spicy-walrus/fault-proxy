@@ -81,9 +81,16 @@ never touched, also when a rule changed them. Nor is the 502 for a server that c
 **The real API may be stricter.** Many gateways send their own 429, 502 and 503 without these headers, so in production the page may see only a network
 error where it reads our answer here. To test that, let the rule allow nobody: `headers: { access-control-allow-origin: "https://nobody.invalid" }`.
 
-Before a JSON write, and others that need it, a browser first asks the API with an `OPTIONS` request. That is no write: unless a rule matches it, the
-real API is asked, even when the write itself is then blocked. If the API says no, the page sees a network error, as it would without fault-proxy. **A rule without a `method`
-matches this question too:** the page then sees a network error, and `times: 1` is used up by it. Name the method in rules for web pages.
+**The question before a request.** Before a JSON write, and others that need it, a browser first asks the server with an `OPTIONS` request whether the
+page may send it. That is no request of the app's, so it uses up no rule and no `times`, and counts for no expectation or `wait`, except those that name
+`OPTIONS`.
+
+- **If the request itself would be answered here** (by `respond`, `block`, a connection fault or the write block), fault-proxy answers the question too,
+  with a yes. No server is asked. The flow reads `served`, 204, without a rule and with a `reason`.
+- **If it would go to a server, that server is asked**, without the rule's delay or change. Also when fault-proxy can't know: the question doesn't show
+  the request's headers and body, so a rule that matches on them, or has a `probability`, leaves it open. If the server then says no, the page sees
+  a network error. For an API that doesn't exist yet, leave those out, or add a rule for `OPTIONS`.
+- **A rule that names `OPTIONS`** answers it as any other request.
 
 ### `forward` — send to the backend, optionally changing things
 

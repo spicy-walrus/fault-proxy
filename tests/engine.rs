@@ -1184,6 +1184,22 @@ fn a_question_goes_to_the_server_its_request_would_go_to() {
 }
 
 #[test]
+fn an_earlier_rule_that_may_answer_sends_the_question_to_the_real_server() {
+    let dev = "{ id: dev, match: { path: /x }, forward: { to: 'http://localhost:3000' } }";
+    let (mut e, now) = engine(&format!("{API}allow_writes: [{{ method: POST, path: /x }}, {{ host: localhost, method: POST, path: /x }}]\nrules: [{{ id: maybe, match: {{ path: /x, headers: {{ a: b }} }}, respond: {{ status: 401 }} }}, {dev}]\n"));
+    assert_eq!(e.decide(&question("/x", &asking("POST")), now), Decision::Forward);
+}
+
+#[test]
+fn a_question_about_a_host_another_session_targets_is_answered_only_for_what_this_one_stops() {
+    let (e, _) = engine("version: 1\ntargets: [other.example.com]\nallow_writes: [{ host: api.example.com, method: POST, path: /ok }]\n");
+    for (path, method, expected) in [("/x", "POST", Decision::Question { method: "POST".into() }), ("/ok", "POST", Decision::Forward), ("/x", "GET", Decision::Forward)] {
+        assert_eq!(e.unjudged(&question(path, &asking(method))), expected, "{method} {path}");
+    }
+    assert_eq!(e.unjudged(&question("/x", &[])), Decision::Forward, "no question");
+}
+
+#[test]
 fn a_question_counts_only_where_options_is_named() {
     let (mut e, now) = engine(&format!("{API}rules: [{{ id: any, match: {{ path: /x }}, respond: {{ status: 401 }} }}, {{ id: own, match: {{ path: /x, method: [OPTIONS] }}, respond: {{ status: 204 }} }}]\nexpect:\n  - {{ name: once, match: {{ path: /x }}, count: 1 }}\n  - {{ name: asked, match: {{ path: /x, method: options }}, count: 1 }}\n"));
     let post = asking("POST");

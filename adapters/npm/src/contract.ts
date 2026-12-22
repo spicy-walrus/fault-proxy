@@ -225,7 +225,7 @@ export interface HealthReply {
   active_sessions: string[];
   ca_sha256: string;
   /**
-   * What a client may need to check before a step it can't undo (ending a session).
+   * What this daemon can do, for a client that must check first: an older one lacks some of it.
    */
   features: string[];
   /**

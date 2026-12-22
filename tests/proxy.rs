@@ -1665,6 +1665,29 @@ async fn a_flow_stream_whose_client_leaves_is_dropped_and_counts_as_activity_unt
 }
 
 #[tokio::test]
+async fn an_open_flow_stream_is_not_use() {
+    // [32] An app that watches its own daemon must not make it look busy.
+    let h = harness(TARGET, false).await;
+    let used = async || {
+        let health = h.control.ok("GET", "/v1/health", None).await.unwrap();
+        (health["open_connections"].clone(), health["active_sessions"].clone())
+    };
+    let idle = (serde_json::json!(0), serde_json::json!([]));
+    assert_eq!(used().await, idle);
+    let stream = Stream::open(&h, "default", "", "").await;
+    let streams = || h.shared.sessions.lock().unwrap().get("default").unwrap().flows.streams();
+    assert_eq!((streams(), used().await), (1, idle.clone()), "open");
+    drop(stream);
+    for _ in 0..100 {
+        if streams() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!((streams(), used().await), (0, idle), "closed");
+}
+
+#[tokio::test]
 async fn a_flow_stream_needs_the_secret_and_refuses_what_it_does_not_know() {
     // [17]
     let h = harness(TARGET, false).await;

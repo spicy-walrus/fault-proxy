@@ -59,7 +59,8 @@ src/, and adapters/npm/test. A case marked **planned** describes something not b
 29. A reset sends `reset`, to open and resuming streams, and the stream goes on.
 30. When the session ends, the stream sends its last flows, then `end`, and closes.
 31. A new session of the same name is never streamed as the old one: the open stream ends, and a resume says `reset`.
-32. A stream whose client left is dropped; until then it keeps the session from expiring.
+32. A stream whose client left is dropped; until then it keeps the session from expiring, without making the daemon look
+    in use in health.
 33. Under steady traffic, a stream sends at most one event per `batch_ms`.
 
 ## MCP

@@ -89,7 +89,7 @@ pub struct HealthReply {
     sessions: Vec<String>,
     /// Requests and stream completions whose session had ended: recorded nowhere, only counted.
     orphaned_flows: u64,
-    /// What a client may need to check before a step it can't undo (ending a session).
+    /// What this daemon can do, for a client that must check first: an older one lacks some of it.
     features: Vec<String>,
     /// The label `serve --started-by` was given; `cli` without one.
     started_by: String,

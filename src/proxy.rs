@@ -150,9 +150,10 @@ impl Shared {
         self.retargeted.send_replace(());
     }
 
-    /// Decrypt this host? Yes if any session targets it.
+    /// Decrypt this host? Yes if any session targets it. After a crash that broke the sessions nobody can say any more what
+    /// may pass unread: then every host is one, and its requests are refused.
     pub fn any_targets(&self, host: &str) -> bool {
-        self.sessions.lock().map(|s| s.any_targets(host)).unwrap_or(false)
+        self.sessions.lock().map_or(true, |s| s.any_targets(host))
     }
 }
 

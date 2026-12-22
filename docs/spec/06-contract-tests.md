@@ -11,7 +11,8 @@ src/, and adapters/npm/test. A case marked **planned** describes something not b
 ## Routing and TLS
 
 1. CONNECT to a target host is decrypted; the client sees a leaf certificate for that host signed by the CA.
-2. CONNECT to a non-target host is tunnelled without decryption (the client sees the upstream certificate).
+2. CONNECT to a non-target host is tunnelled without decryption (the client sees the upstream certificate). After a crash
+   inside fault-proxy that leaves it unable to say which hosts are targets, nothing is, and the Simulator's route stays.
 3. CONNECT to loopback, link-local or private addresses is refused unless allowed; a hostname that resolves to
    one is refused too (DNS rebinding).
 4. A plain-HTTP request to the proxy port that is not CONNECT gets 400.

@@ -5030,3 +5030,22 @@ async fn a_number_that_loses_its_last_zero_is_armed_with_a_warning() {
     let plain = h.control.ok("POST", "/v1/sessions", Some(&serde_json::json!({"name": "t", "document": doc.replace("1.10", "1.1")}).to_string())).await.unwrap();
     assert!(plain.get("warnings").is_none(), "{plain}");
 }
+
+#[tokio::test]
+async fn after_a_crash_that_breaks_the_sessions_nothing_is_passed_on_unread() {
+    let h = harness(TARGET, true).await;
+    let post = "POST /pay HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    assert!(https(&h, &h.proxy_ca, post).await.unwrap().starts_with("HTTP/1.1 403"));
+    let shared = h.shared.clone();
+    std::thread::spawn(move || {
+        let _held = shared.sessions.lock().unwrap();
+        panic!("on purpose");
+    })
+    .join()
+    .unwrap_err();
+    // Decrypted and then refused, or not let through at all: either way no answer, whichever certificate the app trusts.
+    for root in [&h.proxy_ca, &h.upstream_ca] {
+        https(&h, root, post).await.unwrap_err();
+    }
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0);
+}

@@ -499,6 +499,32 @@ fn a_printed_rule_is_a_document_that_lint_and_arm_take() {
 }
 
 #[test]
+fn a_fixture_of_an_odd_path_matches_that_path_only() {
+    let (addr, _) = stub_daemon(|_, _| CAPTURED.replace("/bills", "/v1/a*b/{x}/c.json"));
+    let dir = tempfile::tempdir().expect("dir");
+    let made = against(&addr, dir.path(), &["fixture", "from-flow", "1", "--out", "odd.json"]);
+    std::fs::write(dir.path().join("odd.yaml"), &made.stdout).expect("write");
+    for (path, result) in [("/v1/a*b/{x}/c.json", "handled by fixture-1"), ("/v1/a*b/{x}/cxjson", "forwarded unchanged"), ("/v1/aab/1/c.json", "forwarded unchanged")] {
+        let says = printed(&against(&addr, dir.path(), &["rules", "explain", "odd.yaml", "GET", &format!("https://api.example.com{path}")]));
+        assert!(says["result"].as_str().expect("text").starts_with(result), "{path}: {says}");
+    }
+}
+
+#[test]
+fn one_id_for_two_rules_is_a_mistake_in_the_file() {
+    let home = tempfile::tempdir().expect("home");
+    let file = home.path().join("twice.yaml");
+    std::fs::write(&file, "version: 1\nrules:\n  - { id: a, match: { path: /a }, block: {} }\n  - { match: { path: /b }, block: {} }\n  - { match: { path: /c }, block: {} }\n  - { id: a, match: { path: /d }, block: {} }\n").expect("write");
+    with_daemon(home.path(), &[], |run| {
+        for command in ["lint", "arm"] {
+            let out = run(&[command, file.to_str().expect("utf-8")]);
+            let err = stderr(&out);
+            assert!(!out.status.success() && err.contains("rules[3]: id a is used twice in this document") && !err.contains("already armed"), "{command}: {err}");
+        }
+    });
+}
+
+#[test]
 fn an_empty_list_of_flows_names_the_session() {
     let home = tempfile::tempdir().expect("home");
     with_daemon(home.path(), &[], |run| {
@@ -592,7 +618,7 @@ fn several_sessions_end_in_one_command() {
 #[test]
 fn the_help_says_how_to_reach_a_daemon_that_is_not_at_the_usual_place() {
     let dir = tempfile::tempdir().expect("dir");
-    for (args, names) in [(&["--help"][..], &["FAULT_PROXY_CONTROL", "FAULT_PROXY_HOME"][..]), (&["serve", "--help"], &["FAULT_PROXY_CONTROL", "SSL_CERT_FILE"])] {
+    for (args, names) in [(&["--help"][..], &["FAULT_PROXY_CONTROL", "FAULT_PROXY_HOME"][..]), (&["serve", "--help"], &["FAULT_PROXY_CONTROL", "SSL_CERT_EXTRA_FILE"])] {
         let out = against("127.0.0.1:9", dir.path(), args);
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(names.iter().all(|n| text.contains(n)), "{args:?}: {text}");

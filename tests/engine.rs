@@ -1004,6 +1004,12 @@ fn a_dry_run_of_an_unread_connection_says_that_its_host_is_no_target() {
     let x = e.explain_flow(&unread, now).unwrap();
     assert!(!x.decrypted && !x.write_blocked && x.result.starts_with("not read: other.example.com is not a target of this session"), "{x:?}");
     assert_eq!(verdicts(&x), ["can't tell: the request was not read"]);
+    // What the flow itself says comes first, and sending it again wouldn't help then.
+    for host in ["other.example.com", "api.example.com"] {
+        let closed = Flow { host: host.into(), reason: Some("plain http is closed: use https".into()), ..unread.clone() };
+        let x = e.explain_flow(&closed, now).unwrap();
+        assert_eq!((x.decrypted, x.result.as_str()), (host == "api.example.com", "not read: plain http is closed: use https"));
+    }
 }
 
 #[test]

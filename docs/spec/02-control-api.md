@@ -266,6 +266,7 @@ remembers whether a sign-in header was present.
 Rules are judged with their counts and windows as they are now. The request comes from the history that `wait` reads (the
 newest 10,000 requests, about 8 MB). 404 if it is no longer there, or if the session did not target the host at the time.
 A connection that was never read, to a host that is still no target, gets an answer: `result` says so, and each verdict is `can't tell`.
+Where the flow has a `reason`, such as a target's plain http, `result` gives that instead.
 
 A verdict names both sides of a host, method or path that differs: `no match: path (rule /v1/bill, request /v1/bills)`. A query, header
 or body is only named.

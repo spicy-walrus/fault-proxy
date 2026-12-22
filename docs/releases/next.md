@@ -28,4 +28,5 @@ that uses `fault-proxy mcp`: [three of its tools have a new name](#what-changed)
 
 ## Fixed
 
+- **The app names your own server** when a rule sent the request there and it was down. It used to blame the real API.
 <!-- list B: one line for each branch as it is merged -->

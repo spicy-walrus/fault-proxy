@@ -322,9 +322,9 @@ fn spare_connections_never_fill_a_log_nobody_reads() {
 
 #[test]
 fn a_log_nobody_reads_never_stops_the_daemon_and_a_slow_reader_still_gets_its_end() {
-    // Lines of about 200 bytes; how long the reader waits after SIGTERM, and what it reads each 100 ms until the exit.
+    // Lines of up to 400 bytes; how long the reader waits after SIGTERM, and what it reads each 100 ms until the exit.
     let (soon, slow, after_exit) = ((300, u64::MAX), (0, 2048), (0, 0));
-    for (lines, (wait, pace)) in [(1000, soon), (1000, slow), (200, after_exit), (1000, after_exit)] {
+    for (lines, (wait, pace)) in [(1000, soon), (1000, slow), (100, after_exit), (1000, after_exit)] {
         let case = format!("{lines}-{wait}-{pace}");
         let b = Bench::new(&format!("log-{case}"), &[]);
         // Every request but /x fails, with a line: nothing listens at its next proxy.

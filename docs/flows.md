@@ -46,13 +46,14 @@ sequenceDiagram
 
 ### First, is it decrypted?
 
-Only hosts that a session targets are decrypted. `refused`, `upstream-error`, `tunnelled` and `forwarded` are outcomes you
-see in the flow log.
+Only hosts that a session targets are decrypted, and the write block belongs to that session: a write to the same host that
+arrives through another session is forwarded. `refused`, `upstream-error`, `tunnelled` and `forwarded` are outcomes in the
+flow log.
 
 ```mermaid
 flowchart TD
   C[A connection<br/>to a host] --> T{{Does any session<br/>target the host?}}
-  T -->|no| P{{Is its address<br/>public, or are<br/>private allowed?}}
+  T -->|no| P{{Does its name<br/>lead to a public<br/>address?}}
   P -->|no| R[refused]
   P -->|yes| U{{Can it be<br/>reached?}}
   U -->|no| X[upstream-error]

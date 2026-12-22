@@ -86,9 +86,10 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 
 1. **Write block.** Non-safe methods (POST, PUT, PATCH, DELETE) to target hosts get `403 blocked-by-fault-proxy`
    unless a rule answers them locally or an `allow_writes` entry permits them. There is no switch to turn the block off,
-   and a blocked write is in the flow log as `blocked`.
+   and a blocked write is in the flow log as `blocked`. It covers the session that targets the host: another session's
+   write to that host is forwarded.
 2. **No blind decryption.** Only `targets` are decrypted. Tunnels to other hosts go to public addresses only
-   (no loopback, link-local or private ranges unless explicitly allowed), and resolved addresses are re-checked
+   (never loopback, link-local or private ranges), and resolved addresses are re-checked
    to stop DNS rebinding.
 3. **Loopback-only control.** The control API binds to `127.0.0.1` and needs a bearer
    secret from a `0600` file. The proxy listener binds to loopback unless a LAN or WireGuard mode is chosen.

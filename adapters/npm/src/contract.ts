@@ -556,7 +556,7 @@ export interface Flow {
    */
   reached?: Reached | null;
   /**
-   * Why a rewrite was skipped or failed.
+   * Why it went as it did, where the outcome alone doesn't say: a rewrite skipped, an answer that can't be made, a connection refused.
    */
   reason?: string;
   /**

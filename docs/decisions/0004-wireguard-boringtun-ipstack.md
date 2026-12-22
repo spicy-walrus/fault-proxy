@@ -21,5 +21,5 @@ Wi-Fi proxy sent its traffic through the tunnel; connection resets and HTTP-leve
   on plain DNS through the tunnel; QUIC (UDP 443) is dropped so apps fall back to TCP.
 - A Wi-Fi HTTP proxy configured on the phone still applies inside the tunnel: connections to it must be
   handled as explicit-proxy traffic (`CONNECT` and absolute-URI requests), and `doctor` flags stale ones.
-- macOS's application firewall must allow the binary (it asks again for each new unsigned build); release
-  builds are signed, and `doctor` checks the firewall entry.
+- macOS's application firewall must allow the binary (it asks again for each new unsigned build, and
+  the releases aren't signed either); `doctor` checks the firewall entry.

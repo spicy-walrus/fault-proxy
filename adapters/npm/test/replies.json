@@ -1636,7 +1636,7 @@
             "description": "For `abandoned` and `dropped`: how far the request had got."
           },
           "reason": {
-            "description": "Why a rewrite was skipped or failed.",
+            "description": "Why it went as it did, where the outcome alone doesn't say: a rewrite skipped, an answer that can't be made, a connection refused.",
             "type": [
               "string"
             ]
@@ -1909,7 +1909,7 @@
             "description": "For `abandoned` and `dropped`: how far the request had got."
           },
           "reason": {
-            "description": "Why a rewrite was skipped or failed.",
+            "description": "Why it went as it did, where the outcome alone doesn't say: a rewrite skipped, an answer that can't be made, a connection refused.",
             "type": [
               "string"
             ]

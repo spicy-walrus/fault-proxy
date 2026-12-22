@@ -30,7 +30,7 @@ pub struct Flow {
     /// `abandoned`: the app left before it had an answer (its own time-out, or it cancelled), `duration_ms` after it asked.
     /// `dropped`: a fault on another request closed the connection the two shared.
     pub outcome: String,
-    /// Why a rewrite was skipped or failed.
+    /// Why it went as it did, where the outcome alone doesn't say: a rewrite skipped, an answer that can't be made, a connection refused.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     pub rule: Option<String>,

@@ -366,6 +366,8 @@ mod tests {
         // One field tells them apart: setting it is an edit like any other.
         let near = json!([{"n": "Ann", "x": 1, "email": "a"}, {"n": "Bob", "x": 1, "email": "b"}]);
         assert_eq!(next_answer(&near, &near, |v| v[0]["n"] = json!("Bob")).unwrap()[0], json!({"n": "Bob", "x": 1, "email": "a"}));
+        let lists = json!([[1, "Ann", {"email": "a"}], [2, "Bob", {"email": "b"}]]);
+        assert!(next_answer(&lists, &lists, |v| v.as_array_mut().unwrap().swap(0, 1)).is_err(), "rows that are lists");
         // Nothing hidden in the row: it may become any other.
         let open = json!([{"id": 1, "n": "Ann"}, {"id": 2, "n": "Bob"}, {"id": 3, "n": "Cy", "email": "c"}]);
         assert_eq!(next_answer(&open, &open, |v| v.as_array_mut().unwrap().swap(0, 1)).unwrap()[0], json!({"id": 2, "n": "Bob"}));

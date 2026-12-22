@@ -1297,3 +1297,24 @@ fn a_limit_left_empty_is_refused() {
     assert!(e.contains("expect once: within_ms is empty"), "{e}");
     assert!(rules::parse_rule(serde_json::json!({"match": {"path": "/a"}, "limits": {"times": null}, "pass": true})).is_err(), "as JSON too");
 }
+
+#[test]
+fn a_number_is_the_same_however_it_is_written() {
+    let holds = |want: &str, got: &str| rules::BodyCheck { equals: Some(serde_json::from_str(want).unwrap()), ..Default::default() }.holds(Some(&serde_json::from_str(got).unwrap()));
+    for (a, b) in [("10", "10.0"), ("-0.0", "0"), ("[1, {\"n\": 2.0}]", "[1.0, {\"n\": 2}]"), ("9007199254740993", "9007199254740993")] {
+        assert!(holds(a, b) && holds(b, a), "{a} is {b}");
+    }
+    for (a, b) in [("10", "10.5"), ("10", "\"10\""), ("9007199254740993", "9007199254740992"), ("[1]", "[1, 1]"), ("{\"a\": 1}", "{\"b\": 1}"), ("{\"a\": 1}", "{\"a\": 1, \"b\": 1}")] {
+        assert!(!holds(a, b) && !holds(b, a), "{a} is not {b}");
+    }
+}
+
+#[test]
+fn chance_repeats_after_a_reset() {
+    let (mut e, t) = engine("version: 1\ntargets: [api.example.com]\nrules:\n  - { id: r, match: { path: /a }, limits: { probability: 0.5 }, respond: { status: 500 } }\n");
+    let run = |e: &mut Engine| (0..40).map(|_| matches!(e.decide(&get("/a"), t), Decision::Rule { .. })).collect::<Vec<_>>();
+    let first = run(&mut e);
+    assert_ne!(run(&mut e), first, "it goes on");
+    e.reset(t);
+    assert_eq!(run(&mut e), first);
+}

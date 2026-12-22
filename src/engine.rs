@@ -330,6 +330,7 @@ pub struct Engine {
     recorded: u64,
     /// Bytes held by `seen` (approximate), kept under SEEN_BUDGET.
     seen_bytes: usize,
+    seed: u64,
     rng: SplitMix64,
     pub write_block: bool,
     next_id: u64,
@@ -436,6 +437,7 @@ impl Engine {
             resets: 0,
             reset_at: None,
             requests: 0,
+            seed,
             rng: SplitMix64(seed),
             write_block: true,
             next_id: 1,
@@ -999,6 +1001,7 @@ impl Engine {
         self.resets += 1;
         self.reset_at = Some(now);
         self.requests = 0;
+        self.rng = SplitMix64(self.seed);
         self.seen.clear();
         self.seen_bytes = 0;
         self.last_armed = now;

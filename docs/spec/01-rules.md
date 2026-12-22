@@ -53,7 +53,7 @@ All present fields must match (AND). A key that doesn't exist is refused, here a
 | `path_regex` | Alternative to `path`; anchored |
 | `query` | Map of name → exact value, as you read it (`hello world` matches `hello%20world` and `hello+world`) or as it is sent, or `{present: true}` / `{absent: true}` |
 | `headers` | Map of lowercase name → exact value or `{regex: ...}` |
-| `body` | List of JSON Pointer checks: `{pointer: /items/0/id, equals: ...}` (`null` is a value too), `{pointer: ..., exists: true}` or `{pointer: ..., fields: 3}` (an object with exactly three fields) |
+| `body` | List of JSON Pointer checks: `{pointer: /items/0/id, equals: ...}` (`null` is a value too, and 10 equals 10.0), `{pointer: ..., exists: true}` or `{pointer: ..., fields: 3}` (an object with exactly three fields) |
 
 In YAML, quote any path that contains `{name}` (`path: "/v1/accounts/{id}/bills"`); unquoted braces start a map.
 
@@ -195,7 +195,7 @@ Forward unchanged. Useful to carve an exception above a broader rule.
 limits:
   times: 2            # stop matching after 2 hits
   after: 1            # skip the first match, start on the second
-  probability: 0.3    # random faults; reproducible with the session seed
+  probability: 0.3    # random faults; reproducible with the session seed, again from the start after a reset
   window_ms: 60000    # only match within this long after arming
 ```
 

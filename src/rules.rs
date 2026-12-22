@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Number, Value};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -122,11 +122,26 @@ pub(crate) fn given<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Val
     Value::deserialize(d).map(Some)
 }
 
+/// Equal as JSON, with numbers compared by `same`.
+pub(crate) fn alike(a: &Value, b: &Value, same: &impl Fn(&Number, &Number) -> bool) -> bool {
+    match (a, b) {
+        (Value::Number(a), Value::Number(b)) => same(a, b),
+        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| alike(a, b, same)),
+        (Value::Object(a), Value::Object(b)) => a.len() == b.len() && a.iter().all(|(k, a)| b.get(k).is_some_and(|b| alike(a, b, same))),
+        _ => a == b,
+    }
+}
+
+/// 10 is 10.0. Two whole numbers are compared exactly: a long id past 2^53 is not the next one.
+fn same_number(a: &Number, b: &Number) -> bool {
+    a == b || (a.is_f64() || b.is_f64()) && a.as_f64() == b.as_f64()
+}
+
 impl BodyCheck {
     pub fn holds(&self, body: Option<&Value>) -> bool {
         let found = body.and_then(|b| b.pointer(&self.pointer));
         self.exists.is_none_or(|e| found.is_some() == e)
-            && self.equals.as_ref().is_none_or(|want| found == Some(want))
+            && self.equals.as_ref().is_none_or(|want| found.is_some_and(|found| alike(found, want, &same_number)))
             && self.fields.is_none_or(|n| found.and_then(Value::as_object).is_some_and(|o| o.len() == n))
     }
 }

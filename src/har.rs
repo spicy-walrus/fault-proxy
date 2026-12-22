@@ -72,6 +72,9 @@ fn entry(f: &Flow, started_unix_ms: u64, captures: &Captures, redact: &[String],
     if let Some(to) = &f.to {
         entry["_to"] = json!(to);
     }
+    if let Some(reached) = f.reached {
+        entry["_reached"] = json!(reached);
+    }
     Some(entry)
 }
 
@@ -124,6 +127,7 @@ mod tests {
             outcome: "served".into(),
             rule: Some("bills-down".into()),
             to: None,
+            reached: None,
             duration_ms: 42,
             arm: None,
             started: None,

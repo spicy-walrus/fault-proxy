@@ -115,6 +115,13 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 59. Each request uses a connection of its own, through an upstream proxy too.
 60. The flow, summary and HAR say `rerouted` and where to. A saved run and a share-safe HAR leave the address out.
 
+## Requests the app gives up on
+
+61. An app that leaves before its answer leaves one `abandoned` flow, over HTTP/1.1 and HTTP/2, with how long it waited and whether
+    the request was sent, may have been received, or was answered.
+62. It uses up the rule, counts for expectations as any request does, and ends a wait that doesn't ask for a status.
+63. An unused connection or a cancelled upload leaves none. A connection closed by a fault on another request is `dropped`, never `abandoned`.
+
 ## MCP
 
 23. Every tool in [03](03-mcp.md)'s tables (not its planned list) is listed with the documented annotations.

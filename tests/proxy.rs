@@ -71,6 +71,9 @@ async fn upstream(scope: &rama::graceful::Scope, connections: Arc<AtomicUsize>, 
                     let lost = lost.clone();
                     async move {
                         counter.fetch_add(1, Ordering::SeqCst);
+                        if req.uri().request_target().starts_with("/never") {
+                            std::future::pending::<()>().await; // it has the request, and no answer comes
+                        }
                         if req.uri().request_target() == "/lost" {
                             req.into_body().collect().await.unwrap();
                             lost.notify_one();
@@ -3210,4 +3213,125 @@ async fn the_evidence_says_which_server_answered() {
     let run: serde_json::Value = serde_json::from_str(&text).unwrap();
     let actions: Vec<_> = run["rules"].as_array().unwrap().iter().map(|r| r["action"].as_str().unwrap()).collect();
     assert_eq!((actions, run["flows"][0]["outcome"].as_str()), (vec!["reroute", "reroute", "reroute", "forward"], Some("rerouted")));
+}
+
+/// Asks as an app that waits half a second, over either version of HTTP.
+async fn impatient(h: &Harness, version: &str, method: &str, port: u16, path: &str) {
+    impatient_at(h.proxy, version, method, port, path).await;
+}
+
+async fn impatient_at(proxy: SocketAddr, version: &str, method: &str, port: u16, path: &str) {
+    let out = tokio::process::Command::new("curl")
+        .args(["-sk", "-m", "0.5", version, "-X", method, "--noproxy", "", "--proxy", &format!("http://{proxy}"), &format!("https://localhost:{port}{path}")])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(28), "{version} {path}: the app gave up: {out:?}");
+}
+
+/// The newest flow, once there are `n`: the proxy notices that an app has left a moment after it has.
+async fn flow_number(h: &Harness, n: usize) -> serde_json::Value {
+    for _ in 0..200 {
+        let v = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap();
+        let flows = v["flows"].as_array().unwrap();
+        assert!(flows.len() <= n, "{flows:?}");
+        if flows.len() == n {
+            return flows[0].clone();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("no flow {n}: {:?}", default_summary(h));
+}
+
+#[tokio::test]
+async fn a_request_the_app_gives_up_on_leaves_a_flow_that_says_how_far_it_got() {
+    let rules = "allow_writes: [{ method: POST, path: \"/**\" }]\nrules:\n  - { id: late, match: { path: /respond }, respond: { status: 503, delay_ms: 5000 } }\n  - { id: hang, match: { path: /hang }, fail: { kind: hang } }\n  - { id: before, match: { path: /before }, forward: { delay_ms: 5000 } }\n  - { id: slow, match: { path: /slow }, throttle: { latency_ms: 5000 } }\n  - { id: after, match: { path: /after }, forward: { response_delay_ms: 5000 } }\n  - { id: as-is, match: { path: /never-as-is }, pass: true }\n";
+    let h = harness(&format!("{TARGET}{rules}"), true).await;
+    // Takes connections and says nothing, not even hello.
+    let deaf = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let deaf_port = deaf.local_addr().unwrap().port();
+    let api = h.upstream_port;
+    // path, method, port, rule, how far, requests at the API, faults served
+    let cases = [
+        ("/respond", "GET", api, Some("late"), "not_sent", 0, 1),
+        ("/hang", "GET", api, Some("hang"), "not_sent", 0, 1),
+        ("/before", "POST", api, Some("before"), "not_sent", 0, 1),
+        ("/slow", "POST", api, Some("slow"), "not_sent", 0, 1),
+        ("/connecting", "POST", deaf_port, None, "not_sent", 0, 0),
+        ("/after", "POST", deaf_port, Some("after"), "not_sent", 0, 0), // its delay never began
+        ("/never", "POST", api, None, "sent", 1, 0),
+        ("/never-as-is", "GET", api, Some("as-is"), "sent", 1, 0),
+        ("/after", "POST", api, Some("after"), "answered", 1, 1),
+    ];
+    let (mut n, mut faults) = (0, 0);
+    for version in ["--http1.1", "--http2"] {
+        for (path, method, port, rule, reached, hits, fault) in cases {
+            let before = h.upstream_hits.load(Ordering::SeqCst);
+            impatient(&h, version, method, port, path).await;
+            n += 1;
+            faults += fault;
+            let f = flow_number(&h, n).await;
+            assert_eq!((f["outcome"].as_str(), f["reached"].as_str(), f["rule"].as_str(), f["path"].as_str(), f["method"].as_str()), (Some("abandoned"), Some(reached), rule, Some(path), Some(method)), "{version}");
+            assert!(f["status"].is_null(), "the app got none: {f}");
+            let ms = f["duration_ms"].as_u64().unwrap();
+            assert!((200..3000).contains(&ms), "how long the app waited: {f}");
+            assert_eq!(h.upstream_hits.load(Ordering::SeqCst) - before, hits, "{version} {path}");
+            let served = h.shared.sessions.lock().unwrap().get(fault_proxy::sessions::DEFAULT).unwrap().flows.faults_served();
+            assert_eq!(served, faults, "{version} {path}");
+        }
+    }
+    let summary = default_summary(&h);
+    assert_eq!(summary.by_outcome, [("abandoned".to_string(), n as u64)].into());
+    let har = h.control.ok("GET", "/v1/sessions/default/har?share=1", None).await.unwrap();
+    let last = har["log"]["entries"].as_array().unwrap().last().unwrap().clone();
+    // The saved run says it too: "was that payment sent?" is asked later.
+    let create = serde_json::json!({"name": "pay", "client": {"port": 0}, "save_run": true, "document": format!("{TARGET}{rules}")}).to_string();
+    let made = h.control.ok("POST", "/v1/sessions", Some(&create)).await.unwrap();
+    let (port, id) = (made["port"].as_u64().unwrap() as u16, made["run_id"].as_str().unwrap().to_string());
+    impatient_at(SocketAddr::from(([127, 0, 0, 1], port)), "--http2", "POST", api, "/never").await;
+    while h.control.ok("GET", "/v1/sessions/pay/flows", None).await.unwrap()["flows"].as_array().unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    h.control.ok("DELETE", &format!("/v1/sessions/pay?run_id={id}"), None).await.unwrap();
+    let run = h.control.ok("GET", &format!("/v1/runs/{id}"), None).await.unwrap();
+    assert_eq!((run["flows"][0]["outcome"].as_str(), run["flows"][0]["reached"].as_str()), (Some("abandoned"), Some("sent")), "{run}");
+    assert_eq!((last["_outcome"].as_str(), last["_reached"].as_str(), last["response"]["status"].as_u64()), (Some("abandoned"), Some("answered"), Some(0)));
+}
+
+#[tokio::test]
+async fn an_abandoned_request_uses_up_its_rule_and_ends_a_wait_for_it() {
+    let h = harness(&format!("{TARGET}rules:\n  - {{ id: late, match: {{ path: /bills }}, respond: {{ status: 503, delay_ms: 5000 }}, limits: {{ times: 1 }} }}\n"), true).await;
+    h.control.ok("POST", "/v1/sessions/default/expect", Some(r#"[{"name": "asked, then retried", "match": {"path": "/bills"}, "count": 2}]"#)).await.unwrap();
+    impatient(&h, "--http2", "GET", h.upstream_port, "/bills").await;
+    let wait = async |query: &str| h.control.call("POST", &format!("/v1/sessions/default/flows/wait?timeout_ms=1000&{query}"), None).await.unwrap().0;
+    assert_eq!(wait("rule=late&outcome=abandoned").await, 200);
+    assert_eq!(wait("rule=late&status=503").await, 408, "the app never saw a 503");
+    assert!(https(&h, &h.proxy_ca, &get("/bills")).await.unwrap().starts_with("HTTP/1.1 200"), "the retry gets through");
+    let v = h.control.ok("POST", "/v1/sessions/default/verify", None).await.unwrap();
+    assert_eq!(v["passed"], true, "{v}");
+    let summary = default_summary(&h);
+    assert_eq!((summary.total, summary.by_rule), (2, [("late".to_string(), 1)].into()));
+}
+
+#[tokio::test]
+async fn only_a_whole_request_the_app_left_is_abandoned() {
+    let h = harness(&format!("{TARGET}rules:\n  - {{ id: held, match: {{ path: /held }}, respond: {{ status: 200, delay_ms: 1000 }} }}\n  - {{ id: cut, match: {{ path: /cut }}, fail: {{ kind: reset }} }}\n"), true).await;
+    // A connection opened ahead of need, and an upload that was cancelled: no rule ever saw a request.
+    for sent in ["", "POST /held HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\npart"] {
+        let mut tls = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap();
+        tls.write_all(sent.as_bytes()).await.unwrap();
+        tls.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for _ in 0..200 {
+        if h.shared.open_connections() == 0 { break }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!((h.shared.open_connections(), default_summary(&h).total), (0, 0));
+
+    // Two requests share an HTTP/2 connection, and a fault on one closes it under the other: the app didn't leave.
+    let url = |path: &str| format!("https://localhost:{}{path}", h.upstream_port);
+    tokio::process::Command::new("curl").args(["-sk", "-m", "4", "--http2", "--parallel", "--noproxy", "", "--proxy", &format!("http://{}", h.proxy), &url("/held"), &url("/cut")]).output().await.unwrap();
+    let summary = default_summary(&h);
+    assert_eq!((summary.by_outcome.get("dropped"), summary.by_outcome.get("abandoned")), (Some(&1), None), "{summary:?}"); // curl may ask again
 }

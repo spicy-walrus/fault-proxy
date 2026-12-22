@@ -94,6 +94,9 @@ struct SavedFlow {
     path: Option<String>,
     status: Option<u16>,
     outcome: String,
+    /// How far a request the app didn't wait for had got.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reached: Option<crate::flows::Reached>,
     /// One-based position in rules, distinguishing re-armed IDs.
     rule: Option<usize>,
     duration_ms: u64,
@@ -247,6 +250,7 @@ impl Recording {
                     path: f.path,
                     status: f.status,
                     outcome: f.outcome,
+                    reached: f.reached,
                     duration_ms: f.duration_ms,
                     rule: f.arm.and_then(|a| positions.get(&a).copied()),
                 }

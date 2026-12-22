@@ -20,7 +20,8 @@ matching request gets. Everything is scoped to a **session**: one per device or 
 4. **Drive the app** to the screen that makes the call.
 5. **Prove the fault was served** before looking at the UI: `wait_for_flow` with that rule's `rule` id and the
    `status` it answers (CLI `wait-flow --rule ID --status 503`, npm `waitForFlow`). A plain `wait_for` only proves
-   a request arrived: it may have been forwarded after the rule ran out, or hit a different rule.
+   a request arrived: it may have been forwarded after the rule ran out, or hit a different rule. For a `hang`, or a delay
+   longer than the app waits, ask for `outcome: abandoned`: the app gave up, and `duration_ms` says after how long.
 6. **Check the UI**, then the recovery: with `times: 1` the retry is forwarded. Take a mark right before the retry
    (`flow_mark`; CLI `mark`; npm `mark()`), then `wait_for_flow` with `after` that mark, the host, method and path,
    `outcome: forwarded` and `status: 200`: only a request started after the mark counts (a background refresh

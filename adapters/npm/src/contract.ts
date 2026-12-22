@@ -253,6 +253,10 @@ export type FlowEvent =
       data: {};
       event: "end";
     };
+/**
+ * How far a request with no answer got.
+ */
+export type Reached = "not_sent" | "sent" | "answered";
 export type Verdict = "pass" | "fail";
 export type Count =
   | number
@@ -402,6 +406,8 @@ export interface Flow {
    * `served`, `forwarded` (to the real host), `rerouted` (to `to`), `rewritten`, `rewrite-skipped`, `failed:<kind>`,
    * `blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.
    * A tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.
+   * `abandoned`: the app left before it had an answer (its own time-out, or it cancelled), `duration_ms` after it asked.
+   * `dropped`: a fault on another request closed the connection the two shared.
    */
   outcome: string;
   path: string | null;
@@ -409,6 +415,10 @@ export interface Flow {
    * The port, when it isn't 443.
    */
   port?: number;
+  /**
+   * For `abandoned` and `dropped`: how far the request had got.
+   */
+  reached?: Reached | null;
   /**
    * For a streamed body: the milliseconds spent sending it, after the headers (the rest of `duration_ms`).
    */
@@ -564,6 +574,10 @@ export interface SavedFlow {
   outcome: string;
   path: string | null;
   port: number | null;
+  /**
+   * How far a request the app didn't wait for had got.
+   */
+  reached?: Reached | null;
   /**
    * One-based position in rules, distinguishing re-armed IDs.
    */

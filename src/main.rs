@@ -32,10 +32,13 @@ struct Cli {
 enum Command {
     /// Run the proxy and the control API in the foreground.
     Serve {
+        /// Address the proxy listens on. `0.0.0.0` lets other machines on the network use it; the control API stays local.
         #[arg(long, default_value = "127.0.0.1")]
         bind: String,
+        /// The main proxy port, for traffic no session claims (0 = any free port).
         #[arg(long, default_value_t = 8899)]
         port: u16,
+        /// The control API's port, on this machine only.
         #[arg(long, default_value_t = 8790)]
         control_port: u16,
         /// Rules document to start with (YAML or JSON).
@@ -47,6 +50,7 @@ enum Command {
         /// Also accept phones over WireGuard (one peer per device: `fault-proxy wg peer add`).
         #[arg(long)]
         wireguard: bool,
+        /// UDP port the phones' tunnels connect to.
         #[arg(long, default_value_t = 51820)]
         wg_port: u16,
         /// Send everything on through this HTTP proxy (`host:port`), e.g. Proxyman, to watch the run there.
@@ -95,15 +99,23 @@ enum Command {
     /// Daemon health, CA fingerprint and the session summary.
     Status,
     /// Arm a rules document (all its rules and expectations).
-    Arm { file: PathBuf },
+    Arm {
+        /// Rules document (YAML or JSON).
+        file: PathBuf,
+    },
     /// Disarm one rule, or all of them.
     Disarm {
+        /// The rule's id.
         id: Option<String>,
+        /// Every rule in the session.
         #[arg(long)]
         all: bool,
     },
     /// Validate a rules document locally (no daemon needed).
-    Lint { file: PathBuf },
+    Lint {
+        /// Rules document (YAML or JSON).
+        file: PathBuf,
+    },
     /// Questions about rules. Nothing is sent and no counter moves.
     Rules {
         #[command(subcommand)]
@@ -111,8 +123,10 @@ enum Command {
     },
     /// Recent flows, newest first. Every filter given must match.
     Flows {
+        /// How many, at most 1000.
         #[arg(long, default_value_t = 50)]
         limit: usize,
+        /// The API host.
         #[arg(long)]
         host: Option<String>,
         /// e.g. served, forwarded, blocked, failed:reset.
@@ -121,10 +135,13 @@ enum Command {
         /// A path pattern, as in rules: `{name}` for one segment, `**` for the rest.
         #[arg(long)]
         path: Option<String>,
+        /// e.g. GET.
         #[arg(long)]
         method: Option<String>,
+        /// The status the app got.
         #[arg(long)]
         status: Option<u16>,
+        /// The id of the rule that handled it.
         #[arg(long)]
         rule: Option<String>,
         /// Only flows after this flow id.
@@ -139,7 +156,9 @@ enum Command {
     },
     /// One flow by id; `--curl` prints a cURL command for its method and path (no query, headers or body are kept).
     Flow {
+        /// Its id, from `flows`.
         id: u64,
+        /// Print the cURL command.
         #[arg(long)]
         curl: bool,
     },
@@ -147,10 +166,12 @@ enum Command {
     /// Hidden values you leave alone stay real. A write is answered with the edited copy and not sent; changed to an error,
     /// it stays so until you undo it.
     Change {
+        /// The flow's id, from `flows`.
         id: u64,
         /// The edited JSON file (the session must keep answers: `capture on`).
         #[arg(long, required_unless_present = "status")]
         body: Option<PathBuf>,
+        /// Another status, 200 to 599.
         #[arg(long)]
         status: Option<u16>,
         /// Print a rule to keep instead of arming one for the next request.
@@ -159,11 +180,13 @@ enum Command {
     },
     /// Keep the session's JSON answers (redacted, the last 50), or stop and drop them.
     Capture {
+        /// `off` also drops the answers kept so far.
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
     /// The session's flows as a HAR 1.2 file (redacted; captured bodies only). Prints it, or writes `--out`.
     Har {
+        /// File to write. Without it, the HAR is printed.
         #[arg(long)]
         out: Option<PathBuf>,
         /// Share-safe: id-like path segments as {id}, no bodies.
@@ -176,12 +199,16 @@ enum Command {
     Verify,
     /// Block until requests match.
     Wait {
+        /// A path pattern, as in rules: `{name}` for one segment, `**` for the rest.
         #[arg(long)]
         path: String,
+        /// e.g. GET.
         #[arg(long)]
         method: Option<String>,
+        /// How many requests to wait for.
         #[arg(long, default_value_t = 1)]
         count: u64,
+        /// Give up, with exit 1, after this long (at most 120000).
         #[arg(long, default_value_t = 30_000)]
         timeout_ms: u64,
     },
@@ -189,16 +216,22 @@ enum Command {
     /// arrived" (e.g. `--rule bills-503 --status 503`, then `--outcome forwarded --status 200` for the retry).
     /// Counts from the last arm or reset. Prints the matching flow ids; exits 1 on timeout.
     WaitFlow {
+        /// The id of the rule that handled it.
         #[arg(long)]
         rule: Option<String>,
+        /// The API host.
         #[arg(long)]
         host: Option<String>,
+        /// The status the app got.
         #[arg(long)]
         status: Option<u16>,
+        /// e.g. served, forwarded, failed:reset, abandoned.
         #[arg(long)]
         outcome: Option<String>,
+        /// A path pattern, as in rules: `{name}` for one segment, `**` for the rest.
         #[arg(long)]
         path: Option<String>,
+        /// e.g. GET.
         #[arg(long)]
         method: Option<String>,
         /// Only flows after this flow id (a log position).
@@ -208,8 +241,10 @@ enum Command {
         /// checking): a background request already in flight can't stand in for it.
         #[arg(long)]
         after: Option<u64>,
+        /// How many flows to wait for.
         #[arg(long, default_value_t = 1)]
         count: u64,
+        /// Give up after this long (at most 120000).
         #[arg(long, default_value_t = 30_000)]
         timeout_ms: u64,
     },
@@ -219,6 +254,7 @@ enum Command {
     /// Pre-flight checks: daemon, CA, this Mac's proxy and firewall, Android proxies, WireGuard endpoints.
     /// Exits 1 on any fail. Reads only.
     Doctor {
+        /// The checks as JSON, for a program.
         #[arg(long)]
         json: bool,
     },
@@ -233,12 +269,17 @@ enum Command {
 
 #[derive(Subcommand)]
 enum RunAction {
+    /// Each saved run's id, label, verdict and time, newest first.
     List,
+    /// One saved run whole: its rules, checks and flows.
     Show {
+        /// The run's id, from `runs list`.
         #[arg(value_parser = run_id)]
         id: String,
     },
+    /// Delete one saved run for good.
     Delete {
+        /// The run's id, from `runs list`.
         #[arg(value_parser = run_id)]
         id: String,
     },
@@ -246,12 +287,15 @@ enum RunAction {
 
 #[derive(Subcommand)]
 enum SessionAction {
-    /// Start a session. It claims traffic from a WireGuard peer or a source IP; with neither, only requests carrying
-    /// `X-Fault-Session: NAME` reach it.
+    /// Start a session. It claims the traffic of a WireGuard peer, a source IP or a port of its own; with none of them, only
+    /// requests carrying `X-Fault-Session: NAME` reach it.
     New {
+        /// Letters, digits, - and _.
         name: String,
+        /// Claim this WireGuard peer's traffic (`wg peer list`).
         #[arg(long)]
         peer: Option<String>,
+        /// Claim the traffic from this address: another machine whose proxy is set to this one.
         #[arg(long)]
         source: Option<std::net::IpAddr>,
         /// Give the session a proxy port of its own (0 = any free port): for devices that share an address, like
@@ -282,9 +326,11 @@ enum SessionAction {
         #[arg(long)]
         no_cache: bool,
     },
+    /// The sessions there are now, each with its port, rules and flow count.
     List,
     /// End a session and print its final summary. Exits 1 if any expectation failed.
     End {
+        /// The session's name.
         name: String,
         /// Required for a recording session. Use the run_id returned by session new.
         #[arg(long, value_parser = run_id)]
@@ -300,7 +346,9 @@ enum SessionAction {
 
 #[derive(Subcommand)]
 enum FixtureAction {
+    /// Write a flow's kept answer to a file, and print the rule that serves it.
     FromFlow {
+        /// The flow's id, from `flows`.
         id: u64,
         /// Where to write the JSON body (the printed rule refers to it by this path).
         #[arg(long)]
@@ -312,6 +360,7 @@ enum FixtureAction {
 enum DeviceAction {
     /// Set the device's global proxy to a session's port (emulators via 10.0.2.2, USB phones via adb reverse).
     Attach {
+        /// As `adb devices` lists it, e.g. emulator-5554.
         serial: String,
         /// Session whose own port to use (create it with --port 0). Without it: the main proxy port.
         #[arg(long)]
@@ -321,7 +370,10 @@ enum DeviceAction {
         ca: bool,
     },
     /// Put the device back as it was.
-    Detach { serial: String },
+    Detach {
+        /// As `adb devices` lists it.
+        serial: String,
+    },
     /// The devices the daemon knows, and what their traffic has shown; with no daemon, the attached ones.
     List,
 }
@@ -351,11 +403,28 @@ enum WgAction {
 #[derive(Subcommand)]
 enum PeerAction {
     /// Add a peer and print its config and QR code. `endpoint` is this Mac's LAN address (port defaults to 51820).
-    Add { name: String, #[arg(long)] endpoint: String },
+    Add {
+        /// Letters, digits, - and _: one peer per phone.
+        name: String,
+        /// This machine's address on the phone's network, e.g. 192.168.1.20.
+        #[arg(long)]
+        endpoint: String,
+    },
     /// Print a peer's config and QR code again.
-    Config { name: String, #[arg(long)] endpoint: String },
+    Config {
+        /// The peer's name.
+        name: String,
+        /// This machine's address on the phone's network, e.g. 192.168.1.20.
+        #[arg(long)]
+        endpoint: String,
+    },
+    /// The peers and their tunnel addresses.
     List,
-    Rm { name: String },
+    /// Remove a peer. Its phone can't connect once the daemon is restarted.
+    Rm {
+        /// The peer's name.
+        name: String,
+    },
 }
 
 fn label(s: &str) -> Result<String, String> {
@@ -406,10 +475,13 @@ enum RulesAction {
     /// e.g. `fault-proxy rules explain app.yaml GET https://api.example.com/v2/bills/42`
     /// With a daemon: `rules explain --flow 42` asks what the rules armed now would do with a request already seen.
     Explain {
+        /// Rules document (YAML or JSON).
         #[arg(required_unless_present = "flow")]
         file: Option<PathBuf>,
+        /// e.g. GET.
         #[arg(required_unless_present = "flow")]
         method: Option<String>,
+        /// The whole address, with `https://`.
         #[arg(required_unless_present = "flow")]
         url: Option<String>,
         /// A flow of the session (its id, from `flows`), judged by the session's own rules and counts.
@@ -430,7 +502,9 @@ enum CaAction {
     Show,
     /// Write the CA certificate to a file: DER (for phones), or PEM with --pem (for curl, Node, Python). Never the key.
     Export {
+        /// A new file (an existing one is never overwritten).
         out: PathBuf,
+        /// As text, for curl, Node or Python.
         #[arg(long)]
         pem: bool,
     },
@@ -995,4 +1069,87 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port
         Err(e) => log::err(format!("the Simulator's route is NOT undone ({e:#}): fault-proxy restore")),
     }
     ended
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory as _;
+
+    #[test]
+    fn every_command_and_argument_says_what_it_is_for() {
+        fn silent(c: &clap::Command, name: &str, out: &mut Vec<String>) {
+            if c.get_about().is_none() {
+                out.push(name.into());
+            }
+            out.extend(c.get_arguments().filter(|a| a.get_help().is_none()).map(|a| format!("{name} {}", a.get_id())));
+            c.get_subcommands().for_each(|s| silent(s, &format!("{name} {}", s.get_name()), out));
+        }
+        let mut out = Vec::new();
+        silent(&Cli::command(), "fault-proxy", &mut out);
+        assert!(out.is_empty(), "no help for: {out:#?}");
+    }
+
+    /// What is written `like this` or in a block of code, a line each.
+    fn code(text: &str) -> Vec<String> {
+        let blocks = text.split("```").enumerate();
+        blocks.flat_map(|(i, t)| if i % 2 == 1 { t.lines().skip(1).map(str::to_string).collect::<Vec<_>>() } else { t.split('`').skip(1).step_by(2).map(|s| s.replace('\n', " ")).collect() }).collect()
+    }
+
+    /// Why a line of code that is a command of ours would not run. A command is written with `fault-proxy` in front.
+    fn wrong(line: &str) -> Option<String> {
+        let mut root = Cli::command();
+        root.build(); // adds --help and --version
+        let mut words = line.split_whitespace().skip_while(|w| *w != "fault-proxy").skip(1).peekable();
+        words.peek()?;
+        let (mut at, mut value) = (&root, false);
+        for word in words.take_while(|w| !w.starts_with('#') && !["|", "&&", "||", ";"].contains(w)) {
+            let word = word.trim_matches(['[', ']', ',', ')', '.']);
+            if let Some(flag) = word.strip_prefix("--") {
+                let known = |c: &clap::Command| c.get_arguments().find(|a| a.get_long() == Some(flag)).map(|a| a.get_action().takes_values());
+                match known(at).or_else(|| known(&root)) {
+                    Some(takes) => value = takes,
+                    None => return Some(format!("{line}: {} has no --{flag}", at.get_name())),
+                }
+            } else if !std::mem::take(&mut value) && at.has_subcommands() {
+                match at.get_subcommands().find(|c| c.get_name() == word) {
+                    Some(next) => at = next,
+                    None => return Some(format!("{line}: {} has no command {word}", at.get_name())),
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn the_skill_and_the_mcp_page_name_only_what_exists() {
+        let skill = include_str!("../skills/fault-proxy/SKILL.md");
+        let page = include_str!("../docs/spec/03-mcp.md");
+        assert!(skill.contains(concat!("**", env!("CARGO_PKG_VERSION"), "**")), "the skill says which version it describes: check it against this one");
+        assert_eq!([wrong("fault-proxy flows --follow"), wrong("x"), wrong("fault-proxy --session S mark  # now")], [None, None, None]);
+        assert!(wrong("fault-proxy flow --follow").is_some() && wrong("fault-proxy session begin x").is_some() && wrong("fault-proxy --session S marks").is_some());
+
+        let tools = fault_proxy::mcp::FaultProxyMcp::tools();
+        // Rule fields, what the API replies, and what the tools take: the other words written like a tool's name.
+        let args: String = tools.iter().map(|t| serde_json::to_string(&t.input_schema).unwrap()).collect();
+        let words = [include_str!("../schema/rules.schema.json"), include_str!("../adapters/npm/test/replies.json"), &args];
+        let names = |text: &str| code(text).iter().flat_map(|c| c.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')).filter(|w| w.contains('_') && w.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')).map(str::to_string).collect::<std::collections::BTreeSet<_>>();
+        let unknown: Vec<_> = names(skill).into_iter().filter(|n| !tools.iter().any(|t| t.name == *n) && !words.iter().any(|w| w.contains(&format!("\"{n}\"")))).collect();
+        assert!(unknown.is_empty(), "the skill names a tool or a field that doesn't exist: {unknown:?}");
+        let broken: Vec<_> = code(skill).iter().chain(&code(page)).filter_map(|l| wrong(l)).collect();
+        assert!(broken.is_empty(), "{broken:#?}");
+        // A command without `fault-proxy` in front wouldn't be checked.
+        let bare: Vec<_> = code(skill).into_iter().filter(|l| l.split_once(' ').is_some_and(|(first, rest)| Cli::command().get_subcommands().any(|c| c.get_name() == first) && (rest.contains("--") || rest.split(' ').next().is_some_and(|w| w.chars().all(char::is_alphabetic))))).collect();
+        assert!(bare.is_empty(), "write the whole command: {bare:?}");
+
+        let example = skill.split("```yaml\n").nth(1).unwrap().split("```").next().unwrap();
+        rules::parse(example).unwrap();
+
+        // The page lists every tool there is, and no other.
+        let (_, listed) = page.split_once("## Tools").unwrap();
+        let listed = listed.split("\n## ").next().unwrap();
+        let rows: std::collections::BTreeSet<_> = listed.lines().filter_map(|l| l.strip_prefix("| `")?.split_once('`')).map(|(n, _)| n.to_string()).collect();
+        assert_eq!(rows, tools.iter().map(|t| t.name.to_string()).collect());
+    }
 }

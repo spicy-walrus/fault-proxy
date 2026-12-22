@@ -1,8 +1,8 @@
 # 03 · MCP server
 
-AI agents are first-class users. The MCP server exposes everything the control API can do, plus shortcuts
-that turn common intentions ("make the bills call fail once") into correct rules, and read tools that let an
-agent learn an app's traffic before it writes rules.
+AI agents are first-class users. The MCP server gives them the control API's rules, sessions, traffic and saved runs, and shortcuts
+that turn common intentions ("make the bills call fail once") into correct rules. Attaching a device, WireGuard peers and deleting a saved run
+stay with the [CLI](04-cli.md). An agent reads the [skill](../../skills/fault-proxy/SKILL.md) for how to go about a test.
 
 Built with [rmcp](https://docs.rs/rmcp) (`#[tool_router]`, `#[tool]` with annotations, structured output).
 
@@ -20,17 +20,17 @@ Client config example (Claude Code / Codex):
 
 ## Conventions
 
-- **Names** are `snake_case`, grouped by prefix. Every tool returns `structuredContent` plus a one-line text
-  summary, so agents that read only text still get the gist.
-- **Annotations**: `read_only_hint` on every read; `destructive_hint` on tools that change devices, allow real
-  writes, or undo state; `idempotent_hint` where repeating is harmless; `open_world_hint: false` throughout
-  (the server only touches the local machine and attached devices).
+- **Names** are `snake_case`, grouped by prefix. Every tool returns `structuredContent`, and the same JSON as
+  text for clients that read only that. Every tool's text is sent to the agent in every session, so it is kept short.
+- **Annotations**: `read_only_hint` on every read; `destructive_hint` on tools that end a session, disarm everything or drop kept
+  answers; `idempotent_hint` where repeating is harmless; `open_world_hint: false` throughout (the server only talks to the
+  local daemon, and `doctor` to local tools).
 - **Undo**: rule tools return the rule `id`, for `rule_disarm`.
 - **Paging**: `flows_list` takes `limit` (default 50, max 1000) and `since` (a flow id) to page.
 - **Redaction**: outputs never contain the control secret or the CA private key. Arming returns a summary of the
   rule (match host, method and path; header and query names; the action and its status; limits), never header
-  values or bodies, and an error returns the daemon's reason without the rule. Response bodies only appear when the session captures bodies, through
-  `fixture_from_flow` and `har_export` (planned: `include_body` on `flow_get`).
+  values or bodies, and an error returns the daemon's reason without the rule. Response bodies only appear when the session keeps answers, masked by name, through
+  `flow_get` with `include_body`, `fixture_from_flow` and `har_export`.
 - **Current session**: each MCP connection (one agent) has one; every tool acts on it. It starts as `--session`,
   `FAULT_PROXY_SESSION` or `default`; `session_create` and `session_use` change it.
 
@@ -47,12 +47,14 @@ Client config example (Claude Code / Codex):
 
 | Tool | Hints | Purpose |
 |---|---|---|
-| `session_create` | — | `{name, wireguard_peer?, source?, document?, use?: true}`; switches to it unless `use: false` |
+| `session_create` | — | `{name, wireguard_peer?, source?, port?, document?, ttl_secs?, capture_bodies?, no_cache?, save_run?, label?, use?: true}`; switches to it unless `use: false`. With `save_run`, keep the `run_id` it returns |
 | `session_use` | idempotent | Make every other tool act on this session |
 | `session_list` | read-only | Sessions with rule and flow counts, and which one this connection uses |
 | `session_summary` | read-only | Counts per rule and outcome, expectation results, blocked writes |
 | `session_reset` | idempotent | Clear counters and flows, keep rules |
-| `session_end` | destructive | Disarm everything in it and return the final summary; `har_path` (+ `har_share`) also writes its HAR to a new file, and a failed write keeps the summary with `har_error`. It can't end a session that records a [saved run](02-control-api.md#saved-runs): use the CLI |
+| `session_end` | destructive | Disarm everything in it and return the final summary; `har_path` (+ `har_share`) also writes its HAR to a new file, and a failed write keeps the summary with `har_error`. A session that records a [saved run](02-control-api.md#saved-runs) needs its `run_id`; `run` then says whether it was saved |
+| `runs_list` | read-only | Saved runs on this machine, newest first: `{limit?: 20}` → `{runs, skipped, left_out}` |
+| `run_get` | read-only | One saved run: header, rules and checks. `flows: N` adds its newest N; `flows_left_out` counts the rest |
 
 ### Rules and scenarios
 
@@ -64,7 +66,7 @@ Client config example (Claude Code / Codex):
 | `rule_disarm_all` | destructive, idempotent | Every rule in the session |
 | `scenario_arm` | — | Arm a rules document given as text `{document}` → the armed ids and `warnings` (what it won't do in this running session) |
 | `rules_lint` | read-only | Validate a rules document given as text: its problems, or valid with rule and expectation counts |
-| `rules_explain` | read-only | Offline, for `{document, method, url, headers?, body?}`: which rule would handle it, and why the others don't (the failing part of each match, the write policy, whether the host is decrypted). |
+| `rules_explain` | read-only | Which rule would handle a request, and why the others don't (the failing part of each match, the write policy, whether the host is decrypted). For `{flow}`: a [flow already seen](02-control-api.md#dry-run-of-a-flow), by the rules armed now. For `{document, method, url, headers?, body?}`: offline, by that document |
 
 ### Fault shortcuts
 
@@ -85,7 +87,9 @@ segment, a trailing `**`), and optionally `method`, `host` and `times`; probabil
 | Tool | Hints | Purpose |
 |---|---|---|
 | `flows_list` | read-only | Filter by host, path, method, status, outcome, rule, since; `limit` 50 by default (max 1000); with `since`, the oldest page after it |
-| `flow_get` | read-only | One flow and a cURL command for its method and URL (no headers, body or query are kept). Planned: `include_body` |
+| `flow_get` | read-only | One flow and a cURL command for its method and URL (no headers, body or query are kept). `include_body` adds `answer: {status, body, redacted}`, or null and `no_answer` with the reason |
+| `capture_set` | destructive, idempotent | `{on}`: keep the session's JSON answers from now on, or stop and drop them |
+| `change_answer` | — | `{flow, body?, status?, arm?: true}`: [change that flow's answer](02-control-api.md#changing-an-answer) for the app's next request like it → `how`, `until_undone`, `note`, the `id` that undoes it and a summary of the rule. `arm: false` returns the rule itself, to keep |
 | `har_export` | writes a new file | Write a redacted HAR to a new local file (an existing one is refused); `share: true` for a share-safe one (refused if the daemon ignored it); returns the path and entry count. Shared or not, review a HAR before it leaves the machine: names and hosts remain |
 
 ### Synchronising and asserting
@@ -108,6 +112,7 @@ segment, a trailing `**`), and optionally `method`, `host` and `times`; probabil
 
 | Tool | Hints | Purpose |
 |---|---|---|
+| `devices_list` | read-only | [The devices](02-control-api.md#devices) the daemon knows, and what their traffic has shown. It holds serials, peer names and addresses |
 | `ca_info` | read-only | The CA's SHA-256 fingerprint and certificate (DER, base64) |
 
 ## Trust boundary
@@ -119,36 +124,12 @@ CLI on this machine.
 
 ## Planned (not built yet)
 
-Listed so the shape stays in view; none of these exist yet, and none is promised. Also planned: the
-Streamable HTTP transport (`http://127.0.0.1:8790/mcp`) and truncating long text fields with `truncated: true`.
+None of these is promised:
 
-- `listen`: reverse, port?, bind?, upstream_proxy?}`
-- `targets_set`: Replace the decrypted host list. Hosts on the policy deny list are refused
-- `scenario_list`: Scenarios found in the configured folders, with descriptions
-- `fault_offline`: Every request to the targets (or given hosts) resets — the app sees no network
-- `throttle`: custom, ...}`
-- `allow_write`: destructive — let one method+path reach the real backend for this session (refused if the policy forbids)
-- `traffic_summary`: Top endpoints, status mix, errors, slowest calls, for a time window
-- `endpoints_discover`: Distinct `method + path template` seen (ids collapsed to `{id}`), with counts, statuses and a structure-only body shape — the starting point for writing rules
-- `assert_no_unexpected_errors`: Fail if any forwarded call returned 5xx or failed, other than flows served by fault rules
-- `fixture_shape`: Keys and types of a captured body, no values
-- `har_replay`: Arm `respond` rules from a HAR file (each entry once, or as sequences)
-- `devices_list`: adb devices, booted simulators, WireGuard peers; proxy, CA and tunnel state for each
-- `device_attach`: Route a device (`adb-proxy`, `adb-reverse`, `wireguard`, `simctl-ca`); journaled; refused for real devices unless policy allows
-- `device_detach`: Undo, read back, report anything left behind
-- `restore`: Replay the whole journal (after a crash or an interrupted run)
-- `ca_install`: Emulator (`adb root`) or simulator (`simctl keychain`) only; for real devices returns the manual steps
-- `wireguard_peer_create`: Client config text plus a QR code as image content
-- `wireguard_peer_revoke`: Remove a peer
-- `proxyman_chain_settings`: The exact External Proxy values (host, port, include hosts) for the iOS Simulator lane. fault-proxy never changes Proxyman itself; an agent with the Proxyman MCP applies them
-- `test_error_state`: Arm one fault with `times: 1`, drive the app, `wait_for` the call, check the UI, `verify`, disarm
-- `explore_app_traffic`: Capture while the app is driven, then `endpoints_discover` and propose a scenario file
-- `chaos_run`: `fault_flaky` on all GET endpoints, drive the app, report crashes and stuck screens with the seed to reproduce
-- `triage_red_run`: Read the summary; decide whether the proxy, the rules, the device route or the app caused the failure
-- `make_fixture`: Record one real response, make a fixture with redaction, arm it, confirm it is served
-- Resources (`fault-proxy://state`, `.../schema/rules`, `.../sessions/{id}/summary`, a flow, the CA certificate) and
-  prompts.
-- An agent policy file (`~/.config/fault-proxy/agent-policy.yaml`: `deny_targets`, `allow_writes: never | ask |
-  always` with MCP elicitation for `ask`, `real_devices`, `max_probability`, `max_wait_ms`) and an audit log of
-  every tool call (`~/.local/state/fault-proxy/audit.jsonl`).
-- `targets_add` / `targets_remove`, `record_start` / `record_stop`, MCP progress notifications from `wait_for`.
+- `scenario_list`: scenarios found in the configured folders, with descriptions.
+- `endpoints_discover`: the methods and path patterns seen, with counts and statuses, as a start for writing rules.
+- `allow_write`: let one method and path reach the real backend for this session, if a policy allows it.
+- `har_replay`: arm `respond` rules from a HAR file.
+- An agent policy file (which targets, writes, probabilities and waits an agent may ask for) and an audit log of every call.
+- Resources (the rules schema, a session's summary, a flow, the CA certificate), prompts, and the Streamable HTTP transport.
+- Truncating long text fields, marked `truncated: true`.

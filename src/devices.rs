@@ -51,9 +51,9 @@ pub struct HandshakeFailed {
     /// The TLS alert the client answered with. `UnknownCA`, `BadCertificate`, `CertificateUnknown`, `CertificateExpired`,
     /// `CertificateRevoked`, `UnsupportedCertificate` and `AccessDenied` mean the app refused the certificate: it
     /// doesn't trust the CA, or pins its own. Any other means something else went wrong. Absent: the app gave no
-    /// reason. Some refuse a certificate that way, often those that pin their own. An app that cancels a request, never
-    /// uses a connection it opened, or offers no TLS version or cipher we have looks the same. So such an end never
-    /// takes the place of an alert for the same host.
+    /// reason. Some refuse a certificate that way, often those that pin their own. An app that cancels a request, soon
+    /// closes a connection it didn't use, or offers no TLS version or cipher we have looks the same. So such an end never
+    /// takes the place of an alert for the same host. A connection kept open unused for 5 seconds that ends without an alert is no failure, and isn't here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alert: Option<String>,
 }
@@ -174,9 +174,9 @@ impl Visit {
         }
     }
 
-    pub fn handshake_failed(&self, host: &str, error: Option<&(dyn Error + 'static)>) {
+    pub fn handshake_failed(&self, host: &str, alert: Option<String>) {
         if let Ok(mut f) = self.row.lock() {
-            note(&mut f.failed, Fact { opened: self.opened, at: Instant::now(), host: host.into(), alert: error.and_then(alert) });
+            note(&mut f.failed, Fact { opened: self.opened, at: Instant::now(), host: host.into(), alert });
         }
     }
 }
@@ -192,14 +192,17 @@ impl Drop for Visit {
     }
 }
 
-/// The TLS alert the client sent, if that is what ended the handshake.
-fn alert(error: &(dyn Error + 'static)) -> Option<String> {
-    // The TLS library wraps its error in an io::Error, whose `source` skips the error it holds.
-    let inner = error.downcast_ref::<std::io::Error>().and_then(|e| e.get_ref()).and_then(|e| e.downcast_ref());
-    match inner {
-        Some(rustls::Error::AlertReceived(a)) => Some(format!("{a:?}")),
-        _ => None,
-    }
+/// The TLS alert the client sent, if that is what ended the connection.
+pub fn alert(error: &(dyn Error + 'static)) -> Option<String> {
+    use std::io;
+    // The TLS library puts its error in an io::Error. After the handshake that comes with context, and boxed twice by the HTTP server.
+    rama::error::error_chain(error).find_map(|e| {
+        let e = e.downcast_ref::<io::Error>().or_else(|| e.downcast_ref::<Box<io::Error>>().map(|e| &**e))?;
+        match e.get_ref()?.downcast_ref()? {
+            rustls::Error::AlertReceived(a) => Some(format!("{a:?}")),
+            _ => None,
+        }
+    })
 }
 
 /// Notes whether the client got as far as its hello: a connection opened and dropped unused is no failed handshake.
@@ -464,7 +467,7 @@ mod tests {
 
     #[test]
     fn a_ca_counts_as_placed_only_once_confirmed() {
-        let entry = |ca_file: Option<&str>, ca_placed| device::Entry { serial: "s".into(), previous_proxy: String::new(), proxy: "10.0.2.2:8901".into(), reverse_port: None, ca_file: ca_file.map(str::to_string), ca_cert: None, ca_placed, attached_unix_ms: None };
+        let entry = |ca_file: Option<&str>, ca_placed| device::Entry { serial: "s".into(), previous_proxy: String::new(), proxy: "10.0.2.2:8901".into(), reverse_port: None, ca_file: ca_file.map(str::to_string), ca_cert: None, ca_placed, ca_folder_made: false, attached_unix_ms: None };
         for (file, placed, want) in [(Some("/x.0"), true, true), (Some("/x.0"), false, false), (None, true, false)] {
             let d = android(&entry(file, placed));
             assert_eq!((d.ca_placed, d.port, d.id.as_str()), (want, Some(8901), "android:s"));

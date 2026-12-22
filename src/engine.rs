@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
@@ -10,7 +11,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::rules::{
-    Action, Answer, Count, Destination, Document, Expectation, HeaderMatch, Match, PathPattern, QueryMatch, Rule, WriteAllowance, climbs, host_matches,
+    Action, Answer, BodyCheck, Count, Destination, Document, Expectation, HeaderMatch, Match, PathPattern, QueryMatch, Rule, WriteAllowance, climbs, host_matches,
 };
 
 /// What the proxy knows about a request when it asks the engine.
@@ -136,7 +137,8 @@ struct Seen {
     path: String,
     query: Option<String>,
     headers: Vec<(String, String)>,
-    body: Option<Value>,
+    /// The JSON body as text: parsed, it can take 40 times the memory.
+    body: Option<Arc<[u8]>>,
     /// The body was too big to keep: a body check (for or against) can't be answered from this row.
     body_dropped: bool,
     at: Instant,
@@ -145,8 +147,60 @@ struct Seen {
 }
 
 impl Seen {
+    /// The request without its body.
     fn request(&self) -> Request<'_> {
-        Request { host: &self.host, method: &self.method, path: &self.path, query: self.query.as_deref(), headers: &self.headers, body: self.body.as_ref(), body_len: 0 }
+        Request { host: &self.host, method: &self.method, path: &self.path, query: self.query.as_deref(), headers: &self.headers, body: None, body_len: 0 }
+    }
+}
+
+fn parsed(body: Option<&[u8]>) -> Option<Value> {
+    body.and_then(|b| serde_json::from_slice(b).ok())
+}
+
+/// Counts the recorded requests that match, looking at each one once: `wait` asks again and again.
+pub struct Counter {
+    /// The match without its body checks, which come after.
+    matcher: Match,
+    compiled: Compiled,
+    body: Vec<BodyCheck>,
+    since: Instant,
+    /// The first request not looked at yet.
+    next: u64,
+    /// Bodies still to check, of requests that match otherwise.
+    unread: Vec<Option<Arc<[u8]>>>,
+    matched: u64,
+}
+
+impl Counter {
+    pub fn new(m: &Match, since: Instant) -> Result<Self, String> {
+        if let Some(p) = crate::rules::history_match_problem(m) {
+            return Err(p);
+        }
+        let mut matcher = m.clone();
+        let body = std::mem::take(&mut matcher.body);
+        Ok(Self { compiled: Compiled::new(&matcher)?, matcher, body, since, next: 0, unread: Vec::new(), matched: 0 })
+    }
+
+    /// Take in what `engine` has recorded since the last look. Quick: the engine is locked meanwhile.
+    pub fn look(&mut self, engine: &Engine) {
+        let first = engine.recorded - engine.seen.len() as u64;
+        for s in engine.seen.iter().skip(self.next.saturating_sub(first) as usize).filter(|s| s.at >= self.since && matches(&self.matcher, &self.compiled, &s.request())) {
+            if self.body.is_empty() {
+                self.matched += 1;
+            } else if !s.body_dropped {
+                self.unread.push(s.body.clone());
+            }
+        }
+        self.next = engine.recorded;
+    }
+
+    /// How many match so far. Parses the bodies taken in, so not while the engine is locked.
+    pub fn matched(&mut self) -> u64 {
+        for body in self.unread.drain(..) {
+            let body = parsed(body.as_deref());
+            self.matched += u64::from(self.body.iter().all(|check| check.holds(body.as_ref())));
+        }
+        self.matched
     }
 }
 
@@ -174,7 +228,14 @@ pub struct RuleVerdict {
 pub struct ExpectationResult {
     pub name: String,
     pub count: u64,
+    /// The `count` the expectation asks for.
+    pub wanted: crate::rules::Count,
     pub passed: bool,
+}
+
+/// Whether these results are a pass. `None` without any: nothing was checked, which is no pass.
+pub fn passed(results: &[ExpectationResult]) -> Option<bool> {
+    (!results.is_empty()).then(|| results.iter().all(|r| r.passed))
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, schemars::JsonSchema)]
@@ -187,7 +248,7 @@ pub struct RuleStatus {
 }
 
 /// A new arming token: unique for the daemon's life (across sessions), so it names one arming of one rule.
-fn next_arm() -> u64 {
+pub(crate) fn next_arm() -> u64 {
     // Seeded from the clock (microseconds), so a restarted daemon doesn't hand an old handle's token out again. Still
     // far below 2^53, so a JavaScript number holds it exactly.
     static NEXT: std::sync::LazyLock<std::sync::atomic::AtomicU64> = std::sync::LazyLock::new(|| {
@@ -206,6 +267,8 @@ pub struct Engine {
     /// drops old requests: a violation must not vanish because newer traffic pushed it out).
     expectations: Vec<ArmedExpectation>,
     seen: VecDeque<Seen>,
+    /// How many requests `seen` was given, those dropped since included.
+    recorded: u64,
     /// Bytes held by `seen` (approximate), kept under SEEN_BUDGET.
     seen_bytes: usize,
     rng: SplitMix64,
@@ -215,6 +278,8 @@ pub struct Engine {
     pub last_armed: Instant,
     /// How many times the session was reset: a wait that started before a reset belongs to the run before it.
     pub resets: u64,
+    /// Requests of this session's targets since it began or was last reset: what a verdict rests on.
+    pub requests: u64,
 }
 
 /// Requests kept for `wait`.
@@ -238,6 +303,12 @@ fn kept_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
             (k, v)
         })
         .collect()
+}
+
+/// Whether two rules made from flows are for the same request. A trailing dot or capitals name the same host.
+fn same_request(a: &Match, b: &Match) -> bool {
+    let rest = |m: &Match| Match { host: None, ..m.clone() };
+    a.host.as_deref().zip(b.host.as_deref()).is_some_and(|(a, b)| host_matches(a, b)) && rest(a) == rest(b)
 }
 
 /// Methods that only read: everything else is a write, for the write block and the proxy's late-write checks.
@@ -265,6 +336,11 @@ fn contacts_backend(action: &Action) -> bool {
     }
 }
 
+/// Whether an `allow_writes` host is that other server, written out.
+fn names_server(host: Option<&str>, to: &Destination) -> bool {
+    host.is_some_and(|h| !h.starts_with("*.") && host_matches(h, &to.host))
+}
+
 /// The other server a rule sends to, if it does.
 fn reroute(action: &Action) -> Option<Destination> {
     let Action::Forward(fw) = action else { return None };
@@ -281,8 +357,10 @@ impl Engine {
             allow_writes: Vec::new(),
             expectations: Vec::new(),
             seen: VecDeque::new(),
+            recorded: 0,
             seen_bytes: 0,
             resets: 0,
+            requests: 0,
             rng: SplitMix64(seed),
             write_block: true,
             next_id: 1,
@@ -309,15 +387,32 @@ impl Engine {
         self.targets.is_empty() || self.is_target(host)
     }
 
-    /// Arm a rule made from a flow ahead of everything, in place of an earlier one for the same request.
-    pub fn arm_from_flow(&mut self, rule: Rule, now: Instant) -> Result<String, String> {
-        let earlier: Vec<String> = self.rules.iter().filter(|r| r.from_flow && r.rule.matcher == rule.matcher).map(|r| r.id.clone()).collect();
-        for id in earlier {
-            self.disarm(&id);
+    /// Arm `rule`, made from a flow, ahead of everything. It takes the place of an earlier one for the same request that has
+    /// its id, or if neither has an id of its own. Any other that still waits holds the request: an error, and nothing
+    /// changes. One that is used up holds neither its request nor its id, and goes, or a reset would bring it back.
+    /// Returns the id of one it replaced that still waited.
+    pub fn arm_from_flow(&mut self, rule: Rule, now: Instant) -> Result<Option<String>, String> {
+        let id = rule.id.clone().unwrap_or_default();
+        let unnamed = |id: &str| id.starts_with(crate::change::UNNAMED);
+        let (mut gone, mut replaced) = (Vec::new(), None);
+        for r in &self.rules {
+            let same_request = r.from_flow && same_request(&r.rule.matcher, &rule.matcher);
+            if r.from_flow && r.skip(now).is_some() && (same_request || r.id == id) {
+                gone.push(r.id.clone());
+            } else if same_request && (r.id == id || unnamed(&r.id) && unnamed(&id)) {
+                replaced = Some(r.id.clone());
+            } else if same_request {
+                return Err(format!("the next answer to this request is already changed by {}: undo that one first or, if it is yours, send its id to replace it", r.id));
+            } else if r.id == id {
+                return Err(format!("a rule with id {id} is already armed for something else"));
+            }
         }
-        let id = self.arm(rule, true, now)?;
+        for id in gone.iter().chain(&replaced) {
+            self.disarm(id);
+        }
+        self.arm(rule, true, now)?;
         self.rules[0].from_flow = true;
-        Ok(id)
+        Ok(replaced)
     }
 
     /// Arm rules (after the ones already armed) and expectations, all or nothing. Returns the rule ids.
@@ -328,7 +423,7 @@ impl Engine {
         for rule in rules {
             let compiled = Compiled::new(&rule.matcher)?;
             let id = match &rule.id {
-                Some(id) if ids.contains(id) => return Err(format!("a rule with id {id} is already armed")),
+                Some(id) if ids.contains(id) => return Err(format!("a rule with id {id} is already armed: disarm it first")),
                 Some(id) => id.clone(),
                 None => {
                     // The next free `rN`: numbers are never reused, even after a disarm, and skip ids a user chose. One of
@@ -419,9 +514,16 @@ impl Engine {
         if !doc.allow_writes.is_empty() {
             out.push("allow_writes not applied (a running session keeps its write allowances; create the session with this document to use them)".into());
         }
+        out.extend(self.rule_warnings(&doc.rules));
+        out
+    }
+
+    /// Which of `rules` will never be served in this session, and why.
+    pub fn rule_warnings(&self, rules: &[Rule]) -> Vec<String> {
+        let mut out = Vec::new();
         // With no targets, a host is decrypted when any rule names it: a path-only rule then sees those hosts.
-        let some_host = self.rules.iter().any(|r| r.rule.matcher.host.is_some()) || doc.rules.iter().any(|r| r.matcher.host.is_some());
-        for (i, r) in doc.rules.iter().enumerate() {
+        let some_host = self.rules.iter().any(|r| r.rule.matcher.host.is_some()) || rules.iter().any(|r| r.matcher.host.is_some());
+        for (i, r) in rules.iter().enumerate() {
             let at = r.id.clone().unwrap_or_else(|| format!("rules[{i}]"));
             match &r.matcher.host {
                 None if self.targets.is_empty() && !some_host => {
@@ -430,10 +532,33 @@ impl Engine {
                 Some(h) if !self.targets.is_empty() && !self.targets.iter().any(|t| host_matches(t, h) || host_matches(h, t)) => {
                     out.push(format!("{at}: host {h} isn't one of this session's targets, so this rule never applies to it"))
                 }
+                _ if !self.may_ever_send(r) => out.push(format!(
+                    "{at}: it needs the backend, but matches only writes, and no allow_writes entry lets one through: the app gets a 403, never this fault. Answer here instead (respond, or fail with reset, close or hang), or create the session with allow_writes for it"
+                )),
                 _ => {}
             }
         }
         out
+    }
+
+    /// Whether some request that `r` matches could pass the write block, if its action needs that. Sure only when it says no.
+    fn may_ever_send(&self, r: &Rule) -> bool {
+        let methods = match &r.matcher.method {
+            Some(crate::rules::Methods::One(m)) => std::slice::from_ref(m),
+            Some(crate::rules::Methods::Many(m)) => m,
+            None => return true,
+        };
+        if !self.write_block || !contacts_backend(&r.action) || methods.iter().any(|m| !is_write(m)) {
+            return true;
+        }
+        let to = reroute(&r.action);
+        let host = |entry: Option<&str>| match (&to, entry, &r.matcher.host) {
+            (Some(to), entry, _) => names_server(entry, to),
+            (None, Some(entry), Some(host)) => host_matches(entry, host) || host_matches(host, entry),
+            _ => true,
+        };
+        let path = r.matcher.path.as_deref().and_then(|p| crate::rules::PathPattern::parse(p).ok());
+        self.allow_writes.iter().any(|(a, pattern)| host(a.host.as_deref()) && methods.iter().any(|m| a.method.contains(m)) && path.as_ref().is_none_or(|p| p.overlaps(pattern)))
     }
 
     /// Whether the write block stops `req` from reaching the backend. The one place this is decided for a target
@@ -451,7 +576,7 @@ impl Engine {
     /// Whether a rule may send `req` to `to` instead: a write needs an entry with that host written out. One for the real
     /// host, for any, or with a wildcard was not written with this server in mind, and a rule can be armed long after the entry.
     fn may_send_to(&self, req: &Request<'_>, to: &Destination) -> bool {
-        !self.write_block || !is_write(req.method) || self.granted(req, |host| host.is_some_and(|h| !h.starts_with("*.") && host_matches(h, &to.host)))
+        !self.write_block || !is_write(req.method) || self.granted(req, |host| names_server(host, to))
     }
 
     fn granted(&self, req: &Request<'_>, host: impl Fn(Option<&str>) -> bool) -> bool {
@@ -474,8 +599,9 @@ impl Engine {
         self.targets.iter().map(String::as_str).chain(named)
     }
 
-    /// Decide what happens to `req`, and record it for expectations.
-    pub fn decide(&mut self, req: &Request<'_>, now: Instant) -> Decision {
+    /// Record `req` for expectations and `wait`. `decide` does; on its own for a request no rule can judge.
+    pub fn note(&mut self, req: &Request<'_>, now: Instant) {
+        self.requests += 1;
         for x in &mut self.expectations {
             // A request that started before the expectation was armed (or last reset) is not its to count, even if
             // its upload finished after: the same lower bound `wait` uses.
@@ -487,20 +613,21 @@ impl Engine {
             }
         }
         let headers = kept_headers(req.headers);
-        let body = req.body.filter(|_| req.body_len <= SEEN_BODY_MAX);
-        // Raw bytes (an estimate of the memory held, not an exact measure).
+        let body: Option<Arc<[u8]>> = req.body.filter(|_| req.body_len <= SEEN_BODY_MAX).and_then(|b| serde_json::to_vec(b).ok()).map(Into::into);
+        // An estimate of the memory held, not an exact measure.
         let size = req.host.len()
             + req.method.len()
             + req.path.len()
             + req.query.map_or(0, str::len)
             + headers.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
-            + body.map_or(0, |_| req.body_len);
+            + body.as_ref().map_or(0, |b| b.len().max(req.body_len));
         while self.seen.len() >= SEEN_KEEP || (!self.seen.is_empty() && self.seen_bytes + size > SEEN_BUDGET) {
             if let Some(old) = self.seen.pop_front() {
                 self.seen_bytes -= old.size;
             }
         }
         self.seen_bytes += size;
+        self.recorded += 1;
         self.seen.push_back(Seen {
             size,
             host: req.host.to_ascii_lowercase(),
@@ -508,10 +635,16 @@ impl Engine {
             path: req.path.to_string(),
             query: req.query.map(str::to_string),
             headers,
-            body: body.cloned(),
-            body_dropped: req.body.is_some() && body.is_none(),
+            // Past what the proxy reads, nobody knows whether it was JSON.
+            body_dropped: body.is_none() && (req.body.is_some() || req.body_len as u64 > crate::rules::MAX_TRUNCATE_AFTER),
+            body,
             at: now,
         });
+    }
+
+    /// Decide what happens to `req`, and record it.
+    pub fn decide(&mut self, req: &Request<'_>, now: Instant) -> Decision {
+        self.note(req, now);
         // The write block comes first: a rule that would send a write to the real backend applies only when
         // allow_writes lets that write through. Rules that answer locally still apply to writes.
         let write_blocked = self.write_blocked(req);
@@ -566,14 +699,25 @@ impl Engine {
     /// or recorded.
     pub fn explain_flow(&self, f: &crate::flows::Flow, now: Instant) -> Result<Explained, String> {
         let (Some(method), Some(path)) = (&f.method, &f.path) else {
-            return Err(format!("flow {} was not decrypted, so its request was never read", f.id));
+            let decrypted = self.is_target(&f.host);
+            if decrypted && f.reason.is_none() {
+                return Err(format!("flow {} was not decrypted, so its request was never read. {} is a target now: send the request again", f.id, f.host));
+            }
+            let unread = |r: &Armed| RuleVerdict { id: r.id.clone(), verdict: "can't tell: the request was not read".into() };
+            return Ok(Explained {
+                decrypted,
+                write_blocked: false,
+                rules: self.rules.iter().map(unread).collect(),
+                result: f.reason.as_ref().map(|why| format!("not read: {why}")).unwrap_or_else(|| format!("not read: {} is not a target of this session, so no rule sees its requests. Create the session with that host in `targets`", f.host)),
+            });
         };
         // The history and the flow row share the request's exact start.
         let mut kept = self.seen.iter().filter(|s| Some(s.at) == f.started && s.host.eq_ignore_ascii_case(&f.host) && s.method.eq_ignore_ascii_case(method) && s.path == *path);
         let (Some(s), None) = (kept.next(), kept.next()) else {
             return Err(format!("the request of flow {} is not kept: it is too old (the newest 10,000 or about 8 MB stay), or this session didn't target its host then", f.id));
         };
-        Ok(self.explained(&s.request(), s.body_dropped, now))
+        let body = parsed(s.body.as_deref());
+        Ok(self.explained(&Request { body: body.as_ref(), ..s.request() }, s.body_dropped, now))
     }
 
     /// What this engine would do with `req`, and why: whether its host is decrypted, whether the write block
@@ -597,7 +741,7 @@ impl Engine {
             let l = &r.rule.limits;
             let to = reroute(&r.rule.action);
             let verdict = if !failed.is_empty() {
-                format!("no match: {}", failed.join(", "))
+                format!("no match: {}", failed.iter().map(|field| mismatch(field, &r.rule.matcher, req)).collect::<Vec<_>>().join(", "))
             } else if write_blocked && to.is_none() && contacts_backend(&r.rule.action) {
                 "matches, but would send a write to the backend that allow_writes doesn't allow: skipped".into()
             } else if let Some(skip) = r.skip(now) {
@@ -659,29 +803,20 @@ impl Engine {
 
     /// Every expectation's count, and whether it passes.
     pub fn verify(&self) -> Vec<ExpectationResult> {
-        self.checks().map(|(e, count)| ExpectationResult { name: e.name.clone(), count, passed: e.count.accepts(count) }).collect()
+        self.checks().map(|(e, count)| ExpectationResult { name: e.name.clone(), count, wanted: e.count, passed: e.count.accepts(count) }).collect()
     }
 
-    /// How many recorded requests match `m` (for the control API's `wait`).
+    /// How many recorded requests match `m` now.
     pub fn count_matching(&self, m: &Match, since: Instant) -> Result<u64, String> {
-        if let Some(p) = crate::rules::history_match_problem(m) {
-            return Err(p);
-        }
-        let compiled = Compiled::new(m)?;
-        Ok(self
-            .seen
-            .iter()
-            .filter(|s| s.at >= since)
-            .filter(|s| !(s.body_dropped && !m.body.is_empty()))
-            .filter(|s| {
-                matches(m, &compiled, &s.request())
-            })
-            .count() as u64)
+        let mut counter = Counter::new(m, since)?;
+        counter.look(self);
+        Ok(counter.matched())
     }
 
     /// Forget recorded requests and counters; keep the rules (control API `reset`).
     pub fn reset(&mut self, now: Instant) {
         self.resets += 1;
+        self.requests = 0;
         self.seen.clear();
         self.seen_bytes = 0;
         self.last_armed = now;
@@ -755,6 +890,21 @@ fn split_known(m: &Match, req: &Request<'_>, body_dropped: bool) -> (Match, Vec<
 
 fn matches(m: &Match, c: &Compiled, req: &Request<'_>) -> bool {
     check_fields(m, c, req, |_| ControlFlow::Break(())).is_continue()
+}
+
+/// A part of a match that failed, with both sides where they are no secret: a query, header or body is only named.
+fn mismatch(field: &str, m: &Match, req: &Request<'_>) -> String {
+    let (rule, request) = match field {
+        "host" => (m.host.clone(), req.host),
+        "path" => (m.path.clone(), req.path),
+        "path_regex" => (m.path_regex.clone(), req.path),
+        "method" => (m.method.as_ref().map(|ms| match ms {
+            crate::rules::Methods::One(one) => one.clone(),
+            crate::rules::Methods::Many(many) => many.join(" or "),
+        }), req.method),
+        _ => (None, ""),
+    };
+    rule.map_or_else(|| field.to_string(), |rule| format!("{field} (rule {rule}, request {request})"))
 }
 
 // Decisions stop at the first mismatch. Explanations collect all of them with the same compiled patterns.

@@ -101,6 +101,10 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
     that would change a setting something else made. No text from a device is put in a command to
     paste unless it is harmless to a shell.
 51. Serials and peer names are in no flow, HAR, saved run or log line.
+97. The user CA folder is made as Android makes it, or repaired when it is one `adb push` made, and what others keep in it stays. One
+    that attaching made goes when detaching, unless another CA is in it.
+98. A device whose proxy can't be read is never `ok`. A connection kept open unused for 5 seconds is no failed handshake,
+    unless it ends with an alert.
 
 ## Another server (`forward.to`)
 
@@ -137,21 +141,61 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 72. An app that revalidates gets the change, not a 304. A request for a range keeps its `Accept-Encoding`.
 73. A write changed to a status of 400 or more is never sent, however often the app retries, until it is undone.
 74. A change that no rule of its session could make is refused.
-75. A later change for the same request replaces the earlier one. A new field whose parent is gone is not added.
+75. A later change for the same request replaces the earlier one if neither has an id of its own, and says so. A new field whose parent is gone is not added.
 
 ## Requests the app gives up on
 
 76. An app that leaves before its answer leaves one `abandoned` flow, over HTTP/1.1 and HTTP/2, with how long it waited and whether
     the request was sent, may have been received, or was answered.
 77. It uses up the rule, counts for expectations as any request does, and ends a wait that doesn't ask for a status.
-78. An unused connection or a cancelled upload leaves none. A connection closed by a fault on another request is `dropped`, never `abandoned`.
+78. An unused connection leaves none. A cancelled upload leaves one too, without a rule, and counts for no expectation. A connection closed by a fault on another request is `dropped`, never `abandoned`.
 79. A changed answer the app gave up on is used up. Its row reads `abandoned` and names the change, and the next answer is unchanged.
 80. A write changed to an error stays changed when the app leaves, and none is sent.
 81. A `truncate` that cut nothing leaves one row when the app leaves meanwhile: `forwarded` with a `reason`, or `abandoned`.
 82. A request made while a change is being compared came before it: a wait doesn't count it.
+93. A change with an id of its own is replaced only by one with that id. Any other for the same request is a 409 that names it,
+    and changes nothing. A trailing dot or capitals in the host don't make it another request.
+94. A change with an id doesn't replace one without.
+95. A change refused because another rule has its id leaves the one that was there armed.
+96. A used-up change goes when another for the same request or with its id is armed: a reset doesn't bring it back, and its id is free.
+101. An edit in a row with hidden values lands only on a row with the same fields and no more, and a field that was null must still be.
+102. Answers are kept until everyone who asked has given its turn back, whoever asked last. Turned off without one, they stop for all.
+
+## Following on the command line
+
+83. `flows --follow` prints what is kept, then each request as it happens; a slowed one again when it ends. It exits 0 when the session ends.
+84. It takes the filters of `flows`, says where requests are missing, and prints with `--json` what `flows` prints.
+85. Ctrl+C ends it with 0, also while its reader has stalled. So does a reader that left, at the next line.
+86. After a lost connection it goes on with nothing missed or repeated, and asks the session for nothing but its stream. A session gone meanwhile is an error.
+
+## Nothing passes by mistake
+
+87. A target, `match.host` or `allow_writes.host` that is no host name is refused, with the right form, in a document, a rule and an expectation.
+    The daemon and the JSON Schema accept and refuse the same documents (`tests/rules-corpus/`).
+88. `verify` and `session end` give no pass without an expectation, and say how many requests they rest on.
+89. A `wait` for 0 requests, with an unknown field or with a `since` that is no number is refused.
+90. A request over 8 MB gets a 413 and a flow, is not sent on, and counts for expectations.
+
+## Late first bytes over WireGuard
+
+91. A phone that says nothing for a while, or stops half-way through a TLS hello or a CONNECT, has a target recognised as if it had come at once:
+    decrypted, or closed when it is plain `http`. The server gets none of it. Half of one is closed after 30 s, with the reason. A whole CONNECT that
+    comes late, or inside another, is closed at once, with the reason.
+92. A server that speaks first is heard, and what the phone then says is still looked at. A slow connection to any other host arrives whole.
+
+## Rules files as written
+
+103. An unquoted value in a YAML rules file reaches the app as it was written, or the file is refused with its line. One that only loses zeros at its end is sent,
+    with a warning. It is the same from the command line
+    and through the API. JSON, whole or pasted into a file with its quoted keys, is read as JSON.
 
 ## MCP
 
 23. Every tool in [03](03-mcp.md)'s tables (not its planned list) is listed with the documented annotations.
 24. Shortcut tools arm exactly the rule they describe in their summary (match, action, status, limits).
+99. An agent keeps answers, reads one, changes the next and sees it served; what it sent isn't sent back. A run it starts is saved when it
+    ends it with the run's id, and read back without its flows. A daemon that can't save runs is not asked to. An argument a tool doesn't have is refused, and so are two that exclude each other. A fault that can never fire comes
+    back with a warning, from arming it or from the session made with it: its host is no target, or it needs the backend for a write that isn't allowed.
+    A daemon of another version is named.
+100. Every command and argument has a help text. The skill and the page on the MCP server name no command, flag or tool that doesn't exist, and the page lists every tool.
 25. **Planned**: outputs over the size cap are truncated with `truncated: true`.

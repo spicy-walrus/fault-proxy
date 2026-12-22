@@ -7,9 +7,27 @@
 
 Make the first HTTPS request fail and the retry succeed. `fault-proxy` lets you test how a browser or mobile app handles errors, slow connections and unexpected responses. It runs on its own. Each test can have its own proxy port, rules and request log.
 
-[Download a release](https://github.com/spicy-walrus/zesty-fault-proxy/releases) for Apple silicon macOS or x86_64 Linux, or build from a checkout with Rust and CMake (on Linux, libclang too) using `cargo install --locked --path .`. For CI and services in containers, see [the Docker guide](docs/containers.md).
+[Download a release](https://github.com/spicy-walrus/zesty-fault-proxy/releases) for Apple silicon macOS or x86_64 Linux (glibc 2.39 or later, such as Ubuntu 24.04 or Debian 13), or build from a checkout with Rust and CMake (on Linux, libclang too) using `cargo install --locked --path .`. For CI and services in containers, there is an image, `ghcr.io/spicy-walrus/zesty-fault-proxy:0.4.0`: see [the Docker guide](docs/containers.md).
 
-This page describes 0.4.0, which is **not released yet**. For now, build it from a checkout; the latest release is 0.3.0.
+With Homebrew:
+
+```sh
+brew install spicy-walrus/tap/fault-proxy
+```
+
+Or by hand, on a Mac:
+
+```sh
+v=v0.4.0; n=fault-proxy-$v-aarch64-apple-darwin
+u=https://github.com/spicy-walrus/zesty-fault-proxy/releases/download/$v/$n.tar.gz
+curl -fsSLO $u -O $u.sha256
+shasum -a 256 -c $n.tar.gz.sha256 && tar -xzf $n.tar.gz
+```
+
+Then put `$n/fault-proxy` in a folder on your `PATH`. On Linux, use `n=fault-proxy-$v-x86_64-unknown-linux-gnu`. macOS stops a copy downloaded with a
+browser, because the program isn't signed.
+
+Coming from 0.3.0? [Five steps](docs/releases/0.4.0.md), and what changed.
 
 ## Try a retry
 
@@ -76,13 +94,10 @@ fault-proxy device detach SERIAL && fault-proxy session end app       # detach f
 ```
 
 **A phone on Wi-Fi** (any app, even ones that ignore the proxy): WireGuard, with the session bound to the
-phone's peer instead of a port. [Step by step](docs/testable-apps.md#wireguard-a-phone-on-wi-fi).
+phone's peer instead of a port. Start the daemon with `fault-proxy serve --wireguard`. [Step by step](docs/testable-apps.md#wireguard-a-phone-on-wi-fi).
 
 **A browser**: the [TypeScript client and Playwright fixture](adapters/npm/) give each test its own session and
-port, and fail the test on unmet expectations. In a lane a runner set up (`FAULT_PROXY_SESSION`), tests share the
-lane's session: each test's own armings are removed after it (by arming token: a rule someone re-armed since
-under the same id stays; a daemon too old to give tokens is refused, not guessed), and the lane's creator ends and
-verifies it.
+port, and fail the test on unmet expectations.
 
 On the device, trust the CA: open `http://fault-proxy.test/` through the proxy and compare the fingerprint with
 `fault-proxy ca show` ([per platform](docs/testable-apps.md)). Certificate pinning still applies. Failed
@@ -114,6 +129,7 @@ Nothing can be pinned yet. See [storage, privacy and failure states](docs/spec/0
 ## Before using real traffic
 
 - Use test accounts. On decrypted connections, each session blocks methods other than GET, HEAD and OPTIONS unless it answers locally or grants `allow_writes`. Unread tunnels can carry writes.
+- WebSockets don't work on a target yet: the connection opens and carries nothing. The flow says so.
 - Start the session before the app when you can. Targeting a host closes its open tunnels. A request under way fails, but a write may already have reached the API and the app may send it again.
 - Keep the CA private key, control secret and WireGuard keys private. The [control API](docs/spec/02-control-api.md) listens on loopback port 8790.
 - `wait` uses recent requests held in memory, including queries, header values and JSON bodies (credential-like headers, by name, keep only that they were sent: `Authorization`, `Cookie`, and names with `auth`, `token`, `key`, `secret`, `session` and the like; a custom name outside that list keeps its value); that history rolls over at 10,000 requests or roughly 8 MiB per session. Expectations (`verify`) count each request as it happens, so nothing rolls out of them.

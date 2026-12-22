@@ -18,7 +18,6 @@ use rama::{Layer, Service};
 use rama::error::{BoxError, CauseExt, extra::OpaqueError};
 use rama::extensions::{Egress, Extension, Extensions, ExtensionsRef};
 use rama::graceful::WeakScope;
-use rama::http::body::util::BodyExt as _;
 use rama::http::client::{EasyHttpWebClient, HttpConnectorLayer, HttpPooledConnectorConfig};
 use rama::http::layer::remove_header::{RemoveRequestHeaderLayer, RemoveResponseHeaderLayer};
 use rama::http::server::HttpServer;
@@ -46,7 +45,10 @@ use crate::sessions::{Client, HEADER, Sessions};
 use crate::rules::{Action, Answer, Destination, Fail, FailKind, Forward, OnError, Rewrite, destination, secret_header};
 
 const MAX_HEAD: usize = 16 * 1024;
+const HEAD_WAIT: Duration = Duration::from_secs(30);
 const MAX_BODY: usize = 8 * 1024 * 1024;
+/// How long an app may take to send a request's body.
+const UPLOAD_LIMIT: Duration = Duration::from_secs(24 * 3600);
 const UPSTREAM_ERROR: &str = r#"{"error":"upstream-error","by":"fault-proxy"}"#;
 
 #[derive(Debug, Clone)]
@@ -154,16 +156,33 @@ impl Shared {
     }
 }
 
-/// Accept connections until the listener fails.
+/// The next connection. Running out of files, or a client gone too soon, is no reason to stop listening: a session's
+/// port would refuse everything, and the daemon would take its write block with it.
+pub async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
+    let mut said = false;
+    loop {
+        match listener.accept().await {
+            Ok(accepted) => return accepted,
+            Err(e) => {
+                if !std::mem::replace(&mut said, true) {
+                    crate::log::err(format!("can't take a connection, trying again: {e}"));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+}
+
+/// Accept connections.
 pub async fn serve(listener: TcpListener, shared: Arc<Shared>) -> Result<()> {
     loop {
-        let (sock, peer) = listener.accept().await?;
+        let (sock, peer) = accept(&listener).await;
         let shared = shared.clone();
         let port = sock.local_addr().ok().map(|a| a.port());
         tokio::spawn(async move {
             let client = Client { source: peer.ip(), wireguard_peer: None, port };
             if let Err(e) = handle_connection(sock, client, shared).await {
-                eprintln!("connection: {e:#}");
+                crate::log::err(format!("connection: {e:#}"));
             }
         });
     }
@@ -180,22 +199,26 @@ pub fn parse_connect(head: &[u8]) -> Option<(String, u16, usize)> {
     Some((host.trim_matches(['[', ']']).to_ascii_lowercase(), port.parse().ok()?, end))
 }
 
+/// What a client sends up to the blank line (or MAX_HEAD). None: it left first, or took longer than HEAD_WAIT, so that
+/// one which fell off the network doesn't hold a file for ever.
+async fn request_head(io: &mut (impl AsyncRead + Unpin)) -> std::io::Result<Option<Vec<u8>>> {
+    let deadline = tokio::time::Instant::now() + HEAD_WAIT;
+    let mut head = Vec::with_capacity(1024);
+    let mut buf = [0u8; 2048];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() <= MAX_HEAD {
+        match tokio::time::timeout_at(deadline, io.read(&mut buf)).await {
+            Ok(Ok(0)) | Err(_) => return Ok(None),
+            Ok(n) => head.extend_from_slice(&buf[..n?]),
+        }
+    }
+    Ok(Some(head))
+}
+
 async fn handle_connection(mut sock: TcpStream, client: Client, shared: Arc<Shared>) -> Result<()> {
     let _open = shared.hold();
     let visit = shared.devices.visit(&client);
     let started = Instant::now();
-    let mut head = Vec::with_capacity(1024);
-    let mut buf = [0u8; 2048];
-    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-        let n = sock.read(&mut buf).await?;
-        if n == 0 {
-            return Ok(());
-        }
-        head.extend_from_slice(&buf[..n]);
-        if head.len() > MAX_HEAD {
-            break;
-        }
-    }
+    let Some(head) = request_head(&mut sock).await? else { return Ok(()) };
     let Some((host, port, used)) = parse_connect(&head) else {
         if crate::ca_page::wants_ca(&head) {
             sock.write_all(&crate::ca_page::response(shared.ca.cert_der(), crate::ca_page::is_head(&head))).await?;
@@ -206,7 +229,7 @@ async fn handle_connection(mut sock: TcpStream, client: Client, shared: Arc<Shar
     };
     let leftover = head[used..].to_vec();
     sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
-    Tunnel { host, connect: None, port, started }.route(sock, leftover, None, shared, client, visit).await
+    Tunnel { host, connect: None, plain: false, port, started }.route(sock, leftover, None, shared, client, visit).await
 }
 
 /// Addresses a tunnel may reach: public unicast only (no loopback, private, link-local, CGNAT or multicast).
@@ -234,6 +257,8 @@ pub fn is_public(ip: IpAddr) -> bool {
 pub(crate) struct Tunnel {
     pub host: String,
     pub connect: Option<String>,
+    /// It began with a plain HTTP request, which `host` is read from.
+    pub plain: bool,
     pub port: u16,
     pub started: Instant,
 }
@@ -249,64 +274,181 @@ impl Tunnel {
         }
     }
 
-    pub async fn route<S>(self, mut io: S, mut head: Vec<u8>, dst: Option<SocketAddr>, shared: Arc<Shared>, client: Client, visit: Visit) -> Result<()>
+    /// `dst`: where a phone's connection was going (WireGuard). Without one, only the CONNECT says whose it is.
+    pub async fn route<S>(mut self, mut io: S, mut head: Vec<u8>, dst: Option<SocketAddr>, shared: Arc<Shared>, client: Client, visit: Visit) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Linger + Unpin + Send + 'static,
     {
         let session = shared.pick(&client, None);
-        let record = |outcome: &str| shared.record(session, NewFlow {
-            host: self.host.clone(), port: (self.port != 443).then_some(self.port), outcome: outcome.into(), ..Default::default()
-        }, self.started);
+        let started = self.started;
         let mut relayed = None;
-        let target = tokio::select! {
-            biased;
-            name = self.until_targeted(&shared) => name,
-            result = async {
-                // Use the phone's destination or resolve once. Only dial a checked address.
-                let addrs: Vec<_> = match dst {
-                    Some(addr) => vec![addr],
-                    None => tokio::net::lookup_host((self.host.as_str(), self.port)).await.map(Iterator::collect).unwrap_or_default(),
-                };
-                let mut failure = "refused";
-                for addr in addrs {
-                    if !shared.config.allow_private_tunnels && !is_public(addr.ip()) { continue; }
-                    failure = "upstream-error";
-                    let Ok(mut upstream) = crate::upstream::dial(shared.config.upstream_proxy.as_deref(), addr).await else { continue };
-
+        let mut dialled = None;
+        let target = loop {
+            if dst.is_some() {
+                self = self.named_by(&head);
+            }
+            let flow = |outcome: &str| NewFlow {
+                host: self.host.clone(), port: (self.port != 443).then_some(self.port), outcome: outcome.into(), ..Default::default()
+            };
+            let record = |outcome: &str| shared.record(session, flow(outcome), started);
+            let refuse = |host: &str, reason: &str| {
+                shared.record(session, NewFlow { host: host.into(), reason: Some(reason.into()), ..flow("refused") }, started);
+            };
+            const PLAIN: &str = "a target's plain http can't be faulted or write-blocked, so it is closed: use https";
+            if dst.is_some() && crate::sniff::half(&head) {
+                refuse(&self.host, "only half of a TLS hello or a CONNECT came, which can't be read, so it is closed");
+                break None;
+            }
+            if dst.is_some() && head.starts_with(b"CONNECT ") {
+                // One that comes at once is followed before this. Here the connection to the server may already be open.
+                refuse(&self.host, "a CONNECT that comes late, or inside another, isn't followed, so it is closed: try again");
+                break None;
+            }
+            let mut watch = self.plain.then(crate::sniff::HostWatch::default);
+            let mut named = None;
+            let mut spoke = false;
+            tokio::select! {
+                biased;
+                name = self.until_targeted(&shared) => {
+                    // An ended session can leave a relay without a flow id. Never replay its bytes.
+                    if relayed.is_some() {
+                        break None;
+                    }
+                    if self.plain {
+                        refuse(&self.host, PLAIN);
+                        return Ok(());
+                    }
+                    break Some(name);
+                }
+                result = async {
+                    if let Some(host) = watch.as_mut().and_then(|w| w.find(&head, |h| shared.any_targets(h))) {
+                        named = Some(host);
+                        return Ok(());
+                    }
+                    let mut upstream = match dialled.take() {
+                        Some(upstream) => upstream,
+                        None => match dial(&self.host, self.port, dst, &shared).await {
+                            Ok(upstream) => upstream,
+                            Err(outcome) => {
+                                record(outcome);
+                                return Ok(());
+                            }
+                        },
+                    };
                     // CONNECT can arrive alone. Wait for either peer, including a server greeting.
                     if head.is_empty() {
-                        let mut greeting = [0];
-                        tokio::select! {
-                            n = io.read_buf(&mut head) => n?,
-                            n = upstream.peek(&mut greeting) => n?,
-                        };
+                        first_bytes(&mut io, &mut head, &mut upstream, || { relayed.get_or_insert_with(|| record("tunnelled")); }).await?;
+                        if dst.is_some() && !head.is_empty() {
+                            spoke = true;
+                            dialled = Some(upstream);
+                            return Ok(());
+                        }
                     }
                     // A cancelled write_all could already have sent part of the hello. Track the first write.
                     let sent = if head.is_empty() { 0 } else { upstream.write(&head).await? };
-                    relayed = Some(record("tunnelled"));
+                    relayed.get_or_insert_with(|| record("tunnelled"));
                     upstream.write_all(&head[sent..]).await?;
+                    let mut io = Watched { io: &mut io, watch: watch.as_mut(), wanted: |h: &str| shared.any_targets(h), named: &mut named };
                     let _ = tokio::io::copy_bidirectional(&mut io, &mut upstream).await;
-                    return Ok(());
-                }
-                record(failure);
-                Ok(())
-            } => return result,
+                    Ok(())
+                } => match named {
+                    Some(host) => {
+                        refuse(&host, PLAIN);
+                        break None;
+                    }
+                    None if !spoke => return result,
+                    None => {}
+                },
+            }
+            // The phone spoke, after a silence: none of it has gone on, and it may name a target.
+            head = crate::sniff::read_head(&mut io, head).await?;
         };
-        // An ended session can leave a relay without a flow id. Never replay its bytes.
-        let Some(id) = relayed else {
+        if let Some(target) = target {
             return intercept(PrefixedIo::new(io, head), target, self.port, shared, client, visit).await;
-        };
-        if let Some(id) = id && let Ok(mut sessions) = shared.sessions.lock() {
-            sessions.finish(session, id, self.started, "tunnelled", "tunnelled-closed");
+        }
+        if let Some(Some(id)) = relayed && let Ok(mut sessions) = shared.sessions.lock() {
+            sessions.finish(session, id, started, "tunnelled", "tunnelled-closed");
         }
         Ok(())
     }
 }
 
-/// Counts what the client sends once the TLS handshake is over.
+/// A connection to `dst` or, without one, to `host`, resolved once. Only a checked address is dialled. An error is the outcome.
+async fn dial(host: &str, port: u16, dst: Option<SocketAddr>, shared: &Shared) -> Result<TcpStream, &'static str> {
+    let addrs: Vec<_> = match dst {
+        Some(addr) => vec![addr],
+        None => tokio::net::lookup_host((host, port)).await.map(Iterator::collect).unwrap_or_default(),
+    };
+    let mut failure = "refused";
+    for addr in addrs {
+        if !shared.config.allow_private_tunnels && !is_public(addr.ip()) { continue; }
+        failure = "upstream-error";
+        if let Ok(upstream) = crate::upstream::dial(shared.config.upstream_proxy.as_deref(), addr).await { return Ok(upstream) }
+    }
+    Err(failure)
+}
+
+/// Reads the client's first bytes onto `head` (none: it has finished). A server that speaks before is heard, and `heard` told.
+async fn first_bytes(io: &mut (impl AsyncRead + AsyncWrite + Unpin), head: &mut Vec<u8>, upstream: &mut TcpStream, mut heard: impl FnMut()) -> std::io::Result<()> {
+    let mut buf = [0; 8 * 1024];
+    let mut open = true;
+    loop {
+        tokio::select! {
+            n = io.read_buf(head) => return n.map(drop),
+            n = upstream.read(&mut buf), if open => {
+                let n = n?;
+                heard();
+                open = n > 0;
+                if open { io.write_all(&buf[..n]).await? } else { io.shutdown().await? }
+            }
+        }
+    }
+}
+
+/// A plain connection being passed on: it breaks off before the line that names a target, so no server gets that request.
+struct Watched<'a, S, F> {
+    io: &'a mut S,
+    watch: Option<&'a mut crate::sniff::HostWatch>,
+    wanted: F,
+    named: &'a mut Option<String>,
+}
+
+impl<S: AsyncRead + Unpin, F: Fn(&str) -> bool + Unpin> AsyncRead for Watched<'_, S, F> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        std::task::ready!(Pin::new(&mut *this.io).poll_read(cx, buf))?;
+        if let Some(watch) = &mut this.watch
+            && let Some(host) = watch.find(&buf.filled()[before..], &this.wanted)
+        {
+            *this.named = Some(host);
+            buf.set_filled(before);
+            return Poll::Ready(Err(std::io::ErrorKind::ConnectionAborted.into()));
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncWrite + Unpin, F: Unpin> AsyncWrite for Watched<'_, S, F> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut *self.get_mut().io).poll_write(cx, buf)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.get_mut().io).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.get_mut().io).poll_shutdown(cx)
+    }
+}
+
+/// A client that refuses our certificate after the handshake leaves at once. One that stayed this long, and leaves without an
+/// alert, only never used the connection.
+const UNUSED: Duration = Duration::from_secs(5);
+
+/// Counts what the client sends once the TLS handshake is over, and notes when that was.
 struct Shaken<S> {
     http: S,
-    sent: Arc<OnceLock<BytesRWTrackerHandle>>,
+    sent: Arc<OnceLock<(BytesRWTrackerHandle, Instant)>>,
 }
 
 impl<S: Service<BytesRWTracker<IO>>, IO: ExtensionsRef + Send + 'static> Service<IO> for Shaken<S> {
@@ -315,7 +457,7 @@ impl<S: Service<BytesRWTracker<IO>>, IO: ExtensionsRef + Send + 'static> Service
 
     fn serve(&self, io: IO) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
         let io = BytesRWTracker::new(io);
-        let _ = self.sent.set(io.handle());
+        let _ = self.sent.set((io.handle(), Instant::now()));
         self.http.serve(io)
     }
 }
@@ -345,7 +487,7 @@ where
                         let reset = e.downcast_ref::<DropConnection>().is_some_and(|d| d.reset);
                         abort.store(if reset { ABORT_RESET } else { ABORT_CLOSE }, Ordering::SeqCst);
                         if !e.is::<DropConnection>() {
-                            eprintln!("request failed, dropping connection: {e}");
+                            crate::log::err(format!("request failed, dropping connection: {e}"));
                         }
                         Ok(Response::new(Body::empty()))
                     }
@@ -359,8 +501,9 @@ where
     let served = TlsAcceptorLayer::new(tls).into_layer(http).serve(io).await;
     // A client can also refuse the certificate once the handshake is over (OkHttp's pins, newer curl): it leaves unheard.
     // No error, so no line in the log: a browser's spare connections end like this too.
-    if hello.load(Ordering::Relaxed) && sent.get().is_none_or(|sent| sent.read() == 0) {
-        visit.handshake_failed(&host, served.as_ref().err().map(|e| &**e as _));
+    let alert = served.as_ref().err().and_then(|e| crate::devices::alert(&**e));
+    if hello.load(Ordering::Relaxed) && sent.get().is_none_or(|(sent, since)| sent.read() == 0 && (alert.is_some() || since.elapsed() < UNUSED)) {
+        visit.handshake_failed(&host, alert);
     }
     served.map_err(|e| anyhow!("{e}"))
 }
@@ -370,6 +513,28 @@ fn json_response(status: StatusCode, body: &str) -> Response {
     *resp.status_mut() = status;
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
     resp
+}
+
+/// Answers a request whose body is over MAX_BODY. No rule can judge it, but it counts: the app did send it.
+fn too_big(shared: &Shared, session: u64, req: engine::Request<'_>, port: u16, started: Instant) -> Response {
+    const WHY: &str = "the request's body is over 8 MB, the most fault-proxy reads: it was not sent on";
+    if let Ok(mut sessions) = shared.sessions.lock()
+        && let Some(s) = sessions.by_instance_mut(session).filter(|s| s.engine.is_target(req.host))
+    {
+        s.engine.note(&req, started);
+    }
+    let status = StatusCode::PAYLOAD_TOO_LARGE;
+    shared.record(session, NewFlow {
+        host: req.host.into(),
+        port: (port != 443).then_some(port),
+        method: Some(req.method.into()),
+        path: Some(req.path.into()),
+        status: Some(status.as_u16()),
+        outcome: "blocked".into(),
+        reason: Some(WHY.into()),
+        ..Default::default()
+    }, started);
+    json_response(status, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": WHY}).to_string())
 }
 
 /// The HTTP handler for decrypted requests. An `Err` closes the connection without a response (`close`, `reset`).
@@ -389,7 +554,22 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     let (mut parts, body) = req.into_parts();
     let header = parts.headers.remove(HEADER).and_then(|v| v.to_str().ok().map(str::to_string)); // ours: never forwarded
     let session = shared.pick(&client, header.as_deref());
-    let bytes = Body::with_limit(body, MAX_BODY).collect().await.map_err(|e| anyhow!("read request body: {e}"))?.to_bytes();
+    // An app that leaves before all of it is here ends this, over HTTP/2 without a word.
+    let mut uploading = Unanswered {
+        flow: Some(NewFlow { host: host.clone(), port: (port != 443).then_some(port), method: Some(method.clone()), path: Some(path.clone()), outcome: "abandoned".into(), ..Default::default() }),
+        before: false, after: false, progress: Arc::default(), abort: abort.clone(), shared: shared.clone(), session, started,
+    };
+    let read = read_up_to(body, MAX_BODY, UPLOAD_LIMIT).await;
+    if read.rest.is_some() || read.whole {
+        uploading.flow = None;
+    }
+    if read.rest.is_some() {
+        return Ok(too_big(&shared, session, engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: None, body_len: read.data.len() }, port, started));
+    }
+    if !read.whole {
+        return Err(anyhow!("the app broke off its upload").into());
+    }
+    let bytes = read.data;
     let json: Option<Value> = serde_json::from_slice(&bytes).ok();
     let write = engine::is_write(&method);
     // A refused write has no flow to record once its session is gone.
@@ -399,10 +579,10 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         let mut sessions = shared.sessions.lock().map_err(|_| anyhow!("sessions lock poisoned"))?;
         let req = engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: json.as_ref(), body_len: bytes.len() };
         match sessions.by_instance_mut(session) {
-            Some(s) if s.engine.is_target(&host) => (s.engine.decide(&req, started), s.no_cache, s.capture),
+            Some(s) if s.engine.is_target(&host) => (s.engine.decide(&req, started), s.no_cache, s.capturing()),
             // Decrypted because another session targets this host: this one's rules don't apply, but the write block
             // does. A device whose own session has ended lands here while other tests still run.
-            Some(s) if s.engine.may_send(&req) => (Decision::Forward, false, s.capture),
+            Some(s) if s.engine.may_send(&req) => (Decision::Forward, false, s.capturing()),
             Some(_) => (Decision::Blocked, false, false),
             // The session ended (or was replaced) while this request was arriving: never send a write on without the
             // policy it came in under, and never judge it by another session's rules.
@@ -447,7 +627,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         to: to.as_ref().map(ToString::to_string),
         delayed: false,
         write_refused: false,
-        reason: None,
+        reason: (status == Some(101) || upgrade && outcome == "upstream-error").then(|| "a WebSocket or another upgrade: fault-proxy doesn't carry its messages yet, so the app and the server get none".into()),
         reached: None,
     };
     let progress = Arc::new(Progress::default());
@@ -469,7 +649,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             return Ok(ended_reply());
         }
         shared.record(session, flow(Some(502), "upstream-error", rule), started);
-        eprintln!("upstream {method} {host}{}: {e}", to.as_ref().map(|to| format!(" (sent to {to})")).unwrap_or_default()); // never the path: it can carry account ids
+        crate::log::err(format!("upstream {method} {host}{}: {e}", to.as_ref().map(|to| format!(" (sent to {to})")).unwrap_or_default())); // never the path: it can carry account ids
         Ok(json_response(StatusCode::BAD_GATEWAY, UPSTREAM_ERROR))
     };
     let reusable = (!upgrade && matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS")).then_some(session);
@@ -498,7 +678,12 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         req.extensions().insert_arc(progress.clone());
         let probe = reuse.filter(|_| bytes.is_empty()).map(|_| req.extensions().insert_arc(Arc::<Attempt>::default()));
         let result = client.serve(req).await;
-        let mut resp = if probe.is_some_and(|p| p.retry(&result)) { client.serve(request(None)).await } else { result }.map_err(OpaqueError::into_box_error)?;
+        let result = if probe.is_some_and(|p| p.retry(&result)) { client.serve(request(None)).await } else { result };
+        if result.is_err() && shared.config.upstream_proxy.is_some() {
+            // Rama remembers a proxy it couldn't reach for a minute, and refuses it: a new client asks again.
+            shared.upstream.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+        let mut resp = result.map_err(OpaqueError::into_box_error)?;
         progress.0.store(ANSWERED, Ordering::Relaxed);
         // "I also speak HTTP/3": the app would remember that for a day or more, and HTTP/3 goes past an HTTP proxy. (The
         // HTTP/2 frame that says the same never gets here: Rama's client drops it unless an observer asks for it.)
@@ -550,7 +735,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                         let Some(first) = crate::capture::redact_json(&bytes, &keys) else { return };
                         if let Ok(mut s) = shared.sessions.lock()
                             && let Some(s) = s.by_instance_mut(session)
-                            && s.capture // turned off meanwhile: nothing more is kept
+                            && s.capturing() // turned off meanwhile: nothing more is kept
                             && s.flows.get(id).is_some()
                         {
                             // Keys added while this ran (a scenario armed): redact again with them, rarely, under the lock.
@@ -633,7 +818,8 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 let reason = reason.or_else(|| refused.then(|| REFUSED_PLAIN.into()));
                 let outcome = if to.is_some() && outcome == "forwarded" { "rerouted" } else { outcome };
                 let delayed = fw.delay_ms > 0 || fw.response_delay_ms > 0;
-                shared.record(session, NewFlow { delayed, reason, ..flow(Some(resp.status().as_u16()), outcome, Some(&rule_id)) }, started);
+                let flow = flow(Some(resp.status().as_u16()), outcome, Some(&rule_id));
+                shared.record(session, NewFlow { delayed, reason: reason.or(flow.reason), ..flow }, started);
                 Ok(resp)
             }
             Action::Fail(f) => {
@@ -1159,6 +1345,33 @@ impl<S: AsyncWrite + Linger + Unpin> AsyncWrite for PrefixedIo<S> {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
+}
+
+#[tokio::test(start_paused = true)]
+#[allow(clippy::unwrap_used)]
+async fn a_client_that_sends_no_whole_head_is_let_go() {
+    use tokio::io::duplex;
+    for sent in ["", "CONNECT api.example.com:443 HTTP/1.1\r\n"] {
+        let (mut client, mut io) = duplex(1024);
+        client.write_all(sent.as_bytes()).await.unwrap();
+        let from = tokio::time::Instant::now();
+        assert_eq!(request_head(&mut io).await.unwrap(), None);
+        assert_eq!(from.elapsed().as_secs(), HEAD_WAIT.as_secs());
+    }
+    let (mut client, mut io) = duplex(1024);
+    let slow = async {
+        for part in ["CONNECT api.example.com:443", " HTTP/1.1\r\n\r\nhello"] {
+            tokio::time::sleep(HEAD_WAIT / 3).await;
+            client.write_all(part.as_bytes()).await.unwrap();
+        }
+    };
+    let (head, ()) = tokio::join!(request_head(&mut io), slow);
+    assert_eq!(head.unwrap().unwrap(), b"CONNECT api.example.com:443 HTTP/1.1\r\n\r\nhello");
+    drop(client);
+    assert_eq!(request_head(&mut io).await.unwrap(), None, "it left");
+    let (mut client, mut io) = duplex(64 * 1024);
+    client.write_all(&[b'x'; MAX_HEAD + 1]).await.unwrap();
+    assert!(request_head(&mut io).await.unwrap().is_some(), "answered with an error, not waited for");
 }
 
 #[test]

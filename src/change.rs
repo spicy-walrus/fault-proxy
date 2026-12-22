@@ -12,6 +12,9 @@ use crate::capture::{Captured, REDACTED};
 use crate::flows::Flow;
 use crate::rules::{Action, Answer, BodyCheck, Forward, Limits, Match, Methods, PointerSet, Respond, Rewrite, Rule};
 
+/// How the id of an armed change starts when its caller gave none.
+pub const UNNAMED: &str = "change-flow-";
+
 /// The rule for `flow`, answering with `body` (an edited copy of `kept`) and `status` where given. `Err`: what the
 /// person can do about it. `armed`: for the next request like it; otherwise a rule to keep.
 pub fn rule(flow: &Flow, kept: Option<&Captured>, body: Option<Value>, status: Option<u16>, armed: bool) -> Result<Rule, String> {
@@ -48,19 +51,26 @@ pub fn rule(flow: &Flow, kept: Option<&Captured>, body: Option<Value>, status: O
         let rewrite = Rewrite { status, merge: edit.merge, set: edit.set, headers: Default::default(), only_status: vec![was], only_if };
         Action::Forward(Forward { to: flow.to.clone(), rewrite: Some(rewrite), ..Default::default() })
     };
-    let path = if armed { path.clone() } else { crate::har::share_path(path) };
-    // `{x}` and `*` mean something in `path`: a real path that holds them is matched as a pattern that doesn't.
-    let literal = armed && path.contains(['{', '*']);
+    // One to keep is for any id.
+    let any_id = |segment: &str| !armed && crate::har::share_path(segment) != segment;
+    let path_regex = literal(path, any_id);
     let matcher = Match {
         host: Some(flow.host.clone()),
         method: Some(Methods::One(method.clone())),
-        path: (!literal).then(|| path.clone()),
-        path_regex: literal.then(|| regex::escape(&path)),
+        path: path_regex.is_none().then(|| if armed { path.clone() } else { crate::har::share_path(path) }),
+        path_regex,
         ..Default::default()
     };
     // Another id, so that both can be armed, and a kept rule never passes for a change.
-    let id = if armed { "change-flow" } else { "from-flow" };
-    Ok(Rule { id: Some(format!("{id}-{}", flow.id)), description: None, matcher, action, limits: Limits { times, ..Default::default() } })
+    let id = if armed { UNNAMED } else { "from-flow-" };
+    Ok(Rule { id: Some(format!("{id}{}", flow.id)), description: None, matcher, action, limits: Limits { times, ..Default::default() } })
+}
+
+/// The pattern for a real path that holds `{x}` or `*`, which mean something in a rule's `path`. A segment that is `any` matches
+/// whatever is there.
+pub fn literal(path: &str, any: impl Fn(&str) -> bool) -> Option<String> {
+    let pattern = |segment: &str| if any(segment) { "[^/]+".into() } else { regex::escape(segment) };
+    path.contains(['{', '*']).then(|| path.split('/').map(pattern).collect::<Vec<_>>().join("/"))
 }
 
 /// Equal, numbers by their value: an editor in JavaScript reads 10.0 as 10, and rounds an integer past 2^53.
@@ -166,17 +176,20 @@ impl Edit {
         Ok(())
     }
 
-    /// Requires everything the copy shows of `old` to be the same in the answer, what was edited too: it may be all that
-    /// tells two rows apart.
+    /// Requires everything the copy shows of `old` to be the same in the answer, what was edited too, and nothing more to be
+    /// there: it may be all that tells two rows apart.
     fn unchanged(&mut self, at: &mut Vec<String>, old: &Value) {
         match old {
             _ if !masked(old) => self.equals(at, old),
-            Value::Object(o) => o.iter().for_each(|(k, v)| within(at, k, |at| self.unchanged(at, v))),
+            Value::Object(o) => {
+                self.check(at, |c| c.fields = Some(o.len()));
+                o.iter().for_each(|(k, v)| within(at, k, |at| self.unchanged(at, v)));
+            }
             Value::Array(a) => {
                 self.length(at, a.len());
                 a.iter().enumerate().for_each(|(i, v)| within(at, &i.to_string(), |at| self.unchanged(at, v)));
             }
-            _ => {}
+            _ => self.check(at, |c| c.exists = Some(true)),
         }
     }
 
@@ -184,14 +197,18 @@ impl Edit {
         self.set.push(PointerSet { pointer: pointer(at), value: value.clone() });
     }
 
+    fn check(&mut self, at: &[String], what: impl FnOnce(&mut BodyCheck)) {
+        let mut check = BodyCheck { pointer: pointer(at), ..Default::default() };
+        what(&mut check);
+        self.only_if.push(check);
+    }
+
     fn equals(&mut self, at: &[String], value: &Value) {
-        // A check can't say "equals null".
-        let (equals, exists) = if value.is_null() { (None, Some(true)) } else { (Some(value.clone()), None) };
-        self.only_if.push(BodyCheck { pointer: pointer(at), equals, exists });
+        self.check(at, |c| c.equals = Some(value.clone()));
     }
 
     fn exists(&mut self, at: &mut Vec<String>, key: &str, exists: bool) {
-        within(at, key, |at| self.only_if.push(BodyCheck { pointer: pointer(at), equals: None, exists: Some(exists) }));
+        within(at, key, |at| self.check(at, |c| c.exists = Some(exists)));
     }
 
     fn length(&mut self, at: &mut Vec<String>, length: usize) {
@@ -385,6 +402,7 @@ mod tests {
             let mut e = Edit::default();
             e.compare(&mut Vec::new(), &old, &new, false).unwrap();
             e.only_if.iter().map(|c| match (&c.equals, c.exists) {
+                _ if c.fields.is_some() => format!("{} has {} fields", c.pointer, c.fields.unwrap()),
                 (Some(v), _) => format!("{} = {v}", c.pointer),
                 (_, Some(true)) => format!("{} is there", c.pointer),
                 _ => format!("{} is not", c.pointer),
@@ -395,8 +413,35 @@ mod tests {
         assert_eq!(checks(json!([{"x": 1.0}, [1.0], 1]), json!([{"x": 1}, [1], 2])), ["/2 is there", "/3 is not", "/2 = 1"], "only the edited one, however the others are written");
         assert_eq!(
             checks(json!([{"id": 7, "card": REDACTED, "none": null, "due": 1, "tags": ["a", REDACTED, "c"]}]), json!([{"id": 7, "card": REDACTED, "none": null, "due": 2, "tags": ["a", REDACTED, "x"]}])),
-            ["/0 is there", "/1 is not", "/0/due = 1", "/0/id = 7", "/0/none is there", "/0/tags/2 is there", "/0/tags/3 is not", "/0/tags/0 = \"a\"", "/0/tags/2 = \"c\""]
+            ["/0 is there", "/1 is not", "/0 has 5 fields", "/0/card is there", "/0/due = 1", "/0/id = 7", "/0/none = null", "/0/tags/2 is there", "/0/tags/3 is not", "/0/tags/0 = \"a\"", "/0/tags/1 is there", "/0/tags/2 = \"c\""]
         );
+    }
+
+    #[test]
+    fn an_edit_never_lands_on_a_row_with_other_fields() {
+        // What the API sends next, and whether the edited row is still the same one.
+        let real = json!([{"name": "c", "n": 1, "note": null, "card": "4111", "sub": {"a": 1, "mail": "x@example.test"}}]);
+        let f = flow("GET", "/bills");
+        let kept = Captured { flow: f.id, host: f.host.clone(), method: "GET".into(), path: "/bills".into(), status: 200, body: masked(&real), redacted: vec![] };
+        let mut edited = kept.body.clone();
+        edited[0]["n"] = json!(2);
+        let Action::Forward(Forward { rewrite: Some(rw), .. }) = rule(&f, Some(&kept), Some(edited), None, true).unwrap().action else { panic!("a read is forwarded") };
+        let lands = |edit: &dyn Fn(&mut Value)| {
+            let mut next = real.clone();
+            edit(&mut next[0]);
+            crate::proxy::rewrite_body(next.to_string().as_bytes(), &rw).is_ok()
+        };
+        assert!(lands(&|_| {}));
+        assert!(lands(&|row| row["card"] = json!("4222")), "a hidden value can't be compared");
+        for (what, edit) in [
+            ("one field more", (&|row: &mut Value| row["more"] = json!(1)) as &dyn Fn(&mut Value)),
+            ("one more inside", &|row: &mut Value| row["sub"]["more"] = json!(1)),
+            ("a hidden one gone", &|row: &mut Value| drop(row.as_object_mut().unwrap().remove("card"))),
+            ("a hidden one gone and another there", &|row: &mut Value| { row.as_object_mut().unwrap().remove("card"); row["cards"] = json!("4111"); }),
+            ("a null that has a value now", &|row: &mut Value| row["note"] = json!("late")),
+        ] {
+            assert!(!lands(edit), "{what}");
+        }
     }
 
     #[test]
@@ -448,6 +493,8 @@ mod tests {
 
         let odd = rule(&flow("GET", "/a/{x}/*.json"), None, None, Some(500), true).unwrap();
         assert_eq!((odd.matcher.path, odd.matcher.path_regex.as_deref()), (None, Some(r"/a/\{x\}/\*\.json")), "taken literally");
+        let kept = rule(&flow("GET", "/a/{x}/*.json/123456"), None, None, Some(500), false).unwrap();
+        assert_eq!((kept.matcher.path, kept.matcher.path_regex.as_deref()), (None, Some(r"/a/\{x\}/\*\.json/[^/]+")), "one to keep still leaves the id out");
         assert_eq!(rule(&f, None, None, Some(200), true).unwrap_err(), "nothing was changed");
         assert!(rule(&Flow { status: None, ..f.clone() }, None, None, Some(500), true).unwrap_err().contains("no answer to change"));
         for outcome in ["served", "rewritten", "upstream-error", "failed:truncate", "throttled-pending"] {

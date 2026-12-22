@@ -7,21 +7,22 @@ One binary, `fault-proxy`. Every command that talks to a running daemon uses the
 | `fault-proxy serve [--port 8899] [--bind 127.0.0.1] [--control-port 8790] [--rules file] [--seed N] [--wireguard [--wg-port 51820]] [--upstream-proxy host:port [--upstream-ca ca.pem]] [--started-by LABEL]` | Run the daemon in the foreground. `--started-by` (1 to 32 letters, digits, `-` or `_`; default `cli`) is shown in its health; it is a label, not proof of who started it. `--upstream-proxy` sends forwarded requests and tunnels on through another HTTP proxy (tunnels CONNECT to the address fault-proxy checked); `--upstream-ca` trusts that proxy's CA when it decrypts too: it is added to the trust store for every forwarded TLS connection, since the upstream sits in front of all of them |
 | `fault-proxy mcp` | MCP server on stdio; needs a running daemon |
 | `fault-proxy status` | Health, CA fingerprint and the session summary |
-| `fault-proxy session new NAME [--save-run [--label LABEL]] [--port 0] [--peer P] [--source IP] [--rules file] [--seed N] [--ttl SECS] [--capture-bodies] [--no-cache] / list / end NAME [--run-id ID] [--har file [--share]]` | Sessions: one per device or test. `end` saves the HAR from the same step, staged so an existing file is never left half-written; exits 1 if an expectation failed or the HAR could not be written |
-| `fault-proxy runs list` / `runs show ID` / `runs delete ID` | Manage [private runs](02-control-api.md#saved-runs). Use the ID from `session new --save-run` with `session end NAME --run-id ID`. An unconfirmed save exits 1 after printing the summary. |
+| `fault-proxy session new NAME [--save-run [--label LABEL]] [--port 0] [--peer P] [--source IP] [--rules file] [--seed N] [--ttl SECS] [--capture-bodies] [--no-cache] / list / end NAME... [--run-id ID] [--har file [--share]]` | Sessions: one per device or test. `--ttl` ends an idle session (default 1800 s with only `--port`, which closes, else never): a device or browser still connected then carries on without its rules and write block. `end` saves the HAR from the same step, staged so an existing file is never left half-written; exits 1 if an expectation failed, 3 if a session could not be ended or the HAR not written |
+| `fault-proxy runs list` / `runs show ID` / `runs delete ID` | Manage [private runs](02-control-api.md#saved-runs). Use the ID from `session new --save-run` with `session end NAME --run-id ID`. An unconfirmed save exits 3 after printing the summary. |
 | `fault-proxy arm FILE` / `disarm ID \| --all` | Arm a rules document into the session (warnings say what it won't do in a running session); disarm |
-| `fault-proxy lint FILE` | Validate a rules document, fixtures included (no daemon) |
+| `fault-proxy lint FILE` | Validate a rules document, fixtures included (no daemon). A mistake in its form is shown with its place in the file (inside a rule often the rule's first line), here and in `arm`, `session new` and `rules explain` |
 | `fault-proxy rules explain FILE METHOD URL [--header 'Name: value']... [--body JSON]` | Which rule would handle that request, and why the others don't (no daemon, no counters) |
 | `fault-proxy rules explain --flow ID` | What the session's armed rules would do now with a request already seen. [Nothing is sent or counted](02-control-api.md#dry-run-of-a-flow) |
-| `fault-proxy flows [--path P] [--method M] [--status N] [--rule R] [--outcome O] [--since ID] [--limit N]` / `flow ID [--curl]` | Flows, newest first (redacted); with `--since`, the oldest page after that id, so polling skips nothing still kept (the newest 10,000 per session; a paced flow changes in place, re-read it by id) |
+| `fault-proxy flows [--path P] [--method M] [--status N] [--rule R] [--outcome O] [--since ID] [--limit N] [--json]` / `flow ID [--curl]` | Flows, newest first (redacted), a line each as [below](#flows---follow), or JSON with `--json`; stderr says when the limit was reached; with `--since`, the oldest page after that id, so polling skips nothing still kept (the newest 10,000 per session; a paced flow changes in place, re-read it by id) |
+| `fault-proxy flows --follow [filters] [--since ID] [--json]` | A line per request as it happens, after those still kept: see [Following](#flows---follow) |
 | `fault-proxy wait --path P [--method M] [--count n] [--timeout-ms 30000]` | Until requests matching arrive (from the last arm or reset) |
 | `fault-proxy mark` | A mark in the session's time, to take right before an action |
-| `fault-proxy wait-flow [--rule R] [--host H] [--status N] [--outcome O] [--path P] [--method M] [--since ID] [--after MARK] [--count n] [--timeout-ms 30000]` | Until flows with a final outcome match: the fault was served by that rule, the retry forwarded. `--after MARK`: only requests started after the mark |
-| `fault-proxy summary` / `verify` | Counts per outcome and rule, expectation results; `verify` exits 1 if one fails |
+| `fault-proxy wait-flow [--rule R] [--host H] [--status N] [--outcome O] [--path P] [--method M] [--since ID] [--after MARK] [--count n] [--timeout-ms 30000]` | Until flows with a final outcome match: the fault was served by that rule, the retry forwarded. `--after MARK`: only requests started after the mark (its number, or all that `mark` printed: `--after "$(fault-proxy mark)"`) |
+| `fault-proxy summary` / `verify` | Counts per outcome and rule, expectation results; `verify` exits 1 if one fails or there is none, and warns when the session saw no request |
 | `fault-proxy har [--out run.har] [--share]` | The session's flows as HAR 1.2: method, URL, status, timing, outcome and rule; captured (redacted) bodies only; no header values. `--share`: id-like path segments as `{id}`, no bodies |
-| `fault-proxy capture on \| off` | Keep the session's JSON answers from now on (redacted), or stop and drop them |
-| `fault-proxy change ID [--body edited.json] [--status N] [--print]` | [Change that flow's answer](02-control-api.md#changing-an-answer) for the app's next request: edit the file `fixture from-flow` wrote. A write changed to an error stays so until `disarm change-flow-ID`. `--print` prints a rule to keep instead |
-| `fault-proxy fixture from-flow ID --out f.json` | A captured (redacted) response as a fixture file, and the `respond` rule that serves it. The rule's match holds the real host and path: put `{id}` in place of an id before arming it in a session you save |
+| `fault-proxy capture on \| off [--turn N]` | Keep the session's JSON answers from now on (redacted), or stop and drop them. `on` prints a `turn`; with it, `off` leaves it on while somebody else still wants them |
+| `fault-proxy change ID [--body edited.json] [--status N] [--id NAME] [--print]` | [Change that flow's answer](02-control-api.md#changing-an-answer) for the app's next request: edit the file `fixture from-flow` wrote. A write changed to an error stays so until `disarm change-flow-ID`. `--id` gives it a name of your own, which no other change replaces. `--print` prints a rules document to keep instead |
+| `fault-proxy fixture from-flow ID --out f.json` | A captured (redacted) response as a new fixture file (one already there is refused), and a rules document that serves it, to save beside it. The rule's match holds the real host and path: put `{id}` in place of an id before arming it in a session you save |
 | `fault-proxy ca show \| export [--pem] FILE` | CA fingerprint; the certificate as DER (phones) or PEM (curl, Node, Python), never the key |
 | `fault-proxy device attach SERIAL [--session S] [--ca] / detach SERIAL / list` | Android routing over adb, journaled (emulators via `10.0.2.2`, USB phones via `adb reverse`). `list`: [the devices](02-control-api.md#devices) the daemon knows, as JSON; with no daemon, the attached ones |
 | `fault-proxy simulator attach [--replace]` / `detach` | The iOS Simulator: a PAC on this Mac's primary network service sends the `--session`'s targets to its port, everything else direct. Journaled; one session at a time. `--replace` switches off a proxy or PAC something else turned on, and puts it back afterwards ([guide](../testable-apps.md#the-simulators-route)) |
@@ -29,10 +30,46 @@ One binary, `fault-proxy`. Every command that talks to a running daemon uses the
 | `fault-proxy wg peer add NAME --endpoint IP / config NAME --endpoint IP / list / rm NAME` | WireGuard peers (the endpoint is checked before anything is written) |
 | `fault-proxy doctor [--json]` | Pre-flight checks |
 
-The global `--session S` (or `FAULT_PROXY_SESSION`) picks the session commands act on; `default` otherwise.
+The global `--session S` (or `FAULT_PROXY_SESSION`) picks the session commands act on; `default` otherwise. An empty `flows` names that session on stderr.
 
-Planned, not built: `summary --junit`, `flows --follow`, `record start|stop`, lint warnings for overlapping or
+Exit codes: 1 when a check said no (an expectation failed or there was none, a wait ran out, `lint` or `doctor` found something), 2 when
+the command line is wrong, 3 when it couldn't be done (no daemon, no such session or file).
+A rules file with mistakes is a no from `lint` (1), and something `arm`, `session new` and `rules explain` can't do (3). `serve` that
+can't start is a 3 too. `session end` gives 1 if any expectation failed, whatever else went wrong. A `device detach` or `restore` that leaves something to look at, exit 1.
+
+`FAULT_PROXY_CONTROL=127.0.0.1:PORT` tells the commands where the daemon is when `serve` got another `--control-port`, and
+`FAULT_PROXY_HOME` moves the folder of the CA, the control secret and saved runs, for `serve` and the commands alike. An API with a
+private certificate needs no upstream proxy: start `serve` with `SSL_CERT_EXTRA_FILE=ca.pem`, which adds to
+the system's certificates (`SSL_CERT_FILE` would replace them).
+
+`session end` takes several names, and one that can't be ended doesn't keep the others open; `--har` and `--run-id` are for one at a time.
+
+Planned, not built: `summary --junit`, `record start|stop`, lint warnings for overlapping or
 unreachable rules, `doctor --device`.
+
+## What `serve` prints
+
+The addresses go to stdout, problems to stderr. A program that starts `serve` may leave either unread: a line never holds the
+daemon up. Up to 256 KB of text waits for each; past that the oldest lines go, and `(N line(s) dropped: ...)` stands where
+they were, also for lines that could not be written (a full disk). When it stops, `serve` keeps only the last 8 KB of what
+still waits, and gives each stream up to a second to take it: a slow reader gets the end. One that starts to read after the
+exit gets what the pipe held, and if that was full (about 64 KB), those are its oldest lines.
+
+## `flows --follow`
+
+```
+   12  served               GET     503      12 ms  api.example.com/v1/bills
+```
+
+Id, outcome, method, status, time taken, address. A slowed reply and a tunnel are shown when they start and get a second line, with the
+same id, when they end. The filters are those of `flows`; `--limit` is refused.
+
+- Missed requests, a reset, a lost connection and the session's end are said on stderr. The command connects again by itself and goes on where it was.
+- `--json`: each line is a flow, as `flows` prints it. `{"event": "gap"}` (requests are missing here; also said at the start of a session with more than 10,000, whatever `--since` is), `{"event": "reset"}` (a new run: ids may start
+  again) and `{"event": "end"}` stand between them.
+- Exit 0 when the session ends, on Ctrl+C, and when the reader of the output has gone (noticed at the next line). Exit 3 without such a session, or when the daemon no longer accepts the secret.
+- While the daemon is stopped it keeps trying. In a CI job that runs it in the background, end the session first (`session end` is enough) or stop the command.
+- Like any [stream](02-control-api.md#following-flows), it keeps its session from expiring for as long as it runs.
 
 ## `doctor` checks
 
@@ -46,14 +83,16 @@ program's arguments, given only when it undoes a change fault-proxy made: run it
 
 **Built (Dec 2026):** 1 (daemon), 2 (CA and secret modes, CA expiry), 3, 4 and 7 together (each adb device's
 *effective* proxy — global or Wi-Fi — must be empty or a live fault-proxy port on this machine; the fix names which
-setting to change), 11, and WireGuard peer configs still pointing at this machine's current address (DHCP drift).
+setting to change; one that can't be read is a warning, never `ok`), 11, and WireGuard peer configs still pointing at this machine's current address (DHCP drift).
 10 (an attached device whose port nothing listens on any more, and a Simulator route) is built too: the fix detaches only that one, since others may be in
 use. For a USB phone it also checks that `adb reverse` still carries
 the port. So is 9 (a peer the running daemon doesn't serve, or that hasn't connected since it started), and a warning when a device's newest TLS handshake
 failed. **Deferred:** 5, 6, 8, 12.
 
 `device attach SERIAL [--session S] [--ca]` sets an Android device's global proxy to a session's port (emulators via
-`10.0.2.2`, USB phones via `adb reverse`), and `--ca` adds the CA to an emulator's user store. Each change is journaled
+`10.0.2.2`, USB phones via `adb reverse`), and `--ca` adds the CA to an emulator's user store. If that folder is missing it is made as Android makes it, and removed again
+on detach unless another CA is in it. One an earlier version left, which Chrome can't read, is repaired
+for good, so Chrome then sees any CA another tool put in it as well. Each change is journaled
 in `<config>/device-journal.json` before it is made; `device detach SERIAL` and `restore` put things back and flush.
 
 `simulator attach` asks the daemon, which journals the settings in `<config>/simulator-journal.json`, changes them, and
@@ -67,7 +106,7 @@ warns about each app whose web pages remember an HTTP/3 route to a target, and u
 
 `session end NAME --har FILE [--share]` saves the HAR from the same step that ends the session. The file is written
 next to its target and moved into place only when complete, so an existing file is never left half-written; the
-command exits 1 if an expectation failed or the HAR could not be written.
+command exits 1 if an expectation failed, and otherwise 3 if the HAR could not be written.
 
 1. Daemon reachable; ports free or owned by fault-proxy.
 2. CA exists, permissions `0600` on the key, fingerprint printed.

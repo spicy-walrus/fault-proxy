@@ -28,6 +28,8 @@ ids become `{id}`, and the path can be changed. It happens once, or every time u
 - It arms an ordinary rule, ahead of the others, with an id that starts with `studio-`. Rows it handled are marked "yours", and those another window or an earlier opening armed "Studio".
 - Before arming, the daemon says what its rules do with that request now ([dry run](../spec/02-control-api.md#dry-run-of-a-flow)), so the sheet can say
   what the request after that will get. A slow answer isn't offered for a write that the session blocks: there is no real answer to slow.
+- A request that changes something is never cut off just once. A browser sends it again by itself when its connection breaks, and that one would be real,
+  so it goes on until undone. So does an error, unless the session stops such a request anyway.
 - While it is armed the mark listens and Undo is in reach, whichever session is on screen. The window asks the daemon every second, and at once
   when a row arrives, and says when it was served, when something else gets the request first, and when the rule, the session or the daemon is gone.
 - One at a time.

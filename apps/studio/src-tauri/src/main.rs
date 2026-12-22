@@ -156,7 +156,8 @@ fn rule(id: &str, wanted: &Wanted) -> Option<Value> {
     let (action, how) = match wanted.fault {
         Fault::Error { status } if (400..600).contains(&status) => ("respond", json!({ "status": status })),
         Fault::Slow { ms } if (1..=60_000).contains(&ms) => ("throttle", json!({ "latency_ms": ms })),
-        Fault::NoConnection => ("fail", json!({ "kind": "reset" })),
+        // A browser sends a request again by itself when its connection breaks. For a write that one would be real.
+        Fault::NoConnection if !(wanted.once && fault_proxy::engine::is_write(&wanted.method)) => ("fail", json!({ "kind": "reset" })),
         _ => return None,
     };
     let limits = if wanted.once { json!({ "times": 1 }) } else { json!({}) };
@@ -282,6 +283,17 @@ async fn undo_all(client: &Client, faults: &Faults, limit: Duration) {
         }
     };
     let _ = tokio::time::timeout(limit, all).await;
+}
+
+/// Do `work`, but wait for it no longer than `limit`. For the main thread: the app's workers may be waiting for that very
+/// thread, to hand the page an answer, and a limit that those workers keep would then never end. The system keeps this one.
+fn within(limit: Duration, work: impl FnOnce() + Send + 'static) {
+    let (done, over) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        work();
+        let _ = done.send(());
+    });
+    let _ = over.recv_timeout(limit);
 }
 
 /// This copy's faults that can still fail a request. One that is used up, or gone with its session, is tidied away, but not
@@ -449,7 +461,12 @@ fn main() {
             if let tauri::RunEvent::Exit = event {
                 let faults = app.state::<Faults>();
                 faults.closing.store(true, Ordering::Relaxed);
-                tauri::async_runtime::block_on(undo_all(&client(), &faults, Duration::from_secs(2)));
+                let app = app.clone();
+                within(Duration::from_secs(2), move || {
+                    if let Ok(own) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                        own.block_on(undo_all(&client(), &app.state::<Faults>(), Duration::from_secs(2)));
+                    }
+                });
                 drop(std::mem::take(&mut *faults.journal()));
             }
         });
@@ -620,6 +637,30 @@ mod tests {
             let document = fault_proxy::rules::Document { version: 1, rules: vec![serde_json::from_value(made).unwrap()], ..Default::default() };
             assert_eq!(fault_proxy::rules::validate(&document), Vec::<String>::new());
         }
+    }
+
+    #[test]
+    fn a_write_is_never_cut_off_just_once() {
+        // The browser sends it again by itself, and that one would be real.
+        for (method, once, made) in [("POST", true, false), ("POST", false, true), ("delete", true, false), ("GET", true, true), ("HEAD", true, true)] {
+            let cut = Wanted { method: method.into(), ..wanted(json!({"kind": "no_connection"}), once) };
+            assert_eq!(rule("studio-1", &cut).is_some(), made, "{method} {once}");
+        }
+        assert!(rule("studio-1", &Wanted { method: "POST".into(), ..wanted(json!({"kind": "error", "status": 503}), true) }).is_some());
+    }
+
+    #[test]
+    fn work_at_the_end_is_waited_for_but_never_for_long() {
+        let start = std::time::Instant::now();
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let mark = done.clone();
+        within(Duration::from_secs(5), move || {
+            std::thread::sleep(Duration::from_millis(50));
+            mark.store(true, Ordering::Relaxed);
+        });
+        assert!(done.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(4), "it waits, and only as long as it takes");
+        within(Duration::from_millis(50), || std::thread::sleep(Duration::from_secs(5)));
+        assert!(start.elapsed() < Duration::from_secs(4), "it gives up");
     }
 
     #[test]

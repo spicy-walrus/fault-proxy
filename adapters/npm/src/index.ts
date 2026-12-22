@@ -4,8 +4,8 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import type { ChangeReply, CreateSession, HealthReply, Flow, FlowExplained, FlowsReply, Match, Rule, SessionCreated, SessionEnded } from "./contract.ts";
-export type { ArmedRule, ChangeReply, CreateSession, HealthReply, FlowEvent, Flow, FlowExplained, FlowsReply, MarkReply, Match, Problem, Rule, RulesReply, SessionCreated, SessionEnded, SessionInfo, SessionReply, SessionsReply, RunReceipt, SavedRun, RunsReply, DeletedRun, SimulatorDetached, SimulatorReply, Device, DevicesReply, DoctorCheck, DoctorReply } from "./contract.ts";
+import type { CaptureReply, ChangeReply, CreateSession, HealthReply, Flow, FlowExplained, FlowsReply, Match, Rule, SessionCreated, SessionEnded, VerifyReply } from "./contract.ts";
+export type { ArmedRule, ChangeReply, CreateSession, HealthReply, FlowEvent, Flow, FlowExplained, FlowsReply, MarkReply, Match, Problem, Rule, RulesReply, SessionCreated, SessionEnded, SessionInfo, SessionReply, SessionsReply, VerifyReply, RunReceipt, SavedRun, RunsReply, DeletedRun, SimulatorDetached, SimulatorReply, Device, DevicesReply, DoctorCheck, DoctorReply } from "./contract.ts";
 
 type InEveryVersion = "version" | "proxy" | "ca_sha256" | "sessions";
 export type Health = Pick<HealthReply, InEveryVersion> & Partial<HealthReply>;
@@ -30,7 +30,7 @@ export interface SessionOptions {
   document?: string;
   /** Seed for probability limits: a whole number from 0 to Number.MAX_SAFE_INTEGER. */
   seed?: number;
-  /** End the session after this many idle seconds (default 1800; 0 = never). */
+  /** End after this many idle seconds; 0 = never. Default: 1800 for one with only a port, which closes, else never. */
   ttlSecs?: number;
   /** Keep redacted copies of forwarded JSON response bodies (for fixtures and HAR content). */
   captureBodies?: boolean;
@@ -145,7 +145,7 @@ export class FaultProxy {
       } satisfies CreateSession,
       `create session ${name}`,
     );
-    return new Session(this, name, created.port ?? undefined, created.run_id);
+    return new Session(this, name, created.port ?? undefined, created.run_id, created.warnings);
   }
 
   /** An existing session (`default`, or one a runner created for this lane), with its own port if it has one. */
@@ -168,6 +168,8 @@ export class Session {
   /** This session's own proxy port, when it has one. */
   readonly port: number | undefined;
   readonly runId?: string;
+  /** About the document it was created with, such as a number that is sent without its last zeros. */
+  readonly warnings: string[];
   readonly #fp: FaultProxy;
   /**
    * Rules armed through this object (and not disarmed since), with each one's arming token: `disarmOwned` removes
@@ -176,8 +178,9 @@ export class Session {
   readonly #owned = new Map<string, number | undefined>();
 
   /** @internal */
-  constructor(fp: FaultProxy, name: string, port: number | undefined, runId?: string) {
+  constructor(fp: FaultProxy, name: string, port: number | undefined, runId?: string, warnings: string[] = []) {
     this.runId = runId;
+    this.warnings = warnings;
     this.#fp = fp;
     this.name = name;
     this.port = port;
@@ -253,8 +256,13 @@ export class Session {
     await this.#fp.call("POST", this.#path("/expect"), expectations, "expect");
   }
 
-  verify(): Promise<{ passed: boolean; expectations: unknown[] }> {
-    return this.#fp.call("POST", this.#path("/verify"), undefined, "verify");
+  /**
+   * Check the expectations now. `passed` is null when there are none: nothing was checked. `requests` is how many requests the
+   * session has seen (missing from an older daemon): with 0, a `count: 0` passes though the app may never have used the proxy.
+   */
+  async verify(): Promise<Omit<VerifyReply, "requests"> & Partial<Pick<VerifyReply, "requests">>> {
+    const r = await this.#fp.call<VerifyReply>("POST", this.#path("/verify"), undefined, "verify");
+    return r.expectations.length ? r : { ...r, passed: null }; // an older daemon calls none a pass
   }
 
   summary(): Promise<{ flows: { by_outcome: Record<string, number>; by_rule: Record<string, number>; total: number }; rules: unknown[] }> {
@@ -274,18 +282,22 @@ export class Session {
     return this.#fp.call("GET", this.#path(`/flows/${id}/explain`), undefined, "explain");
   }
 
-  /** Keep this session's JSON answers from now on (redacted, the last 50), or stop and drop the kept ones. */
-  async captureBodies(on: boolean): Promise<void> {
-    await this.#fp.call("POST", this.#path("/capture"), { on }, "capture bodies");
+  /**
+   * Keep this session's JSON answers from now on (redacted, the last 50), or stop and drop the kept ones. Gives a `turn` when
+   * turned on: give it back when turning it off, and they are kept while somebody else still wants them. Without it they stop for all.
+   */
+  async captureBodies(on: boolean, turn?: number): Promise<number | undefined> {
+    return (await this.#fp.call<CaptureReply>("POST", this.#path("/capture"), { on, turn }, "capture bodies")).turn;
   }
 
   /**
    * Give the app a changed answer to its next request like flow `id`: `body` is an edited copy of the kept one, `status` works
    * without a copy. Values hidden in the copy and left alone stay real. A write is answered with this and not sent; changed to
    * an error, it stays so until disarmed (`until_undone`), as an app may retry.
-   * With `arm: false`, only returns a rule to keep.
+   * With an `id` of your own, no other change for the same request replaces it: that one is refused (409), and so is yours
+   * if one with another id is there. With `arm: false`, only returns a rule to keep.
    */
-  async changeAnswer(id: number, change: { body?: unknown; status?: number; arm?: boolean }): Promise<ChangeReply> {
+  async changeAnswer(id: number, change: { body?: unknown; status?: number; id?: string; arm?: boolean }): Promise<ChangeReply> {
     const made = await this.#fp.call<ChangeReply>("POST", this.#path(`/flows/${id}/change`), change, "change answer");
     if (made.id) this.#owned.set(made.id, made.arm);
     return made;

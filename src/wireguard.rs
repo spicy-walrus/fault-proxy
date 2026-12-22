@@ -23,7 +23,7 @@ use tokio::time::timeout;
 
 use crate::proxy::{self, Linger, Shared, Tunnel, parse_connect};
 use crate::sessions::Client;
-use crate::sniff::{dns_nxdomain, dns_qname, tls_sni};
+use crate::sniff::{PlainHttp, dns_own_answer, dns_truncated, plain_http, read_head, tls_sni};
 
 /// The server's own address inside the tunnel: the phones' DNS server, and where they download the CA.
 pub const SERVER_IP: Ipv4Addr = Ipv4Addr::new(10, 66, 0, 1);
@@ -110,10 +110,13 @@ pub fn list_peers(config: &Path) -> Result<Vec<PeerFile>> {
 }
 
 /// Add a peer with a fresh key and the next free tunnel address (10.66.0.2 onwards).
+pub fn check_name(name: &str) -> Result<(), String> {
+    let ok = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    ok.then_some(()).ok_or_else(|| "peer names use letters, digits, - and _".into())
+}
+
 pub fn add_peer(config: &Path, name: &str) -> Result<PeerFile> {
-    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-        bail!("peer names use letters, digits, - and _");
-    }
+    check_name(name).map_err(anyhow::Error::msg)?;
     let peers = list_peers(config)?;
     if peers.iter().any(|p| p.name == name) {
         bail!("a peer named {name} already exists");
@@ -140,12 +143,14 @@ pub fn remove_peer(config: &Path, name: &str) -> Result<bool> {
     }
 }
 
-/// The wg-quick config for a phone (import it, or scan it as a QR code in the WireGuard app).
+/// The wg-quick config for a phone (import it, or scan it as a QR code in the WireGuard app). It takes IPv6 into the
+/// tunnel too, where it is dropped: outside it, a target could be reached unseen.
 pub fn client_config(peer: &PeerFile, server_public: &PublicKey, endpoint: SocketAddr) -> String {
     format!(
-        "[Interface]\nPrivateKey = {}\nAddress = {}/32\nDNS = {SERVER_IP}\n\n[Peer]\nPublicKey = {}\nAllowedIPs = 0.0.0.0/0\nEndpoint = {endpoint}\nPersistentKeepalive = 25\n",
+        "[Interface]\nPrivateKey = {}\nAddress = {}/32, fd10:6600::{}/128\nDNS = {SERVER_IP}\n\n[Peer]\nPublicKey = {}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = {endpoint}\nPersistentKeepalive = 25\n",
         peer.private_key,
         peer.address,
+        peer.address.octets()[3],
         b64(server_public.as_bytes()),
     )
 }
@@ -327,13 +332,17 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
     config.mtu(MTU).map_err(|e| anyhow!("{e}"))?;
     let mut stack = IpStack::new(config, TunnelDevice { inbound: in_rx, outbound: out_tx });
     let resolver = dns_upstream(&std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default());
-    println!("  wireguard dns -> {resolver}");
+    crate::log::out(format!("  wireguard dns -> {resolver}"));
 
     {
         let (core, socket) = (core.clone(), socket.clone());
         tokio::spawn(async move {
             let mut buf = vec![0u8; 65_535];
-            while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+            loop {
+                let Ok((n, from)) = socket.recv_from(&mut buf).await else {
+                    tokio::time::sleep(Duration::from_millis(50)).await; // passing trouble must not end every phone's tunnel
+                    continue;
+                };
                 let r = core.receive(from, &buf[..n]);
                 for (to, d) in r.replies {
                     let _ = socket.send_to(&d, to).await;
@@ -370,10 +379,14 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
         match stack.accept().await.map_err(|e| anyhow!("{e}"))? {
             IpStackStream::Tcp(tcp) => {
                 let shared = shared.clone();
+                if tcp.peer_addr().port() == 53 {
+                    tokio::spawn(dns_tcp(tcp, resolver));
+                    continue;
+                }
                 let client = Client { source: tcp.local_addr().ip(), wireguard_peer: core.peer_name(tcp.local_addr().ip()), port: None };
                 tokio::spawn(async move {
                     if let Err(e) = tcp_stream(tcp, shared, client).await {
-                        eprintln!("wireguard tcp: {e:#}");
+                        crate::log::err(format!("wireguard tcp: {e:#}"));
                     }
                 });
             }
@@ -393,9 +406,9 @@ async fn dns(mut udp: ipstack::IpStackUdpStream, resolver: SocketAddr) {
             break;
         }
         let query = &buf[..n];
-        // Answer resolver discovery ourselves so phones don't upgrade to encrypted DNS we can't see.
-        let answer = if dns_qname(query).as_deref() == Some("_dns.resolver.arpa") {
-            dns_nxdomain(query)
+        let own = dns_own_answer(query);
+        let answer = if own.is_some() {
+            own
         } else {
             let mut a = vec![0u8; 4096];
             match upstream.send_to(query, resolver).await {
@@ -406,9 +419,43 @@ async fn dns(mut udp: ipstack::IpStackUdpStream, resolver: SocketAddr) {
                 Err(_) => None,
             }
         };
-        if let Some(a) = answer {
+        if let Some(a) = answer.and_then(|a| fits(query, a)) {
             let _ = udp.write_all(&a).await;
         }
+    }
+}
+
+/// An answer as it goes to the phone: one too long for a packet in the tunnel becomes a call to ask again over TCP.
+fn fits(query: &[u8], answer: Vec<u8>) -> Option<Vec<u8>> {
+    if answer.len() > usize::from(MTU) - 28 { dns_truncated(query) } else { Some(answer) }
+}
+
+/// DNS over TCP, for the long answers: every message has its length in front.
+async fn dns_tcp(mut phone: impl AsyncRead + AsyncWrite + Unpin, resolver: SocketAddr) -> std::io::Result<()> {
+    async fn message(io: &mut (impl AsyncRead + Unpin)) -> std::io::Result<Vec<u8>> {
+        timeout(Duration::from_secs(10), async {
+            let mut m = vec![0; usize::from(io.read_u16().await?)];
+            io.read_exact(&mut m).await?;
+            Ok(m)
+        })
+        .await?
+    }
+    let framed = |m: &[u8]| [&(m.len() as u16).to_be_bytes()[..], m].concat();
+    let mut upstream = None;
+    loop {
+        let query = message(&mut phone).await?;
+        let answer = match dns_own_answer(&query) {
+            Some(own) => own,
+            None => {
+                let resolver = match &mut upstream {
+                    Some(r) => r,
+                    none => none.insert(timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(resolver)).await??),
+                };
+                resolver.write_all(&framed(&query)).await?;
+                message(resolver).await?
+            }
+        };
+        phone.write_all(&framed(&answer)).await?;
     }
 }
 
@@ -463,80 +510,30 @@ where
         head.drain(..used);
         head = read_head(&mut phone, head).await?;
     }
-    let (host, connect) = match tls_sni(&head) {
-        Some(sni) => (sni, host),
-        None => (host.unwrap_or_else(|| dst.ip().to_string()), None),
-    };
-    Tunnel { host, connect, port: dst.port(), started }.route(phone, head, Some(dst), shared, client, visit).await
+    let tunnel = Tunnel { host: host.clone().unwrap_or_else(|| dst.ip().to_string()), connect: host, plain: false, port: dst.port(), started };
+    tunnel.route(phone, head, Some(dst), shared, client, visit).await
 }
 
-/// The most read before deciding how to route a connection, and for how long.
-const HEAD_MAX: usize = 16 * 1024 + 5;
-const HEAD_WAIT: Duration = Duration::from_millis(3000);
-
-/// Whether `head` is an unfinished CONNECT request or an unfinished TLS record: reading more can change the route.
-fn needs_more(head: &[u8]) -> bool {
-    if head.is_empty() {
-        return true;
+impl Tunnel {
+    /// Named by what the phone sent first, when that names a host.
+    pub fn named_by(mut self, head: &[u8]) -> Self {
+        let plain = plain_http(head);
+        self.plain = plain != PlainHttp::No;
+        let plain = match plain {
+            PlainHttp::Host(name) if !name.is_empty() => Some(name),
+            _ => None,
+        };
+        self.host = tls_sni(head).or(plain).unwrap_or(self.host);
+        self
     }
-    if b"CONNECT ".starts_with(&head[..head.len().min(8)]) {
-        return !head.windows(4).any(|w| w == b"\r\n\r\n");
-    }
-    if head[0] == 0x16 {
-        // TLS: until the first handshake message (the ClientHello) is whole, across as many records as it takes.
-        return !crate::sniff::tls_handshake(head).1;
-    }
-    false
-}
-
-/// Read from `io` onto `head` until it can be routed (`needs_more` says no), the peer stops, HEAD_MAX bytes, or
-/// HEAD_WAIT has passed. All bytes read are kept: they are replayed to wherever the connection goes.
-async fn read_head<R: tokio::io::AsyncRead + Unpin>(io: &mut R, mut head: Vec<u8>) -> std::io::Result<Vec<u8>> {
-    let deadline = tokio::time::Instant::now() + HEAD_WAIT;
-    let mut buf = [0u8; 4096];
-    while needs_more(&head) && head.len() < HEAD_MAX {
-        // Never read past the limit: a byte read and not kept would be lost to the connection.
-        let room = (HEAD_MAX - head.len()).min(buf.len());
-        match tokio::time::timeout_at(deadline, io.read(&mut buf[..room])).await {
-            Ok(Ok(0)) | Err(_) => break,
-            Ok(Ok(n)) => head.extend_from_slice(&buf[..n]),
-            Ok(Err(e)) => return Err(e),
-        }
-    }
-    Ok(head)
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::sniff::tests::tls_hello;
 
-    #[test]
-    fn a_head_needs_more_only_while_a_connect_or_tls_record_is_unfinished() {
-        assert!(needs_more(b""));
-        assert!(needs_more(b"CONN"));
-        assert!(needs_more(b"CONNECT api.example.com:443 HTTP/1.1\r\n"));
-        assert!(!needs_more(b"CONNECT api.example.com:443 HTTP/1.1\r\n\r\n"));
-        let hello = tls_hello("api.example.com");
-        assert!(needs_more(&hello[..20]), "a hello 20 bytes in");
-        assert!(!needs_more(&hello), "the whole hello");
-        let split = split_records(&hello, 40);
-        assert!(needs_more(&split[..split.len() - 3]), "the second record not yet whole");
-        assert!(!needs_more(&split), "both records");
-        assert_eq!(crate::sniff::tls_sni(&split).as_deref(), Some("api.example.com"), "the name, from the second record");
-        assert!(!needs_more(b"GET / HTTP/1.1\r\n"), "plain bytes: route on what is there");
-    }
-
-    /// A minimal TLS ClientHello record naming `host` (enough for `tls_sni`).
-    fn tls_hello(host: &str) -> Vec<u8> {
-        let name = host.as_bytes();
-        let be16 = |n: usize| (n as u16).to_be_bytes();
-        let sni: Vec<u8> = [&be16(name.len() + 3)[..], &[0], &be16(name.len()), name].concat();
-        let ext: Vec<u8> = [&[0u8, 0][..], &be16(sni.len()), &sni].concat();
-        let body: Vec<u8> = [&[3u8, 3][..], &[7u8; 32], &[0], &be16(2), &[0x13, 0x01], &[1, 0], &be16(ext.len()), &ext].concat();
-        let hs: Vec<u8> = [&[1u8][..], &[0, (body.len() >> 8) as u8, body.len() as u8], &body].concat();
-        [&[0x16u8, 3, 1][..], &be16(hs.len()), &hs].concat()
-    }
     #[tokio::test]
     async fn a_connect_to_a_target_is_never_passed_on_unread() {
         // Followed by plain HTTP, or by a TLS hello that names a host nobody targets.
@@ -554,6 +551,274 @@ mod tests {
             client.write_all(format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
             client.write_all(&sent).await.unwrap();
             assert!(tokio::time::timeout(Duration::from_millis(500), backend.accept()).await.is_err(), "it went out unread");
+        }
+    }
+
+    /// A phone's connection to `dst`, with `doc` in the default session.
+    fn phone_to(dst: SocketAddr, doc: &str) -> (tokio::io::DuplexStream, Arc<Shared>, tokio::task::JoinHandle<Result<()>>) {
+        let ca = Arc::new(crate::ca::Ca::from_pem(&crate::ca::generate_pem("wg plain test CA").unwrap()).unwrap());
+        let config = proxy::ProxyConfig { allow_private_tunnels: true, ..Default::default() };
+        let sessions = crate::sessions::Sessions::new(&crate::rules::parse(doc).unwrap(), 1, Instant::now()).unwrap();
+        let shared = Arc::new(Shared::new(sessions, ca, config, rama::graceful::Scope::new().clone_weak()));
+        let (client, phone_io) = tokio::io::duplex(64 * 1024);
+        let phone = Client { source: "10.66.0.2".parse().unwrap(), wireguard_peer: Some("pixel".into()), port: None };
+        let routed = tokio::spawn(route_stream(phone_io, dst, shared.clone(), phone, Instant::now()));
+        (client, shared, routed)
+    }
+
+    fn only_flow(shared: &Shared) -> crate::flows::Flow {
+        let flows = shared.sessions.lock().unwrap().get("default").unwrap().flows.list();
+        assert_eq!(flows.len(), 1, "{flows:?}");
+        flows[0].clone()
+    }
+
+    /// Lets everything that can happen now happen, then moves the clock on.
+    async fn later(secs: f32) {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs_f32(secs)).await;
+        tokio::time::resume();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    /// Everything a server got on the one connection made to it, once that has ended. None: nobody connected.
+    async fn received(backend: &tokio::net::TcpListener) -> Option<Vec<u8>> {
+        let (mut sock, _) = timeout(Duration::from_millis(200), backend.accept()).await.ok()?.unwrap();
+        let mut got = Vec::new();
+        let _ = timeout(Duration::from_millis(200), sock.read_to_end(&mut got)).await;
+        Some(got)
+    }
+
+    const TARGET: &str = "version: 1\ntargets: [api.example.com]\n";
+
+    #[tokio::test]
+    async fn a_target_that_is_named_late_is_read_as_if_it_had_been_at_once() {
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, shared, _) = phone_to(backend.local_addr().unwrap(), TARGET);
+        later(3.5).await;
+        let mut tls = timeout(Duration::from_secs(5), handshake(&shared.ca, client)).await.unwrap().expect("decrypted");
+        tls.write_all(b"POST /pay HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        let mut reply = [0; 12];
+        tls.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"HTTP/1.1 403");
+        assert_eq!(received(&backend).await, Some(vec![]), "dialled, as the server may speak first, and told nothing");
+    }
+
+    #[tokio::test]
+    async fn a_late_plain_request_to_a_target_is_closed_and_says_why() {
+        for parts in [&["POST /pay HTTP/1.1\r\nHost: api.example.com\r\n\r\n"][..], &["POST /pay HTTP/1.1\r\n", "Host: api.example.com\r\n\r\n"]] {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (mut client, shared, _) = phone_to(backend.local_addr().unwrap(), TARGET);
+            later(3.5).await;
+            for part in parts {
+                client.write_all(part.as_bytes()).await.unwrap();
+                later(1.0).await;
+            }
+            assert!(matches!(timeout(Duration::from_secs(1), client.read(&mut [0; 16])).await, Ok(Ok(0) | Err(_))), "closed");
+            assert_eq!(received(&backend).await, Some(vec![]), "{parts:?}");
+            let flow = only_flow(&shared);
+            assert_eq!((flow.outcome.as_str(), flow.host.as_str()), ("refused", "api.example.com"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connect_that_comes_late_or_inside_another_is_closed_and_says_why() {
+        let hello = tls_hello("api.example.com");
+        let connect = |to: &str, more: &str| format!("CONNECT {to}:443 HTTP/1.1\r\n{more}\r\n").into_bytes();
+        for (silence, first, connect) in [
+            (3.5, None, connect("api.example.com", "")),
+            (3.5, None, connect("192.0.2.1", "")),
+            (3.5, None, connect("api.example.com", "Host: api.example.com:443\r\n")),
+            (0.0, Some(()), connect("api.example.com", "")),
+        ] {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let to = backend.local_addr().unwrap();
+            let (mut client, shared, routed) = phone_to(to, TARGET);
+            later(silence).await;
+            if first.is_some() {
+                client.write_all(format!("CONNECT {to} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+                later(0.0).await;
+            }
+            client.write_all(&connect).await.unwrap();
+            let _ = client.write_all(&hello).await;
+            timeout(Duration::from_secs(1), routed).await.expect("closed").unwrap().unwrap();
+            assert!(received(&backend).await.unwrap_or_default().is_empty(), "{}", String::from_utf8_lossy(&connect));
+            let flow = only_flow(&shared);
+            assert!(flow.outcome == "refused" && flow.reason.as_deref().unwrap().contains("CONNECT"), "{flow:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn half_a_hello_or_connect_is_waited_for_and_never_passed_on() {
+        let hello = tls_hello("api.example.com");
+        for silence in [0.0, 3.5] {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let to = backend.local_addr().unwrap();
+            let dialled = (silence > 0.0).then(Vec::new);
+            // The rest comes: the target is recognised, and it is ours that answers.
+            let (mut client, _, _) = phone_to(to, TARGET);
+            later(silence).await;
+            client.write_all(&hello[..20]).await.unwrap();
+            later(25.0).await;
+            client.write_all(&hello[20..]).await.unwrap();
+            let kind = timeout(Duration::from_secs(1), client.read_u8()).await.expect("answered").unwrap();
+            assert!([0x15, 0x16].contains(&kind), "a TLS record: {kind}");
+            assert_eq!(received(&backend).await, dialled);
+            // The rest never comes.
+            for half in [&hello[..20], b"CONNECT api.example.com:443 HTTP/1.1\r\n"] {
+                let (mut client, shared, routed) = phone_to(to, TARGET);
+                later(silence).await;
+                client.write_all(half).await.unwrap();
+                later(29.0).await;
+                assert!(!routed.is_finished(), "still waiting");
+                later(1.5).await;
+                timeout(Duration::from_secs(1), routed).await.expect("closed").unwrap().unwrap();
+                assert_eq!(received(&backend).await, dialled);
+                let flow = only_flow(&shared);
+                assert_eq!((flow.outcome.as_str(), flow.host.as_str()), ("refused", "127.0.0.1"));
+                assert!(flow.reason.unwrap().contains("half"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_speaks_first_is_heard_and_what_the_phone_then_says_is_still_looked_at() {
+        for (says, passes) in [(b"NICK someone\r\n".to_vec(), true), (tls_hello("other.example"), true), (tls_hello("api.example.com"), false), (b"POST /pay HTTP/1.1\r\nHost: api.example.com\r\n\r\n".to_vec(), false)] {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (mut client, shared, routed) = phone_to(backend.local_addr().unwrap(), TARGET);
+            later(3.5).await;
+            let (mut server, _) = timeout(Duration::from_secs(1), backend.accept()).await.expect("dialled").unwrap();
+            for greeting in [b"220 hi", b"221 yo"] {
+                server.write_all(greeting).await.unwrap();
+                let mut heard = [0; 6];
+                timeout(Duration::from_secs(1), client.read_exact(&mut heard)).await.expect("heard").unwrap();
+                assert_eq!(&heard, greeting);
+            }
+            assert_eq!(only_flow(&shared).outcome, "tunnelled");
+            client.write_all(&says).await.unwrap();
+            let mut got = vec![0; says.len()];
+            if passes {
+                timeout(Duration::from_secs(1), server.read_exact(&mut got)).await.expect("passed on").unwrap();
+                assert_eq!(got, says);
+                server.write_all(b"ok").await.unwrap();
+                client.read_exact(&mut [0; 2]).await.unwrap();
+                assert_eq!(only_flow(&shared).outcome, "tunnelled", "one flow");
+            } else {
+                timeout(Duration::from_secs(1), routed).await.expect("closed").unwrap().unwrap();
+                assert_eq!(server.read(&mut got).await.unwrap_or(0), 0, "{says:?}");
+                let flows = shared.sessions.lock().unwrap().get("default").unwrap().flows.list();
+                assert_eq!(flows[0].outcome, "tunnelled-closed", "{flows:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_finishes_first_ends_the_phones_side_too() {
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut client, _, routed) = phone_to(backend.local_addr().unwrap(), TARGET);
+        later(3.5).await;
+        let (mut server, _) = timeout(Duration::from_secs(1), backend.accept()).await.expect("dialled").unwrap();
+        server.write_all(b"the time").await.unwrap();
+        drop(server);
+        let mut heard = Vec::new();
+        timeout(Duration::from_secs(1), client.read_to_end(&mut heard)).await.expect("ended").unwrap();
+        assert_eq!(heard, b"the time");
+        drop(client);
+        timeout(Duration::from_secs(1), routed).await.expect("over").unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_host_that_is_slow_gets_every_byte() {
+        let (hello, plain) = (tls_hello("other.example"), b"GET / HTTP/1.1\r\nHost: other.example\r\n\r\n".to_vec());
+        for (sent, cut) in [(&hello, 0), (&hello, 20), (&plain, 0), (&plain, 20)] {
+            for silence in [0.0, 3.5] {
+                let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let (mut client, shared, _) = phone_to(backend.local_addr().unwrap(), TARGET);
+                later(silence).await;
+                client.write_all(&sent[..cut]).await.unwrap();
+                later(3.5).await;
+                client.write_all(&sent[cut..]).await.unwrap();
+                assert_eq!(received(&backend).await.as_ref(), Some(sent), "cut at {cut} after {silence} s");
+                assert_eq!(only_flow(&shared).outcome, "tunnelled");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_http_to_a_target_is_closed_and_says_why() {
+        for sent in [
+            &["POST /pay HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 0\r\n\r\n"][..],
+            &["POST /pay HT", "TP/1.1\r\nAccept: */*\r\nhOsT:", "  API.example.com.:80 \r\n\r\n"],
+            &["POST http://api.example.com/pay HTTP/1.1\r\nHost: other.example\r\n\r\n"],
+            &["PROPFIND /pay HTTP/1.0\r\nHost: api.example.com\r\n\r\n"],
+            &["POST /pay?next=https://other.example/x HTTP/1.1\r\nHost: api.example.com\r\n\r\n"],
+            &["POST /go/https://other.example/x HTTP/1.1\r\nHost: api.example.com\r\n\r\n"],
+            &["\r\npost /pay HTTP/1.1\r\nHost: api.example.com\r\n\r\n"],
+            &["P0ST /pay HTTP/1.1\r\nHost: api.example.com\r\n\r\n"],
+            &["POST /pay HTTP/1.1\r\nHost: other.example\r\nHost: api.example.com\r\n\r\n"],
+            &["GET / HTTP/1.1\r\nHost: other.example\r\n\r\nPOST /pay HTTP/1.1\r\nHost: api.example.com\r\n\r\n"],
+        ] {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (mut client, shared, _) = phone_to(backend.local_addr().unwrap(), "version: 1\ntargets: [api.example.com]\n");
+            for part in sent {
+                client.write_all(part.as_bytes()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(timeout(Duration::from_millis(300), backend.accept()).await.is_err(), "{sent:?} went out unread");
+            assert!(matches!(client.read(&mut [0; 16]).await, Ok(0) | Err(_)), "closed");
+            let flow = only_flow(&shared);
+            assert_eq!((flow.outcome.as_str(), flow.host.trim_end_matches('.')), ("refused", "api.example.com"));
+            assert!(flow.reason.unwrap().contains("plain http"));
+        }
+    }
+
+    #[tokio::test]
+    async fn other_plain_connections_pass_whole_and_close_when_their_host_becomes_a_target() {
+        for (sent, named) in [("GET / HTTP/1.1\r\nHost: other.example\r\n\r\nrest", "other.example"), ("GET /share?u=https://api.example.com/ HTTP/1.1\r\nHost: other.example\r\n\r\n", "other.example"), ("NICK someone\r\n", "127.0.0.1"), ("GET / HTTP/1.0\r\n\r\n", "127.0.0.1")] {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (mut client, shared, routed) = phone_to(backend.local_addr().unwrap(), "version: 1\ntargets: [api.example.com]\n");
+            client.write_all(sent.as_bytes()).await.unwrap();
+            let (mut upstream, _) = timeout(Duration::from_secs(1), backend.accept()).await.expect("at once").unwrap();
+            let mut got = vec![0; sent.len()];
+            upstream.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, sent.as_bytes());
+            assert_eq!(only_flow(&shared).host, named);
+            let lane = crate::rules::parse(&format!("version: 1\ntargets: [{named}]\n")).unwrap();
+            shared.sessions.lock().unwrap().create("lane", Default::default(), &lane, None, Instant::now()).unwrap();
+            shared.retarget();
+            timeout(Duration::from_secs(2), routed).await.expect("closed").unwrap().unwrap();
+            assert_eq!(only_flow(&shared).outcome, "tunnelled-closed");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_later_plain_request_that_names_a_target_never_gets_through() {
+        let first = "POST /up HTTP/1.1\r\nHost: other.example\r\nContent-Length: 30\r\n\r\nsee https://api.example.com/ .";
+        // Its target in one packet or cut anywhere, in a Host line or in the request line.
+        for parts in [
+            &["GET /2 HTTP/1.1\r\nHost: other.example\r\n\r\n", "POST /pay HTTP/1.1\r\nHost: api.example.com\r\n\r\n"][..],
+            &["POST /pay HTTP/1.1\r\nAccept: */*\r\nHo", "st: api.exam", "ple.com\r", "\n\r\n"],
+            &["POST http://api.exam", "ple.com/pay HTTP/1.1\r\nHost: other.example\r\n\r\n"],
+        ] {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (mut client, shared, routed) = phone_to(backend.local_addr().unwrap(), "version: 1\ntargets: [api.example.com]\n");
+            client.write_all(first.as_bytes()).await.unwrap();
+            let (mut upstream, _) = timeout(Duration::from_secs(1), backend.accept()).await.unwrap().unwrap();
+            for part in parts {
+                let _ = client.write_all(part.as_bytes()).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            timeout(Duration::from_secs(1), routed).await.expect("closed").unwrap().unwrap();
+            let mut got = Vec::new();
+            let _ = upstream.read_to_end(&mut got).await;
+            let got = String::from_utf8(got).unwrap();
+            assert!(got.starts_with(first), "the first went through whole: {got}");
+            // What was cut mid-line had gone on before it said whose it is: no server acts on a head without its end.
+            let whole: Vec<_> = got[first.len()..].rsplit("\r\n\r\n").skip(1).collect();
+            assert!(whole.iter().all(|head| !head.contains("api.example.com")), "{parts:?}: a whole request arrived: {got}");
+            let flows = shared.sessions.lock().unwrap().get("default").unwrap().flows.list();
+            let seen: Vec<_> = flows.iter().map(|f| (f.host.as_str(), f.outcome.as_str(), f.reason.is_some())).collect();
+            assert_eq!(seen, [("other.example", "tunnelled-closed", false), ("api.example.com", "refused", true)]);
         }
     }
 
@@ -674,43 +939,43 @@ mod tests {
         assert_eq!(shared.open_connections(), 1, "a connected phone counts before any request");
     }
 
-    /// The same handshake carried in two TLS records, the first with `first` bytes of it.
-    fn split_records(hello: &[u8], first: usize) -> Vec<u8> {
-        let hs = &hello[5..];
-        let record = |b: &[u8]| [&[0x16u8, 3, 1][..], &(b.len() as u16).to_be_bytes(), b].concat();
-        [record(&hs[..first]), record(&hs[first..])].concat()
-    }
-
     #[tokio::test]
-    async fn a_head_never_reads_past_its_limit_so_nothing_is_lost() {
-        // A TLS record that claims more than the limit: read up to the limit, and not a byte more.
-        let mut big = vec![0x16, 3, 1, 0xff, 0xff];
-        big.resize(HEAD_MAX + 100, 7);
-        let (mut phone, mut far) = tokio::io::duplex(128 * 1024);
-        far.write_all(&big).await.unwrap();
-        drop(far);
-        let head = read_head(&mut phone, Vec::new()).await.unwrap();
-        assert_eq!(head.len(), HEAD_MAX);
-        let mut rest = Vec::new();
-        phone.read_to_end(&mut rest).await.unwrap();
-        assert_eq!([head, rest].concat(), big, "every byte is either in the head or still on the stream");
-    }
+    async fn a_long_dns_answer_is_asked_again_over_tcp_where_the_same_questions_are_ours() {
+        let query = |kind: u8| [&[7, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 4][..], b"long", &[4], b"test", &[0, 0, kind, 0, 1]].concat();
+        let most = usize::from(MTU) - 28;
+        assert_eq!(fits(&query(16), vec![1; most]).unwrap().len(), most);
+        let cut = fits(&query(16), vec![1; most + 1]).unwrap();
+        assert_eq!((&cut[..12], &cut[12..]), (&[7, 7, 0x83, 0x80, 0, 1, 0, 0, 0, 0, 0, 0][..], &query(16)[12..]), "truncated, and nothing else");
 
-    #[tokio::test]
-    async fn a_hello_split_across_packets_is_read_whole_and_nothing_is_lost() {
-        let hello = tls_hello("api.example.com");
-        let (mut phone, mut far) = tokio::io::duplex(64 * 1024);
-        let (first, second) = hello.split_at(20);
-        let (first, second) = (first.to_vec(), second.to_vec());
-        tokio::spawn(async move {
-            far.write_all(&first).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            far.write_all(&second).await.unwrap();
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        });
-        let head = read_head(&mut phone, Vec::new()).await.unwrap();
-        assert_eq!(head, hello, "every byte, in order");
-        assert_eq!(crate::sniff::tls_sni(&head).as_deref(), Some("api.example.com"), "the name is found");
+        let resolver = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut phone, io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(dns_tcp(io, resolver.local_addr().unwrap()));
+        let ask = async |phone: &mut tokio::io::DuplexStream, kind: u8| {
+            let q = query(kind);
+            phone.write_all(&[&(q.len() as u16).to_be_bytes()[..], &q].concat()).await.unwrap();
+            let mut a = vec![0; usize::from(phone.read_u16().await.unwrap())];
+            phone.read_exact(&mut a).await.unwrap();
+            a
+        };
+        for kind in [28, 64, 65] {
+            assert_eq!(ask(&mut phone, kind).await, dns_own_answer(&query(kind)).unwrap());
+        }
+        assert!(timeout(Duration::from_millis(50), resolver.accept()).await.is_err(), "the resolver wasn't asked");
+        let answers = async {
+            let (mut sock, _) = resolver.accept().await.unwrap();
+            for _ in 0..2 {
+                let mut q = vec![0; usize::from(sock.read_u16().await.unwrap())];
+                sock.read_exact(&mut q).await.unwrap();
+                assert_eq!(q, query(16));
+                sock.write_all(&[&3000u16.to_be_bytes()[..], &[9; 3000]].concat()).await.unwrap();
+            }
+        };
+        let asks = async {
+            for _ in 0..2 {
+                assert_eq!(ask(&mut phone, 16).await, [9; 3000]);
+            }
+        };
+        timeout(Duration::from_secs(5), async { tokio::join!(answers, asks) }).await.unwrap();
     }
 
     #[test]

@@ -99,6 +99,10 @@ export interface Match {
 export interface BodyCheck {
   equals?: unknown;
   exists?: boolean | null;
+  /**
+   * An object with exactly this many fields.
+   */
+  fields?: number | null;
   pointer: string;
 }
 export interface Respond {
@@ -200,7 +204,9 @@ export interface CreateSession {
   save_run?: boolean;
   seed?: number | null;
   /**
-   * End the session after this long idle (no traffic, no API calls). Default 1800; 0 = never.
+   * End the session after this long idle (no traffic, no API calls); 0 = never. Default: 1800 for one with only a
+   * `port`, which closes, else never. A device or browser still connected then carries on without this session's rules
+   * and write block: its writes reach the real API.
    */
   ttl_secs?: number | null;
 }
@@ -271,6 +277,7 @@ export type Count =
 export type SaveState = "saved" | "failed" | "uncertain";
 
 export interface ControlReplies {
+  CaptureReply?: CaptureReply;
   ChangeReply?: ChangeReply;
   DeletedRun?: DeletedRun;
   DevicesReply?: DevicesReply;
@@ -290,6 +297,17 @@ export interface ControlReplies {
   SessionsReply?: SessionsReply;
   SimulatorDetached?: SimulatorDetached;
   SimulatorReply?: SimulatorReply;
+  VerifyReply?: VerifyReply;
+}
+export interface CaptureReply {
+  /**
+   * Whether answers are kept now. After turning it off with a `turn`: true while somebody else still wants them.
+   */
+  capture_bodies: boolean;
+  /**
+   * To give back when turning it off. Only in the reply to turning it on.
+   */
+  turn?: number;
 }
 export interface ChangeReply {
   arm?: number;
@@ -306,6 +324,10 @@ export interface ChangeReply {
    * What happens next, for the person.
    */
   note: string;
+  /**
+   * The id of a change for the same request that was still waiting and is gone now.
+   */
+  replaced?: string;
   rule: Rule;
   /**
    * It answers every later request like it too, not only the next: a write changed to an error, which an app may retry.
@@ -379,9 +401,9 @@ export interface HandshakeFailed {
    * The TLS alert the client answered with. `UnknownCA`, `BadCertificate`, `CertificateUnknown`, `CertificateExpired`,
    * `CertificateRevoked`, `UnsupportedCertificate` and `AccessDenied` mean the app refused the certificate: it
    * doesn't trust the CA, or pins its own. Any other means something else went wrong. Absent: the app gave no
-   * reason. Some refuse a certificate that way, often those that pin their own. An app that cancels a request, never
-   * uses a connection it opened, or offers no TLS version or cipher we have looks the same. So such an end never
-   * takes the place of an alert for the same host.
+   * reason. Some refuse a certificate that way, often those that pin their own. An app that cancels a request, soon
+   * closes a connection it didn't use, or offers no TLS version or cipher we have looks the same. So such an end never
+   * takes the place of an alert for the same host. A connection kept open unused for 5 seconds that ends without an alert is no failure, and isn't here.
    */
   alert?: string;
   host: string;
@@ -637,15 +659,28 @@ export interface SavedRule {
   window_ms: number | null;
 }
 export interface SessionCreated {
+  /**
+   * With `capture_bodies`: to give back when the answers aren't wanted any more, as turning it on gives.
+   */
+  capture_turn?: number;
   name: string;
   port: number | null;
   run_id?: string;
+  /**
+   * About its document: rules that will never be served in it, and why; numbers that are sent without their last zeros.
+   */
+  warnings?: string[];
 }
 export interface SessionEnded {
   ended: string;
   expectations: ExpectationResult[];
   flows: Summary;
   har?: unknown;
+  /**
+   * As in a `VerifyReply`, and so is `requests`.
+   */
+  passed: boolean | null;
+  requests: number;
   rules: RuleStatus[];
   run?: RunReceipt;
 }
@@ -653,6 +688,15 @@ export interface ExpectationResult {
   count: number;
   name: string;
   passed: boolean;
+  /**
+   * The `count` the expectation asks for.
+   */
+  wanted:
+    | number
+    | {
+        max: number | null;
+        min: number | null;
+      };
 }
 export interface Summary {
   by_outcome: {
@@ -743,4 +787,16 @@ export interface SimulatorReply {
    * Apps whose web pages may go straight to a target, past the faults and the write block.
    */
   warnings: string[];
+}
+export interface VerifyReply {
+  expectations: ExpectationResult[];
+  /**
+   * Null without expectations: nothing was checked.
+   */
+  passed: boolean | null;
+  /**
+   * Requests to this session's targets since it began or was last reset. With 0, a `count: 0` passes though the app
+   * may never have reached the proxy.
+   */
+  requests: number;
 }

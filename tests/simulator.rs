@@ -975,3 +975,27 @@ fn the_route_is_listed_as_one_device_while_attached() {
     mac.ok(&d, DETACH);
     assert!(listed().is_empty());
 }
+
+#[test]
+fn running_out_of_files_takes_nothing_off() {
+    let mac = Mac::new(MANUAL);
+    let real = mac.command(&[]);
+    let mut c = Command::new("/bin/sh");
+    c.args(["-c", "ulimit -n 64 && exec \"$0\" serve --port 0 --control-port 0"]).arg(real.get_program()).env_clear().envs(real.get_envs().filter_map(|(k, v)| Some((k, v?))));
+    let mut child = c.stdout(Stdio::piped()).stderr(std::fs::File::create(mac.dir.join("log")).unwrap()).spawn().unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok);
+    let mut address = |of: &str| lines.find_map(|l| l.trim().strip_prefix(of).and_then(|r| r.split_whitespace().next().map(str::to_string))).unwrap();
+    let (proxy, control) = (address("proxy "), address("control "));
+    let mut d = Daemon { child, _stdout: Box::new(lines), control };
+    mac.ok(&d, &["session", "new", "sim", "--port", "0", "--rules", mac.dir.join("rules.yaml").to_str().unwrap()]);
+    mac.ok(&d, REPLACE);
+    let attached = mac.settings();
+    let open: Vec<_> = (0..100).filter_map(|_| std::net::TcpStream::connect(&proxy).ok()).collect();
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(d.child.try_wait().unwrap().is_none(), "{}", mac.log());
+    assert_eq!(mac.settings(), attached, "the route, and with it the write block, stays");
+    drop(open);
+    std::thread::sleep(Duration::from_millis(400));
+    mac.ok(&d, DETACH);
+    mac.assert_as_before("afterwards");
+}

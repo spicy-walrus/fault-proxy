@@ -1,5 +1,5 @@
 use fault_proxy::{
-    control::{ChangeReply, CreateSession, FlowEvent, FlowExplained, HealthReply, FlowsReply, MarkReply, Problem, RulesReply, SessionCreated, SessionEnded, SessionReply, SessionsReply},
+    control::{CaptureReply, ChangeReply, CreateSession, FlowEvent, FlowExplained, HealthReply, FlowsReply, MarkReply, Problem, RulesReply, SessionCreated, SessionEnded, SessionReply, SessionsReply, VerifyReply},
     runs::{DeletedRun, RunsReply, SavedRun},
     devices::DevicesReply,
     doctor::DoctorReply,
@@ -37,13 +37,13 @@ fn main() {
             "rule": schemars::schema_for!(Rule),
             "createSession": schemars::schema_for!(CreateSession),
             "replies": {
-                "FlowsReply": output::<FlowsReply>(), "ChangeReply": output::<ChangeReply>(),
+                "FlowsReply": output::<FlowsReply>(), "ChangeReply": output::<ChangeReply>(), "CaptureReply": output::<CaptureReply>(),
                 "SessionsReply": output::<SessionsReply>(), "SessionReply": output::<SessionReply>(),
                 "RulesReply": output::<RulesReply>(), "MarkReply": output::<MarkReply>(),
                 "Problem": output::<Problem>(),
                 "HealthReply": output::<HealthReply>(),
                 "FlowEvent": output::<FlowEvent>(), "FlowExplained": output::<FlowExplained>(),
-                "SessionCreated": output::<SessionCreated>(), "SessionEnded": output::<SessionEnded>(),
+                "SessionCreated": output::<SessionCreated>(), "SessionEnded": output::<SessionEnded>(), "VerifyReply": output::<VerifyReply>(),
                 "DeletedRun": output::<DeletedRun>(), "RunsReply": output::<RunsReply>(), "SavedRun": output::<SavedRun>(),
                 "DevicesReply": output::<DevicesReply>(),
                 "DoctorReply": output::<DoctorReply>(),

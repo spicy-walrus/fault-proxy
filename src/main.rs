@@ -10,6 +10,7 @@ use clap::{Parser, Subcommand};
 use fault_proxy::ca::Ca;
 use fault_proxy::client::{self, Client};
 use fault_proxy::control::{self, Control, SESSION};
+use fault_proxy::log;
 use fault_proxy::proxy::{self, ProxyConfig, Shared};
 use fault_proxy::rules;
 use fault_proxy::sessions::Sessions;
@@ -17,8 +18,44 @@ use fault_proxy::simulator;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
+/// Std's `println!` panics when its reader has gone (`har | head`). That is no failure, and a check's exit code still counts.
+macro_rules! println {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        match writeln!(std::io::stdout(), $($arg)*) {
+            Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+                eprintln!("can't write the output: {e}");
+                std::process::exit(COULD_NOT)
+            }
+            _ => {}
+        }
+    }};
+}
+
+/// Exit codes. A check that said no: a failed expectation, a wait that
+/// ran out, a rules file with mistakes.
+const SAID_NO: i32 = 1;
+/// The command line makes no sense, as clap has it.
+const WRONGLY_ASKED: i32 = 2;
+/// What was asked couldn't be done: no daemon, no such session, no such file.
+const COULD_NOT: i32 = 3;
+
+/// Something on the command line that clap can't judge.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct Usage(String);
+
+const ENVIRONMENT: &str = "Exit codes:
+  1  A check said no: an expectation failed (or there was none), a wait ran out, lint or doctor found something
+  2  The command line is wrong
+  3  It couldn't be done: no daemon, no such session or file
+
+Environment:
+  FAULT_PROXY_CONTROL  Where the other commands find the daemon, if not at 127.0.0.1:8790 (see serve --control-port)
+  FAULT_PROXY_HOME     Folder of the CA, the control secret and saved runs, if not ~/.config/fault-proxy. The same for serve and the others";
+
 #[derive(Parser)]
-#[command(name = "fault-proxy", version, about = "Programmable HTTPS fault proxy for mobile and web tests")]
+#[command(name = "fault-proxy", version, about = "Programmable HTTPS fault proxy for mobile and web tests", after_help = ENVIRONMENT)]
 struct Cli {
     /// Session the client commands act on (one per device or test).
     #[arg(long, global = true, env = "FAULT_PROXY_SESSION", default_value = SESSION)]
@@ -31,10 +68,14 @@ struct Cli {
 enum Command {
     /// Run the proxy and the control API in the foreground.
     Serve {
+        /// Address the proxy listens on. `0.0.0.0` lets other machines on the network use it; the control API stays local.
         #[arg(long, default_value = "127.0.0.1")]
         bind: String,
+        /// The main proxy port, for traffic no session claims (0 = any free port).
         #[arg(long, default_value_t = 8899)]
         port: u16,
+        /// The control API's port, on this machine only. With another than 8790, the other commands need
+        /// `FAULT_PROXY_CONTROL=127.0.0.1:PORT`.
         #[arg(long, default_value_t = 8790)]
         control_port: u16,
         /// Rules document to start with (YAML or JSON).
@@ -46,12 +87,14 @@ enum Command {
         /// Also accept phones over WireGuard (one peer per device: `fault-proxy wg peer add`).
         #[arg(long)]
         wireguard: bool,
+        /// UDP port the phones' tunnels connect to.
         #[arg(long, default_value_t = 51820)]
         wg_port: u16,
         /// Send everything on through this HTTP proxy (`host:port`), e.g. Proxyman, to watch the run there.
         #[arg(long)]
         upstream_proxy: Option<String>,
         /// PEM file of a CA to trust for upstream TLS: the upstream proxy's own CA, if it decrypts too.
+        /// Without an upstream proxy, for an API with a private certificate: start serve with `SSL_CERT_EXTRA_FILE=ca.pem`.
         #[arg(long, requires = "upstream_proxy")]
         upstream_ca: Option<PathBuf>,
         /// Who is starting this daemon, shown in its health: 1 to 32 letters, digits, - or _.
@@ -80,8 +123,8 @@ enum Command {
     },
     /// Undo every journaled change: devices (proxies, adb reverse, emulator CAs) and this Mac's PAC.
     Restore,
-    /// Turn a captured (redacted) response into a fixture file and print a `respond` rule for it.
-    /// The session needs `--capture-bodies`; flow ids come from `flows`.
+    /// Turn a captured (redacted) response into a fixture file and print a rules document that serves it.
+    /// The session needs `--capture-bodies`, or `capture on` before the request; flow ids come from `flows`.
     Fixture {
         #[command(subcommand)]
         action: FixtureAction,
@@ -94,24 +137,35 @@ enum Command {
     /// Daemon health, CA fingerprint and the session summary.
     Status,
     /// Arm a rules document (all its rules and expectations).
-    Arm { file: PathBuf },
+    Arm {
+        /// Rules document (YAML or JSON).
+        file: PathBuf,
+    },
     /// Disarm one rule, or all of them.
     Disarm {
+        /// The rule's id.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
         id: Option<String>,
+        /// Every rule in the session.
         #[arg(long)]
         all: bool,
     },
     /// Validate a rules document locally (no daemon needed).
-    Lint { file: PathBuf },
+    Lint {
+        /// Rules document (YAML or JSON).
+        file: PathBuf,
+    },
     /// Questions about rules. Nothing is sent and no counter moves.
     Rules {
         #[command(subcommand)]
         action: RulesAction,
     },
-    /// Recent flows, newest first. Every filter given must match.
+    /// Recent flows, a line each, newest first. Every filter given must match.
     Flows {
+        /// How many, at most 1000.
         #[arg(long, default_value_t = 50)]
         limit: usize,
+        /// The API host.
         #[arg(long)]
         host: Option<String>,
         /// e.g. served, forwarded, blocked, failed:reset.
@@ -120,19 +174,30 @@ enum Command {
         /// A path pattern, as in rules: `{name}` for one segment, `**` for the rest.
         #[arg(long)]
         path: Option<String>,
+        /// e.g. GET.
         #[arg(long)]
         method: Option<String>,
+        /// The status the app got.
         #[arg(long)]
         status: Option<u16>,
+        /// The id of the rule that handled it.
         #[arg(long)]
         rule: Option<String>,
         /// Only flows after this flow id.
         #[arg(long)]
         since: Option<u64>,
+        /// Print a line for each request as it happens, after those still kept, until the session ends or Ctrl+C.
+        #[arg(long, conflicts_with = "limit")]
+        follow: bool,
+        /// JSON instead of lines. With `--follow`, each line is a flow, or `{"event": "gap" | "reset" | "end"}`.
+        #[arg(long)]
+        json: bool,
     },
     /// One flow by id; `--curl` prints a cURL command for its method and path (no query, headers or body are kept).
     Flow {
+        /// Its id, from `flows`.
         id: u64,
+        /// Print the cURL command.
         #[arg(long)]
         curl: bool,
     },
@@ -140,23 +205,33 @@ enum Command {
     /// Hidden values you leave alone stay real. A write is answered with the edited copy and not sent; changed to an error,
     /// it stays so until you undo it.
     Change {
+        /// The flow's id, from `flows`.
         id: u64,
         /// The edited JSON file (the session must keep answers: `capture on`).
         #[arg(long, required_unless_present = "status")]
         body: Option<PathBuf>,
+        /// Another status, 200 to 599.
         #[arg(long)]
         status: Option<u16>,
-        /// Print a rule to keep instead of arming one for the next request.
+        /// A name of your own for it, unlike anyone else's: no other change for the same request then takes its place.
+        #[arg(long = "id", value_name = "NAME")]
+        name: Option<String>,
+        /// Print a rules document to keep instead of arming the change for the next request.
         #[arg(long)]
         print: bool,
     },
     /// Keep the session's JSON answers (redacted, the last 50), or stop and drop them.
     Capture {
+        /// `off` also drops the answers kept so far.
         #[arg(value_parser = ["on", "off"])]
         state: String,
+        /// With `off`: the turn that `on` printed. It stays on while somebody else still wants them.
+        #[arg(long)]
+        turn: Option<u64>,
     },
     /// The session's flows as a HAR 1.2 file (redacted; captured bodies only). Prints it, or writes `--out`.
     Har {
+        /// File to write. Without it, the HAR is printed.
         #[arg(long)]
         out: Option<PathBuf>,
         /// Share-safe: id-like path segments as {id}, no bodies.
@@ -169,40 +244,52 @@ enum Command {
     Verify,
     /// Block until requests match.
     Wait {
+        /// A path pattern, as in rules: `{name}` for one segment, `**` for the rest.
         #[arg(long)]
         path: String,
+        /// e.g. GET.
         #[arg(long)]
         method: Option<String>,
+        /// How many requests to wait for.
         #[arg(long, default_value_t = 1)]
         count: u64,
+        /// Give up, with exit 1, after this long (at most 120000).
         #[arg(long, default_value_t = 30_000)]
         timeout_ms: u64,
     },
     /// Wait until flows with a final outcome match: the fault was served by the rule you meant, not only "a request
     /// arrived" (e.g. `--rule bills-503 --status 503`, then `--outcome forwarded --status 200` for the retry).
-    /// Counts from the last arm or reset. Prints the matching flow ids; exits 1 on timeout.
+    /// Counts from the last arm or reset. Prints the matching flow ids; exits 1 when the time runs out.
     WaitFlow {
+        /// The id of the rule that handled it.
         #[arg(long)]
         rule: Option<String>,
+        /// The API host.
         #[arg(long)]
         host: Option<String>,
+        /// The status the app got.
         #[arg(long)]
         status: Option<u16>,
+        /// e.g. served, forwarded, failed:reset, abandoned.
         #[arg(long)]
         outcome: Option<String>,
+        /// A path pattern, as in rules: `{name}` for one segment, `**` for the rest.
         #[arg(long)]
         path: Option<String>,
+        /// e.g. GET.
         #[arg(long)]
         method: Option<String>,
         /// Only flows after this flow id (a log position).
         #[arg(long)]
         since: Option<u64>,
         /// Only requests that started after this mark (`fault-proxy mark`, taken right before the action you're
-        /// checking): a background request already in flight can't stand in for it.
-        #[arg(long)]
+        /// checking): a background request already in flight can't stand in for it. The number, or all that `mark` printed.
+        #[arg(long, value_parser = mark)]
         after: Option<u64>,
+        /// How many flows to wait for.
         #[arg(long, default_value_t = 1)]
         count: u64,
+        /// Give up after this long (at most 120000).
         #[arg(long, default_value_t = 30_000)]
         timeout_ms: u64,
     },
@@ -212,6 +299,7 @@ enum Command {
     /// Pre-flight checks: daemon, CA, this Mac's proxy and firewall, Android proxies, WireGuard endpoints.
     /// Exits 1 on any fail. Reads only.
     Doctor {
+        /// The checks as JSON, for a program.
         #[arg(long)]
         json: bool,
     },
@@ -226,12 +314,17 @@ enum Command {
 
 #[derive(Subcommand)]
 enum RunAction {
+    /// Each saved run's id, label, verdict and time, newest first.
     List,
+    /// One saved run whole: its rules, checks and flows.
     Show {
+        /// The run's id, from `runs list`.
         #[arg(value_parser = run_id)]
         id: String,
     },
+    /// Delete one saved run for good.
     Delete {
+        /// The run's id, from `runs list`.
         #[arg(value_parser = run_id)]
         id: String,
     },
@@ -239,12 +332,15 @@ enum RunAction {
 
 #[derive(Subcommand)]
 enum SessionAction {
-    /// Start a session. It claims traffic from a WireGuard peer or a source IP; with neither, only requests carrying
-    /// `X-Fault-Session: NAME` reach it.
+    /// Start a session. It claims the traffic of a WireGuard peer, a source IP or a port of its own; with none of them, only
+    /// requests carrying `X-Fault-Session: NAME` reach it.
     New {
+        /// Letters, digits, - and _.
         name: String,
+        /// Claim this WireGuard peer's traffic (`wg peer list`).
         #[arg(long)]
         peer: Option<String>,
+        /// Claim the traffic from this address: another machine whose proxy is set to this one.
         #[arg(long)]
         source: Option<std::net::IpAddr>,
         /// Give the session a proxy port of its own (0 = any free port): for devices that share an address, like
@@ -263,7 +359,9 @@ enum SessionAction {
         /// Label stored as written in the run (up to 80 characters).
         #[arg(long, requires = "save_run")]
         label: Option<String>,
-        /// End it after this many idle seconds (no traffic, no API calls). Default 1800; 0 = never.
+        /// End it after this many idle seconds (no traffic, no API calls); 0 = never. Default: 1800 with only --port, which
+        /// closes, else never. A device or browser still connected then carries on without this session's rules and write block: its writes
+        /// reach the real API.
         #[arg(long)]
         ttl: Option<u64>,
         /// Keep redacted JSON response bodies of forwarded requests, for `fixture from-flow`.
@@ -273,10 +371,13 @@ enum SessionAction {
         #[arg(long)]
         no_cache: bool,
     },
+    /// The sessions there are now, each with its port, rules and flow count.
     List,
-    /// End a session and print its final summary. Exits 1 if any expectation failed.
+    /// End sessions and print each one's final summary. Exits 1 if any expectation failed, whatever else went wrong, and 3 if a session couldn't be ended.
     End {
-        name: String,
+        /// The session's name, or several.
+        #[arg(required = true)]
+        names: Vec<String>,
         /// Required for a recording session. Use the run_id returned by session new.
         #[arg(long, value_parser = run_id)]
         run_id: Option<String>,
@@ -291,9 +392,11 @@ enum SessionAction {
 
 #[derive(Subcommand)]
 enum FixtureAction {
+    /// Write a flow's kept answer to a new file, and print a rules document that serves it.
     FromFlow {
+        /// The flow's id, from `flows`.
         id: u64,
-        /// Where to write the JSON body (the printed rule refers to it by this path).
+        /// Where to write the JSON body: a new file, never over one that is there.
         #[arg(long)]
         out: PathBuf,
     },
@@ -303,6 +406,7 @@ enum FixtureAction {
 enum DeviceAction {
     /// Set the device's global proxy to a session's port (emulators via 10.0.2.2, USB phones via adb reverse).
     Attach {
+        /// As `adb devices` lists it, e.g. emulator-5554.
         serial: String,
         /// Session whose own port to use (create it with --port 0). Without it: the main proxy port.
         #[arg(long)]
@@ -312,7 +416,10 @@ enum DeviceAction {
         ca: bool,
     },
     /// Put the device back as it was.
-    Detach { serial: String },
+    Detach {
+        /// As `adb devices` lists it.
+        serial: String,
+    },
     /// The devices the daemon knows, and what their traffic has shown; with no daemon, the attached ones.
     List,
 }
@@ -342,11 +449,28 @@ enum WgAction {
 #[derive(Subcommand)]
 enum PeerAction {
     /// Add a peer and print its config and QR code. `endpoint` is this Mac's LAN address (port defaults to 51820).
-    Add { name: String, #[arg(long)] endpoint: String },
+    Add {
+        /// Letters, digits, - and _: one peer per phone.
+        name: String,
+        /// This machine's address on the phone's network, e.g. 192.168.1.20.
+        #[arg(long)]
+        endpoint: String,
+    },
     /// Print a peer's config and QR code again.
-    Config { name: String, #[arg(long)] endpoint: String },
+    Config {
+        /// The peer's name.
+        name: String,
+        /// This machine's address on the phone's network, e.g. 192.168.1.20.
+        #[arg(long)]
+        endpoint: String,
+    },
+    /// The peers and their tunnel addresses.
     List,
-    Rm { name: String },
+    /// Remove a peer. Its phone can't connect once the daemon is restarted.
+    Rm {
+        /// The peer's name.
+        name: String,
+    },
 }
 
 fn label(s: &str) -> Result<String, String> {
@@ -356,6 +480,12 @@ fn label(s: &str) -> Result<String, String> {
     Ok(s.into())
 }
 
+/// A mark: its number, or the JSON `fault-proxy mark` prints.
+fn mark(s: &str) -> Result<u64, String> {
+    let v: Value = serde_json::from_str(s).unwrap_or_default();
+    v.as_u64().or_else(|| v["mark"].as_u64()).ok_or_else(|| "use what `fault-proxy mark` printed, or the number in it".into())
+}
+
 fn run_id(s: &str) -> Result<String, String> {
     if fault_proxy::runs::valid_id(s) { Ok(s.into()) } else { Err("use the 32 hex digits session new printed".into()) }
 }
@@ -363,9 +493,9 @@ fn run_id(s: &str) -> Result<String, String> {
 fn endpoint(s: &str) -> Result<SocketAddr> {
     let a = match s.parse::<SocketAddr>() {
         Ok(a) => a,
-        Err(_) => SocketAddr::new(s.parse().with_context(|| format!("not an IP address: {s}"))?, 51820),
+        Err(_) => SocketAddr::new(s.parse().map_err(|_| Usage(format!("not an IP address: {s}")))?, 51820),
     };
-    anyhow::ensure!(a.port() != 0, "{s}: port 0 can't be reached; leave the port out for 51820");
+    anyhow::ensure!(a.port() != 0, Usage(format!("{s}: port 0 can't be reached; leave the port out for 51820")));
     Ok(a)
 }
 
@@ -397,10 +527,13 @@ enum RulesAction {
     /// e.g. `fault-proxy rules explain app.yaml GET https://api.example.com/v2/bills/42`
     /// With a daemon: `rules explain --flow 42` asks what the rules armed now would do with a request already seen.
     Explain {
+        /// Rules document (YAML or JSON).
         #[arg(required_unless_present = "flow")]
         file: Option<PathBuf>,
+        /// e.g. GET.
         #[arg(required_unless_present = "flow")]
         method: Option<String>,
+        /// The whole address, with `https://`.
         #[arg(required_unless_present = "flow")]
         url: Option<String>,
         /// A flow of the session (its id, from `flows`), judged by the session's own rules and counts.
@@ -421,7 +554,9 @@ enum CaAction {
     Show,
     /// Write the CA certificate to a file: DER (for phones), or PEM with --pem (for curl, Node, Python). Never the key.
     Export {
+        /// A new file (an existing one is never overwritten).
         out: PathBuf,
+        /// As text, for curl, Node or Python.
         #[arg(long)]
         pem: bool,
     },
@@ -451,8 +586,70 @@ fn undone(u: &simulator::Undone) -> String {
     format!("{}: settings put back{}", u.service, u.notes.iter().map(|n| format!("\n  {n}")).collect::<String>())
 }
 
+/// Which exit code to keep when ending sessions: a failed expectation, whatever else went wrong. With its session gone,
+/// nothing else would show it.
+fn worse(a: i32, b: i32) -> i32 {
+    if [a, b].contains(&SAID_NO) { SAID_NO } else { a.max(b) }
+}
+
+/// End session `name` and print its summary. The exit code: whether an expectation failed, or its run or HAR could not be saved.
+async fn end_session(c: &Client, name: &str, har: Option<&std::path::Path>, share: bool, run_id: Option<&str>) -> Result<i32> {
+    // The HAR comes back with the end itself, from the same flow log as the summary. It is staged first
+    // (a bad path fails while the session still exists) and only a complete file replaces one at the path.
+    let staged = har.map(|p| client::Staged::stage(p, true).with_context(|| format!("{} (the session was not ended)", p.display()))).transpose()?;
+    if share && !client::supports(c, "har_share").await? {
+        anyhow::bail!("this daemon can't make a share-safe HAR (it is older than this CLI); the session was not ended");
+    }
+    let query = client::query(&[
+        ("har", staged.is_some().then(|| "1".into())),
+        ("share", share.then(|| "1".into())),
+        ("run_id", run_id.map(str::to_string)),
+    ]);
+    let mut v = c.ok("DELETE", &format!("/v1/sessions/{name}?{query}"), None).await?;
+    let doc = v.as_object_mut().and_then(|o| o.remove("har"));
+    if !client::is_end_summary(&v, name) {
+        // Not echoed: a malformed reply can hold evidence (a partial HAR).
+        anyhow::bail!("the daemon's reply is not the summary of session {name}, so the outcome is unknown (the session may have ended)");
+    }
+    let mut summary = client::summary_fields(&v);
+    let mut code = if v["expectations"].as_array().is_some_and(|e| e.iter().any(|x| x["passed"] == false)) { SAID_NO } else { 0 };
+    if run_id.is_some() {
+        summary["run"] = v["run"].take();
+        if summary["run"]["state"] != "saved" {
+            code = worse(code, COULD_NOT);
+        }
+    }
+    print(&summary);
+    client::nothing_seen(&summary).iter().for_each(|w| eprintln!("{w}"));
+    if let (Some(path), Some(staged)) = (har, staged) {
+        match doc.ok_or("the daemon returned no HAR (is it older than this CLI?)").and_then(|d| client::har_problem(&d, share).map_or(Ok(d), Err)) {
+            Ok(doc) => match staged.publish(&(serde_json::to_string_pretty(&doc)? + "\n")) {
+                Ok(()) => eprintln!("{} entries -> {}", doc["log"]["entries"].as_array().map_or(0, Vec::len), path.display()),
+                Err(e) => {
+                    eprintln!("could not write {}: {e}", path.display());
+                    code = worse(code, COULD_NOT);
+                }
+            },
+            Err(why) => {
+                eprintln!("{why}; {} was not written", path.display());
+                code = worse(code, COULD_NOT);
+            }
+        }
+    }
+    Ok(code)
+}
+
 fn text(v: &Value) -> &str {
     v.as_str().unwrap_or("?")
+}
+
+/// A rules file for the daemon. It gets JSON, so what only the file shows is said here.
+fn read_rules(file: &std::path::Path) -> Result<String> {
+    let document = client::read_document(file)?;
+    for w in fault_proxy::yaml::warnings(&std::fs::read_to_string(file)?) {
+        eprintln!("WARNING: {}: {w}", file.display());
+    }
+    Ok(document)
 }
 
 fn print(v: &Value) {
@@ -460,16 +657,28 @@ fn print(v: &Value) {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    let cli = Cli::parse();
+async fn main() {
+    if let Err(e) = run(Cli::parse()).await {
+        eprintln!("Error: {e:?}");
+        std::process::exit(match e.downcast_ref::<client::Refused>().map(|r| r.status) {
+            Some(408) => SAID_NO, // a wait ran out
+            Some(400) => WRONGLY_ASKED,
+            None if e.is::<Usage>() => WRONGLY_ASKED,
+            _ => COULD_NOT,
+        });
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
     // Every session name the CLI sends ends up in a URL: refuse anything the daemon wouldn't accept, up front.
-    let named = match &cli.command {
-        Command::Session { action: SessionAction::New { name, .. } | SessionAction::End { name, .. } } => Some(name.as_str()),
-        Command::Device { action: DeviceAction::Attach { session, .. } } => session.as_deref(),
-        _ => None,
+    let named: Vec<&str> = match &cli.command {
+        Command::Session { action: SessionAction::New { name, .. } } => vec![name],
+        Command::Session { action: SessionAction::End { names, .. } } => names.iter().map(String::as_str).collect(),
+        Command::Device { action: DeviceAction::Attach { session, .. } } => session.iter().map(String::as_str).collect(),
+        _ => vec![],
     };
     for name in std::iter::once(cli.session.as_str()).chain(named) {
-        fault_proxy::sessions::check_name(name).map_err(anyhow::Error::msg)?;
+        fault_proxy::sessions::check_name(name).map_err(Usage)?;
     }
     let dir = client::config_dir();
     let session = format!("/v1/sessions/{}", cli.session);
@@ -483,17 +692,29 @@ async fn main() -> Result<()> {
                 None => None,
             };
             if let Some(up) = &upstream_proxy {
-                fault_proxy::upstream::check_address(up).map_err(anyhow::Error::msg)?;
+                fault_proxy::upstream::check_address(up).map_err(|e| Usage(e.to_string()))?;
             }
             let base = ProxyConfig {
-                bind: bind.parse().with_context(|| format!("--bind {bind}: not an IP address"))?,
+                bind: bind.parse().map_err(|_| Usage(format!("--bind {bind}: not an IP address")))?,
                 upstream_proxy,
                 upstream_ca,
                 started_by,
                 config_dir: dir.clone(),
                 ..Default::default()
             };
-            serve(&dir, base, port, control_port, rules_file, seed, wireguard.then_some(wg_port)).await
+            std::panic::set_hook(Box::new(log::panicked));
+            let ended = {
+                let _last = log::LastLines;
+                let ended = serve(&dir, base, port, control_port, rules_file, seed, wireguard.then_some(wg_port)).await;
+                if let Err(e) = &ended {
+                    log::err(format!("Error: {e:?}"));
+                }
+                ended
+            };
+            if ended.is_err() {
+                std::process::exit(COULD_NOT); // returned, it would be printed by Rust, which waits for the reader
+            }
+            Ok(())
         }
         Command::Doctor { json } => {
             let client = Client::from_env(&dir).ok();
@@ -550,7 +771,7 @@ async fn main() -> Result<()> {
                 }
                 DeviceAction::Detach { serial } => {
                     let (e, note) = device::detach(&dir, &serial)?;
-                    println!("{serial}: proxy back to {:?}", if e.previous_proxy.is_empty() { ":0" } else { &e.previous_proxy });
+                    println!("{serial}: proxy back to {}", device::previous_setting(&e.previous_proxy));
                     if let Some(note) = note {
                         // Undone, but a person should look: exit 1 so an unattended run notices.
                         eprintln!("{serial}: {note}");
@@ -586,19 +807,30 @@ async fn main() -> Result<()> {
         }
         Command::Fixture { action: FixtureAction::FromFlow { id, out } } => {
             let c = Client::from_env(&dir)?;
+            // Staged first: a file already there may hold an edit.
+            let staged = client::Staged::stage(&out, false).with_context(|| format!("{}", out.display()))?;
             let cap = c.ok("GET", &format!("{session}/flows/{id}/body"), None).await?;
-            std::fs::write(&out, serde_json::to_string_pretty(&cap["body"])? + "\n").with_context(|| format!("write {}", out.display()))?;
+            staged.publish(&(serde_json::to_string_pretty(&cap["body"])? + "\n")).with_context(|| format!("write {}", out.display()))?;
             let redacted: Vec<&str> = cap["redacted"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect();
+            // A rules file finds its fixtures under its own folder only.
+            let below = out.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+            let (folder, fixture) = if below { ("this folder".into(), out.clone()) } else {
+                (out.parent().unwrap_or(&out).display().to_string(), out.file_name().map(PathBuf::from).unwrap_or_default())
+            };
+            let path = match cap["path"].as_str().and_then(|p| fault_proxy::change::literal(p, |_| false)) {
+                Some(pattern) => format!("path_regex: {}", Value::String(pattern)),
+                None => format!("path: {}", cap["path"]),
+            };
             println!(
-                "# {} written{}\n# The match holds the real host and path: put {{id}} in place of an id before arming this in a session you save.\n- id: fixture-{id}\n  match: {{ host: {}, method: {}, path: {} }}\n  respond: {{ status: {}, body_file: {} }}",
+                "# {} written{}\n# Save these rules in {folder}: body_file is looked up from there.\n# The match holds the real host and path: put {{id}} in place of an id before arming this in a session you save.\nversion: 1\ntargets: [{}]\nrules:\n  - id: fixture-{id}\n    match: {{ host: {}, method: {}, {path} }}\n    respond: {{ status: {}, body_file: {} }}",
                 out.display(),
                 if redacted.is_empty() { String::new() } else { format!("; redacted: {}", redacted.join(", ")) },
                 // JSON strings are valid YAML, quoted and escaped whatever the path holds.
                 cap["host"],
+                cap["host"],
                 cap["method"],
-                cap["path"],
                 cap["status"],
-                Value::String(out.display().to_string())
+                Value::String(fixture.display().to_string())
             );
             Ok(())
         }
@@ -637,53 +869,26 @@ async fn main() -> Result<()> {
             match action {
                 SessionAction::New { name, peer, source, port, rules: file, seed, ttl, capture_bodies, no_cache, save_run, label } => {
                     anyhow::ensure!(!save_run || client::supports(&c, "saved_runs_v1").await?, "daemon does not support saved runs");
-                    let document = file.map(|f| client::read_document(&f)).transpose()?;
+                    let document = file.map(|f| read_rules(&f)).transpose()?;
                     let body = json!({"name": name, "save_run": save_run, "label": label, "client": {"wireguard_peer": peer, "source": source, "port": port}, "seed": seed, "document": document, "ttl_secs": ttl, "capture_bodies": capture_bodies, "no_cache": no_cache});
                     print(&c.ok("POST", "/v1/sessions", Some(&body.to_string())).await?);
                 }
                 SessionAction::List => print(&c.ok("GET", "/v1/sessions", None).await?),
-                SessionAction::End { name, har, share, run_id } => {
-                    // The HAR comes back with the end itself, from the same flow log as the summary. It is staged first
-                    // (a bad path fails while the session still exists) and only a complete file replaces one at the path.
-                    let staged = har.as_ref().map(|p| client::Staged::stage(p, true).with_context(|| format!("{} (the session was not ended)", p.display()))).transpose()?;
-                    if share && !client::supports(&c, "har_share").await? {
-                        anyhow::bail!("this daemon can't make a share-safe HAR (it is older than this CLI); the session was not ended");
+                SessionAction::End { names, har, share, run_id } => {
+                    if names.len() > 1 && (har.is_some() || run_id.is_some()) {
+                        use clap::CommandFactory as _;
+                        Cli::command().error(clap::error::ErrorKind::ArgumentConflict, "--har and --run-id are for one session at a time").exit();
                     }
-                    let query = client::query(&[
-                        ("har", staged.is_some().then(|| "1".into())),
-                        ("share", share.then(|| "1".into())),
-                        ("run_id", run_id.clone()),
-                    ]);
-                    let mut v = c.ok("DELETE", &format!("/v1/sessions/{name}?{query}"), None).await?;
-                    let doc = v.as_object_mut().and_then(|o| o.remove("har"));
-                    if !client::is_end_summary(&v, &name) {
-                        // Not echoed: a malformed reply can hold evidence (a partial HAR).
-                        anyhow::bail!("the daemon's reply is not the summary of session {name}, so the outcome is unknown (the session may have ended)");
+                    let mut code = 0;
+                    for name in &names {
+                        // One that can't be ended doesn't keep the others open.
+                        code = worse(code, end_session(&c, name, har.as_deref(), share, run_id.as_deref()).await.unwrap_or_else(|e| {
+                            eprintln!("Error: {e:?}");
+                            COULD_NOT
+                        }));
                     }
-                    let mut summary = client::summary_fields(&v);
-                    let mut failed = v["expectations"].as_array().is_some_and(|e| e.iter().any(|x| x["passed"] == false));
-                    if run_id.is_some() {
-                        summary["run"] = v["run"].take();
-                        failed |= summary["run"]["state"] != "saved";
-                    }
-                    print(&summary);
-                    if let (Some(path), Some(staged)) = (har, staged) {
-                        match doc.ok_or("the daemon returned no HAR (is it older than this CLI?)").and_then(|d| client::har_problem(&d, share).map_or(Ok(d), Err)) {
-                            Ok(doc) => match staged.publish(&(serde_json::to_string_pretty(&doc)? + "\n")) {
-                                Ok(()) => eprintln!("{} entries -> {}", doc["log"]["entries"].as_array().map_or(0, Vec::len), path.display()),
-                                Err(e) => {
-                                    eprintln!("could not write {}: {e}", path.display());
-                                    failed = true;
-                                }
-                            },
-                            Err(why) => {
-                                eprintln!("{why}; {} was not written", path.display());
-                                failed = true;
-                            }
-                        }
-                    }
-                    if failed {
-                        std::process::exit(1);
+                    if code != 0 {
+                        std::process::exit(code);
                     }
                 }
             }
@@ -695,6 +900,7 @@ async fn main() -> Result<()> {
                 PeerAction::Add { name, endpoint: e } => {
                     // The endpoint first: a typo must not leave a peer behind that blocks the corrected retry.
                     let at = endpoint(&e)?;
+                    wireguard::check_name(&name).map_err(Usage)?;
                     show_peer(&dir, &wireguard::add_peer(&dir, &name)?, at)?
                 }
                 PeerAction::Config { name, endpoint: e } => {
@@ -716,13 +922,17 @@ async fn main() -> Result<()> {
         }
         Command::Rules { action: RulesAction::Explain { file, method, url, headers, body, flow: None } } => {
             let (Some(file), Some(method), Some(url)) = (file, method, url) else { anyhow::bail!("needs FILE METHOD URL, or --flow ID") };
-            let doc = rules::parse(&client::read_document(&file)?).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
-            print(&fault_proxy::engine::explain_request(&doc, &method, &url, &headers, body.as_deref()).map_err(anyhow::Error::msg)?);
+            let doc = rules::parse(&read_rules(&file)?).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+            print(&fault_proxy::engine::explain_request(&doc, &method, &url, &headers, body.as_deref()).map_err(Usage)?);
             Ok(())
         }
         Command::Lint { file } => {
+            std::fs::read(&file).with_context(|| format!("read {}", file.display()))?;
             // The same reading as arm and session new: fixtures included, so a missing one fails here first.
-            let text = client::read_document(&file)?;
+            let text = read_rules(&file).unwrap_or_else(|e| {
+                eprintln!("{e:#}");
+                std::process::exit(SAID_NO)
+            });
             match rules::parse(&text) {
                 Ok(doc) => {
                     println!("{}: valid, {} rules, {} expectations", file.display(), doc.rules.len(), doc.expect.len());
@@ -730,7 +940,7 @@ async fn main() -> Result<()> {
                 }
                 Err(e) => {
                     eprintln!("{}:\n{e}", file.display());
-                    std::process::exit(1);
+                    std::process::exit(SAID_NO);
                 }
             }
         }
@@ -768,18 +978,15 @@ async fn main() -> Result<()> {
                     print(&json!({"health": health, "summary": summary}));
                 }
                 Command::Arm { file } => {
-                    let text = client::read_document(&file)?;
+                    let text = read_rules(&file)?;
                     print(&c.ok("POST", &format!("{session}/scenarios"), Some(&text)).await?);
                 }
-                Command::Disarm { id, all } => match (id, all) {
-                    (Some(id), false) => {
-                        anyhow::ensure!(rules::valid_id(&id), "{id:?} is not a rule id");
-                        print(&c.ok("DELETE", &format!("{session}/rules/{id}"), None).await?)
-                    }
-                    (None, true) => print(&c.ok("DELETE", &format!("{session}/rules"), None).await?),
-                    _ => anyhow::bail!("give a rule id or --all"),
-                },
-                Command::Flows { limit, host, outcome, path, method, status, rule, since } => {
+                Command::Disarm { id: Some(id), .. } => {
+                    anyhow::ensure!(rules::valid_id(&id), Usage(format!("{id:?} is not a rule id")));
+                    print(&c.ok("DELETE", &format!("{session}/rules/{id}"), None).await?)
+                }
+                Command::Disarm { .. } => print(&c.ok("DELETE", &format!("{session}/rules"), None).await?),
+                Command::Flows { limit, host, outcome, path, method, status, rule, since, follow, json } => {
                     let q = fault_proxy::client::query(&[
                         ("limit", Some(limit.to_string())),
                         ("host", host),
@@ -790,7 +997,31 @@ async fn main() -> Result<()> {
                         ("rule", rule),
                         ("since", since.map(|s| s.to_string())),
                     ]);
-                    print(&c.ok("GET", &format!("{session}/flows?{q}"), None).await?)
+                    if follow {
+                        let filter = fault_proxy::flows::FlowFilter::from_query(&q).map_err(Usage)?;
+                        if !client::supports(&c, "flow_stream").await? {
+                            anyhow::bail!("this daemon is too old for --follow: restart it with this version");
+                        }
+                        // In a task of its own: writing to a reader that has stalled blocks this one.
+                        tokio::spawn(async {
+                            if tokio::signal::ctrl_c().await.is_ok() {
+                                std::process::exit(0);
+                            }
+                        });
+                        return fault_proxy::follow::print(&c, &cli.session, filter, json, std::io::stdout(), std::io::stderr()).await;
+                    }
+                    let v = c.ok("GET", &format!("{session}/flows?{q}"), None).await?;
+                    let flows: Vec<fault_proxy::flows::Flow> = serde_json::from_value(v["flows"].clone())?;
+                    if json {
+                        print(&v);
+                    } else {
+                        flows.iter().for_each(|f| println!("{}", fault_proxy::follow::line(f)));
+                    }
+                    if flows.is_empty() {
+                        eprintln!("session {} has no such request", cli.session);
+                    } else if flows.len() >= limit.min(1000) {
+                        eprintln!("{} shown, and there may be more: see --limit", flows.len());
+                    }
                 }
                 Command::Flow { id, curl } => {
                     let v = c.ok("GET", &format!("{session}/flows/{id}"), None).await?;
@@ -800,19 +1031,23 @@ async fn main() -> Result<()> {
                         (false, _) => print(&v["flow"]),
                     }
                 }
-                Command::Change { id, body, status, print: only_print } => {
+                Command::Change { id, body, status, name, print: only_print } => {
                     let body: Option<Value> = match body {
                         Some(f) => Some(serde_json::from_str(&std::fs::read_to_string(&f).with_context(|| format!("read {}", f.display()))?).with_context(|| format!("{} is not JSON", f.display()))?),
                         None => None,
                     };
-                    let mut change = json!({"status": status, "arm": !only_print});
+                    let mut change = json!({"status": status, "id": name, "arm": !only_print});
                     if let Some(body) = body {
                         change["body"] = body;
                     }
                     let v = c.ok("POST", &format!("{session}/flows/{id}/change"), Some(&change.to_string())).await?;
-                    print(if only_print { &v["rule"] } else { &v });
+                    if only_print {
+                        print(&json!({"version": 1, "targets": [v["rule"]["match"]["host"]], "rules": [v["rule"]]}));
+                    } else {
+                        print(&v);
+                    }
                 }
-                Command::Capture { state } => print(&c.ok("POST", &format!("{session}/capture"), Some(&json!({"on": state == "on"}).to_string())).await?),
+                Command::Capture { state, turn } => print(&c.ok("POST", &format!("{session}/capture"), Some(&json!({"on": state == "on", "turn": turn}).to_string())).await?),
                 Command::Har { out, share } => {
                     let staged = out.as_ref().map(|p| client::Staged::stage(p, true).with_context(|| format!("{}", p.display()))).transpose()?;
                     let har = c.ok("GET", &format!("{session}/har{}", if share { "?share=1" } else { "" }), None).await?;
@@ -831,6 +1066,12 @@ async fn main() -> Result<()> {
                 Command::Verify => {
                     let v = c.ok("POST", &format!("{session}/verify"), None).await?;
                     print(&v);
+                    client::nothing_seen(&v).iter().for_each(|w| eprintln!("{w}"));
+                    // Asked of the list: an older daemon calls none a pass.
+                    if v["expectations"].as_array().is_none_or(Vec::is_empty) {
+                        eprintln!("Error: session {} has no expectations, so nothing was checked: add one, or name the session with --session", cli.session);
+                        std::process::exit(SAID_NO);
+                    }
                     if v.get("passed") != Some(&Value::Bool(true)) {
                         std::process::exit(1);
                     }
@@ -840,6 +1081,8 @@ async fn main() -> Result<()> {
                     if let Some(m) = method {
                         matcher["method"] = json!(m);
                     }
+                    let problems = rules::check_match(&serde_json::from_value(matcher.clone())?);
+                    anyhow::ensure!(problems.is_empty(), Usage(problems.join("; ")));
                     let body = json!({"match": matcher, "count": count, "timeout_ms": timeout_ms}).to_string();
                     print(&c.ok("POST", &format!("{session}/wait"), Some(&body)).await?);
                 }
@@ -866,18 +1109,36 @@ async fn main() -> Result<()> {
     }
 }
 
+/// Each forwarded request holds two files, and macOS starts a program with room for 256.
+fn raise_file_limit() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    const WANTED: u64 = 10_240; // the most macOS gives without a change to the system
+    let now = getrlimit(Resource::Nofile);
+    let wanted = now.maximum.map_or(WANTED, |max| max.min(WANTED));
+    if now.current.is_some_and(|n| n < wanted)
+        && let Err(e) = setrlimit(Resource::Nofile, Rlimit { current: Some(wanted), maximum: now.maximum })
+    {
+        log::err(format!("can't raise the limit on open files, so many connections at once may have to wait: {e}"));
+    }
+}
+
+#[deny(clippy::print_stdout, clippy::print_stderr)] // they wait for the reader: use `log`
 async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port: u16, rules_file: Option<PathBuf>, seed: u64, wg_port: Option<u16>) -> Result<()> {
     let bind = base.bind;
+    raise_file_limit();
     match simulator::recover(dir, std::time::Duration::from_secs(3)) {
         Ok(None) => {}
-        Ok(Some(u)) => eprintln!("a Simulator route was left behind. {}", undone(&u)),
-        Err(e) => eprintln!("a Simulator route was left behind and is NOT undone ({e:#}): fault-proxy restore"),
+        Ok(Some(u)) => log::err(format!("a Simulator route was left behind. {}", undone(&u))),
+        Err(e) => log::err(format!("a Simulator route was left behind and is NOT undone ({e:#}): fault-proxy restore")),
     }
     let ca = Arc::new(Ca::load_or_create(&dir.join("ca.pem"))?);
     let secret = control::load_or_create_secret(&dir.join("control-secret"))?;
     let (doc, rules_dir) = match &rules_file {
         Some(f) => {
             let text = std::fs::read_to_string(f).with_context(|| format!("read {}", f.display()))?;
+            for w in fault_proxy::yaml::warnings(&text) {
+                log::err(format!("WARNING: {}: {w}", f.display()));
+            }
             (rules::parse(&text).map_err(|e| anyhow::anyhow!("{}:\n{e}", f.display()))?, f.parent().map(PathBuf::from).unwrap_or_default())
         }
         None => (rules::Document { version: 1, ..Default::default() }, PathBuf::from(".")),
@@ -894,7 +1155,7 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port
                 tick.tick().await;
                 let ended = shared.sessions.lock().map(|mut s| s.expire(Instant::now())).unwrap_or_default();
                 for name in ended {
-                    eprintln!("session {name} ended: idle past its ttl");
+                    log::err(format!("session {name} ended: idle past its ttl"));
                 }
                 simulator::tick(&shared).await;
             }
@@ -905,7 +1166,7 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port
     // The control API is loopback-only, whatever the proxy binds to.
     let control_listener = TcpListener::bind(("127.0.0.1", control_port)).await.with_context(|| format!("bind control 127.0.0.1:{control_port}"))?;
     let control = Arc::new(Control { shared: shared.clone(), secret, proxy_addr, control_addr: control_listener.local_addr()? });
-    println!(
+    log::out(format!(
         "fault-proxy {}\n  proxy    {proxy_addr} (HTTP CONNECT)\n  control  {} (bearer secret in {})\n  CA       {} (sha256 {})\n  rules    {}",
         env!("CARGO_PKG_VERSION"),
         control_listener.local_addr()?,
@@ -913,13 +1174,13 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port
         dir.join("ca.pem").display(),
         control::fingerprint(ca.cert_der()),
         rules_file.map(|f| f.display().to_string()).unwrap_or_else(|| "none (arm some with `fault-proxy arm`)".into()),
-    );
+    ));
     let wireguard = async {
         let Some(wg_port) = wg_port else { return std::future::pending::<Result<()>>().await };
         let peers = fault_proxy::wireguard::list_peers(dir)?;
         let core = Arc::new(fault_proxy::wireguard::WgCore::new(fault_proxy::wireguard::server_secret(dir)?, &peers)?);
         let socket = tokio::net::UdpSocket::bind(("0.0.0.0", wg_port)).await.with_context(|| format!("bind WireGuard UDP {wg_port}"))?;
-        println!("  wireguard udp {wg_port}, {} peer(s): {}  (CA for phones: http://10.66.0.1/ca.crt)", peers.len(), peers.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", "));
+        log::out(format!("  wireguard udp {wg_port}, {} peer(s): {}  (CA for phones: http://10.66.0.1/ca.crt)", peers.len(), peers.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")));
         fault_proxy::wireguard::serve(socket, core, shared.clone()).await
     };
     use tokio::signal::unix::{SignalKind, signal};
@@ -934,12 +1195,93 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port
         _ = terminate.recv() => Ok(()),
         _ = async { match &mut hangup { Some(h) => h.recv().await, None => std::future::pending().await } } => Ok(()),
     };
-    let said = match simulator::detach(&shared).await {
-        Ok(None) => return ended,
-        Ok(Some(u)) => format!("Simulator detached. {}", undone(&u)),
-        Err(e) => format!("the Simulator's route is NOT undone ({e:#}): fault-proxy restore"),
-    };
-    // Not eprintln, which panics when the terminal it would print to has closed.
-    let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("{said}\n").as_bytes());
+    match simulator::detach(&shared).await {
+        Ok(None) => {}
+        Ok(Some(u)) => log::err(format!("Simulator detached. {}", undone(&u))),
+        Err(e) => log::err(format!("the Simulator's route is NOT undone ({e:#}): fault-proxy restore")),
+    }
     ended
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory as _;
+
+    #[test]
+    fn every_command_and_argument_says_what_it_is_for() {
+        fn silent(c: &clap::Command, name: &str, out: &mut Vec<String>) {
+            if c.get_about().is_none() {
+                out.push(name.into());
+            }
+            out.extend(c.get_arguments().filter(|a| a.get_help().is_none()).map(|a| format!("{name} {}", a.get_id())));
+            c.get_subcommands().for_each(|s| silent(s, &format!("{name} {}", s.get_name()), out));
+        }
+        let mut out = Vec::new();
+        silent(&Cli::command(), "fault-proxy", &mut out);
+        assert!(out.is_empty(), "no help for: {out:#?}");
+    }
+
+    /// What is written `like this` or in a block of code, a line each.
+    fn code(text: &str) -> Vec<String> {
+        let blocks = text.split("```").enumerate();
+        blocks.flat_map(|(i, t)| if i % 2 == 1 { t.lines().skip(1).map(str::to_string).collect::<Vec<_>>() } else { t.split('`').skip(1).step_by(2).map(|s| s.replace('\n', " ")).collect() }).collect()
+    }
+
+    /// Why a line of code that is a command of ours would not run. A command is written with `fault-proxy` in front.
+    fn wrong(line: &str) -> Option<String> {
+        let mut root = Cli::command();
+        root.build(); // adds --help and --version
+        let mut words = line.split_whitespace().skip_while(|w| *w != "fault-proxy").skip(1).peekable();
+        words.peek()?;
+        let (mut at, mut value) = (&root, false);
+        for word in words.take_while(|w| !w.starts_with('#') && !["|", "&&", "||", ";"].contains(w)) {
+            let word = word.trim_matches(['[', ']', ',', ')', '.']);
+            if let Some(flag) = word.strip_prefix("--") {
+                let known = |c: &clap::Command| c.get_arguments().find(|a| a.get_long() == Some(flag)).map(|a| a.get_action().takes_values());
+                match known(at).or_else(|| known(&root)) {
+                    Some(takes) => value = takes,
+                    None => return Some(format!("{line}: {} has no --{flag}", at.get_name())),
+                }
+            } else if !std::mem::take(&mut value) && at.has_subcommands() {
+                match at.get_subcommands().find(|c| c.get_name() == word) {
+                    Some(next) => at = next,
+                    None => return Some(format!("{line}: {} has no command {word}", at.get_name())),
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn the_skill_and_the_mcp_page_name_only_what_exists() {
+        let skill = include_str!("../skills/fault-proxy/SKILL.md");
+        let page = include_str!("../docs/spec/03-mcp.md");
+        assert!(skill.contains(concat!("**", env!("CARGO_PKG_VERSION"), "**")), "the skill says which version it describes: check it against this one");
+        assert_eq!([wrong("fault-proxy flows --follow"), wrong("x"), wrong("fault-proxy --session S mark  # now")], [None, None, None]);
+        assert!(wrong("fault-proxy flow --follow").is_some() && wrong("fault-proxy session begin x").is_some() && wrong("fault-proxy --session S marks").is_some());
+
+        let tools = fault_proxy::mcp::FaultProxyMcp::tools();
+        // Rule fields, what the API replies, and what the tools take: the other words written like a tool's name.
+        let args: String = tools.iter().map(|t| serde_json::to_string(&t.input_schema).unwrap()).collect();
+        let words = [include_str!("../schema/rules.schema.json"), include_str!("../adapters/npm/test/replies.json"), &args];
+        let names = |text: &str| code(text).iter().flat_map(|c| c.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')).filter(|w| w.contains('_') && w.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')).map(str::to_string).collect::<std::collections::BTreeSet<_>>();
+        let unknown: Vec<_> = names(skill).into_iter().filter(|n| !tools.iter().any(|t| t.name == *n) && !words.iter().any(|w| w.contains(&format!("\"{n}\"")))).collect();
+        assert!(unknown.is_empty(), "the skill names a tool or a field that doesn't exist: {unknown:?}");
+        let broken: Vec<_> = code(skill).iter().chain(&code(page)).filter_map(|l| wrong(l)).collect();
+        assert!(broken.is_empty(), "{broken:#?}");
+        // A command without `fault-proxy` in front wouldn't be checked.
+        let bare: Vec<_> = code(skill).into_iter().filter(|l| l.split_once(' ').is_some_and(|(first, rest)| Cli::command().get_subcommands().any(|c| c.get_name() == first) && (rest.contains("--") || rest.split(' ').next().is_some_and(|w| w.chars().all(char::is_alphabetic))))).collect();
+        assert!(bare.is_empty(), "write the whole command: {bare:?}");
+
+        let example = skill.split("```yaml\n").nth(1).unwrap().split("```").next().unwrap();
+        rules::parse(example).unwrap();
+
+        // The page lists every tool there is, and no other.
+        let (_, listed) = page.split_once("## Tools").unwrap();
+        let listed = listed.split("\n## ").next().unwrap();
+        let rows: std::collections::BTreeSet<_> = listed.lines().filter_map(|l| l.strip_prefix("| `")?.split_once('`')).map(|(n, _)| n.to_string()).collect();
+        assert_eq!(rows, tools.iter().map(|t| t.name.to_string()).collect());
+    }
 }

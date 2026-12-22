@@ -42,7 +42,8 @@ debug-only override (it does nothing in release builds):
 ```
 
 - **Emulator:** `fault-proxy device attach SERIAL --session S --ca` sets the proxy and installs the CA (it needs
-  a rooted image, such as Google APIs, not Google Play). `device detach` or `restore` undoes both.
+  a rooted image, such as Google APIs, not Google Play). `device detach` or `restore` undoes both. A Chrome that has already refused
+  fault-proxy's certificate goes on refusing it until you close Chrome fully and open it again.
 - **Real phone:** install the downloaded CA under Settings > Security > Encryption & credentials > Install a
   certificate > CA certificate (the wording varies by maker), then `device attach SERIAL --session S` over USB
   or WireGuard mode over Wi-Fi.
@@ -52,11 +53,20 @@ debug-only override (it does nothing in release builds):
 For a real phone that should send everything (even apps that ignore the Wi-Fi proxy) through fault-proxy:
 
 1. `fault-proxy wg peer add pixel --endpoint <this Mac's LAN IP>` prints a QR code and writes a `.conf`.
-   One peer per phone: two phones on one config can't be told apart.
+   One peer per phone: two phones on one config can't be told apart. A phone added while the daemon runs is served only after you restart the daemon.
 2. Import it into the phone's WireGuard app (scan the QR), and start `fault-proxy serve --wireguard`.
 3. `fault-proxy session new pixel --peer pixel --rules app.yaml`: the session follows the peer, not a port.
 4. Turn the tunnel on, open `http://10.66.0.1/ca.crt` to get the CA, and trust it (Android above, iOS below).
-5. When done: turn the tunnel off and `fault-proxy session end pixel`.
+5. When done: turn the tunnel off first, then `fault-proxy session end pixel`. Without the session, the phone's writes reach the real API.
+
+What is different for the phone while the tunnel is on:
+
+- **No IPv6.** Names get IPv4 addresses only, and the config takes IPv6 into the tunnel, where it is dropped, so that nothing goes around
+  fault-proxy. An app or a server that has only IPv6 doesn't work. **A config made by 0.3.0 lacks this, and `doctor` warns:** print it again with
+  `fault-proxy wg peer config pixel --endpoint <LAN IP>` and import it in place of the old one.
+- **A target's plain `http://` is closed.** Use `https`. So is another host's connection once a request on it names a target.
+- **No `HTTPS` DNS records,** so apps don't use Encrypted Client Hello, which hides the host's name. An app that looks names up over HTTPS
+  by itself can still use it. If `flows` shows `cloudflare-ech.com` and not your host, that is why: turn off secure DNS in that app.
 
 ## iOS
 

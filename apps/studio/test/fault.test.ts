@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Flow, FlowExplained, RuleStatus } from "../../../adapters/npm/src/contract.ts";
-import { checked, fromStudio, join, promise, served, settle, standing, template, worked, type Armed, type Check, type Wanted } from "../src/fault.ts";
+import { checked, fromStudio, holds, join, promise, served, settle, standing, template, worked, type Armed, type Check, type Wanted } from "../src/fault.ts";
 
 const wanted = (more: Partial<Wanted> = {}): Wanted => ({ host: "api.example.com", method: "GET", path: "/v1/bills/{id}", fault: { kind: "error", status: 503 }, once: true, ...more });
 const slow = { kind: "slow", ms: 5000 } as const;
@@ -42,6 +42,17 @@ test("what comes after is what zesty says, not a guess", () => {
   assert.match(promise(wanted(), null).after, /can’t say/);
   assert.match(promise(wanted({ method: "POST" }), blocked).after, /is blocked, as it is now/);
   assert.match(promise(wanted({ method: "POST" }), now("handled by stub", { write_blocked: true })).after, /handled by stub/);
+});
+
+test("a write that could be sent again for real is failed until undone, never once", () => {
+  const post = (fault: Wanted["fault"], now_: FlowExplained | null, edited = false) => holds({ method: "POST", fault }, now_, edited);
+  const [error, cut] = [{ kind: "error", status: 503 } as const, { kind: "no_connection" } as const];
+  // A broken connection is repeated by the browser itself, whatever the session lets through.
+  for (const now_ of [forwarded, blocked, null]) assert.equal(post(cut, now_), true);
+  // An error is repeated by a tap: that is only safe where the session stops it.
+  assert.deepEqual([post(error, forwarded), post(error, null), post(error, blocked), post(error, blocked, true)], [true, true, false, true]);
+  assert.equal(post(slow, forwarded), false);
+  for (const method of ["GET", "HEAD", "OPTIONS"]) for (const fault of [error, cut, slow]) assert.equal(holds({ method, fault }, forwarded, false), false);
 });
 
 test("with a changed path it promises nothing about the one after, or about what the session lets through", () => {

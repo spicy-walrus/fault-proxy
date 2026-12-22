@@ -96,6 +96,15 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
    A request under way fails, but a write may already have reached the API and the app may send it again.
    A later 403 only describes that attempt. If no data has passed yet, the proxy decrypts the connection instead.
    A new connection can still carry writes unread if no session targets its host or the app uses an untargeted IP address.
+   Over WireGuard, a target's plain `http` is closed (`refused`, with the reason), also when a later request on the same connection names it, and DNS gives phones no IPv6 addresses and
+   no keys for Encrypted Client Hello, which would hide the name. An app that looks names up itself over HTTPS can still get
+   such keys: its connections then show the provider's name, such as `cloudflare-ech.com`, and pass unread.
+   However late a phone's first bytes come over WireGuard, none goes on before they are read for a target's name. Half a TLS hello
+   or CONNECT is waited for, up to 30 s, and then closed (`refused`, with the reason).
+   Only a session with nothing but a port of its own ends when idle, unless you set a limit: its port closes. Once any other has
+   ended, its device's or browser's traffic goes on in `default`: stop the app, or turn the tunnel off, first.
+   A browser sends a request again by itself when a used connection breaks (seen in Chromium). So `fail: { kind: reset }` with `times: 1` is used up
+   without the page noticing, and if `allow_writes` lets the write through, **the second one is real**. Leave out `times` and remove the rule afterwards.
 2. **No blind decryption.** Only `targets` are decrypted. Tunnels to other hosts go to public addresses only
    (never loopback, link-local or private ranges), and resolved addresses are re-checked
    to stop DNS rebinding.
@@ -108,7 +117,7 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
    credentials, personal data and the session's own keys [masked by name](02-control-api.md#what-is-masked) (at capture and again when read or exported). Expectations are counted as each
    request is decided, so nothing they saw can be lost. For `wait`, a targeted session keeps its newest decrypted
    requests in memory (at most 10,000 and about 8 MB of raw request bytes, oldest dropped first; a body over 1 MB
-   is kept without its body), and nothing is written out. Credential headers keep only that they were sent, never
+   is kept without its body, and bodies stay text until a `wait` asks about them), and nothing is written out. Credential headers keep only that they were sent, never
    their value: any whose name contains `auth` (as in `Authorization`), `cookie`, `token`, `secret`, `password`, `passwd`,
    `passcode`, `pwd`, `otp`, `key`, `session`, `signature`, `credential`, `jwt`, `csrf` or `bearer`. It goes by name: a
    secret under any other name is kept. A `wait` can only ask that such a
@@ -149,4 +158,4 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 5. Adapters: npm package with a Mobilewright/Playwright fixture, Maestro snippets.
 6. iOS Simulator: a scoped PAC (built: `simulator attach`), or Proxyman chaining.
 7. **Agent skills** (built: `skills/fault-proxy/SKILL.md`): packaged instructions (Claude Code / Codex `SKILL.md`) that teach an agent the loop: start the
-   daemon, one session per device, arm with `times: 1`, drive the app, `wait_for`, check the UI, `verify`, clean up.
+   daemon, one session per device, arm with `times: 1`, drive the app, `wait_for_flow`, check the UI, `verify`, clean up.

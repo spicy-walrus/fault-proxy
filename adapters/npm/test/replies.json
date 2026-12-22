@@ -1,4 +1,26 @@
 {
+  "CaptureReply": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "capture_bodies": {
+        "description": "Whether answers are kept now. After turning it off with a `turn`: true while somebody else still wants them.",
+        "type": "boolean"
+      },
+      "turn": {
+        "description": "To give back when turning it off. Only in the reply to turning it on.",
+        "format": "uint64",
+        "minimum": 0,
+        "type": [
+          "integer"
+        ]
+      }
+    },
+    "required": [
+      "capture_bodies"
+    ],
+    "title": "CaptureReply",
+    "type": "object"
+  },
   "ChangeReply": {
     "$defs": {
       "Answer": {
@@ -61,6 +83,14 @@
           "exists": {
             "type": [
               "boolean"
+            ]
+          },
+          "fields": {
+            "description": "An object with exactly this many fields.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer"
             ]
           },
           "pointer": {
@@ -188,6 +218,7 @@
             "type": "string"
           },
           {
+            "additionalProperties": false,
             "properties": {
               "regex": {
                 "type": "string"
@@ -325,6 +356,7 @@
             "type": "string"
           },
           {
+            "additionalProperties": false,
             "properties": {
               "present": {
                 "type": "boolean"
@@ -336,6 +368,7 @@
             "type": "object"
           },
           {
+            "additionalProperties": false,
             "properties": {
               "absent": {
                 "type": "boolean"
@@ -595,6 +628,12 @@
         "description": "What happens next, for the person.",
         "type": "string"
       },
+      "replaced": {
+        "description": "The id of a change for the same request that was still waiting and is gone now.",
+        "type": [
+          "string"
+        ]
+      },
       "rule": {
         "$ref": "#/$defs/Rule"
       },
@@ -762,7 +801,7 @@
         "description": "A TLS connection that ended before the client sent anything in it: during the handshake, or right after.",
         "properties": {
           "alert": {
-            "description": "The TLS alert the client answered with. `UnknownCA`, `BadCertificate`, `CertificateUnknown`, `CertificateExpired`,\n`CertificateRevoked`, `UnsupportedCertificate` and `AccessDenied` mean the app refused the certificate: it\ndoesn't trust the CA, or pins its own. Any other means something else went wrong. Absent: the app gave no\nreason. Some refuse a certificate that way, often those that pin their own. An app that cancels a request, never\nuses a connection it opened, or offers no TLS version or cipher we have looks the same. So such an end never\ntakes the place of an alert for the same host.",
+            "description": "The TLS alert the client answered with. `UnknownCA`, `BadCertificate`, `CertificateUnknown`, `CertificateExpired`,\n`CertificateRevoked`, `UnsupportedCertificate` and `AccessDenied` mean the app refused the certificate: it\ndoesn't trust the CA, or pins its own. Any other means something else went wrong. Absent: the app gave no\nreason. Some refuse a certificate that way, often those that pin their own. An app that cancels a request, soon\ncloses a connection it didn't use, or offers no TLS version or cipher we have looks the same. So such an end never\ntakes the place of an alert for the same host. A connection kept open unused for 5 seconds that ends without an alert is no failure, and isn't here.",
             "type": [
               "string"
             ]
@@ -1557,6 +1596,14 @@
               "boolean"
             ]
           },
+          "fields": {
+            "description": "An object with exactly this many fields.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer"
+            ]
+          },
           "pointer": {
             "type": "string"
           }
@@ -1682,6 +1729,7 @@
             "type": "string"
           },
           {
+            "additionalProperties": false,
             "properties": {
               "regex": {
                 "type": "string"
@@ -1819,6 +1867,7 @@
             "type": "string"
           },
           {
+            "additionalProperties": false,
             "properties": {
               "present": {
                 "type": "boolean"
@@ -1830,6 +1879,7 @@
             "type": "object"
           },
           {
+            "additionalProperties": false,
             "properties": {
               "absent": {
                 "type": "boolean"
@@ -2186,6 +2236,7 @@
             "type": "integer"
           },
           {
+            "additionalProperties": false,
             "properties": {
               "max": {
                 "default": null,
@@ -2594,6 +2645,14 @@
   "SessionCreated": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "properties": {
+      "capture_turn": {
+        "description": "With `capture_bodies`: to give back when the answers aren't wanted any more, as turning it on gives.",
+        "format": "uint64",
+        "minimum": 0,
+        "type": [
+          "integer"
+        ]
+      },
       "name": {
         "type": "string"
       },
@@ -2610,6 +2669,13 @@
         "type": [
           "string"
         ]
+      },
+      "warnings": {
+        "description": "About its document: rules that will never be served in it, and why; numbers that are sent without their last zeros.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
       }
     },
     "required": [
@@ -2621,6 +2687,43 @@
   },
   "SessionEnded": {
     "$defs": {
+      "Count": {
+        "anyOf": [
+          {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "max": {
+                "default": null,
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "min": {
+                "default": null,
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "min",
+              "max"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "ExpectationResult": {
         "properties": {
           "count": {
@@ -2633,11 +2736,16 @@
           },
           "passed": {
             "type": "boolean"
+          },
+          "wanted": {
+            "$ref": "#/$defs/Count",
+            "description": "The `count` the expectation asks for."
           }
         },
         "required": [
           "name",
           "count",
+          "wanted",
           "passed"
         ],
         "type": "object"
@@ -2768,6 +2876,18 @@
         "$ref": "#/$defs/Summary"
       },
       "har": true,
+      "passed": {
+        "description": "As in a `VerifyReply`, and so is `requests`.",
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "requests": {
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
       "rules": {
         "items": {
           "$ref": "#/$defs/RuleStatus"
@@ -2780,6 +2900,8 @@
     },
     "required": [
       "ended",
+      "passed",
+      "requests",
       "flows",
       "rules",
       "expectations"
@@ -2816,6 +2938,43 @@
         },
         "type": "object"
       },
+      "Count": {
+        "anyOf": [
+          {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "max": {
+                "default": null,
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "min": {
+                "default": null,
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "min",
+              "max"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "ExpectationResult": {
         "properties": {
           "count": {
@@ -2828,11 +2987,16 @@
           },
           "passed": {
             "type": "boolean"
+          },
+          "wanted": {
+            "$ref": "#/$defs/Count",
+            "description": "The `count` the expectation asks for."
           }
         },
         "required": [
           "name",
           "count",
+          "wanted",
           "passed"
         ],
         "type": "object"
@@ -3095,6 +3259,102 @@
       "warnings"
     ],
     "title": "SimulatorReply",
+    "type": "object"
+  },
+  "VerifyReply": {
+    "$defs": {
+      "Count": {
+        "anyOf": [
+          {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "max": {
+                "default": null,
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "min": {
+                "default": null,
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "min",
+              "max"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ExpectationResult": {
+        "properties": {
+          "count": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "passed": {
+            "type": "boolean"
+          },
+          "wanted": {
+            "$ref": "#/$defs/Count",
+            "description": "The `count` the expectation asks for."
+          }
+        },
+        "required": [
+          "name",
+          "count",
+          "wanted",
+          "passed"
+        ],
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "expectations": {
+        "items": {
+          "$ref": "#/$defs/ExpectationResult"
+        },
+        "type": "array"
+      },
+      "passed": {
+        "description": "Null without expectations: nothing was checked.",
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "requests": {
+        "description": "Requests to this session's targets since it began or was last reset. With 0, a `count: 0` passes though the app\nmay never have reached the proxy.",
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "passed",
+      "expectations",
+      "requests"
+    ],
+    "title": "VerifyReply",
     "type": "object"
   }
 }

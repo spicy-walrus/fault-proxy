@@ -1,107 +1,111 @@
 ---
 name: fault-proxy
-description: Make chosen HTTPS requests from a phone, emulator, simulator, browser or cloud device fail, slow down, hang, reset or return fixtures, to test an app's error and recovery states, using fault-proxy (CLI, MCP server or the npm/Maestro adapters). Use when asked to test what an app does when the API is down, slow, flaky or returns something odd; to mock or rewrite an endpoint on a real device; to run several devices with different faults at once; or when a device behind fault-proxy gets no traffic. Not for load testing or for capturing other people's traffic.
+description: Make chosen HTTPS requests from a phone, emulator, simulator, browser or cloud device fail, slow down, hang, reset or return other answers, to test an app's error and recovery states, using fault-proxy (MCP server, CLI, or the npm/Maestro adapters). Use when asked to test what an app does when the API is down, slow, flaky or returns something odd; to mock, change or rewrite an endpoint's answer on a real device; to run several devices with different faults at once; or when a device behind fault-proxy gets no traffic. Not for load testing or for capturing other people's traffic.
 ---
 
 # fault-proxy
 
-A local HTTPS proxy with a rule engine. Devices reach it as an HTTP proxy or over WireGuard; it decrypts only the
-**target** hosts (its own CA, trusted on the device) and tunnels everything else untouched. Rules decide what a
-matching request gets. Everything is scoped to a **session**: one per device or test.
+This describes **0.4.0**: check `fault-proxy --version`. An older one lacks some of it: `fault-proxy --help` says what it has.
+
+It is a local HTTPS proxy with rules. A device reaches it as its HTTP proxy or over WireGuard. It decrypts only the **target** hosts (the device
+must trust its CA) and passes everything else on unread. Rules belong to a **session**: one per device or test.
+
+## Which tool for which job
+
+The MCP tool first, then the command. Commands act on `--session S`, MCP tools on the session you made or chose last.
+
+| Job | MCP | Command |
+|---|---|---|
+| Is everything ready? | `doctor` | `fault-proxy doctor` |
+| Start a session, **with its targets** | `session_create` with `port: 0` and a `document` | `fault-proxy session new S --port 0 --rules app.yaml` |
+| An error, once | `fault_status` with `times: 1` | `fault-proxy arm FILE` |
+| Slow | `fault_delay` | the same, with `throttle` or `delay_ms` |
+| No connection | `fault_connection`, kind `reset` | the same, with `fail` |
+| A made-up answer | `mock_response` | the same, with `respond` |
+| Empty a list, or change a value, in the real answer. Wait for `outcome: rewritten`; no copy of the changed answer is kept: the screen and that flow are the proof | `rewrite_response` with `set` | the same: `forward: { rewrite: { set: [{ pointer: /bills, value: [] }] } }` |
+| Edit one real answer you have seen | `flow_get` with `include_body`, edit it, `change_answer` | `fault-proxy fixture from-flow ID --out f.json`, edit it, `fault-proxy change ID --body f.json`. Others in the session? Give it an `id` (`--id NAME`), and nobody's change replaces yours |
+| Keep answers for that, before the app asks | `capture_set` | `fault-proxy capture on` |
+| What did the app ask? | `flows_list` | `fault-proxy flows`, or live: `fault-proxy flows --follow` |
+| Was my fault served? | `wait_for_flow` | `fault-proxy wait-flow --rule ID --status 503` |
+| Why did a rule (not) match? | `rules_explain` with `flow` | `fault-proxy rules explain --flow ID` |
+| Undo one, or all | `rule_disarm`, `rule_disarm_all` | `fault-proxy disarm ID`, `fault-proxy disarm --all` |
+| Is a device getting through? | `devices_list` | `fault-proxy device list` |
+| Finish | `verify`, `session_end` | `fault-proxy verify`, `fault-proxy session end S` |
+| Keep a record of the run | `session_create` with `save_run`, `session_end` with its `run_id`; `runs_list`, `run_get` | `fault-proxy session new S --save-run`, `fault-proxy session end S --run-id ID`; `fault-proxy runs list` |
 
 ## The loop
 
-1. **Check first**: `fault-proxy doctor` (MCP: `doctor`). Fix every `FAIL` before driving a device — a stale
-   Wi-Fi proxy, a firewall block or a moved Mac IP all look like "the app is broken" otherwise.
-2. **One session per device** (below). Never arm faults in `default` when more than one device is attached.
-3. **Arm the smallest fault**: one rule with an `id`, `limits: { times: 1 }`, matching one method and path on one
-   host. Not sure it will match? `rules_explain` (CLI `rules explain`) says which rule would handle a request.
-   For one the app already made: `fault-proxy rules explain --flow ID` (nothing is sent or counted).
-4. **Drive the app** to the screen that makes the call.
-5. **Prove the fault was served** before looking at the UI: `wait_for_flow` with that rule's `rule` id and the
-   `status` it answers (CLI `wait-flow --rule ID --status 503`, npm `waitForFlow`). A plain `wait_for` only proves
-   a request arrived: it may have been forwarded after the rule ran out, or hit a different rule. For a `hang`, or a delay
-   longer than the app waits, ask for `outcome: abandoned`: the app gave up, and `duration_ms` says after how long.
-6. **Check the UI**, then the recovery: with `times: 1` the retry is forwarded. Take a mark right before the retry
-   (`flow_mark`; CLI `mark`; npm `mark()`), then `wait_for_flow` with `after` that mark, the host, method and path,
-   `outcome: forwarded` and `status: 200`: only a request started after the mark counts (a background refresh
-   already in flight can't, however late it finishes). It proves a matching request started after the mark, not
-   that the tap sent it (a refresh starting between mark and tap would count too), so take the mark as close to the
-   tap as you can, and check the app shows its recovered state, not only that the error went away.
-7. **`verify`**, then **clean up**: `session end` (or `rule_disarm` the rule you armed), and switch device tunnels
-   or proxies back off. A `verify` with no expectations proves nothing: add one (`expect_add`) for what the test
-   claims, such as "the bills call was made twice".
+1. **`doctor` first** (the daemon is `fault-proxy serve`). Fix every `fail` before driving a device: a stale proxy setting looks just like a broken app.
+2. **Make the session with its targets. No target, no fault:** `session_create` with `document: "version: 1\ntargets: [api.example.com]"`. When you
+   arm something, read the `warnings`: a rule can be armed and never be served. Slow, cut short or rewritten needs the real answer: for a write, only with `allow_writes`.
+3. **Arm the smallest fault:** one method, one path, one host, `times: 1`. To correct a rule, disarm the old id first.
+   **If you want a count, add it now, before the app runs:** `expect_add`, or `expect:` in the document. It counts only what comes after it.
+   Then drive the app to the screen that makes the call.
+4. **Prove it was served before you look at the screen:** `wait_for_flow` with the rule's id and status. With `match` it only shows that a request came. If
+   the fault makes the app wait, ask for `outcome: abandoned`: the app gave up, after `duration_ms`. An app sent to the background reads the same.
+   A fault with no served flow did not happen: say so, and don't report the screen as its result.
+5. **Then the recovery.** If the app tries again by itself: `wait_for_flow` with `outcome: forwarded`, `status: 200`. If you tap: `flow_mark` (`fault-proxy mark`, and pass on its `mark` number only) right before the retry, then the same with `after`,
+   the host, method and path. That proves that a request started after the mark, not that your tap sent it. Check the screen too.
+6. **`verify`, then clean up:** disarm or end the session, and detach the device. `verify` without expectations proves nothing (`passed` is null,
+   and the command exits 1), nor does a `count: 0` when `requests` is 0. An expectation added after the app ran counts 0. For a count you need afterwards, count the flows.
 
-A fault whose rule id never shows up in a served flow did not happen: say so rather than reporting the UI result.
+**Is something sent twice?** Answer the write yourself, so that nothing reaches the API, and count the flows of one tap. Try each kind of trouble: an error answer
+(`respond`), a cut connection (`fail: { kind: reset }`), and no answer (`fail: { kind: hang }`). Apps often retry after the last two only. `truncate` and
+`slow_body` need the real API, so they don't apply to a blocked write. Then check for an idempotency key with a header match.
 
-## Routing a device into its own session
+## Getting a device into its session
 
-| Device | How it reaches fault-proxy | Session |
-|---|---|---|
-| Real phone (any app, ignores proxies too) | WireGuard: `fault-proxy wg peer add NAME --endpoint <mac-ip>`, import on the phone, `serve --wireguard` | `session new S --peer NAME` |
-| Android emulator or USB phone | `fault-proxy device attach SERIAL --session S [--ca]` (journaled; `device detach` before ending the session) | `session new S --port 0` |
-| Browser (Playwright) | context `proxy: { server: session.proxy }` | `createSession(S, { port: 0 })` |
-| BrowserStack App Automate | one BrowserStack Local per lane: `--force-local --force-proxy --local-proxy-host 127.0.0.1 --local-proxy-port <port>`, CA via `customCertificates` | `session new S --port <port>` |
-| Machine on the LAN | its proxy set to `<mac-ip>:8899`, with the daemon started as `serve --bind 0.0.0.0` (it listens on loopback otherwise) | `session new S --source <ip>` |
-| iOS Simulator | shares the Mac's network, one at a time: `fault-proxy --session S simulator attach` (changes a Mac setting: ask first; `simulator detach` after stopping the app), or Proxyman's External Proxy | `session new S --port 0` |
+| Device | Do |
+|---|---|
+| Android emulator | `fault-proxy device attach SERIAL --session S --ca`. Close Chrome fully if it was open. `fault-proxy device detach SERIAL` before the session ends |
+| Android phone on USB | The same without `--ca`: a person installs the CA |
+| Any phone, also apps that ignore a proxy | `fault-proxy wg peer add NAME --endpoint IP`, `fault-proxy serve --wireguard`, `fault-proxy session new S --peer NAME`. A config from before 0.4.0 must be imported again: `fault-proxy wg peer config NAME --endpoint IP` |
+| iOS Simulator | `fault-proxy --session S simulator attach`. It changes a setting of the Mac: ask first |
+| Browser in a test | Its proxy set to the session's port |
+| Cloud devices, the CA per platform | `docs/testable-apps.md` in the repository |
 
-The device must trust the fault-proxy CA (through the proxy: `http://fault-proxy.test/`; over WireGuard,
-`http://10.66.0.1/ca.crt`; as a file: `fault-proxy ca export ca.der`, or `--pem` for curl/Node/Python).
-**Installing a root CA on someone's device is their decision** — ask; never do it on a personal phone unprompted.
+The CA: `http://fault-proxy.test/` through the proxy, `http://10.66.0.1/ca.crt` over WireGuard, or `fault-proxy ca export FILE`. **Trusting it on a device is its
+owner's decision:** ask, and never do it on a personal phone unprompted. On Android, an app's debug build must also allow user CAs.
 
-**Simulator:** Safari, and perhaps web views in apps, can skip the route over HTTP/3 without a word: heed the warnings of `simulator attach`, and see one
-of the app's requests in `flows` first. If the daemon dies while attached, macOS sends the target hosts straight to the real API, past the faults
-and the write block. Stop the app then, and trust no result without a `wait_for_flow`.
+## Rules
 
-## Rules (YAML or JSON; first match wins; one rule armed alone goes first, a document's rules go after those already armed)
+YAML or JSON. The first match wins. A rule armed alone goes first; a document's go after those already armed.
 
 ```yaml
 version: 1
-targets: [api.example.com]            # only these hosts are decrypted; everything else is tunnelled
+targets: [api.example.com]            # names only: no https://, port or path
 rules:
   - id: bills-down
-    match: { host: api.example.com, method: GET, path: /v2/bills }   # "{id}" = one segment, ** = rest (at end)
-    respond: { status: 503, body: { error: maintenance } }            # answer locally
+    match: { host: api.example.com, method: GET, path: "/v2/accounts/{id}/bills" }   # {id}: one segment; /** at the end: the rest
+    respond: { status: 503, body: { error: maintenance } }
     limits: { times: 1 }
 expect:
-  - name: bills requested twice (the fault, then the retry)
-    match: { path: /v2/bills }
-    count: 2
+  - { name: asked again after the error, match: { path: "/v2/accounts/{id}/bills" }, count: 2 }
 ```
 
-Actions (exactly one per rule): `respond` (status, body / body_text / body_file, `sequence` of answers),
-`forward` (`delay_ms`, `response_delay_ms`, `rewrite: { status, merge, set, headers }`, `to: http://localhost:3000` for another
-server: its flows read `rerouted`, and a write needs an `allow_writes` entry with that `host`), `fail` (`kind: reset |
-close | hang | truncate | slow_body | malformed`; `tls_alert`, `h2_rst_stream` and `dns_fail` close the connection
-for now), `throttle` (`latency_ms`, `up_kbps`, `down_kbps`), `block`, `pass`. Limits:
-`times`, `after`, `probability` (seeded, reproducible), `window_ms`. Always `fault-proxy lint FILE` before arming.
+`match` also takes `headers: { Idempotency-Key: { regex: ".+" } }` and `body: [{ pointer: /key, exists: true }]`. Flows never show header values, but a rule or an
+expectation with such a match shows whether one was sent.
 
-To mock with real data, create the session with `capture_bodies` (redacted JSON copies only), drive the app once,
-then `fixture_from_flow` (MCP) or `fault-proxy fixture from-flow ID --out f.json` gives a ready `respond` rule. To change one real answer once, edit that file and run `fault-proxy change ID --body f.json`: values it
-masks stay real. `fault-proxy capture on` starts keeping answers in a running session.
-
-MCP shortcuts arm one rule and return exactly what they armed: `fault_status`, `fault_delay`, `fault_connection`,
-`fault_flaky`, `mock_response`, `rewrite_response`. Each returns an `id` for `rule_disarm`.
+One action per rule: `respond` (or a `sequence` of answers), `forward` (`delay_ms`, `rewrite`, `to` another server), `fail: { kind: reset }` (or `close`,
+`hang`, `malformed`; `truncate` needs `after_bytes`, `slow_body` needs `bytes_per_sec`), `throttle`, `block`, `pass`. Limits: `times`, `after`, `probability`, `window_ms`. All of it: `docs/spec/01-rules.md`.
+Check a document with `rules_lint` (`fault-proxy lint FILE`). Since 0.4.0 it refuses what can't mean what it says: an unknown key, a method that
+doesn't exist, `times: 0`, a rewrite that changes nothing, a pointer without its `/`.
 
 ## Safety
 
-- **Start the session before the app when you can.** Targeting a host closes its unread tunnels. A request
-  under way fails, but a write may already have reached the API and the app may send it again.
-- Decrypted writes get 403 unless their session answers locally or grants `allow_writes`. On shared test
-  accounts target the host and use `respond` to answer locally. Neither `forward` nor `throttle` grants permission.
-- Arming a document into a running session doesn't change its `targets` or `allow_writes`: read the `warnings`
-  it returns, and create the session with the document when you need them.
-- Keep `targets` to the hosts under test. Never add identity providers, payment or third-party hosts to make a
-  test pass.
-- The control secret (`~/.config/fault-proxy/control-secret`) and the CA key are credentials: never print, commit
-  or pass them on a command line others can see (Maestro: `export MAESTRO_FAULT_PROXY_SECRET`, not `-e`). Flows
-  never hold bodies or header values; keep it that way. A HAR to share: `har_export` with `share: true`, and look
-  at it first (names and hosts remain).
-- Two parallel lanes must never sign in as the same test account.
+- **Writes to a target get a 403** unless a rule answers them or the session's `allow_writes` lets them through. "Once" is not enough for a write
+  that is allowed: the app's second try is real. Changing a write's answer to an error holds until you undo it.
+- **A browser sends a request again by itself when a used connection breaks** (seen in Chromium). So `fail: { kind: reset }` with `times: 1` is used up without the page
+  noticing, and if `allow_writes` lets the write through, the second one is real. Leave out `times` and remove the rule afterwards.
+- **Start the session before the app.** A request already under way fails, but a write may have reached the API, and the app may send it again.
+- **`targets` and `allow_writes` are fixed when the session is made.** Arming a document later doesn't change them: read its `warnings`.
+- **A session with only a port ends after 30 idle minutes,** and its port closes. One with a peer or a source stays until you end it. Stop the app first:
+  its traffic then goes on in `default`, without your rules.
+- Never add sign-in, payment or other companies' hosts to `targets` just to make a test pass. Two lanes never share a test account.
+- Never print, commit or pass on the control secret or the CA key. To share a HAR: `har_export` with `share: true`, and look at it first.
 
 ## When nothing arrives
 
-Run `doctor`. Then: is the device's proxy/tunnel actually on? Is the host in `targets` (else it is only tunnelled
-— `flows` shows `tunnelled`)? Did the request land in another session (`session list`, `--session S flows`)? A
-TLS failure right after arming means the device doesn't trust the CA. An app that ignores the system proxy needs
-WireGuard.
+Run `doctor`, then `devices_list`. Is the proxy or tunnel on? Is the host a target? If not, `flows_list` shows `tunnelled`, or
+`refused` for one on this machine or a private network, and `rules_explain` can't say more. Did it land in another session (`session_list`)? A refused certificate: the device or the app doesn't trust the CA, or the app pins its own, and then it can't be read. Over
+WireGuard, plain `http` to a target is closed. WebSockets on a target don't work yet.

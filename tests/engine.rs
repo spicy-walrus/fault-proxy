@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use fault_proxy::engine::{Decision, Engine, Explained, Request};
+use fault_proxy::engine::{Counter, Decision, Engine, Explained, Request};
 use fault_proxy::flows::{Flow, FlowLog, NewFlow};
 use fault_proxy::rules::{self, Action};
 use serde_json::json;
@@ -52,6 +52,106 @@ fn the_parser_agrees_with_the_schema_on_the_shared_corpus() {
         let err = rules::parse(&text).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("{} should be refused", path.display()));
         assert!(err.contains(reason), "{} refused, but not for {reason:?}: {err}", path.display());
     }
+}
+
+#[test]
+fn the_parser_and_the_schema_judge_the_same_cases_alike() {
+    // scripts/check_schema.py asks the schema about the same file.
+    let cases: serde_json::Value = serde_saphyr::from_str(&std::fs::read_to_string("tests/rules-corpus/cases.yaml").unwrap()).unwrap();
+    let mut wrong = Vec::new();
+    for (kind, list) in cases.as_object().unwrap().iter().filter(|(kind, _)| *kind != "spelling") {
+        for case in list.as_array().unwrap() {
+            let doc = case.get("doc").cloned().unwrap_or_else(|| serde_json::json!({"version": 1, "rules": [case["rule"]]})).to_string();
+            match (kind.as_str(), rules::parse(&doc)) {
+                ("valid", Ok(_)) => {}
+                ("invalid", Err(e)) if e.to_string().contains(case["rejects"].as_str().unwrap()) => {}
+                ("invalid", Ok(_)) => wrong.push(format!("accepted: {doc}")),
+                (_, Err(e)) => wrong.push(format!("{kind}: {doc}\n    says: {e}")),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// The body a one-rule document answers with, `body` being its lines in YAML.
+fn body_of(body: &str) -> Result<serde_json::Value, String> {
+    let doc = rules::parse(&format!("version: 1\nrules:\n  - match: {{}}\n    respond:\n      status: 200\n      body:\n{body}")).map_err(|e| e.to_string())?;
+    let Action::Respond(r) = &doc.rules[0].action else { panic!("it responds") };
+    Ok(r.answer.body.clone().unwrap_or_default())
+}
+
+#[test]
+fn an_unquoted_value_arrives_as_it_was_written_or_is_refused() {
+    let cases: serde_json::Value = serde_saphyr::from_str(&std::fs::read_to_string("tests/rules-corpus/cases.yaml").unwrap()).unwrap();
+    let mut wrong = Vec::new();
+    for case in cases["spelling"].as_array().unwrap() {
+        for written in case["written"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()) {
+            // The same inside braces, where a comma ends a value.
+            let got = if written.contains(',') { body_of(&format!("        v: {written}\n")) } else { body_of(&format!("        {{ a: 1, v: {written} }}\n")) };
+            let block = body_of(&format!("        v: {written}\n")).map(|b| b["v"].clone());
+            let right = match (case.get("arrives").and_then(|a| a.as_str()), case.get("refused").and_then(|r| r.as_str())) {
+                (Some("text"), _) => block.as_ref().is_ok_and(|v| v == written),
+                (Some("same"), _) => block.as_ref().is_ok_and(|v| !v.is_string() && serde_json::to_string(v).unwrap() == written),
+                (Some("nothing"), _) => block.as_ref().is_ok_and(|v| v.is_null()),
+                _ if case.get("warned").is_some() => {
+                    let sent = written.trim_end_matches('0');
+                    let sent = if sent.ends_with('.') { format!("{sent}0") } else { sent.to_string() };
+                    let said = fault_proxy::yaml::warnings(&format!("a:\n  v: {written}\n"));
+                    block.as_ref().is_ok_and(|v| serde_json::to_string(v).unwrap() == sent) && said == [format!("line 2: {written} is sent as {sent}; for text, put it in quotes")]
+                }
+                (_, Some(why)) => fault_proxy::yaml::warnings(&format!("v: {written}\n")).is_empty() && block.as_ref().is_err_and(|e| e.contains(why)),
+                other => panic!("{other:?}"),
+            };
+            if !right || block.is_ok() != got.is_ok() {
+                wrong.push(format!("{written:?}: {block:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+#[test]
+fn what_is_quoted_a_key_or_json_is_left_alone() {
+    let read = |body: &str| body_of(body).unwrap();
+    assert_eq!(read("        a: \"0x10\"\n        b: '1.50'\n        c: |-\n          1e3\n        d: !!str 0x10\n"), json!({"a": "0x10", "b": "1.50", "c": "1e3", "d": "0x10"}));
+    assert_eq!(read("        no: 1\n        on: 2\n        Null_: 3\n"), json!({"no": 1, "on": 2, "Null_": 3}));
+    // An answer pasted from the API is JSON, and its numbers are JSON's.
+    assert_eq!(read("        {\"price\": 12.50, \"all\": [1.10, 1e3, {\"deep\": 2.00}], \"ok\": true}\n"), json!({"price": 12.5, "all": [1.1, 1000.0, {"deep": 2.0}], "ok": true}));
+    assert!(body_of("        {\"price\": 0x10}\n").unwrap_err().contains("would become 16"), "which JSON doesn't have");
+    let warned = |text: &str| fault_proxy::yaml::warnings(text).len();
+    assert_eq!((warned("a: {\"price\": 12.50}\n"), warned("a: {price: 12.50}\n"), warned("a: '12.50'\n"), warned("12.50: a\n")), (0, 1, 0, 0));
+    // Where zesty reads the number itself, the zero can't matter. The same words in an answer are the app's.
+    assert_eq!(warned("rules: [{ match: {}, pass: true, limits: { probability: 0.50 } }]\n"), 0);
+    assert_eq!(warned("rules: [{ match: {}, respond: { status: 200, body: { limits: { probability: 0.50 } } } }]\n"), 1);
+    assert_eq!(rules::parse("version: 1\nrules: [{ match: {}, pass: true, limits: { probability: 0.50 } }]\n").unwrap().rules[0].limits.probability, Some(0.5));
+    // A whole document in JSON is read as before.
+    for number in ["12.50", "1e3", "1E+2", "0.12345678901234567890"] {
+        let doc = rules::parse(&format!(r#"{{"version": 1, "rules": [{{"match": {{}}, "respond": {{"status": 200, "body": [{number}, "NO", true, null]}}}}]}}"#)).unwrap();
+        let Action::Respond(r) = &doc.rules[0].action else { panic!("it responds") };
+        assert_eq!(r.answer.body, Some(json!([number.parse::<f64>().unwrap(), "NO", true, null])), "{number}");
+    }
+    // Every problem is named, and each once, though an alias repeats it.
+    let why = body_of("        a: &x [0x10, True]\n        b: *x\n        c: 1_000\n").unwrap_err();
+    assert_eq!(why.lines().count(), 3, "{why}");
+    assert!(why.contains("line 7: True would become true: write true, or \"True\" in quotes") && why.contains("line 9: 1_000"), "{why}");
+}
+
+#[test]
+fn a_null_key_or_one_after_an_alias_is_still_a_key() {
+    assert_eq!(body_of("        a: &x hi\n        b: *x\n        True: 1\n").map_err(|e| e.contains("would become")), Err(false), "a key is not a value: the reader says what it thinks of it");
+    let why = body_of("        a: &x hi\n        b: *x\n        c: True\n").unwrap_err();
+    assert!(why.contains("line 9: True would become true"), "{why}");
+}
+
+#[test]
+fn words_reach_every_part_of_a_rule_as_written() {
+    let doc = rules::parse("version: 1\nredact: [no, y]\nrules:\n  - id: off\n    match: { headers: { x: on, y: 0123 }, query: { q: no }, body: [{ pointer: /c, equals: NO }] }\n    respond: { status: 200, headers: { x-a: yes, x-b: 0123 } }\nexpect: [{ name: n, match: {}, count: 0 }]\n").unwrap();
+    let r = serde_json::to_value(&doc.rules[0]).unwrap();
+    assert_eq!((&r["id"], &r["match"]["headers"], &r["match"]["query"]["q"], &r["match"]["body"][0]["equals"]), (&json!("off"), &json!({"x": "on", "y": "0123"}), &json!("no"), &json!("NO")));
+    assert_eq!((&r["respond"]["headers"], &doc.redact, doc.expect[0].name.as_str()), (&json!({"x-a": "yes", "x-b": "0123"}), &vec!["no".to_string(), "y".into()], "n"));
+    let why = rules::parse("version: 1\nrules: [{ match: {}, pass: yes }]\n").unwrap_err().to_string();
+    assert!(why.contains("line 2") && why.contains("bool"), "a yes is no true: {why}");
 }
 
 #[test]
@@ -529,12 +629,42 @@ rules:
 }
 
 #[test]
+fn a_fault_that_needs_the_backend_warns_when_its_write_may_never_go_there() {
+    let base = "version: 1\ntargets: [api.example.com]\n";
+    let allow = "allow_writes:\n  - { host: api.example.com, method: POST, path: \"/v1/{id}/pay\" }\n  - { host: localhost, method: PUT, path: /to }\n";
+    let warned = |doc: &str, matcher: &str, action: &str| {
+        let rules = rules::parse(&format!("version: 1\nrules:\n  - id: r\n    match: {{ {matcher} }}\n    {action}\n")).unwrap().rules;
+        engine(doc).0.rule_warnings(&rules).iter().any(|w| w.starts_with("r: ") && w.contains("allow_writes"))
+    };
+    for action in ["forward: { delay_ms: 10 }", "fail: { kind: truncate, after_bytes: 1 }", "forward: { rewrite: { status: 500 } }", "throttle: { latency_ms: 1 }", "pass: true"] {
+        assert!(warned(base, "method: POST, path: /pay", action), "{action}");
+    }
+    for action in ["respond: { status: 402 }", "fail: { kind: reset }", "block: {}"] {
+        assert!(!warned(base, "method: POST, path: /pay", action), "answered here: {action}");
+    }
+    let slow = "forward: { delay_ms: 10 }";
+    assert!(!warned(base, "path: /pay", slow) && !warned(base, "method: [GET, POST], path: /pay", slow), "it can still see a read");
+    let allowed = format!("version: 1\ntargets: [api.example.com, other.example.com]\n{allow}");
+    for (matcher, warns) in [
+        ("method: POST, path: /v1/7/pay", false), ("method: [PUT, POST], path: \"/v1/**\"", false), ("method: POST, path_regex: \"/v1/.*\"", false), ("method: POST, path: \"/{a}/{b}/{c}\"", false),
+        ("host: \"*.example.com\", method: POST, path: /v1/7/pay", false),
+        ("method: PUT, path: /v1/7/pay", true), ("method: POST, path: /v2/7/pay", true), ("method: POST, path: /v1/7", true), ("method: POST, path: /v1/7/pay/now", true), ("method: POST, path: \"/v2/**\"", true),
+        ("host: other.example.com, method: POST, path: /v1/7/pay", true),
+    ] {
+        assert_eq!(warned(&allowed, matcher, slow), warns, "{matcher}");
+    }
+    // Another server needs an entry that names it.
+    assert!(!warned(&allowed, "method: PUT, path: /to", "forward: { to: \"http://localhost:3000\" }"));
+    assert!(warned(&allowed, "method: POST, path: /v1/7/pay", "forward: { to: \"http://localhost:3000\" }"));
+}
+
+#[test]
 fn explain_names_the_rule_and_why_the_others_dont_match() {
     let (e, now) = engine("version: 1\ntargets: [api.example.com]\nrules:\n  - id: bills\n    match: { method: GET, path: /v2/bills }\n    respond: { status: 503 }\n    limits: { times: 1, after: 0 }\n  - id: post-only\n    match: { method: POST, path: /v2/bills }\n    block: {}\n");
     let x = e.explain(&get("/v2/bills"), now);
     assert_eq!(x["result"], "handled by bills");
     assert_eq!(x["rules"][0]["verdict"], "matches (at most 1 times)");
-    assert_eq!(x["rules"][1]["verdict"], "no match: method");
+    assert_eq!(x["rules"][1]["verdict"], "no match: method (rule POST, request GET)");
     let w = e.explain(&Request { host: "api.example.com", method: "PUT", path: "/v2/bills", ..Default::default() }, now);
     assert!(w["write_blocked"] == true && w["result"].as_str().unwrap().starts_with("blocked"), "{w}");
     let t = e.explain(&Request { host: "cdn.example.net", method: "GET", path: "/x", ..Default::default() }, now);
@@ -619,7 +749,7 @@ fn a_dry_run_says_cant_tell_instead_of_guessing_at_what_is_not_kept() {
     let f = seen(&mut e, &Request { headers: &token, ..get("/pay") }, now);
     let x = e.explain_flow(&f, now).unwrap();
     assert_eq!(x.result, "can't tell: rule token could handle it, but matches on header Authorization, which is not kept");
-    assert_eq!(verdicts(&x), ["no match: path", "can't tell: it matches on header Authorization, which is not kept", "matches"]);
+    assert_eq!(verdicts(&x), ["no match: path (rule /sent, request /pay)", "can't tell: it matches on header Authorization, which is not kept", "matches"]);
     assert!(!json!(x).to_string().contains("Bearer"), "no value in the reply");
     // It was sent: that much is kept. So is that it was not, or was empty.
     let f = seen(&mut e, &Request { headers: &token, ..get("/sent") }, now + Duration::from_millis(1));
@@ -647,9 +777,14 @@ fn a_dry_run_cant_tell_about_a_body_too_big_to_keep() {
     let f = seen(&mut e, &post("/big", 1024 * 1024 + 1), now);
     assert_eq!(e.explain_flow(&f, now).unwrap().result, "can't tell: rule b could handle it, but matches on the body, which is not kept");
     let f = seen(&mut e, &post("/other", 1024 * 1024 + 1), now + Duration::from_millis(1));
-    assert_eq!(verdicts(&e.explain_flow(&f, now).unwrap()), ["no match: path"], "another part already says no");
+    assert_eq!(verdicts(&e.explain_flow(&f, now).unwrap()), ["no match: path (rule /big, request /other)"], "another part already says no");
     let f = seen(&mut e, &post("/big", 7), now + Duration::from_millis(2));
     assert_eq!(verdicts(&e.explain_flow(&f, now).unwrap()), ["no match: body"], "a kept body is read");
+    // No JSON, in a body the proxy could read whole: known. One byte more, and nobody knows what it was.
+    for (ms, len, says) in [(3, 8 * 1024 * 1024, "no match: body"), (4, 8 * 1024 * 1024 + 1, "can't tell: it matches on the body, which is not kept")] {
+        let f = seen(&mut e, &Request { body: None, ..post("/big", len) }, now + Duration::from_millis(ms));
+        assert_eq!(verdicts(&e.explain_flow(&f, now).unwrap()), [says], "{len}");
+    }
 }
 
 #[test]
@@ -723,7 +858,7 @@ fn a_dry_run_refuses_a_request_it_does_not_have() {
     let f = seen(&mut e, &req, now);
     assert!(e.explain_flow(&f, now).is_ok());
     let tunnelled = Flow { method: None, path: None, ..f.clone() };
-    assert!(e.explain_flow(&tunnelled, now).unwrap_err().contains("not decrypted"));
+    assert!(e.explain_flow(&tunnelled, now).unwrap_err().contains("is a target now"), "it wasn't then");
     // Never another request's: each part of the link has to fit.
     for other in [row(&req, now + Duration::from_nanos(1)), row(&Request { method: "HEAD", ..req.clone() }, now), row(&Request { host: "x.example.com", ..req.clone() }, now), row(&get("/b"), now)] {
         assert!(e.explain_flow(&other, now).unwrap_err().contains("not kept"), "{other:?}");
@@ -839,5 +974,133 @@ fn explain_lists_every_failed_field_once_even_with_several_patterns() {
     block: {{}}
 "));
     let x = e.explain(&get("/other"), now);
-    assert_eq!(x["rules"][0]["verdict"], "no match: body, headers, host, method, path_regex, query");
+    assert_eq!(x["rules"][0]["verdict"], "no match: body, headers, host (rule other.example.com, request api.example.com), method (rule PUT, request GET), path_regex (rule /orders/[0-9]+, request /other), query");
+}
+
+#[test]
+fn a_wait_looks_at_each_request_once_and_keeps_what_it_counted() {
+    let (mut e, now) = engine(API);
+    let body = |n: u64| json!({"n": n});
+    let see = |e: &mut Engine, n: u64| {
+        let b = body(n);
+        e.decide(&Request { host: "api.example.com", method: "POST", path: "/track", body: Some(&b), body_len: 1_000_000, ..Default::default() }, now);
+    };
+    let count = |m: serde_json::Value| Counter::new(&serde_json::from_value(m).unwrap(), now).unwrap();
+    let (mut ones, mut all) = (count(json!({"body": [{"pointer": "/n", "equals": 1}]})), count(json!({"path": "/track"})));
+    see(&mut e, 1);
+    see(&mut e, 2);
+    for _ in 0..2 {
+        ones.look(&e);
+        all.look(&e);
+        assert_eq!((ones.matched(), all.matched()), (1, 2), "asking again counts nothing twice");
+    }
+    see(&mut e, 1);
+    ones.look(&e);
+    assert_eq!(ones.matched(), 2);
+    for _ in 0..8 {
+        see(&mut e, 1); // drops the three before
+    }
+    ones.look(&e);
+    all.look(&e);
+    assert_eq!((ones.matched(), all.matched()), (10, 10), "what was dropped since is still counted, and only what came between two looks can be missed");
+}
+
+#[test]
+fn an_address_written_another_way_is_refused_as_hosts_are_compared_as_text() {
+    // The schema can't tell, so this is not among the shared cases.
+    for (typed, right) in [("0:0:0:0:0:0:0:1", "::1"), ("2001:0db8::1", "2001:db8::1"), ("[2001:db8::1]", "2001:db8::1")] {
+        let why = rules::parse(&format!("version: 1\ntargets: ['{typed}']\n")).unwrap_err().to_string();
+        assert!(why.contains(&format!("write {right}, without")), "{typed}: {why}");
+    }
+    assert!(rules::parse("version: 1\ntargets: ['2001:DB8::1']\n").is_ok(), "case doesn't matter");
+    let said = rules::parse("version: 1\ntargets: ['https://user:hunter2@api.example.com:443/x?y']\n").unwrap_err().to_string();
+    assert!(said.contains("write api.example.com, without") && !said.contains("hunter2"), "{said}");
+    assert!(rules::parse(&format!("version: 1\ntargets: ['{}.com', '{}']\n", "a".repeat(63), vec!["a".repeat(49); 5].join("."))).is_ok());
+    assert!(rules::parse(&format!("version: 1\ntargets: ['{}.com']\n", "a".repeat(64))).is_err());
+    assert!(rules::parse(&format!("version: 1\ntargets: ['{}']\n", vec!["a".repeat(50); 5].join("."))).is_err());
+}
+
+#[test]
+fn an_unknown_method_is_only_refused_when_it_is_a_slip_of_a_common_one() {
+    let says = |m: &str| rules::parse(&format!("version: 1\nallow_writes: [{{ method: '{m}', path: / }}]\nrules: [{{ match: {{ method: '{m}' }}, pass: true }}]\n")).map_err(|e| e.to_string());
+    // Near a common one, some of them, and real: 0.3.0 let their writes through.
+    for real in ["PURGE", "MKCALENDAR", "LINK", "UNLINK", "PUSH", "PULL", "LIST", "SET", "MGET", "POLL", "SEND", "VERSION-CONTROL", "M-SEARCH", "purge", "X_1"] {
+        assert!(says(real).is_ok(), "{real}: {:?}", says(real));
+    }
+    // The schema accepts these: a pattern for every slip would say nothing to a reader.
+    for (slip, meant) in [("GETT", "GET"), ("PSOT", "POST"), ("PTU", "PUT"), ("DELET", "DELETE"), ("eDLETE", "DELETE"), ("pacth", "PATCH"), ("HEEAD", "HEAD"), ("OPTION", "OPTIONS")] {
+        let why = says(slip).unwrap_err();
+        assert_eq!(why.matches(&format!("no such method {slip:?}: did you mean {meant:?}?")).count(), 2, "{slip}: {why}");
+    }
+}
+
+#[test]
+fn only_near_words_are_suggested() {
+    let says = |key: &str| rules::parse(&format!("version: 1\nrules: [{{ match: {{}}, pass: true, {key}: 1 }}]\n")).unwrap_err().to_string();
+    for (typed, meant) in [("limist", "limits"), ("ilmits", "limits"), ("Limits", "limits"), ("dis", "id"), ("ids", "id"), ("abclimits", "limits"), ("lim", "limits"), ("discription", "description"), ("machttt", "match"), ("throtle", "throttle")] {
+        let near = says(typed).contains(&format!("did you mean {meant:?}?"));
+        assert_eq!(near, !["dis", "ids", "abclimits", "lim", "machttt"].contains(&typed), "{typed}: {}", says(typed));
+    }
+}
+
+#[test]
+fn a_change_holds_its_request_however_the_host_is_written() {
+    // [93] A rule matches `api.example.com.` and `API.example.com` as it does `api.example.com`.
+    let (mut e, now) = engine("version: 1\n");
+    let change = |id: &str, host: &str, path: &str| rules::parse(&format!("version: 1\nrules: [{{ id: {id}, match: {{ host: {host}, method: GET, path: {path} }}, respond: {{ status: 500 }}, limits: {{ times: 1 }} }}]")).unwrap().rules.remove(0);
+    e.arm_from_flow(change("ann", "api.example.com", "/a"), now).unwrap();
+    for host in ["api.example.com.", "API.example.com"] {
+        assert!(e.arm_from_flow(change("bob", host, "/a"), now).unwrap_err().contains("ann"), "{host}");
+    }
+    e.arm_from_flow(change("bob", "other.example.com", "/a"), now).unwrap();
+    e.arm_from_flow(change("cat", "api.example.com", "/b"), now).unwrap();
+    assert_eq!(e.arm_from_flow(change("ann", "api.example.com.", "/a"), now).unwrap().as_deref(), Some("ann"));
+    assert_eq!(e.rules().iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["ann", "cat", "bob"]);
+}
+
+#[test]
+fn a_used_up_rule_that_somebody_wrote_is_never_removed_for_a_change() {
+    // [95]
+    let (mut e, now) = engine("version: 1\nrules: [{ id: mine, match: { host: api.example.com, path: /a }, respond: { status: 503 }, limits: { times: 1 } }]");
+    assert_eq!(rule_id(&e.decide(&get("/a"), now)), Some("mine"));
+    let change = rules::parse("version: 1\nrules: [{ id: mine, match: { host: api.example.com, path: /a }, respond: { status: 500 } }]").unwrap().rules.remove(0);
+    assert!(e.arm_from_flow(change, now).unwrap_err().contains("mine is already armed"));
+    assert_eq!(e.rules().iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["mine"]);
+}
+
+#[test]
+fn a_body_check_counts_fields_and_can_ask_for_null() {
+    let holds = |check: serde_json::Value, body: serde_json::Value| serde_json::from_value::<rules::BodyCheck>(check).unwrap().holds(Some(&body));
+    let two = json!({"o": {"a": 1, "b": null}, "l": [1, 2], "none": null});
+    assert_eq!([1, 2, 3].map(|n| holds(json!({"pointer": "/o", "fields": n}), two.clone())), [false, true, false]);
+    assert!(!holds(json!({"pointer": "/l", "fields": 2}), two.clone()), "a list has items, not fields");
+    assert!(!holds(json!({"pointer": "/gone", "fields": 0}), two.clone()));
+    assert_eq!(["/none", "/o/b", "/o/a", "/gone"].map(|p| holds(json!({"pointer": p, "equals": null}), two.clone())), [true, true, false, false]);
+    // Read back, it is the same check.
+    for check in [json!({"pointer": "/o", "equals": null}), json!({"pointer": "/o", "fields": 2}), json!({"pointer": "/o", "exists": true})] {
+        assert_eq!(serde_json::to_value(serde_json::from_value::<rules::BodyCheck>(check.clone()).unwrap()).unwrap(), check);
+    }
+}
+
+#[test]
+fn a_dry_run_of_an_unread_connection_says_that_its_host_is_no_target() {
+    let (e, now) = engine("version: 1\ntargets: [api.example.com]\nrules:\n  - id: down\n    match: { path: /a }\n    respond: { status: 503 }\n");
+    let unread = Flow { method: None, path: None, ..row(&Request { host: "other.example.com", ..get("/a") }, now) };
+    let x = e.explain_flow(&unread, now).unwrap();
+    assert!(!x.decrypted && !x.write_blocked && x.result.starts_with("not read: other.example.com is not a target of this session"), "{x:?}");
+    assert_eq!(verdicts(&x), ["can't tell: the request was not read"]);
+    // What the flow itself says comes first, and sending it again wouldn't help then.
+    for host in ["other.example.com", "api.example.com"] {
+        let closed = Flow { host: host.into(), reason: Some("plain http is closed: use https".into()), ..unread.clone() };
+        let x = e.explain_flow(&closed, now).unwrap();
+        assert_eq!((x.decrypted, x.result.as_str()), (host == "api.example.com", "not read: plain http is closed: use https"));
+    }
+}
+
+#[test]
+fn a_method_list_is_named_whole_and_an_armed_id_says_what_to_do() {
+    let (mut e, now) = engine(&format!("{API}rules:\n  - id: many\n    match: {{ method: [PUT, POST], path: '/a/{{id}}' }}\n    block: {{}}\n"));
+    assert_eq!(e.explain(&get("/b"), now)["rules"][0]["verdict"], "no match: method (rule PUT or POST, request GET), path (rule /a/{id}, request /b)");
+    let again = rules::parse("version: 1\nrules: [{ id: many, match: { path: /x }, block: {} }]\n").unwrap();
+    assert_eq!(e.arm_all(again.rules, vec![], now).unwrap_err(), "a rule with id many is already armed: disarm it first");
 }

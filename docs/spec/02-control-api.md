@@ -60,7 +60,7 @@ here is a way in, not a piece of hardware.
 | `open_connections`, `connected_ms_ago` | Connections open now, and when the newest was opened. This shows the route works, not that the app under test uses it |
 | `handshake_ms_ago` | The last WireGuard handshake |
 | `decrypted` | The newest request read inside TLS, `{host, ms_ago}`: the app that sent it accepted the certificate |
-| `handshake_failed` | The newest TLS connection that ended before the client sent anything in it, during the handshake or right after, `{host, ms_ago, alert?}`. The `alert` is what the app answered. `UnknownCA`, `BadCertificate`, `CertificateUnknown`, `CertificateExpired`, `CertificateRevoked`, `UnsupportedCertificate` and `AccessDenied` mean it refused the certificate: it doesn't trust the CA, or pins its own. Any other alert means something else went wrong. Without one the reason is unknown: some apps refuse that way, often those that pin their own certificate, and an app that cancels a request, never uses a connection it opened, or offers no TLS version or cipher the daemon has looks the same. So an end without an alert never takes the place of an alert for the same host, and `doctor` doesn't warn about it when the newest request read was for the same host: an app that pins its certificate, beside one that works with that host, gets no warning |
+| `handshake_failed` | The newest TLS connection that ended before the client sent anything in it, during the handshake or right after, `{host, ms_ago, alert?}`. The `alert` is what the app answered. `UnknownCA`, `BadCertificate`, `CertificateUnknown`, `CertificateExpired`, `CertificateRevoked`, `UnsupportedCertificate` and `AccessDenied` mean it refused the certificate: it doesn't trust the CA, or pins its own. Any other alert means something else went wrong. Without one the reason is unknown: some apps refuse that way, often those that pin their own certificate, and an app that cancels a request, soon closes a connection it didn't use, or offers no TLS version or cipher the daemon has looks the same. A connection kept open unused for 5 seconds that ends without an alert is no failure, and isn't here. So an end without an alert never takes the place of an alert for the same host, and `doctor` doesn't warn about it when the newest request read was for the same host: an app that pins its certificate, beside one that works with that host, gets no warning |
 
 For an attached device and the Simulator, only connections opened after it was attached count, however recently an older one was used.
 
@@ -74,9 +74,9 @@ read is a 500 with the reason, never an empty list. The list holds serials, peer
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/v1/sessions` | List: `name`, `client`, `rules` (all of them, used-up ones too), `armed` (those that can still handle a request), `flows`, [`faults_served`](#counts-and-clocks), [`started_ms`](#counts-and-clocks), `ttl_secs`, `run_id` when recording. Reading it keeps no session alive |
-| POST | `/v1/sessions` | Create `{name, client?: {wireguard_peer?, source?, port?}, seed?, document?, save_run?, label?}`; `port` opens a proxy listener for the session (0 = any free port, returned), closed when it ends; `seed` is at most 2^53 - 1, so every JSON client sends it exactly; 409 if the name, client or port is taken |
+| POST | `/v1/sessions` | Create `{name, client?: {wireguard_peer?, source?, port?}, seed?, document?, ttl_secs?, save_run?, label?}`; `port` opens a proxy listener for the session (0 = any free port, returned), closed when it ends; `seed` is at most 2^53 - 1, so every JSON client sends it exactly; `ttl_secs` ends it after that long idle (0 = never; default 1800 for a session with only a `port`, which closes, else never), and a device or browser still connected then goes on in `default`, without its rules and write block; 409 if the name, client or port is taken. → `{name, port, run_id?, capture_turn?, warnings?}` (`warnings`: about the document, as in `scenarios`) |
 | GET | `/v1/sessions/{id}` | Rule counts, expectation status, `started_ms`, `run_id` when recording, `write_block`, `no_cache`, `capture_bodies` |
-| DELETE | `/v1/sessions/{id}` | End: returns the session summary, disarms its rules. `?har=1` adds `har`, built in the same step from the same flow log: the summary counts every flow since the session was created or last reset, the HAR holds the request flows still kept (the newest 10,000; connection-only ones have no request line). `&share=1` makes it share-safe as for `/har`. A paced flow still streaming at the end shows as `throttled-pending` |
+| DELETE | `/v1/sessions/{id}` | End: returns the session summary, with `passed` and `requests` as in [`verify`](#waiting-and-asserting), and disarms its rules. `?har=1` adds `har`, built in the same step from the same flow log: the summary counts every flow since the session was created or last reset, the HAR holds the request flows still kept (the newest 10,000; connection-only ones have no request line). `&share=1` makes it share-safe as for `/har`. A paced flow still streaming at the end shows as `throttled-pending` |
 | POST | `/v1/sessions/{id}/reset` | Clear counters and flows, keep rules |
 
 A default session (`default`) always exists for clients that never create one, and can't be ended. Routing: own proxy
@@ -154,7 +154,7 @@ saved to. Skipped files stay on disk outside these limits. Nothing can be pinned
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/v1/sessions/{id}/rules` | Arm one rule (body = a rule from [01](01-rules.md)); `?position=first\|last` → `{id, arm}` (`arm`: this arming's token, for `DELETE ...?arm=`) |
+| POST | `/v1/sessions/{id}/rules` | Arm one rule (body = a rule from [01](01-rules.md)); `?position=first\|last` → `{id, arm, warnings}` (`arm`: this arming's token, for `DELETE ...?arm=`; `warnings`: why it will never be served in this session, when it won't: its host is no target, or it needs the backend for a write that `allow_writes` doesn't cover) |
 | GET | `/v1/sessions/{id}/rules` | List with hit counts, remaining limits and [the rule itself](#reading-a-rule-back) |
 | DELETE | `/v1/sessions/{id}/rules/{rule}` | Disarm one. `?arm=N` (the token arming returned): only that arming, so a rule someone re-armed since under the same id is left alone (404) |
 | DELETE | `/v1/sessions/{id}/rules` | Disarm all |
@@ -206,7 +206,7 @@ A secret under any other name stays visible. So does one inside a longer string,
 | GET | `/v1/sessions/{id}/flows/{flow}/explain` | What the rules armed now would do with that request: see [Dry run of a flow](#dry-run-of-a-flow) |
 | GET | `/v1/sessions/{id}/flows/{flow}/body` | The captured JSON body of a forwarded flow, [masked by name](#what-is-masked) (sessions with `capture_bodies` on, optional `redact` key list). The body streams to the client unchanged while a copy is kept: JSON up to 256 KB, the last 50 per session The backend is asked for an uncompressed reply (`Accept-Encoding: identity`), whatever the app asked for: a compressed one can't be kept. A HEAD or a request for a range is left as it is |
 | POST | `/v1/sessions/{id}/flows/{flow}/change` | Give the app a changed answer to its next request like this one: see [Changing an answer](#changing-an-answer) |
-| POST | `/v1/sessions/{id}/capture` | `{on: true}` keeps answers from now on, `{on: false}` stops and drops the kept ones → `{capture_bodies}` |
+| POST | `/v1/sessions/{id}/capture` | `{on: true}` keeps answers from now on, `{on: false, turn?}` stops and drops the kept ones → `{capture_bodies, turn?}`. Each time it is turned on gives a `turn`. Give it back when you turn it off: answers are kept until everyone who asked is done, and `capture_bodies` says whether they still are. Without a `turn` they stop for all. Creating a session with `capture_bodies: true` gives one too, `capture_turn` |
 | — | `http://fault-proxy.test/` through the proxy | The CA certificate as a download, for a device whose proxy is set to fault-proxy (`.test` never resolves elsewhere). Over WireGuard, `http://<gateway>/` or `/ca.crt` (GET or HEAD; anything else there is a 404) |
 | GET | `/v1/sessions/{id}/har` | HAR 1.2 export: method, URL (path only, never the query), status, timing (a throttled flow's time runs to the end of its paced body), `_outcome`, `_rule` and, where there was no answer, `_reached` per request, and `_to` when a rule sent it to another server (connection-only flows left out); response content only for captured bodies (already redacted); no header values or request bodies. `?share=1`: id-like path segments (all digits, a UUID, or 16+ letters-and-digits with a digit) become `{id}`, and no bodies or `_to` are included |
 | GET | `/v1/sessions/{id}/summary` | Counts per rule and outcome, expectation results |
@@ -219,6 +219,9 @@ Re-read the row by id or follow the stream. A `since` cursor past the id skips u
 has a request line, so both are omitted from HAR. If no data has passed, the proxy decrypts instead.
 
 ### Forwarding and timings
+
+A connection to a proxy port that hasn't sent its whole `CONNECT` within 30 seconds is closed. After that there is no time limit: a
+browser may keep a spare connection open unused, which [isn't a failed handshake](#devices) once it has lasted 5 seconds.
 
 Ordinary GET, HEAD and OPTIONS requests, including pass-through matches and `forward: {}`, can reuse an
 upstream HTTP/1.1 or HTTP/2 connection within the same session instance, origin, route and HTTP version.
@@ -261,12 +264,16 @@ after a rule that fires by chance, as in `may be handled by ID (by chance); othe
 remembers whether a sign-in header was present.
 
 Rules are judged with their counts and windows as they are now. The request comes from the history that `wait` reads (the
-newest 10,000 requests, about 8 MB). 404 if it is no longer there, if the connection was tunnelled, or if the session did
-not target the host at the time.
+newest 10,000 requests, about 8 MB). 404 if it is no longer there, or if the session did not target the host at the time.
+A connection that was never read, to a host that is still no target, gets an answer: `result` says so, and each verdict is `can't tell`.
+Where the flow has a `reason`, such as a target's plain http, `result` gives that instead.
+
+A verdict names both sides of a host, method or path that differs: `no match: path (rule /v1/bill, request /v1/bills)`. A query, header
+or body is only named.
 
 ### Changing an answer
 
-`POST /v1/sessions/{id}/flows/{flow}/change` takes `{body?, status?, arm?}` and arms a rule, ahead of all others, for the app's next
+`POST /v1/sessions/{id}/flows/{flow}/change` takes `{body?, status?, id?, arm?}` and arms a rule, ahead of all others, for the app's next
 request with that method, host and path. `body` is an edited copy of what `.../body` returned. Health lists it as `change_answer`.
 
 - **A read** (GET, HEAD, OPTIONS) gets the API's next answer with only the edited places changed (`how: next_answer`). Values masked
@@ -275,7 +282,7 @@ request with that method, host and path. `body` is an edited copy of what `.../b
   is one whose request the app gave up on: its row reads `abandoned` with the change as its `rule`, and the next answer is unchanged. The
   request loses `If-None-Match` and `If-Modified-Since`: a 304 has nothing in it to change.
 - **In a list, a change lands on the item that was edited or on none.** The answer must have as many items, and each edited item
-  must still show what the copy shows, the old value of the edited field too. If the API added an order on top meanwhile, the answer
+  must still show what the copy shows, the old value of the edited field too, with the same fields and no more. If the API added an order on top meanwhile, the answer
   passes as `rewrite-skipped`. Two items that look the same in every visible field can't be told apart.
 - **A write** is answered with the edited copy and not sent (`how: instead`). **The next one like it is sent**, if `allow_writes` allows it.
   Changed to a status of 400 or more, it stays so for every later request like it, until you undo it (`until_undone: true`): an app may
@@ -292,9 +299,23 @@ request with that method, host and path. `body` is an edited copy of what `.../b
 - The query is not kept and the rule can't name a port, so a change meant for page 1 can reach page 2, or the same path on another port.
 - A session that lists other `targets` gets a 422: none of its rules would see this host.
 
-The reply is `{how, until_undone, note, rule, id, arm}`; `note` says in words what happens next. Undo it with `DELETE .../rules/{id}?arm=`.
-Another change for the same method, host and path replaces the first. With `arm: false` nothing is armed: `rule` is then one to keep, for any number of requests, with id-like parts of the path as
-`{id}`; in a list it goes by position. Its id is `from-flow-N`, so it can be armed beside a change of the same flow. In a saved run the armed rule shows its id, `change-flow-N`, but no host or path: they are real traffic.
+The reply is `{how, until_undone, note, rule, id, arm, replaced?}`; `note` says in words what happens next. Undo it with `DELETE .../rules/{id}?arm=`.
+
+**Two changes for the same method, host and path.** Send an `id` of your own (a rule id, unlike anyone else's) and nobody replaces your
+change by accident. It also lets you find the change again if the reply was lost.
+
+| Waiting now | A new change | Result |
+|---|---|---|
+| Any | With the same id | Replaces it |
+| With an id of its own | With another id, or none | 409, which names the id that holds it. Nothing changes |
+| Without one (`change-flow-N`) | With an id | The same 409 |
+| Without one | Without one | Replaces it: the daemon can't tell whose it was |
+
+`replaced` is the id of the change it took the place of. One that is used up holds neither its request nor its id. It is removed when a change
+for the same request, or with the same id, is armed. An id that starts with `change-flow-` counts as none. An id that is waiting for another request, or that any other rule has, is a 409 too.
+
+With `arm: false` nothing is armed: `rule` is then one to keep, for any number of requests, with id-like parts of the path as
+`{id}`; in a list it goes by position. Its id is yours or `from-flow-N`, so it can be armed beside a change of the same flow. In a saved run the armed rule shows its id, `change-flow-N` or yours as written, but no host or path: they are real traffic.
 
 ### Following flows
 
@@ -329,9 +350,9 @@ each flow as it is recorded and again when a paced body finishes or a tunnel clo
 |---|---|---|
 | POST | `/v1/sessions/{id}/mark` | `{mark, at_ms}`: a point in the session's time (`at_ms`: the same moment as a flow's `at_ms` counts it). Take it right before an action; `flows/wait?after=MARK` then counts only requests that started after it, so a request already in flight (a background refresh) can't stand in, however late it finishes. It shows a request started after the mark, not that the action sent it. A mark is daemon time, not tied to one session: hold the same session from the mark to the wait (a replacement started in between isn't refused until the wait begins). Arming tokens likewise hold for one daemon's life |
 | POST | `/v1/sessions/{id}/flows/wait` | Block until `count` (default 1, at least 1) flows with a final outcome ([`abandoned`](01-rules.md#identity-and-evidence) included: add `status` or `outcome` to tell it from an answered one) match the flow filters (`rule`, `status`, `outcome`, `path`, `method`, `host`; query string) → `{matched, flows: [ids]}`, or 408; `timeout_ms` (default 5000, max 120000). Only flows of this run: requests that started at or after the last arm or reset (exact times) and, with `since`, after that flow id too (a log position); with `after`, only requests started after that mark (see `mark`). 409 if the session ends, is replaced or is reset meanwhile. "The fault was served", where `wait` is "a request arrived" |
-| POST | `/v1/sessions/{id}/wait` | Block until `count` requests match: `{match, count?: 1, timeout_ms?: 5000}` (max 120000) → `{matched}`, or 408. Counts requests since the session's last arm or reset; `?since=<ms>` reaches that far back instead |
+| POST | `/v1/sessions/{id}/wait` | Block until `count` requests match: `{match, count?: 1, timeout_ms?: 5000}` (max 120000) → `{matched}`, or 408. Counts requests since the session's last arm or reset; `?since=<ms>` reaches that far back instead. A `count` of 0 is refused, as no wait can show that nothing came: use an expectation with `count: 0` |
 | POST | `/v1/sessions/{id}/expect` | Add expectations |
-| POST | `/v1/sessions/{id}/verify` | Check expectations now → pass/fail with counts |
+| POST | `/v1/sessions/{id}/verify` | Check expectations now → `{passed, expectations: [{name, count, wanted, passed}], requests}`. `wanted` is the expectation's own `count`: a number, or `{min?, max?}`. `passed` is null without expectations. `requests`: how many the session's targets got since it began or was reset; with 0, a `count: 0` holds though the app may never have used the proxy |
 
 `wait` is how a test synchronises with the app ("wait until the app has called /bills, then check the UI"). A call the app
 made before the test armed its fault doesn't count, so arm first, then drive the app, then wait. `wait` reads the
@@ -372,7 +393,7 @@ const mark = await s.mark();
 // ...tap "Try again"
 await s.waitForFlow({ after: mark, host: "api.example.com", method: "GET", path: "/v2/bills", outcome: "forwarded", status: 200 }); // a retry got through
 const ended = await s.end();
-expect(ended.expectations.every((e) => e.passed)).toBe(true);
+expect(ended.passed).toBe(true); // null, so no pass, if nothing was expected
 ```
 
 ## Planned (not built yet)

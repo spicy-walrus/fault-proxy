@@ -1,7 +1,7 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import type { Flow, FlowExplained } from "../../../adapters/npm/src/contract.ts";
-  import { promise, template, type Armed, type Check, type Fault, type Problem, type Wanted } from "./fault.ts";
+  import { holds, promise, template, type Armed, type Check, type Fault, type Problem, type Wanted } from "./fault.ts";
 
   interface Props {
     /** One with a method and a path. */
@@ -36,12 +36,12 @@
   let problem = $state<Problem>();
   let busy = $state(false);
 
-  const wanted = $derived<Wanted>({
-    host, method: method!, path: path.trim(), once,
-    fault: kind === "error" ? { kind, status } : kind === "slow" ? { kind, ms } : { kind },
-  });
+  const fault = $derived<Fault>(kind === "error" ? { kind, status } : kind === "slow" ? { kind, ms } : { kind });
+  const edited = $derived(path.trim() !== template(seen!));
+  const held = $derived(holds({ method: method!, fault }, now ?? null, edited));
+  const wanted = $derived<Wanted>({ host, method: method!, path: path.trim(), once: once && !held, fault });
   const over = $derived(ended || problem === "ended");
-  const will = $derived(now === undefined ? undefined : promise(wanted, now, wanted.path !== template(seen!)));
+  const will = $derived(now === undefined ? undefined : promise(wanted, now, edited));
 
   // svelte-ignore state_referenced_locally
   invoke<Check>("check", { session, flow: id, id: null }).then(
@@ -89,11 +89,20 @@
   </label>
   <label class="often">
     How often
-    <select bind:value={once}>
-      <option value={true}>Once</option>
-      <option value={false}>Every time, until undone</option>
-    </select>
+    {#if held}
+      <span class="held">Every time, until undone</span>
+    {:else}
+      <select bind:value={once}>
+        <option value={true}>Once</option>
+        <option value={false}>Every time, until undone</option>
+      </select>
+    {/if}
   </label>
+  {#if held}
+    <p class="why">
+      Not once: {kind === "no_connection" ? "a browser sends it again by itself when its connection breaks" : "a tap on Try again would send it again"}, and that one could really change something.
+    </p>
+  {/if}
 
   <div class={{ will: !over }} role="status">
     {#if over}
@@ -148,6 +157,14 @@
   }
   fieldset label:last-child {
     grid-column: 1 / -1;
+  }
+  .held {
+    color: var(--text);
+  }
+  .why {
+    margin: -6px 0 0;
+    color: var(--muted);
+    font-size: 13px;
   }
   .often {
     display: flex;

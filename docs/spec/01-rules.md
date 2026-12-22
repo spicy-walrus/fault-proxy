@@ -1,7 +1,7 @@
 # 01 · Rules
 
 A rules file is YAML or JSON, validated by [`schema/rules.schema.json`](../../schema/rules.schema.json)
-(JSON Schema 2020-12). `fault-proxy lint <file>` validates it, fixtures included; `fault-proxy rules explain <file>
+(JSON Schema 2020-12); the daemon and `lint` refuse the same files. `fault-proxy lint <file>` validates it, fixtures included; `fault-proxy rules explain <file>
 <METHOD> <url>` says which rule would handle a request (overlap and unreachable-rule warnings are planned).
 Examples live in [`examples/`](../../examples/).
 
@@ -10,12 +10,22 @@ Examples live in [`examples/`](../../examples/).
 ```yaml
 version: 1
 name: billing-errors            # scenario name, used to arm it as a whole
-targets: [api.example.com]      # hosts to decrypt; everything else is tunnelled unread
-allow_writes: []                # host + method + path patterns of writes allowed to leave
+targets: [api.example.com]      # hosts to decrypt, without https:// or a port; everything else is tunnelled unread
+allow_writes: []                # host + method + path patterns of writes allowed to leave (an empty host: is refused; without the line: every target)
 redact: [accountNumber, email]  # extra names to mask in captured bodies and in rules read back
 rules: [...]
 expect: [...]                   # optional expectations, checked at session end or on demand
 ```
+
+**An unquoted value arrives as it is written, or the file is refused** with its line and what to write instead. `NO`, `on` and `yes` are text; only
+`true` and `false` are not. `0123`, `12:30` and `2026-12-23` are text too. Refused are values that YAML would change: `0x10` (16), `1_000`,
+`+64211234`, `1e3`, `.5` and `True`. Write the number plainly, or put it in quotes. A number that only loses zeros at its end, such as `12.50`, is sent
+as `12.5` with a warning from `lint` and when it is armed, in case it is text, such as a version `1.10`. Nothing changes for JSON, whether it is the whole file
+or an answer pasted into it with its quoted keys. **One exception:** beside or below a key in double quotes, a number such as
+`1.10` or `1e3` is still changed, without a word. Quote such a number too.
+
+**List the hosts in `targets`.** In a session without any, a host counts as a target only while a rule that names it is armed: before and after that its
+requests go by unread, past the write block too. A rule that will never see a request is armed all the same, with a warning in the reply.
 
 ## Evaluation
 
@@ -31,19 +41,20 @@ expect: [...]                   # optional expectations, checked at session end 
 
 ## Match
 
-All present fields must match (AND). Strings are exact unless marked otherwise.
+All present fields must match (AND). A key that doesn't exist is refused, here and anywhere else in a rule. So is `host`, `method`, `path` or
+`path_regex` without a value: it would match everything. Leave the line out if that is what you want. Strings are exact unless marked otherwise.
 
 | Field | Meaning |
 |---|---|
-| `host` | Exact host, or `*.example.com` |
-| `method` | One method or a list. Default: any |
+| `host` | Exact host, `*.example.com` (its subdomains) or an IP address. A URL or a port is refused: no host would ever equal it |
+| `method` | One method or a list, in any case. Any word is allowed, but a slip such as `GETT` is refused. Default: any |
 | `path` | Exact path. `{name}` matches one segment, `**` matches the rest (only at the end) |
 
 In YAML, quote any path that contains `{name}` (`path: "/v1/accounts/{id}/bills"`); unquoted braces start a map.
 | `path_regex` | Alternative to `path`; anchored |
 | `query` | Map of name → exact value, or `{present: true}` / `{absent: true}` |
 | `headers` | Map of lowercase name → exact value or `{regex: ...}` |
-| `body` | List of JSON Pointer checks: `{pointer: /items/0/id, equals: ...}` or `{pointer: ..., exists: true}` |
+| `body` | List of JSON Pointer checks: `{pointer: /items/0/id, equals: ...}` (`null` is a value too), `{pointer: ..., exists: true}` or `{pointer: ..., fields: 3}` (an object with exactly three fields) |
 
 ## Actions
 
@@ -163,6 +174,9 @@ limits:
   window_ms: 60000    # only match within this long after arming
 ```
 
+A browser sends a request again by itself when a used connection breaks (seen in Chromium). So `fail: { kind: reset }` with `times: 1` is used up
+without the page noticing, and if `allow_writes` lets the write through, **the second one is real**. Leave out `times` and remove the rule afterwards.
+
 ## Expectations
 
 ```yaml
@@ -177,18 +191,27 @@ expect:
     count: { max: 5 }
 ```
 
+Without expectations nothing was checked: `passed` is `null`, and `fault-proxy verify` fails. A `count: 0` also holds when the app never
+reached the proxy, so results carry `requests`, how many the session saw, and the CLI warns when that is 0.
+
 Expectation results report counts and pass/fail only. Values never appear in results or logs.
 
 ## Identity and evidence
 
-Each rule may have an `id` (generated if absent). Every flow records the rule `id` that handled it and the
+Each rule may have an `id` (generated if absent), used once in a document. Every flow records the rule `id` that handled it and the
 outcome: `served`, `forwarded` (to the real host, also for `pass`), `rerouted` (to a rule's `to`), `rewritten`, `rewrite-skipped`, `rewrite-failed`, `throttled-pending`, `throttled`, `throttled-incomplete`,
 `failed:<kind>`, `blocked`, `tunnelled`, `refused`, `upstream-error`, `abandoned`, `dropped`. Flows keep the path, never the query. The
 run summary aggregates these per rule and per session.
 
-**`abandoned`: the app left before it had an answer.** Its own time-out ran out, it cancelled, or it closed its sending side, during a delay, a `hang` or
+**A request with a body over 8 MB is answered with 413** and `blocked`, with a `reason`, whatever the rules and `allow_writes` say: fault-proxy
+reads a request whole before it decides, and 8 MB is the most it reads. It counts for expectations and `wait`, except those that check its body.
+
+**WebSockets don't work on a target yet.** The upgrade is passed on, but no message after it: the app may see `101`, then nothing, or
+a 502 from an API that speaks HTTP/2. The flow's `reason` says so. Leave a host out of `targets` if the app needs its WebSocket.
+
+**`abandoned`: the app left before it had an answer.** Its own time-out ran out, it cancelled, it closed its sending side, or the device cut it off, during a delay, a `hang` or
 while the server was still answering. `duration_ms` is how long it waited, and `status` is null. This row answers "did my slow fault make the
-app give up?". `reached` says how far the request had got, which matters most for a write:
+app give up?", while the app stays on the screen: Android cuts the network of one sent to the background within seconds, and that reads the same. `reached` says how far the request had got, which matters most for a write:
 
 | `reached` | Known |
 |---|---|
@@ -198,6 +221,6 @@ app give up?". `reached` says how far the request had got, which matters most fo
 
 The rule's hit stays counted, so a rule with `times: 1` is used up and a retry gets the next rule or the real answer. An app that leaves
 once the answer has begun is not `abandoned`: a slowed body then ends as `throttled-incomplete`, and any other keeps its outcome. A
-request cancelled while still being uploaded reaches no rule and leaves no flow.
+request cancelled while still being uploaded is `abandoned` and `not_sent`, without a rule: it reached none, and counts for no expectation or `wait`.
 
 `dropped` is the same, but not the app's doing: a fault on another request closed the HTTP/2 connection the two shared.

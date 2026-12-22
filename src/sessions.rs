@@ -14,7 +14,8 @@ use crate::rules::Document;
 
 pub const DEFAULT: &str = "default";
 pub const HEADER: &str = "x-fault-session";
-/// A session with no traffic and no API calls for this long is ended (its port closes). `default` never expires.
+/// A session with no traffic and no API calls for this long is ended (its port closes). `default` never expires. Nor does
+/// one whose traffic would then go on in `default`, past this one's write block: only a port of its own closes with it.
 pub const DEFAULT_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// Who a connection came from.
@@ -53,7 +54,8 @@ pub struct Session {
     /// Unlike `last_active`, a viewer polling this session doesn't move it.
     pub last_used: Option<Instant>,
     /// Opt-in body capture for fixtures (off by default).
-    pub capture: bool,
+    /// A number for each time it was asked for and not given back: it goes on until everyone who asked is done.
+    pub capture_turns: Vec<u64>,
     /// Keys whose values are masked in captured bodies, and in a rule read back, capturing or not.
     pub redact: Vec<String>,
     pub captures: crate::capture::Captures,
@@ -92,11 +94,32 @@ pub struct SessionInfo {
     pub run_id: Option<String>,
 }
 
+impl Session {
+    pub fn capturing(&self) -> bool {
+        !self.capture_turns.is_empty()
+    }
+
+    /// Keep answers for one more who asks. Gives the turn to give back.
+    pub fn capture_on(&mut self) -> u64 {
+        let turn = crate::engine::next_arm();
+        self.capture_turns.push(turn);
+        turn
+    }
+
+    /// One is done, or without a turn everyone is. What was kept goes when nobody is left.
+    pub fn capture_off(&mut self, turn: Option<u64>) {
+        self.capture_turns.retain(|t| turn.is_some_and(|turn| turn != *t));
+        if !self.capturing() {
+            self.captures.clear();
+        }
+    }
+}
+
 impl Sessions {
     pub fn new(default_doc: &Document, seed: u64, now: Instant) -> Result<Self, String> {
         let mut map = BTreeMap::new();
         let engine = Engine::new(default_doc, seed, now)?;
-        map.insert(DEFAULT.into(), Session { name: DEFAULT.into(), client: ClientMatch::default(), engine, flows: FlowLog::default(), listener: None, ttl: None, last_active: now, last_used: None, capture: false, redact: crate::capture::redact_keys(&default_doc.redact), captures: Default::default(), no_cache: false, instance: 0 });
+        map.insert(DEFAULT.into(), Session { name: DEFAULT.into(), client: ClientMatch::default(), engine, flows: FlowLog::default(), listener: None, ttl: None, last_active: now, last_used: None, capture_turns: Vec::new(), redact: crate::capture::redact_keys(&default_doc.redact), captures: Default::default(), no_cache: false, instance: 0 });
         Ok(Self { map, seed, next_instance: 1, orphaned: 0 })
     }
 
@@ -109,7 +132,8 @@ impl Sessions {
             return Err(format!("session {} already claims that client", other.name));
         }
         let engine = Engine::new(doc, seed.unwrap_or(self.seed), now)?;
-        self.map.insert(name.into(), Session { name: name.into(), client, engine, flows: FlowLog::default(), listener: None, ttl: Some(DEFAULT_TTL), last_active: now, last_used: Some(now), capture: false, redact: crate::capture::redact_keys(&doc.redact), captures: Default::default(), no_cache: false, instance: self.next_instance });
+        let ttl = (client.port.is_some() && client.wireguard_peer.is_none() && client.source.is_none()).then_some(DEFAULT_TTL);
+        self.map.insert(name.into(), Session { name: name.into(), client, engine, flows: FlowLog::default(), listener: None, ttl, last_active: now, last_used: Some(now), capture_turns: Vec::new(), redact: crate::capture::redact_keys(&doc.redact), captures: Default::default(), no_cache: false, instance: self.next_instance });
         self.next_instance += 1;
         Ok(())
     }
@@ -117,7 +141,7 @@ impl Sessions {
     /// End a session (not `default`), returning its final flow summary and expectation results.
     pub fn end(&mut self, name: &str) -> Result<Session, String> {
         if name == DEFAULT {
-            return Err("the default session can't be ended; reset it instead".into());
+            return Err("the default session can't be ended: disarm its rules instead (`fault-proxy disarm --all`)".into());
         }
         let s = self.map.remove(name).ok_or_else(|| format!("no session {name}"))?;
         if let Some(l) = &s.listener {
@@ -299,15 +323,19 @@ mod tests {
     fn idle_sessions_expire_unless_touched_and_default_never_does() {
         let t0 = Instant::now();
         let mut s = Sessions::new(&doc(), 1, t0).unwrap();
-        s.create("idle", ClientMatch::default(), &doc(), None, t0).unwrap();
-        s.create("busy", ClientMatch::default(), &doc(), None, t0).unwrap();
-        s.create("forever", ClientMatch::default(), &doc(), None, t0).unwrap();
+        let port = |p| ClientMatch { port: Some(p), ..Default::default() };
+        s.create("idle", port(1), &doc(), None, t0).unwrap();
+        s.create("busy", port(2), &doc(), None, t0).unwrap();
+        s.create("forever", port(3), &doc(), None, t0).unwrap();
         s.get_mut("forever").unwrap().ttl = None;
+        s.create("header", ClientMatch::default(), &doc(), None, t0).unwrap(); // reached by X-Fault-Session
+        s.create("peer", ClientMatch { wireguard_peer: Some("p".into()), port: Some(4), ..Default::default() }, &doc(), None, t0).unwrap();
+        s.create("source", ClientMatch { source: Some("10.0.2.15".parse().unwrap()), ..Default::default() }, &doc(), None, t0).unwrap();
         let later = t0 + DEFAULT_TTL + Duration::from_secs(1);
         s.touch("busy", t0 + DEFAULT_TTL);
-        assert_eq!(s.expire(later), vec!["idle".to_string()]);
+        assert_eq!(s.expire(later), ["idle"]);
         let names: Vec<String> = s.list(later).into_iter().map(|i| i.name).collect();
-        assert_eq!(names, vec!["busy", "default", "forever"]);
+        assert_eq!(names, vec!["busy", "default", "forever", "header", "peer", "source"]);
         assert!(s.expire(later + DEFAULT_TTL * 2).contains(&"busy".to_string()));
         assert!(s.get(DEFAULT).is_some(), "default never expires");
     }
@@ -334,7 +362,7 @@ mod tests {
     fn an_open_stream_keeps_a_session_and_its_idle_time_starts_when_the_stream_closes() {
         let t0 = Instant::now();
         let mut s = Sessions::new(&Document { version: 1, ..Default::default() }, 1, t0).unwrap();
-        s.create("watched", ClientMatch::default(), &Document { version: 1, ..Default::default() }, None, t0).unwrap();
+        s.create("watched", ClientMatch { port: Some(1), ..Default::default() }, &Document { version: 1, ..Default::default() }, None, t0).unwrap();
         let stream = s.get("watched").unwrap().flows.subscribe();
         let later = t0 + DEFAULT_TTL * 3;
         assert!(s.expire(later).is_empty(), "watched");

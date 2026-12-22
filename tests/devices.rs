@@ -50,6 +50,19 @@ impl Bench {
             std::fs::write(bin.join(name), text).unwrap();
             std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        // What the shell on an Android device has and this machine's may not, or not in that form.
+        std::fs::create_dir_all(bin.join("adb-files/data/misc/user/0")).unwrap();
+        std::fs::create_dir_all(bin.join("adb-tools")).unwrap();
+        for (name, text) in [
+            ("chown", "#!/bin/sh\n[ -d \"$2\" ] && echo \"$1\" > \"$2.owner\"\nexit 0\n"),
+            ("restorecon", "#!/bin/sh\n"),
+            ("base64", "#!/bin/sh\n/usr/bin/base64 -i \"$1\" 2>/dev/null || /usr/bin/base64 \"$1\"\n"),
+            // stat -c '%a %U:%G' FOLDER
+            ("stat", "#!/bin/sh\necho \"$(/usr/bin/stat -c %a \"$3\" 2>/dev/null || /usr/bin/stat -f %Mp%Lp \"$3\") $(cat \"$3.owner\")\"\n"),
+        ] {
+            std::fs::write(bin.join("adb-tools").join(name), text).unwrap();
+            std::fs::set_permissions(bin.join("adb-tools").join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         std::fs::write(dir.join("rules.yaml"), RULES).unwrap();
         Self { dir }
     }
@@ -72,10 +85,27 @@ impl Bench {
     }
 
     fn serve_with(&self, port: &str, stderr: Stdio) -> Daemon {
-        let mut child = self.command(&["serve", "--port", port, "--control-port", "0"]).stdout(Stdio::piped()).stderr(stderr).spawn().unwrap();
+        self.start(self.command(&["serve", "--port", port, "--control-port", "0"]).stderr(stderr))
+    }
+
+    fn start(&self, serve: &mut Command) -> Daemon {
+        let mut child = serve.stdout(Stdio::piped()).spawn().unwrap();
         let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok);
         let control = lines.find_map(|l| l.trim().strip_prefix("control ").and_then(|r| r.split_whitespace().next().map(str::to_string))).unwrap();
         Daemon { child, _stdout: Box::new(lines), control }
+    }
+
+    /// A daemon whose shell set `ulimit` first.
+    fn serve_limited(&self, ulimit: &str) -> Daemon {
+        self.serve_limited_with(ulimit, std::fs::File::create(self.dir.join("log")).unwrap().into())
+    }
+
+    fn serve_limited_with(&self, ulimit: &str, stderr: Stdio) -> Daemon {
+        let real = self.command(&[]);
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", &format!("ulimit {ulimit} && exec \"$0\" serve --port 0 --control-port 0")]).arg(real.get_program()).env_clear();
+        c.envs(real.get_envs().filter_map(|(k, v)| Some((k, v?))));
+        self.start(c.stderr(stderr))
     }
 
     fn run(&self, control: &str, args: &[&str]) -> Output {
@@ -110,6 +140,25 @@ impl Bench {
         v["checks"].as_array().unwrap().iter().filter(|c| c["kind"] == kind).cloned().collect()
     }
 
+    /// An emulator's user CA store: the folder's mode (without the file type), or None when there is no folder.
+    fn ca_folder(&self) -> Option<u32> {
+        std::fs::metadata(self.ca_store()).ok().map(|m| m.permissions().mode() & 0o7777)
+    }
+
+    fn ca_store(&self) -> PathBuf {
+        self.dir.join("bin/adb-files/data/misc/user/0/cacerts-added")
+    }
+
+    fn ca_owner(&self) -> String {
+        std::fs::read_to_string(self.ca_store().with_extension("owner")).unwrap_or_default().trim().to_string()
+    }
+
+    fn set_ca_folder(&self, mode: u32, owner: &str) {
+        std::fs::create_dir_all(self.ca_store()).unwrap();
+        std::fs::set_permissions(self.ca_store(), std::fs::Permissions::from_mode(mode)).unwrap();
+        std::fs::write(self.ca_store().with_extension("owner"), owner).unwrap();
+    }
+
     fn proxy_of(&self, serial: &str) -> String {
         std::fs::read_to_string(self.dir.join("bin/adb-state").join(serial)).unwrap().trim().to_string()
     }
@@ -121,23 +170,35 @@ impl Bench {
         trusting(roots)
     }
 
-    /// GET https://api.example.test/x by the session's port, trusting the CA.
-    fn curl(&self, port: &Value) -> bool {
-        Command::new("/usr/bin/curl").env_clear().arg("--cacert").arg(self.dir.join("home/ca.pem")).args(["-sS", "-m", "10", "-o", "/dev/null", "--noproxy", "", "--proxy", &format!("http://127.0.0.1:{port}"), "https://api.example.test/x"]).output().unwrap().status.success()
+    /// GET https://api.example.test/`path` by the session's port, trusting the CA.
+    fn curl(&self, port: &Value, path: &str) -> bool {
+        Command::new("/usr/bin/curl").env_clear().arg("--cacert").arg(self.dir.join("home/ca.pem")).args(["-sS", "--fail-early", "-m", "10", "-o", "/dev/null", "--noproxy", "", "--proxy", &format!("http://127.0.0.1:{port}"), &format!("https://api.example.test/{path}")]).output().unwrap().status.success()
     }
 }
 
 /// Finishes a TLS handshake and leaves without a byte, as a browser's spare connection does. An error: what went wrong.
 fn handshake(port: &Value, config: &Arc<rustls::ClientConfig>) -> std::io::Result<()> {
+    handshake_for(port, config, std::time::Duration::ZERO)
+}
+
+/// The same, leaving only after `kept`.
+fn handshake_for(port: &Value, config: &Arc<rustls::ClientConfig>, kept: std::time::Duration) -> std::io::Result<()> {
+    let (mut sock, done) = shaken(port, config)?;
+    std::thread::sleep(kept);
+    sock.shutdown(std::net::Shutdown::Write)?;
+    let _ = sock.read_to_end(&mut Vec::new()); // until the daemon has read it
+    done.map(drop)
+}
+
+/// A TLS connection by the session's port, the handshake done or refused.
+fn shaken(port: &Value, config: &Arc<rustls::ClientConfig>) -> std::io::Result<(std::net::TcpStream, std::io::Result<rustls::ClientConnection>)> {
     let mut sock = std::net::TcpStream::connect(format!("127.0.0.1:{port}"))?;
     sock.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
     sock.write_all(b"CONNECT api.example.test:443 HTTP/1.1\r\n\r\n")?;
     sock.read_exact(&mut [0; 39])?;
     let mut tls = rustls::ClientConnection::new(config.clone(), "api.example.test".try_into().unwrap()).unwrap();
-    let done = tls.complete_io(&mut sock).map(drop);
-    sock.shutdown(std::net::Shutdown::Write)?;
-    let _ = sock.read_to_end(&mut Vec::new()); // until the daemon has read it
-    done
+    let done = tls.complete_io(&mut sock).map(|_| tls);
+    Ok((sock, done))
 }
 
 fn trusting(roots: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
@@ -148,6 +209,142 @@ fn trusting(roots: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
 fn refuse(port: &Value) {
     let refused = handshake(port, &trusting(rustls::RootCertStore::empty())).unwrap_err();
     assert!(refused.to_string().contains("UnknownIssuer"), "{refused}");
+}
+
+const EMULATOR: &str = "emulator-5554";
+
+#[test]
+fn the_ca_folder_is_made_as_android_makes_it_and_goes_when_detached() {
+    let b = Bench::new("ca-new", &[EMULATOR]);
+    let d = b.serve();
+    b.ok(&d, &["session", "new", "a", "--port", "0"]);
+    let attach = || b.ok(&d, &["device", "attach", EMULATOR, "--session", "a", "--ca"]);
+    let detach = || b.ok(&d, &["device", "detach", EMULATOR]);
+    attach();
+    assert_eq!((b.ca_folder(), b.ca_owner().as_str()), (Some(0o755), "system:system"), "one Chrome can list");
+    assert_eq!(std::fs::read_dir(b.ca_store()).unwrap().count(), 1);
+    assert!(detach().contains("proxy back to :0"), "what it was set to, unquoted");
+    assert_eq!(b.ca_folder(), None, "as it was found");
+
+    // Nor does an attach that failed after making it leave it behind.
+    let failing = b.dir.join("bin/adb-push-fails");
+    std::fs::write(&failing, "").unwrap();
+    assert!(!b.run(&d.control, &["device", "attach", EMULATOR, "--session", "a", "--ca"]).status.success());
+    assert_eq!(b.ca_folder(), Some(0o755), "made, and still in the journal");
+    std::fs::remove_file(&failing).unwrap();
+    detach();
+    assert_eq!(b.ca_folder(), None);
+
+    // Someone else's CA came meanwhile: the folder stays, with it.
+    attach();
+    std::fs::write(b.ca_store().join("0.0"), "theirs").unwrap();
+    detach();
+    assert_eq!(std::fs::read_dir(b.ca_store()).unwrap().map(|f| f.unwrap().file_name()).collect::<Vec<_>>(), ["0.0"]);
+}
+
+#[test]
+fn an_attach_cut_off_between_the_push_and_the_link_leaves_nothing_after_detach() {
+    // The device goes away for a while, or only that one call fails.
+    for how in ["dead", "once"] {
+        let b = Bench::new(&format!("ca-cut-{how}"), &[EMULATOR]);
+        let d = b.serve();
+        b.ok(&d, &["session", "new", "a", "--port", "0"]);
+        std::fs::write(b.dir.join("bin/adb-ln-fails"), how).unwrap();
+        assert!(!b.run(&d.control, &["device", "attach", EMULATOR, "--session", "a", "--ca"]).status.success());
+        let _ = std::fs::remove_file(b.dir.join("bin/adb-dead"));
+        assert!(std::fs::read_dir(b.ca_store()).unwrap().next().unwrap().unwrap().file_name().to_string_lossy().contains("fault-proxy-new"), "{how}: pushed");
+        b.ok(&d, &["device", "detach", EMULATOR]);
+        assert_eq!(b.ca_folder(), None, "{how}");
+    }
+}
+
+#[test]
+fn a_ca_folder_an_earlier_version_made_is_repaired_and_any_other_is_left_alone() {
+    let b = Bench::new("ca-old", &[EMULATOR]);
+    let d = b.serve();
+    b.ok(&d, &["session", "new", "a", "--port", "0"]);
+    for (mode, owner, after) in [(0o1771, "system:misc", (0o755, "system:system")), (0o1775, "system:misc", (0o1775, "system:misc")), (0o1771, "root:root", (0o1771, "root:root"))] {
+        b.set_ca_folder(mode, owner);
+        std::fs::write(b.ca_store().join("0.0"), "theirs").unwrap();
+        b.ok(&d, &["device", "attach", EMULATOR, "--session", "a", "--ca"]);
+        assert_eq!((b.ca_folder().unwrap(), b.ca_owner().as_str()), after, "{mode:o} {owner}");
+        b.ok(&d, &["device", "detach", EMULATOR]);
+        assert_eq!(b.ca_folder(), Some(after.0), "the repair stays");
+        assert_eq!(std::fs::read_to_string(b.ca_store().join("0.0")).unwrap(), "theirs");
+        assert_eq!(std::fs::read_dir(b.ca_store()).unwrap().count(), 1);
+    }
+    // Not even an empty one goes: it was there before.
+    std::fs::remove_file(b.ca_store().join("0.0")).unwrap();
+    b.ok(&d, &["device", "attach", EMULATOR, "--session", "a", "--ca"]);
+    b.ok(&d, &["device", "detach", EMULATOR]);
+    assert!(b.ca_folder().is_some());
+}
+
+#[test]
+fn a_refusal_on_a_device_that_holds_the_ca_does_not_say_to_install_it() {
+    let b = Bench::new("ca-refused", &[EMULATOR]);
+    let d = b.serve();
+    b.ok(&d, &["session", "new", "a", "--port", "0", "--rules", b.dir.join("rules.yaml").to_str().unwrap()]);
+    b.ok(&d, &["device", "attach", EMULATOR, "--session", "a", "--ca"]);
+    refuse(&b.devices(&d.control)[0]["port"]);
+    let c = b.checks(&d, "tls_handshake").remove(0);
+    assert_eq!(c["problem"], "Our certificate was refused, though the CA is on this device.");
+    assert!(!c["fix"].as_str().unwrap().contains("trust the CA on the device") && c["fix"].as_str().unwrap().contains("Chrome"), "{c}");
+}
+
+#[test]
+fn a_proxy_is_seen_on_an_android_whose_dump_has_no_proxy_lines_and_none_is_never_guessed() {
+    let b = Bench::new("no-lines", &[SERIAL]);
+    let d = b.serve();
+    let see = |setting: &str, dump: &str| {
+        std::fs::write(b.dir.join("bin/adb-state").join(SERIAL), setting).unwrap();
+        std::fs::create_dir_all(b.dir.join("bin/adb-dump")).unwrap();
+        std::fs::write(b.dir.join("bin/adb-dump").join(SERIAL), dump).unwrap();
+        b.checks(&d, "android_proxy").remove(0)
+    };
+    // Android 15's: the network in use, with its own proxy when it has one. Another network's is not in effect.
+    let network = |id: u8, proxy: &str| format!("  NetworkAgentInfo{{network{{{id}}}  lp{{{{InterfaceName: wlan0 Routes: [ ]{proxy}}}}}  nc{{[ Transports: WIFI ]}}}}\n");
+    let dump = |proxy: &str| format!("Active default network: 100\n{}{}", network(101, " HttpProxy: [192.0.2.1] 1 xl="), network(100, proxy));
+    let stale = see("10.0.2.2:1\n", &dump(""));
+    assert!(stale["status"] == "fail" && stale["detail"].as_str().unwrap().contains("10.0.2.2:1") && stale["fix"].as_str().unwrap().ends_with("http_proxy :0"), "{stale}");
+    let wifi = see("null\n", &dump(" HttpProxy: [192.0.2.9] 9090 xl="));
+    assert!(wifi["status"] == "fail" && wifi["detail"].as_str().unwrap().contains("192.0.2.9:9090") && wifi["fix"].as_str().unwrap().contains("Wi-Fi"), "{wifi}");
+    assert_eq!(see(":0\n", &dump(""))["status"], "ok", "the network in use is there, and names none");
+    // `settings delete` takes the setting away, not the proxy.
+    std::fs::write(b.dir.join("bin/adb-effect"), "10.0.2.2\n1\n").unwrap();
+    let deleted = see("null\n", &dump(""));
+    assert!(deleted["status"] == "fail" && deleted["detail"].as_str().unwrap().contains("10.0.2.2:1") && deleted["fix"].as_str().unwrap().ends_with("http_proxy :0"), "{deleted}");
+    std::fs::write(b.dir.join("bin/adb-effect"), "null\nnull\n").unwrap();
+    assert_eq!(see("null\n", &dump(""))["status"], "ok", "never set");
+    let half = format!("  Global proxy: none\n{}", dump(" HttpProxy: [192.0.2.9] 9090 xl="));
+    assert_eq!(see("null\n", &half)["status"], "fail", "one line doesn't speak for the network's own");
+    for unknown in ["", "Active default network: none\n", "Active default network: 100\n", &dump(" HttpProxy: PAC Script: x")] {
+        let c = see(":0\n", unknown);
+        assert!(c["status"] == "warn" && c["problem"] == "This device's proxy can't be read.", "{unknown}: {c}");
+    }
+}
+
+#[test]
+fn a_connection_kept_open_unused_is_no_refusal() {
+    let b = Bench::new("kept", &[]);
+    let d = b.serve();
+    let made: Value = serde_json::from_str(&b.ok(&d, &["session", "new", "a", "--port", "0", "--rules", b.dir.join("rules.yaml").to_str().unwrap()])).unwrap();
+    let failed = || b.devices(&d.control)[0]["handshake_failed"].clone();
+    handshake_for(&made["port"], &b.trusting(), std::time::Duration::from_millis(5500)).unwrap();
+    assert!(failed().is_null(), "{}", failed());
+    handshake_for(&made["port"], &b.trusting(), std::time::Duration::from_millis(1500)).unwrap();
+    assert_eq!(failed()["host"], "api.example.test", "a slow refusal still counts");
+
+    // One that says what was wrong counts whenever it comes. Its alert follows a record it can't read.
+    let (mut sock, tls) = shaken(&made["port"], &b.trusting()).unwrap();
+    let mut tls = tls.unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5500));
+    tls.read_tls(&mut &[0x17, 3, 3, 0, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0][..]).unwrap();
+    tls.process_new_packets().unwrap_err();
+    tls.write_tls(&mut sock).unwrap();
+    sock.shutdown(std::net::Shutdown::Write).unwrap();
+    let _ = sock.read_to_end(&mut Vec::new());
+    assert!(failed()["alert"].is_string(), "{}", failed());
 }
 
 #[test]
@@ -164,8 +361,90 @@ fn spare_connections_never_fill_a_log_nobody_reads() {
             s.spawn(|| (0..150).try_for_each(|_| handshake(port, &config)).unwrap());
         }
     });
-    assert!(b.curl(port), "still answering");
+    assert!(b.curl(port, "x"), "still answering");
     assert_eq!(b.devices(&d.control)[0]["handshake_failed"]["host"], "api.example.test", "and they were seen");
+}
+
+#[test]
+fn a_log_nobody_reads_never_stops_the_daemon_and_a_slow_reader_still_gets_its_end() {
+    // Lines of up to 400 bytes; how long the reader waits after SIGTERM, and what it reads each 100 ms until the exit.
+    let (soon, slow, after_exit) = ((300, u64::MAX), (0, 2048), (0, 0));
+    for (lines, (wait, pace)) in [(1000, soon), (1000, slow), (100, after_exit), (1000, after_exit)] {
+        let case = format!("{lines}-{wait}-{pace}");
+        let b = Bench::new(&format!("log-{case}"), &[]);
+        // Every request but /x fails, with a line: nothing listens at its next proxy.
+        let mut d = b.start(b.command(&["serve", "--port", "0", "--control-port", "0", "--upstream-proxy", "127.0.0.1:1"]).stderr(Stdio::piped()));
+        let made: Value = serde_json::from_str(&b.ok(&d, &["session", "new", "a", "--port", "0", "--rules", b.dir.join("rules.yaml").to_str().unwrap()])).unwrap();
+        let port = &made["port"];
+        assert!(b.curl(port, &format!("y[1-{lines}]")), "{case}: failed requests are answered"); // over one connection
+        assert!(b.curl(port, "x"), "{case}: the proxy answers");
+        assert_eq!(b.devices(&d.control)[0]["decrypted"]["host"], "api.example.test", "{case}: and the control API");
+
+        assert!(Command::new("kill").args(["-TERM", &d.child.id().to_string()]).status().unwrap().success());
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+        let (mut pipe, mut said) = (d.child.stderr.take().unwrap(), vec![]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while d.child.try_wait().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "{case}: it never ended");
+            (&mut pipe).take(pace).read_to_end(&mut said).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(d.child.wait().unwrap().code(), Some(0));
+        pipe.read_to_end(&mut said).unwrap();
+        let said = String::from_utf8(said).unwrap();
+        let arrived = said.lines().filter(|l| l.starts_with("upstream GET api.example.test: ")).count();
+        let dropped: usize = said.lines().filter_map(|l| l.strip_prefix('(')?.split_once(" line(s) dropped")?.0.parse::<usize>().ok()).sum();
+        if (lines, pace) == (1000, 0) {
+            assert!(said.len() > 60_000 && dropped == 0, "{case}: a full pipe takes no more, so its oldest lines are all there is: {arrived}, {dropped}");
+        } else {
+            assert_eq!(arrived + dropped, lines, "{case}: the last line arrived, and what is missing is counted");
+        }
+    }
+}
+
+#[test]
+fn a_daemon_starts_and_stops_when_its_output_is_stuck_or_closed() {
+    let b = Bench::new("stuck", &[]);
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = |l: &std::net::TcpListener| l.local_addr().unwrap().port().to_string();
+    let serve = |port: &str| b.command(&["serve", "--port", "0", "--control-port", port]);
+    let ends = |child: &mut Child| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status.code();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        child.kill().unwrap();
+        panic!("it never ended");
+    };
+    // A pipe that is full before the daemon starts: whoever fills it waits, until the reader goes.
+    let (_unread, full) = std::io::pipe().unwrap();
+    let mut filler = full.try_clone().unwrap();
+    std::thread::spawn(move || while filler.write_all(&[b'x'; 4096]).is_ok() {});
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let mut taken = serve(&port(&free)).stdout(Stdio::null()).stderr(full.try_clone().unwrap()).spawn().unwrap();
+    assert_eq!(ends(&mut taken), Some(3), "the control port is taken");
+
+    let (gone, closed) = std::io::pipe().unwrap();
+    drop(gone);
+    for (what, stdout) in [("stuck", full), ("closed", closed)] {
+        // It can't say which port it got, so it is given a free one. Another program may take that first: then the next.
+        let (mut child, answers) = (1..=5)
+            .find_map(|attempt| {
+                let port = port(&std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+                let mut child = serve(&port).stdout(stdout.try_clone().unwrap()).stderr(Stdio::null()).spawn().unwrap();
+                let answers = (0..200).any(|_| {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    child.try_wait().unwrap().is_none() && b.run(&format!("127.0.0.1:{port}"), &["device", "list"]).status.success()
+                });
+                (answers || attempt == 5 || child.try_wait().unwrap().is_none()).then_some((child, answers))
+            })
+            .unwrap();
+        let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
+        assert_eq!((answers, ends(&mut child)), (true, Some(0)), "{what}");
+    }
 }
 
 #[test]
@@ -190,7 +469,7 @@ fn a_spare_connection_hides_no_refusal_and_is_no_problem_beside_a_request_that_w
     spare();
     assert_eq!((problem().as_deref(), alert()), (Some("A TLS connection ended before the app sent a request."), Value::Null));
 
-    assert!(b.curl(&port));
+    assert!(b.curl(&port, "x"));
     spare();
     assert_eq!(problem(), None, "an app that works leaves spares behind too");
     let seen = b.devices(&d.control).remove(0);
@@ -343,7 +622,7 @@ fn traffic_is_a_devices_only_while_its_port_is_its_own() {
     refuse(&one["port"]);
     let refused = &b.checks(&d, "tls_handshake")[0];
     assert!(refused["problem"] == "An app refused our certificate." && refused["detail"].as_str().unwrap().contains("UnknownCA"), "{refused}");
-    assert!(b.curl(&one["port"]));
+    assert!(b.curl(&one["port"], "x"));
     assert_eq!(b.checks(&d, "tls_handshake"), Vec::<Value>::new(), "a newer request was read");
     let all = b.devices(&d.control);
     assert!(all.len() == 1 && all[0]["decrypted"]["host"] == "api.example.test", "one row, not another for its port: {all:?}");
@@ -360,7 +639,7 @@ fn traffic_is_a_devices_only_while_its_port_is_its_own() {
     b.ok(&d, &["device", "detach", SERIAL]);
     let left = b.devices(&d.control).remove(0);
     assert!(left["shared"] == false && left["decrypted"].is_null(), "{left}");
-    assert!(b.curl(&left["port"]));
+    assert!(b.curl(&left["port"], "x"));
     assert_eq!(b.devices(&d.control)[0]["decrypted"]["host"], "api.example.test");
 }
 
@@ -396,7 +675,7 @@ fn a_devices_name_stays_out_of_the_log_the_har_and_the_saved_run() {
     assert!(peer["status"] == "warn" && peer["device"] == "wireguard:privatepeer", "{peer}");
     let port = listed.iter().find(|x| x["kind"] == "android").unwrap()["port"].clone();
     refuse(&port);
-    assert!(b.curl(&port));
+    assert!(b.curl(&port, "x"));
     let har = b.ok(&d, &["--session", "a", "har"]) + &b.ok(&d, &["--session", "a", "flows"]);
     assert!(har.contains("api.example.test"), "{har}");
     let log = std::fs::read_to_string(b.dir.join("log")).unwrap();
@@ -410,4 +689,61 @@ fn a_devices_name_stays_out_of_the_log_the_har_and_the_saved_run() {
     for text in [&har, &log, &saved] {
         assert!(!text.contains(SERIAL) && !text.contains("privatepeer"), "{text}");
     }
+}
+
+/// `n` connections to `port` that send nothing, given a moment to arrive.
+fn idle(port: &Value, n: usize) -> Vec<std::net::TcpStream> {
+    let port = port.as_u64().unwrap() as u16;
+    let open = (0..n).filter_map(|_| std::net::TcpStream::connect(("127.0.0.1", port)).ok()).collect();
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    open
+}
+
+fn ports(b: &Bench, d: &Daemon) -> [Value; 2] {
+    let lane: Value = serde_json::from_str(&b.ok(d, &["session", "new", "lane", "--port", "0", "--rules", b.dir.join("rules.yaml").to_str().unwrap()])).unwrap();
+    let status: Value = serde_json::from_str(&b.ok(d, &["status"])).unwrap();
+    let main = status["health"]["proxy"].as_str().unwrap().rsplit_once(':').unwrap().1.parse::<u64>().unwrap();
+    [lane["port"].clone(), json!(main)]
+}
+
+#[test]
+fn running_out_of_files_ends_neither_the_daemon_nor_a_port() {
+    let b = Bench::new("files", &[]);
+    let mut d = b.serve_limited("-n 64"); // the hard limit too: it can't be raised
+    let ports = ports(&b, &d);
+    for port in &ports {
+        let open = idle(port, 100);
+        assert!(d.child.try_wait().unwrap().is_none(), "the daemon stopped: {}", std::fs::read_to_string(b.dir.join("log")).unwrap());
+        drop(open);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(b.curl(&ports[0], "x"), "the session's port answers again after a flood on {port}");
+    }
+    b.ok(&d, &["status"]);
+    let log = std::fs::read_to_string(b.dir.join("log")).unwrap();
+    assert!((1..=6).contains(&log.matches("Too many open files").count()), "said, not repeated: {log}");
+}
+
+#[test]
+fn running_out_of_files_with_a_log_nobody_reads_stops_nothing() {
+    let b = Bench::new("files-log", &[]);
+    let (_unread, full) = std::io::pipe().unwrap();
+    let mut filler = full.try_clone().unwrap();
+    std::thread::spawn(move || while filler.write_all(&[b'x'; 4096]).is_ok() {});
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let d = b.serve_limited_with("-n 64", full.into());
+    let ports = ports(&b, &d);
+    for port in &ports {
+        drop(idle(port, 100));
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(b.curl(&ports[0], "x"), "the daemon waits for no reader");
+    }
+}
+
+#[test]
+fn a_low_soft_limit_is_raised() {
+    let b = Bench::new("raise", &[]);
+    let d = b.serve_limited("-S -n 64");
+    let ports = ports(&b, &d);
+    let _open = idle(&ports[1], 100);
+    assert!(b.curl(&ports[0], "x"), "{}", std::fs::read_to_string(b.dir.join("log")).unwrap());
 }

@@ -21,8 +21,13 @@ jobs:
         run: git diff "origin/${BASE_REF}.." | tee git.diff
       - run: rustup toolchain install # the version in rust-toolchain.toml
       - run: cargo install cargo-mutants --version 27.1.0 --locked
-      # Exit 3 is only timeouts: a mutant that hangs the tests was detected (an endless loop), not missed.
-      - run: cargo mutants --no-shuffle --in-diff git.diff --timeout 120 --sharding round-robin --shard ${{ matrix.shard }}/16 || [ $? -eq 3 ]
+      # Exit 3 is timeouts: a mutant that hangs the tests was detected (an endless loop), not missed. But it is also 3 when some
+      # were missed besides, so the list decides.
+      - run: |
+          code=0
+          cargo mutants --no-shuffle --in-diff git.diff --timeout 120 --sharding round-robin --shard ${{ matrix.shard }}/16 || code=$?
+          cat mutants.out/missed.txt || true
+          [ "$code" -eq 0 ] || { [ "$code" -eq 3 ] && [ ! -s mutants.out/missed.txt ]; }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with: { name: "mutants.out-${{ matrix.shard }}", path: mutants.out }

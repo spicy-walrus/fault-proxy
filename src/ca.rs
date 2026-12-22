@@ -152,7 +152,7 @@ impl Ca {
 impl ResolvesServerCert for Ca {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let host = hello.server_name()?;
-        self.leaf(host).map_err(|e| eprintln!("issue certificate for {host}: {e:#}")).ok()
+        self.leaf(host).map_err(|e| crate::log::err(format!("issue certificate for {host}: {e:#}"))).ok()
     }
 }
 

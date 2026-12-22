@@ -584,14 +584,14 @@ pub async fn sync(shared: &Shared) {
         let session = a.session.clone();
         drop(slot);
         match detach(shared).await {
-            Ok(u) => eprintln!("Simulator detached: session {session} ended{}", u.map_or(String::new(), |u| u.notes.iter().map(|n| format!("; {n}")).collect())),
-            Err(e) => eprintln!("Simulator NOT detached after session {session} ended ({e:#}): fault-proxy simulator detach"),
+            Ok(u) => crate::log::err(format!("Simulator detached: session {session} ended{}", u.map_or(String::new(), |u| u.notes.iter().map(|n| format!("; {n}")).collect()))),
+            Err(e) => crate::log::err(format!("Simulator NOT detached after session {session} ended ({e:#}): fault-proxy simulator detach")),
         }
         return;
     };
     let new = script(&hosts, &a.proxy);
     if hosts.is_empty() && new != shared.simulator.script() {
-        eprintln!("session {} targets no hosts any more: the Simulator's traffic all goes direct, with no faults and no write block", a.session);
+        crate::log::err(format!("session {} targets no hosts any more: the Simulator's traffic all goes direct, with no faults and no write block", a.session));
     }
     let Some(control) = a.url.strip_prefix("http://").and_then(|r| r.split('/').next()?.parse().ok()) else { return };
     let wanted = versioned(control, &new);
@@ -615,7 +615,7 @@ pub async fn sync(shared: &Shared) {
         Err(e) => {
             let trouble = format!("{e:#}");
             if trouble != a.trouble {
-                eprintln!("the Simulator does not follow session {}'s new targets yet, so they go direct ({trouble}): trying again", a.session);
+                crate::log::err(format!("the Simulator does not follow session {}'s new targets yet, so they go direct ({trouble}): trying again", a.session));
             }
             a.trouble = trouble;
         }
@@ -625,11 +625,14 @@ pub async fn sync(shared: &Shared) {
 /// From time to time: follow the session, or undo what a killed daemon's last command left after this one started.
 pub async fn tick(shared: &Shared) {
     sync(shared).await;
+    if shared.simulator.attached.lock().await.is_some() {
+        return; // the journal is this daemon's own
+    }
     let dir = shared.config.config_dir.clone();
     match blocking(move || recover(&dir, Duration::ZERO)).await {
         Ok(None) => {}
-        Ok(Some(u)) => eprintln!("a Simulator route was left behind on {}: settings put back", u.service),
-        Err(e) => eprintln!("a Simulator route was left behind and is NOT undone ({e:#}): fault-proxy restore"),
+        Ok(Some(u)) => crate::log::err(format!("a Simulator route was left behind on {}: settings put back", u.service)),
+        Err(e) => crate::log::err(format!("a Simulator route may have been left behind, and is NOT undone ({e:#}): fault-proxy restore")),
     }
 }
 

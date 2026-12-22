@@ -441,7 +441,12 @@ test("a flow's answer is changed for the app's next request, once", async () => 
     const to = `http://127.0.0.1:${(api.address() as AddressInfo).port}`;
     const fp = await FaultProxy.connect();
     const s = await fp.createSession("changing", { port: 0, document: `version: 1\ntargets: [api.example.test]\nrules:\n  - { id: dev, match: { path: /real }, forward: { to: "${to}" } }\n  - { id: own, match: { path: /own }, respond: { status: 503 } }\n` });
-    await s.captureBodies(true);
+    const first = await s.captureBodies(true);
+    const second = await s.captureBodies(true);
+    assert.ok(first && second && first !== second);
+    await s.captureBodies(false, first);
+    assert.equal((await fp.call("GET", "/v1/sessions/changing")).capture_bodies, true, "the second still wants them");
+    assert.ok(ajv.validate(replies.CaptureReply, await fp.call("POST", "/v1/sessions/changing/capture", { on: true })), ajv.errorsText());
     assert.equal((await fp.call("GET", "/v1/sessions/changing")).capture_bodies, true);
     for (const path of ["/real", "/own"]) await getVia(s.port!, "api.example.test", path);
     const made = await s.changeAnswer(1, { status: 500 });
@@ -450,9 +455,41 @@ test("a flow's answer is changed for the app's next request, once", async () => 
     assert.equal(await getVia(s.port!, "api.example.test", "/real"), "HTTP/1.1 500 Internal Server Error");
     assert.equal(await getVia(s.port!, "api.example.test", "/real"), "HTTP/1.1 200 OK");
     assert.equal((await s.changeAnswer(1, { status: 404, arm: false })).id, undefined);
+    const named = await s.changeAnswer(1, { status: 500, id: "ann-1" });
+    assert.ok(ajv.validate(replies.ChangeReply, named), ajv.errorsText());
+    assert.equal(named.id, "ann-1");
+    await assert.rejects(s.changeAnswer(1, { status: 404 }), (e: FaultProxyError) => e.status === 409 && e.message.includes("ann-1"));
+    assert.equal((await s.changeAnswer(1, { status: 404, id: "ann-1" })).replaced, "ann-1");
     await assert.rejects(s.changeAnswer(2, { status: 500 }), /the API didn't give this answer/);
     await s.end();
   } finally {
     api.close();
   }
+});
+
+test("verify is no pass without an expectation, also from an older daemon", async () => {
+  const fp = await FaultProxy.connect();
+  const s = await fp.createSession("verdict");
+  const none = await s.verify();
+  assert.ok(ajv.validate(replies.VerifyReply, none), ajv.errorsText());
+  assert.deepEqual(none, { passed: null, expectations: [], requests: 0 });
+  await s.expect([{ name: "never paid", match: { path: "/pay" }, count: 0 }]);
+  assert.deepEqual(await s.verify(), { passed: true, expectations: [{ name: "never paid", count: 0, wanted: 0, passed: true }], requests: 0 });
+  const ended = await s.end();
+  assert.deepEqual([ended.passed, ended.requests], [true, 0]);
+  const old = new Session({ call: async () => ({ passed: true, expectations: [] }) } as unknown as FaultProxy, "old", undefined);
+  assert.equal((await old.verify()).passed, null);
+});
+
+test("a number that loses its last zero is said, for a session and for a document armed later", async () => {
+  const fp = await FaultProxy.connect();
+  const yaml = (n: string) => `version: 1\ntargets: [api.example.com]\nrules:\n  - match: { path: /x }\n    respond: { status: 200, body: { version: ${n} } }\n`;
+  const s = await fp.createSession("zeros", { document: yaml("1.10") });
+  const said = ["line 5: 1.10 is sent as 1.1; for text, put it in quotes"];
+  assert.deepEqual(s.warnings, said);
+  assert.ok((await s.armDocument(yaml("1.10"))).warnings.includes(said[0]));
+  await s.end();
+  const plain = await fp.createSession("no-zeros", { document: yaml('"1.10"') });
+  assert.deepEqual(plain.warnings, []);
+  await plain.end();
 });

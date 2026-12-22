@@ -5,6 +5,7 @@
 examine_globs = [
   "src/engine.rs",
   "src/rules.rs",
+  "src/yaml.rs",
   "src/sessions.rs",
   "src/shown.rs",
   "src/runs.rs",
@@ -17,10 +18,13 @@ examine_globs = [
   "src/device.rs",
   "src/devices.rs",
   "src/flows.rs",
+  "src/follow.rs",
+  "src/log.rs",
   "src/har.rs",
   "src/ca_page.rs",
   "src/nocache.rs",
   "src/upstream.rs",
+  "src/sniff.rs",
   "src/body.rs",
 ]
 # These only shell out (adb, openssl, socketfilterfw, the routing table) or read the environment: a unit test would

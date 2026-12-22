@@ -29,6 +29,9 @@ pub struct Entry {
     /// Older journals didn't record this; their entries count as confirmed, as they did then.
     #[serde(default = "confirmed", skip_serializing_if = "is_true")]
     pub ca_placed: bool,
+    /// There was no user CA folder: attach made it, so undo removes it once it is empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ca_folder_made: bool,
     /// When it was attached (milliseconds since the Unix epoch): traffic on its port before then was another's. Older
     /// journals didn't record it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -199,19 +202,20 @@ fn attach_locked(devices: &Path, dir: &Path, serial: &str, port: u16, ca_pem: Op
     }
     let previous = adb(serial, &["shell", "settings", "get", "global", "http_proxy"])?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_millis() as u64);
-    let mut entry = Entry { serial: serial.into(), previous_proxy: previous, proxy: proxy_for(serial, port), reverse_port: None, ca_file: None, ca_cert: None, ca_placed: true, attached_unix_ms: now };
+    let mut entry = Entry { serial: serial.into(), previous_proxy: previous, proxy: proxy_for(serial, port), reverse_port: None, ca_file: None, ca_cert: None, ca_placed: true, ca_folder_made: false, attached_unix_ms: now };
     if !is_emulator(serial) {
         entry.reverse_port = Some(port);
     }
-    if let Some(pem) = ca_pem {
-        let target = ca_user_store_path(pem)?;
+    let target = ca_pem.map(ca_user_store_path).transpose()?;
+    if let (Some(pem), Some(target)) = (ca_pem, &target) {
         // Checked before journaling: a journaled path is removed on restore. Only a slot confirmed free is
         // installed into and journaled; one already holding this CA is left as it is (and is not removed later).
         ensure_root(serial)?;
-        let read = read_slot(serial, &target)?;
+        let read = read_slot(serial, target)?;
+        entry.ca_folder_made = read.lines().nth(1).is_some_and(|l| l.trim() == NO_FOLDER);
         match ca_slot(&read, pem) {
             Slot::Free => {
-                entry.ca_file = Some(target);
+                entry.ca_file = Some(target.clone());
                 entry.ca_cert = Some(cert_only(pem)?);
                 entry.ca_placed = false; // claimed, not yet confirmed
             }
@@ -226,16 +230,15 @@ fn attach_locked(devices: &Path, dir: &Path, serial: &str, port: u16, ca_pem: Op
     if let Some(p) = entry.reverse_port {
         adb(serial, &["reverse", &format!("tcp:{p}"), &format!("tcp:{p}")])?;
     }
+    if target.is_some() {
+        adb(serial, &["shell", &folder_command()])?;
+    }
     if let (Some(pem), Some(target)) = (ca_pem, &entry.ca_file) {
         let (placed, result) = install_ca(serial, pem, target);
         let mine = entries.iter_mut().find(|x| x.serial == serial).context("the journal entry just written")?;
         if placed {
             mine.ca_placed = true; // our link went in: confirmed
-        } else if matches!(read_slot(serial, target).map(|read| ca_slot(&read, pem)), Ok(Slot::Free)) {
-            // Confirmed empty: nothing to remember. Anything else (something there that our link can't be shown to
-            // have put, or no answer): kept as claimed only, reported on undo, never deleted.
-            (mine.ca_file, mine.ca_cert) = (None, None);
-        }
+        } // Else it stays claimed only: undo removes what we pushed beside the slot, and never what is in the slot.
         save(dir, &entries)?;
         result?;
     }
@@ -283,11 +286,16 @@ fn undo(e: &Entry) -> Result<Option<String>> {
     if let Some(p) = e.reverse_port {
         let _ = adb(&e.serial, &["reverse", "--remove", &format!("tcp:{p}")]);
     }
-    if let Some(f) = &e.ca_file {
+    if e.ca_file.is_some() || e.ca_folder_made {
         ensure_root(&e.serial)?;
+    }
+    let mut note = None;
+    if let Some(f) = &e.ca_file {
+        // What an attach cut off before its link left. Android's own files have no such name.
+        adb(&e.serial, &["shell", &format!("rm -f {f}{STAGED}*")])?;
         let read = read_slot(&e.serial, f)?;
         let check = |why: &str| format!("{f} left in place ({why}); the device may still trust it. To see whose it is: adb -s {s} shell cat {f} | openssl x509 -noout -subject -fingerprint -sha256", s = e.serial);
-        let note = if !e.ca_placed && ca_slot(&read, "") != Slot::Free {
+        note = if !e.ca_placed && ca_slot(&read, "") != Slot::Free {
             Some(check("fault-proxy's install was never confirmed"))
         } else if removable(&read, e.ca_cert.as_deref()) {
             adb(&e.serial, &["shell", "rm", "-f", f])?;
@@ -298,15 +306,17 @@ fn undo(e: &Entry) -> Result<Option<String>> {
         } else {
             None
         };
-        flush(&e.serial);
-        return Ok(note);
+    }
+    if e.ca_folder_made {
+        // Not once another CA is in it.
+        adb(&e.serial, &["shell", &format!("[ ! -d {CA_FOLDER} ] || [ -n \"$(ls -A {CA_FOLDER})\" ] || rmdir {CA_FOLDER}")])?;
     }
     flush(&e.serial);
-    Ok(None)
+    Ok(note)
 }
 
 /// What to put back: an unset proxy reads back as "" or "null", and is cleared with ":0".
-fn previous_setting(previous: &str) -> &str {
+pub fn previous_setting(previous: &str) -> &str {
     if previous.is_empty() || previous == "null" { ":0" } else { previous }
 }
 
@@ -388,7 +398,21 @@ fn ca_user_store_path(pem: &str) -> Result<String> {
     if hash.len() != 8 {
         bail!("couldn't hash the CA certificate");
     }
-    Ok(format!("/data/misc/user/0/cacerts-added/{hash}.0"))
+    Ok(format!("{CA_FOLDER}/{hash}.0"))
+}
+
+/// Where Android keeps the CAs a user added.
+const CA_FOLDER: &str = "/data/misc/user/0/cacerts-added";
+
+/// The shell that makes the user CA folder when it is missing, as Android does. Left to `adb push`, it would be 1771
+/// system:misc: apps can open a file there by name, but Chrome, which lists the folder, finds no CA. A folder exactly like that is
+/// one we (or another tool's push) made, and is repaired. Any other is left as it is, and so are the files in it.
+fn folder_command() -> String {
+    let dir = CA_FOLDER;
+    format!(
+        "if [ ! -d {dir} ]; then mkdir -m 755 {dir} && chown system:system {dir} && restorecon {dir}; \
+         elif [ \"$(stat -c '%a %U:%G' {dir})\" = '1771 system:misc' ]; then chown system:system {dir} && chmod 755 {dir}; fi"
+    )
 }
 
 /// The slot of a user-store CA file: a first line PRESENT followed by its contents as base64 (Android writes user
@@ -399,7 +423,7 @@ fn read_slot(serial: &str, file: &str) -> Result<String> {
     adb(serial, &["shell", &slot_command(file)])
 }
 
-/// The shell for `read_slot` (POSIX sh, toybox): the slot's PRESENT + base64 contents, ABSENT, or exit 3.
+/// The shell for `read_slot` (POSIX sh, toybox): the slot's PRESENT + base64 contents, ABSENT (then NO_FOLDER if so), or exit 3.
 fn slot_command(file: &str) -> String {
     let (dir, name) = file.rsplit_once('/').unwrap_or(("/", file));
     let parent = dir.rsplit_once('/').map_or("/", |(p, _)| if p.is_empty() { "/" } else { p });
@@ -410,7 +434,7 @@ fn slot_command(file: &str) -> String {
             "if [ -d {dir} ]; then L=$(ls -a {dir}) || exit 3; printf '%s\\n' \"$L\" | grep -qxF {name}; r=$?; \
              if [ $r = 0 ]; then echo {PRESENT}; base64 {file} || exit 3; elif [ $r = 1 ]; then echo {ABSENT}; else exit 3; fi; \
              else P=$(ls -a {parent}) || exit 3; printf '%s\\n' \"$P\" | grep -qxF {dn}; r=$?; \
-             if [ $r = 1 ]; then echo {ABSENT}; else exit 3; fi; fi"
+             if [ $r = 1 ]; then echo {ABSENT}; echo {NO_FOLDER}; else exit 3; fi; fi"
     )
 }
 
@@ -437,6 +461,8 @@ fn root_effective(id_u: &str) -> bool {
 
 /// The slot read's first line: the file does not exist (a failed read is an adb error, never this), or it does.
 const ABSENT: &str = "FAULT_PROXY_CA_SLOT_ABSENT";
+/// The line after ABSENT when the folder itself doesn't exist.
+const NO_FOLDER: &str = "FAULT_PROXY_CA_NO_FOLDER";
 const PRESENT: &str = "FAULT_PROXY_CA_SLOT_PRESENT";
 
 #[derive(Debug, PartialEq)]
@@ -477,12 +503,15 @@ pub fn cert_only(pem: &str) -> Result<String> {
     crate::ca::pem_certificate(pem).context("the CA file has no certificate")
 }
 
+/// What the name of a certificate pushed beside its slot has after the slot's.
+const STAGED: &str = ".fault-proxy-new-";
+
 /// Called after `ensure_root` (attach checks the slot first), so root is already in effect. Pushed beside the slot
 /// under a name of its own, then hard-linked into it: the link fails if anything took the slot since it was
 /// checked, so nothing is replaced. Says whether our file was placed, with the outcome.
 fn install_ca(serial: &str, pem: &str, target: &str) -> (bool, Result<()>) {
     let unique = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
-    let staged = format!("{target}.fault-proxy-new-{unique}");
+    let staged = format!("{target}{STAGED}{unique}");
     let pushed = (|| {
         let cert = cert_only(pem)?;
         let local = std::env::temp_dir().join(format!("fault-proxy-ca-{unique}.0"));
@@ -625,7 +654,7 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(unlistable, Some(3), "a folder that can't be listed is an error");
         let missing = root.join("not-yet/x.0");
-        assert_eq!(run_slot(&root, &missing), (Some(0), format!("{ABSENT}\n")), "no folder yet, parent listable: absent");
+        assert_eq!(run_slot(&root, &missing), (Some(0), format!("{ABSENT}\n{NO_FOLDER}\n")), "no folder yet, parent listable: absent");
         let locked = root.join("locked");
         std::fs::create_dir_all(locked.join("inner")).unwrap();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -643,7 +672,7 @@ mod tests {
         std::fs::create_dir_all(&real).unwrap();
         let alias = root.join("alias-home");
         std::os::unix::fs::symlink(&real, &alias).unwrap();
-        let entry = Entry { serial: "emulator-5554".into(), previous_proxy: String::new(), proxy: "10.0.2.2:1".into(), reverse_port: None, ca_file: None, ca_cert: None, ca_placed: true, attached_unix_ms: None };
+        let entry = Entry { serial: "emulator-5554".into(), previous_proxy: String::new(), proxy: "10.0.2.2:1".into(), reverse_port: None, ca_file: None, ca_cert: None, ca_placed: true, ca_folder_made: false, attached_unix_ms: None };
         // Attached through the alias (recorded canonically), detached through the real path, and the other way.
         let (via_alias, via_real) = (home(&alias).unwrap(), home(&real).unwrap());
         assert_eq!(via_alias, via_real, "one canonical home");
@@ -696,7 +725,7 @@ mod tests {
         std::fs::create_dir_all(&devices).unwrap();
         let spaced = home(&root.join("home ")).unwrap(); // a trailing space
         let plain = home(&root.join("home")).unwrap(); // its neighbour without one
-        let entry = Entry { serial: "emulator-5554".into(), previous_proxy: String::new(), proxy: "10.0.2.2:1".into(), reverse_port: None, ca_file: None, ca_cert: None, ca_placed: true, attached_unix_ms: None };
+        let entry = Entry { serial: "emulator-5554".into(), previous_proxy: String::new(), proxy: "10.0.2.2:1".into(), reverse_port: None, ca_file: None, ca_cert: None, ca_placed: true, ca_folder_made: false, attached_unix_ms: None };
         save(&spaced, std::slice::from_ref(&entry)).unwrap();
         set_owner(&devices, &spaced, "emulator-5554", true).unwrap();
         assert_eq!(other_owner(&devices, &plain, "emulator-5554").unwrap(), Some(spaced.clone()), "the neighbour sees the spaced home as the owner");
@@ -718,7 +747,7 @@ mod tests {
         std::fs::create_dir_all(&devices).unwrap();
         // Homes as attach/detach see them: canonical (on macOS the temp folder itself is behind a symlink).
         let (a, b) = (home(&root.join("home-a")).unwrap(), home(&root.join("home-b")).unwrap());
-        let entry = |serial: &str| Entry { serial: serial.into(), previous_proxy: String::new(), proxy: "10.0.2.2:1".into(), reverse_port: None, ca_file: None, ca_cert: None, ca_placed: true, attached_unix_ms: None };
+        let entry = |serial: &str| Entry { serial: serial.into(), previous_proxy: String::new(), proxy: "10.0.2.2:1".into(), reverse_port: None, ca_file: None, ca_cert: None, ca_placed: true, ca_folder_made: false, attached_unix_ms: None };
         assert_eq!(other_owner(&devices, &b, "emulator-5554").unwrap(), None, "nobody has it");
         save(&a, &[entry("emulator-5554")]).unwrap();
         set_owner(&devices, &a, "emulator-5554", true).unwrap();
@@ -763,7 +792,7 @@ mod tests {
 
     #[test]
     fn a_claimed_ca_stays_claimed_through_the_journal_and_old_entries_read_as_confirmed() {
-        let mut e = Entry { serial: "emulator-5554".into(), previous_proxy: String::new(), proxy: "10.0.2.2:1".into(), reverse_port: None, ca_file: Some("/x.0".into()), ca_cert: Some("c".into()), ca_placed: false, attached_unix_ms: None };
+        let mut e = Entry { serial: "emulator-5554".into(), previous_proxy: String::new(), proxy: "10.0.2.2:1".into(), reverse_port: None, ca_file: Some("/x.0".into()), ca_cert: Some("c".into()), ca_placed: false, ca_folder_made: false, attached_unix_ms: None };
         let back: Entry = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
         assert!(!back.ca_placed, "pending survives a save and load");
         e.ca_placed = true;
@@ -777,7 +806,7 @@ mod tests {
     fn journal_round_trips_and_disappears_when_empty() {
         let dir = std::env::temp_dir().join(format!("fp-journal-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let e = Entry { serial: "emulator-5554".into(), previous_proxy: ":0".into(), proxy: "10.0.2.2:8901".into(), reverse_port: None, ca_file: None, ca_cert: None, ca_placed: true, attached_unix_ms: None };
+        let e = Entry { serial: "emulator-5554".into(), previous_proxy: ":0".into(), proxy: "10.0.2.2:8901".into(), reverse_port: None, ca_file: None, ca_cert: None, ca_placed: true, ca_folder_made: false, attached_unix_ms: None };
         save(&dir, std::slice::from_ref(&e)).unwrap();
         assert_eq!(journal(&dir).unwrap(), vec![e]);
         assert!(journal(&dir).unwrap().len() == 1 && !dir.read_dir().unwrap().any(|f| f.unwrap().file_name().to_string_lossy().contains("tmp-")), "written whole, no temporary file left");
@@ -793,7 +822,7 @@ mod tests {
     fn attach_refuses_before_touching_the_device() {
         let dir = std::env::temp_dir().join(format!("fp-device-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let e = Entry { serial: "emulator-5554".into(), previous_proxy: ":0".into(), proxy: "10.0.2.2:1".into(), reverse_port: None, ca_file: None, ca_cert: None, ca_placed: true, attached_unix_ms: None };
+        let e = Entry { serial: "emulator-5554".into(), previous_proxy: ":0".into(), proxy: "10.0.2.2:1".into(), reverse_port: None, ca_file: None, ca_cert: None, ca_placed: true, ca_folder_made: false, attached_unix_ms: None };
         save(&dir, &[e]).unwrap();
         // Both refusals come before any adb call (this test has no device).
         let devices = scratch("refuse-devices");

@@ -432,6 +432,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         rule: rule.map(str::to_string),
         to: to.as_ref().map(ToString::to_string),
         delayed: false,
+        write_refused: false,
     };
     let upstream_error = |e: BoxError, rule: Option<&str>| -> Result<Response, BoxError> {
         if write && e.has_cause::<EndedWrite>() {
@@ -489,7 +490,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             Ok(json_response(StatusCode::FORBIDDEN, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": reason}).to_string()))
         }
         Decision::NotAllowedThere { rule_id, host: there, .. } => {
-            shared.record(session, flow(Some(403), "blocked", Some(&rule_id)), started);
+            shared.record(session, NewFlow { write_refused: true, ..flow(Some(403), "blocked", Some(&rule_id)) }, started);
             let reason = format!("rule {rule_id} sends this to {there}, and no allow_writes entry names that host for this write. Add one with host: {there}, this method and this path to the document the session is created with. It was not sent anywhere.");
             Ok(json_response(StatusCode::FORBIDDEN, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": reason}).to_string()))
         }

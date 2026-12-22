@@ -642,6 +642,7 @@ async fn the_session_list_counts_armed_rules_and_faults_and_keeps_nothing_alive(
   - {{ id: slow, match: {{ path: /slow }}, forward: {{ delay_ms: 1 }} }}
   - {{ id: late, match: {{ path: /late }}, forward: {{ response_delay_ms: 1 }} }}
   - {{ id: through, match: {{ path: /through }}, forward: {{}} }}
+  - {{ id: waiting, match: {{ path: /waiting }}, respond: {{ status: 503 }}, limits: {{ after: 1 }} }}
 ");
     let lane = serde_json::json!({"name": "lane", "client": {"port": 0}, "document": doc}).to_string();
     let port = h.control.ok("POST", "/v1/sessions", Some(&lane)).await.unwrap()["port"].as_u64().unwrap() as u16;
@@ -650,7 +651,7 @@ async fn the_session_list_counts_armed_rules_and_faults_and_keeps_nothing_alive(
     tokio::time::sleep(Duration::from_millis(5)).await;
 
     let s = listed().await;
-    assert_eq!((&s["name"], &s["rules"], &s["armed"], &s["faults_served"]), (&"lane".into(), &5.into(), &4.into(), &0.into()), "one ran out of time: {s}");
+    assert_eq!((&s["name"], &s["rules"], &s["armed"], &s["faults_served"]), (&"lane".into(), &6.into(), &5.into(), &0.into()), "one ran out of time, waiting is still armed: {s}");
     let started = s["started_ms"].as_u64().unwrap();
     assert!((before..before + 5_000).contains(&started), "{started} is now, not {before}");
     assert_eq!(h.control.ok("GET", "/v1/sessions/lane", None).await.unwrap()["started_ms"], started);
@@ -661,7 +662,7 @@ async fn the_session_list_counts_armed_rules_and_faults_and_keeps_nothing_alive(
     let last_active = || h.shared.sessions.lock().unwrap().get("lane").unwrap().last_active;
     let was = last_active();
     let s = listed().await;
-    assert_eq!((&s["rules"], &s["armed"], &s["flows"], &s["faults_served"]), (&5.into(), &3.into(), &5.into(), &3.into()), "once is used up: {s}");
+    assert_eq!((&s["rules"], &s["armed"], &s["flows"], &s["faults_served"]), (&6.into(), &4.into(), &5.into(), &3.into()), "once is used up: {s}");
     assert_eq!(last_active(), was, "a menu bar polling the list keeps no session alive");
 
     h.control.ok("POST", "/v1/sessions/lane/reset", None).await.unwrap();
@@ -3002,6 +3003,8 @@ async fn a_write_reaches_the_other_server_only_when_an_entry_names_it() {
                 assert!(dev.log().is_empty(), "{entries}: {:?}", dev.log());
                 assert_eq!((&row["outcome"], &row["rule"], row.get("to")), (&"blocked".into(), &"dev".into(), None));
             }
+            let list = h.control.ok("GET", "/v1/sessions", None).await.unwrap();
+            assert_eq!(list["sessions"][0]["faults_served"], 0, "neither rerouting nor a refused grant is a fault: {row}");
             assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0, "{entries} {version:?}: never the real one instead");
         }
         // A path can't climb out of the entry, and a Host header can't stand in for one.

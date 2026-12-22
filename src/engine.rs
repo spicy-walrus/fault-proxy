@@ -2,6 +2,7 @@
 //! and expectations. No I/O: the proxy asks, the engine answers.
 
 use std::collections::VecDeque;
+use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
@@ -155,8 +156,8 @@ pub struct Explained {
     pub write_blocked: bool,
     /// Every armed rule, in order.
     pub rules: Vec<RuleVerdict>,
-    /// `handled by ID`, `forwarded unchanged: ...`, `blocked: ...`, `tunnelled unread: ...`, `may be handled by ID (by
-    /// chance); otherwise ...`, or `can't tell: ...` when it depends on something that is not kept.
+    /// The outcome, including `blocked by ID` for a refused destination write. If the outcome depends on
+    /// missing data it contains `can't tell`, possibly after a rule that fires by chance.
     pub result: String,
 }
 
@@ -567,7 +568,12 @@ impl Engine {
         let mut rules = Vec::new();
         for r in &self.rules {
             let (known, not_kept) = split_known(&r.rule.matcher, req, body_dropped);
-            let failed = field_mismatches(&known, req);
+            let mut failed = Vec::new();
+            let _ = check_fields(&known, &r.compiled, req, |field| {
+                failed.push(field);
+                ControlFlow::Continue(())
+            });
+            failed.sort_unstable();
             let l = &r.rule.limits;
             let to = reroute(&r.rule.action);
             let verdict = if !failed.is_empty() {
@@ -727,28 +733,23 @@ fn split_known(m: &Match, req: &Request<'_>, body_dropped: bool) -> (Match, Vec<
     (known, not_kept)
 }
 
-/// Which parts of `m` don't match `req` (`host`, `path`, ...): each part tested on its own, with the same matcher.
-fn field_mismatches(m: &Match, req: &Request<'_>) -> Vec<String> {
-    let Ok(Value::Object(fields)) = serde_json::to_value(m) else { return Vec::new() };
-    fields
-        .into_iter()
-        .filter(|(key, value)| {
-            let one: Option<Match> = serde_json::from_value(json!({ key.as_str(): value })).ok();
-            one.and_then(|one| Compiled::new(&one).ok().map(|c| !matches(&one, &c, req))).unwrap_or(true)
-        })
-        .map(|(key, _)| key)
-        .collect()
+fn matches(m: &Match, c: &Compiled, req: &Request<'_>) -> bool {
+    check_fields(m, c, req, |_| ControlFlow::Break(())).is_continue()
 }
 
-fn matches(m: &Match, c: &Compiled, req: &Request<'_>) -> bool {
+// Decisions stop at the first mismatch. Explanations collect all of them with the same compiled patterns.
+fn check_fields(m: &Match, c: &Compiled, req: &Request<'_>, mut failed: impl FnMut(&'static str) -> ControlFlow<()>) -> ControlFlow<()> {
     if m.host.as_deref().is_some_and(|h| !host_matches(h, req.host)) {
-        return false;
+        failed("host")?;
     }
     if m.method.as_ref().is_some_and(|ms| !ms.contains(req.method)) {
-        return false;
+        failed("method")?;
     }
-    if c.path.as_ref().is_some_and(|p| !p.matches(req.path)) || c.path_regex.as_ref().is_some_and(|r| !r.is_match(req.path)) {
-        return false;
+    if c.path.as_ref().is_some_and(|p| !p.matches(req.path)) {
+        failed("path")?;
+    }
+    if c.path_regex.as_ref().is_some_and(|r| !r.is_match(req.path)) {
+        failed("path_regex")?;
     }
     if !m.query.is_empty() {
         let pairs: Vec<(&str, &str)> = req
@@ -766,7 +767,8 @@ fn matches(m: &Match, c: &Compiled, req: &Request<'_>) -> bool {
                 QueryMatch::Absent { absent } => value(name).is_none() == *absent,
             };
             if !ok {
-                return false;
+                failed("query")?;
+                break;
             }
         }
     }
@@ -780,16 +782,18 @@ fn matches(m: &Match, c: &Compiled, req: &Request<'_>) -> bool {
             }
         };
         if !ok {
-            return false;
+            failed("headers")?;
+            break;
         }
     }
     for check in &m.body {
         let found = req.body.and_then(|b| b.pointer(&check.pointer));
         if check.exists.is_some_and(|e| found.is_some() != e) || check.equals.as_ref().is_some_and(|want| found != Some(want)) {
-            return false;
+            failed("body")?;
+            break;
         }
     }
-    true
+    ControlFlow::Continue(())
 }
 
 impl Count {

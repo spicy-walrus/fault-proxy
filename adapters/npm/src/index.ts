@@ -268,7 +268,7 @@ export class Session {
 
   /**
    * What the rules armed now would do with the request of flow `id`. Nothing is sent, counted or recorded. `result`
-   * starts with "can't tell" when it depends on something that is not kept, such as a sign-in header's value.
+   * contains "can't tell" when it depends on something that is not kept, such as a sign-in header's value.
    */
   explain(id: number): Promise<FlowExplained> {
     return this.#fp.call("GET", this.#path(`/flows/${id}/explain`), undefined, "explain");

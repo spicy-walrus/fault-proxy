@@ -430,8 +430,8 @@ export interface FlowExplained {
   decrypted: boolean;
   flow: number;
   /**
-   * `handled by ID`, `forwarded unchanged: ...`, `blocked: ...`, `tunnelled unread: ...`, `may be handled by ID (by
-   * chance); otherwise ...`, or `can't tell: ...` when it depends on something that is not kept.
+   * The outcome, including `blocked by ID` for a refused destination write. If the outcome depends on
+   * missing data it contains `can't tell`, possibly after a rule that fires by chance.
    */
   result: string;
   /**
@@ -646,7 +646,7 @@ export interface SessionInfo {
   armed: number;
   client: ClientMatch;
   /**
-   * Requests a rule answered, redirected to another server, changed, slowed or failed since the session was created or last reset.
+   * Requests a rule answered, changed, slowed or failed since the session was created or last reset.
    */
   faults_served: number;
   flows: number;

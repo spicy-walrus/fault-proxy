@@ -812,3 +812,20 @@ fn a_flow_explains_the_destination_write_check_only_when_the_rule_can_fire() {
     assert_eq!(e.explain_flow(&flow, now + Duration::from_millis(11)).unwrap().result, "handled by next");
     assert!(matches!(e.decide(&request, now), Decision::NotAllowedThere { .. }));
 }
+
+#[test]
+fn explain_lists_every_failed_field_once_even_with_several_patterns() {
+    let (e, now) = engine(&format!("{API}rules:
+  - id: many
+    match:
+      host: other.example.com
+      method: PUT
+      path_regex: '/orders/[0-9]+'
+      headers: {{ x-plan: {{ regex: '^gold$' }}, x-tier: {{ regex: '^1$' }} }}
+      query: {{ a: '1', b: '2' }}
+      body: [{{ pointer: /a, exists: true }}, {{ pointer: /b, exists: true }}]
+    block: {{}}
+"));
+    let x = e.explain(&get("/other"), now);
+    assert_eq!(x["rules"][0]["verdict"], "no match: body, headers, host, method, path_regex, query");
+}

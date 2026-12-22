@@ -149,7 +149,9 @@ pub struct NewFlow {
     pub outcome: String,
     pub rule: Option<String>,
     pub to: Option<String>,
-    /// A rule held this request back, though its outcome reads `forwarded`.
+    /// A missing destination grant can name a rule without that rule serving a fault.
+    pub write_refused: bool,
+    /// A rule held this request back.
     pub delayed: bool,
 }
 
@@ -170,8 +172,8 @@ impl FlowLog {
             *self.summary.by_rule.entry(r.clone()).or_default() += 1;
         }
         // A rule that only passed the request on, or whose backend failed by itself, served no fault.
-        let unchanged = matches!(f.outcome.as_str(), "forwarded" | "rewrite-skipped" | "upstream-error");
-        self.faults_served += u64::from(f.rule.is_some() && (f.to.is_some() || f.delayed || !unchanged));
+        let unchanged = matches!(f.outcome.as_str(), "forwarded" | "rerouted" | "rewrite-skipped" | "upstream-error");
+        self.faults_served += u64::from(f.rule.is_some() && !f.write_refused && (f.delayed || !unchanged));
         self.kept.last = next_change();
         self.kept.rows.push_back(Flow {
             arm: f.arm,
@@ -444,8 +446,8 @@ mod tests {
             assert_eq!(record(outcome, Some("r"), false), i as u64 + 1, "{outcome}");
         }
         assert_eq!(record("forwarded", Some("slow"), true), 7, "held back, then forwarded");
-        log.record(NewFlow { outcome: "upstream-error".into(), rule: Some("dev".into()), to: Some("http://localhost:3000".into()), ..Default::default() }, Instant::now());
-        assert_eq!(log.faults_served(), 8, "a different server was chosen even if it was down");
+        assert_eq!(record("rerouted", Some("dev"), false), 7);
+        assert_eq!(record("rerouted", Some("slow"), true), 8);
         log.clear();
         assert_eq!(log.faults_served(), 0, "a reset starts again");
     }

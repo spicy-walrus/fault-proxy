@@ -499,7 +499,7 @@
         "type": "integer"
       },
       "result": {
-        "description": "`handled by ID`, `forwarded unchanged: ...`, `blocked: ...`, `tunnelled unread: ...`, `may be handled by ID (by\nchance); otherwise ...`, or `can't tell: ...` when it depends on something that is not kept.",
+        "description": "The outcome, including `blocked by ID` for a refused destination write. If the outcome depends on\nmissing data it contains `can't tell`, possibly after a rule that fires by chance.",
         "type": "string"
       },
       "rules": {
@@ -2234,7 +2234,7 @@
             "$ref": "#/$defs/ClientMatch"
           },
           "faults_served": {
-            "description": "Requests a rule answered, redirected to another server, changed, slowed or failed since the session was created or last reset.",
+            "description": "Requests a rule answered, changed, slowed or failed since the session was created or last reset.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"

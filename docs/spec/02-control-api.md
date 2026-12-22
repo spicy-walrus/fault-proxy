@@ -84,8 +84,8 @@ forwards the request unchanged, unless it is a write: those need that session's 
 
 - **`armed`** leaves out a rule whose `times` are used up or whose `window_ms` has passed. A reset arms it again.
 - **`faults_served`** counts the requests a rule answered, changed, slowed or failed since the session was created or
-  last reset. A rule that selects another server (`forward.to`) counts even if the write is refused or that server
-  fails. A write refused without a rule, a plain pass-through and a failure of the original backend do not count.
+  last reset. A block rule counts. A missing write grant, a plain pass-through, a reroute on its own or a backend
+  failure does not count. A delayed reroute counts because the rule slowed it down.
 - **`started_ms`** is when the session started, in milliseconds since the Unix epoch. `at_ms` in a flow and in a mark
   counts from it, so `started_ms + at_ms` is the clock time. A reset doesn't move it. shortcut: `at_ms` follows the
   machine's steady clock, so after a sleep or a clock change the sum can be off by that much; compare `at_ms` values.
@@ -228,12 +228,12 @@ faster even when the backend takes just as long. Paced downloads still run throu
 `GET /v1/sessions/{id}/flows/{flow}/explain` answers "what would the rules armed now do with this request?" without
 driving the app again. Nothing is sent, counted or recorded: rule limits, expectations, `wait`, the summary, the HAR and
 a saved run stay as they were. The reply is `{flow, decrypted, write_blocked, rules: [{id, verdict}], result}`, with no
-header value or body in it. `result` is one of:
+header value or body in it. `result` says which rule would handle the request, whether the proxy would forward
+it unchanged, block it or tunnel it unread. A write refused at a rule's `forward.to` destination reads `blocked by ID`.
 
-- `handled by ID`, `forwarded unchanged: ...`, `blocked: ...` or `tunnelled unread: ...`;
-- `may be handled by ID (by chance); otherwise ...` when a rule with a `probability` comes first;
-- `can't tell: ...` when a rule that could decide it matches on something that is not kept: the value of a sign-in header
-  (that it was sent is kept), or a body over 1 MB.
+If the outcome depends on a sign-in header's value or a body over 1 MB, `result` contains `can't tell`. This can come
+after a rule that fires by chance, as in `may be handled by ID (by chance); otherwise can't tell: ...`. The proxy
+remembers whether a sign-in header was present.
 
 Rules are judged with their counts and windows as they are now. The request comes from the history that `wait` reads (the
 newest 10,000 requests, about 8 MB). 404 if it is no longer there, if the connection was tunnelled, or if the session did

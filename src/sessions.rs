@@ -79,7 +79,7 @@ pub struct SessionInfo {
     /// The rules that can still handle a request: neither their `times` nor their `window_ms` has run out.
     pub armed: usize,
     pub flows: u64,
-    /// Requests a rule answered, redirected to another server, changed, slowed or failed since the session was created or last reset.
+    /// Requests a rule answered, changed, slowed or failed since the session was created or last reset.
     pub faults_served: u64,
     /// When the session started, in milliseconds since the Unix epoch. A flow's or mark's `at_ms` counts from here.
     pub started_ms: u64,

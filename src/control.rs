@@ -203,9 +203,10 @@ async fn route(req: Request, c: &Control) -> Response {
 
     match (&method, segments.as_slice()) {
         (&Method::GET, ["v1", "health"]) => {
-            let (sessions, orphaned_flows, active_sessions) = {
+            let (sessions, orphaned_flows, active_sessions, open_connections) = {
                 let g = sessions!();
-                (g.list().into_iter().map(|s| s.name).collect(), g.orphaned, g.active(now))
+                // Counted under the lock: a request is recorded before its connection closes, so it shows as one or both.
+                (g.list().into_iter().map(|s| s.name).collect(), g.orphaned, g.active(now), shared.open_connections())
             };
             reply(StatusCode::OK, json!(HealthReply {
                 version: env!("CARGO_PKG_VERSION").into(),
@@ -215,7 +216,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 orphaned_flows,
                 features: vec!["har_share".into()],
                 started_by: shared.config.started_by.clone(),
-                open_connections: shared.open_connections(),
+                open_connections,
                 active_sessions,
             }))
         }

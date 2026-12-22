@@ -15,9 +15,9 @@ The CLI and the MCP server are clients of this API. They cover most of it, with 
 | GET | `/v1/health` | `version`, `proxy` (its address), `ca_sha256`, `sessions` (names), `orphaned_flows` (requests and stream completions whose session had ended; recorded nowhere), `features` (e.g. `har_share`: clients check it before ending a session with a share-safe HAR), `started_by` (the `serve --started-by` label, `cli` without one), `open_connections` (proxy connections open now), `active_sessions` (names of the sessions used lately) |
 
 `active_sessions` lists the sessions used within their ttl (30 minutes for `default`; with ttl 0, until ended). Use is
-proxied traffic, creating the session, or any API call on it that isn't a GET. `open_connections` counts every proxy
-connection, over WireGuard too, including one whose session has ended: it is still served. Reading changes
-neither, so polling `/v1/health` never makes the daemon look busy or keeps a session alive.
+creating the session, any API call on it that isn't a GET, or a recorded request, timed from when the request began.
+`open_connections` counts every proxy connection, over WireGuard too, including one whose session has ended: it is still
+served. Reading changes neither, so polling `/v1/health` never makes the daemon look busy or keeps a session alive.
 
 **Before stopping a daemon,** a program should be sure it started that process itself (`started_by` is a label, not proof),
 and ask its user if `open_connections` isn't 0, `active_sessions` isn't empty, or `sessions` has any name but `default`.

@@ -7,8 +7,8 @@ import { join } from "node:path";
 import type { Flow, FlowsReply, HealthReply, Match, Rule } from "./contract.ts";
 export type { Flow, FlowsReply, HealthReply, Match, Problem, Rule } from "./contract.ts";
 
-type NewInHealth = "started_by" | "open_connections" | "active_sessions";
-export type Health = Omit<HealthReply, NewInHealth> & Partial<Pick<HealthReply, NewInHealth>>;
+type InEveryVersion = "version" | "proxy" | "ca_sha256" | "sessions";
+export type Health = Pick<HealthReply, InEveryVersion> & Partial<HealthReply>;
 
 export interface ConnectOptions {
   /** Control API address, default $FAULT_PROXY_CONTROL or 127.0.0.1:8790. */

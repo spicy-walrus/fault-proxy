@@ -32,6 +32,7 @@ struct Harness {
     control_addr: SocketAddr,
     upstream_port: u16,
     upstream_hits: Arc<AtomicUsize>,
+    connections: Arc<AtomicUsize>,
     proxy_ca: Vec<u8>,
     upstream_ca: Vec<u8>,
     shared: Arc<Shared>,
@@ -41,7 +42,7 @@ struct Harness {
 }
 
 /// An HTTPS echo server on localhost with a certificate from its own CA: `{"path": ..., "method": ...}`.
-async fn upstream(scope: &rama::graceful::Scope) -> (u16, Arc<AtomicUsize>, Vec<u8>) {
+async fn upstream(scope: &rama::graceful::Scope, connections: Arc<AtomicUsize>, h2: bool) -> (u16, Arc<AtomicUsize>, Vec<u8>) {
     let ca = Arc::new(Ca::from_pem(&ca::generate_pem("upstream test CA").unwrap()).unwrap());
     let der = ca.cert_der().to_vec();
     let hits = Arc::new(AtomicUsize::new(0));
@@ -52,16 +53,28 @@ async fn upstream(scope: &rama::graceful::Scope) -> (u16, Arc<AtomicUsize>, Vec<
     tokio::spawn(async move {
         loop {
             let (sock, _) = listener.accept().await.unwrap();
+            connections.fetch_add(1, Ordering::SeqCst);
+            let live = connections.clone();
             let (ca, weak, counter) = (ca.clone(), weak.clone(), counter.clone());
             tokio::spawn(async move {
-                let tls = TlsServerConfig::new().with_alpn_http_auto().with_modify_rustls_config(move |mut c| {
+                let tls = TlsServerConfig::new();
+                let tls = if h2 { tls.with_alpn_http_auto() } else { tls };
+                let tls = tls.with_modify_rustls_config(move |mut c| {
                     c.cert_resolver = ca.clone();
                     Ok(c)
                 });
+                let lost = Arc::new(tokio::sync::Notify::new());
+                let close = lost.clone();
                 let echo = service_fn(move |req: Request| {
                     let counter = counter.clone();
+                    let lost = lost.clone();
                     async move {
                         counter.fetch_add(1, Ordering::SeqCst);
+                        if req.uri().request_target() == "/lost" {
+                            req.into_body().collect().await.unwrap();
+                            lost.notify_one();
+                            return std::future::pending().await;
+                        }
                         if req.uri().request_target() == "/huge" {
                             // About 9 MB of JSON: over the 8 MB a body rewrite reads.
                             let chunks = std::iter::once(rama::bytes::Bytes::from_static(b"{\"blob\": \""))
@@ -127,11 +140,23 @@ async fn upstream(scope: &rama::graceful::Scope) -> (u16, Arc<AtomicUsize>, Vec<
                         let if_none_match = req.headers().get("if-none-match").and_then(|v| v.to_str().ok()).map(str::to_string);
                         let body = serde_json::json!({"path": req.uri().request_target(), "method": req.method().as_str(), "items": [1, 2, 3], "leaked": leaked, "conditional": conditional, "if_none_match": if_none_match, "customerEmail": "someone@example.com"});
                         let mut resp = Response::new(Body::from(body.to_string()));
+                        resp.headers_mut().insert("x-version", format!("{:?}", req.version()).parse().unwrap());
+                        if let Some(value) = req.headers().get("upgrade") {
+                            resp.headers_mut().insert("x-upgrade", value.clone());
+                        }
+                        if req.uri().request_target() == "/close" {
+                            resp.headers_mut().insert("connection", "close".parse().unwrap());
+                        }
                         resp.headers_mut().insert("etag", rama::http::HeaderValue::from_static("\"v1\""));
                         Ok::<_, Infallible>(resp)
                     }
                 });
-                let _ = TlsAcceptorLayer::new(tls).into_layer(HttpServer::auto(weak).service(echo)).serve(PrefixedIo::new(sock, Vec::new())).await;
+                let _live = live;
+                let server = TlsAcceptorLayer::new(tls).into_layer(HttpServer::auto(weak).service(echo));
+                tokio::select! {
+                    _ = server.serve(PrefixedIo::new(sock, Vec::new())) => (),
+                    _ = close.notified() => (),
+                }
             });
         }
     });
@@ -160,7 +185,8 @@ enum Verify {
 
 async fn harness_full(yaml: &str, allow_private_tunnels: bool, upstream_proxy: Option<String>, verify: Verify) -> Harness {
     let scope = rama::graceful::Scope::new();
-    let (upstream_port, upstream_hits, upstream_ca) = upstream(&scope).await;
+    let connections = Arc::new(AtomicUsize::new(0));
+    let (upstream_port, upstream_hits, upstream_ca) = upstream(&scope, connections.clone(), true).await;
     let ca = Arc::new(Ca::from_pem(&ca::generate_pem("fault-proxy test CA").unwrap()).unwrap());
     let proxy_ca = ca.cert_der().to_vec();
     let doc = rules::parse(yaml).unwrap();
@@ -186,7 +212,7 @@ async fn harness_full(yaml: &str, allow_private_tunnels: bool, upstream_proxy: O
     let control_addr = control_listener.local_addr().unwrap();
     let secret = "test-secret".to_string();
     tokio::spawn(control::serve(control_listener, Arc::new(Control { shared: shared.clone(), secret: secret.clone(), proxy_addr: proxy })));
-    Harness { proxy, control: Client::new(control_addr, secret), control_addr, upstream_port, upstream_hits, proxy_ca, upstream_ca, shared, home, _scope: scope }
+    Harness { proxy, control: Client::new(control_addr, secret), control_addr, upstream_port, upstream_hits, connections, proxy_ca, upstream_ca, shared, home, _scope: scope }
 }
 
 /// CONNECT through the proxy, then TLS trusting `root`, then send `request`; returns what came back (or the error).
@@ -258,7 +284,7 @@ async fn target_is_decrypted_with_a_leaf_from_our_ca_and_rules_answer_locally() 
 
 #[tokio::test]
 async fn unmatched_requests_are_forwarded_upstream() {
-    let h = harness(TARGET, false).await;
+    let h = harness(TARGET, true).await;
     let resp = https(&h, &h.proxy_ca, &get("/v1/bills?page=2")).await.unwrap();
     assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
     assert!(resp.contains(r#""path":"/v1/bills?page=2""#), "{resp}");
@@ -280,14 +306,18 @@ async fn connection_faults() {
     // [12]
     let h = harness(
         &format!(
-            "{TARGET}rules:\n  - id: drop\n    match: {{ path: /reset }}\n    fail: {{ kind: reset }}\n  - id: cut\n    match: {{ path: /cut }}\n    fail: {{ kind: truncate, after_bytes: 10 }}\n  - id: junk\n    match: {{ path: /junk }}\n    fail: {{ kind: malformed }}\n  - id: drip\n    match: {{ path: /drip }}\n    fail: {{ kind: slow_body, bytes_per_sec: 200 }}\n"
+            "{TARGET}rules:\n  - match: {{ path: /alert }}\n    fail: {{ kind: tls_alert }}\n  - match: {{ path: /hang }}\n    fail: {{ kind: hang, for_ms: 10 }}\n  - match: {{ path: /pace }}\n    throttle: {{ latency_ms: 1 }}\n  - id: drop\n    match: {{ path: /reset }}\n    fail: {{ kind: reset }}\n  - id: cut\n    match: {{ path: /cut }}\n    fail: {{ kind: truncate, after_bytes: 10 }}\n  - id: junk\n    match: {{ path: /junk }}\n    fail: {{ kind: malformed }}\n  - id: drip\n    match: {{ path: /drip }}\n    fail: {{ kind: slow_body, bytes_per_sec: 200 }}\n"
         ),
-        false,
+        true,
     )
     .await;
+    assert!(https(&h, &h.proxy_ca, &get("/clean")).await.unwrap().contains("/clean"));
     let reset = https(&h, &h.proxy_ca, &get("/reset")).await;
     assert!(reset.is_err(), "reset must not deliver a response: {reset:?}");
 
+    assert!(https(&h, &h.proxy_ca, &get("/alert")).await.is_err());
+    assert!(https(&h, &h.proxy_ca, &get("/hang")).await.is_err());
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 1);
     let cut = https(&h, &h.proxy_ca, &get("/cut")).await;
     let text = match &cut {
         Ok(t) => t.clone(),
@@ -305,11 +335,15 @@ async fn connection_faults() {
     let drip = https(&h, &h.proxy_ca, &get("/drip")).await.unwrap();
     assert!(drip.contains(r#""items":[1,2,3]"#), "slow_body still delivers everything: {drip}");
     assert!(t.elapsed() >= Duration::from_millis(250), "a ~60-byte body at 200 B/s takes a few hundred ms, took {:?}", t.elapsed());
+    for path in ["/pace", "/clean"] {
+        assert!(https(&h, &h.proxy_ca, &get(path)).await.unwrap().contains(path));
+    }
+    assert_eq!(h.connections.load(Ordering::SeqCst), 4, "clean, truncate, slow body and throttle");
 }
 
 #[tokio::test]
 async fn rewrite_merges_into_the_real_response() {
-    let h = harness(&format!("{TARGET}rules:\n  - id: empty\n    match: {{ path: /v1/items }}\n    forward:\n      rewrite:\n        merge: {{ items: [], extra: true }}\n"), false).await;
+    let h = harness(&format!("{TARGET}rules:\n  - id: empty\n    match: {{ path: /v1/items }}\n    forward:\n      rewrite:\n        merge: {{ items: [], extra: true }}\n"), true).await;
     let resp = https(&h, &h.proxy_ca, &get("/v1/items")).await.unwrap();
     let body: serde_json::Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
     assert_eq!(body["items"], serde_json::json!([]));
@@ -368,8 +402,8 @@ async fn an_upstream_proxy_carries_forwarded_requests_and_tunnels() {
     assert!(log.lock().unwrap().is_empty(), "a served response never reaches the upstream");
     let resp = https(&h, &h.proxy_ca, &get("/hello")).await.unwrap();
     assert!(resp.contains(r#""path":"/hello""#), "{resp}");
-    let port = h.upstream_port;
-    assert!(log.lock().unwrap().iter().any(|l| l.starts_with("CONNECT ") && l.contains(&format!(":{port} "))), "{:?}", log.lock().unwrap());
+    assert!(https(&h, &h.proxy_ca, &get("/again")).await.unwrap().contains("/again"));
+    assert_eq!(*log.lock().unwrap(), [format!("CONNECT 127.0.0.1:{} HTTP/1.1", h.upstream_port)]);
     // A non-target host is tunnelled through the upstream too, to the address fault-proxy checked.
     log.lock().unwrap().clear();
     let h = harness_via("version: 1\ntargets: [api.example.com]\n", true, Some(up.to_string())).await;
@@ -628,7 +662,7 @@ async fn health_counts_every_open_connection_even_after_its_session_ends() {
 #[tokio::test]
 async fn arm_over_the_api_then_see_it_in_flows_summary_and_wait() {
     // [19, 21] a test step arms a rule, drives the app, waits for the call and checks the evidence
-    let h = harness(TARGET, false).await;
+    let h = harness(TARGET, true).await;
     let armed = h.control.ok("POST", "/v1/sessions/default/rules", Some(r#"{"id":"bills-down","match":{"path":"/v1/bills"},"respond":{"status":503},"limits":{"times":1}}"#)).await.unwrap();
     assert_eq!(armed["id"], "bills-down");
 
@@ -717,7 +751,7 @@ async fn bad_rules_are_refused_with_the_reason() {
 #[tokio::test]
 async fn mcp_lists_annotated_tools_and_a_shortcut_arms_exactly_what_it_returns() {
     use tokio::io::{AsyncBufReadExt, BufReader};
-    let h = harness(TARGET, false).await;
+    let h = harness(TARGET, true).await;
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
         .arg("mcp")
         .env("FAULT_PROXY_CONTROL", h.control.addr.to_string())
@@ -790,7 +824,7 @@ async fn mcp_lists_annotated_tools_and_a_shortcut_arms_exactly_what_it_returns()
 async fn sessions_keep_rules_and_flows_apart_and_the_header_never_leaks() {
     // Session "b" targets localhost with a 503; `default` targets nothing. The host is decrypted for everyone because
     // one session targets it, but only requests routed to "b" see its rule.
-    let h = harness("version: 1\n", false).await;
+    let h = harness("version: 1\n", true).await;
     let doc = "version: 1\ntargets: [localhost]\nrules:\n  - id: down\n    match: { path: /x }\n    respond: { status: 503 }\n";
     let (status, _) = h.control.call("POST", "/v1/sessions", Some(&serde_json::json!({"name": "b", "document": doc}).to_string())).await.unwrap();
     assert_eq!(status, 201);
@@ -802,6 +836,7 @@ async fn sessions_keep_rules_and_flows_apart_and_the_header_never_leaks() {
     let forwarded = https(&h, &h.proxy_ca, "GET /y HTTP/1.1\r\nHost: localhost\r\nX-Fault-Session: b\r\nConnection: close\r\n\r\n").await.unwrap();
     assert!(forwarded.contains(r#""leaked":false"#), "the session header reached the backend: {forwarded}");
 
+    assert_eq!(h.connections.load(Ordering::SeqCst), 2, "separate sessions");
     assert_eq!(default_summary(&h).by_outcome.get("forwarded"), Some(&1));
     let b = h.control.ok("GET", "/v1/sessions/b/summary", None).await.unwrap();
     assert_eq!(b["flows"]["by_rule"]["down"], 1);
@@ -872,7 +907,7 @@ async fn a_seed_past_the_exact_json_integers_is_refused() {
 #[tokio::test]
 async fn a_session_port_separates_clients_on_the_same_address_and_closes_when_it_ends() {
     // Two "emulators" on 127.0.0.1: one uses the main port (default), one its session's own port.
-    let h = harness("version: 1\n", false).await;
+    let h = harness("version: 1\n", true).await;
     let doc = "version: 1\ntargets: [localhost]\nrules:\n  - id: down\n    match: { path: /x }\n    respond: { status: 503 }\n";
     let created = h.control.ok("POST", "/v1/sessions", Some(&serde_json::json!({"name": "emu-a", "client": {"port": 0}, "document": doc}).to_string())).await.unwrap();
     let port = created["port"].as_u64().unwrap() as u16;
@@ -891,7 +926,7 @@ async fn a_session_port_separates_clients_on_the_same_address_and_closes_when_it
 
 #[tokio::test]
 async fn a_no_cache_session_strips_validators_and_makes_every_answer_uncacheable() {
-    let h = harness("version: 1\n", false).await;
+    let h = harness("version: 1\n", true).await;
     let conditional = |path: &str| format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: \"v1\"\r\nConnection: close\r\n\r\n");
     let doc = "version: 1\ntargets: [localhost]\nrules:\n  - match: { path: /down }\n    respond: { status: 503 }\n";
     let fresh = serde_json::json!({"name": "fresh", "client": {"port": 0}, "document": doc, "no_cache": true}).to_string();
@@ -926,7 +961,7 @@ async fn a_no_cache_session_strips_validators_and_makes_every_answer_uncacheable
 
 #[tokio::test]
 async fn ending_a_session_can_return_its_har_in_the_same_step() {
-    let h = harness("version: 1\n", false).await;
+    let h = harness("version: 1\n", true).await;
     let doc = "version: 1\ntargets: [localhost]\nrules:\n  - match: { path: /down }\n    respond: { status: 503 }\n";
     let body = serde_json::json!({"name": "ending", "client": {"port": 0}, "document": doc});
     let port = h.control.ok("POST", "/v1/sessions", Some(&body.to_string())).await.unwrap()["port"].as_u64().unwrap() as u16;
@@ -943,7 +978,7 @@ async fn ending_a_session_can_return_its_har_in_the_same_step() {
 
 #[tokio::test]
 async fn captured_bodies_are_redacted_copies_and_only_when_asked() {
-    let h = harness("version: 1\n", false).await;
+    let h = harness("version: 1\n", true).await;
     let doc = "version: 1\ntargets: [localhost]\nredact: [method]\n"; // the document's keys are redacted too
     let body = serde_json::json!({"name": "cap", "client": {"port": 0}, "document": doc, "capture_bodies": true, "redact": ["items"]});
     let port = h.control.ok("POST", "/v1/sessions", Some(&body.to_string())).await.unwrap()["port"].as_u64().unwrap() as u16;
@@ -998,7 +1033,7 @@ async fn respond_can_wait_before_answering() {
 async fn throttle_down_kbps_slows_the_whole_response_body_in_proportion_to_the_rate() {
     // The echo body is about 140 bytes. At 1 kbps (125 bytes a second, 13-byte chunks 100 ms apart) it takes about a
     // second; at 8 kbps (100-byte chunks) one gap. A fixed delay or a rate that is ignored fails one of the two.
-    let h = harness(&format!("{TARGET}rules:\n  - id: slow\n    match: {{ path: /slow }}\n    throttle: {{ down_kbps: 1 }}\n  - id: fast\n    match: {{ path: /fast }}\n    throttle: {{ down_kbps: 8 }}\n"), false).await;
+    let h = harness(&format!("{TARGET}rules:\n  - id: slow\n    match: {{ path: /slow }}\n    throttle: {{ down_kbps: 1 }}\n  - id: fast\n    match: {{ path: /fast }}\n    throttle: {{ down_kbps: 8 }}\n"), true).await;
     let time = |path: &'static str| {
         let h = &h;
         async move {
@@ -1020,7 +1055,7 @@ async fn throttle_down_kbps_slows_the_whole_response_body_in_proportion_to_the_r
 
 #[tokio::test]
 async fn a_throttled_stream_the_client_abandons_is_recorded_as_incomplete() {
-    let h = harness(&format!("{TARGET}rules:\n  - match: {{ path: /stream }}\n    throttle: {{ down_kbps: 64 }}\n"), false).await;
+    let h = harness(&format!("{TARGET}rules:\n  - match: {{ path: /stream }}\n    throttle: {{ down_kbps: 64 }}\n"), true).await;
     let mut tls = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap();
     tls.write_all(get("/stream").as_bytes()).await.unwrap();
     let mut buf = [0u8; 512];
@@ -1058,7 +1093,7 @@ async fn a_write_whose_session_ends_while_it_uploads_never_reaches_the_server() 
 async fn rewrites_that_cannot_read_the_body_whole_still_answer() {
     let h = harness(
         &format!("{TARGET}rules:\n  - match: {{ path: /stream }}\n    forward: {{ rewrite: {{ status: 203 }} }}\n  - match: {{ path: /huge }}\n    forward: {{ rewrite: {{ merge: {{ x: 1 }} }} }}\n"),
-        false,
+        true,
     )
     .await;
     // Status only: the stream is not read whole, so its first frame comes before the 2 s second one.
@@ -1102,7 +1137,7 @@ async fn a_wait_ends_when_its_session_ends_and_never_counts_a_replacement() {
 
 #[tokio::test]
 async fn wait_for_flow_sees_the_served_fault_and_then_the_forwarded_retry() {
-    let h = harness(&format!("{TARGET}rules:\n  - id: once\n    match: {{ path: /hello }}\n    respond: {{ status: 503 }}\n    limits: {{ times: 1 }}\n"), false).await;
+    let h = harness(&format!("{TARGET}rules:\n  - id: once\n    match: {{ path: /hello }}\n    respond: {{ status: 503 }}\n    limits: {{ times: 1 }}\n"), true).await;
     let waiting = {
         let c = h.control.clone();
         tokio::spawn(async move { c.call("POST", "/v1/sessions/default/flows/wait?rule=once&status=503&outcome=served&timeout_ms=5000", None).await.unwrap() })
@@ -1136,7 +1171,7 @@ async fn wait_for_flow_sees_the_served_fault_and_then_the_forwarded_retry() {
 
 #[tokio::test]
 async fn a_request_in_flight_at_the_mark_is_not_the_actions_however_late_it_finishes() {
-    let h = harness(&format!("{TARGET}rules:\n  - id: slow\n    match: {{ path: /hello }}\n    forward: {{ delay_ms: 400 }}\n"), false).await;
+    let h = harness(&format!("{TARGET}rules:\n  - id: slow\n    match: {{ path: /hello }}\n    forward: {{ delay_ms: 400 }}\n"), true).await;
     // A background request starts, and is held by the rule...
     let background = {
         let (ca, proxy) = (h.proxy_ca.clone(), h.proxy);
@@ -1265,7 +1300,7 @@ async fn a_rule_path_with_an_empty_id_never_reaches_the_list_or_the_session() {
 
 #[tokio::test]
 async fn truncate_cuts_a_stream_without_waiting_for_its_end() {
-    let exact = harness(&format!("{TARGET}rules:\n  - match: {{ path: /stream }}\n    fail: {{ kind: truncate, after_bytes: 12 }}\n"), false).await;
+    let exact = harness(&format!("{TARGET}rules:\n  - match: {{ path: /stream }}\n    fail: {{ kind: truncate, after_bytes: 12 }}\n"), true).await;
     let t = Instant::now();
     let cut = https(&exact, &exact.proxy_ca, &get("/stream")).await.unwrap_or_else(|e| e);
     assert!(t.elapsed() < Duration::from_millis(1500), "exactly the cut, then a pause: cut at once, not after it: {:?}", t.elapsed());
@@ -1273,7 +1308,7 @@ async fn truncate_cuts_a_stream_without_waiting_for_its_end() {
     assert!(fault_proxy::rules::parse("version: 1\nrules:\n  - match: { path: /x }\n    fail: { kind: truncate, after_bytes: 8388609 }\n").is_err(), "a cut past 8 MB is refused");
     assert!(fault_proxy::rules::parse("version: 1\nrules:\n  - match: { path: /x }\n    fail: { kind: truncate, after_bytes: 8388608 }\n").is_ok(), "8 MB exactly is fine");
     assert_eq!(fault_proxy::rules::MAX_TRUNCATE_AFTER, 8 * 1024 * 1024);
-    let h = harness(&format!("{TARGET}rules:\n  - match: {{ path: /stream }}\n    fail: {{ kind: truncate, after_bytes: 5 }}\n"), false).await;
+    let h = harness(&format!("{TARGET}rules:\n  - match: {{ path: /stream }}\n    fail: {{ kind: truncate, after_bytes: 5 }}\n"), true).await;
     let t = Instant::now();
     let cut = https(&h, &h.proxy_ca, &get("/stream")).await.unwrap_or_else(|e| e);
     assert!(t.elapsed() < Duration::from_millis(1500), "answered from the first frame, not after the 2 s second one: {:?}", t.elapsed());
@@ -1321,7 +1356,7 @@ async fn a_write_held_by_a_rules_delay_is_not_sent_once_its_session_ends() {
 
 #[tokio::test]
 async fn a_throttled_body_the_upstream_breaks_is_recorded_as_incomplete_in_the_row_and_the_summary() {
-    let h = harness(&format!("{TARGET}rules:\n  - match: {{ path: /broken }}\n    throttle: {{ down_kbps: 64 }}\n"), false).await;
+    let h = harness(&format!("{TARGET}rules:\n  - match: {{ path: /broken }}\n    throttle: {{ down_kbps: 64 }}\n"), true).await;
     let _ = https(&h, &h.proxy_ca, &get("/broken")).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     let flows = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap();
@@ -1332,7 +1367,7 @@ async fn a_throttled_body_the_upstream_breaks_is_recorded_as_incomplete_in_the_r
 
 #[tokio::test]
 async fn a_capture_whose_session_is_reset_mid_body_is_not_stored() {
-    let h = harness("version: 1\n", false).await;
+    let h = harness("version: 1\n", true).await;
     let body = serde_json::json!({"name": "cap-reset", "client": {"port": 0}, "document": "version: 1\ntargets: [localhost]\n", "capture_bodies": true});
     let port = h.control.ok("POST", "/v1/sessions", Some(&body.to_string())).await.unwrap()["port"].as_u64().unwrap() as u16;
     let run = |reset: bool| {
@@ -1369,7 +1404,7 @@ async fn a_capture_whose_session_is_reset_mid_body_is_not_stored() {
 
 #[tokio::test]
 async fn a_capture_too_big_to_keep_still_streams_whole_and_stores_nothing() {
-    let h = harness("version: 1\n", false).await;
+    let h = harness("version: 1\n", true).await;
     let body = serde_json::json!({"name": "cap-big", "client": {"port": 0}, "document": "version: 1\ntargets: [localhost]\n", "capture_bodies": true});
     let port = h.control.ok("POST", "/v1/sessions", Some(&body.to_string())).await.unwrap()["port"].as_u64().unwrap() as u16;
     let resp = https_via(&h, ([127, 0, 0, 1], port).into(), &h.proxy_ca, &get("/big")).await.unwrap();
@@ -1382,7 +1417,7 @@ async fn a_capture_too_big_to_keep_still_streams_whole_and_stores_nothing() {
 
 #[tokio::test]
 async fn throttle_paces_a_stream_as_it_arrives_instead_of_waiting_for_the_end() {
-    let h = harness(&format!("{TARGET}rules:\n  - match: {{ path: /stream }}\n    throttle: {{ down_kbps: 64 }}\n"), false).await;
+    let h = harness(&format!("{TARGET}rules:\n  - match: {{ path: /stream }}\n    throttle: {{ down_kbps: 64 }}\n"), true).await;
     let mut tls = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap();
     tls.write_all(get("/stream").as_bytes()).await.unwrap();
     let mut seen = Vec::new();
@@ -1401,7 +1436,7 @@ async fn throttle_paces_a_stream_as_it_arrives_instead_of_waiting_for_the_end() 
 
 #[tokio::test]
 async fn wait_counts_only_requests_since_the_last_arm() {
-    let h = harness(TARGET, false).await;
+    let h = harness(TARGET, true).await;
     // The app's launch call, before the test arms anything.
     assert!(https(&h, &h.proxy_ca, &get("/v1/bills")).await.unwrap().starts_with("HTTP/1.1 200"));
     h.control.ok("POST", "/v1/sessions/default/rules", Some(r#"{"match":{"path":"/v1/bills"},"respond":{"status":503}}"#)).await.unwrap();
@@ -1419,7 +1454,7 @@ async fn wait_counts_only_requests_since_the_last_arm() {
 async fn a_backend_that_is_down_under_a_rule_is_a_502_and_a_flow() {
     let h = harness(
         &format!("{TARGET}rules:\n  - id: slow\n    match: {{ path: /slow }}\n    forward: {{ delay_ms: 1 }}\n  - id: choke\n    match: {{ path: /choke }}\n    throttle: {{ latency_ms: 1 }}\n  - id: cut\n    match: {{ path: /cut }}\n    fail: {{ kind: truncate, after_bytes: 1 }}\n"),
-        false,
+        true,
     )
     .await;
     let closed = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port(); // dropped: nothing listens
@@ -1526,7 +1561,7 @@ async fn new_session(h: &Harness, name: &str) {
 #[tokio::test]
 async fn a_flow_stream_shows_a_throttled_request_start_and_finish() {
     // [26]
-    let h = harness(&format!("{TARGET}rules:\n  - id: slow\n    match: {{ path: /slow }}\n    throttle: {{ down_kbps: 4 }}\n"), false).await;
+    let h = harness(&format!("{TARGET}rules:\n  - id: slow\n    match: {{ path: /slow }}\n    throttle: {{ down_kbps: 4 }}\n"), true).await;
     let mut stream = Stream::open(&h, "default", "", "").await;
     let request = get("/slow");
     let (resp, (rows, _)) = tokio::join!(https(&h, &h.proxy_ca, &request), stream.flows(2));
@@ -1900,4 +1935,120 @@ async fn an_unusable_store_says_why_and_never_hides_the_end_of_a_session() {
     std::fs::remove_dir(&dir).unwrap();
     std::fs::write(&dir, "").unwrap();
     refused("real directories").await;
+}
+
+#[tokio::test]
+#[ignore = "local TLS measurement over 128 separate clients"]
+async fn forwards_reuse_upstream_tls() {
+    let h = harness(TARGET, true).await;
+    let mut timings = Vec::new();
+    let mut errors = 0;
+    for _ in 0..128 {
+        let start = Instant::now();
+        let response = https(&h, &h.proxy_ca, &get("/reuse")).await.unwrap();
+        timings.push(start.elapsed().as_micros());
+        errors += usize::from(response.starts_with("HTTP/1.1 502"));
+    }
+    timings.sort_unstable();
+    eprintln!("connections={} 502s={errors} p50_us={} p95_us={}", h.connections.load(Ordering::SeqCst), timings[63], timings[121]);
+    assert_eq!(errors, 0);
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 128);
+    assert_eq!(h.connections.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn reuse_checks_private_addresses_before_checkout() {
+    let h = harness(TARGET, false).await;
+    for _ in 0..2 {
+        assert!(https(&h, &h.proxy_ca, &get("/private")).await.unwrap().starts_with("HTTP/1.1 502"));
+    }
+    assert_eq!(h.connections.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn reuse_keeps_writes_dedicated_and_honors_close() {
+    let h = harness(&format!("{TARGET}allow_writes:\n  - {{ method: POST, path: /pay }}\n  - {{ method: POST, path: /lost }}\n"), true).await;
+    let (port, hits, _) = upstream(&h._scope, h.connections.clone(), false).await;
+    let send = async |request: &str| https_to(h.proxy, port, &h.proxy_ca, request).await.unwrap();
+    assert!(send(&get("/warm")).await.contains("x-version: HTTP/1.1"));
+    assert!(send(&get("/warm2")).await.contains("/warm2"));
+    assert_eq!(h.connections.load(Ordering::SeqCst), 1);
+    let post = "POST /pay HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+    assert!(send(post).await.contains("/pay"));
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    assert_eq!(h.connections.load(Ordering::SeqCst), 2);
+    assert!(send(&post.replace("/pay", "/lost")).await.starts_with("HTTP/1.1 502"));
+    assert_eq!(hits.load(Ordering::SeqCst), 4, "never replay a write after losing its reply");
+    assert_eq!(h.connections.load(Ordering::SeqCst), 3);
+    assert!(send(&get("/close")).await.contains("/close"));
+    assert_eq!(h.connections.load(Ordering::SeqCst), 3);
+    assert!(send(&get("/next")).await.contains("/next"));
+    assert_eq!(h.connections.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn reuse_isolates_upgrade_handshakes() {
+    let h = harness(TARGET, true).await;
+    let (port, _, _) = upstream(&h._scope, h.connections.clone(), false).await;
+    assert!(https_to(h.proxy, port, &h.proxy_ca, &get("/warm")).await.unwrap().contains("/warm"));
+    let mut tls = tls_via(h.proxy, port, &h.proxy_ca).await.unwrap();
+    tls.write_all(b"GET /upgrade HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n").await.unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(tls.read_u8().await.unwrap());
+    }
+    assert!(String::from_utf8_lossy(&head).contains("x-upgrade: websocket"));
+    drop(tls);
+    assert_eq!(h.connections.load(Ordering::SeqCst), 2);
+    assert!(https_to(h.proxy, port, &h.proxy_ca, &get("/clean")).await.unwrap().contains("/clean"));
+    assert_eq!(h.connections.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn reuse_streams_and_releases_idle_connections() {
+    let h = harness(&format!("{TARGET}rules:\n  - match: {{ path: /clean }}\n    forward: {{}}\n"), true).await;
+    assert!(https(&h, &h.proxy_ca, &get("/warm")).await.unwrap().contains("x-version: HTTP/2.0"));
+    let mut tls = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap();
+    tls.write_all(get("/stream").as_bytes()).await.unwrap();
+    let mut frame = Vec::new();
+    while !frame.ends_with(b"first-frame\n") {
+        frame.push(tls.read_u8().await.unwrap());
+    }
+    drop(tls);
+    assert!(https(&h, &h.proxy_ca, &get("/huge")).await.unwrap().len() > 9 * 1024 * 1024);
+    assert!(https(&h, &h.proxy_ca, &get("/clean")).await.unwrap().contains("/clean"));
+    assert_eq!(h.connections.load(Ordering::SeqCst), 1);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    wait_for_open(&h.connections, 0).await;
+}
+
+// The test and the listener each hold one reference, plus one per live TLS connection.
+async fn wait_for_open(connections: &Arc<AtomicUsize>, expected: usize) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while Arc::strong_count(connections) != 2 + expected {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("expected {expected}, live {}", Arc::strong_count(connections) - 2));
+}
+
+#[tokio::test]
+async fn reuse_bounds_idle_sockets_and_releases_them_on_exit() {
+    let h = harness(TARGET, true).await;
+    let scope = rama::graceful::Scope::new();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let (port, _, _) = upstream(&scope, connections.clone(), true).await;
+    for i in 0..33 {
+        let name = format!("client-{i}");
+        new_session(&h, &name).await;
+        let request = get("/clean").replace("Host:", &format!("X-Fault-Session: {name}\r\nHost:"));
+        assert!(https_to(h.proxy, port, &h.proxy_ca, &request).await.unwrap().contains("/clean"));
+    }
+    assert_eq!(connections.load(Ordering::SeqCst), 33);
+    wait_for_open(&connections, 32).await;
+    h._scope.cancel(rama::graceful::Cause::Owner);
+    wait_for_open(&connections, 0).await;
 }

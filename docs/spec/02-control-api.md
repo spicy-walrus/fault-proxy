@@ -118,6 +118,22 @@ saved to. Skipped files stay on disk outside these limits. Nothing can be pinned
 | GET | `/v1/sessions/{id}/har` | HAR 1.2 export: method, URL (path only, never the query), status, timing (a throttled flow's time runs to the end of its paced body), `_outcome` and `_rule` per request (connection-only flows left out); response content only for captured bodies (already redacted); no header values or request bodies. `?share=1`: id-like path segments (all digits, a UUID, or 16+ letters-and-digits with a digit) become `{id}` and no bodies are included |
 | GET | `/v1/sessions/{id}/summary` | Counts per rule and outcome, expectation results |
 
+### Forwarding and timings
+
+Ordinary GET, HEAD and OPTIONS requests, including pass-through matches and `forward: {}`, can reuse an upstream
+HTTP/1.1 or HTTP/2 connection within the same session instance. A different origin, route, checked
+address list or HTTP version gets a separate pool key. Proxy and TLS trust settings belong to the
+daemon. Upgrades, writes and requests handled by throttle, failure or modified forward rules use
+dedicated connections when they reach the upstream. The proxy never replays a failed send. A stale
+connection can therefore yield a 502.
+
+The pool keeps at most 32 idle connections and retires every 30 seconds from first use. Active
+response bodies can finish. The health endpoint counts incoming proxy connections only.
+
+Flow and HAR timings include the work each request actually incurred. An ordinary forward is timed
+through receipt of the response headers. Reuse saves TCP and TLS setup, so a warm request can appear
+faster even when the backend takes just as long. Paced downloads still run through body completion.
+
 ### Following flows
 
 `GET /v1/sessions/{id}/flows/stream` stays open and sends every change in the session: first what is still kept, then

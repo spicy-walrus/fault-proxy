@@ -1167,6 +1167,8 @@ async fn an_agent_is_told_when_a_fault_can_never_fire_and_when_an_argument_means
     let said = made["warnings"].as_array().unwrap();
     assert!(said.len() == 1 && said[0].as_str().unwrap().starts_with("lost: "), "{made}");
     assert!(agent.call("session_create", json!({"name": "d", "use": false, "document": TARGET})).await.unwrap().get("warnings").is_none());
+    let unnamed = agent.call("session_create", json!({"name": "e", "use": false, "document": "version: 1\ntargets: [localhost]\nrules:\n  - { match: { path: /x }, respond: { status: 503 } }\n  - { match: { host: other.example, path: /x }, respond: { status: 503 } }\n"})).await.unwrap();
+    assert!(unnamed["warnings"][0].as_str().unwrap().starts_with("r2: "), "by the id it got: {unnamed}");
     let late = agent.call("fault_delay", json!({"path": "/pay", "method": "POST", "ms": 10})).await.unwrap();
     assert!(late["warnings"][0].as_str().unwrap().starts_with(&format!("{}: ", late["id"].as_str().unwrap())), "by the id it got: {late}");
 
@@ -1178,7 +1180,7 @@ async fn an_agent_is_told_when_a_fault_can_never_fire_and_when_an_argument_means
     let no = agent.call("fault_status", json!({"path": "/x", "status": 503, "time": 1})).await.unwrap_err();
     assert!(no.contains("`time`") && no.contains("times"), "what it does take: {no}");
     assert_eq!((armed("a").await, armed("b").await), before);
-    assert!(agent.call("verify", json!({"session": "a"})).await.is_err(), "also a tool that takes nothing");
+    assert!(agent.call("verify", json!({"session": "a"})).await.unwrap_err().contains("It takes: nothing."), "also a tool that takes nothing");
     assert!(agent.call("verify", json!({"random_string": "x"})).await.is_ok(), "what some clients send to a tool that takes nothing");
     assert!(agent.call("flows_list", json!({"random_string": "x"})).await.is_err());
 

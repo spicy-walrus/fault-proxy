@@ -866,3 +866,17 @@ fn a_used_up_rule_that_somebody_wrote_is_never_removed_for_a_change() {
     assert!(e.arm_from_flow(change, now).unwrap_err().contains("mine is already armed"));
     assert_eq!(e.rules().iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["mine"]);
 }
+
+#[test]
+fn a_body_check_counts_fields_and_can_ask_for_null() {
+    let holds = |check: serde_json::Value, body: serde_json::Value| serde_json::from_value::<rules::BodyCheck>(check).unwrap().holds(Some(&body));
+    let two = json!({"o": {"a": 1, "b": null}, "l": [1, 2], "none": null});
+    assert_eq!([1, 2, 3].map(|n| holds(json!({"pointer": "/o", "fields": n}), two.clone())), [false, true, false]);
+    assert!(!holds(json!({"pointer": "/l", "fields": 2}), two.clone()), "a list has items, not fields");
+    assert!(!holds(json!({"pointer": "/gone", "fields": 0}), two.clone()));
+    assert_eq!(["/none", "/o/b", "/o/a", "/gone"].map(|p| holds(json!({"pointer": p, "equals": null}), two.clone())), [true, true, false, false]);
+    // Read back, it is the same check.
+    for check in [json!({"pointer": "/o", "equals": null}), json!({"pointer": "/o", "fields": 2}), json!({"pointer": "/o", "exists": true})] {
+        assert_eq!(serde_json::to_value(serde_json::from_value::<rules::BodyCheck>(check.clone()).unwrap()).unwrap(), check);
+    }
+}

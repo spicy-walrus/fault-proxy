@@ -169,17 +169,13 @@ pub struct MarkReply {
 #[serde(deny_unknown_fields)]
 struct Change {
     /// An edited copy of what `GET .../body` returned. `null` is a body too.
-    #[serde(default, deserialize_with = "given")]
+    #[serde(default, deserialize_with = "rules::given")]
     body: Option<Value>,
     status: Option<u16>,
     /// The caller's own, so that no other change for the same request takes its place.
     id: Option<String>,
     #[serde(default = "yes")]
     arm: bool,
-}
-
-fn given<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(d).map(Some)
 }
 
 fn yes() -> bool {
@@ -210,6 +206,16 @@ pub struct ChangeReply {
 #[serde(deny_unknown_fields)]
 struct Capture {
     on: bool,
+    /// What turning it on gave: off only if nobody has turned it on since.
+    turn: Option<u64>,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct CaptureReply {
+    capture_bodies: bool,
+    /// To turn it off again without taking it from someone who asked for it later. Absent when it is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn: Option<u64>,
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
@@ -504,7 +510,9 @@ async fn route(req: Request, c: &Control) -> Response {
             shared.retarget();
             if let Some(s) = g.get_mut(&req.name) {
                 s.engine.recording = recording;
-                s.capture = req.capture_bodies == Some(true);
+                if req.capture_bodies == Some(true) {
+                    (s.capture, s.capture_turn) = (true, crate::engine::next_arm());
+                }
                 crate::capture::add_keys(&mut s.redact, req.redact.unwrap_or_default());
                 if let Some(ttl) = req.ttl_secs {
                     s.ttl = (ttl > 0).then(|| Duration::from_secs(ttl));
@@ -794,17 +802,25 @@ async fn route(req: Request, c: &Control) -> Response {
             }
         }
         (&Method::POST, ["v1", "sessions", name, "capture"]) => {
-            let Capture { on } = match serde_json::from_slice(&body) {
+            let Capture { on, turn } = match serde_json::from_slice(&body) {
                 Ok(c) => c,
-                Err(e) => return problem(StatusCode::BAD_REQUEST, format!("expected {{on: true or false}}: {e}")),
+                Err(e) => return problem(StatusCode::BAD_REQUEST, format!("expected {{on: true or false, turn?}}: {e}")),
             };
+            if on && turn.is_some() {
+                return problem(StatusCode::BAD_REQUEST, "turn is for turning it off");
+            }
             let mut g = sessions!();
             let s = session!(g, name);
+            if s.capture && turn.is_some_and(|turn| turn != s.capture_turn) {
+                return problem(StatusCode::CONFLICT, format!("somebody else has turned it on in session {name} since: it stays on"));
+            }
             s.capture = on;
-            if !on {
+            if on {
+                s.capture_turn = crate::engine::next_arm();
+            } else {
                 s.captures.clear();
             }
-            reply(StatusCode::OK, json!({"capture_bodies": on}))
+            reply(StatusCode::OK, json!(CaptureReply { capture_bodies: on, turn: on.then_some(s.capture_turn) }))
         }
         (&Method::GET, ["v1", "sessions", name, "flows", id, "explain"]) => {
             let mut g = sessions!();

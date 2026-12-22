@@ -1,4 +1,25 @@
 {
+  "CaptureReply": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "capture_bodies": {
+        "type": "boolean"
+      },
+      "turn": {
+        "description": "To turn it off again without taking it from someone who asked for it later. Absent when it is off.",
+        "format": "uint64",
+        "minimum": 0,
+        "type": [
+          "integer"
+        ]
+      }
+    },
+    "required": [
+      "capture_bodies"
+    ],
+    "title": "CaptureReply",
+    "type": "object"
+  },
   "ChangeReply": {
     "$defs": {
       "Answer": {
@@ -57,10 +78,20 @@
       "BodyCheck": {
         "additionalProperties": false,
         "properties": {
-          "equals": true,
+          "equals": {
+            "description": "`null` is a value too."
+          },
           "exists": {
             "type": [
               "boolean"
+            ]
+          },
+          "fields": {
+            "description": "An object with exactly this many fields.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer"
             ]
           },
           "pointer": {
@@ -1557,10 +1588,20 @@
       "BodyCheck": {
         "additionalProperties": false,
         "properties": {
-          "equals": true,
+          "equals": {
+            "description": "`null` is a value too."
+          },
           "exists": {
             "type": [
               "boolean"
+            ]
+          },
+          "fields": {
+            "description": "An object with exactly this many fields.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer"
             ]
           },
           "pointer": {

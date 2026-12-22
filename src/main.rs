@@ -157,6 +157,9 @@ enum Command {
     Capture {
         #[arg(value_parser = ["on", "off"])]
         state: String,
+        /// With `off`: the turn that `on` printed. It stays on if somebody has turned it on since.
+        #[arg(long)]
+        turn: Option<u64>,
     },
     /// The session's flows as a HAR 1.2 file (redacted; captured bodies only). Prints it, or writes `--out`.
     Har {
@@ -815,7 +818,7 @@ async fn main() -> Result<()> {
                     let v = c.ok("POST", &format!("{session}/flows/{id}/change"), Some(&change.to_string())).await?;
                     print(if only_print { &v["rule"] } else { &v });
                 }
-                Command::Capture { state } => print(&c.ok("POST", &format!("{session}/capture"), Some(&json!({"on": state == "on"}).to_string())).await?),
+                Command::Capture { state, turn } => print(&c.ok("POST", &format!("{session}/capture"), Some(&json!({"on": state == "on", "turn": turn}).to_string())).await?),
                 Command::Har { out, share } => {
                     let staged = out.as_ref().map(|p| client::Staged::stage(p, true).with_context(|| format!("{}", p.display()))).transpose()?;
                     let har = c.ok("GET", &format!("{session}/har{}", if share { "?share=1" } else { "" }), None).await?;

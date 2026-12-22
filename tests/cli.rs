@@ -348,7 +348,10 @@ fn a_flows_answer_is_changed_from_the_command_line() {
     let edited = home.path().join("edited.json");
     with_daemon(home.path(), &[], |run| {
         for (state, on) in [("on", true), ("off", false)] {
-            assert_eq!(printed(&run(&["capture", state])), serde_json::json!({"capture_bodies": on}));
+            let turned = printed(&run(&["capture", state]));
+            assert_eq!((&turned["capture_bodies"], turned["turn"].is_u64()), (&on.into(), on), "{turned}");
+            assert!(on || !run(&["capture", "on", "--turn", "1"]).status.success());
+            assert!(on || String::from_utf8_lossy(&run(&["capture", "off", "--turn", "1"]).stderr).is_empty(), "off already");
             assert_eq!(printed(&run(&["session", "list"]))["sessions"].as_array().map(Vec::len), Some(1));
         }
         assert!(!run(&["capture", "maybe"]).status.success());

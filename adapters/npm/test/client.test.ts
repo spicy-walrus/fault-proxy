@@ -441,7 +441,11 @@ test("a flow's answer is changed for the app's next request, once", async () => 
     const to = `http://127.0.0.1:${(api.address() as AddressInfo).port}`;
     const fp = await FaultProxy.connect();
     const s = await fp.createSession("changing", { port: 0, document: `version: 1\ntargets: [api.example.test]\nrules:\n  - { id: dev, match: { path: /real }, forward: { to: "${to}" } }\n  - { id: own, match: { path: /own }, respond: { status: 503 } }\n` });
-    await s.captureBodies(true);
+    const first = await s.captureBodies(true);
+    const second = await s.captureBodies(true);
+    assert.ok(first && second && first !== second);
+    await assert.rejects(s.captureBodies(false, first), (e: FaultProxyError) => e.status === 409);
+    assert.ok(ajv.validate(replies.CaptureReply, await fp.call("POST", "/v1/sessions/changing/capture", { on: true })), ajv.errorsText());
     assert.equal((await fp.call("GET", "/v1/sessions/changing")).capture_bodies, true);
     for (const path of ["/real", "/own"]) await getVia(s.port!, "api.example.test", path);
     const made = await s.changeAnswer(1, { status: 500 });

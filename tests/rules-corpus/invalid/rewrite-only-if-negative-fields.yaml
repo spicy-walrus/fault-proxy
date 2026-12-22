@@ -1,0 +1,5 @@
+version: 1
+targets: [api.example.com]
+rules:
+  - match: { path: /v2/bills }
+    forward: { rewrite: { set: [{ pointer: /items/0/due, value: 0 }], only_if: [{ pointer: /items/0, fields: -1 }] } }

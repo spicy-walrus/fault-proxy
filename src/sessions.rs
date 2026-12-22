@@ -54,6 +54,8 @@ pub struct Session {
     pub last_used: Option<Instant>,
     /// Opt-in body capture for fixtures (off by default).
     pub capture: bool,
+    /// Who turned it on last: a number for each time, so that nobody turns it off for another.
+    pub capture_turn: u64,
     /// Keys whose values are masked in captured bodies, and in a rule read back, capturing or not.
     pub redact: Vec<String>,
     pub captures: crate::capture::Captures,
@@ -96,7 +98,7 @@ impl Sessions {
     pub fn new(default_doc: &Document, seed: u64, now: Instant) -> Result<Self, String> {
         let mut map = BTreeMap::new();
         let engine = Engine::new(default_doc, seed, now)?;
-        map.insert(DEFAULT.into(), Session { name: DEFAULT.into(), client: ClientMatch::default(), engine, flows: FlowLog::default(), listener: None, ttl: None, last_active: now, last_used: None, capture: false, redact: crate::capture::redact_keys(&default_doc.redact), captures: Default::default(), no_cache: false, instance: 0 });
+        map.insert(DEFAULT.into(), Session { name: DEFAULT.into(), client: ClientMatch::default(), engine, flows: FlowLog::default(), listener: None, ttl: None, last_active: now, last_used: None, capture: false, capture_turn: 0, redact: crate::capture::redact_keys(&default_doc.redact), captures: Default::default(), no_cache: false, instance: 0 });
         Ok(Self { map, seed, next_instance: 1, orphaned: 0 })
     }
 
@@ -109,7 +111,7 @@ impl Sessions {
             return Err(format!("session {} already claims that client", other.name));
         }
         let engine = Engine::new(doc, seed.unwrap_or(self.seed), now)?;
-        self.map.insert(name.into(), Session { name: name.into(), client, engine, flows: FlowLog::default(), listener: None, ttl: Some(DEFAULT_TTL), last_active: now, last_used: Some(now), capture: false, redact: crate::capture::redact_keys(&doc.redact), captures: Default::default(), no_cache: false, instance: self.next_instance });
+        self.map.insert(name.into(), Session { name: name.into(), client, engine, flows: FlowLog::default(), listener: None, ttl: Some(DEFAULT_TTL), last_active: now, last_used: Some(now), capture: false, capture_turn: 0, redact: crate::capture::redact_keys(&doc.redact), captures: Default::default(), no_cache: false, instance: self.next_instance });
         self.next_instance += 1;
         Ok(())
     }

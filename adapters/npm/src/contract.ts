@@ -97,8 +97,17 @@ export interface Match {
   };
 }
 export interface BodyCheck {
-  equals?: unknown;
+  /**
+   * `null` is a value too.
+   */
+  equals?: {
+    [k: string]: unknown;
+  };
   exists?: boolean | null;
+  /**
+   * An object with exactly this many fields.
+   */
+  fields?: number | null;
   pointer: string;
 }
 export interface Respond {
@@ -271,6 +280,7 @@ export type Count =
 export type SaveState = "saved" | "failed" | "uncertain";
 
 export interface ControlReplies {
+  CaptureReply?: CaptureReply;
   ChangeReply?: ChangeReply;
   DeletedRun?: DeletedRun;
   DevicesReply?: DevicesReply;
@@ -290,6 +300,13 @@ export interface ControlReplies {
   SessionsReply?: SessionsReply;
   SimulatorDetached?: SimulatorDetached;
   SimulatorReply?: SimulatorReply;
+}
+export interface CaptureReply {
+  capture_bodies: boolean;
+  /**
+   * To turn it off again without taking it from someone who asked for it later. Absent when it is off.
+   */
+  turn?: number;
 }
 export interface ChangeReply {
   arm?: number;

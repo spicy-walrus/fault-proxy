@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import type { ChangeReply, CreateSession, HealthReply, Flow, FlowExplained, FlowsReply, Match, Rule, SessionCreated, SessionEnded } from "./contract.ts";
+import type { CaptureReply, ChangeReply, CreateSession, HealthReply, Flow, FlowExplained, FlowsReply, Match, Rule, SessionCreated, SessionEnded } from "./contract.ts";
 export type { ArmedRule, ChangeReply, CreateSession, HealthReply, FlowEvent, Flow, FlowExplained, FlowsReply, MarkReply, Match, Problem, Rule, RulesReply, SessionCreated, SessionEnded, SessionInfo, SessionReply, SessionsReply, RunReceipt, SavedRun, RunsReply, DeletedRun, SimulatorDetached, SimulatorReply, Device, DevicesReply, DoctorCheck, DoctorReply } from "./contract.ts";
 
 type InEveryVersion = "version" | "proxy" | "ca_sha256" | "sessions";
@@ -274,9 +274,12 @@ export class Session {
     return this.#fp.call("GET", this.#path(`/flows/${id}/explain`), undefined, "explain");
   }
 
-  /** Keep this session's JSON answers from now on (redacted, the last 50), or stop and drop the kept ones. */
-  async captureBodies(on: boolean): Promise<void> {
-    await this.#fp.call("POST", this.#path("/capture"), { on }, "capture bodies");
+  /**
+   * Keep this session's JSON answers from now on (redacted, the last 50), or stop and drop the kept ones. Gives a `turn` when
+   * turned on: give it back when turning it off, and it stays on if somebody else has turned it on since (a 409).
+   */
+  async captureBodies(on: boolean, turn?: number): Promise<number | undefined> {
+    return (await this.#fp.call<CaptureReply>("POST", this.#path("/capture"), { on, turn }, "capture bodies")).turn;
   }
 
   /**

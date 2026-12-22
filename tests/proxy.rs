@@ -4276,6 +4276,37 @@ async fn used_up_changes_do_not_come_back_or_hold_their_id() {
 }
 
 #[tokio::test]
+async fn kept_answers_are_dropped_only_for_the_one_who_asked_last() {
+    // [88]
+    let h = harness("version: 1\n", false).await;
+    let e = Editing::new(&h, r#"{"n":1}"#).await;
+    let capture = async |body: serde_json::Value| e.call("/capture", body).await;
+    let kept = async || h.control.call("GET", "/v1/sessions/lane/flows/1/body", None).await.unwrap().0;
+    let (status, app) = capture(serde_json::json!({"on": true})).await;
+    let (_, colleague) = capture(serde_json::json!({"on": true})).await;
+    assert!(status == 200 && app["turn"].is_u64() && app["turn"] != colleague["turn"], "{app} {colleague}");
+    assert_eq!(kept().await, 200, "asking again drops nothing");
+    // The app is done, but somebody has asked since.
+    let (status, refused) = capture(serde_json::json!({"on": false, "turn": app["turn"]})).await;
+    assert_eq!((status, kept().await), (409, 200), "{refused}");
+    assert_eq!(h.control.ok("GET", "/v1/sessions/lane", None).await.unwrap()["capture_bodies"], true);
+    assert_eq!(capture(serde_json::json!({"on": false, "turn": colleague["turn"]})).await, (200, serde_json::json!({"capture_bodies": false})));
+    assert_eq!(kept().await, 404);
+    // Off already is as good; on again since is not theirs to turn off.
+    assert_eq!(capture(serde_json::json!({"on": false, "turn": colleague["turn"]})).await.0, 200);
+    capture(serde_json::json!({"on": true})).await;
+    assert_eq!(capture(serde_json::json!({"on": false, "turn": colleague["turn"]})).await.0, 409);
+    // Without one it is turned off as before, whoever asked.
+    assert_eq!(capture(serde_json::json!({"on": false})).await.0, 200);
+    assert_eq!(capture(serde_json::json!({"on": true, "turn": 1})).await.0, 400);
+    // A session made to keep answers has a turn of its own, that nobody else's equals.
+    let (_, made) = h.control.call("POST", "/v1/sessions", Some(r#"{"name":"made","capture_bodies":true}"#)).await.unwrap();
+    assert_eq!(made["name"], "made");
+    let (status, _) = h.control.call("POST", "/v1/sessions/made/capture", Some(&serde_json::json!({"on": false, "turn": app["turn"]}).to_string())).await.unwrap();
+    assert_eq!(status, 409);
+}
+
+#[tokio::test]
 async fn a_change_counts_requests_from_when_it_was_armed_not_from_when_it_was_asked_for() {
     // [82] A long list takes a while to compare, and the app goes on meanwhile.
     let h = harness("version: 1\n", false).await;

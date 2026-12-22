@@ -154,6 +154,8 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 84. A change with an id doesn't replace one without.
 85. A change refused because another rule has its id leaves the one that was there armed.
 86. A used-up change goes when another for the same request or with its id is armed: a reset doesn't bring it back, and its id is free.
+87. An edit in a row with hidden values lands only on a row with the same fields and no more, and a field that was null must still be.
+88. Turned off with its number, keeping answers stops only if nobody has turned it on since. Without one it stops whoever asked.
 
 ## MCP
 

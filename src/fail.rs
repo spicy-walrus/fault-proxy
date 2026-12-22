@@ -108,6 +108,41 @@ pub struct Matching {
     pub of: usize,
 }
 
+/// What the words of the command line ask for: `GET /v1/bills 503`, `GET /v1/bills slow 3`, `payment /v1/payments`, `login`. Each
+/// is known by its shape, so their order is free, but for the number right after `slow` and the list somewhere after `empty-list`.
+pub fn words(words: &[String]) -> Result<Map<String, Value>, String> {
+    let mut ask = Map::new();
+    let mut after = "";
+    for word in words {
+        let (key, value) = match word.as_str() {
+            "error" | "slow" | "no-connection" | "payment" | "login" | "empty-list" => ("what", json!(word)),
+            w if w.starts_with('/') => ("path", json!(w)),
+            w if after == "slow" && let Ok(n) = w.trim_end_matches('s').parse::<f64>() => ("seconds", json!(n)),
+            w if ask.get("what").is_some_and(|w| w == "empty-list") && !is_method(w) => ("list", json!(w)),
+            w if w.len() == 3 && let Ok(n) = w.parse::<u16>() => ("status", json!(n)),
+            w if is_method(w) => ("method", json!(w)),
+            w if w.contains("://") => return Err(format!("{w}: name the path only, such as /v1/bills; the host is the session's target, or --host")),
+            w => return Err(format!("{w:?} is no method, path, status or fault. A fault is a status such as 503, slow SECONDS, no-connection, payment, login or empty-list LIST")),
+        };
+        if ask.insert(key.into(), value).is_some() {
+            return Err(format!("{word}: a second {}", if key == "what" { "fault" } else { key }));
+        }
+        after = word;
+    }
+    if !ask.contains_key("what") {
+        if !ask.contains_key("status") {
+            return Err("what should go wrong? A status such as 503, slow SECONDS, no-connection, payment, login or empty-list LIST".into());
+        }
+        ask.insert("what".into(), json!("error"));
+    }
+    Ok(ask)
+}
+
+/// `GET`, in either case, or another word in capitals: a server may know more methods.
+fn is_method(word: &str) -> bool {
+    ["get", "head", "post", "put", "patch", "delete", "options"].contains(&word.to_ascii_lowercase().as_str()) || word.len() > 2 && word.bytes().all(|b| b.is_ascii_uppercase() || b == b'-')
+}
+
 /// The rule for `ask` in session `s`, and the words for it. `Err`: what is missing or can't work, and the way out.
 pub fn plan(ask: &Ask, s: &Session) -> Result<FailReply, String> {
     fits(ask)?;
@@ -358,6 +393,35 @@ mod tests {
 
     fn ask(all: &Sessions, v: Value) -> Result<FailReply, String> {
         plan(&serde_json::from_value(v).unwrap(), all.get("default").unwrap())
+    }
+
+    #[test]
+    fn the_words_are_known_by_their_shape() {
+        let read = |line: &str| words(&line.split(' ').map(str::to_string).collect::<Vec<_>>());
+        for (line, ask) in [
+            ("GET /v1/bills 503", json!({"what": "error", "method": "GET", "path": "/v1/bills", "status": 503})),
+            ("503 get /v1/bills", json!({"what": "error", "method": "get", "path": "/v1/bills", "status": 503})),
+            ("GET /v1/bills slow 3", json!({"what": "slow", "method": "GET", "path": "/v1/bills", "seconds": 3.0})),
+            ("slow 120", json!({"what": "slow", "seconds": 120.0})),
+            ("slow 0.5s /v1/x", json!({"what": "slow", "seconds": 0.5, "path": "/v1/x"})),
+            ("GET /v1/bills no-connection", json!({"what": "no-connection", "method": "GET", "path": "/v1/bills"})),
+            ("payment POST /v1/payments", json!({"what": "payment", "method": "POST", "path": "/v1/payments"})),
+            ("payment /v1/payments 500", json!({"what": "payment", "path": "/v1/payments", "status": 500})),
+            ("login", json!({"what": "login"})),
+            ("empty-list /v1/bills bills", json!({"what": "empty-list", "path": "/v1/bills", "list": "bills"})),
+            ("empty-list 503 /v1/bills", json!({"what": "empty-list", "path": "/v1/bills", "list": "503"})),
+            ("empty-list /v1/bills", json!({"what": "empty-list", "path": "/v1/bills"})),
+            ("GET /v1/bills empty-list bills", json!({"what": "empty-list", "method": "GET", "path": "/v1/bills", "list": "bills"})),
+            ("PROPFIND /x 503", json!({"what": "error", "method": "PROPFIND", "path": "/x", "status": 503})),
+        ] {
+            assert_eq!(read(line).map(Value::Object), Ok(ask), "{line}");
+        }
+        for (line, says) in [
+            ("GET /v1/bills", "what should go wrong?"), ("GET /v1/bills delay 3", "\"delay\" is no"), ("GET https://api.example.com/v1 503", "the path only"),
+            ("GET /a /b 503", "/b: a second path"), ("login payment", "a second fault"), ("GET /a 503 500", "a second status"), ("get post /a 503", "a second method"), ("5030 /a", "\"5030\" is no"),
+        ] {
+            assert!(read(line).unwrap_err().contains(says), "{line}: {:?}", read(line));
+        }
     }
 
     #[test]

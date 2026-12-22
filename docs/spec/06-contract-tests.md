@@ -191,10 +191,10 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 
 ## One fault from a few words
 
-107. A failed payment, an ended login and no connection hold until undone, for every method they name, and none of it reaches the API, ahead of any rule
+104. A failed payment, an ended login and no connection hold until undone, for every method they name, and none of it reaches the API, ahead of any rule
     that was there. A read fails once.
-107. For a write the session lets through, a number of times is refused unless the caller says that the next one is real.
-107. What is missing is an error that names what it could be. A guess is shown and can't be armed.
+105. For a write the session lets through, a number of times is refused unless the caller says that the next one is real.
+106. What is missing is an error that names what it could be. A guess is shown and can't be armed.
 107. The sentence says what the app gets, whether the API is called, how long it holds, and what comes after, other rules included.
 
 ## MCP

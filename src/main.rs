@@ -141,6 +141,35 @@ enum Command {
         /// Rules document (YAML or JSON).
         file: PathBuf,
     },
+    /// Make one request fail, or be slow, without a file. It says what will happen and how to undo it.
+    /// `fail GET /v1/bills 503`, `fail GET /v1/bills slow 3`, `fail GET /v1/bills no-connection`, `fail payment /v1/payments`,
+    /// `fail login`, `fail empty-list /v1/bills bills`. A read fails once. A write, or a whole host, until you undo it.
+    Fail {
+        /// Method, path and fault, in any order. Without a path, `slow`, `no-connection` and `login` are for the whole host.
+        #[arg(required = true)]
+        words: Vec<String>,
+        /// Which target, when the session has more than one.
+        #[arg(long)]
+        host: Option<String>,
+        /// How often, instead of once or until undone.
+        #[arg(long, conflicts_with = "until_undone")]
+        times: Option<u64>,
+        /// A read, too, until you undo it.
+        #[arg(long)]
+        until_undone: bool,
+        /// With `--times`, for a write the session lets through: the one after that may be real.
+        #[arg(long, requires = "times")]
+        then_real: bool,
+        /// A name of your own for the rule.
+        #[arg(long)]
+        id: Option<String>,
+        /// Print the rules document instead of arming it.
+        #[arg(long)]
+        print: bool,
+        /// The daemon's reply as JSON, for a program.
+        #[arg(long, conflicts_with = "print")]
+        json: bool,
+    },
     /// Disarm one rule, or all of them.
     Disarm {
         /// The rule's id.
@@ -652,6 +681,24 @@ fn read_rules(file: &std::path::Path) -> Result<String> {
     Ok(document)
 }
 
+/// What a fault does, in the daemon's words, and what to know about it.
+fn tell(v: &Value) {
+    println!("{}", v["note"].as_str().unwrap_or_default());
+    if let (Some(count), Some(of @ 1..)) = (v["matching"]["count"].as_u64(), v["matching"]["of"].as_u64()) {
+        println!("{count} of the newest {of} requests {} like this.", if count == 1 { "was" } else { "were" });
+    }
+    for w in v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        eprintln!("WARNING: {w}");
+    }
+}
+
+fn yes(question: &str) -> Result<bool> {
+    eprint!("{question} [y/N] ");
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(matches!(line.trim(), "y" | "Y" | "yes"))
+}
+
 fn print(v: &Value) {
     println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
 }
@@ -980,6 +1027,45 @@ async fn run(cli: Cli) -> Result<()> {
                 Command::Arm { file } => {
                     let text = read_rules(&file)?;
                     print(&c.ok("POST", &format!("{session}/scenarios"), Some(&text)).await?);
+                }
+                Command::Fail { words, host, times, until_undone, then_real, id, print: only_print, json: as_json } => {
+                    let mut ask = fault_proxy::fail::words(&words).map_err(Usage)?;
+                    anyhow::ensure!(client::supports(&c, "fail").await?, "the running daemon doesn't know fail (it is older than this command): restart fault-proxy serve");
+                    for (key, value) in [("host", json!(host)), ("times", json!(times)), ("until_undone", json!(until_undone)), ("then_real", json!(then_real)), ("id", json!(id)), ("arm", json!(!only_print))] {
+                        ask.insert(key.into(), value);
+                    }
+                    let path = format!("{session}/fail");
+                    let send = async |ask: &serde_json::Map<String, Value>| c.call("POST", &path, Some(&json!(ask).to_string())).await;
+                    let (mut status, mut v) = send(&ask).await?;
+                    // What is missing may be guessed, but only a person can say yes to that.
+                    let mut told = false;
+                    let asked = std::io::IsTerminal::is_terminal(&std::io::stdin()) && std::io::IsTerminal::is_terminal(&std::io::stderr());
+                    if status == 422 && asked && !as_json {
+                        let mut look = ask.clone();
+                        look.insert("guess".into(), json!(true));
+                        look.insert("arm".into(), json!(false));
+                        if let (200, seen) = send(&look).await? {
+                            tell(&seen);
+                            told = true;
+                            if !yes("Is that right?")? {
+                                anyhow::bail!("nothing was armed");
+                            }
+                            ask.extend(seen["guessed"].as_object().cloned().unwrap_or_default());
+                            (status, v) = send(&ask).await?;
+                        }
+                    }
+                    anyhow::ensure!((200..300).contains(&status), "{}", v["detail"].as_str().unwrap_or("the daemon refused it"));
+                    if only_print {
+                        print(&json!({"version": 1, "targets": [v["rule"]["match"]["host"]], "rules": [v["rule"]]}));
+                    } else if as_json {
+                        print(&v);
+                    } else {
+                        if !told {
+                            tell(&v);
+                        }
+                        let own = if cli.session == SESSION { String::new() } else { format!("--session {} ", cli.session) };
+                        println!("Undo: fault-proxy {own}disarm {}", v["id"].as_str().unwrap_or_default());
+                    }
                 }
                 Command::Disarm { id: Some(id), .. } => {
                     anyhow::ensure!(rules::valid_id(&id), Usage(format!("{id:?} is not a rule id")));

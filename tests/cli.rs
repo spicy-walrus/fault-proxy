@@ -878,3 +878,26 @@ fn at_a_terminal_a_guess_is_armed_only_after_a_yes() {
         }
     });
 }
+
+#[test]
+fn removing_a_phone_names_the_session_that_stays_for_the_next_one_of_that_name() {
+    let tmp = tempfile::tempdir().expect("home");
+    let home = tmp.path().canonicalize().expect("path");
+    with_daemon(&home, &[], |run| {
+        let rm = |name: &str| {
+            assert!(run(&["wg", "peer", "add", name, "--endpoint", "192.0.2.1"]).status.success());
+            let out = run(&["wg", "peer", "rm", name]);
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert!(run(&["session", "new", "checkout", "--peer", "pixel"]).status.success());
+        let said = rm("pixel");
+        assert!(said.contains("Session checkout stays, and so do its allow_writes: a new phone called pixel gets them. End it with: fault-proxy session end checkout"), "{said}");
+        assert!(!rm("other").contains("stays"));
+        assert!(!String::from_utf8_lossy(&run(&["wg", "peer", "rm", "pixel"]).stdout).contains("stays"), "nothing was removed");
+    });
+    // Without a daemon it is removed all the same.
+    assert!(run(&home, &["wg", "peer", "add", "pixel", "--endpoint", "192.0.2.1"]).status.success());
+    let out = run(&home, &["wg", "peer", "rm", "pixel"]);
+    assert!(out.status.success() && out.stderr.is_empty() && String::from_utf8_lossy(&out.stdout).starts_with("removed"), "{}", String::from_utf8_lossy(&out.stderr));
+}

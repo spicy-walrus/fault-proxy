@@ -959,7 +959,19 @@ async fn run(cli: Cli) -> Result<()> {
                         println!("{:<20} {}", p.name, p.address);
                     }
                 }
-                PeerAction::Rm { name } => println!("{}", if wireguard::remove_peer(&dir, &name)? { "removed: a running daemon puts it out within a second" } else { "no such peer" }),
+                PeerAction::Rm { name } if wireguard::remove_peer(&dir, &name)? => {
+                    println!("removed: a running daemon puts it out within a second");
+                    // Without a daemon there is no session.
+                    let sessions = match Client::from_env(&dir) {
+                        Ok(c) => c.ok("GET", "/v1/sessions", None).await.unwrap_or_default(),
+                        Err(_) => Value::Null,
+                    };
+                    for s in sessions["sessions"].as_array().into_iter().flatten().filter(|s| s["client"]["wireguard_peer"] == name.as_str()) {
+                        let s = text(&s["name"]);
+                        println!("Session {s} stays, and so do its allow_writes: a new phone called {name} gets them. End it with: fault-proxy session end {s}");
+                    }
+                }
+                PeerAction::Rm { .. } => println!("no such peer"),
             }
             Ok(())
         }

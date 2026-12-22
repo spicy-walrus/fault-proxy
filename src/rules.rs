@@ -107,7 +107,7 @@ pub enum HeaderMatch {
 #[serde(deny_unknown_fields)]
 pub struct BodyCheck {
     pub pointer: String,
-    /// `null` is a value too.
+    // `null` is a value too. Not a doc comment: the generated npm type would then be an object only.
     #[serde(default, deserialize_with = "given", skip_serializing_if = "Option::is_none")]
     pub equals: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -276,7 +276,7 @@ export class Session {
 
   /**
    * Keep this session's JSON answers from now on (redacted, the last 50), or stop and drop the kept ones. Gives a `turn` when
-   * turned on: give it back when turning it off, and it stays on if somebody else has turned it on since (a 409).
+   * turned on: give it back when turning it off, and they are kept while somebody else still wants them. Without it they stop for all.
    */
   async captureBodies(on: boolean, turn?: number): Promise<number | undefined> {
     return (await this.#fp.call<CaptureReply>("POST", this.#path("/capture"), { on, turn }, "capture bodies")).turn;

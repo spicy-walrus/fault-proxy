@@ -109,6 +109,9 @@ pub struct SessionCreated {
     port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     run_id: Option<String>,
+    /// With `capture_bodies`: to give back when the answers aren't wanted any more, as turning it on gives.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capture_turn: Option<u64>,
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
@@ -206,14 +209,15 @@ pub struct ChangeReply {
 #[serde(deny_unknown_fields)]
 struct Capture {
     on: bool,
-    /// What turning it on gave: off only if nobody has turned it on since.
+    /// What turning it on gave: it stops once everyone who asked is done. Without it, it stops for all.
     turn: Option<u64>,
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct CaptureReply {
+    /// Whether answers are kept now. After turning it off with a `turn`: true while somebody else still wants them.
     capture_bodies: bool,
-    /// To turn it off again without taking it from someone who asked for it later. Absent when it is off.
+    /// To give back when turning it off. Only in the reply to turning it on.
     #[serde(skip_serializing_if = "Option::is_none")]
     turn: Option<u64>,
 }
@@ -489,6 +493,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 None
             };
             let run_id = recording.as_ref().map(|r| r.id.clone());
+            let mut capture_turn = None;
             let mut client = req.client.unwrap_or_default();
             // A port of its own: bind before creating, so a taken port leaves no half-made session. 0 = any free port.
             let listener = match client.port {
@@ -510,9 +515,7 @@ async fn route(req: Request, c: &Control) -> Response {
             shared.retarget();
             if let Some(s) = g.get_mut(&req.name) {
                 s.engine.recording = recording;
-                if req.capture_bodies == Some(true) {
-                    (s.capture, s.capture_turn) = (true, crate::engine::next_arm());
-                }
+                capture_turn = (req.capture_bodies == Some(true)).then(|| s.capture_on());
                 crate::capture::add_keys(&mut s.redact, req.redact.unwrap_or_default());
                 if let Some(ttl) = req.ttl_secs {
                     s.ttl = (ttl > 0).then(|| Duration::from_secs(ttl));
@@ -522,7 +525,7 @@ async fn route(req: Request, c: &Control) -> Response {
                     s.listener = Some(tokio::spawn(crate::proxy::serve(l, shared.clone())).abort_handle());
                 }
             }
-            reply(StatusCode::CREATED, json!(SessionCreated { name: req.name, port, run_id }))
+            reply(StatusCode::CREATED, json!(SessionCreated { name: req.name, port, run_id, capture_turn }))
         }
         (&Method::DELETE, ["v1", "sessions", name]) => {
             let ended = {
@@ -569,7 +572,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 expectations: s.engine.verify(),
                 write_block: s.engine.write_block,
                 no_cache: s.no_cache,
-                capture_bodies: s.capture,
+                capture_bodies: s.capturing(),
                 run_id: s.engine.recording.as_ref().map(|r| r.id.clone()),
             }))
         }
@@ -727,7 +730,7 @@ async fn route(req: Request, c: &Control) -> Response {
             let (found, capturing, keys) = {
                 let mut g = sessions!();
                 let s = session!(g, name);
-                (id.parse::<u64>().ok().and_then(|id| s.captures.get(id).cloned()), s.capture, s.redact.clone())
+                (id.parse::<u64>().ok().and_then(|id| s.captures.get(id).cloned()), s.capturing(), s.redact.clone())
             };
             match found {
                 Some(c) => reply(StatusCode::OK, serde_json::to_value(c.redacted_again(&keys)).unwrap_or_default()),
@@ -753,7 +756,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 let Some(flow) = id.parse::<u64>().ok().and_then(|id| s.flows.get(id)) else {
                     return problem(StatusCode::NOT_FOUND, format!("no flow {id} in session {name} (the newest 10000 are kept)"));
                 };
-                (flow.clone(), s.captures.get(id.parse().unwrap_or_default()).cloned(), s.capture, s.redact.clone(), s.instance, s.engine.can_target(&flow.host))
+                (flow.clone(), s.captures.get(id.parse().unwrap_or_default()).cloned(), s.capturing(), s.redact.clone(), s.instance, s.engine.can_target(&flow.host))
             };
             if change.arm && !seen {
                 return problem(StatusCode::UNPROCESSABLE_ENTITY, format!("session {name} doesn't target {}, so no rule of its own sees that host: change it in the session that does", flow.host));
@@ -811,16 +814,8 @@ async fn route(req: Request, c: &Control) -> Response {
             }
             let mut g = sessions!();
             let s = session!(g, name);
-            if s.capture && turn.is_some_and(|turn| turn != s.capture_turn) {
-                return problem(StatusCode::CONFLICT, format!("somebody else has turned it on in session {name} since: it stays on"));
-            }
-            s.capture = on;
-            if on {
-                s.capture_turn = crate::engine::next_arm();
-            } else {
-                s.captures.clear();
-            }
-            reply(StatusCode::OK, json!(CaptureReply { capture_bodies: on, turn: on.then_some(s.capture_turn) }))
+            let turn = if on { Some(s.capture_on()) } else { s.capture_off(turn); None };
+            reply(StatusCode::OK, json!(CaptureReply { capture_bodies: s.capturing(), turn }))
         }
         (&Method::GET, ["v1", "sessions", name, "flows", id, "explain"]) => {
             let mut g = sessions!();

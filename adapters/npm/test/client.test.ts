@@ -444,7 +444,8 @@ test("a flow's answer is changed for the app's next request, once", async () => 
     const first = await s.captureBodies(true);
     const second = await s.captureBodies(true);
     assert.ok(first && second && first !== second);
-    await assert.rejects(s.captureBodies(false, first), (e: FaultProxyError) => e.status === 409);
+    await s.captureBodies(false, first);
+    assert.equal((await fp.call("GET", "/v1/sessions/changing")).capture_bodies, true, "the second still wants them");
     assert.ok(ajv.validate(replies.CaptureReply, await fp.call("POST", "/v1/sessions/changing/capture", { on: true })), ajv.errorsText());
     assert.equal((await fp.call("GET", "/v1/sessions/changing")).capture_bodies, true);
     for (const path of ["/real", "/own"]) await getVia(s.port!, "api.example.test", path);

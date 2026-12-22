@@ -14,3 +14,5 @@ session.arm({ match: {}, fail: { kind: "SlowBody" } });
 session.wait({ session: "default" });
 // @ts-expect-error An older daemon does not send it.
 health.active_sessions.includes("default");
+// A body check takes any JSON value.
+session.arm({ match: { body: [{ pointer: "/n", equals: 5 }, { pointer: "/s", equals: "open" }, { pointer: "/gone", equals: null }, { pointer: "/o", equals: { a: 1 } }, { pointer: "/o", fields: 3 }] }, respond: { status: 503 } });

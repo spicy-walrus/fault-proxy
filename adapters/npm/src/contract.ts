@@ -97,12 +97,7 @@ export interface Match {
   };
 }
 export interface BodyCheck {
-  /**
-   * `null` is a value too.
-   */
-  equals?: {
-    [k: string]: unknown;
-  };
+  equals?: unknown;
   exists?: boolean | null;
   /**
    * An object with exactly this many fields.
@@ -302,9 +297,12 @@ export interface ControlReplies {
   SimulatorReply?: SimulatorReply;
 }
 export interface CaptureReply {
+  /**
+   * Whether answers are kept now. After turning it off with a `turn`: true while somebody else still wants them.
+   */
   capture_bodies: boolean;
   /**
-   * To turn it off again without taking it from someone who asked for it later. Absent when it is off.
+   * To give back when turning it off. Only in the reply to turning it on.
    */
   turn?: number;
 }
@@ -658,6 +656,10 @@ export interface SavedRule {
   window_ms: number | null;
 }
 export interface SessionCreated {
+  /**
+   * With `capture_bodies`: to give back when the answers aren't wanted any more, as turning it on gives.
+   */
+  capture_turn?: number;
   name: string;
   port: number | null;
   run_id?: string;

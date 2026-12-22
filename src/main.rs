@@ -157,7 +157,7 @@ enum Command {
     Capture {
         #[arg(value_parser = ["on", "off"])]
         state: String,
-        /// With `off`: the turn that `on` printed. It stays on if somebody has turned it on since.
+        /// With `off`: the turn that `on` printed. It stays on while somebody else still wants them.
         #[arg(long)]
         turn: Option<u64>,
     },

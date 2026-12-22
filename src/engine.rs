@@ -730,7 +730,9 @@ impl Engine {
                 continue;
             }
             let here = to.as_ref().map_or(!contacts_backend(&r.rule.action), |to| !self.may_send_to(&req, to));
-            let sure = seen == r.rule.matcher && r.rule.limits.probability.is_none_or(|p| p >= 1.0);
+            // One that can run out may be gone when the request comes, and that would then be real without the server's word.
+            let limits = &r.rule.limits;
+            let sure = seen == r.rule.matcher && limits.probability.is_none_or(|p| p >= 1.0) && limits.times.is_none() && limits.window_ms.is_none();
             if sure && !here && !ends_here && let Some(to) = to {
                 let action = Action::Forward(Forward { to: Some(to.to_string()), ..Default::default() });
                 return Decision::Rule { arm: r.arm, rule_id: r.id.clone(), action, answer: None, from_flow: false };

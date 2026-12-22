@@ -88,8 +88,9 @@ page may send it. That is no request of the app's, so it uses up no rule and no 
 - **If the request itself would be answered here** (by `respond`, `block`, a connection fault or the write block), fault-proxy answers the question too,
   with a yes. No server is asked. The flow reads `served`, 204, without a rule and with a `reason`.
 - **If it would go to a server, that server is asked**, without the rule's delay or change. Also when fault-proxy can't know: the question doesn't show
-  the request's headers and body, so a rule that matches on them, or has a `probability`, leaves it open. If the server then says no, the page sees
-  a network error. For an API that doesn't exist yet, leave those out, or add a rule for `OPTIONS`.
+  the request's headers and body, so a rule that matches on them, or has a `probability`, leaves it open. So does one with `times` or `window_ms`, which
+  may have run out when the request comes. Nothing changes for a page whose API allows it. If the API says no, the page sees a network error: arm the
+  fault until undone, without `times`. For an API that doesn't exist yet, leave all of these out, or add a rule for `OPTIONS`.
 - **A rule that names `OPTIONS`** answers it as any other request.
 
 ### `forward` — send to the backend, optionally changing things

@@ -1139,6 +1139,11 @@ fn a_browsers_question_is_answered_where_the_request_would_be_and_uses_nothing_u
         // Limits as they stand.
         ("{ id: r, match: { path: /x }, respond: { status: 401 }, limits: { after: 1 } }", allowed, &api),
         ("{ id: r, match: { path: /x }, respond: { status: 401 }, limits: { probability: 1 } }", allowed, &here),
+        // A rule that can run out may be gone when the request comes.
+        ("{ id: r, match: { path: /x }, respond: { status: 401 }, limits: { times: 9 } }", allowed, &api),
+        ("{ id: r, match: { path: /x }, respond: { status: 401 }, limits: { window_ms: 60000 } }", allowed, &api),
+        ("{ id: r, match: { path: /x }, respond: { status: 401 }, limits: { times: 9 } }", "", &here),
+        ("{ id: r, match: { path: /x }, respond: { status: 401 }, limits: { times: 9 } }, { id: s, match: { path: /x }, block: {} }", allowed, &here),
         // No allow_writes entry names the other server, so the write stops here.
         ("{ id: r, match: { path: /x }, forward: { to: 'http://localhost:3000' } }", "", &here),
     ] {
@@ -1151,19 +1156,28 @@ fn a_browsers_question_is_answered_where_the_request_would_be_and_uses_nothing_u
 }
 
 #[test]
-fn a_one_time_fault_is_left_for_the_request_the_browser_asks_about() {
-    let (mut e, now) = engine(&format!("{API}allow_writes: [{{ method: POST, path: /x }}]\nrules: [{{ id: once, match: {{ path: /x }}, respond: {{ status: 402 }}, limits: {{ times: 1 }} }}]\n"));
+fn a_yes_never_outlives_the_fault_it_was_given_for() {
     let post = asking("POST");
     let send = Request { method: "POST", ..question("/x", &[]) };
-    assert_eq!(e.decide(&question("/x", &post), now), Decision::Question { method: "POST".into() });
-    assert!(matches!(e.decide(&send, now), Decision::Rule { .. }));
-    assert_eq!(e.decide(&question("/x", &post), now), Decision::Forward, "used up, so the next one is the server's");
+    let is_fault = |d: Decision| matches!(d, Decision::Rule { .. });
+    // Two writes at once: both questions come before either write. The fault has one answer, so the second write is real, and
+    // the server has the word on whether a page may send it.
+    let once = |open: &str| engine(&format!("{API}{open}rules: [{{ id: once, match: {{ path: /x }}, respond: {{ status: 402 }}, limits: {{ times: 1 }} }}]\n"));
+    let (mut e, now) = once("allow_writes: [{ method: POST, path: /x }]\n");
+    assert_eq!([e.decide(&question("/x", &post), now), e.decide(&question("/x", &post), now)], [Decision::Forward, Decision::Forward]);
+    assert!(is_fault(e.decide(&send, now)), "neither question used it up");
     assert_eq!(e.decide(&send, now), Decision::Forward);
+    // A write that nothing allows ends here with the fault and without it.
+    let (mut e, now) = once("");
+    let yes = Decision::Question { method: "POST".into() };
+    assert_eq!([e.decide(&question("/x", &post), now), e.decide(&question("/x", &post), now)], [yes.clone(), yes]);
+    assert!(is_fault(e.decide(&send, now)));
+    assert_eq!(e.decide(&send, now), Decision::Blocked);
 }
 
 #[test]
 fn a_question_goes_to_the_server_its_request_would_go_to() {
-    let (mut e, now) = engine(&format!("{API}allow_writes: [{{ host: localhost, method: POST, path: /x }}]\nrules: [{{ id: dev, match: {{ path: /x }}, forward: {{ to: 'http://localhost:3000', delay_ms: 900 }}, limits: {{ times: 1 }} }}]\n"));
+    let (mut e, now) = engine(&format!("{API}allow_writes: [{{ host: localhost, method: POST, path: /x }}]\nrules: [{{ id: dev, match: {{ path: /x }}, forward: {{ to: 'http://localhost:3000', delay_ms: 900 }} }}]\n"));
     let Decision::Rule { rule_id, action: Action::Forward(fw), .. } = e.decide(&question("/x", &asking("POST")), now) else { panic!("it is sent on") };
     assert_eq!((rule_id.as_str(), fw.to.as_deref(), fw.delay_ms), ("dev", Some("http://localhost:3000"), 0));
     assert_eq!(e.rules()[0].hits, 0);

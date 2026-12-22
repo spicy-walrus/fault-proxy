@@ -25,6 +25,18 @@
         <path class="line" d="M12 3.500 21.500 20h-19ZM12 10v4.500M12 17.200v.1" />
       {:else if shown.shape === "pipe"}
         <path class="line" d="M2.500 7.500h19M2.500 16.500h19M6 12h3M11 12h3M16 12h3" />
+      {:else if shown.shape === "turn"}
+        <path class="solid served" d="M3.500 21.500V13A6.500 6.500 0 0 1 10 6.500h3V2l8.500 7.500L13 17v-4.500h-2.500a1.500 1.500 0 0 0-1.500 1.500v7.500Z" />
+      {:else if shown.shape === "shield"}
+        <path class="solid blocked" d="M12 1.500 21 4.800v6.700c0 5.500-3.800 9.200-9 11-5.200-1.800-9-5.500-9-11V4.800Z" /><path class="cut" d="M8.800 8.300l6.400 6.400M15.200 8.300l-6.400 6.400" />
+      {:else if shown.shape === "cap"}
+        <path class="solid closed" d="M1.500 7.500H13V3.500h6v17h-6v-4H1.500Z" /><path class="cut" d="M13 7.500v9" />
+      {:else if shown.shape === "unslipped"}
+        <path class="line unchanged" d="M9.800 5v14a7 7 0 0 1 0-14ZM14.200 5v14a7 7 0 0 0 0-14Z" />
+      {:else if shown.shape === "hourglass"}
+        <path class="line" d="M5.500 2.500h13M5.500 21.500h13M7.500 2.500c0 5 4.500 6 4.500 9.500s-4.500 4.500-4.500 9.500M16.500 2.500c0 5-4.500 6-4.500 9.500s4.500 4.500 4.500 9.500" />
+      {:else if shown.shape === "cross"}
+        <path class="line" d="M.8 12h5.700M17.500 12h5.700M9 9l6 6M15 9l-6 6" />
       {/if}
     </svg>
   {/key}
@@ -62,6 +74,9 @@
   .line.forwarded {
     stroke: #21b5a0;
   }
+  .line.unchanged {
+    stroke: #e67e06;
+  }
   .served {
     fill: #e67e06;
   }
@@ -73,6 +88,9 @@
   }
   .failed {
     fill: #c04fb0;
+  }
+  .closed {
+    fill: var(--muted);
   }
   @media (prefers-reduced-motion: no-preference) {
     .pop {

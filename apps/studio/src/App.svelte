@@ -46,7 +46,7 @@
         <p>Nothing answers at <code>{daemon.address}</code>. Start it in a terminal: <code>fault-proxy serve</code></p>
       {:else if daemon.state === "old"}
         <h2>This zesty is too old for the app</h2>
-        <p>Version {daemon.version} at <code>{daemon.address}</code> can’t show requests as they happen. The app needs a newer <code>fault-proxy</code>.</p>
+        <p>Version {daemon.version} at <code>{daemon.address}</code> can’t show requests as they happen. The app needs <code>fault-proxy</code> 0.4.0 or newer.</p>
       {:else if daemon.secret}
         <h2>Another copy of zesty is running</h2>
         <p>The one at <code>{daemon.address}</code> has its own settings, and another test may be using it.</p>

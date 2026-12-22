@@ -33,10 +33,18 @@ test("find gives a flow's place, or where it would be", () => {
 });
 
 test("an outcome without a shape keeps the daemon's word", () => {
-  assert.deepEqual(outcome("rewrite-skipped"), { word: "rewrite-skipped" });
+  assert.deepEqual(outcome("rewrite-failed"), { word: "rewrite-failed" });
   assert.deepEqual(outcome("constructor"), { word: "constructor" });
   assert.deepEqual([outcome("failed:reset").word, outcome("failed:reset").shape], ["failed · reset", "diamond"]);
   assert.equal(outcome("throttled").word, "slowed");
+});
+
+test("every outcome the owner approved a shape for has it, with its own word and meaning", () => {
+  const approved = ["rerouted", "refused", "tunnelled-closed", "rewrite-skipped", "abandoned", "dropped"].map(outcome);
+  assert.deepEqual(approved.map(o => [o.word, o.shape]), [
+    ["rerouted", "turn"], ["refused", "shield"], ["tunnel closed", "cap"], ["rewrite skipped", "unslipped"], ["app gave up", "hourglass"], ["connection dropped", "cross"],
+  ]);
+  assert.ok(approved.every(o => o.means));
 });
 
 test("times and hosts read plainly", () => {

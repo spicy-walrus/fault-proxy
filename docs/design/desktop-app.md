@@ -213,18 +213,24 @@ Each outcome has a shape that can be named without its colour, and the word is a
 Outline: it didn't.** The shapes and words are the same in every mood and edition. Every solid shape also has a thin edge in the mood's
 text colour, so it stands out on any background.
 
-| Shown as | API outcome | Shape | Colour |
-|---|---|---|---|
-| forwarded | `forwarded` | Plain arrow, outline | `--fwd` |
-| served | `served` | Citrus wedge | `--srv` |
-| rewritten | `rewritten` | Two halves, slipped | `--srv` |
-| slowed | `throttled` | Drop | `--thr` |
-| slowing | `throttled-pending` | Drop, dripping | `--thr` |
-| blocked | `blocked` | Stop sign with a bar | `--blk` |
-| failed | `failed:<kind>` | Diamond, cracked in two | `--fal` |
-| API error | `upstream-error` | Warning triangle, outline | `--muted` |
-| tunnelled | `tunnelled` | Pipe, outline | `--muted` |
-| pending | none yet | Broken ring, outline | `--muted` |
+| Shown as | API outcome | Meaning | Shape | Colour |
+|---|---|---|---|---|
+| forwarded | `forwarded` | It went to the real API and back, untouched | Plain arrow, outline | `--fwd` |
+| served | `served` | zesty answered. The real API was never called | Citrus wedge | `--srv` |
+| rewritten | `rewritten` | A real answer, changed on the way back | Two halves, slipped | `--srv` |
+| rewrite skipped | `rewrite-skipped` | The change could not be made, so the app got the real answer, untouched | Two halves, not slipped, outline | `--srv` |
+| rerouted | `rerouted` | A rule sent it to another server instead of the real API | Turning arrow | `--srv` |
+| slowed | `throttled` | A real answer, sent slowly | Drop | `--thr` |
+| slowing | `throttled-pending` | A real answer, being sent slowly now | Drop, dripping | `--thr` |
+| blocked | `blocked` | zesty refused to send it on | Stop sign with a bar | `--blk` |
+| refused | `refused` | zesty would not connect to that address | Shield with a cross | `--blk` |
+| failed | `failed:<kind>` | zesty broke this one on purpose | Diamond, cracked in two | `--fal` |
+| API error | `upstream-error` | The real API could not be reached | Warning triangle, outline | `--muted` |
+| tunnelled | `tunnelled` | Not a host this session tests, so it passed by unread | Pipe, outline | `--muted` |
+| tunnel closed | `tunnelled-closed` | zesty cut an unread connection, so that it can read the next one | Capped pipe | `--muted` |
+| app gave up | `abandoned` | The app stopped waiting before it had an answer | Hourglass, outline | `--muted` |
+| connection dropped | `dropped` | A fault on another request closed the connection they shared | Line with a cross, outline | `--muted` |
+| pending | none yet | No answer yet | Broken ring, outline | `--muted` |
 
 Only what is still happening moves:
 
@@ -346,20 +352,13 @@ The app can't do these through the control API on `main` today. Each is daemon w
 
 | Needed for | Missing |
 |---|---|
-| Rules, "arm again", a flow's rule | `GET …/rules` gives ids and counts, not the rules themselves |
-| Menu bar count, armed strip | `GET /v1/sessions` counts used-up rules too, and reading each session's rules restarts its idle time |
-| The served state for sessions that aren't on screen | An event or counter that isn't tied to one session's stream |
 | Pending rows | A flow is recorded once it is answered or fails, so a request being held isn't visible |
-| Clock times, and marks in the list | A flow's `at_ms` counts from when its session's log began, which the API doesn't give. A mark counts from another start |
-| Devices | A list of devices, and what recent traffic proves about each |
-| Explaining a flow | `rules explain` reads a file. It doesn't know the armed rules |
-| Runs | Saving and listing runs (in review) |
 | Pausing the next match | Everything |
 | Agents | The daemon can't tell an MCP client from any other, and keeps no log of its calls |
 
 ## Still open
 
-1. **Shapes for the other outcomes:** `throttled-incomplete`, `rewrite-skipped`, `rewrite-failed` and `refused` have none yet. Until
+1. **Shapes for the other outcomes:** `throttled-incomplete` and `rewrite-failed` have none yet. Until
    they do, show the API's word with no shape, never the nearest shape.
 2. **Telling colours apart.** Forwarded and slowed look close to someone with tritanopia. Shape and word cover it. The charts in Overview
    need more than colour too.
@@ -369,8 +368,7 @@ The app can't do these through the control API on `main` today. Each is daemon w
 5. **Rules files.** Whether the app may write a rules file in the user's project, and how it keeps one in step with the armed rules.
 6. **After a crash of the app,** the daemon it started may still be running. The app would then attach to it as one it doesn't own, and
    nothing would stop it.
-7. **Quitting with a device attached.** The device would keep pointing at a stopped proxy. Undoing it first is the likely answer, but the
-   daemon doesn't report attached devices yet.
+7. **Quitting with a device attached.** The device would keep pointing at a stopped proxy. Undoing it first is the likely answer.
 8. **A daemon on another control port** isn't found. The CLI has `FAULT_PROXY_CONTROL`, which an app opened from the Dock doesn't see.
 9. **Read-only mode:** what exactly still works with an older daemon.
 10. **Updates.** Checking for one means contacting a server, an exception to talking only to the daemon. Whether it is on by default is not decided.

@@ -34,7 +34,7 @@ export interface Outcome {
   word: string;
   /** What happened, for someone new to the word. */
   means?: string;
-  shape?: "arrow" | "wedge" | "halves" | "drop" | "stop" | "diamond" | "warning" | "pipe";
+  shape?: "arrow" | "wedge" | "halves" | "drop" | "stop" | "diamond" | "warning" | "pipe" | "turn" | "shield" | "cap" | "unslipped" | "hourglass" | "cross";
 }
 
 const OUTCOMES: Record<string, Outcome> = {
@@ -46,6 +46,12 @@ const OUTCOMES: Record<string, Outcome> = {
   blocked: { word: "blocked", means: "zesty refused to send it on.", shape: "stop" },
   "upstream-error": { word: "API error", means: "The real API could not be reached. zesty did not cause this.", shape: "warning" },
   tunnelled: { word: "tunnelled", means: "Not a host this session tests, so it passed by unread.", shape: "pipe" },
+  rerouted: { word: "rerouted", means: "A rule sent it to another server instead of the real API.", shape: "turn" },
+  refused: { word: "refused", means: "zesty would not connect to that address.", shape: "shield" },
+  "tunnelled-closed": { word: "tunnel closed", means: "zesty cut this unread connection, so that it can read the next one.", shape: "cap" },
+  "rewrite-skipped": { word: "rewrite skipped", means: "The change could not be made, so the app got the real answer, untouched.", shape: "unslipped" },
+  abandoned: { word: "app gave up", means: "The app stopped waiting before it had an answer.", shape: "hourglass" },
+  dropped: { word: "connection dropped", means: "A fault on another request closed the connection they shared.", shape: "cross" },
 };
 
 /** How to show an outcome. One with no shape yet keeps the daemon's own word. */

@@ -143,12 +143,12 @@
   }
   .row {
     display: grid;
-    grid-template-columns: 136px 60px minmax(110px, 1fr) minmax(150px, 2fr) 46px 58px;
+    grid-template-columns: 152px 60px minmax(110px, 1fr) minmax(150px, 2fr) 46px 58px;
     gap: 12px;
     align-items: center;
     box-sizing: border-box;
     height: 28px;
-    min-width: 648px;
+    min-width: 664px;
     border-bottom: 1px solid var(--line);
     padding: 0 14px;
     font-size: 12px;

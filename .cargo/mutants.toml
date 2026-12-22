@@ -23,6 +23,7 @@ examine_globs = [
   "src/ca_page.rs",
   "src/nocache.rs",
   "src/upstream.rs",
+  "src/sniff.rs",
   "src/body.rs",
 ]
 # These only shell out (adb, openssl, socketfilterfw, the routing table) or read the environment: a unit test would

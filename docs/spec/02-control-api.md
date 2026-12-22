@@ -220,6 +220,9 @@ has a request line, so both are omitted from HAR. If no data has passed, the pro
 
 ### Forwarding and timings
 
+A connection to a proxy port that hasn't sent its whole `CONNECT` within 30 seconds is closed. After that there is no time limit: a
+browser may keep a spare connection open unused, which [isn't a failed handshake](#devices) once it has lasted 5 seconds.
+
 Ordinary GET, HEAD and OPTIONS requests, including pass-through matches and `forward: {}`, can reuse an
 upstream HTTP/1.1 or HTTP/2 connection within the same session instance, origin, route and HTTP version.
 The daemon owns the proxy and TLS trust settings. A decrypted target can be on loopback or a private

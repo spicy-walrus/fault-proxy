@@ -625,11 +625,14 @@ pub async fn sync(shared: &Shared) {
 /// From time to time: follow the session, or undo what a killed daemon's last command left after this one started.
 pub async fn tick(shared: &Shared) {
     sync(shared).await;
+    if shared.simulator.attached.lock().await.is_some() {
+        return; // the journal is this daemon's own
+    }
     let dir = shared.config.config_dir.clone();
     match blocking(move || recover(&dir, Duration::ZERO)).await {
         Ok(None) => {}
         Ok(Some(u)) => crate::log::err(format!("a Simulator route was left behind on {}: settings put back", u.service)),
-        Err(e) => crate::log::err(format!("a Simulator route was left behind and is NOT undone ({e:#}): fault-proxy restore")),
+        Err(e) => crate::log::err(format!("a Simulator route may have been left behind, and is NOT undone ({e:#}): fault-proxy restore")),
     }
 }
 

@@ -1,5 +1,9 @@
 //! Reading just enough of a connection or packet to route it: TLS SNI, a plain request's host, DNS questions.
 
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt as _};
+
 /// The handshake bytes carried by the TLS records at the start of `data` (consecutive records of type 22,
 /// payloads joined), and whether the first handshake message is complete in them. A ClientHello may span records.
 pub fn tls_handshake(data: &[u8]) -> (Vec<u8>, bool) {
@@ -132,9 +136,47 @@ pub fn plain_http(data: &[u8]) -> PlainHttp {
     PlainHttp::Host(host.unwrap_or_default().to_ascii_lowercase())
 }
 
+/// The most read before deciding how to route a connection, and for how long.
+const HEAD_MAX: usize = 16 * 1024 + 5;
+const HEAD_WAIT: Duration = Duration::from_millis(3000);
+
+/// Whether `head` is an unfinished request or an unfinished TLS record: reading more can change the route.
+fn needs_more(head: &[u8]) -> bool {
+    if head.is_empty() {
+        return true;
+    }
+    if b"CONNECT ".starts_with(&head[..head.len().min(8)]) {
+        return !head.windows(4).any(|w| w == b"\r\n\r\n");
+    }
+    if head[0] == 0x16 {
+        // TLS: until the first handshake message (the ClientHello) is whole, across as many records as it takes.
+        return !tls_handshake(head).1;
+    }
+    plain_http(head) == PlainHttp::Unfinished
+}
+
+/// Read from `io` onto `head` until it can be routed (`needs_more` says no), the peer stops, HEAD_MAX bytes, or
+/// HEAD_WAIT has passed. All bytes read are kept: they are replayed to wherever the connection goes.
+pub async fn read_head<R: AsyncRead + Unpin>(io: &mut R, mut head: Vec<u8>) -> std::io::Result<Vec<u8>> {
+    let deadline = tokio::time::Instant::now() + HEAD_WAIT;
+    let mut buf = [0u8; 4096];
+    while needs_more(&head) && head.len() < HEAD_MAX {
+        // Never read past the limit: a byte read and not kept would be lost to the connection.
+        let room = (HEAD_MAX - head.len()).min(buf.len());
+        match tokio::time::timeout_at(deadline, io.read(&mut buf[..room])).await {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => head.extend_from_slice(&buf[..n]),
+            Ok(Err(e)) => return Err(e),
+        }
+    }
+    Ok(head)
+}
+
 #[cfg(test)]
-mod tests {
+#[allow(clippy::unwrap_used)]
+pub(crate) mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt as _;
 
     #[test]
     fn a_plain_requests_host_is_known_as_soon_as_it_is_whole() {
@@ -162,5 +204,83 @@ mod tests {
         }
         assert_eq!(plain_http(&[b'A'; 32]), PlainHttp::Unfinished);
         assert_eq!(plain_http(&[b'A'; 33]), PlainHttp::No);
+    }
+
+    #[test]
+    fn a_head_needs_more_only_while_a_connect_or_tls_record_is_unfinished() {
+        assert!(needs_more(b""));
+        assert!(needs_more(b"CONN"));
+        assert!(needs_more(b"CONNECT api.example.com:443 HTTP/1.1\r\n"));
+        assert!(!needs_more(b"CONNECT api.example.com:443 HTTP/1.1\r\n\r\n"));
+        let hello = tls_hello("api.example.com");
+        assert!(needs_more(&hello[..20]), "a hello 20 bytes in");
+        assert!(!needs_more(&hello), "the whole hello");
+        let split = split_records(&hello, 40);
+        assert!(needs_more(&split[..split.len() - 3]), "the second record not yet whole");
+        assert!(!needs_more(&split), "both records");
+        assert_eq!(tls_sni(&split).as_deref(), Some("api.example.com"), "the name, from the second record");
+        assert!(needs_more(b"GET / HTTP/1.1\r\n"), "the Host is still to come");
+        assert!(!needs_more(b"NICK someone\r\n"), "other plain bytes: route on what is there");
+    }
+
+    /// A minimal TLS ClientHello record naming `host` (enough for `tls_sni`).
+    pub fn tls_hello(host: &str) -> Vec<u8> {
+        let name = host.as_bytes();
+        let be16 = |n: usize| (n as u16).to_be_bytes();
+        let sni: Vec<u8> = [&be16(name.len() + 3)[..], &[0], &be16(name.len()), name].concat();
+        let ext: Vec<u8> = [&[0u8, 0][..], &be16(sni.len()), &sni].concat();
+        let body: Vec<u8> = [&[3u8, 3][..], &[7u8; 32], &[0], &be16(2), &[0x13, 0x01], &[1, 0], &be16(ext.len()), &ext].concat();
+        let hs: Vec<u8> = [&[1u8][..], &[0, (body.len() >> 8) as u8, body.len() as u8], &body].concat();
+        [&[0x16u8, 3, 1][..], &be16(hs.len()), &hs].concat()
+    }
+
+    /// The same handshake carried in two TLS records, the first with `first` bytes of it.
+    fn split_records(hello: &[u8], first: usize) -> Vec<u8> {
+        let hs = &hello[5..];
+        let record = |b: &[u8]| [&[0x16u8, 3, 1][..], &(b.len() as u16).to_be_bytes(), b].concat();
+        [record(&hs[..first]), record(&hs[first..])].concat()
+    }
+
+    #[tokio::test]
+    async fn a_head_never_reads_past_its_limit_so_nothing_is_lost() {
+        // A TLS record that claims more than the limit: read up to the limit, and not a byte more.
+        let mut big = vec![0x16, 3, 1, 0xff, 0xff];
+        big.resize(HEAD_MAX + 100, 7);
+        let (mut phone, mut far) = tokio::io::duplex(128 * 1024);
+        far.write_all(&big).await.unwrap();
+        drop(far);
+        let head = read_head(&mut phone, Vec::new()).await.unwrap();
+        assert_eq!(head.len(), HEAD_MAX);
+        let mut rest = Vec::new();
+        phone.read_to_end(&mut rest).await.unwrap();
+        assert_eq!([head, rest].concat(), big, "every byte is either in the head or still on the stream");
+    }
+
+    #[tokio::test]
+    async fn a_hello_split_across_packets_is_read_whole_and_nothing_is_lost() {
+        let hello = tls_hello("api.example.com");
+        let (mut phone, mut far) = tokio::io::duplex(64 * 1024);
+        let (first, second) = hello.split_at(20);
+        let (first, second) = (first.to_vec(), second.to_vec());
+        tokio::spawn(async move {
+            far.write_all(&first).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            far.write_all(&second).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let head = read_head(&mut phone, Vec::new()).await.unwrap();
+        assert_eq!(head, hello, "every byte, in order");
+        assert_eq!(tls_sni(&head).as_deref(), Some("api.example.com"), "the name is found");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_head_that_never_ends_is_waited_for_three_seconds() {
+        for sent in ["", "GET / HTTP/1.1\r\nAccept: */*\r\n"] {
+            let (mut phone, mut far) = tokio::io::duplex(1024);
+            far.write_all(sent.as_bytes()).await.unwrap();
+            let from = tokio::time::Instant::now();
+            assert_eq!(read_head(&mut phone, Vec::new()).await.unwrap(), sent.as_bytes(), "kept, to be passed on");
+            assert_eq!(from.elapsed().as_secs(), HEAD_WAIT.as_secs());
+        }
     }
 }

@@ -10,7 +10,7 @@ use serde::Serialize;
 
 const KEEP: usize = 10_000;
 
-#[derive(schemars::JsonSchema, Debug, Clone, Serialize, serde::Deserialize, PartialEq)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, PartialEq)]
 pub struct Flow {
     #[serde(skip)]
     pub arm: Option<u64>,

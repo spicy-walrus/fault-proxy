@@ -20,6 +20,8 @@ export interface ConnectOptions {
 export interface SessionOptions {
   /** Save a private, projected run on explicit end. */
   saveRun?: boolean;
+  /** Stored as written. Requires saveRun. */
+  label?: string;
   /** A proxy port of its own (0 = any free port): isolates a device or browser context behind a shared address. */
   port?: number;
   wireguardPeer?: string;
@@ -133,6 +135,7 @@ export class FaultProxy {
         name,
         client: { port: options.port, wireguard_peer: options.wireguardPeer, source: options.source },
         save_run: options.saveRun,
+        label: options.label,
         seed: options.seed,
         document: options.document,
         ttl_secs: options.ttlSecs,
@@ -319,7 +322,7 @@ export class Session {
     if (options.har && options.share) query.set("share", "1");
     if (this.runId) query.set("run_id", this.runId);
     const result = await this.#fp.call<EndResult>("DELETE", this.#path(query.size ? "?" + query : ""));
-    if (this.runId && (result.run?.id !== this.runId || !["saved", "failed", "uncertain", "retention_pending"].includes(result.run.state)))
+    if (this.runId && result.run?.id !== this.runId)
       result.run = { id: this.runId, state: "uncertain", verdict: null };
     if (options.har && options.share && result.har?.log?._shared !== true) {
       delete result.har;

@@ -176,6 +176,10 @@ export interface CreateSession {
    * A rules document (YAML or JSON) to start the session with.
    */
   document?: string | null;
+  /**
+   * Optional saved-run label. Stored as written.
+   */
+  label?: string | null;
   name: string;
   /**
    * Stop the app caching target responses, so every request reaches the rules. Off by default.
@@ -225,7 +229,13 @@ export type FlowEvent =
       event: "end";
     };
 export type Verdict = "pass" | "fail";
-export type SaveState = "saved" | "failed" | "uncertain" | "retention_pending";
+export type Count =
+  | number
+  | {
+      max: number | null;
+      min: number | null;
+    };
+export type SaveState = "saved" | "failed" | "uncertain";
 
 export interface ControlReplies {
   DeletedRun?: DeletedRun;
@@ -310,34 +320,57 @@ export interface Problem {
 }
 export interface RunsReply {
   runs: RunHeader[];
+  skipped: number;
 }
 export interface RunHeader {
+  daemon_version: string;
   id: string;
+  label: string | null;
   ordinal: number;
   saved_ms: number;
+  started_ms: number;
   total: number;
   verdict: Verdict | null;
   version: number;
 }
 export interface SavedRun {
   checks: SavedCheck[];
-  flows: Flow[];
-  har: unknown;
+  evicted_flows: number;
+  flows: SavedFlow[];
   header: RunHeader;
-  marks: string[];
-  omitted: Omitted;
   rules: SavedRule[];
 }
 export interface SavedCheck {
   count: number;
+  expected: Count;
+  match: SavedMatch;
+  name: string;
   passed: boolean;
+  within_ms: number | null;
 }
-export interface Omitted {
-  bodies: boolean;
-  connection_only: number;
-  evicted_flows: number;
-  identifiers: boolean;
-  rules_and_marks: number;
+export interface SavedMatch {
+  body: boolean;
+  headers: boolean;
+  host: string | null;
+  methods: string[];
+  path: string | null;
+  path_regex: string | null;
+  query: boolean;
+}
+export interface SavedFlow {
+  at_ms: number;
+  duration_ms: number;
+  host: string;
+  id: number;
+  method: string | null;
+  outcome: string;
+  path: string | null;
+  port: number | null;
+  /**
+   * One-based position in rules, distinguishing re-armed IDs.
+   */
+  rule: number | null;
+  status: number | null;
 }
 export interface SavedRule {
   action: string;
@@ -345,7 +378,7 @@ export interface SavedRule {
   disarmed: boolean;
   hits: number;
   id: string;
-  match_fields: string[];
+  match: SavedMatch;
   matches: number;
   probability: number | null;
   status: number | null;

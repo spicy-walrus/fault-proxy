@@ -187,11 +187,23 @@ fn five_seconds() -> u64 {
     5000
 }
 
-async fn run_reply<T: serde::Serialize>(op: impl FnOnce(Store) -> std::io::Result<T> + Send + 'static) -> Response {
-    match tokio::task::spawn_blocking(move || Store::current().and_then(op).map(|value| json!(value))).await {
+fn run_problem(e: std::io::Error) -> Response {
+    use std::io::ErrorKind::*;
+    let reason = match e.kind() {
+        TimedOut => "saved runs store is busy",
+        PermissionDenied | InvalidData => "invalid saved run or unsafe permissions",
+        NotADirectory => "saved runs require real directories without links",
+        _ => "cannot access saved runs storage",
+    };
+    problem(StatusCode::SERVICE_UNAVAILABLE, reason)
+}
+
+async fn run_reply<T: serde::Serialize>(op: impl FnOnce() -> std::io::Result<T> + Send + 'static) -> Response {
+    match tokio::task::spawn_blocking(move || op().map(|value| json!(value))).await {
         Ok(Ok(value)) => reply(StatusCode::OK, value),
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => problem(StatusCode::NOT_FOUND, "no such run"),
-        _ => problem(StatusCode::SERVICE_UNAVAILABLE, "saved runs unavailable"),
+        Ok(Err(e)) => run_problem(e),
+        Err(_) => problem(StatusCode::SERVICE_UNAVAILABLE, "saved runs worker failed"),
     }
 }
 
@@ -257,16 +269,20 @@ async fn route(req: Request, c: &Control) -> Response {
     }
 
     match (&method, segments.as_slice()) {
-        (&Method::GET, ["v1", "runs"]) => run_reply(|store| store.list()).await,
+        (&Method::GET, ["v1", "runs"]) => run_reply(|| match Store::current(false) {
+            Ok(store) => store.list(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+            Err(e) => Err(e),
+        }).await,
         (&Method::GET | &Method::DELETE, ["v1", "runs", id]) => {
             if !crate::runs::valid_id(id) {
                 return problem(StatusCode::BAD_REQUEST, "invalid run id");
             }
             let id = id.to_string();
             if method == Method::GET {
-                run_reply(move |store| store.show(&id)).await
+                run_reply(move || Store::current(false)?.show(&id)).await
             } else {
-                run_reply(move |store| store.delete(&id)).await
+                run_reply(move || Store::current(false)?.delete(&id)).await
             }
         }
         (&Method::GET, ["v1", "health"]) => {
@@ -305,13 +321,19 @@ async fn route(req: Request, c: &Control) -> Response {
                 Ok(d) => d.unwrap_or(rules::Document { version: 1, ..Default::default() }),
                 Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e),
             };
+            if let Some(label) = &req.label
+                && (!req.save_run || label.trim().is_empty() || label.chars().count() > 80 || label.chars().any(char::is_control))
+            {
+                return problem(StatusCode::BAD_REQUEST, "label needs save_run and 1 to 80 characters on one line");
+            }
             let recording = if req.save_run {
                 if req.name == SESSION {
                     return problem(StatusCode::CONFLICT, "default cannot be saved");
                 }
-                match tokio::task::spawn_blocking(Recording::start).await {
+                match tokio::task::spawn_blocking(move || Recording::start(req.label)).await {
                     Ok(Ok(r)) => Some(r),
-                    _ => return problem(StatusCode::SERVICE_UNAVAILABLE, "saved runs unavailable"),
+                    Ok(Err(e)) => return run_problem(e),
+                    Err(_) => return problem(StatusCode::SERVICE_UNAVAILABLE, "saved runs worker failed"),
                 }
             } else {
                 None
@@ -357,7 +379,7 @@ async fn route(req: Request, c: &Control) -> Response {
             let ended = {
                 let mut g = sessions!();
                 let requested = query_param(&query, "run_id");
-                if g.get(name).and_then(|s| s.engine.recording.as_ref()).map(|r| &r.id) != requested.as_ref() {
+                if session!(g, name).engine.recording.as_ref().map(|r| &r.id) != requested.as_ref() {
                     return problem(StatusCode::CONFLICT, "run_id must match the recording session");
                 }
                 g.end(name)
@@ -387,10 +409,11 @@ async fn route(req: Request, c: &Control) -> Response {
         (&Method::GET, ["v1", "sessions", name]) => {
             let mut g = sessions!();
             let s = session!(g, name);
-            reply(
-                StatusCode::OK,
-                json!({"name": s.name, "client": s.client, "rules": s.engine.rules(), "expectations": s.engine.verify(), "write_block": s.engine.write_block, "no_cache": s.no_cache, "capture_bodies": s.capture.is_some()}),
-            )
+            let mut info = json!({"name": s.name, "client": s.client, "rules": s.engine.rules(), "expectations": s.engine.verify(), "write_block": s.engine.write_block, "no_cache": s.no_cache, "capture_bodies": s.capture.is_some()});
+            if let Some(r) = &s.engine.recording {
+                info["run_id"] = json!(r.id);
+            }
+            reply(StatusCode::OK, info)
         }
         (&Method::GET, ["v1", "sessions", name, "rules"]) => {
             let mut g = sessions!();
@@ -572,9 +595,6 @@ async fn route(req: Request, c: &Control) -> Response {
             let mut g = sessions!();
             let s = session!(g, name);
             let mark = s.flows.mark(Instant::now());
-            if let Some(r) = &mut s.engine.recording {
-                r.mark(mark);
-            }
             reply(StatusCode::OK, json!({"mark": mark}))
         }
         (&Method::POST, ["v1", "sessions", name, "flows", "wait"]) => {
@@ -744,6 +764,8 @@ type FlowsChanged = tokio::sync::watch::Receiver<Option<Arc<crate::flows::Kept>>
 pub struct CreateSession {
     #[serde(default)]
     save_run: bool,
+    /// Optional saved-run label. Stored as written.
+    label: Option<String>,
     name: String,
     client: Option<ClientMatch>,
     seed: Option<u64>,

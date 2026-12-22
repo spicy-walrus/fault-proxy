@@ -277,7 +277,7 @@ impl Engine {
     pub(crate) fn snapshot_rules(&mut self, removing: bool, id: Option<&str>) {
         if let Some(recording) = &mut self.recording {
             for r in self.rules.iter().filter(|r| id.is_none_or(|id| r.id == id)) {
-                recording.rule(r.arm, &r.rule, r.matches, r.hits, removing);
+                recording.rule(r.arm, &r.id, &r.rule, r.matches, r.hits, removing);
             }
         }
     }
@@ -500,8 +500,12 @@ impl Engine {
     }
 
     /// Every expectation's count since it was armed (or the last reset), and whether it passes.
+    pub(crate) fn checks(&self) -> impl Iterator<Item = (&Expectation, u64)> {
+        self.expectations.iter().map(|x| (&x.e, x.count))
+    }
+
     pub fn verify(&self) -> Vec<ExpectationResult> {
-        self.expectations.iter().map(|x| ExpectationResult { name: x.e.name.clone(), count: x.count, passed: x.e.count.accepts(x.count) }).collect()
+        self.checks().map(|(e, count)| ExpectationResult { name: e.name.clone(), count, passed: e.count.accepts(count) }).collect()
     }
 
     /// How many recorded requests match `m` (for the control API's `wait`).

@@ -229,6 +229,9 @@ enum SessionAction {
         /// Save a private run when explicitly ended. Keep the returned run_id.
         #[arg(long)]
         save_run: bool,
+        /// Label stored as written in the run (up to 80 characters).
+        #[arg(long, requires = "save_run")]
+        label: Option<String>,
         /// End it after this many idle seconds (no traffic, no API calls). Default 1800; 0 = never.
         #[arg(long)]
         ttl: Option<u64>,
@@ -518,10 +521,10 @@ async fn main() -> Result<()> {
         Command::Session { action } => {
             let c = Client::from_env(&dir)?;
             match action {
-                SessionAction::New { name, peer, source, port, rules: file, seed, ttl, capture_bodies, no_cache, save_run } => {
+                SessionAction::New { name, peer, source, port, rules: file, seed, ttl, capture_bodies, no_cache, save_run, label } => {
                     anyhow::ensure!(!save_run || client::supports(&c, "saved_runs_v1").await?, "daemon does not support saved runs");
                     let document = file.map(|f| client::read_document(&f)).transpose()?;
-                    let body = json!({"name": name, "save_run": save_run, "client": {"wireguard_peer": peer, "source": source, "port": port}, "seed": seed, "document": document, "ttl_secs": ttl, "capture_bodies": capture_bodies, "no_cache": no_cache});
+                    let body = json!({"name": name, "save_run": save_run, "label": label, "client": {"wireguard_peer": peer, "source": source, "port": port}, "seed": seed, "document": document, "ttl_secs": ttl, "capture_bodies": capture_bodies, "no_cache": no_cache});
                     let created = c.ok("POST", "/v1/sessions", Some(&body.to_string())).await?;
                     anyhow::ensure!(!save_run || created["run_id"].as_str().is_some_and(fault_proxy::runs::valid_id), "missing run id, session may have started");
                     print(&created);

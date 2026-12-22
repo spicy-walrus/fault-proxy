@@ -643,12 +643,13 @@ fn a_fault_that_needs_the_backend_warns_when_its_write_may_never_go_there() {
         assert!(!warned(base, "method: POST, path: /pay", action), "answered here: {action}");
     }
     let slow = "forward: { delay_ms: 10 }";
+    assert!(warned(base, "method: [PUT, POST], path: /pay", slow), "a list of writes only");
     assert!(!warned(base, "path: /pay", slow) && !warned(base, "method: [GET, POST], path: /pay", slow), "it can still see a read");
     let allowed = format!("version: 1\ntargets: [api.example.com, other.example.com]\n{allow}");
     for (matcher, warns) in [
         ("method: POST, path: /v1/7/pay", false), ("method: [PUT, POST], path: \"/v1/**\"", false), ("method: POST, path_regex: \"/v1/.*\"", false), ("method: POST, path: \"/{a}/{b}/{c}\"", false),
         ("host: \"*.example.com\", method: POST, path: /v1/7/pay", false),
-        ("method: PUT, path: /v1/7/pay", true), ("method: POST, path: /v2/7/pay", true), ("method: POST, path: /v1/7", true), ("method: POST, path: /v1/7/pay/now", true), ("method: POST, path: \"/v2/**\"", true),
+        ("method: PUT, path: /v1/7/pay", true), ("method: [PUT, DELETE], path: /v1/7/pay", true), ("method: POST, path: /v2/7/pay", true), ("method: POST, path: /v1/7", true), ("method: POST, path: /v1/7/pay/now", true), ("method: POST, path: \"/v2/**\"", true),
         ("host: other.example.com, method: POST, path: /v1/7/pay", true),
     ] {
         assert_eq!(warned(&allowed, matcher, slow), warns, "{matcher}");

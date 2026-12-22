@@ -329,12 +329,8 @@ fn host(ask: &Ask, s: &Session) -> Result<String, String> {
 /// The newest request that looks like a payment: its method, and its path with ids as `{id}`.
 fn payment(s: &Session, host: &str) -> Option<(String, String)> {
     let like = |f: &&Flow| f.path.as_deref().is_some_and(|p| ["pay", "order", "checkout"].iter().any(|w| p.to_ascii_lowercase().contains(w)));
-    let f = requests(s, host).filter(|f| f.method.as_deref().is_some_and(is_write)).find(like)?;
+    let f = s.flows.iter().rev().filter(|f| crate::rules::host_matches(host, &f.host)).filter(|f| f.method.as_deref().is_some_and(is_write)).find(like)?;
     Some((f.method.clone()?, crate::har::share_path(f.path.as_deref()?)))
-}
-
-fn requests<'a>(s: &'a Session, host: &'a str) -> impl Iterator<Item = &'a Flow> {
-    s.flows.iter().rev().filter(move |f| f.path.is_some() && crate::rules::host_matches(host, &f.host))
 }
 
 fn matching(s: &Session, host: &str, method: Option<&str>, path: &PathPattern) -> (usize, usize) {
@@ -350,6 +346,9 @@ fn list(ask: &Ask, kept: Option<&Value>, guessed: &mut Map<String, Value>) -> Re
     let mut lists = Vec::new();
     if let Some(kept) = kept {
         find_lists(kept, String::new(), &mut lists);
+        if lists.is_empty() {
+            return Err("the newest answer kept for it has no list".into());
+        }
     }
     let there = || lists.iter().map(|(p, n)| format!("{} ({n} items)", if p.is_empty() { "\"\", the answer itself" } else { p.trim_start_matches('/') })).collect::<Vec<_>>().join(", ");
     match &ask.list {
@@ -362,13 +361,11 @@ fn list(ask: &Ask, kept: Option<&Value>, guessed: &mut Map<String, Value>) -> Re
             let mut deeper = lists.iter().filter(|(p, _)| p.ends_with(&pointer));
             match (deeper.next(), deeper.next()) {
                 (Some((p, _)), None) => Ok(p.clone()),
-                _ if lists.is_empty() => Err("the newest answer kept for it has no list".into()),
                 _ => Err(format!("the newest answer kept for it has no list {named}, or more than one: it has {}", there())),
             }
         }
         None => match lists.as_slice() {
             _ if kept.is_none() => Err("which list? Name it, such as bills. To see which there are, keep answers (capture on) and make the app ask".into()),
-            [] => Err("the newest answer kept for it has no list".into()),
             [(only, _)] if ask.guess => {
                 guessed.insert("list".into(), json!(only));
                 Ok(only.clone())
@@ -436,7 +433,7 @@ mod tests {
         }
         for (line, says) in [
             ("GET /v1/bills", "what should go wrong?"), ("GET /v1/bills delay 3", "\"delay\" is no"), ("GET https://api.example.com/v1 503", "the path only"),
-            ("GET /a /b 503", "/b: a second path"), ("login payment", "a second fault"), ("GET /a 503 500", "a second status"), ("get post /a 503", "a second method"), ("5030 /a", "\"5030\" is no"),
+            ("GET /a /b 503", "/b: a second path"), ("login payment", "a second fault"), ("GET /a 503 500", "a second status"), ("get post /a 503", "a second method"), ("5030 /a", "\"5030\" is no"), ("GO /a 503", "\"GO\" is no"),
         ] {
             assert!(read(line).unwrap_err().contains(says), "{line}: {:?}", read(line));
         }
@@ -462,11 +459,13 @@ mod tests {
             (&reads, json!({"what": "slow", "method": "GET", "path": "/v1/bills", "seconds": 3}), "The next GET /v1/bills on api.example.com gets its real answer 3 s late. The one after that gets the real answer.".into(), Some(1)),
             (&reads, json!({"what": "slow", "seconds": 0.5}), format!("Every request to api.example.com gets its real answer 0.5 s late. A write gets a 403 at once: this session blocks it. {HELD}"), None),
             (&pays, json!({"what": "slow", "method": "POST", "path": "/v1/payments", "seconds": 3}), "The next POST /v1/payments on api.example.com gets its real answer 3 s late. A write really happens there. The one after that gets the real answer.".into(), Some(1)),
-            (&reads, json!({"what": "empty-list", "path": "/v1/bills", "list": "bills"}), "The next GET /v1/bills on api.example.com gets the real answer with nothing in bills. A total beside it stays as it is. The one after that gets the real answer.".into(), Some(1)),
+            (&reads, json!({"what": "payment", "method": "put", "path": "/v1/payments"}), format!("Every PUT /v1/payments on api.example.com gets a 402 from zesty. {REAL} {HELD} After that, this session blocks writes with a 403."), None),
+            (&reads, json!({"what": "empty-list", "method": "get", "path": "/v1/bills", "list": "bills"}), "The next GET /v1/bills on api.example.com gets the real answer with nothing in bills. A total beside it stays as it is. The one after that gets the real answer.".into(), Some(1)),
         ] {
             let p = ask(all, v.clone()).unwrap_or_else(|e| panic!("{v}: {e}"));
             assert_eq!((p.note.as_str(), p.rule.limits.times, p.until_undone), (note.as_str(), times, times.is_none()), "{v}");
             crate::rules::parse_rule(json!(p.rule)).unwrap();
+            assert_eq!(json!(p.rule)["throttle"]["latency_ms"].as_f64(), v["seconds"].as_f64().map(|s| s * 1000.0), "{v}");
         }
     }
 
@@ -521,19 +520,31 @@ mod tests {
         let (note, place) = says("  - { id: get, match: { method: GET, path: /v1/a }, pass: true }\n  - { id: cut, match: { path: /v1/b }, fail: { kind: reset } }\n  - { id: dev, match: { method: PUT, path: /v1/c }, forward: { to: \"http://localhost:1\" } }\n", all.clone());
         assert_eq!(place, 3);
         assert!(note.contains("cut still answers /v1/b itself.") && note.contains("dev still sends PUT /v1/c to http://localhost:1.") && note.contains("get still comes first for GET /v1/a."), "{note}");
+        // Behind a rule for a wildcard too: ahead of it, the payment it refuses would be real.
+        let (note, place) = says("  - { id: pay, match: { host: \"*.example.com\", method: POST, path: /v1/payments }, respond: { status: 402 } }\n", all.clone());
+        assert_eq!((place, note.contains("pay still answers POST /v1/payments itself.")), (1, true), "{note}");
         // Nothing that would let a write past them, so it goes ahead, as any new fault.
         for (rule, v) in [
             ("{ id: r, match: { method: GET, path: /v1/a }, respond: { status: 500 } }", all.clone()), // answers no write
             ("{ id: r, match: { method: POST, path: /v1/a }, pass: true }", all.clone()),              // answers nothing
             ("{ id: r, match: { method: POST, path: /v1/a }, respond: { status: 500 } }", json!({"what": "slow", "seconds": 3, "path": "/v1/b"})),
             ("{ id: r, match: { path: /v1/a }, respond: { status: 500 } }", json!({"what": "slow", "seconds": 3, "path": "/v1/a", "method": "GET"})),
+            ("{ id: r, match: { path: /v1/a, method: [GET, POST] }, respond: { status: 500 } }", json!({"what": "slow", "seconds": 3, "path": "/v1/a", "method": "GET"})), // no write that both get
             ("{ id: r, match: { path: /v1/a }, respond: { status: 500 } }", json!({"what": "login"})),
         ] {
             let (note, place) = says(&format!("  - {rule}\n"), v);
             assert_eq!((place, note.contains("still")), (0, false), "{rule}: {note}");
         }
-        let p = ask(&session(&by_hand("  - { id: out, match: { path: /** }, respond: { status: 401 } }\n"), &[], None), all).unwrap();
-        assert!(p.note.contains("out still answers every request itself.") && p.warnings.iter().any(|w| w.contains("never served")), "{} {:?}", p.note, p.warnings);
+        // Only a rule that gets every request leaves it none.
+        for (target, m, limits, never) in [
+            ("api.example.com", "path: /**", "", true), ("api.example.com", "path: /**, host: \"*.example.com\"", "", true), ("api.example.com", "path: /v1/**", "", false),
+            ("api.example.com", "path: /**, method: POST", "", false), ("api.example.com", "path: /**, headers: { x-a: b }", "", false), ("api.example.com", "path: /**, query: { a: b }", "", false),
+            ("api.example.com", "path: /**, body: [{ pointer: /a, equals: b }]", "", false), ("api.example.com", "path: /**", ", limits: { times: 5 }", false), ("\"*.example.com\"", "path: /**, host: api.example.com", "", false),
+        ] {
+            let doc = by_hand(&format!("  - {{ id: out, match: {{ {m} }}, respond: {{ status: 401 }}{limits} }}\n")).replace("[api.example.com]", &format!("[{target}]"));
+            let p = ask(&session(&doc, &[], None), all.clone()).unwrap();
+            assert_eq!((p.note.contains("out still answers every "), p.warnings.iter().any(|w| w.contains("never served"))), (m != "path: /v1/**", never), "{target} {m}{limits}: {} {:?}", p.note, p.warnings);
+        }
     }
 
     #[test]
@@ -547,7 +558,9 @@ mod tests {
         assert_eq!((p.guessed["path"].as_str(), p.matching), (Some("/v1/orders/{id}/pay"), Matching { count: 1, of: 3 }));
         assert!(p.note.starts_with("Every POST /v1/orders/{id}/pay on"));
         assert!(ask(&all, json!({"what": "payment", "path": "/v1/x", "guess": true})).unwrap().guessed.is_empty(), "nothing was missing");
-        assert!(ask(&session(ONE, &[("GET", "/v1/pay")], None), json!({"what": "payment", "guess": true, "arm": false})).is_err(), "a read is no payment");
+        let mut none = session(ONE, &[("GET", "/v1/pay")], None);
+        none.record(0, NewFlow { host: "shop.example.net".into(), method: Some("POST".into()), path: Some("/v1/pay".into()), ..Default::default() }, Instant::now()).unwrap();
+        assert!(ask(&none, json!({"what": "payment", "guess": true, "arm": false})).is_err(), "a read is no payment, and another host's is not this one's");
     }
 
     #[test]
@@ -569,7 +582,8 @@ mod tests {
         let p = guess(&bare).unwrap();
         assert!(p.guessed["list"] == "" && p.note.contains("with nothing in the list."), "{}", p.note);
         assert!(guess(&session(ONE, &[], Some(("/v1/other", json!([1]))))).unwrap_err().contains("capture on"), "another path's answer says nothing");
-        assert!(guess(&session(ONE, &[], Some(("/v1/bills", json!({"a": 1}))))).unwrap_err().contains("has no list"));
+        let no_list = session(ONE, &[], Some(("/v1/bills", json!({"a": 1}))));
+        assert!([guess(&no_list).map(|_| ()), set(&no_list, json!("a")).map(|_| ())].iter().all(|r| r.as_ref().unwrap_err().ends_with("has no list")));
     }
 
     #[test]
@@ -608,6 +622,11 @@ mod tests {
         ] {
             let p = ask(&session(&rule(m, limits), &[], None), json!({"what": "error", "method": "GET", "path": "/v1/bills", "status": 503})).unwrap();
             assert_eq!(p.note.ends_with("The one after that is up to the other rules."), other, "{m}: {}", p.note);
+        }
+        // Nor the block, or a real write.
+        for (v, says) in [(json!({"what": "payment", "path": "/v1/bills"}), "After that, such a request is up to the other rules."), (json!({"what": "payment", "path": "/v1/bills", "times": 1}), "The one after that is up to the other rules.")] {
+            let p = ask(&session(&rule("path: /v1/bills", ""), &[], None), v).unwrap();
+            assert!(p.note.ends_with(says), "{}", p.note);
         }
     }
 }

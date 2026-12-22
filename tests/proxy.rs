@@ -713,8 +713,10 @@ async fn a_misspelt_option_is_refused_and_nothing_is_done() {
     let h = harness(TARGET, false).await;
     let sessions = async || h.control.ok("GET", "/v1/sessions", None).await.unwrap()["sessions"].as_array().unwrap().len();
     let rules = async || h.control.ok("GET", "/v1/sessions/default", None).await.unwrap()["rules"].clone();
-    let before = rules().await;
     let rule = r#"{"id":"new","match":{"path":"/x"},"respond":{"status":500}}"#;
+    // One that is there already: without it, first and last are the same place.
+    h.control.ok("POST", "/v1/sessions/default/rules", Some(&rule.replace("new", "middle"))).await.unwrap();
+    let before = rules().await;
     for (path, body, named) in [
         // Read as "no document", this session would protect nothing.
         ("/v1/sessions", r#"{"name":"lane","doc":"version: 1"}"#, "doc"),

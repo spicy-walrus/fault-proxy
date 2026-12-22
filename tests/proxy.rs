@@ -709,6 +709,41 @@ async fn control_api_needs_the_secret() {
 }
 
 #[tokio::test]
+async fn a_misspelt_option_is_refused_and_nothing_is_done() {
+    let h = harness(TARGET, false).await;
+    let sessions = async || h.control.ok("GET", "/v1/sessions", None).await.unwrap()["sessions"].as_array().unwrap().len();
+    let rules = async || h.control.ok("GET", "/v1/sessions/default", None).await.unwrap()["rules"].clone();
+    let before = rules().await;
+    let rule = r#"{"id":"new","match":{"path":"/x"},"respond":{"status":500}}"#;
+    for (path, body, named) in [
+        // Read as "no document", this session would protect nothing.
+        ("/v1/sessions", r#"{"name":"lane","doc":"version: 1"}"#, "doc"),
+        ("/v1/sessions", r#"{"name":"lane","client":{"prot":0}}"#, "prot"),
+        ("/v1/simulator", r#"{"session":"default","replaec":true}"#, "replaec"),
+        // Read as "first", it would override every other rule.
+        ("/v1/sessions/default/rules?position=lsat", rule, "lsat"),
+        ("/v1/sessions/default/rules?position=", rule, "position"),
+        ("/v1/sessions/default/rules?postion=last", rule, "postion"),
+        ("/v1/sessions/default/scenarios", r#"{"version":1,"rule":[]}"#, "rule"),
+        ("/v1/sessions/default/expect", r#"[{"name":"e","match":{"path":"/x"},"count":1,"within":5}]"#, "within"),
+        ("/v1/sessions/default/capture", r#"{"on":true,"trun":1}"#, "trun"),
+        ("/v1/sessions/default/wait", r#"{"match":{"path":"/x"},"timeout":1}"#, "timeout"),
+        ("/v1/sessions/default/flows/1/change", r#"{"stauts":500}"#, "stauts"),
+    ] {
+        let (status, reply) = h.control.call("POST", path, Some(body)).await.unwrap();
+        assert!((400..500).contains(&status) && reply["detail"].as_str().unwrap().contains(named), "{path} {body}: {status} {reply}");
+    }
+    assert_eq!((sessions().await, rules().await), (1, before));
+    for position in ["last", "first"] {
+        let rule = rule.replace("new", position);
+        h.control.ok("POST", &format!("/v1/sessions/default/rules?position={position}"), Some(&rule)).await.unwrap();
+        let now = rules().await;
+        let ids: Vec<_> = now.as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(ids.iter().position(|id| *id == position), Some(if position == "first" { 0 } else { ids.len() - 1 }), "{ids:?}");
+    }
+}
+
+#[tokio::test]
 async fn health_names_the_sessions_in_use_and_looking_is_not_use() {
     let h = harness(TARGET, true).await;
     let active = async || h.control.ok("GET", "/v1/health", None).await.unwrap()["active_sessions"].clone();

@@ -6,7 +6,7 @@ A JSON HTTP API on `127.0.0.1:<control-port>` (default `8790`), versioned under 
 `FAULT_PROXY_SECRET`. Errors use `application/problem+json` (RFC 9457).
 
 The CLI and the MCP server are clients of this API. They cover most of it, with their own names and defaults
-(04 and 03 list theirs), and every unknown or misspelled query parameter is refused with a 400.
+(04 and 03 list theirs), and every unknown or misspelled query parameter, and option in a request body, is refused: 400, or 422 inside a rule.
 
 ## Health and state
 

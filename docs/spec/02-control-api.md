@@ -121,6 +121,7 @@ saved to. Skipped files stay on disk outside these limits. Nothing can be pinned
 When a session targets a host, the proxy closes existing unread tunnels to it. On WireGuard either
 the CONNECT name or the TLS name can trigger this. The original session’s row changes from `tunnelled`
 to `tunnelled-closed` with the same id and the full `duration_ms`. Its summary count moves with it.
+While a row says `tunnelled`, its `duration_ms` is the time to the first byte, not how long the connection has been open.
 Re-read the row by id or follow the stream. A `since` cursor past the id skips updates. Neither outcome
 has a request line, so both are omitted from HAR. If no data has passed, the proxy decrypts instead.
 

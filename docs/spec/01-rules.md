@@ -108,7 +108,7 @@ and a port; the path and query stay as the app sent them. `delay_ms`, `response_
   with a wildcard doesn't count: it may be older than the rule and meant for another server. Without it the write gets a 403 at this rule: later rules are not tried, since one could send it to the real API. An
   entry covers every port on its host. What the other server then does with a write is up to that server.
 - **The app's login stays on this machine.** `Authorization`, cookies and other headers whose name says they hold a secret are
-  removed unless `to` is `localhost` or a loopback address, and any `--upstream-proxy` is too. A secret in a body, a query or another header still goes.
+  removed (also `Idempotency-Key`, whose name holds `key`) unless `to` is `localhost` or a loopback address, and any `--upstream-proxy` is too. A secret in a body, a query or another header still goes.
 - The server gets its own name as `Host`. Its answer goes back as it is, cookies included, so a cookie it sets can replace the
   app's real login: use a test account. A redirect to that server itself is changed to name the real host; others stay.
 - **If it can't be reached, the app gets a 502 (`upstream-error`), never the real API's answer.** A rule used up by its `limits`

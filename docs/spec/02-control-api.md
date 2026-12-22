@@ -188,7 +188,7 @@ In rules read back and in captured bodies, and so in a HAR with bodies and in a 
 | Name of | Masked when |
 |---|---|
 | A header or query field | It contains `auth`, `token`, `secret`, `password`, `passwd`, `passcode`, `pwd`, `otp`, `key`, `session`, `cookie`, `signature`, `credential`, `jwt`, `csrf` or `bearer` anywhere, even in `author`. Marks don't count: `Pass-Word` is masked |
-| A JSON field | One of its words says so. Words are split at marks and capitals: `auth_token` and `authToken` are masked, `author` and `secretary` are not. Joined names such as `accesstoken` and `sessionid` count too, and so does `pass_word` |
+| A JSON field | It contains `token`, `secret` or `session` anywhere, except in `secretary`, `tokenized` and words like them. Or one of its words says so, split at marks and capitals: `basicAuth` and `otp_code` are masked, `author` and `hotpink` are not. `pass_word` counts too |
 | A JSON field with `key` | It also says what the key opens: `api`, `access`, `private`, `secret`, `signing`, `encryption`, `client`, `session`, `auth`, `master`, `shared`, `hmac`, `ssh` or `webhook`. So `api_key`, `apikey` and `privateKey` are masked; `key`, `sort_key` and `publicKey` are not |
 | Any of these | It contains `email`, `phone`, `address`, `birth`, `dob`, `account_number`, `accountnumber`, `card`, `iban` or `sort_code`, or one of the session's own `redact` keys, whether or not the session captures bodies |
 

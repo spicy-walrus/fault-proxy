@@ -490,16 +490,20 @@ fn joined(name: &str) -> String {
 pub fn secret_field(name: &str) -> bool {
     /// No ordinary name holds these, even across its words (`passWord`, `pass_word`).
     const ANYWHERE: [&str; 11] = ["password", "passwd", "passcode", "credential", "signature", "cookie", "jwt", "csrf", "bearer", "authorization", "authentication"];
-    /// These start ordinary words (`author`, `tokenized`, `secretary`), so a word must end with one: `oauth`, `accesstoken`.
-    const ENDING: [&str; 6] = ["auth", "token", "secret", "session", "otp", "pwd"];
+    /// Nor these, once the ordinary words that do are taken out.
+    const EXCEPT_IN: [&str; 3] = ["token", "secret", "session"];
+    const ORDINARY: [&str; 4] = ["secretary", "secretarie", "secretaria", "tokeniz"];
+    /// These are part of ordinary words (`author`, `hotpink`), so a word must end with one: `oauth`, `totp`.
+    const ENDING: [&str; 3] = ["auth", "otp", "pwd"];
     const OPENS: [&str; 14] = ["api", "access", "private", "secret", "signing", "encryption", "client", "session", "auth", "master", "shared", "hmac", "ssh", "webhook"];
     let whole = joined(name);
-    if ANYWHERE.iter().any(|t| whole.contains(t)) {
+    let left = ORDINARY.iter().fold(name.to_lowercase(), |left, word| left.replace(word, " "));
+    if ANYWHERE.iter().any(|t| whole.contains(t)) || EXCEPT_IN.iter().any(|t| left.contains(t)) {
         return true;
     }
     let mut opens = false;
     words(name).iter().any(|word| {
-        // `tokens2` and `sessionid` are still `token` and `session`.
+        // `apikeys2` and `authid` are still `apikey` and `auth`.
         let w = word.trim_end_matches(|c: char| c.is_ascii_digit());
         let w = w.strip_suffix('s').unwrap_or(w);
         let w = ["id", "value", "code", "hash"].iter().find_map(|tail| w.strip_suffix(tail)).unwrap_or(w);
@@ -722,6 +726,7 @@ mod tests {
             "client.secret", "clientsecret", "secretAnswer", "secret_answer", "SECRET", "session", "sessionId", "sessionid", "user session", "otp", "totp", "otpcode", "pwd", "userPwd", "password", "newPasswordAgain", "passwordhash", "Pass-Word", "pass_word", "passWord", "pass_code", "csrf_middleware",
             "passwd", "passcode", "credentials", "signature", "setCookie", "jwt", "csrfToken", "bearer",
             "apiKey", "api_key", "APIKey", "API_KEY", "apikey", "apikeys", "x-api-key", "xapikey", "api_test_key", "accessKeyId", "accesskeyid", "privateKey", "secret_key", "secretkey", "signingKey", "encryption-key",
+            "sessiondata", "tokenstring", "SESSIONDATA", "tokeninfo", "tokenissuer", "secretarray", "secretaryToken", "tokenizer_secret",
             "clientKey", "session_key", "authkey", "masterKey", "sharedKey", "hmacKey", "sshKey", "webhook_key", "keySecret",
         ] {
             assert!(secret_field(name), "{name}");
@@ -737,6 +742,21 @@ mod tests {
         }
         for name in ["accept", "content-type", "user-agent", "x-request-id", "host", "page"] {
             assert!(!secret_header(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn whatever_0_3_0_masked_by_name_still_is_except_two_ordinary_words() {
+        let then = |name: &str| ["password", "token", "secret", "authorization", "cookie", "session"].iter().any(|t| name.to_lowercase().contains(t));
+        let parts = ["", "x", "my_", "Is", "data", "info", "Id", "_2", "array", "issuer", "izmir", "password", "Token", "secret", "SESSION", "session", "cookie", "authorization"];
+        for a in parts {
+            for b in parts {
+                for c in parts {
+                    let name = [a, b, c].concat();
+                    // `tokenizmir`: read as `tokenized` and the like.
+                    assert!(!then(&name) || secret_field(&name) || name.to_lowercase().contains("tokeniz"), "{name}");
+                }
+            }
         }
     }
 

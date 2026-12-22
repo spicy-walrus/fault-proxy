@@ -539,8 +539,8 @@ impl Engine {
         self.targets.iter().map(String::as_str).chain(named)
     }
 
-    /// Decide what happens to `req`, and record it for expectations and `wait`.
-    pub fn decide(&mut self, req: &Request<'_>, now: Instant) -> Decision {
+    /// Record `req` for expectations and `wait`. `decide` does; on its own for a request no rule can judge.
+    pub fn note(&mut self, req: &Request<'_>, now: Instant) {
         self.requests += 1;
         for x in &mut self.expectations {
             // A request that started before the expectation was armed (or last reset) is not its to count, even if
@@ -575,10 +575,16 @@ impl Engine {
             path: req.path.to_string(),
             query: req.query.map(str::to_string),
             headers,
-            body_dropped: req.body.is_some() && body.is_none(),
+            // Past what the proxy reads, nobody knows whether it was JSON.
+            body_dropped: body.is_none() && (req.body.is_some() || req.body_len as u64 > crate::rules::MAX_TRUNCATE_AFTER),
             body,
             at: now,
         });
+    }
+
+    /// Decide what happens to `req`, and record it.
+    pub fn decide(&mut self, req: &Request<'_>, now: Instant) -> Decision {
+        self.note(req, now);
         // The write block comes first: a rule that would send a write to the real backend applies only when
         // allow_writes lets that write through. Rules that answer locally still apply to writes.
         let write_blocked = self.write_blocked(req);

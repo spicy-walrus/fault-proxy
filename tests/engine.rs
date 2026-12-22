@@ -866,7 +866,7 @@ fn explain_lists_every_failed_field_once_even_with_several_patterns() {
 fn a_wait_looks_at_each_request_once_and_keeps_what_it_counted() {
     let (mut e, now) = engine(API);
     let body = |n: u64| json!({"n": n});
-    let mut see = |e: &mut Engine, n: u64| {
+    let see = |e: &mut Engine, n: u64| {
         let b = body(n);
         e.decide(&Request { host: "api.example.com", method: "POST", path: "/track", body: Some(&b), body_len: 1_000_000, ..Default::default() }, now);
     };

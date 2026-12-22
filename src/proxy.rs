@@ -18,7 +18,6 @@ use rama::{Layer, Service};
 use rama::error::{BoxError, CauseExt, extra::OpaqueError};
 use rama::extensions::{Egress, Extension, Extensions, ExtensionsRef};
 use rama::graceful::WeakScope;
-use rama::http::body::util::BodyExt as _;
 use rama::http::client::{EasyHttpWebClient, HttpConnectorLayer, HttpPooledConnectorConfig};
 use rama::http::layer::remove_header::{RemoveRequestHeaderLayer, RemoveResponseHeaderLayer};
 use rama::http::server::HttpServer;
@@ -47,6 +46,8 @@ use crate::rules::{Action, Answer, Destination, Fail, FailKind, Forward, OnError
 
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 8 * 1024 * 1024;
+/// How long an app may take to send a request's body.
+const UPLOAD_LIMIT: Duration = Duration::from_secs(24 * 3600);
 const UPSTREAM_ERROR: &str = r#"{"error":"upstream-error","by":"fault-proxy"}"#;
 
 #[derive(Debug, Clone)]
@@ -372,6 +373,28 @@ fn json_response(status: StatusCode, body: &str) -> Response {
     resp
 }
 
+/// Answers a request whose body is over MAX_BODY. No rule can judge it, but it counts: the app did send it.
+fn too_big(shared: &Shared, session: u64, req: engine::Request<'_>, port: u16, started: Instant) -> Response {
+    const WHY: &str = "the request's body is over 8 MB, the most fault-proxy reads: it was not sent on";
+    if let Ok(mut sessions) = shared.sessions.lock()
+        && let Some(s) = sessions.by_instance_mut(session).filter(|s| s.engine.is_target(req.host))
+    {
+        s.engine.note(&req, started);
+    }
+    let status = StatusCode::PAYLOAD_TOO_LARGE;
+    shared.record(session, NewFlow {
+        host: req.host.into(),
+        port: (port != 443).then_some(port),
+        method: Some(req.method.into()),
+        path: Some(req.path.into()),
+        status: Some(status.as_u16()),
+        outcome: "blocked".into(),
+        reason: Some(WHY.into()),
+        ..Default::default()
+    }, started);
+    json_response(status, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": WHY}).to_string())
+}
+
 /// The HTTP handler for decrypted requests. An `Err` closes the connection without a response (`close`, `reset`).
 async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, client: Client, abort: Arc<AtomicU8>) -> Result<Response, BoxError> {
     let started = Instant::now();
@@ -389,7 +412,14 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     let (mut parts, body) = req.into_parts();
     let header = parts.headers.remove(HEADER).and_then(|v| v.to_str().ok().map(str::to_string)); // ours: never forwarded
     let session = shared.pick(&client, header.as_deref());
-    let bytes = Body::with_limit(body, MAX_BODY).collect().await.map_err(|e| anyhow!("read request body: {e}"))?.to_bytes();
+    let read = read_up_to(body, MAX_BODY, UPLOAD_LIMIT).await;
+    if read.rest.is_some() {
+        return Ok(too_big(&shared, session, engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: None, body_len: read.data.len() }, port, started));
+    }
+    if !read.whole {
+        return Err(anyhow!("the app broke off its upload").into());
+    }
+    let bytes = read.data;
     let json: Option<Value> = serde_json::from_slice(&bytes).ok();
     let write = engine::is_write(&method);
     // A refused write has no flow to record once its session is gone.

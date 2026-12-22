@@ -189,6 +189,9 @@ outcome: `served`, `forwarded` (to the real host, also for `pass`), `rerouted` (
 `failed:<kind>`, `blocked`, `tunnelled`, `refused`, `upstream-error`, `abandoned`, `dropped`. Flows keep the path, never the query. The
 run summary aggregates these per rule and per session.
 
+**A request with a body over 8 MB is answered with 413** and `blocked`, with a `reason`, whatever the rules and `allow_writes` say: fault-proxy
+reads a request whole before it decides, and 8 MB is the most it reads. It counts for expectations and `wait`, except those that check its body.
+
 **`abandoned`: the app left before it had an answer.** Its own time-out ran out, it cancelled, or it closed its sending side, during a delay, a `hang` or
 while the server was still answering. `duration_ms` is how long it waited, and `status` is null. This row answers "did my slow fault make the
 app give up?". `reached` says how far the request had got, which matters most for a write:

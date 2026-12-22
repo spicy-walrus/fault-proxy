@@ -4384,22 +4384,6 @@ async fn a_target_that_is_no_host_name_is_refused_before_anything_can_reach_the_
 }
 
 #[tokio::test]
-async fn a_wait_that_could_not_fail_or_was_mistyped_is_refused() {
-    // [89]
-    let h = harness(TARGET, false).await;
-    https(&h, &h.proxy_ca, &get("/bills")).await.unwrap();
-    for (query, body, says) in [
-        ("", r#"{"match": {}, "count": 0}"#, "count must be at least 1"),
-        ("", r#"{"match": {}, "counts": 99}"#, "counts"),
-        ("?since=abc", r#"{"match": {}}"#, "since must be a whole number of milliseconds, got abc"),
-    ] {
-        let (status, refused) = h.control.call("POST", &format!("/v1/sessions/default/wait{query}"), Some(body)).await.unwrap();
-        assert!(status == 400 && refused["detail"].as_str().unwrap().contains(says), "{query} {body}: {status} {refused}");
-    }
-    assert_eq!(h.control.ok("POST", "/v1/sessions/default/wait?since=60000", Some(r#"{"match": {}, "count": 1}"#)).await.unwrap()["matched"], 1);
-}
-
-#[tokio::test]
 async fn a_verdict_needs_an_expectation_and_says_how_many_requests_it_rests_on() {
     // [88]
     let h = harness(TARGET, false).await;
@@ -4423,4 +4407,52 @@ async fn a_verdict_needs_an_expectation_and_says_how_many_requests_it_rests_on()
         let ended = h.control.ok("DELETE", "/v1/sessions/s", None).await.unwrap();
         assert_eq!((&ended["passed"], &ended["requests"]), (&passed, &0.into()), "the end says the same: {ended}");
     }
+}
+
+#[tokio::test]
+async fn a_wait_that_could_not_fail_or_was_mistyped_is_refused() {
+    // [89]
+    let h = harness(TARGET, false).await;
+    https(&h, &h.proxy_ca, &get("/bills")).await.unwrap();
+    for (query, body, says) in [
+        ("", r#"{"match": {}, "count": 0}"#, "count must be at least 1"),
+        ("", r#"{"match": {}, "counts": 99}"#, "counts"),
+        ("?since=abc", r#"{"match": {}}"#, "since must be a whole number of milliseconds, got abc"),
+    ] {
+        let (status, refused) = h.control.call("POST", &format!("/v1/sessions/default/wait{query}"), Some(body)).await.unwrap();
+        assert!(status == 400 && refused["detail"].as_str().unwrap().contains(says), "{query} {body}: {status} {refused}");
+    }
+    assert_eq!(h.control.ok("POST", "/v1/sessions/default/wait?since=60000", Some(r#"{"match": {}, "count": 1}"#)).await.unwrap()["matched"], 1);
+}
+
+#[tokio::test]
+async fn an_upload_too_big_to_read_gets_an_answer_and_leaves_a_flow() {
+    // [90]
+    let h = harness("version: 1\ntargets: [localhost]\nallow_writes: [{ method: PUT, path: /put }]\nexpect: [{ name: sent, match: { method: PUT, path: /put }, count: 4 }]\n", false).await;
+    let big = tempfile::NamedTempFile::new().unwrap();
+    for (n, (version, size)) in [("--http1.1", 8 * 1024 * 1024 + 1), ("--http2", 30_000_000), ("--http1.1", 8 * 1024 * 1024)].into_iter().enumerate() {
+        std::fs::write(big.path(), vec![b'x'; size]).unwrap();
+        let out = tokio::process::Command::new("curl")
+            .args(["-sk", "-m", "30", version, "-w", "\n%{http_code}", "--noproxy", "", "--proxy", &format!("http://{}", h.proxy), "-T", big.path().to_str().unwrap(), &format!("https://localhost:{}/put", h.upstream_port)])
+            .output()
+            .await
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let flow = flow_number(&h, n + 1).await;
+        if size > 8 * 1024 * 1024 {
+            assert!(out.status.success() && said.ends_with("\n413") && said.contains("blocked-by-fault-proxy") && said.contains("8 MB"), "{version} {size}: {out:?}");
+            assert_eq!((&flow["outcome"], &flow["status"], &flow["path"]), (&"blocked".into(), &413.into(), &"/put".into()), "{flow}");
+            assert!(flow["reason"].as_str().unwrap().contains("8 MB"), "{flow}");
+        } else {
+            assert_eq!(flow["outcome"], "forwarded", "exactly 8 MB goes through: {flow} {out:?}");
+        }
+    }
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 1, "only the one that fits was sent");
+    // curl notices an answer while it sends. Many apps look only when they have sent everything.
+    let slow_to_look = format!("PUT /put HTTP/1.1\r\nHost: localhost\r\nContent-Length: 20000000\r\nConnection: close\r\n\r\n{}", "x".repeat(20_000_000));
+    let reply = https(&h, &h.proxy_ca, &slow_to_look).await.expect("the answer isn't lost");
+    assert!(reply.starts_with("HTTP/1.1 413"), "{reply}");
+    let v = h.control.ok("POST", "/v1/sessions/default/verify", None).await.unwrap();
+    assert_eq!((&v["passed"], &v["requests"]), (&true.into(), &4.into()), "the app did send them: {v}");
+    assert_eq!(h.control.ok("POST", "/v1/sessions/default/wait?since=60000", Some(r#"{"match": {"method": "PUT"}, "count": 4}"#)).await.unwrap()["matched"], 4);
 }

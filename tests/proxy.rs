@@ -5030,3 +5030,15 @@ async fn a_number_that_loses_its_last_zero_is_armed_with_a_warning() {
     let plain = h.control.ok("POST", "/v1/sessions", Some(&serde_json::json!({"name": "t", "document": doc.replace("1.10", "1.1")}).to_string())).await.unwrap();
     assert!(plain.get("warnings").is_none(), "{plain}");
 }
+
+#[tokio::test]
+async fn an_answer_that_cannot_be_made_is_a_500_that_says_why() {
+    let h = harness(&format!("{TARGET}rules:\n  - {{ id: mock, match: {{ path: /a }}, respond: {{ status: 200, body_file: gone.json }} }}\n"), false).await;
+    let got = https(&h, &h.proxy_ca, &get("/a")).await.expect("an answer, no dropped connection");
+    assert!(got.starts_with("HTTP/1.1 500") && got.contains("answer-failed") && got.contains("read fixture gone.json"), "{got}");
+    let flows = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap();
+    let flow = &flows["flows"][0];
+    assert_eq!((&flow["outcome"], &flow["status"], &flow["rule"]), (&"answer-failed".into(), &500.into(), &"mock".into()), "{flows}");
+    assert!(flow["reason"].as_str().unwrap().contains("rule mock can't be made: read fixture gone.json"), "{flow}");
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0);
+}

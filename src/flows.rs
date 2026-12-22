@@ -194,7 +194,7 @@ impl FlowLog {
             *self.summary.by_rule.entry(r.clone()).or_default() += 1;
         }
         // A rule that only passed the request on, or whose backend failed by itself, served no fault.
-        let unchanged = matches!(f.outcome.as_str(), "forwarded" | "rerouted" | "rewrite-skipped" | "upstream-error" | "abandoned" | "dropped");
+        let unchanged = matches!(f.outcome.as_str(), "forwarded" | "rerouted" | "rewrite-skipped" | "answer-failed" | "upstream-error" | "abandoned" | "dropped");
         self.faults_served += u64::from(f.rule.is_some() && !f.write_refused && (f.delayed || !unchanged));
         self.kept.last = next_change();
         self.kept.rows.push_back(Flow {
@@ -463,7 +463,7 @@ mod tests {
             log.record(NewFlow { outcome: outcome.into(), rule: rule.map(str::to_string), delayed, ..Default::default() }, Instant::now());
             log.faults_served()
         };
-        for (outcome, rule, delayed) in [("forwarded", None, false), ("blocked", None, false), ("tunnelled", None, false), ("forwarded", Some("pass"), false), ("rewrite-skipped", Some("r"), false), ("upstream-error", Some("r"), false), ("abandoned", Some("r"), false), ("dropped", Some("r"), false)] {
+        for (outcome, rule, delayed) in [("forwarded", None, false), ("blocked", None, false), ("tunnelled", None, false), ("forwarded", Some("pass"), false), ("rewrite-skipped", Some("r"), false), ("answer-failed", Some("r"), false), ("upstream-error", Some("r"), false), ("abandoned", Some("r"), false), ("dropped", Some("r"), false)] {
             assert_eq!(record(outcome, rule, delayed), 0, "{outcome} {rule:?}");
         }
         for (i, outcome) in ["served", "rewritten", "rewrite-failed", "throttled-pending", "failed:reset", "blocked"].into_iter().enumerate() {

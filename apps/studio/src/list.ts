@@ -6,7 +6,7 @@ import { outcome } from "./flows.ts";
 export const unread = (f: Flow) => f.outcome === "tunnelled" || f.outcome === "tunnelled-closed";
 
 /** zesty answered it, changed it, slowed it, broke it or stopped it. */
-export const byZesty = (f: Flow) => /^(served|rewritten|rewrite-failed|rerouted|throttled|blocked|refused|tunnelled-closed|failed:)/.test(f.outcome);
+export const byZesty = (f: Flow) => /^(served|answer-failed|rewritten|rewrite-failed|rerouted|throttled|blocked|refused|tunnelled-closed|failed:)/.test(f.outcome);
 
 /** The app got an error, or no whole answer. */
 export const wentWrong = (f: Flow) => (f.status ?? 0) >= 400 || /^(upstream-error|failed:|abandoned|dropped|refused|blocked|throttled-incomplete|rewrite-failed)/.test(f.outcome);

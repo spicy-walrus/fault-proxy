@@ -1145,6 +1145,18 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port
     };
     let scope = rama::graceful::Scope::new();
     let sessions = Sessions::new(&doc, seed, Instant::now()).map_err(anyhow::Error::msg)?;
+    if let (Some(f), Some(s)) = (&rules_file, sessions.get("default")) {
+        for w in s.engine.rule_warnings(&doc.rules) {
+            log::err(format!("WARNING: {}: {w}", f.display()));
+        }
+        // Each answer is made once, to find a missing file now and not in a test. The files are still read when they are served.
+        for (i, rule) in doc.rules.iter().enumerate() {
+            let rules::Action::Respond(r) = &rule.action else { continue };
+            for answer in std::iter::once(&r.answer).chain(&r.sequence) {
+                proxy::respond(answer, &rules_dir).with_context(|| format!("{}: {}", f.display(), rule.id.clone().unwrap_or_else(|| format!("rules[{i}]"))))?;
+            }
+        }
+    }
     let shared = Arc::new(Shared::new(sessions, ca.clone(), ProxyConfig { rules_dir, ..base }, scope.clone_weak()));
     {
         // End idle sessions so a crashed runner's sessions and ports don't linger.

@@ -10,6 +10,7 @@ examine_globs = [
   "src/control.rs",
   "src/simulator.rs",
   "src/capture.rs",
+  "src/change.rs",
   "src/doctor.rs",
   "src/client.rs",
   "src/device.rs",

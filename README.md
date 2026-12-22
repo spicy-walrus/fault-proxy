@@ -9,7 +9,19 @@ Make the first HTTPS request fail and the retry succeed. `fault-proxy` lets you 
 
 [Download a release](https://github.com/spicy-walrus/zesty-fault-proxy/releases) for Apple silicon macOS or x86_64 Linux (glibc 2.39 or later, such as Ubuntu 24.04 or Debian 13), or build from a checkout with Rust and CMake (on Linux, libclang too) using `cargo install --locked --path .`. For CI and services in containers, see [the Docker guide](docs/containers.md).
 
-This page describes 0.4.0. Coming from 0.3.0? See [what is new and what changed meaning](docs/releases/0.4.0.md).
+On a Mac:
+
+```sh
+v=v0.4.0; n=fault-proxy-$v-aarch64-apple-darwin
+u=https://github.com/spicy-walrus/zesty-fault-proxy/releases/download/$v/$n.tar.gz
+curl -fsSLO $u -O $u.sha256
+shasum -a 256 -c $n.tar.gz.sha256 && tar -xzf $n.tar.gz
+```
+
+Then put `$n/fault-proxy` in a folder on your `PATH`. On Linux, use `n=fault-proxy-$v-x86_64-unknown-linux-gnu`. macOS stops a copy downloaded with a
+browser, because the program isn't signed.
+
+Coming from 0.3.0? [Five steps](docs/releases/0.4.0.md), and what changed.
 
 ## Try a retry
 

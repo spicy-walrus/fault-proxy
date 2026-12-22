@@ -562,15 +562,15 @@ fn as_json(status: StatusCode, mut resp: Response) -> Response {
     resp
 }
 
-/// Answers a request whose body is over MAX_BODY. No rule can judge it, but it counts: the app did send it.
-fn too_big(shared: &Shared, session: u64, req: engine::Request<'_>, port: u16, started: Instant) -> Response {
-    const WHY: &str = "the request's body is over 8 MB, the most fault-proxy reads: it was not sent on";
+const TOO_BIG: &str = "the request's body is over 8 MB, the most fault-proxy reads: it was not sent on";
+
+/// Refuses a request that no rule gets to judge. It counts all the same: the app did send it.
+fn turn_away(shared: &Shared, session: u64, req: engine::Request<'_>, port: u16, started: Instant, status: StatusCode, why: &str) -> Response {
     if let Ok(mut sessions) = shared.sessions.lock()
         && let Some(s) = sessions.by_instance_mut(session).filter(|s| s.engine.is_target(req.host))
     {
         s.engine.note(&req, started);
     }
-    let status = StatusCode::PAYLOAD_TOO_LARGE;
     shared.record(session, NewFlow {
         host: req.host.into(),
         port: (port != 443).then_some(port),
@@ -578,10 +578,10 @@ fn too_big(shared: &Shared, session: u64, req: engine::Request<'_>, port: u16, s
         path: Some(req.path.into()),
         status: Some(status.as_u16()),
         outcome: "blocked".into(),
-        reason: Some(WHY.into()),
+        reason: Some(why.into()),
         ..Default::default()
     }, started);
-    json_response(status, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": WHY}).to_string())
+    json_response(status, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": why}).to_string())
 }
 
 /// The HTTP handler for decrypted requests. An `Err` closes the connection without a response (`close`, `reset`).
@@ -601,6 +601,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     let (mut parts, body) = req.into_parts();
     let header = parts.headers.remove(HEADER).and_then(|v| v.to_str().ok().map(str::to_string)); // ours: never forwarded
     let session = shared.pick(&client, header.as_deref());
+    let barred = shared.sessions.lock().ok().and_then(|s| s.barred(&client, header.as_deref()));
     // An app that leaves before all of it is here ends this, over HTTP/2 without a word.
     let mut uploading = Unanswered {
         flow: Some(NewFlow { host: host.clone(), port: (port != 443).then_some(port), method: Some(method.clone()), path: Some(path.clone()), outcome: "abandoned".into(), ..Default::default() }),
@@ -611,13 +612,16 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         uploading.flow = None;
     }
     if read.rest.is_some() {
-        return Ok(too_big(&shared, session, engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: None, body_len: read.data.len() }, port, started));
+        return Ok(turn_away(&shared, session, engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: None, body_len: read.data.len() }, port, started, StatusCode::PAYLOAD_TOO_LARGE, TOO_BIG));
     }
     if !read.whole {
         return Err(anyhow!("the app broke off its upload").into());
     }
     let bytes = read.data;
     let json: Option<Value> = serde_json::from_slice(&bytes).ok();
+    if let Some(why) = barred {
+        return Ok(turn_away(&shared, session, engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: json.as_ref(), body_len: bytes.len() }, port, started, StatusCode::FORBIDDEN, &why));
+    }
     let write = engine::is_write(&method);
     // A refused write has no flow to record once its session, or its run, is over.
     let over_reply = |what: &str| json_response(StatusCode::FORBIDDEN, &format!(r#"{{"error":"blocked-by-fault-proxy","reason":"the session {what} before this write was sent"}}"#));

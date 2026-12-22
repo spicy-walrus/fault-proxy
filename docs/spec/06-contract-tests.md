@@ -18,6 +18,8 @@ src/, and adapters/npm/test. A case marked **planned** describes something not b
    one is refused too (DNS rebinding).
 4. A plain-HTTP request to the proxy port that is not CONNECT gets 400.
 5. HTTP/2 is negotiated with clients that offer it; HTTP/1.1 clients still work.
+111. A client that comes by a session's own port or WireGuard peer can't pick another session with `X-Fault-Session`: a 403, a `blocked`
+    flow with the reason in its own session, and nothing sent. By the main port the header picks.
 
 ## Rules
 

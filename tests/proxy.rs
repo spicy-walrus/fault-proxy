@@ -5527,3 +5527,29 @@ async fn a_target_may_be_an_ip_address() {
     assert!(got.starts_with("HTTP/1.1 200") && got.contains("/by-address"), "{got}");
 }
 
+#[tokio::test]
+async fn a_client_with_a_session_of_its_own_cannot_pick_another() {
+    let h = harness("version: 1\n", false).await;
+    let new = async |v: serde_json::Value| h.control.ok("POST", "/v1/sessions", Some(&v.to_string())).await.unwrap();
+    let own = new(serde_json::json!({"name": "own", "document": TARGET, "client": {"port": 0}})).await;
+    new(serde_json::json!({"name": "loose", "document": format!("{TARGET}allow_writes: [{{ method: POST, path: /pay }}]\n")})).await;
+    let own_port: SocketAddr = format!("127.0.0.1:{}", own["port"]).parse().unwrap();
+    let pay = |name: &str| format!("POST /pay HTTP/1.1\r\nHost: localhost\r\nX-Fault-Session: {name}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+    let flows = async |session: &str| h.control.ok("GET", &format!("/v1/sessions/{session}/flows"), None).await.unwrap()["flows"].clone();
+
+    let got = https_via(&h, own_port, &h.proxy_ca, &pay("loose")).await.unwrap();
+    assert!(got.starts_with("HTTP/1.1 403") && got.contains("X-Fault-Session names session loose") && got.contains("own"), "{got}");
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0, "it was not sent");
+    let row = flows("own").await[0].clone();
+    assert_eq!((row["outcome"].as_str(), row["status"].as_u64()), (Some("blocked"), Some(403)));
+    assert!(row["reason"].as_str().unwrap().contains("X-Fault-Session names session loose"), "{row}");
+    assert_eq!(flows("loose").await, serde_json::json!([]));
+
+    // Its own name, or one that doesn't exist, changes nothing. By the main port the header picks, as browsers need.
+    for name in ["own", "no-such"] {
+        let got = https_via(&h, own_port, &h.proxy_ca, &pay(name).replace("POST", "GET")).await.unwrap();
+        assert!(got.starts_with("HTTP/1.1 200"), "{name}: {got}");
+    }
+    assert!(https(&h, &h.proxy_ca, &pay("loose")).await.unwrap().starts_with("HTTP/1.1 200"));
+    assert_eq!((flows("own").await.as_array().unwrap().len(), flows("loose").await.as_array().unwrap().len()), (3, 1));
+}

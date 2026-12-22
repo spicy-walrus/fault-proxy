@@ -77,7 +77,8 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 
 - **Target hosts**: hosts the proxy decrypts. Everything else is tunnelled without decryption.
 - **Session**: a named scope for one test or device. Holds armed rules, counters and the flow log. Sessions are
-  isolated by client: its own proxy port, WireGuard peer, source address, or an explicit `X-Fault-Session` header for browsers.
+  isolated by client: its own proxy port, WireGuard peer, source address, or an explicit `X-Fault-Session` header for browsers
+  (a client with a port or peer of its own can't pick another).
 - **Rule**: match → action, with limits. See [01 Rules](01-rules.md).
 - **Scenario**: a named, versioned bundle of rules loaded from a file and armed together.
 - **Expectation**: an assertion about traffic ("POST /x happened once with keys a, b"), checked on demand or at

@@ -1,0 +1,35 @@
+# Playwright beside fault-proxy, against a private HTTPS server. Run it with ./run.sh; explained in docs/containers.md.
+services:
+  origin:
+    image: node:24-bookworm@sha256:94e2ee3f505eff24c7ce2b866a6df9285f9652c42c9beefd1070ec3effc13e1f
+    init: true
+    command:
+      - sh
+      - -ec
+      - |
+        openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=shop.example.test -keyout /tmp/key.pem -out /cert/cert.pem \
+          -addext subjectAltName=DNS:shop.example.test -addext basicConstraints=critical,CA:FALSE
+        exec node /origin.mjs
+    volumes: ["./origin.mjs:/origin.mjs:ro", "cert:/cert"]
+    networks: { default: { aliases: [shop.example.test] } }
+    healthcheck: { test: [CMD, curl, -fsk, "https://localhost/"], interval: 1s, retries: 30 }
+
+  zesty:
+    build: ../..
+    environment: { SSL_CERT_EXTRA_FILE: /cert/cert.pem } # trust the origin's private certificate, besides the public CAs
+    volumes: ["zesty:/data", "cert:/cert:ro"]
+    depends_on: { origin: { condition: service_healthy } }
+
+  tests:
+    build: .
+    init: true
+    ipc: host # Chromium runs out of shared memory without it
+    network_mode: service:zesty # 127.0.0.1 is zesty's: its proxy ports and its control API
+    environment: { FAULT_PROXY_HOME: /zesty }
+    volumes:
+      - ../../adapters/npm:/repo/adapters/npm:ro
+      # Only the control secret: the volume also holds the CA's private key.
+      - { type: volume, source: zesty, target: /zesty/control-secret, read_only: true, volume: { subpath: control-secret } }
+    depends_on: { zesty: { condition: service_healthy } }
+
+volumes: { cert: , zesty: }

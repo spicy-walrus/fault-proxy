@@ -1318,3 +1318,22 @@ fn chance_repeats_after_a_reset() {
     e.reset(t);
     assert_eq!(run(&mut e), first);
 }
+
+#[test]
+fn a_turn_is_given_back_once_and_not_to_the_next_run() {
+    let (mut e, t0) = engine("version: 1\ntargets: [api.example.com]\nrules:\n  - { id: other, match: { path: /b }, respond: { status: 500 } }\n  - { id: r, match: { path: /a }, limits: { times: 1 }, respond: { status: 500 } }\n");
+    let hits = |e: &Engine| e.rules().iter().map(|r| r.hits).collect::<Vec<_>>();
+    let arm = e.arm_of("r").unwrap();
+    e.decide(&get("/b"), t0);
+    e.decide(&get("/a"), t0);
+    assert_eq!(hits(&e), [1, 1]);
+    e.give_back(arm, t0);
+    assert_eq!(hits(&e), [1, 0], "its own, and nobody else's");
+    e.give_back(arm, t0);
+    assert_eq!(hits(&e), [1, 0], "never below none");
+    let t1 = t0 + Duration::from_millis(10);
+    e.reset(t1);
+    e.decide(&get("/a"), t1);
+    e.give_back(arm, t0);
+    assert_eq!(hits(&e), [0, 1], "a late answer from the run before");
+}

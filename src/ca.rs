@@ -134,6 +134,7 @@ impl Ca {
         let mut params = CertificateParams::new(vec![host.clone()])?;
         params.distinguished_name.push(DnType::CommonName, &host);
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.use_authority_key_identifier_extension = true; // Python 3.13 and later require it
         let now = time::OffsetDateTime::now_utc();
         params.not_before = now - time::Duration::days(1);
         params.not_after = now + time::Duration::days(30); // Apple rejects server certificates valid for over 825 days
@@ -156,6 +157,7 @@ impl ResolvesServerCert for Ca {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use std::time::{Duration, SystemTime};
@@ -166,5 +168,39 @@ mod tests {
         assert!(fresh(t0, t0 + Duration::from_secs(19 * 24 * 3600)));
         assert!(!fresh(t0, t0 + LEAF_REFRESH), "20 days on: issue a new one (it would expire at 30)");
         assert!(!fresh(t0, t0 - Duration::from_secs(1)), "a clock that went backwards: reissue");
+    }
+
+    /// The authority key id of a leaf from this CA, and the CA's own subject key id.
+    fn key_ids(pem: &str) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+        use x509_parser::extensions::ParsedExtension::{AuthorityKeyIdentifier, SubjectKeyIdentifier};
+        let ca = Ca::from_pem(pem).unwrap();
+        let leaf = ca.leaf("api.example.test").unwrap();
+        let (_, leaf) = x509_parser::parse_x509_certificate(&leaf.cert[0]).unwrap();
+        let (_, ca) = x509_parser::parse_x509_certificate(ca.cert_der()).unwrap();
+        (
+            leaf.iter_extensions().find_map(|e| if let AuthorityKeyIdentifier(a) = e.parsed_extension() { a.key_identifier.as_ref().map(|k| k.0.to_vec()) } else { None }),
+            ca.iter_extensions().find_map(|e| if let SubjectKeyIdentifier(k) = e.parsed_extension() { Some(k.0.to_vec()) } else { None }),
+        )
+    }
+
+    /// Python 3.13 and later refuse a leaf that doesn't name its CA's key.
+    #[test]
+    fn a_leaf_names_its_cas_key() {
+        let (authority, subject) = key_ids(&generate_pem("test CA").unwrap());
+        assert!(authority.is_some());
+        assert_eq!(authority, subject);
+
+        // A CA whose key id was worked out another way (OpenSSL's is a SHA-1): its own id is used, not a new one.
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_identifier_method = rcgen::KeyIdMethod::PreSpecified(vec![7; 20]);
+        let (authority, subject) = key_ids(&(key.serialize_pem() + &params.self_signed(&key).unwrap().pem()));
+        assert_eq!((authority, subject), (Some(vec![7; 20]), Some(vec![7; 20])));
+
+        // One without a key id still issues leaves that name a key.
+        let cert = CertificateParams::default().self_signed(&key).unwrap();
+        let (authority, subject) = key_ids(&(key.serialize_pem() + &cert.pem()));
+        assert_eq!((authority.map(|id| id.len()), subject), (Some(20), None));
     }
 }

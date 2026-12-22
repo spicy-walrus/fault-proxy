@@ -385,7 +385,8 @@ impl<S: AsyncWrite + Unpin, F: Unpin> AsyncWrite for Watched<'_, S, F> {
     }
 }
 
-/// A client that refuses our certificate after the handshake leaves at once. One that stayed this long only never used the connection.
+/// A client that refuses our certificate after the handshake leaves at once. One that stayed this long, and leaves without an
+/// alert, only never used the connection.
 const UNUSED: Duration = Duration::from_secs(5);
 
 /// Counts what the client sends once the TLS handshake is over, and notes when that was.
@@ -444,8 +445,9 @@ where
     let served = TlsAcceptorLayer::new(tls).into_layer(http).serve(io).await;
     // A client can also refuse the certificate once the handshake is over (OkHttp's pins, newer curl): it leaves unheard.
     // No error, so no line in the log: a browser's spare connections end like this too.
-    if hello.load(Ordering::Relaxed) && sent.get().is_none_or(|(sent, since)| sent.read() == 0 && since.elapsed() < UNUSED) {
-        visit.handshake_failed(&host, served.as_ref().err().map(|e| &**e as _));
+    let alert = served.as_ref().err().and_then(|e| crate::devices::alert(&**e));
+    if hello.load(Ordering::Relaxed) && sent.get().is_none_or(|(sent, since)| sent.read() == 0 && (alert.is_some() || since.elapsed() < UNUSED)) {
+        visit.handshake_failed(&host, alert);
     }
     served.map_err(|e| anyhow!("{e}"))
 }

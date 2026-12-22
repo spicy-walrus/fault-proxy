@@ -179,16 +179,22 @@ fn handshake(port: &Value, config: &Arc<rustls::ClientConfig>) -> std::io::Resul
 
 /// The same, leaving only after `kept`.
 fn handshake_for(port: &Value, config: &Arc<rustls::ClientConfig>, kept: std::time::Duration) -> std::io::Result<()> {
+    let (mut sock, done) = shaken(port, config)?;
+    std::thread::sleep(kept);
+    sock.shutdown(std::net::Shutdown::Write)?;
+    let _ = sock.read_to_end(&mut Vec::new()); // until the daemon has read it
+    done.map(drop)
+}
+
+/// A TLS connection by the session's port, the handshake done or refused.
+fn shaken(port: &Value, config: &Arc<rustls::ClientConfig>) -> std::io::Result<(std::net::TcpStream, std::io::Result<rustls::ClientConnection>)> {
     let mut sock = std::net::TcpStream::connect(format!("127.0.0.1:{port}"))?;
     sock.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
     sock.write_all(b"CONNECT api.example.test:443 HTTP/1.1\r\n\r\n")?;
     sock.read_exact(&mut [0; 39])?;
     let mut tls = rustls::ClientConnection::new(config.clone(), "api.example.test".try_into().unwrap()).unwrap();
-    let done = tls.complete_io(&mut sock).map(drop);
-    std::thread::sleep(kept);
-    sock.shutdown(std::net::Shutdown::Write)?;
-    let _ = sock.read_to_end(&mut Vec::new()); // until the daemon has read it
-    done
+    let done = tls.complete_io(&mut sock).map(|_| tls);
+    Ok((sock, done))
 }
 
 fn trusting(roots: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
@@ -230,6 +236,22 @@ fn the_ca_folder_is_made_as_android_makes_it_and_goes_when_detached() {
     std::fs::write(b.ca_store().join("0.0"), "theirs").unwrap();
     detach();
     assert_eq!(std::fs::read_dir(b.ca_store()).unwrap().map(|f| f.unwrap().file_name()).collect::<Vec<_>>(), ["0.0"]);
+}
+
+#[test]
+fn an_attach_cut_off_between_the_push_and_the_link_leaves_nothing_after_detach() {
+    // The device goes away for a while, or only that one call fails.
+    for how in ["dead", "once"] {
+        let b = Bench::new(&format!("ca-cut-{how}"), &[EMULATOR]);
+        let d = b.serve();
+        b.ok(&d, &["session", "new", "a", "--port", "0"]);
+        std::fs::write(b.dir.join("bin/adb-ln-fails"), how).unwrap();
+        assert!(!b.run(&d.control, &["device", "attach", EMULATOR, "--session", "a", "--ca"]).status.success());
+        let _ = std::fs::remove_file(b.dir.join("bin/adb-dead"));
+        assert!(std::fs::read_dir(b.ca_store()).unwrap().next().unwrap().unwrap().file_name().to_string_lossy().contains("fault-proxy-new"), "{how}: pushed");
+        b.ok(&d, &["device", "detach", EMULATOR]);
+        assert_eq!(b.ca_folder(), None, "{how}");
+    }
 }
 
 #[test]
@@ -284,6 +306,14 @@ fn a_proxy_is_seen_on_an_android_whose_dump_has_no_proxy_lines_and_none_is_never
     let wifi = see("null\n", &dump(" HttpProxy: [192.0.2.9] 9090 xl="));
     assert!(wifi["status"] == "fail" && wifi["detail"].as_str().unwrap().contains("192.0.2.9:9090") && wifi["fix"].as_str().unwrap().contains("Wi-Fi"), "{wifi}");
     assert_eq!(see(":0\n", &dump(""))["status"], "ok", "the network in use is there, and names none");
+    // `settings delete` takes the setting away, not the proxy.
+    std::fs::write(b.dir.join("bin/adb-effect"), "10.0.2.2\n1\n").unwrap();
+    let deleted = see("null\n", &dump(""));
+    assert!(deleted["status"] == "fail" && deleted["detail"].as_str().unwrap().contains("10.0.2.2:1") && deleted["fix"].as_str().unwrap().ends_with("http_proxy :0"), "{deleted}");
+    std::fs::write(b.dir.join("bin/adb-effect"), "null\nnull\n").unwrap();
+    assert_eq!(see("null\n", &dump(""))["status"], "ok", "never set");
+    let half = format!("  Global proxy: none\n{}", dump(" HttpProxy: [192.0.2.9] 9090 xl="));
+    assert_eq!(see("null\n", &half)["status"], "fail", "one line doesn't speak for the network's own");
     for unknown in ["", "Active default network: none\n", "Active default network: 100\n", &dump(" HttpProxy: PAC Script: x")] {
         let c = see(":0\n", unknown);
         assert!(c["status"] == "warn" && c["problem"] == "This device's proxy can't be read.", "{unknown}: {c}");
@@ -300,6 +330,17 @@ fn a_connection_kept_open_unused_is_no_refusal() {
     assert!(failed().is_null(), "{}", failed());
     handshake_for(&made["port"], &b.trusting(), std::time::Duration::from_millis(1500)).unwrap();
     assert_eq!(failed()["host"], "api.example.test", "a slow refusal still counts");
+
+    // One that says what was wrong counts whenever it comes. Its alert follows a record it can't read.
+    let (mut sock, tls) = shaken(&made["port"], &b.trusting()).unwrap();
+    let mut tls = tls.unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5500));
+    tls.read_tls(&mut &[0x17, 3, 3, 0, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0][..]).unwrap();
+    tls.process_new_packets().unwrap_err();
+    tls.write_tls(&mut sock).unwrap();
+    sock.shutdown(std::net::Shutdown::Write).unwrap();
+    let _ = sock.read_to_end(&mut Vec::new());
+    assert!(failed()["alert"].is_string(), "{}", failed());
 }
 
 #[test]

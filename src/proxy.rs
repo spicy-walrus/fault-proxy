@@ -118,11 +118,11 @@ impl Shared {
         self.sessions.lock().ok().and_then(|mut s| s.record(instance, flow, started))
     }
 
-    /// A write held during a rule delay or connection setup is orphaned if its original session ended.
-    pub fn ended_since(&self, instance: u64) -> bool {
+    /// A write held during a rule delay or connection setup is orphaned if its original session ended or was reset.
+    pub fn ended_since(&self, instance: u64, started: Instant) -> bool {
         // A poisoned lock can't prove the session is still there: fail closed (the write is not sent).
         self.sessions.lock().map_or(true, |mut s| {
-            let gone = s.by_instance_mut(instance).is_none();
+            let gone = s.by_instance_mut(instance).is_none_or(|s| s.engine.before_reset(started));
             if gone {
                 s.orphaned += 1;
             }
@@ -591,7 +591,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     let write = engine::is_write(&method);
     // A refused write has no flow to record once its session, or its run, is over.
     let over_reply = |what: &str| json_response(StatusCode::FORBIDDEN, &format!(r#"{{"error":"blocked-by-fault-proxy","reason":"the session {what} before this write was sent"}}"#));
-    let ended_reply = || over_reply("ended");
+    let ended_reply = || over_reply("ended or was reset");
 
     let (decision, no_cache, capture) = {
         let mut sessions = shared.sessions.lock().map_err(|_| anyhow!("sessions lock poisoned"))?;
@@ -698,7 +698,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         };
         let req = request(reuse);
         if write {
-            req.extensions().insert(WriteSession(session));
+            req.extensions().insert(WriteSession(session, started));
         }
         req.extensions().insert_arc(progress.clone());
         let probe = reuse.filter(|_| bytes.is_empty()).map(|_| req.extensions().insert_arc(Arc::<Attempt>::default()));
@@ -802,7 +802,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 // Packet loss needs packets: a rule with loss_pct fails to deserialize (unknown field), so none gets here.
                 let upload_ms = t.up_kbps.map_or(0, |kbps| crate::rules::transfer_ms(bytes.len(), kbps));
                 tokio::time::sleep(Duration::from_millis(t.latency_ms.saturating_add(upload_ms))).await;
-                if write && shared.ended_since(session) {
+                if write && shared.ended_since(session, started) {
                     return Ok(ended_reply());
                 }
                 let resp = match forward(None).await {
@@ -835,7 +835,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             }
             Action::Forward(fw) => {
                 tokio::time::sleep(Duration::from_millis(fw.delay_ms)).await;
-                if write && shared.ended_since(session) {
+                if write && shared.ended_since(session, started) {
                     return Ok(ended_reply());
                 }
                 let mut resp = match forward(reusable.filter(|_| fw == Forward::default())).await {
@@ -967,7 +967,7 @@ impl Drop for Unanswered {
 }
 
 #[derive(Debug)]
-struct WriteSession(u64);
+struct WriteSession(u64, Instant);
 impl Extension for WriteSession {}
 
 #[derive(Debug, thiserror::Error)]
@@ -1025,7 +1025,7 @@ fn upstream_client(shared: &Arc<Shared>) -> Result<Upstream, BoxError> {
     let guard = HijackLayer::new(
         match_fn(move |req: &Request| {
             req.extensions().get_ref::<WriteSession>()
-                .is_some_and(|session| owner.upgrade().is_none_or(|shared| shared.ended_since(session.0)))
+                .is_some_and(|session| owner.upgrade().is_none_or(|shared| shared.ended_since(session.0, session.1)))
         }),
         service_fn(|_: Request| async { Err::<Response, _>(EndedWrite) }),
     );

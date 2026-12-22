@@ -334,6 +334,11 @@ fn contacts_backend(action: &Action) -> bool {
     }
 }
 
+/// Whether an `allow_writes` host is that other server, written out.
+fn names_server(host: Option<&str>, to: &Destination) -> bool {
+    host.is_some_and(|h| !h.starts_with("*.") && host_matches(h, &to.host))
+}
+
 /// The other server a rule sends to, if it does.
 fn reroute(action: &Action) -> Option<Destination> {
     let Action::Forward(fw) = action else { return None };
@@ -507,9 +512,16 @@ impl Engine {
         if !doc.allow_writes.is_empty() {
             out.push("allow_writes not applied (a running session keeps its write allowances; create the session with this document to use them)".into());
         }
+        out.extend(self.rule_warnings(&doc.rules));
+        out
+    }
+
+    /// Which of `rules` will never be served in this session, and why.
+    pub fn rule_warnings(&self, rules: &[Rule]) -> Vec<String> {
+        let mut out = Vec::new();
         // With no targets, a host is decrypted when any rule names it: a path-only rule then sees those hosts.
-        let some_host = self.rules.iter().any(|r| r.rule.matcher.host.is_some()) || doc.rules.iter().any(|r| r.matcher.host.is_some());
-        for (i, r) in doc.rules.iter().enumerate() {
+        let some_host = self.rules.iter().any(|r| r.rule.matcher.host.is_some()) || rules.iter().any(|r| r.matcher.host.is_some());
+        for (i, r) in rules.iter().enumerate() {
             let at = r.id.clone().unwrap_or_else(|| format!("rules[{i}]"));
             match &r.matcher.host {
                 None if self.targets.is_empty() && !some_host => {
@@ -518,10 +530,33 @@ impl Engine {
                 Some(h) if !self.targets.is_empty() && !self.targets.iter().any(|t| host_matches(t, h) || host_matches(h, t)) => {
                     out.push(format!("{at}: host {h} isn't one of this session's targets, so this rule never applies to it"))
                 }
+                _ if !self.may_ever_send(r) => out.push(format!(
+                    "{at}: it needs the backend, but matches only writes, and no allow_writes entry lets one through: the app gets a 403, never this fault. Answer here instead (respond, or fail with reset, close or hang), or create the session with allow_writes for it"
+                )),
                 _ => {}
             }
         }
         out
+    }
+
+    /// Whether some request that `r` matches could pass the write block, if its action needs that. Sure only when it says no.
+    fn may_ever_send(&self, r: &Rule) -> bool {
+        let methods = match &r.matcher.method {
+            Some(crate::rules::Methods::One(m)) => std::slice::from_ref(m),
+            Some(crate::rules::Methods::Many(m)) => m,
+            None => return true,
+        };
+        if !self.write_block || !contacts_backend(&r.action) || methods.iter().any(|m| !is_write(m)) {
+            return true;
+        }
+        let to = reroute(&r.action);
+        let host = |entry: Option<&str>| match (&to, entry, &r.matcher.host) {
+            (Some(to), entry, _) => names_server(entry, to),
+            (None, Some(entry), Some(host)) => host_matches(entry, host) || host_matches(host, entry),
+            _ => true,
+        };
+        let path = r.matcher.path.as_deref().and_then(|p| crate::rules::PathPattern::parse(p).ok());
+        self.allow_writes.iter().any(|(a, pattern)| host(a.host.as_deref()) && methods.iter().any(|m| a.method.contains(m)) && path.as_ref().is_none_or(|p| p.overlaps(pattern)))
     }
 
     /// Whether the write block stops `req` from reaching the backend. The one place this is decided for a target
@@ -539,7 +574,7 @@ impl Engine {
     /// Whether a rule may send `req` to `to` instead: a write needs an entry with that host written out. One for the real
     /// host, for any, or with a wildcard was not written with this server in mind, and a rule can be armed long after the entry.
     fn may_send_to(&self, req: &Request<'_>, to: &Destination) -> bool {
-        !self.write_block || !is_write(req.method) || self.granted(req, |host| host.is_some_and(|h| !h.starts_with("*.") && host_matches(h, &to.host)))
+        !self.write_block || !is_write(req.method) || self.granted(req, |host| names_server(host, to))
     }
 
     fn granted(&self, req: &Request<'_>, host: impl Fn(Option<&str>) -> bool) -> bool {

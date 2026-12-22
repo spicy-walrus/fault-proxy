@@ -1169,6 +1169,14 @@ async fn an_agent_is_told_when_a_fault_can_never_fire_and_when_an_argument_means
     assert!(elsewhere["warnings"][0].as_str().unwrap().contains("never applies") && elsewhere["session"] == "b", "{elsewhere}");
     assert_eq!(agent.call("scenario_arm", json!({"document": TARGET})).await.unwrap()["session"], "b");
 
+    // What a new session's document can't do is said at once, and only that.
+    let made = agent.call("session_create", json!({"name": "c", "use": false, "document": "version: 1\ntargets: [localhost]\nallow_writes: [{ method: POST, path: /ok }]\nrules:\n  - { id: lost, match: { host: other.example, path: /x }, respond: { status: 503 } }\n  - { id: fine, match: { method: POST, path: /ok }, throttle: { latency_ms: 1 } }\n"})).await.unwrap();
+    let said = made["warnings"].as_array().unwrap();
+    assert!(said.len() == 1 && said[0].as_str().unwrap().starts_with("lost: "), "{made}");
+    assert!(agent.call("session_create", json!({"name": "d", "use": false, "document": TARGET})).await.unwrap().get("warnings").is_none());
+    let late = agent.call("fault_delay", json!({"path": "/pay", "method": "POST", "ms": 10})).await.unwrap();
+    assert!(late["warnings"][0].as_str().unwrap().starts_with(&format!("{}: ", late["id"].as_str().unwrap())), "by the id it got: {late}");
+
     // Meant for another session, or a fault that would never stop: nothing is armed.
     let armed = async |s: &str| h.control.ok("GET", &format!("/v1/sessions/{s}/rules"), None).await.unwrap()["rules"].as_array().unwrap().len();
     let before = (armed("a").await, armed("b").await);
@@ -1178,6 +1186,30 @@ async fn an_agent_is_told_when_a_fault_can_never_fire_and_when_an_argument_means
     assert!(no.contains("`time`") && no.contains("times"), "what it does take: {no}");
     assert_eq!((armed("a").await, armed("b").await), before);
     assert!(agent.call("verify", json!({"session": "a"})).await.is_err(), "also a tool that takes nothing");
+    assert!(agent.call("verify", json!({"random_string": "x"})).await.is_ok(), "what some clients send to a tool that takes nothing");
+    assert!(agent.call("flows_list", json!({"random_string": "x"})).await.is_err());
+
+    // Nor does a value that means nothing, or two that exclude each other.
+    let before = armed("b").await;
+    for (tool, args, says) in [
+        ("fault_delay", json!({"path": "/x", "ms": 1, "phase": "respnse"}), "response"),
+        ("rule_arm", json!({"rule": {"match": {"path": "/x"}, "block": {}}, "position": "lats"}), "last"),
+        ("mock_response", json!({"path": "/x", "status": 200, "sequence": [{"status": 500}]}), "sequence"),
+        ("mock_response", json!({"path": "/x", "body": {}, "sequence": [{"status": 500}]}), "sequence"),
+        ("fault_flaky", json!({"path": "/x", "probability": 0.5, "status": 500, "kind": "reset"}), "kind"),
+        ("rules_explain", json!({"flow": 1, "headers": ["a: b"]}), "either"),
+        ("rules_explain", json!({"flow": 1, "body": "{}"}), "either"),
+    ] {
+        let no = agent.call(tool, args.clone()).await.unwrap_err();
+        assert!(no.contains(says), "{tool} {args}: {no}");
+    }
+    assert_eq!(armed("b").await, before);
+    for (phase, key) in [("request", "delay_ms"), ("response", "response_delay_ms")] {
+        let id = agent.call("fault_delay", json!({"path": "/x", "ms": 7, "phase": phase})).await.unwrap()["id"].clone();
+        let rules = h.control.ok("GET", "/v1/sessions/b/rules", None).await.unwrap();
+        let rule = rules["rules"].as_array().unwrap().iter().find(|r| r["id"] == id).unwrap();
+        assert!(rule.to_string().contains(&format!("\"{key}\":7")), "{phase}: {rule}");
+    }
 }
 
 #[tokio::test]
@@ -1203,6 +1235,7 @@ async fn an_agent_gets_each_reply_once_and_every_error_in_one_shape() {
         ("rule_arm", json!({"rule": "x"})),
         ("rule_disarm", json!({"id": "no-such"})),
         ("rule_disarm", json!({"id": "a b"})),
+        ("run_get", json!({"id": "0".repeat(32)})),
         ("rules_lint", json!({})),
         ("fault_status", json!({"path": "/x", "status": 503, "time": 1})),
         ("session_end", json!({"name": "lane", "har_share": true})),

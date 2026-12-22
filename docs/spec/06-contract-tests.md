@@ -188,6 +188,8 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 23. Every tool in [03](03-mcp.md)'s tables (not its planned list) is listed with the documented annotations.
 24. Shortcut tools arm exactly the rule they describe in their summary (match, action, status, limits).
 99. An agent keeps answers, reads one, changes the next and sees it served; what it sent isn't sent back. A run it starts is saved when it
-    ends it with the run's id, and read back without its flows. A daemon that can't save runs is not asked to. An argument a tool doesn't have is refused, and a fault that can never fire comes back with a warning.
+    ends it with the run's id, and read back without its flows. A daemon that can't save runs is not asked to. An argument a tool doesn't have is refused, and so are two that exclude each other. A fault that can never fire comes
+    back with a warning, from arming it or from the session made with it: its host is no target, or it needs the backend for a write that isn't allowed.
+    A daemon of another version is named.
 100. Every command and argument has a help text. The skill and the page on the MCP server name no command, flag or tool that doesn't exist, and the page lists every tool.
 25. **Planned**: outputs over the size cap are truncated with `truncated: true`.

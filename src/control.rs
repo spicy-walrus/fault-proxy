@@ -112,6 +112,9 @@ pub struct SessionCreated {
     /// With `capture_bodies`: to give back when the answers aren't wanted any more, as turning it on gives.
     #[serde(skip_serializing_if = "Option::is_none")]
     capture_turn: Option<u64>,
+    /// Rules of its document that will never be served in it, and why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
@@ -527,7 +530,9 @@ async fn route(req: Request, c: &Control) -> Response {
                 return problem(StatusCode::CONFLICT, e);
             }
             shared.retarget();
+            let mut warnings = Vec::new();
             if let Some(s) = g.get_mut(&req.name) {
+                warnings = s.engine.rule_warnings(&doc.rules);
                 s.engine.recording = recording;
                 capture_turn = (req.capture_bodies == Some(true)).then(|| s.capture_on());
                 crate::capture::add_keys(&mut s.redact, req.redact.unwrap_or_default());
@@ -539,7 +544,7 @@ async fn route(req: Request, c: &Control) -> Response {
                     s.listener = Some(tokio::spawn(crate::proxy::serve(l, shared.clone())).abort_handle());
                 }
             }
-            reply(StatusCode::CREATED, json!(SessionCreated { name: req.name, port, run_id, capture_turn }))
+            reply(StatusCode::CREATED, json!(SessionCreated { name: req.name, port, run_id, capture_turn, warnings }))
         }
         (&Method::DELETE, ["v1", "sessions", name]) => {
             let ended = {
@@ -614,10 +619,10 @@ async fn route(req: Request, c: &Control) -> Response {
             let first = !query.contains("position=last");
             let mut g = sessions!();
             let engine = &mut session!(g, name).engine;
-            let warnings = engine.arm_warnings(&rules::Document { rules: vec![rule.clone()], ..Default::default() });
-            match engine.arm(rule, first, now) {
+            match engine.arm(rule.clone(), first, now) {
                 Ok(id) => {
                     shared.retarget();
+                    let warnings = engine.rule_warnings(&[Rule { id: Some(id.clone()), ..rule }]);
                     let arm = engine.arm_of(&id);
                     reply(StatusCode::CREATED, json!({"id": id, "arm": arm, "warnings": warnings}))
                 }

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 pub const DEFAULT_CONTROL: &str = "127.0.0.1:8790";
@@ -73,6 +73,23 @@ impl Client {
         parse_response(&raw)
     }
 
+    /// Open a reply that keeps coming (`flows/stream`): its status, and its body to read as it arrives. Asked for over
+    /// HTTP/1.0, so the body is plain text without chunk framing, and ends with the connection. The caller sets the
+    /// deadlines.
+    pub async fn stream(&self, path: &str, last_event_id: Option<u64>) -> Result<(u16, BufReader<TcpStream>)> {
+        let mut sock = TcpStream::connect(self.addr).await.with_context(|| format!("fault-proxy is not listening on {}", self.addr))?;
+        let resume = last_event_id.map(|id| format!("Last-Event-ID: {id}\r\n")).unwrap_or_default();
+        sock.write_all(format!("GET {path} HTTP/1.0\r\nHost: {}\r\nAuthorization: Bearer {}\r\n{resume}\r\n", self.addr, self.secret).as_bytes()).await?;
+        let mut body = BufReader::new(sock);
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            if (&mut body).take(MAX_HEAD - head.len() as u64).read_until(b'\n', &mut head).await? == 0 {
+                bail!("malformed response");
+            }
+        }
+        Ok((status_of(std::str::from_utf8(&head)?)?, body))
+    }
+
     /// Like `call`, but a non-2xx status is an error carrying the problem detail.
     pub async fn ok(&self, method: &str, path: &str, body: Option<&str>) -> Result<Value> {
         let (status, value) = self.call(method, path, body).await?;
@@ -85,6 +102,9 @@ impl Client {
 
 /// The most of a control reply read (a HAR of 10,000 flows with captured bodies is well under this).
 const MAX_REPLY: usize = 256 * 1024 * 1024;
+
+/// The most of a streamed reply's head read.
+const MAX_HEAD: u64 = 64 * 1024;
 
 /// How long to wait for a reply: a `wait` for its own `timeout_ms` (default 5 s, at most 120 s) plus 10 s, anything
 /// else 60 s (a large HAR takes a moment to build).
@@ -104,11 +124,15 @@ fn deadline_for(method: &str, path: &str, body: Option<&str>) -> std::time::Dura
     }
 }
 
+fn status_of(head: &str) -> Result<u16> {
+    head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).ok_or_else(|| anyhow!("no status"))
+}
+
 /// Status and JSON body (or the raw text as a JSON string) of a raw HTTP/1.1 response.
 fn parse_response(raw: &[u8]) -> Result<(u16, Value)> {
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| anyhow!("the daemon stopped before it answered, so the outcome is unknown (a run being saved then may be in `runs list`)"))?;
     let head = std::str::from_utf8(&raw[..split])?;
-    let status: u16 = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).ok_or_else(|| anyhow!("no status"))?;
+    let status = status_of(head)?;
     let mut payload = raw[split + 4..].to_vec();
     let header = |name: &str| head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_ascii_lowercase()));
     if header("transfer-encoding").is_some_and(|v| v.contains("chunked")) {
@@ -589,6 +613,38 @@ mod tests {
                 true => assert_eq!(r.unwrap().0, 200, "exactly the limit is read"),
                 false => assert!(r.unwrap_err().to_string().contains("over 1 MB; not read"), "one byte over is refused"),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_is_read_as_it_comes_from_where_it_left_off() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let long = |len: usize| format!("HTTP/1.0 200 OK\r\n{}\r\n", format!("X-Pad: {}\r\n", "a".repeat(91)).repeat(len / 100));
+        for (since, reply, status) in [
+            (None, "HTTP/1.0 200 OK\r\nX: y\r\n\r\nfirst\n".to_string(), Some(200)),
+            (Some(7), "HTTP/1.0 404 Not Found\r\n\r\nfirst\n".to_string(), Some(404)),
+            (None, long(60_000) + "first\n", Some(200)),
+            (None, long(70_000) + "first\n", None), // a head with no end in sight
+            (None, "HTTP/1.0 200 OK\r\n".to_string(), None),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 4096];
+                let n = sock.read(&mut request).await.unwrap();
+                let _ = sock.write_all(reply.as_bytes()).await;
+                String::from_utf8_lossy(&request[..n]).into_owned()
+            });
+            let opened = tokio::time::timeout(std::time::Duration::from_secs(5), Client::new(addr, "x".into()).stream("/v1/s", since)).await.expect("a silent end is noticed");
+            assert_eq!(opened.as_ref().ok().map(|(s, _)| *s), status);
+            if let Ok((_, mut body)) = opened {
+                let mut line = String::new();
+                body.read_line(&mut line).await.unwrap();
+                assert_eq!(line, "first\n");
+            }
+            let resume = if since.is_some() { "Last-Event-ID: 7\r\n" } else { "" };
+            assert_eq!(server.await.unwrap(), format!("GET /v1/s HTTP/1.0\r\nHost: {addr}\r\nAuthorization: Bearer x\r\n{resume}\r\n"));
         }
     }
 

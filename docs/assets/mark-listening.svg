@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="zesty">
+ <style>
+  .s{stroke-dasharray:22 200;stroke-dashoffset:22;opacity:0;animation:run 3.6s ease-in-out infinite}
+  .d{transform-box:fill-box;transform-origin:center;animation:land 3.6s ease-in-out infinite}
+  .b{animation-delay:.35s}.c{animation-delay:.7s}
+  @keyframes run{0%{stroke-dashoffset:22;opacity:0}8%{opacity:1}42%{stroke-dashoffset:-100;opacity:1}46%,to{stroke-dashoffset:-100;opacity:0}}
+  @keyframes land{0%,36%,62%,to{transform:none}46%{transform:scale(1.5)}}
+  @media (prefers-reduced-motion:reduce){.s,.d{animation:none}}
+ </style>
+ <circle cx="128" cy="128" r="113" fill="#182C42" stroke="#FF9F1C" stroke-width="14"/>
+ <g transform="translate(128 128) scale(.84) translate(-128 -128)">
+  <g fill="#FF9F1C" stroke="#182C42" stroke-width="7" stroke-linejoin="round"><path d="M128 128L128 36A92 92 0 0 0 48.3 82Z"/><path d="M128 128L48.3 82A92 92 0 0 0 36 128Z"/><path d="M128 128L36 128A92 92 0 0 0 48.3 174Z"/><path d="M128 128L48.3 174A92 92 0 0 0 128 220Z"/></g>
+  <path fill="#FFF5D8" d="M128 36a92 92 0 0 1 0 184Z"/>
+  <path fill="none" stroke="#182C42" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" d="M128 84h34v28h40M128 128h64M128 172h28v-22h32"/>
+  <g fill="none" stroke="#30C9B3" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"><path class="s" pathLength="100" d="M128 84h34v28h40"/><path class="s b" pathLength="100" d="M128 128h64"/><path class="s c" pathLength="100" d="M128 172h28v-22h32"/></g>
+  <g fill="#30C9B3"><circle class="d" cx="202" cy="112" r="8"/><circle class="d b" cx="192" cy="128" r="8"/><circle class="d c" cx="188" cy="150" r="8"/></g>
+  <path stroke="#182C42" stroke-width="8" d="M128 36v184"/>
+ </g>
+</svg>

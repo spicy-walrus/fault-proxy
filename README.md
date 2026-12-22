@@ -1,6 +1,9 @@
 # zesty-fault-proxy
 
-<img src="docs/assets/trickle.svg" alt="Trickle: an hourglass with an orange slice on top, letting the juice through one drop at a time" width="128" align="right">
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/mark.svg">
+  <img src="docs/assets/mark-listening.svg" alt="The zesty mark: half an orange, half a network, in an orange ring" width="128" align="right">
+</picture>
 
 Make the first HTTPS request fail and the retry succeed. `fault-proxy` lets you test how a browser or mobile app handles errors, slow connections and unexpected responses. It runs on its own. Each test can have its own proxy port, rules and request log.
 
@@ -94,4 +97,4 @@ not packets: use `limits.probability` for a share of failed requests).
 - `wait` uses recent requests held in memory, including queries, header values and JSON bodies (credential-like headers, by name, keep only that they were sent: `Authorization`, `Cookie`, and names with `auth`, `token`, `key`, `secret`, `session` and the like; a custom name outside that list keeps its value); that history rolls over at 10,000 requests or roughly 8 MiB per session. Expectations (`verify`) count each request as it happens, so nothing rolls out of them.
 - Regular HAR files include literal paths and can include captured JSON when `--capture-bodies` is enabled. Redaction masks matching keys. `--share` omits bodies and masks likely IDs in paths. Review names, paths and rule IDs before sharing.
 
-[Device results](docs/verification.md) · [Security](SECURITY.md) · [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option. Contributions use the same terms.
+[How it works, in diagrams](docs/flows.md) · [Device results](docs/verification.md) · [Security](SECURITY.md) · [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option. Contributions use the same terms.

@@ -8,7 +8,7 @@ description = "Programmable HTTPS fault proxy for mobile and web tests, with a c
 repository = "https://github.com/spicy-walrus/zesty-fault-proxy"
 
 [workspace]
-exclude = ["spikes", "apps"]
+exclude = ["apps"]
 
 [dependencies]
 anyhow = "1.0.105"

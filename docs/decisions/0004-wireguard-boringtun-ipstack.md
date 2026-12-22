@@ -10,7 +10,7 @@ underlying libraries.
 **Decision.** boringtun 0.7 terminates WireGuard in userspace; decrypted packets go into ipstack 1.1 through
 an in-memory device, which yields ordinary async TCP and UDP streams. No `mitmproxy_rs` dependency.
 
-**Evidence** (`spikes/wg-hello`, `spikes/wg-relay`): a real iPhone and a real Android phone, using the official
+**Evidence** ([`spikes/wg-hello`](https://github.com/spicy-walrus/zesty-fault-proxy/tree/435a442/spikes/wg-hello), [`spikes/wg-relay`](https://github.com/spicy-walrus/zesty-fault-proxy/tree/435a442/spikes/wg-relay)): a real iPhone and a real Android phone, using the official
 WireGuard apps, ran normally through the relay (DNS, IPv4 and IPv6, several MB); an app known to ignore the
 Wi-Fi proxy sent its traffic through the tunnel; connection resets and HTTP-level rules were served to it.
 

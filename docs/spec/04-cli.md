@@ -113,7 +113,7 @@ program's arguments, given only when it undoes a change fault-proxy made: run it
 | The daemon | It answers. "Isn't running" only when nothing listens |
 | The CA and the control secret | They are there, whole, readable by you alone (`0600`), and the CA has 30 days or more left |
 | This Mac's own HTTP proxy | It is off, so that a test touches only its devices |
-| The macOS firewall | It lets devices and WireGuard reach this program |
+| The macOS firewall | It lets devices and WireGuard reach this program. Left out when the daemon is reached from this machine alone |
 | Each Android device's proxy, global or Wi-Fi | It is empty, or a live fault-proxy port on this machine. One that can't be read is a warning, never `ok` |
 | Each device that `device attach` changed | Its port is still live and, for a USB phone, `adb reverse` still carries it. The fix detaches only that one, since others may be in use |
 | Each WireGuard phone | Its settings name an address this machine has now (it may have several) and take IPv6 into the tunnel, the daemon serves it, and it has connected |

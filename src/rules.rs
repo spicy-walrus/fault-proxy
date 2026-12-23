@@ -365,7 +365,7 @@ pub fn raw_problems(rule: &Value, at: &str) -> Vec<String> {
     // Read as "not given", which matches everything.
     let matcher = rule.get("match").unwrap_or(&Value::Null);
     out.extend(empty_keys(matcher, &["host", "method", "path", "path_regex"]).map(|key| format!("{at}.match: {key} is empty: write it, or leave the line out to match any")));
-    // Gone in the version after 0.4.1.
+    // Gone in 0.5.0.
     let fail = rule.get("fail").unwrap_or(&Value::Null);
     if let Some(kind) = fail.get("kind").and_then(Value::as_str).filter(|k| ["tls_alert", "h2_rst_stream", "dns_fail"].contains(k)) {
         out.push(format!("{at}: fail.kind {kind} only ever closed the connection: write close"));

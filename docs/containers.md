@@ -3,7 +3,7 @@
 For CI jobs and services that run in containers. Each release has an image, for x86_64 and arm64:
 
 ```sh
-docker pull ghcr.io/spicy-walrus/zesty-fault-proxy:0.4.1
+docker pull ghcr.io/spicy-walrus/zesty-fault-proxy:0.5.0
 ```
 
 Name the version: `latest` moves with each release. The image holds one binary, runs as a non-root user (uid 65532) and has no
@@ -29,7 +29,7 @@ the same place in both and nothing is opened to other containers:
 ```yaml
 services:
   zesty:
-    image: ghcr.io/spicy-walrus/zesty-fault-proxy:0.4.1
+    image: ghcr.io/spicy-walrus/zesty-fault-proxy:0.5.0
     volumes: ["zesty:/data"]
   tests:
     image: your-tests

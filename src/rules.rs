@@ -577,7 +577,7 @@ fn check_forward(fw: &Forward) -> Vec<String> {
 
 /// Why `text` can never equal the host of a request: it isn't a name, `*.` and a name, or an IP address. A target like
 /// that would leave its host unread and its writes unblocked. The value itself is not echoed, as a URL can hold a password.
-fn host_problem(text: &str) -> Option<String> {
+pub(crate) fn host_problem(text: &str) -> Option<String> {
     if is_host(text) {
         return None;
     }

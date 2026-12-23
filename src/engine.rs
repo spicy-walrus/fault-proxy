@@ -357,6 +357,8 @@ pub struct Engine {
     pub last_armed: Instant,
     /// How many times the session was reset: a wait that started before a reset belongs to the run before it.
     pub resets: u64,
+    /// The number of the last change to its targets or to which rules are armed, or of its start: no other session has the same.
+    pub targets_rev: u64,
     /// The number of the last change to its rules: armed, disarmed, matched, or their counts reset.
     pub rules_rev: u64,
     /// The last reset: a request that began before it is none of this run's.
@@ -455,6 +457,9 @@ fn reroute(action: &Action) -> Option<Destination> {
     fw.to.as_deref().and_then(|to| crate::rules::destination(to).ok())
 }
 
+/// The one warning before anything is taken away that may keep a write in.
+pub const UNDONE: &str = "Undone, a write may reach the real API.";
+
 impl Engine {
     /// A session engine from a document. Rules keep file order; ids are generated where missing.
     pub fn new(doc: &Document, seed: u64, now: Instant) -> Result<Self, String> {
@@ -468,6 +473,7 @@ impl Engine {
             recorded: 0,
             seen_bytes: 0,
             resets: 0,
+            targets_rev: crate::flows::next_change(),
             rules_rev: crate::flows::next_change(),
             reset_at: None,
             requests: 0,
@@ -553,7 +559,7 @@ impl Engine {
         let new_ids = armed.iter().map(|a| a.id.clone()).collect();
         self.next_id = next;
         if !armed.is_empty() {
-            self.rules_rev = crate::flows::next_change();
+            self.list_changed();
         }
         self.rules.extend(armed);
         self.expectations.extend(expect);
@@ -579,7 +585,7 @@ impl Engine {
         self.rules.retain(|r| r.id != id);
         let gone = self.rules.len() != before;
         if gone {
-            self.rules_rev = crate::flows::next_change();
+            self.list_changed();
         }
         gone
     }
@@ -605,7 +611,7 @@ impl Engine {
     pub fn disarm_all(&mut self) {
         self.snapshot_rules(true, None);
         if !self.rules.is_empty() {
-            self.rules_rev = crate::flows::next_change();
+            self.list_changed();
         }
         self.rules.clear();
     }
@@ -678,7 +684,7 @@ impl Engine {
     /// What undoing any of its rules can let out. It rests on the session alone. Whatever is worked out from the rules has an
     /// exception: they share their counts among methods, and an upload is judged by the time it began.
     pub fn if_undone(&self) -> Option<&'static str> {
-        (self.targets.is_empty() || self.grants_writes()).then_some("Undone, a write may reach the real API.")
+        (self.targets.is_empty() || self.grants_writes()).then_some(UNDONE)
     }
 
     /// The same for all at once, if there are any.
@@ -714,7 +720,7 @@ impl Engine {
         let mut out = Vec::new();
         let new_targets: Vec<&String> = doc.targets.iter().filter(|t| !self.targets.iter().any(|x| x.eq_ignore_ascii_case(t))).collect();
         if !new_targets.is_empty() {
-            out.push(format!("targets not applied: {new_targets:?} (a running session keeps its targets; create the session with this document to use them)"));
+            out.push(format!("targets not applied: {new_targets:?} (a running session keeps its own: add one with `fault-proxy read HOST`)"));
         }
         if !doc.allow_writes.is_empty() {
             out.push("allow_writes not applied (a running session keeps its write allowances; create the session with this document to use them)".into());
@@ -806,6 +812,47 @@ impl Engine {
     /// The session's own list of targets, not the hosts that rules name.
     pub fn targets(&self) -> &[String] {
         &self.targets
+    }
+
+    /// The target that is `host`, in whatever spelling.
+    pub fn target(&self, host: &str) -> Option<usize> {
+        self.targets.iter().position(|t| host_matches(t, host) && host_matches(host, t))
+    }
+
+    /// Read `host` from now on. Gives what the list has gained. With the first target it takes in every host that a rule names, over or
+    /// not: they were read for that alone, and with a list of its own a session reads no other.
+    pub fn add_target(&mut self, host: &str) -> Vec<String> {
+        if self.target(host).is_some() {
+            return Vec::new();
+        }
+        let had = self.targets.len();
+        if had == 0 {
+            self.targets = self.hosts();
+        }
+        if self.target(host).is_none() {
+            self.targets.push(host.to_string());
+        }
+        self.list_changed();
+        self.targets[had..].to_vec()
+    }
+
+    /// Take the target `host` away. Without any left, the hosts that its rules name are read again.
+    pub fn remove_target(&mut self, host: &str) -> bool {
+        let Some(i) = self.target(host) else { return false };
+        self.targets.remove(i);
+        self.list_changed();
+        true
+    }
+
+    /// Its targets, or which rules are armed: what adding or taking away a target does depends on both.
+    fn list_changed(&mut self) {
+        self.targets_rev = crate::flows::next_change();
+        self.rules_rev = self.targets_rev;
+    }
+
+    /// Which of its own rules will never be served, and why.
+    pub fn idle_rules(&self) -> Vec<String> {
+        self.rule_warnings(&self.armed_rules().into_iter().map(|(at, rule)| Rule { id: Some(at.id), ..rule }).collect::<Vec<_>>())
     }
 
     /// An id for the next `fail`, never given before in this session.

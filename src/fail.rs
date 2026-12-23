@@ -332,10 +332,13 @@ fn fits(ask: &Ask) -> Result<(), String> {
 /// The target it is for. Only the session's own list counts: a host that a rule names is a target only while that rule is armed.
 fn host(ask: &Ask, s: &Session) -> Result<String, String> {
     let targets = s.engine.targets();
+    // What was asked for may come from anywhere: only a plain host goes into a command that a person is told to run.
+    let host = ask.host.as_deref().filter(|h| !h.starts_with('*') && crate::rules::host_problem(h).is_none()).unwrap_or("HOST");
+    let read = format!("a person runs `fault-proxy --session {} read {host}`, an agent makes a session whose document lists it in targets", s.name);
     match (&ask.host, targets) {
-        (_, []) => Err(format!("session {} has no targets, so nothing in it can fail: create a session whose document lists the API's host in targets", s.name)),
+        (_, []) => Err(format!("session {} has no targets, so nothing in it can fail. To name your API's host, {read}", s.name)),
         (Some(h), _) if s.engine.is_target(h) => Ok(h.to_ascii_lowercase()),
-        (Some(h), _) => Err(format!("{h} is no target of session {}: it has {}", s.name, targets.join(", "))),
+        (Some(h), _) => Err(format!("{h} is no target of session {}: it has {}. To read it too, {read}", s.name, targets.join(", "))),
         (None, [one]) => Ok(one.clone()),
         (None, _) => Err(format!("which host? This session has {}", targets.join(", "))),
     }
@@ -503,7 +506,7 @@ mod tests {
             (&two, json!({"what": "slow"}), "which host? This session has api.example.com, b.example.com. And how many seconds?"),
             (&two, json!({"what": "payment"}), "And which path?"),
             (&one, json!({"what": "empty-list"}), "And which list?"),
-            (&one, json!({"what": "error", "host": "other.example", "status": 503}), "other.example is no target of session default: it has api.example.com. And which path?"),
+            (&one, json!({"what": "error", "host": "other.example", "status": 503}), "other.example is no target of session default: it has api.example.com. To read it too, a person runs `fault-proxy --session default read other.example`, an agent makes a session whose document lists it in targets. And which path?"),
             // GET would leave the app's own request to go through for real.
             (&pays, json!({"what": "error", "path": "/v1/payments", "status": 503}), "which method? This session lets some writes through"),
             (&pays, json!({"what": "slow", "path": "/v1/paymets", "seconds": 3}), "which method?"),

@@ -1,6 +1,6 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
-  import { hostOf } from "./reads.ts";
+  import { hostOf, remembered } from "./reads.ts";
 
   interface Props {
     /** What the session was told to read. */
@@ -12,9 +12,8 @@
   }
   let { targets, told, onread, onstop }: Props = $props();
 
-  // Only a help for the next start: the person still sends it.
-  const LAST = "api";
-  let text = $state(localStorage.getItem(LAST) ?? "");
+  const before = $derived(remembered().filter(h => !targets.includes(h)));
+  let text = $state("");
   const host = $derived(hostOf(text));
   let wrong = $state(false);
 
@@ -22,7 +21,6 @@
     e.preventDefault();
     wrong = !host;
     if (!host) return;
-    localStorage.setItem(LAST, host);
     onread(host);
     text = "";
   }
@@ -38,6 +36,9 @@
     </ul>
   {:else}
     <p class="quiet">Until zesty knows it, it lets everything pass by unread, and you can’t fail or change anything here.</p>
+  {/if}
+  {#if before.length}
+    <p class="before"><span>From before:</span>{#each before as host (host)}<button type="button" onclick={() => onread(host)}>Read {host}</button>{/each}</p>
   {/if}
   <div class="field">
     <input type="text" bind:value={text} oninput={() => (wrong = false)} placeholder={targets.length ? "Another address" : "api.example.com"} aria-label="Address of the API" aria-invalid={wrong} spellcheck="false" autocomplete="off" autocapitalize="off" />
@@ -94,6 +95,14 @@
     min-height: 28px;
     padding: 0 10px;
     font-size: 13px;
+  }
+  .before {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 12px;
+    overflow-wrap: anywhere;
   }
   .field {
     display: flex;

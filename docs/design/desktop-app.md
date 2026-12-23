@@ -196,7 +196,7 @@ flowchart TD
 
 ### Adding a device
 
-One question, "What are you testing?", picks the guide. Setup ends on proof, a decrypted request from that device, and never on a
+One question, "Where does your app run?", picks the guide ("What are you testing?" with a zesty that can't be told what to read). Setup ends on proof, a decrypted request from that device, and never on a
 Done button.
 
 ```mermaid
@@ -330,9 +330,10 @@ All of it comes from three requests every two seconds, however many sessions the
 ## Which API is tested
 
 Without a host to read, zesty lets everything pass by, and there is nothing to fail or change. So the first screen asks "Which address does your app talk to?" above
-the six choices. A pasted link will do; the last answer is filled in at the next start, but never sent by itself. It can be skipped, as many testers don't know the
-address: once the app is connected, the empty list shows the hosts that passed by, each with **Read it**, and the details of an unread request have "Read this host".
-Both say that what an app changed there really happened. In all three places the host goes to the session that is open, `default` too, and the app says what follows:
+the six choices. A pasted link will do. zesty forgets its hosts when it is started again, so the app remembers the last five, on this Mac only, and offers each with
+one press; none is added by itself, and one taken away is forgotten. It can be skipped, as many testers don't know the
+address: once the app is connected, the empty list shows the hosts it didn't read, each with **Read it** (also those it refused: unread, zesty connects to no private address), and the details of an unread request have "Read this host".
+Both say that what an app changed at a host that passed by really happened. In all three places the host goes to the session that is open, `default` too, and the app says what follows:
 "zesty reads api.example.com from now on, and blocks its writes."
 
 - **Nothing is asked if no write can get out by it.** If the session allows some writes, a further host can let one out (it may use up a one-time fault), and zesty

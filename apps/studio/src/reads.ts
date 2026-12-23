@@ -16,12 +16,41 @@ export function hostOf(text: string): string | null {
   return /^(\*\.)?[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*$/.test(host) ? host : null;
 }
 
-/** The hosts of connections that passed by unread and aren't read by now, the most used first. */
-export function passedBy(rows: Flow[], targets: string[]): [host: string, times: number][] {
-  const times = new Map<string, number>();
-  for (const f of rows) if (unread(f) && !targets.includes(f.host)) times.set(f.host, (times.get(f.host) ?? 0) + 1);
-  return [...times].sort((a, b) => b[1] - a[1]);
+/** A connection that zesty didn't read, and would if it was told to. One to a private address, or to a name it can't find, it refuses unread. */
+export const readable = (f: Flow) => unread(f) || (f.outcome === "refused" && !f.method);
+
+export interface Missed {
+  host: string;
+  times: number;
+  /** None got through, so nothing was changed there. */
+  refused: boolean;
 }
+
+/** The hosts of connections that weren't read, and aren't by now, the most used first. */
+export function passedBy(rows: Flow[], targets: string[]): Missed[] {
+  const all = new Map<string, Missed>();
+  for (const f of rows)
+    if (readable(f) && !targets.includes(f.host)) {
+      const { times, refused } = all.get(f.host) ?? { times: 0, refused: true };
+      all.set(f.host, { host: f.host, times: times + 1, refused: refused && !unread(f) });
+    }
+  return [...all.values()].sort((a, b) => b.times - a.times);
+}
+
+/** `hosts` with `host` as the newest of the few that are remembered. */
+export const remember = (hosts: string[], host: string) => [host, ...hosts.filter(h => h !== host)].slice(0, 5);
+
+const KEPT = "apis";
+/** The addresses that somebody typed or picked on this Mac: only offered again, never sent by themselves. A restarted zesty has forgotten them. */
+export function remembered(): string[] {
+  try {
+    const hosts: unknown = JSON.parse(localStorage.getItem(KEPT) ?? "[]");
+    return Array.isArray(hosts) ? hosts.filter(h => typeof h === "string" && hostOf(h) === h) : [];
+  } catch {
+    return [];
+  }
+}
+export const keep = (hosts: string[]) => localStorage.setItem(KEPT, JSON.stringify(hosts));
 
 export const and = (names: string[]) => (names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`);
 

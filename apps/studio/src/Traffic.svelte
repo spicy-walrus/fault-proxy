@@ -16,7 +16,7 @@
   import { KEEP, find, merge } from "./flows.ts";
   import { matches, unread, words, type Kind } from "./list.ts";
   import { story } from "./recover.ts";
-  import { and, passedBy, reading, type Read } from "./reads.ts";
+  import { and, keep, passedBy, readable, reading, remember, remembered, type Read } from "./reads.ts";
   import type { About } from "./setup.ts";
   import Rules from "./Rules.svelte";
   import { handled, isOwn, known, letsOut, listed, once, usedUp, waits, type Earlier, type Held, type Rule } from "./rules.ts";
@@ -62,7 +62,9 @@
   let all = $state(false);
   const passed = $derived(rows.filter(unread));
   const wanted = $derived(words(query));
-  const read = $derived(passed.length && !all ? rows.filter(f => !unread(f)) : rows);
+  // Not one request was read: then the hosts are offered instead of the rows.
+  const nothing = $derived(rows.length > 0 && !all && rows.every(readable));
+  const read = $derived(nothing ? [] : passed.length && !all ? rows.filter(f => !unread(f)) : rows);
   const shown = $derived(wanted.length || kind !== "all" ? read.filter(f => matches(f, wanted, kind)) : read);
   const searching = $derived(shown.length !== read.length || !!wanted.length || kind !== "all");
   // How many hosts, only when it is said.
@@ -79,7 +81,7 @@
     reach();
   }
 
-  const missed = $derived(passedBy(passed, about?.targets ?? []));
+  const missed = $derived(passedBy(rows, about?.targets ?? []));
   // What came of the last host that zesty was asked to read, in words.
   let news = $state("");
   // This session allows some writes: then a host doesn't end the question.
@@ -104,8 +106,10 @@
         news = "The hosts of this session have changed in the meantime. Look again.";
         return false;
       }
+      keep(stop ? remembered().filter(h => h !== host) : remember(remembered(), host));
+      const already = !stop && got.targets.length === about!.targets.length;
       about = { ...about!, targets: got.targets, rev: got.rev };
-      news = !stop ? reading(host, got.grants) : got.hosts.includes(host) ? `A rule still names ${host}, so zesty goes on reading it until that rule is undone.` : `zesty doesn’t read ${host} in this session any more.`;
+      news = already ? `zesty reads ${host} already.` : !stop ? reading(host, got.grants) : got.hosts.includes(host) ? `A rule still names ${host}, so zesty goes on reading it until that rule is undone.` : `zesty doesn’t read ${host} in this session any more.`;
       return true;
     } catch (why) {
       if (at === session) news = UNREAD[why as Problem];
@@ -559,17 +563,17 @@
       <ChangeAnswer flow={selected} next={newer(rows, past ?? selected)} wait={!!past} {session} ended={link === "end" || link === "missing"} {stale} onarmed={armed} ondirty={d => (dirty = d)} onclose={close} />
     </Panel>
   {:else if panel && selected}
-    <Detail flow={selected} told={news} onread={unread(selected) && about?.rev != null && !about.targets.includes(selected.host) ? () => void readHost(selected!.host, false, null) : undefined} mine={!!selected.rule && mineHere.has(selected.rule)} onclose={close} onfail={() => open("fail")} onchange={() => open("change")} />
+    <Detail flow={selected} told={news} onread={readable(selected) && about?.rev != null && !about.targets.includes(selected.host) ? () => void readHost(selected!.host, false, null) : undefined} mine={!!selected.rule && mineHere.has(selected.rule)} onclose={close} onfail={() => open("fail")} onchange={() => open("change")} />
   {/if}
   {#if rows.length && !read.length && !panel}
     <div class="empty">
-      <p>zesty has read nothing yet: {plural(passed.length, "connection")} passed by unread.{about?.rev == null ? " It reads only the hosts that this session’s targets or rules name." : " What an app changed there really happened."}</p>
+      <p>zesty has read nothing yet: {[passed.length && `${plural(passed.length, "connection")} passed by unread`, rows.length > passed.length && `${plural(rows.length - passed.length, "connection")} refused`].filter(Boolean).join(", ")}.{about?.rev == null ? " It reads only the hosts that this session’s targets or rules name." : passed.length ? " What an app changed where it passed by really happened." : ""}</p>
       {#if about?.rev != null}
         {#if missed.length}
           <h2>Which of these does your app talk to?</h2>
           <ul>
-            {#each missed.slice(0, 8) as [name, times] (name)}
-              <li><code>{name}</code><small>{plural(times, "connection")}</small><button onclick={() => void readHost(name, false, null)} aria-label="Read {name}">Read it</button></li>
+            {#each missed.slice(0, 8) as { host: name, times, refused } (name)}
+              <li><code>{name}</code><small>{plural(times, "connection")}{refused ? ", refused" : ""}</small><button onclick={() => void readHost(name, false, null)} aria-label="Read {name}">Read it</button></li>
             {/each}
           </ul>
           <p>Pick only your own API: another service may refuse to work while zesty reads it.</p>

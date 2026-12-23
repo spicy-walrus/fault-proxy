@@ -525,7 +525,7 @@ fn check_rule(rule: &Rule, place: &str) -> Vec<String> {
 }
 
 /// The longest wait a rule can ask for: 10 minutes.
-const MAX_WAIT_MS: u64 = 600_000;
+pub const MAX_WAIT_MS: u64 = 600_000;
 
 fn check_fail(f: &Fail) -> Vec<String> {
     let mut out = Vec::new();

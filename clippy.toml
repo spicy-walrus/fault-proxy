@@ -1,0 +1,3 @@
+disallowed-methods = [
+  { path = "serde_json::Map::remove", reason = "it moves the last key into the gap: shift_remove keeps the order people wrote" },
+]

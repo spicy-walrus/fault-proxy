@@ -907,7 +907,7 @@ async fn route(req: Request, c: &Control) -> Response {
             match found {
                 Some(c) => reply(StatusCode::OK, serde_json::to_value(c.redacted_again(&keys)).unwrap_or_default()),
                 None if !capturing => problem(StatusCode::NOT_FOUND, format!("session {name} keeps no answers: turn capture on, and make the app ask again")),
-                None => problem(StatusCode::NOT_FOUND, format!("no captured body for flow {id}: only forwarded JSON responses up to 256 KB, last 50 kept")),
+                None => problem(StatusCode::NOT_FOUND, format!("no captured body for flow {id}: only the API's own JSON answers up to 256 KB are kept, the last 50, and none slowed by down_kbps")),
             }
         }
         (&Method::POST, ["v1", "sessions", name, "flows", id, "change"]) => {
@@ -935,7 +935,7 @@ async fn route(req: Request, c: &Control) -> Response {
             }
             if change.body.is_some() && kept.is_none() {
                 return problem(StatusCode::CONFLICT, if capturing {
-                    format!("no answer is kept for flow {id}, so only its status can be changed: only the last 50 forwarded JSON answers up to 256 KB are")
+                    format!("no answer is kept for flow {id}, so only its status can be changed: only the API's own JSON answers up to 256 KB are, the last 50, and none slowed by down_kbps")
                 } else {
                     format!("session {name} doesn't keep answers: turn it on (CLI: capture on), then make the app ask again")
                 });
@@ -957,7 +957,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 (_, _, true) => "every request like it is answered with this and not sent, until you undo it: an app may retry after an error",
                 (_, _, false) => "the next request like it is answered with this and not sent; the one after that goes to the API, if allow_writes allows it",
             };
-            let mut out = ChangeReply { how: if instead { "instead" } else { "next_answer" }, until_undone, note: format!("{note}{}", if json_edited { ". The JSON arrives on one line, its keys may come in another order." } else { "" }), rule: rule.clone(), id: None, arm: None, replaced: None };
+            let mut out = ChangeReply { how: if instead { "instead" } else { "next_answer" }, until_undone, note: format!("{note}{}", if json_edited { ". The JSON arrives on one line." } else { "" }), rule: rule.clone(), id: None, arm: None, replaced: None };
             if !change.arm {
                 return reply(StatusCode::OK, json!(out));
             }

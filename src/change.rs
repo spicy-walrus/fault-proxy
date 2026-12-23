@@ -125,7 +125,7 @@ impl Edit {
     fn compare(&mut self, at: &mut Vec<String>, old: &Value, new: &Value, in_list: bool) -> Result<(), String> {
         match (old, new) {
             _ if alike(old, new) => {}
-            (Value::Object(o), Value::Object(n)) if !in_list || o.keys().eq(n.keys()) => {
+            (Value::Object(o), Value::Object(n)) if !in_list || o.len() == n.len() && o.keys().all(|k| n.contains_key(k)) => {
                 for key in o.keys().filter(|k| !n.contains_key(*k)) {
                     self.exists(at, key, true);
                     self.patch(at, key, Value::Null);
@@ -134,11 +134,8 @@ impl Edit {
                     match o.get(key) {
                         Some(old) => within(at, key, |at| self.compare(at, old, value, in_list))?,
                         None => {
-                            // A merge patch would make a parent that is gone: another of its fields shows that it isn't.
-                            match o.keys().next() {
-                                Some(other) => self.exists(at, other, true),
-                                None => self.equals(at, old),
-                            }
+                            // A merge patch would make a parent that is gone, or is no object any more.
+                            self.check(at, |c| (c.exists, c.object) = (Some(true), true));
                             // Added by the merge, then given its value: a merge patch can't carry a null.
                             self.patch(at, key, json!(true));
                             within(at, key, |at| self.set(at, value));
@@ -328,13 +325,13 @@ mod tests {
         after(&|v| v["bills"] = json!([]));
         after(&|v| v["note"] = Value::Null);
         after(&|v| v["odd"] = json!("now set"));
-        after(&|v| drop(v.as_object_mut().unwrap().remove("bills")));
-        after(&|v| drop(v["user"].as_object_mut().unwrap().remove("name")));
+        after(&|v| drop(v.as_object_mut().unwrap().shift_remove("bills")));
+        after(&|v| drop(v["user"].as_object_mut().unwrap().shift_remove("name")));
         after(&|v| v["user"]["extra"] = json!({"a": null, "b": [null]}));
         after(&|v| *v = json!([1]));
         after(&|v| { v["bills"][0]["due"] = json!(11); v["bills"][1]["due"] = json!(10); });
         after(&|v| v["bills"][0]["due"] = json!(20));
-        after(&|v| { v["user"]["name"] = json!(7); v["bills"][0]["due"] = json!(0); v["new"] = Value::Null; v.as_object_mut().unwrap().remove("note"); });
+        after(&|v| { v["user"]["name"] = json!(7); v["bills"][0]["due"] = json!(0); v["new"] = Value::Null; v.as_object_mut().unwrap().shift_remove("note"); });
         // The rest of the next answer is the API's, not the kept copy's.
         let next = json!({"user": {"email": "new@example.test", "name": "Kim"}, "bills": [], "note": "later"});
         assert_eq!(next_answer(&real, &next, |v| v["note"] = json!("edited")).unwrap(), json!({"user": {"email": "new@example.test", "name": "Kim"}, "bills": [], "note": "edited"}));
@@ -342,14 +339,30 @@ mod tests {
     }
 
     #[test]
+    fn a_new_field_needs_its_parent_and_none_of_its_neighbours() {
+        let add = |real: Value, next: Value| {
+            std::panic::catch_unwind(|| next_answer(&real, &next, |v| v["user"]["new"] = json!(true)).unwrap()["user"].clone()).ok()
+        };
+        for (was, now) in [(json!({"z": 1, "a": 2}), json!({"a": 2})), (json!({"a": 2, "z": 1}), json!({"a": 2})), (json!({"a": 2, "z": 1}), json!({"z": 1})), (json!({}), json!({"a": 1})), (json!({"a": 1}), json!({}))] {
+            let mut want = now.clone();
+            want["new"] = json!(true);
+            assert_eq!(add(json!({"user": was}), json!({"user": now})), Some(want), "{was} then {now}");
+        }
+        // A merge patch would make an object of these.
+        for next in [json!({}), json!({"user": null}), json!({"user": "gone"}), json!({"user": [1]})] {
+            assert_eq!(add(json!({"user": {"a": 1}}), next.clone()), None, "{next}");
+        }
+    }
+
+    #[test]
     fn a_change_that_would_serve_a_mask_is_refused_and_says_where() {
         let real = json!({"bills": [{"id": 1, "card": "4111"}, {"id": 2, "card": "4222"}], "plain": [{"a": 1}, {"a": 2}]});
         let refused = next_answer(&real, &real, |v| drop(v["bills"].as_array_mut().unwrap().pop())).unwrap_err();
         assert!(refused.contains("fill in /bills/0/card"), "{refused}");
-        let refused = next_answer(&real, &real, |v| drop(v["bills"][1].as_object_mut().unwrap().remove("id"))).unwrap_err();
+        let refused = next_answer(&real, &real, |v| drop(v["bills"][1].as_object_mut().unwrap().shift_remove("id"))).unwrap_err();
         assert!(refused.contains("fill in /bills/1/card"), "{refused}");
         assert_eq!(next_answer(&real, &real, |v| drop(v["plain"].as_array_mut().unwrap().remove(0))).unwrap()["plain"], json!([{"a": 2}]), "nothing hidden in this one");
-        assert_eq!(next_answer(&real, &real, |v| drop(v["plain"][0].as_object_mut().unwrap().remove("a"))).unwrap()["plain"], json!([{}, {"a": 2}]));
+        assert_eq!(next_answer(&real, &real, |v| drop(v["plain"][0].as_object_mut().unwrap().shift_remove("a"))).unwrap()["plain"], json!([{}, {"a": 2}]));
         // The API's list has changed since: neither a new list nor an edited item goes over it.
         let grown = json!({"plain": [{"a": 0}, {"a": 1}, {"a": 2}]});
         let on_grown = |edit: &dyn Fn(&mut Value)| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| next_answer(&real, &grown, edit))).is_err();
@@ -405,10 +418,19 @@ mod tests {
         };
         assert_eq!(checks(json!({"a": 1}), json!({"a": 2})), Vec::<String>::new(), "no list, nothing to mistake");
         assert_eq!(checks(json!([1, 2]), json!([1, 3])), ["/1 is there", "/2 is not", "/1 = 2"]);
+        let sets = |old: Value, new: Value| {
+            let mut e = Edit::default();
+            e.compare(&mut Vec::new(), &old, &new, false).unwrap();
+            e.set.into_iter().map(|s| s.pointer).collect::<Vec<_>>()
+        };
+        let row = json!([{"a": 1, "b": 2, "c": 3}]);
+        assert_eq!(sets(row.clone(), json!([{"c": 3, "b": 5, "a": 1}])), ["/0/b"], "an editor may write its keys in another order");
+        assert_eq!(sets(row.clone(), json!([{"a": 1, "b": 5}])), ["/0"]);
+        assert_eq!(sets(row, json!([{"a": 1, "b": 5, "d": 3}])), ["/0"]);
         assert_eq!(checks(json!([{"x": 1.0}, [1.0], 1]), json!([{"x": 1}, [1], 2])), ["/2 is there", "/3 is not", "/2 = 1"], "only the edited one, however the others are written");
         assert_eq!(
             checks(json!([{"id": 7, "card": REDACTED, "none": null, "due": 1, "tags": ["a", REDACTED, "c"]}]), json!([{"id": 7, "card": REDACTED, "none": null, "due": 2, "tags": ["a", REDACTED, "x"]}])),
-            ["/0 is there", "/1 is not", "/0 has 5 fields", "/0/card is there", "/0/due = 1", "/0/id = 7", "/0/none = null", "/0/tags/2 is there", "/0/tags/3 is not", "/0/tags/0 = \"a\"", "/0/tags/1 is there", "/0/tags/2 = \"c\""]
+            ["/0 is there", "/1 is not", "/0 has 5 fields", "/0/id = 7", "/0/card is there", "/0/none = null", "/0/due = 1", "/0/tags/2 is there", "/0/tags/3 is not", "/0/tags/0 = \"a\"", "/0/tags/1 is there", "/0/tags/2 = \"c\""]
         );
     }
 
@@ -431,8 +453,8 @@ mod tests {
         for (what, edit) in [
             ("one field more", (&|row: &mut Value| row["more"] = json!(1)) as &dyn Fn(&mut Value)),
             ("one more inside", &|row: &mut Value| row["sub"]["more"] = json!(1)),
-            ("a hidden one gone", &|row: &mut Value| drop(row.as_object_mut().unwrap().remove("card"))),
-            ("a hidden one gone and another there", &|row: &mut Value| { row.as_object_mut().unwrap().remove("card"); row["cards"] = json!("4111"); }),
+            ("a hidden one gone", &|row: &mut Value| drop(row.as_object_mut().unwrap().shift_remove("card"))),
+            ("a hidden one gone and another there", &|row: &mut Value| { row.as_object_mut().unwrap().shift_remove("card"); row["cards"] = json!("4111"); }),
             ("a null that has a value now", &|row: &mut Value| row["note"] = json!("late")),
         ] {
             assert!(!lands(edit), "{what}");

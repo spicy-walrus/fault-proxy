@@ -293,7 +293,7 @@ mod tests {
         let session = |on: bool| (200, json!({"capture_bodies": on}));
         let none = || (404, json!({"detail": SECRET}));
         for (replies, found) in [
-            (vec![(200, json!({"body": {"n": 10.0, "long": 9_007_199_254_740_993_u64}, "redacted": []}))], Ok(Answer::Kept { text: "{\n  \"long\": 9007199254740993,\n  \"n\": 10.0\n}".into() })),
+            (vec![(200, json!({"body": {"n": 10.0, "long": 9_007_199_254_740_993_u64}, "redacted": []}))], Ok(Answer::Kept { text: "{\n  \"n\": 10.0,\n  \"long\": 9007199254740993\n}".into() })),
             (vec![none(), session(true)], Ok(Answer::None)),
             (vec![none(), session(false)], Ok(Answer::Off)),
             (vec![none(), none()], Err(Problem::Ended)),

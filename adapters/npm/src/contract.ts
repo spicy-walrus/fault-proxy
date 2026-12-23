@@ -3,10 +3,10 @@
  * Exactly one action per rule; the key names it (`respond:`, `forward:`, …).
  */
 export type Rule = {
-  description?: string | null;
   id?: string | null;
-  limits?: Limits;
+  description?: string | null;
   match: Match;
+  limits?: Limits;
 } & (
   | {
       respond: Respond;
@@ -57,11 +57,6 @@ export type Rule = {
       block?: never;
     }
 );
-export type HeaderMatch =
-  | string
-  | {
-      regex: string;
-    };
 /**
  * One method or a list of them.
  */
@@ -74,19 +69,14 @@ export type QueryMatch =
   | {
       absent: boolean;
     };
+export type HeaderMatch =
+  | string
+  | {
+      regex: string;
+    };
 export type FailKind = "reset" | "close" | "hang" | "truncate" | "slow_body" | "malformed";
 
-export interface Limits {
-  after?: number;
-  probability?: number | null;
-  times?: number | null;
-  window_ms?: number | null;
-}
 export interface Match {
-  body?: BodyCheck[];
-  headers?: {
-    [k: string]: HeaderMatch;
-  };
   host?: string | null;
   method?: Methods | null;
   path?: string | null;
@@ -94,101 +84,119 @@ export interface Match {
   query?: {
     [k: string]: QueryMatch;
   };
+  headers?: {
+    [k: string]: HeaderMatch;
+  };
+  body?: BodyCheck[];
 }
 export interface BodyCheck {
+  pointer: string;
   equals?: unknown;
   exists?: boolean | null;
   /**
    * An object with exactly this many fields.
    */
   fields?: number | null;
-  pointer: string;
+}
+export interface Limits {
+  times?: number | null;
+  after?: number;
+  probability?: number | null;
+  window_ms?: number | null;
 }
 export interface Respond {
+  status?: number | null;
+  headers?: {
+    [k: string]: string;
+  };
   body?: unknown;
-  body_file?: string | null;
   body_text?: string | null;
+  body_file?: string | null;
   /**
    * Wait this long before answering (a slow backend that still answers from the fixture).
    */
   delay_ms?: number | null;
-  headers?: {
-    [k: string]: string;
-  };
   sequence?: Answer[];
-  status?: number | null;
 }
 export interface Answer {
+  status?: number | null;
+  headers?: {
+    [k: string]: string;
+  };
   body?: unknown;
-  body_file?: string | null;
   body_text?: string | null;
+  body_file?: string | null;
   /**
    * Wait this long before answering (a slow backend that still answers from the fixture).
    */
   delay_ms?: number | null;
-  headers?: {
-    [k: string]: string;
-  };
-  status?: number | null;
 }
 export interface Forward {
-  delay_ms?: number;
-  on_error?: "pass" | "fail";
-  response_delay_ms?: number;
-  rewrite?: Rewrite | null;
   /**
    * Send it to this address: `http://localhost:3000`. Scheme, host and port only.
    */
   to?: string | null;
+  delay_ms?: number;
+  response_delay_ms?: number;
+  on_error?: "pass" | "fail";
+  rewrite?: Rewrite | null;
 }
 export interface Rewrite {
+  status?: number | null;
+  merge?: unknown;
+  set?: PointerSet[];
   headers?: {
     [k: string]: string | null;
   };
-  merge?: unknown;
+  only_status?: number[];
   /**
    * Only when the real body passes all of these; otherwise it is passed on as it came.
    */
   only_if?: BodyCheck[];
-  only_status?: number[];
-  set?: PointerSet[];
-  status?: number | null;
 }
 export interface PointerSet {
   pointer: string;
   value: unknown;
 }
 export interface Fail {
-  after_bytes?: number | null;
-  body_text?: string | null;
-  bytes_per_sec?: number | null;
-  for_ms?: number | null;
   kind: FailKind;
+  after_bytes?: number | null;
+  for_ms?: number | null;
+  bytes_per_sec?: number | null;
+  body_text?: string | null;
 }
 export interface Throttle {
   down_kbps?: number | null;
-  latency_ms?: number;
   up_kbps?: number | null;
+  latency_ms?: number;
 }
 export interface Block {
   status?: number | null;
 }
 
 export interface CreateSession {
-  /**
-   * Keep redacted JSON response bodies of forwarded requests, for `fixture from-flow`. Off by default.
-   */
-  capture_bodies?: boolean | null;
-  client?: ClientMatch | null;
-  /**
-   * A rules document (YAML or JSON) to start the session with.
-   */
-  document?: string | null;
+  save_run?: boolean;
   /**
    * Optional saved-run label. Stored as written.
    */
   label?: string | null;
   name: string;
+  client?: ClientMatch | null;
+  seed?: number | null;
+  /**
+   * A rules document (YAML or JSON) to start the session with.
+   */
+  document?: string | null;
+  /**
+   * End the session after this long idle (no traffic, no API calls); 0 = never. Default: 1800 for one with only a
+   * `port`, which closes, else never. A device or browser still connected then carries on without this session's rules
+   * and write block: its writes reach the real API.
+   */
+  ttl_secs?: number | null;
+  /**
+   * Keep redacted JSON response bodies of forwarded requests, for `fixture from-flow`. Off by default.
+   */
+  capture_bodies?: boolean | null;
   /**
    * Stop the app caching target responses, so every request reaches the rules. Off by default.
    */
@@ -197,47 +205,23 @@ export interface CreateSession {
    * Additional keys to redact, in captured bodies and in rules read back.
    */
   redact?: string[] | null;
-  save_run?: boolean;
-  seed?: number | null;
-  /**
-   * End the session after this long idle (no traffic, no API calls); 0 = never. Default: 1800 for one with only a
-   * `port`, which closes, else never. A device or browser still connected then carries on without this session's rules
-   * and write block: its writes reach the real API.
-   */
-  ttl_secs?: number | null;
 }
 /**
  * Which clients a session claims. Empty: only reachable by name (the header) or as `default`.
  */
 export interface ClientMatch {
+  wireguard_peer?: string | null;
+  source?: string | null;
   /**
    * A proxy port of its own: tells apart devices behind one address (emulators, cloud-farm tunnels).
    */
   port?: number | null;
-  source?: string | null;
-  wireguard_peer?: string | null;
 }
 
 export type Fault = "error" | "slow" | "no-connection" | "payment" | "login" | "empty-list";
 
 export interface FailRequest {
-  /**
-   * `false`: say what would happen, and arm nothing.
-   */
-  arm?: boolean;
-  /**
-   * Fill in what is missing from the newest requests. Only to look at (`arm: false`).
-   */
-  guess?: boolean;
-  /**
-   * Needed when the session has more than one target.
-   */
-  host?: string | null;
-  id?: string | null;
-  /**
-   * Its name, or a JSON pointer (`""` when the answer itself is the list).
-   */
-  list?: string | null;
+  what: Fault;
   /**
    * Absent: every method (`payment`: POST, `empty-list`: GET).
    */
@@ -246,23 +230,71 @@ export interface FailRequest {
    * As in a rule. Absent: the whole host, for `slow`, `no-connection` and `login`.
    */
   path?: string | null;
-  seconds?: number | null;
+  /**
+   * Needed when the session has more than one target.
+   */
+  host?: string | null;
   /**
    * For `error`: 400 to 599.
    */
   status?: number | null;
+  seconds?: number | null;
   /**
-   * With `times`, for a write the session lets through: yes, the one after that may be real.
+   * Its name, or a JSON pointer (`""` when the answer itself is the list).
    */
-  then_real?: boolean;
+  list?: string | null;
   /**
    * How often. Absent: once for a read that `path` names, else until undone.
    */
   times?: number | null;
   until_undone?: boolean;
-  what: Fault;
+  /**
+   * With `times`, for a write the session lets through: yes, the one after that may be real.
+   */
+  then_real?: boolean;
+  id?: string | null;
+  /**
+   * Fill in what is missing from the newest requests. Only to look at (`arm: false`).
+   */
+  guess?: boolean;
+  /**
+   * `false`: say what would happen, and arm nothing.
+   */
+  arm?: boolean;
 }
 
+/**
+ * How far a request with no answer got.
+ */
+export type Reached = "not_sent" | "sent" | "answered";
+/**
+ * One event of `flows/stream`: `event` is the SSE event name and `data` its JSON.
+ */
+export type FlowEvent =
+  | {
+      event: "flows";
+      data: FlowsReply;
+    }
+  | {
+      event: "reset";
+      data: {};
+    }
+  | {
+      event: "gap";
+      data: {};
+    }
+  | {
+      event: "end";
+      data: {};
+    };
+export type SaveState = "saved" | "failed" | "uncertain";
+export type Verdict = "pass" | "fail";
+export type Count =
+  | number
+  | {
+      min: number | null;
+      max: number | null;
+    };
 export type DeviceKind = ("wireguard" | "android" | "simulator") | "address" | "port";
 /**
  * What a check is about: fixed words, for a program to tell checks apart by.
@@ -284,65 +316,123 @@ export type CheckKind =
   | "simulator_traffic"
   | "simulator_http3";
 export type CheckStatus = "ok" | "warn" | "fail";
-/**
- * One event of `flows/stream`: `event` is the SSE event name and `data` its JSON.
- */
-export type FlowEvent =
-  | {
-      data: FlowsReply;
-      event: "flows";
-    }
-  | {
-      data: {};
-      event: "reset";
-    }
-  | {
-      data: {};
-      event: "gap";
-    }
-  | {
-      data: {};
-      event: "end";
-    };
-/**
- * How far a request with no answer got.
- */
-export type Reached = "not_sent" | "sent" | "answered";
-export type Verdict = "pass" | "fail";
-export type Count =
-  | number
-  | {
-      max: number | null;
-      min: number | null;
-    };
-export type SaveState = "saved" | "failed" | "uncertain";
 
 export interface ControlReplies {
-  CaptureReply?: CaptureReply;
-  ChangeReply?: ChangeReply;
-  DeletedRun?: DeletedRun;
-  DevicesReply?: DevicesReply;
-  DoctorReply?: DoctorReply;
-  FailReply?: FailReply;
-  FlowEvent?: FlowEvent;
-  FlowExplained?: FlowExplained;
   FlowsReply?: FlowsReply;
-  HealthReply?: HealthReply;
+  ChangeReply?: ChangeReply;
+  CaptureReply?: CaptureReply;
+  FailReply?: FailReply;
+  SessionsReply?: SessionsReply;
+  SessionReply?: SessionReply;
+  RulesReply?: RulesReply;
+  TargetsReply?: TargetsReply;
   MarkReply?: MarkReply;
   Problem?: Problem;
-  RulesReply?: RulesReply;
-  RunsReply?: RunsReply;
-  SavedRun?: SavedRun;
+  HealthReply?: HealthReply;
+  FlowEvent?: FlowEvent;
+  FlowExplained?: FlowExplained;
   SessionCreated?: SessionCreated;
   SessionEnded?: SessionEnded;
-  SessionReply?: SessionReply;
-  SessionsReply?: SessionsReply;
+  VerifyReply?: VerifyReply;
+  DeletedRun?: DeletedRun;
+  RunsReply?: RunsReply;
+  SavedRun?: SavedRun;
+  DevicesReply?: DevicesReply;
   ShowEvent?: ShowEvent;
   ShowReply?: ShowReply;
-  SimulatorDetached?: SimulatorDetached;
+  DoctorReply?: DoctorReply;
   SimulatorReply?: SimulatorReply;
-  TargetsReply?: TargetsReply;
-  VerifyReply?: VerifyReply;
+  SimulatorDetached?: SimulatorDetached;
+}
+export interface FlowsReply {
+  flows: Flow[];
+  /**
+   * Requests that have no answer yet, whatever the filter: a rule holds them back, or the API does. Absent without any, and in
+   * the stream.
+   */
+  waiting?: Waiting[];
+}
+export interface Flow {
+  id: number;
+  /**
+   * When the request started, in milliseconds since the session did (its `started_ms`).
+   */
+  at_ms: number;
+  host: string;
+  /**
+   * The port, when it isn't 443.
+   */
+  port?: number;
+  method: string | null;
+  path: string | null;
+  status: number | null;
+  /**
+   * `served`, `forwarded` (to the real host), `rerouted` (to `to`), `rewritten`, `rewrite-skipped`, `failed:<kind>`,
+   * `blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A body still being sent slowly reads `throttled-pending` or `failed:slow_body-pending`.
+   * A tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.
+   * `abandoned`: the app left before it had an answer (its own time-out, or it cancelled), `duration_ms` after it asked.
+   * `dropped`: a fault on another request closed the connection the two shared.
+   */
+  outcome: string;
+  /**
+   * Why it went as it did, where the outcome alone doesn't say: a rewrite skipped, an answer that can't be made, a connection refused.
+   */
+  reason?: string;
+  rule: string | null;
+  /**
+   * The server a rule sent this to instead of `host` (`forward.to`).
+   */
+  to?: string;
+  /**
+   * For `abandoned` and `dropped`: how far the request had got.
+   */
+  reached?: Reached | null;
+  duration_ms: number;
+  /**
+   * For a streamed body: the milliseconds spent sending it, after the headers (the rest of `duration_ms`).
+   */
+  receive_ms?: number;
+}
+/**
+ * A request that has no answer yet, and so no row.
+ */
+export interface Waiting {
+  method: string;
+  host: string;
+  path: string;
+  /**
+   * The rule it met, which may be holding it back. Absent: the API has not answered yet.
+   */
+  rule?: string;
+  /**
+   * For how long it has been waiting.
+   */
+  waiting_ms: number;
+}
+export interface ChangeReply {
+  /**
+   * `next_answer`: the API's next answer is changed on its way to the app. `instead`: a write is answered with this and
+   * not sent.
+   */
+  how: string;
+  /**
+   * It answers every later request like it too, not only the next: a write changed to an error, which an app may retry.
+   */
+  until_undone: boolean;
+  /**
+   * What happens next, for the person.
+   */
+  note: string;
+  rule: Rule;
+  /**
+   * To disarm it: `DELETE .../rules/{id}?arm=`. Absent when it was not armed.
+   */
+  id?: string;
+  arm?: number;
+  /**
+   * The id of a change for the same request that was still waiting and is gone now.
+   */
+  replaced?: string;
 }
 export interface CaptureReply {
   /**
@@ -354,176 +444,33 @@ export interface CaptureReply {
    */
   turn?: number;
 }
-export interface ChangeReply {
-  arm?: number;
+export interface FailReply {
   /**
-   * `next_answer`: the API's next answer is changed on its way to the app. `instead`: a write is answered with this and
-   * not sent.
-   */
-  how: string;
-  /**
-   * To disarm it: `DELETE .../rules/{id}?arm=`. Absent when it was not armed.
-   */
-  id?: string;
-  /**
-   * What happens next, for the person.
+   * What will happen, for the person.
    */
   note: string;
   /**
-   * The id of a change for the same request that was still waiting and is gone now.
-   */
-  replaced?: string;
-  rule: Rule;
-  /**
-   * It answers every later request like it too, not only the next: a write changed to an error, which an app may retry.
+   * It holds until it is undone, not for a number of requests.
    */
   until_undone: boolean;
-}
-export interface DeletedRun {
-  deleted: string;
-}
-export interface DevicesReply {
-  devices: Device[];
-}
-export interface Device {
   /**
-   * It was attached before the session on its port began (or before the daemon started, for the main port), so
-   * perhaps by an earlier run that never detached it.
+   * The outcome a request it was served to reads: what to wait for.
    */
-  attached_earlier: boolean;
-  /**
-   * `device attach --ca` put the CA in the emulator's user store. An app may still not trust it.
-   */
-  ca_placed: boolean;
-  /**
-   * When its newest connection was opened.
-   */
-  connected_ms_ago?: number;
-  /**
-   * The newest one.
-   */
-  decrypted?: Decrypted | null;
-  /**
-   * The newest one.
-   */
-  handshake_failed?: HandshakeFailed | null;
-  /**
-   * The last WireGuard handshake, if any since the daemon started.
-   */
-  handshake_ms_ago?: number;
-  /**
-   * `wireguard:NAME`, `android:SERIAL`, `simulator`, `address:IP:PORT` or `port:PORT`.
-   */
-  id: string;
-  kind: DeviceKind;
-  /**
-   * What people call it: the peer's name, an emulator's AVD, an Android phone's own name or else its model (as it was when
-   * attached), or the Simulators running now, which share one route. Absent: not known. Personal data: only here, never in flows,
-   * HAR files, saved runs or the log.
-   */
-  names?: string[];
-  open_connections: number;
-  /**
-   * The proxy port it uses; absent over WireGuard.
-   */
-  port?: number;
-  /**
-   * The session its next connection goes to. Absent: nothing receives it (its port is closed, or the running daemon
-   * doesn't serve this peer).
-   */
-  session?: string;
-  /**
-   * Another device here uses the same port. What was seen there could be either's, so neither row shows it.
-   */
-  shared: boolean;
-}
-/**
- * A request that was read inside TLS: the app that sent it accepted our certificate for this host.
- */
-export interface Decrypted {
-  host: string;
-  ms_ago: number;
-}
-/**
- * A TLS connection that ended before the client sent anything in it: during the handshake, or right after.
- */
-export interface HandshakeFailed {
-  /**
-   * The TLS alert the client answered with. `UnknownCA`, `BadCertificate`, `CertificateUnknown`, `CertificateExpired`,
-   * `CertificateRevoked`, `UnsupportedCertificate` and `AccessDenied` mean the app refused the certificate: it
-   * doesn't trust the CA, or pins its own. Any other means something else went wrong. Absent: the app gave no
-   * reason. Some refuse a certificate that way, often those that pin their own. An app that cancels a request, soon
-   * closes a connection it didn't use, or offers no TLS version or cipher we have looks the same. So such an end never
-   * takes the place of an alert for the same host. A connection kept open unused for 5 seconds that ends without an alert is no failure, and isn't here.
-   */
-  alert?: string;
-  host: string;
-  ms_ago: number;
-}
-export interface DoctorReply {
-  checks: DoctorCheck[];
-  /**
-   * The worst of the checks.
-   */
-  status: "ok" | "warn" | "fail";
-}
-export interface DoctorCheck {
-  /**
-   * The evidence.
-   */
-  detail: string;
-  /**
-   * The `id` in `/v1/devices` of the device it is about.
-   */
-  device?: string;
-  /**
-   * What to do, for a person to read. Never run this text.
-   */
-  fix?: string;
-  kind: CheckKind;
-  name: string;
-  /**
-   * What is wrong, in a sentence; absent when `status` is `ok`.
-   */
-  problem?: string;
-  /**
-   * The fix as a program's arguments, when it only undoes a change of fault-proxy's own. Run it without a shell, and
-   * only when a person asks.
-   */
-  run?: string[];
-  status: CheckStatus;
-  /**
-   * How to reverse the fix, when it can be.
-   */
-  undo?: string;
-}
-export interface FailReply {
-  arm?: number;
+  outcome: string;
   /**
    * What was filled in from the newest requests.
    */
   guessed?: {
     [k: string]: unknown;
   };
+  matching: FailMatching;
+  warnings?: string[];
+  rule: Rule;
   /**
    * To disarm it: `DELETE .../rules/{id}?arm=`. Absent when it was not armed.
    */
   id?: string;
-  matching: FailMatching;
-  /**
-   * What will happen, for the person.
-   */
-  note: string;
-  /**
-   * The outcome a request it was served to reads: what to wait for.
-   */
-  outcome: string;
-  rule: Rule;
-  /**
-   * It holds until it is undone, not for a number of requests.
-   */
-  until_undone: boolean;
-  warnings?: string[];
+  arm?: number;
 }
 /**
  * Of the newest requests (at most 40), how many it would have been for.
@@ -532,356 +479,50 @@ export interface FailMatching {
   count: number;
   of: number;
 }
-export interface FlowsReply {
-  flows: Flow[];
-  /**
-   * Requests that have no answer yet, whatever the filter: a rule holds them back, or the API does. Absent without any, and in
-   * the stream.
-   */
-  waiting?: Waiting[];
+export interface SessionsReply {
+  sessions: SessionInfo[];
 }
-export interface Flow {
+export interface SessionInfo {
+  name: string;
+  client: ClientMatch;
   /**
-   * When the request started, in milliseconds since the session did (its `started_ms`).
+   * Every rule in the session, used-up ones included.
    */
-  at_ms: number;
-  duration_ms: number;
-  host: string;
-  id: number;
-  method: string | null;
+  rules: number;
   /**
-   * `served`, `forwarded` (to the real host), `rerouted` (to `to`), `rewritten`, `rewrite-skipped`, `failed:<kind>`,
-   * `blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A body still being sent slowly reads `throttled-pending` or `failed:slow_body-pending`.
-   * A tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.
-   * `abandoned`: the app left before it had an answer (its own time-out, or it cancelled), `duration_ms` after it asked.
-   * `dropped`: a fault on another request closed the connection the two shared.
+   * The rules that can still handle a request: neither their `times` nor their `window_ms` has run out.
    */
-  outcome: string;
-  path: string | null;
+  armed: number;
+  flows: number;
   /**
-   * The port, when it isn't 443.
+   * Requests a rule answered, changed, slowed or failed since the session was created or last reset.
    */
-  port?: number;
+  faults_served: number;
   /**
-   * For `abandoned` and `dropped`: how far the request had got.
+   * The hosts it reads, `*.example.com` for all below one: its targets, or without any those that its rules name.
    */
-  reached?: Reached | null;
+  hosts: string[];
   /**
-   * Why it went as it did, where the outcome alone doesn't say: a rewrite skipped, an answer that can't be made, a connection refused.
+   * Another number than before: its rules or their counts have changed. Not for one whose `window_ms` runs out.
    */
-  reason?: string;
+  rules_rev: number;
   /**
-   * For a streamed body: the milliseconds spent sending it, after the headers (the rest of `duration_ms`).
+   * Another number than before: a flow was recorded or finished, or the session reset. Not for a request without an answer yet.
    */
-  receive_ms?: number;
-  rule: string | null;
-  status: number | null;
+  flows_rev: number;
   /**
-   * The server a rule sent this to instead of `host` (`forward.to`).
+   * When the session started, in milliseconds since the Unix epoch. A flow's or mark's `at_ms` counts from here.
    */
-  to?: string;
-}
-/**
- * A request that has no answer yet, and so no row.
- */
-export interface Waiting {
-  host: string;
-  method: string;
-  path: string;
-  /**
-   * The rule it met, which may be holding it back. Absent: the API has not answered yet.
-   */
-  rule?: string;
-  /**
-   * For how long it has been waiting.
-   */
-  waiting_ms: number;
-}
-/**
- * What the rules armed now would do with a flow's request (`flows/{flow}/explain`).
- */
-export interface FlowExplained {
-  /**
-   * Whether this session targets the host now.
-   */
-  decrypted: boolean;
-  flow: number;
-  /**
-   * The outcome, including `blocked by ID` for a refused destination write. If the outcome depends on
-   * missing data it contains `can't tell`, possibly after a rule that fires by chance.
-   */
-  result: string;
-  /**
-   * Every armed rule, in order.
-   */
-  rules: RuleVerdict[];
-  /**
-   * Whether the write block stops this request from reaching the API.
-   */
-  write_blocked: boolean;
-}
-export interface RuleVerdict {
-  id: string;
-  verdict: string;
-}
-export interface HealthReply {
-  /**
-   * The sessions used within their ttl (30 minutes for `default`), by anyone: proxied traffic, or an API call that
-   * isn't only a read. Empty doesn't mean nobody needs the daemon.
-   */
-  active_sessions: string[];
-  ca_sha256: string;
-  /**
-   * What this daemon can do, for a client that must check first: an older one lacks some of it.
-   */
-  features: string[];
-  /**
-   * Proxy connections open now, including any whose session has ended.
-   */
-  open_connections: number;
-  /**
-   * Requests and stream completions whose session had ended: recorded nowhere, only counted.
-   */
-  orphaned_flows: number;
-  /**
-   * The main proxy listener's address.
-   */
-  proxy: string;
-  /**
-   * Every session's name.
-   */
-  sessions: string[];
-  /**
-   * The label `serve --started-by` was given; `cli` without one.
-   */
-  started_by: string;
-  version: string;
-}
-export interface MarkReply {
-  /**
-   * The same moment on the clock of this session's flows: milliseconds since its `started_ms`.
-   */
-  at_ms: number;
-  /**
-   * For `flows/wait?after=`: the same in every session.
-   */
-  mark: number;
-}
-export interface Problem {
-  detail: string;
-  status: number;
-  title: string;
-}
-export interface RulesReply {
-  rules: ArmedRule[];
-}
-export interface ArmedRule {
-  arm: number;
-  /**
-   * Who armed it, as they call themselves: only a label. Absent when unknown.
-   */
-  by?: string;
-  hits: number;
-  id: string;
-  /**
-   * With `real_after`: a sentence to ask with.
-   */
-  if_undone?: string;
-  matches: number;
-  /**
-   * Once it is disarmed, a write may reach the real API: ask before.
-   */
-  real_after?: boolean;
-  remaining: number | null;
-  /**
-   * The rule as it was armed, except the values `withheld` points at. `body_file` is the path, never its contents.
-   * Absent when it is too large for this reply (`withheld` is then `[""]`, the whole rule).
-   */
-  rule?: Rule | null;
-  /**
-   * What it still does, in one sentence, for a person. It names headers and query keys, never values.
-   */
-  says: string;
-  /**
-   * It does nothing any more: its `times` are used up, or its `window_ms` is over.
-   */
-  spent?: boolean;
-  /**
-   * JSON Pointers into `rule`: values replaced by a note, because they may be private, are text, or are too large.
-   * Arm the rule again only when this is empty.
-   */
-  withheld: string[];
-}
-export interface RunsReply {
-  runs: RunHeader[];
-  skipped: number;
-}
-export interface RunHeader {
-  daemon_version: string;
-  id: string;
-  label: string | null;
-  ordinal: number;
-  saved_ms: number;
   started_ms: number;
-  total: number;
-  verdict: Verdict | null;
-  version: number;
-}
-export interface SavedRun {
-  checks: SavedCheck[];
+  ttl_secs?: number;
   /**
-   * The newest 10,000; `header.total` counts them all. Last, so a file cut short doesn't end like a whole one.
+   * The run being recorded: ending the session needs it.
    */
-  flows: SavedFlow[];
-  header: RunHeader;
-  rules: SavedRule[];
-}
-export interface SavedCheck {
-  count: number;
-  expected: Count;
-  match: SavedMatch;
-  name: string;
-  passed: boolean;
-  within_ms: number | null;
-}
-export interface SavedMatch {
-  body: boolean;
-  headers: boolean;
-  host: string | null;
-  methods: string[];
-  path: string | null;
-  path_regex: string | null;
-  query: boolean;
-}
-export interface SavedFlow {
-  at_ms: number;
-  duration_ms: number;
-  host: string;
-  id: number;
-  method: string | null;
-  outcome: string;
-  path: string | null;
-  port: number | null;
-  /**
-   * How far a request the app didn't wait for had got.
-   */
-  reached?: Reached | null;
-  /**
-   * One-based position in rules, distinguishing re-armed IDs.
-   */
-  rule: number | null;
-  status: number | null;
-}
-export interface SavedRule {
-  action: string;
-  after: number;
-  disarmed: boolean;
-  hits: number;
-  id: string;
-  match: SavedMatch;
-  matches: number;
-  probability: number | null;
-  status: number | null;
-  times: number | null;
-  window_ms: number | null;
-}
-export interface SessionCreated {
-  /**
-   * With `capture_bodies`: to give back when the answers aren't wanted any more, as turning it on gives.
-   */
-  capture_turn?: number;
-  name: string;
-  port: number | null;
   run_id?: string;
-  /**
-   * About its document: rules that will never be served in it, and why; numbers that are sent without their last zeros.
-   */
-  warnings?: string[];
-}
-export interface SessionEnded {
-  ended: string;
-  expectations: ExpectationResult[];
-  flows: Summary;
-  har?: unknown;
-  /**
-   * What can reach the real API now: writes to hosts that nothing reads any more, and those that the app's next session lets through.
-   */
-  note?: string;
-  /**
-   * As in a `VerifyReply`, and so is `requests`.
-   */
-  passed: boolean | null;
-  requests: number;
-  rules: RuleStatus[];
-  run?: RunReceipt;
-}
-export interface ExpectationResult {
-  count: number;
-  name: string;
-  passed: boolean;
-  /**
-   * The `count` the expectation asks for.
-   */
-  wanted:
-    | number
-    | {
-        max: number | null;
-        min: number | null;
-      };
-}
-export interface Summary {
-  by_outcome: {
-    [k: string]: number;
-  };
-  by_rule: {
-    [k: string]: number;
-  };
-  total: number;
-}
-export interface RuleStatus {
-  arm: number;
-  /**
-   * Who armed it, as they call themselves: only a label. Absent when unknown.
-   */
-  by?: string;
-  hits: number;
-  id: string;
-  /**
-   * With `real_after`: a sentence to ask with.
-   */
-  if_undone?: string;
-  matches: number;
-  /**
-   * Once it is disarmed, a write may reach the real API: ask before.
-   */
-  real_after?: boolean;
-  remaining: number | null;
-  /**
-   * What it still does, in one sentence, for a person. It names headers and query keys, never values.
-   */
-  says: string;
-  /**
-   * It does nothing any more: its `times` are used up, or its `window_ms` is over.
-   */
-  spent?: boolean;
-}
-export interface RunReceipt {
-  id: string;
-  state: SaveState;
-  verdict: Verdict | null;
 }
 export interface SessionReply {
-  capture_bodies: boolean;
-  client: ClientMatch;
-  expectations: ExpectationResult[];
-  /**
-   * Why not to disarm all of them unasked: a write may reach the real API then. Absent otherwise.
-   */
-  if_all_undone?: string;
   name: string;
-  no_cache: boolean;
-  rules: RuleStatus[];
-  run_id?: string;
+  client: ClientMatch;
   /**
    * When the session started, in milliseconds since the Unix epoch. A flow's or mark's `at_ms` counts from here.
    */
@@ -894,59 +535,419 @@ export interface SessionReply {
    * Another number than before: its targets or which rules are armed have changed, or it is another session of that name.
    */
   targets_rev: number;
+  rules: RuleStatus[];
+  /**
+   * Why not to disarm all of them unasked: a write may reach the real API then. Absent otherwise.
+   */
+  if_all_undone?: string;
+  expectations: ExpectationResult[];
   write_block: boolean;
+  no_cache: boolean;
+  capture_bodies: boolean;
+  run_id?: string;
 }
-export interface SessionsReply {
-  sessions: SessionInfo[];
+export interface RuleStatus {
+  id: string;
+  arm: number;
+  matches: number;
+  hits: number;
+  remaining: number | null;
+  /**
+   * What it still does, in one sentence, for a person. It names headers and query keys, never values.
+   */
+  says: string;
+  /**
+   * Who armed it, as they call themselves: only a label. Absent when unknown.
+   */
+  by?: string;
+  /**
+   * It does nothing any more: its `times` are used up, or its `window_ms` is over.
+   */
+  spent?: boolean;
+  /**
+   * Once it is disarmed, a write may reach the real API: ask before.
+   */
+  real_after?: boolean;
+  /**
+   * With `real_after`: a sentence to ask with.
+   */
+  if_undone?: string;
 }
-export interface SessionInfo {
+export interface ExpectationResult {
+  name: string;
+  count: number;
   /**
-   * The rules that can still handle a request: neither their `times` nor their `window_ms` has run out.
+   * The `count` the expectation asks for.
    */
-  armed: number;
-  client: ClientMatch;
+  wanted:
+    | number
+    | {
+        min: number | null;
+        max: number | null;
+      };
+  passed: boolean;
+}
+export interface RulesReply {
+  rules: ArmedRule[];
+}
+export interface ArmedRule {
+  id: string;
+  arm: number;
+  matches: number;
+  hits: number;
+  remaining: number | null;
   /**
-   * Requests a rule answered, changed, slowed or failed since the session was created or last reset.
+   * What it still does, in one sentence, for a person. It names headers and query keys, never values.
    */
-  faults_served: number;
-  flows: number;
+  says: string;
   /**
-   * Another number than before: a flow was recorded or finished, or the session reset. Not for a request without an answer yet.
+   * Who armed it, as they call themselves: only a label. Absent when unknown.
    */
-  flows_rev: number;
+  by?: string;
   /**
-   * The hosts it reads, `*.example.com` for all below one: its targets, or without any those that its rules name.
+   * It does nothing any more: its `times` are used up, or its `window_ms` is over.
+   */
+  spent?: boolean;
+  /**
+   * Once it is disarmed, a write may reach the real API: ask before.
+   */
+  real_after?: boolean;
+  /**
+   * With `real_after`: a sentence to ask with.
+   */
+  if_undone?: string;
+  /**
+   * The rule as it was armed, except the values `withheld` points at. `body_file` is the path, never its contents.
+   * Absent when it is too large for this reply (`withheld` is then `[""]`, the whole rule).
+   */
+  rule?: Rule | null;
+  /**
+   * JSON Pointers into `rule`: values replaced by a note, because they may be private, are text, or are too large.
+   * Arm the rule again only when this is empty.
+   */
+  withheld: string[];
+}
+/**
+ * What a session reads, once a target was added or taken away.
+ */
+export interface TargetsReply {
+  /**
+   * The session's own list.
+   */
+  targets: string[];
+  targets_rev: number;
+  /**
+   * Every host it reads: the same, or without a list those that its rules name.
    */
   hosts: string[];
+  /**
+   * What the list has gained: with the first target also the hosts that its rules name.
+   */
+  added?: string[];
+  /**
+   * The hosts that came along with the first target, and its rules that are never served, and why.
+   */
+  warnings: string[];
+  /**
+   * A write may reach the real API from now on.
+   */
+  note?: string;
+}
+export interface MarkReply {
+  /**
+   * For `flows/wait?after=`: the same in every session.
+   */
+  mark: number;
+  /**
+   * The same moment on the clock of this session's flows: milliseconds since its `started_ms`.
+   */
+  at_ms: number;
+}
+export interface Problem {
+  title: string;
+  status: number;
+  detail: string;
+}
+export interface HealthReply {
+  version: string;
+  /**
+   * The main proxy listener's address.
+   */
+  proxy: string;
+  ca_sha256: string;
+  /**
+   * Every session's name.
+   */
+  sessions: string[];
+  /**
+   * Requests and stream completions whose session had ended: recorded nowhere, only counted.
+   */
+  orphaned_flows: number;
+  /**
+   * What this daemon can do, for a client that must check first: an older one lacks some of it.
+   */
+  features: string[];
+  /**
+   * The label `serve --started-by` was given; `cli` without one.
+   */
+  started_by: string;
+  /**
+   * Proxy connections open now, including any whose session has ended.
+   */
+  open_connections: number;
+  /**
+   * The sessions used within their ttl (30 minutes for `default`), by anyone: proxied traffic, or an API call that
+   * isn't only a read. Empty doesn't mean nobody needs the daemon.
+   */
+  active_sessions: string[];
+}
+/**
+ * What the rules armed now would do with a flow's request (`flows/{flow}/explain`).
+ */
+export interface FlowExplained {
+  flow: number;
+  /**
+   * Whether this session targets the host now.
+   */
+  decrypted: boolean;
+  /**
+   * Whether the write block stops this request from reaching the API.
+   */
+  write_blocked: boolean;
+  /**
+   * Every armed rule, in order.
+   */
+  rules: RuleVerdict[];
+  /**
+   * The outcome, including `blocked by ID` for a refused destination write. If the outcome depends on
+   * missing data it contains `can't tell`, possibly after a rule that fires by chance.
+   */
+  result: string;
+}
+export interface RuleVerdict {
+  id: string;
+  verdict: string;
+}
+export interface SessionCreated {
   name: string;
-  /**
-   * Every rule in the session, used-up ones included.
-   */
-  rules: number;
-  /**
-   * Another number than before: its rules or their counts have changed. Not for one whose `window_ms` runs out.
-   */
-  rules_rev: number;
-  /**
-   * The run being recorded: ending the session needs it.
-   */
+  port: number | null;
   run_id?: string;
   /**
-   * When the session started, in milliseconds since the Unix epoch. A flow's or mark's `at_ms` counts from here.
+   * With `capture_bodies`: to give back when the answers aren't wanted any more, as turning it on gives.
    */
+  capture_turn?: number;
+  /**
+   * About its document: rules that will never be served in it, and why; numbers that are sent without their last zeros.
+   */
+  warnings?: string[];
+}
+export interface SessionEnded {
+  ended: string;
+  /**
+   * As in a `VerifyReply`, and so is `requests`.
+   */
+  passed: boolean | null;
+  requests: number;
+  flows: Summary;
+  rules: RuleStatus[];
+  expectations: ExpectationResult[];
+  /**
+   * What can reach the real API now: writes to hosts that nothing reads any more, and those that the app's next session lets through.
+   */
+  note?: string;
+  har?: unknown;
+  run?: RunReceipt;
+}
+export interface Summary {
+  total: number;
+  by_outcome: {
+    [k: string]: number;
+  };
+  by_rule: {
+    [k: string]: number;
+  };
+}
+export interface RunReceipt {
+  id: string;
+  state: SaveState;
+  verdict: Verdict | null;
+}
+export interface VerifyReply {
+  /**
+   * Null without expectations: nothing was checked.
+   */
+  passed: boolean | null;
+  expectations: ExpectationResult[];
+  /**
+   * Requests to this session's targets since it began or was last reset. With 0, a `count: 0` passes though the app
+   * may never have reached the proxy.
+   */
+  requests: number;
+}
+export interface DeletedRun {
+  deleted: string;
+}
+export interface RunsReply {
+  runs: RunHeader[];
+  skipped: number;
+}
+export interface RunHeader {
+  id: string;
+  version: number;
+  label: string | null;
   started_ms: number;
-  ttl_secs?: number;
+  daemon_version: string;
+  saved_ms: number;
+  ordinal: number;
+  verdict: Verdict | null;
+  total: number;
+}
+export interface SavedRun {
+  header: RunHeader;
+  rules: SavedRule[];
+  checks: SavedCheck[];
+  /**
+   * The newest 10,000; `header.total` counts them all. Last, so a file cut short doesn't end like a whole one.
+   */
+  flows: SavedFlow[];
+}
+export interface SavedRule {
+  id: string;
+  match: SavedMatch;
+  action: string;
+  status: number | null;
+  times: number | null;
+  after: number;
+  probability: number | null;
+  window_ms: number | null;
+  matches: number;
+  hits: number;
+  disarmed: boolean;
+}
+export interface SavedMatch {
+  host: string | null;
+  path: string | null;
+  path_regex: string | null;
+  methods: string[];
+  headers: boolean;
+  query: boolean;
+  body: boolean;
+}
+export interface SavedCheck {
+  name: string;
+  match: SavedMatch;
+  expected: Count;
+  within_ms: number | null;
+  count: number;
+  passed: boolean;
+}
+export interface SavedFlow {
+  id: number;
+  at_ms: number;
+  host: string;
+  port: number | null;
+  method: string | null;
+  path: string | null;
+  status: number | null;
+  outcome: string;
+  /**
+   * How far a request the app didn't wait for had got.
+   */
+  reached?: Reached | null;
+  /**
+   * One-based position in rules, distinguishing re-armed IDs.
+   */
+  rule: number | null;
+  duration_ms: number;
+}
+export interface DevicesReply {
+  devices: Device[];
+}
+export interface Device {
+  /**
+   * `wireguard:NAME`, `android:SERIAL`, `simulator`, `address:IP:PORT` or `port:PORT`.
+   */
+  id: string;
+  kind: DeviceKind;
+  /**
+   * What people call it: the peer's name, an emulator's AVD, an Android phone's own name or else its model (as it was when
+   * attached), or the Simulators running now, which share one route. Absent: not known. Personal data: only here, never in flows,
+   * HAR files, saved runs or the log.
+   */
+  names?: string[];
+  /**
+   * The session its next connection goes to. Absent: nothing receives it (its port is closed, or the running daemon
+   * doesn't serve this peer).
+   */
+  session?: string;
+  /**
+   * The proxy port it uses; absent over WireGuard.
+   */
+  port?: number;
+  /**
+   * Another device here uses the same port. What was seen there could be either's, so neither row shows it.
+   */
+  shared: boolean;
+  /**
+   * `device attach --ca` put the CA in the emulator's user store. An app may still not trust it.
+   */
+  ca_placed: boolean;
+  /**
+   * It was attached before the session on its port began (or before the daemon started, for the main port), so
+   * perhaps by an earlier run that never detached it.
+   */
+  attached_earlier: boolean;
+  open_connections: number;
+  /**
+   * The last WireGuard handshake, if any since the daemon started.
+   */
+  handshake_ms_ago?: number;
+  /**
+   * When its newest connection was opened.
+   */
+  connected_ms_ago?: number;
+  /**
+   * The newest one.
+   */
+  decrypted?: Decrypted | null;
+  /**
+   * The newest one.
+   */
+  handshake_failed?: HandshakeFailed | null;
+}
+/**
+ * A request that was read inside TLS: the app that sent it accepted our certificate for this host.
+ */
+export interface Decrypted {
+  host: string;
+  ms_ago: number;
+}
+/**
+ * A TLS connection that ended before the client sent anything in it: during the handshake, or right after.
+ */
+export interface HandshakeFailed {
+  host: string;
+  ms_ago: number;
+  /**
+   * The TLS alert the client answered with. `UnknownCA`, `BadCertificate`, `CertificateUnknown`, `CertificateExpired`,
+   * `CertificateRevoked`, `UnsupportedCertificate` and `AccessDenied` mean the app refused the certificate: it
+   * doesn't trust the CA, or pins its own. Any other means something else went wrong. Absent: the app gave no
+   * reason. Some refuse a certificate that way, often those that pin their own. An app that cancels a request, soon
+   * closes a connection it didn't use, or offers no TLS version or cipher we have looks the same. So such an end never
+   * takes the place of an alert for the same host. A connection kept open unused for 5 seconds that ends without an alert is no failure, and isn't here.
+   */
+  alert?: string;
 }
 /**
  * The `show` event of `/v1/show/stream`.
  */
 export interface ShowEvent {
+  session: string;
   flow?: number;
   /**
    * Words to find in a path, method, status or outcome.
    */
   search?: string;
-  session: string;
   /**
    * When that session started, as its own `started_ms`: one made later under the same name counts its flows from 1 again.
    */
@@ -962,67 +963,66 @@ export interface ShowReply {
    */
   note: string;
 }
-/**
- * What undoing did: the service, and what a person should know (a setting left as it is, or an address that stays).
- */
-export interface SimulatorDetached {
-  notes: string[];
-  service: string;
+export interface DoctorReply {
+  /**
+   * The worst of the checks.
+   */
+  status: "ok" | "warn" | "fail";
+  checks: DoctorCheck[];
+}
+export interface DoctorCheck {
+  kind: CheckKind;
+  name: string;
+  /**
+   * The `id` in `/v1/devices` of the device it is about.
+   */
+  device?: string;
+  status: CheckStatus;
+  /**
+   * What is wrong, in a sentence; absent when `status` is `ok`.
+   */
+  problem?: string;
+  /**
+   * The evidence.
+   */
+  detail: string;
+  /**
+   * What to do, for a person to read. Never run this text.
+   */
+  fix?: string;
+  /**
+   * The fix as a program's arguments, when it only undoes a change of fault-proxy's own. Run it without a shell, and
+   * only when a person asks.
+   */
+  run?: string[];
+  /**
+   * How to reverse the fix, when it can be.
+   */
+  undo?: string;
 }
 export interface SimulatorReply {
-  /**
-   * The session's targets, as rules write them (`*.example.com` is subdomains only).
-   */
-  hosts: string[];
-  /**
-   * Where the PAC sends the hosts.
-   */
-  proxy: string;
   /**
    * The network service that was changed, e.g. `Wi-Fi`.
    */
   service: string;
   session: string;
   /**
+   * Where the PAC sends the hosts.
+   */
+  proxy: string;
+  /**
+   * The session's targets, as rules write them (`*.example.com` is subdomains only).
+   */
+  hosts: string[];
+  /**
    * Apps whose web pages may go straight to a target, past the faults and the write block.
    */
   warnings: string[];
 }
 /**
- * What a session reads, once a target was added or taken away.
+ * What undoing did: the service, and what a person should know (a setting left as it is, or an address that stays).
  */
-export interface TargetsReply {
-  /**
-   * What the list has gained: with the first target also the hosts that its rules name.
-   */
-  added?: string[];
-  /**
-   * Every host it reads: the same, or without a list those that its rules name.
-   */
-  hosts: string[];
-  /**
-   * A write may reach the real API from now on.
-   */
-  note?: string;
-  /**
-   * The session's own list.
-   */
-  targets: string[];
-  targets_rev: number;
-  /**
-   * The hosts that came along with the first target, and its rules that are never served, and why.
-   */
-  warnings: string[];
-}
-export interface VerifyReply {
-  expectations: ExpectationResult[];
-  /**
-   * Null without expectations: nothing was checked.
-   */
-  passed: boolean | null;
-  /**
-   * Requests to this session's targets since it began or was last reset. With 0, a `count: 0` passes though the app
-   * may never have reached the proxy.
-   */
-  requests: number;
+export interface SimulatorDetached {
+  service: string;
+  notes: string[];
 }

@@ -4537,7 +4537,7 @@ async fn a_changed_write_is_answered_and_not_sent_again() {
     let mut edited = h.control.ok("GET", "/v1/sessions/lane/flows/2/body", None).await.unwrap()["body"].clone();
     edited["items"] = serde_json::json!(["mine"]);
     let (status, refused) = change(serde_json::json!({"body": edited})).await;
-    assert!(status == 422 && refused["detail"].as_str().unwrap().contains("/apiKey, /customerEmail"), "it would be served as it is: {refused}");
+    assert!(status == 422 && refused["detail"].as_str().unwrap().contains("/customerEmail, /apiKey"), "it would be served as it is: {refused}");
     (edited["customerEmail"], edited["apiKey"]) = ("typed@example.com".into(), "typed".into());
     let (status, made) = change(serde_json::json!({"body": edited, "status": 202})).await;
     assert_eq!((status, &made["how"]), (201, &"instead".into()));
@@ -4575,7 +4575,7 @@ async fn a_change_can_be_kept_as_a_rule_and_no_run_holds_its_real_path() {
 #[tokio::test]
 async fn a_session_that_keeps_answers_asks_for_them_uncompressed() {
     // [69] The app asks for a compressed answer, as most do. Nothing changes for a session that keeps none.
-    let h = harness(&format!("{TARGET}rules:\n  - {{ match: {{ path: /coded/pass/** }}, pass: true }}\n  - {{ match: {{ path: /coded/slow/** }}, throttle: {{ latency_ms: 1 }} }}\n"), false).await;
+    let h = harness(&format!("{TARGET}rules:\n  - {{ match: {{ path: /coded/pass/** }}, pass: true }}\n  - {{ match: {{ path: /coded/slow/** }}, throttle: {{ latency_ms: 1 }} }}\n  - {{ match: {{ path: /coded/late/** }}, forward: {{ response_delay_ms: 1 }} }}\n  - {{ match: {{ path: /coded/paced/** }}, throttle: {{ down_kbps: 6400 }} }}\n"), false).await;
     let kept = async || {
         let id = newest(&h).await["id"].clone();
         h.control.call("GET", &format!("/v1/sessions/default/flows/{id}/body"), None).await.unwrap()
@@ -4584,7 +4584,7 @@ async fn a_session_that_keeps_answers_asks_for_them_uncompressed() {
         h.control.ok("POST", "/v1/sessions/default/capture", Some(&serde_json::json!({"on": on}).to_string())).await.unwrap();
         for version in ["--http1.1", "--http2"] {
             for (coding, _) in CODED {
-                for way in ["none", "pass"] {
+                for way in ["none", "pass", "slow", "late"] {
                     let (head, _) = get_coded(&h, version, &format!("/coded/{way}/{coding}"), coding).await;
                     assert!(head.contains(&format!("x-asked: {}", if on { "identity" } else { coding })), "{on} {way}: {head}");
                     let (status, body) = kept().await;
@@ -4593,8 +4593,10 @@ async fn a_session_that_keeps_answers_asks_for_them_uncompressed() {
                 }
             }
         }
-        let (head, _) = get_coded(&h, "--http1.1", "/coded/slow/gzip", "gzip").await;
-        assert!(head.contains("x-asked: gzip"), "its answers are not kept: {head}");
+        let (head, _) = get_coded(&h, "--http1.1", "/coded/paced/gzip", "gzip").await;
+        assert!(head.contains("x-asked: gzip"), "a longer answer would come later than at that speed: {head}");
+        let (status, why) = kept().await;
+        assert!(status == 404 && (!on || why["detail"].as_str().unwrap().contains("none slowed by down_kbps")), "{why}");
         let (head, _) = get_coded(&h, "--http1.1", "/coded/always/gzip", "gzip").await;
         assert!(head.contains("content-encoding: gzip"), "passed on all the same");
         assert_eq!(kept().await.0, 404);
@@ -4720,7 +4722,48 @@ async fn numbers_a_javascript_editor_rounds_are_not_edits() {
     let e = Editing::new(&h, r#"{"id":9007199254740993,"rate":10.0,"n":1}"#).await;
     let (status, made) = e.edit(1, |b| *b = serde_json::json!({"id": 9007199254740992u64, "rate": 10, "n": 2})).await;
     assert_eq!((status, &made["rule"]["forward"]["rewrite"]["set"]), (201, &serde_json::json!([{"pointer": "/n", "value": 2}])));
-    assert!(e.ask("").await.ends_with(r#"{"id":9007199254740993,"n":2,"rate":10.0}"#));
+    assert!(e.ask("").await.ends_with(r#"{"id":9007199254740993,"rate":10.0,"n":2}"#));
+}
+
+#[tokio::test]
+async fn a_slowed_answer_can_be_changed_and_an_edit_keeps_the_order_of_its_keys() {
+    // [133]
+    let h = harness("version: 1\n", false).await;
+    let e = Editing::new(&h, "{\n  \"name\": \"Ann\",\n  \"id\": 7,\n  \"email\": \"a@example.com\",\n  \"city\": \"Here\"\n}").await;
+    let (status, slow) = e.call("/fail", serde_json::json!({"what": "slow", "seconds": 0.05, "method": "GET", "path": "/v1/accounts/123456"})).await;
+    assert_eq!(status, 201, "{slow}");
+    e.ask("").await;
+    let flow = e.flow().await;
+    assert_eq!(flow["outcome"], "throttled", "{flow}");
+    let edit = |b: &mut serde_json::Value| {
+        let o = b.as_object_mut().unwrap();
+        assert_eq!(o.keys().collect::<Vec<_>>(), ["name", "id", "email", "city"], "the copy too");
+        o.shift_remove("id");
+        o.insert("name".into(), "Bo".into());
+        o.insert("added".into(), 1.into());
+    };
+    let (status, made) = e.edit(flow["id"].as_u64().unwrap(), edit).await;
+    assert_eq!((status, &made["how"]), (201, &"next_answer".into()), "{made}");
+    let changed = e.ask("").await;
+    assert!(changed.ends_with(r#"{"name":"Bo","email":"a@example.com","city":"Here","added":1}"#), "on one line, so that indentation can't swell it: {changed}");
+    // What a person wrote in a rule is read back, and served, in their order.
+    let (status, armed) = e.call("/rules", serde_json::from_str(r#"{"id": "mine", "match": {"path": "/v1/mine"}, "respond": {"status": 200, "body": {"z": 1, "a": 2}}}"#).unwrap()).await;
+    assert_eq!(status, 201, "{armed}");
+    let rules = h.control.ok("GET", "/v1/sessions/lane/rules", None).await.unwrap()["rules"].to_string();
+    assert!(rules.contains(r#"{"z":1,"a":2}"#), "{rules}");
+    assert!(https_via(&h, e.1, &h.proxy_ca, &get("/v1/mine")).await.unwrap().ends_with(r#"{"z":1,"a":2}"#));
+}
+
+#[tokio::test]
+async fn a_changed_write_keeps_the_order_and_says_it_comes_on_one_line() {
+    let h = harness("version: 1\n", false).await;
+    let e = Editing::new(&h, "{}").await;
+    https_via(&h, e.1, &h.proxy_ca, "POST /v1/orders HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+    let (_, made) = e.call("/flows/2/change", serde_json::from_str(r#"{"body": {"z": 1, "a": 2}}"#).unwrap()).await;
+    assert_eq!((&made["how"], made["rule"]["respond"]["body"].to_string()), (&"instead".into(), r#"{"z":1,"a":2}"#.into()), "{made}");
+    assert!(made["note"].as_str().unwrap().ends_with("The JSON arrives on one line."), "{made}");
+    let (_, status) = e.call("/flows/2/change", serde_json::json!({"status": 202})).await;
+    assert!(!status["note"].as_str().unwrap().contains("one line"), "{status}");
 }
 
 #[tokio::test]
@@ -4733,6 +4776,52 @@ async fn capture_off_also_drops_the_answer_that_is_on_its_way() {
         h.control.ok("POST", "/v1/sessions/lane/capture", Some(r#"{"on":false}"#)).await.unwrap();
     });
     assert_eq!(h.control.call("GET", "/v1/sessions/lane/flows/2/body", None).await.unwrap().0, 404);
+}
+
+#[tokio::test]
+async fn capture_turned_off_and_on_again_drops_the_answer_that_was_on_its_way() {
+    // [134] However it is held up: by a rule or by the API itself.
+    let h = harness("version: 1\n", false).await;
+    let (port, _) = changing(&h, serde_json::json!({"capture_bodies": true})).await;
+    let e = Editing(&h, port);
+    let kept = async || {
+        let id = e.flow().await["id"].clone();
+        h.control.call("GET", &format!("/v1/sessions/lane/flows/{id}/body"), None).await.unwrap().0
+    };
+    for late in [false, true] {
+        if late {
+            assert_eq!(e.call("/rules", serde_json::json!({"match": {"path": "/json-stream"}, "throttle": {"latency_ms": 100}})).await.0, 201);
+        }
+        let slow = get("/json-stream");
+        let (_, ()) = tokio::join!(https_via(&h, port, &h.proxy_ca, &slow), async {
+            tokio::time::sleep(Duration::from_millis(if late { 40 } else { 250 })).await;
+            for on in [false, true] {
+                assert_eq!(e.call("/capture", serde_json::json!({"on": on})).await.0, 200);
+            }
+        });
+        assert_eq!(kept().await, 404, "late {late}: asked for before it was turned on again");
+        // One more who asks, and the first who is done, stop nothing.
+        let first = e.call("/capture", serde_json::json!({"on": true})).await.1["turn"].clone();
+        let (_, ()) = tokio::join!(https_via(&h, port, &h.proxy_ca, &slow), async {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            e.call("/capture", serde_json::json!({"on": true})).await;
+            assert_eq!(e.call("/capture", serde_json::json!({"on": false, "turn": first})).await.1["capture_bodies"], true);
+        });
+        assert_eq!(kept().await, 200, "late {late}: it went on all the while");
+    }
+}
+
+#[tokio::test]
+async fn the_answer_of_another_server_is_not_kept() {
+    let h = harness("version: 1\n", false).await;
+    let dev = other(&h, "127.0.0.1:0", false).await;
+    let e = Editing::new(&h, "{}").await;
+    let forward = serde_json::json!({"to": format!("http://localhost:{}", dev.port), "delay_ms": 1});
+    assert_eq!(e.call("/rules", serde_json::json!({"match": {"path": "/v1/accounts/{id}"}, "forward": forward})).await.0, 201);
+    assert!(e.ask("").await.ends_with(r#"{"from":"other"}"#));
+    let flow = e.flow().await;
+    assert_eq!(flow["outcome"], "rerouted", "{flow}");
+    assert_eq!(h.control.call("GET", &format!("/v1/sessions/lane/flows/{}/body", flow["id"]), None).await.unwrap().0, 404);
 }
 
 #[tokio::test]
@@ -4806,12 +4895,12 @@ async fn small_things_a_person_can_do_to_a_change() {
     assert!(e.ask("").await.ends_with("\r\n\r\nnull"));
     // A new field whose parent is gone or something else by now.
     for next in [r#"{"user":null,"n":1}"#, r#"{"user":[1,2],"n":1}"#, r#"{"n":1}"#] {
-        for edit in [(|b: &mut serde_json::Value| b["user"]["y"] = 2.into()) as fn(&mut serde_json::Value), |b| drop(b["user"].as_object_mut().unwrap().remove("a"))] {
+        for (at, edit) in [("at /user", (|b: &mut serde_json::Value| b["user"]["y"] = 2.into()) as fn(&mut serde_json::Value)), ("at /user/a", |b| drop(b["user"].as_object_mut().unwrap().shift_remove("a")))] {
             assert_eq!(e.edit(1, edit).await.0, 201);
             answers(&h, next);
             assert!(e.ask("").await.ends_with(next), "unchanged");
             let flow = e.flow().await;
-            assert!(flow["outcome"] == "rewrite-skipped" && flow["reason"].as_str().unwrap().contains("/user/a"), "{flow}");
+            assert!(flow["outcome"] == "rewrite-skipped" && flow["reason"].as_str().unwrap().ends_with(at), "{flow}");
         }
     }
     let (status, refused) = e.edit(1, |b| b["user"]["a"] = "new [redacted]".into()).await;
@@ -6363,7 +6452,7 @@ async fn an_edited_answer_says_that_its_text_looks_different() {
     let mut body = agent.call("flow_get", json!({"flow": id, "include_body": true})).await.unwrap()["answer"]["body"].clone();
     body["added"] = json!(1);
     let made = agent.call("change_answer", json!({"flow": id, "body": body})).await.unwrap();
-    assert!(made["note"].as_str().unwrap().ends_with("The JSON arrives on one line, its keys may come in another order."), "{made}");
+    assert!(made["note"].as_str().unwrap().ends_with("The JSON arrives on one line."), "{made}");
     let status = agent.call("change_answer", json!({"flow": id, "status": 500})).await.unwrap();
     assert!(!status["note"].as_str().unwrap().contains("one line"), "{status}");
 }

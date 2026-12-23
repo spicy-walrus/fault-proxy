@@ -125,7 +125,8 @@ pointer is missing, the body is over 8 MB or ends with an error), the original i
 first, then the rest) and the flow is marked `rewrite-skipped`; the rule's `on_error: fail` turns that into a 502.
 A body that fails `only_if` is passed on the same way.
 The flow's `reason` says why. For a `merge` or `set`, the backend is asked for an uncompressed reply
-(`Accept-Encoding: identity`), whatever the app asked for. If it compresses anyway, the rewrite can't be done.
+(`Accept-Encoding: identity`), whatever the app asked for. The new body keeps the order of its keys, on one
+line. If it compresses anyway, the rewrite can't be done.
 A request with a `Range` keeps the app's own `Accept-Encoding`, or a resumed download would join two different files. A HEAD
 reply has no body, so only `status` and `headers` apply.
 

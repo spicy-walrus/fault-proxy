@@ -145,12 +145,14 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 66. A changed write is answered here and does not reach the API. A copy with a masked value left in it is refused.
 67. A change can be returned as a rule to keep, with `{id}` in its path and nothing armed. The two can be armed side by side.
 68. A saved run holds neither the host nor the path of a change.
-69. A session that keeps answers asks for uncompressed ones and keeps them, whatever the app asked for. Others ask as the app did.
+69. A session that keeps answers asks for uncompressed ones and keeps them, late ones too, whatever the app asked for. Others ask as the app did, and so does an answer sent at a set speed, which isn't kept.
 70. An edit in a list lands on the item that was edited, or the answer passes unchanged with a reason. Rows with hidden values
     can't be reordered.
 71. Numbers that an editor in JavaScript rounds are not edits, and reach the app as the API sent them.
 72. An app that revalidates gets the change, not a 304. A request for a range keeps its `Accept-Encoding`.
 73. A write changed to a status of 400 or more is never sent, however often the app retries, until it is undone.
+133. A slowed answer can be changed. A changed answer keeps the order of its keys.
+134. An answer asked for before capture was turned off is never kept, also when it is on again by the time it comes.
 74. A change that no rule of its session could make is refused.
 75. A later change for the same request replaces the earlier one if neither has an id of its own, and says so. A new field whose parent is gone is not added.
 

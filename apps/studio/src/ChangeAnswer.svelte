@@ -1,7 +1,7 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import type { Flow, FlowExplained } from "../../../adapters/npm/src/contract.ts";
-  import { EMPTY, changeable, promise, refusal, sends, times, type Answer, type Change, type Compared, type NotChanged, type NotJson } from "./answer.ts";
+  import { EMPTY, begun, changeable, promise, refusal, sends, times, type Answer, type Change, type Compared, type NotChanged, type NotJson } from "./answer.ts";
   import type { Armed, Check, Problem } from "./fault.ts";
   import Icon from "./Icon.svelte";
   import { STATUSES } from "./flows.ts";
@@ -48,7 +48,7 @@
   const will = $derived(promise(wanted, edits, wanted.text === EMPTY ? [] : (compared?.hidden ?? []), now));
 
   $effect(() => {
-    ondirty(editing && (edits > 0 || !!wrong));
+    ondirty(begun(edits, !!wrong, status));
     return () => ondirty(false); // armed or dropped, there is no edit any more
   });
 

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Flow, FlowExplained } from "../../../adapters/npm/src/contract.ts";
-import { EMPTY, changeable, newer, promise, refusal, sends, some, times, type Change } from "../src/answer.ts";
+import { EMPTY, begun, changeable, newer, promise, refusal, sends, some, times, type Change } from "../src/answer.ts";
 import { served, skipped, standing, worked, type Armed, type Fault } from "../src/fault.ts";
 
 const flow = (id: number, more: Partial<Flow> = {}) => ({ id, method: "GET", host: "api.example.com", path: "/v1/bills", outcome: "forwarded", status: 200, duration_ms: 5210, ...more }) as Flow;
@@ -106,4 +106,8 @@ test("a change that found no place says where, and never in the daemon's words i
   assert.match(why()!, /no reason given/);
   assert.equal(skipped(flow(9)), undefined);
   assert.match(standing(armed("rewrite-skipped", { reason: "the answer is not as the rule expects at /bills/2" })).but!, /bills › 3/);
+});
+
+test("a changed status alone is an edit that closing would drop, like a changed text", () => {
+  assert.deepEqual([begun(0, false, null), begun(1, false, null), begun(0, true, null), begun(0, false, 500)], [false, true, true, true]);
 });

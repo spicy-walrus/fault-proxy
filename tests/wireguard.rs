@@ -545,7 +545,7 @@ async fn what_a_stop_lost_comes_back_at_once_and_not_one_packet_for_each_timer()
         }
         sent = sent.max(at + length);
     };
-    assert!((60_000..=65_535).contains(&sent), "{sent} bytes were on their way: a phone waits no more than it must");
+    assert_eq!(sent, 32 * 1024, "what is on its way to a phone at most");
     // From now on the line is back, and each answer brings more. The timer would take 2 seconds, then 4, then 8.
     let (mut have, start) = (length, Instant::now());
     while have < sent {

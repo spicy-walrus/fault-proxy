@@ -402,12 +402,13 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let mut config = IpStackConfig::default();
     config.mtu(MTU).map_err(|e| anyhow!("{e}"))?;
-    // The library waits after 16 KB each way. Over busy Wi-Fi (20 ms each way) 2 MB took a phone 5 seconds, and now 0.7; 1 MB up
-    // took 3, and now 1.1. From 64 KB up, one burst can overflow this socket's buffer on Linux. So much on its way to a phone is
-    // safe only with our copy of the library: as published, it resends one lost packet for each timer after a stop.
+    // The library as published waits after 16 KB each way. Twice as much on its way to a phone halves most downloads. More would
+    // be quicker over a good line, but the library doesn't adapt to a narrow one: with 64 KB and more, connections that share it
+    // crowd each other out. Up, 1 MB took a phone 3 seconds over busy Wi-Fi (20 ms each way), and now 1.1. From 64 KB up, one
+    // burst can overflow this socket's buffer on Linux.
     let mut tcp = TcpConfig::default();
     tcp.read_buffer_size = 48 * 1024;
-    tcp.max_unacked_bytes = 256 * 1024;
+    tcp.max_unacked_bytes = 32 * 1024;
     tcp.timeout = QUIET;
     config.with_tcp_config(tcp);
     let mut stack = IpStack::new(config, TunnelDevice { inbound: in_rx, outbound: out_tx });

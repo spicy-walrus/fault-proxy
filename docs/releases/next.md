@@ -35,8 +35,8 @@ that uses `fault-proxy mcp`: [three of its tools have a new name](#what-changed)
 - **`simulator attach --ca`** also trusts the certificate in every running Simulator, so one command is enough. `detach` leaves it there.
 - **The app** (built from source) has a list at the side to switch devices, also with Command-1 to Command-9. Its first screen asks what you are testing, an iOS Simulator,
   an Android emulator, an iPhone, an Android phone, a browser or BrowserStack, and gives the steps. The buttons are new, and a session is called after its device.
-- **Phones over WireGuard are much faster.** Measured on two real phones: 2 MB down in 0.11 instead of 1.3 seconds on an iPhone 12 Pro, and in 0.18 instead of 1.7 on a Galaxy S21 Ultra. 1 MB up in
-  about 0.3 and 0.4 seconds, without the odd one that took over a second. And a download goes on when the Wi-Fi was gone for 5 seconds; it used to hang.
+- **Phones over WireGuard are about twice as fast,** and a download goes on when the Wi-Fi was gone for a while; it often used to hang. In our lab, with 20 ms there and back: 2 MB down in 1.4 instead of
+  3 seconds, and 60 of 60 downloads finished though the line was gone for 5 seconds. 1 MB up over busy Wi-Fi takes 1.1 instead of 2.9. Six downloads at once over a narrow line (20 Mbit/s) take about 5 % longer.
   For this, fault-proxy brings its own copy of a library, with [two faults mended](https://github.com/spicy-walrus/zesty-fault-proxy/blob/main/vendor/README.md).
 
 ## What changed
@@ -84,6 +84,8 @@ that uses `fault-proxy mcp`: [three of its tools have a new name](#what-changed)
 - **Over WireGuard, an answer that took longer than 60 seconds never arrived,** whether a rule delayed it or the real API was slow. Rules may ask for up to 10 minutes.
 - **A request could get lost when the line stopped for more than 10 seconds just as it began,** most likely an upload: fault-proxy closed the connection, without a flow or a word in the log. It
   waits 60 seconds now, and says so in the log.
+- **Whoever begins and then falls silent is let go:** a TLS handshake after 60 seconds, an upload of which nothing comes after 3 minutes. Both used to stay for ever and held memory.
+- **Over WireGuard, a connection may be quiet for 21 minutes** before it is reset, not 1.
 - **A `wait` or `wait-flow` keeps its session** for as long as it runs. One that was longer than the session's `--ttl` used to lose it half-way.
 - **The app names your own server** when a rule sent the request there and it was down. It used to blame the real API.
 - **A mock file's numbers:** `lint`, `arm` and `session new` say when one changes on the way, such as `12.50` to `12.5` or a very long id. `serve --rules` sends them as written.

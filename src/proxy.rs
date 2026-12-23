@@ -60,6 +60,8 @@ pub struct ProxyConfig {
     pub allow_private_tunnels: bool,
     /// How long a client may take over a whole request head, and how long a connection may stay open before its first one.
     pub head_wait: Duration,
+    /// How long nothing may come of a request's body.
+    pub upload_wait: Duration,
     /// Verify upstream certificates. Only tests with a self-signed upstream turn this off.
     pub verify_upstream: bool,
     /// Address session listeners (`client.port`) bind to: the same as the main proxy.
@@ -82,6 +84,8 @@ impl Default for ProxyConfig {
             rules_dir: PathBuf::from("."),
             allow_private_tunnels: false,
             head_wait: Duration::from_secs(60),
+            // A phone whose line stopped for a minute may wait another before it sends again.
+            upload_wait: Duration::from_secs(180),
             verify_upstream: true,
             bind: std::net::Ipv4Addr::LOCALHOST.into(),
             upstream_proxy: None,
@@ -537,7 +541,16 @@ where
     let http = http
         .service((RemoveRequestHeaderLayer::hop_by_hop(), RemoveResponseHeaderLayer::hop_by_hop()).into_layer(handler));
     let http = Shaken { http, sent: sent.clone() };
-    let served = TlsAcceptorLayer::new(tls).into_layer(http).serve(io).await;
+    let acceptor = TlsAcceptorLayer::new(tls).into_layer(http);
+    let mut served = std::pin::pin!(acceptor.serve(io));
+    let served = match tokio::time::timeout(wait, &mut served).await {
+        Ok(served) => served,
+        Err(_) if sent.get().is_none() => {
+            crate::log::err(format!("connection to {host}: closed, as its TLS handshake wasn't done in {} seconds", wait.as_secs()));
+            return Ok(());
+        }
+        Err(_) => served.await,
+    };
     // A client can also refuse the certificate once the handshake is over (OkHttp's pins, newer curl): it leaves unheard.
     // No error, so no line in the log: a browser's spare connections end like this too.
     if served.is_ok() && let Some(line) = sent.get().and_then(|(_, since)| let_go(&host, asked.load(Ordering::Relaxed), since.elapsed(), wait)) {
@@ -632,7 +645,11 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         flow: Some(NewFlow { host: host.clone(), port: (port != 443).then_some(port), method: Some(method.clone()), path: Some(path.clone()), outcome: "abandoned".into(), ..Default::default() }),
         before: false, after: false, progress: Arc::default(), abort: abort.clone(), shared: shared.clone(), session, started,
     };
-    let read = read_up_to(body, MAX_BODY, UPLOAD_LIMIT).await;
+    let quiet = shared.config.upload_wait;
+    let read = read_up_to(body, MAX_BODY, UPLOAD_LIMIT, quiet).await;
+    if read.rest.is_some() && read.data.len() <= MAX_BODY {
+        return Err(anyhow!("nothing came of an upload to {host} for {} seconds", quiet.as_secs()).into());
+    }
     if read.rest.is_some() || read.whole {
         uploading.flow = None;
     }
@@ -1265,7 +1282,7 @@ async fn rewrite_response(resp: Response, fw: &Forward, head: bool) -> Result<(R
     // read), too slow, or an error: a rewrite that can't be done, handled like any other (`on_error`), with the body
     // passed on unchanged: what was read first, then the rest, then its trailers.
     let declared = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
-    let read = if declared.is_some_and(|n| n > MAX_BODY) { Read { data: Bytes::new(), trailers: None, rest: Some(body), whole: false } } else { read_up_to(body, MAX_BODY, REWRITE_READ_LIMIT).await };
+    let read = if declared.is_some_and(|n| n > MAX_BODY) { Read { data: Bytes::new(), trailers: None, rest: Some(body), whole: false } } else { read_up_to(body, MAX_BODY, REWRITE_READ_LIMIT, REWRITE_READ_LIMIT).await };
     let rewritten = if read.whole { rewrite_body(&read.data, rw) } else { Err(anyhow!("the reply is over 8 MB, broke off, or took over 30 seconds")) };
     match rewritten {
         Ok(new_body) => {

@@ -539,6 +539,42 @@ async fn a_phone_left_alone_keeps_its_session_and_its_write_block() {
     assert_eq!(h.shared.sessions.lock().unwrap().expire(days)[0].0, "phone", "an idle limit that was asked for is kept");
 }
 
+/// Whoever begins and then falls silent, in the TLS handshake or in an upload, is let go. An upload that moves may take its time.
+#[tokio::test]
+async fn half_a_handshake_and_half_an_upload_are_not_held_for_ever() {
+    const WAIT: Duration = Duration::from_millis(1500);
+    let yaml = "version: 1\ntargets: [localhost]\nrules:\n  - match: { path: /x }\n    respond: { status: 200 }\n";
+    let h = harness_with(yaml, ProxyConfig { head_wait: WAIT, upload_wait: WAIT, ..Default::default() }, Verify::Off).await;
+    let ends = async |sock: &mut (dyn tokio::io::AsyncRead + Unpin + Send)| {
+        let start = Instant::now();
+        let closed = tokio::time::timeout(WAIT * 3, sock.read(&mut [0; 100])).await;
+        assert!(matches!(closed, Ok(Ok(0) | Err(_))), "still open after {:?}", start.elapsed());
+        assert!(start.elapsed() > WAIT / 2, "closed too soon, after {:?}", start.elapsed());
+    };
+    let mut sock = TcpStream::connect(h.proxy).await.unwrap();
+    sock.write_all(format!("CONNECT localhost:{0} HTTP/1.1\r\nHost: localhost:{0}\r\n\r\n", h.upstream_port).as_bytes()).await.unwrap();
+    sock.read_exact(&mut [0; 39]).await.unwrap();
+    sock.write_all(&[22, 3, 1, 0, 200, 1]).await.unwrap(); // the start of a hello
+    ends(&mut sock).await;
+
+    let head = "POST /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\n";
+    let mut tls = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap();
+    tls.write_all(format!("{head}ab").as_bytes()).await.unwrap();
+    ends(&mut tls).await;
+    let flow = h.control.ok("GET", "/v1/sessions/default/flows?limit=1", None).await.unwrap()["flows"][0].clone();
+    assert!(flow["outcome"] == "abandoned" && flow["reached"] == "not_sent" && flow["method"] == "POST", "{flow}");
+
+    let mut tls = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap();
+    tls.write_all(head.as_bytes()).await.unwrap();
+    for byte in b"abcde" {
+        tokio::time::sleep(WAIT / 2).await;
+        tls.write_all(&[*byte]).await.unwrap();
+    }
+    let mut reply = [0; 12];
+    tls.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"HTTP/1.1 200", "slow, but it moved");
+}
+
 /// A line that stops for a few seconds must not cost a request, wherever it stops; and a client that is gone is let go.
 #[tokio::test]
 async fn a_request_may_pause_anywhere_but_not_for_ever() {

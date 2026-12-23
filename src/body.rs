@@ -141,9 +141,9 @@ impl Read {
     }
 }
 
-/// Read `body` until it ends, holds more than `cap` bytes, or `limit` has passed. Nothing is lost: what wasn't
-/// read is left in `rest`.
-pub async fn read_up_to(body: Body, cap: usize, limit: Duration) -> Read {
+/// Read `body` until it ends, holds more than `cap` bytes, `limit` has passed, or nothing came for `quiet`. Nothing is lost:
+/// what wasn't read is left in `rest`.
+pub async fn read_up_to(body: Body, cap: usize, limit: Duration, quiet: Duration) -> Read {
     use futures_util::StreamExt as _;
     let deadline = tokio::time::Instant::now() + limit;
     let mut frames = rama::http::body::util::BodyStream::new(body);
@@ -151,7 +151,7 @@ pub async fn read_up_to(body: Body, cap: usize, limit: Duration) -> Read {
     let mut trailers = None;
     let mut tail = None; // the part of a frame past the cap: not copied, sent on ahead of the rest
     while data.len() <= cap {
-        match tokio::time::timeout_at(deadline, frames.next()).await {
+        match tokio::time::timeout_at(deadline.min(tokio::time::Instant::now() + quiet), frames.next()).await {
             Ok(Some(Ok(frame))) => match frame.into_data() {
                 Ok(mut d) => {
                     let room = cap + 1 - data.len(); // one byte past the cap is enough to know it's too big
@@ -279,13 +279,13 @@ mod tests {
         trailers.insert("x-checksum", HeaderValue::from_static("abc"));
         let data_of = |out: &[(Duration, Result<Frame<Bytes>, String>)]| -> Vec<u8> { out.iter().filter_map(|(_, f)| f.as_ref().ok()?.data_ref().map(|d| d.to_vec())).flatten().collect() };
         // Whole, with trailers: both kept, and passed on unchanged as a skip.
-        let r = read_up_to(body(vec![Ok(Frame::data(Bytes::from_static(b"not json"))), Ok(Frame::trailers(trailers.clone()))]), 100, Duration::from_secs(30)).await;
+        let r = read_up_to(body(vec![Ok(Frame::data(Bytes::from_static(b"not json"))), Ok(Frame::trailers(trailers.clone()))]), 100, Duration::from_secs(30), Duration::from_secs(30)).await;
         assert!(r.whole && r.trailers.is_some());
         let out = drain(r.into_body()).await;
         assert_eq!(data_of(&out), b"not json");
         assert!(out.last().unwrap().1.as_ref().unwrap().trailers_ref().is_some_and(|t| t["x-checksum"] == "abc"), "trailers kept on a skip");
         // Over the cap: what was read, then the rest, nothing lost; a large frame is split, not copied whole.
-        let r = read_up_to(body(vec![Ok(Frame::data(Bytes::from_static(b"abcdef"))), Ok(Frame::data(Bytes::from_static(b"ghi")))]), 4, Duration::from_secs(30)).await;
+        let r = read_up_to(body(vec![Ok(Frame::data(Bytes::from_static(b"abcdef"))), Ok(Frame::data(Bytes::from_static(b"ghi")))]), 4, Duration::from_secs(30), Duration::from_secs(30)).await;
         assert!(!r.whole && r.rest.is_some());
         assert_eq!(&r.data[..], b"abcde", "cap + 1 bytes copied, not the whole frame");
         assert_eq!(data_of(&drain(r.into_body()).await), b"abcdefghi");
@@ -301,12 +301,12 @@ mod tests {
             }
         }));
         let t = tokio::time::Instant::now();
-        let r = read_up_to(slow, 100, Duration::from_secs(30)).await;
+        let r = read_up_to(slow, 100, Duration::from_secs(30), Duration::from_secs(30)).await;
         assert_eq!(t.elapsed(), Duration::from_secs(30), "gave up at the limit");
         assert!(!r.whole);
         assert_eq!(data_of(&drain(r.into_body()).await), b"first-late");
         // An error mid-read: what was read, then the error.
-        let r = read_up_to(body(vec![Ok(Frame::data(Bytes::from_static(b"ab"))), Err("died".into())]), 100, Duration::from_secs(30)).await;
+        let r = read_up_to(body(vec![Ok(Frame::data(Bytes::from_static(b"ab"))), Err("died".into())]), 100, Duration::from_secs(30), Duration::from_secs(30)).await;
         assert!(!r.whole && r.rest.is_none());
         assert!(drain(r.into_body()).await.last().unwrap().1.is_err());
     }
@@ -319,11 +319,11 @@ mod tests {
         };
         let d = |s: &'static [u8]| Ok(Frame::data(Bytes::from_static(s)));
         // A frame that crosses the cap is split one byte past it, after what was already read.
-        let r = read_up_to(body(vec![d(b"abc"), d(b"defgh")]), 5, Duration::from_secs(30)).await;
+        let r = read_up_to(body(vec![d(b"abc"), d(b"defgh")]), 5, Duration::from_secs(30), Duration::from_secs(30)).await;
         assert_eq!(&r.data[..], b"abcdef");
         assert_eq!(rest(r).await, [b"gh".to_vec()]);
         // A frame that ends exactly one past the cap leaves no empty frame behind.
-        let r = read_up_to(body(vec![d(b"abc"), d(b"def"), d(b"gh")]), 5, Duration::from_secs(30)).await;
+        let r = read_up_to(body(vec![d(b"abc"), d(b"def"), d(b"gh")]), 5, Duration::from_secs(30), Duration::from_secs(30)).await;
         assert_eq!(&r.data[..], b"abcdef");
         assert_eq!(rest(r).await, [b"gh".to_vec()]);
     }

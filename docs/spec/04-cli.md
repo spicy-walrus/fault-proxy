@@ -37,7 +37,8 @@ The global `--session S` (or `FAULT_PROXY_SESSION`) picks the session commands a
 Exit codes: 1 when a check said no (an expectation failed or there was none, a wait ran out, `lint` or `doctor` found something), 2 when
 the command line is wrong, 3 when it couldn't be done (no daemon, no such session or file).
 A rules file with mistakes is a no from `lint` (1), and something `arm`, `session new` and `rules explain` can't do (3). `serve` that
-can't start is a 3 too. `session end` gives 1 if any expectation failed, whatever else went wrong. A `device detach` or `restore` that leaves something to look at exits 1.
+can't start is a 3 too. `session end` gives 1 if any expectation failed, whatever else went wrong. A `device detach` or `restore` that leaves something to look at exits 1, and
+a `restore` that couldn't put everything back 3. `wg peer rm` of a name there is not says so and exits 0, so that a script can clean up twice.
 
 `FAULT_PROXY_CONTROL=127.0.0.1:PORT` tells the commands where the daemon is when `serve` got another `--control-port`, and
 `FAULT_PROXY_HOME` moves the folder of the CA, the control secret and saved runs, for `serve` and the commands alike. An API with a

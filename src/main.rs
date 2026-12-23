@@ -892,22 +892,22 @@ async fn run(cli: Cli) -> Result<()> {
             // The Mac first: a device may take long to answer.
             let simulator = undo_simulator(&dir).await;
             let none = matches!(simulator, Ok(None));
-            let mut failed = false;
+            let mut code = 0;
             match simulator {
                 Ok(None) => {}
                 Ok(Some(u)) => println!("{}", undone(&u)),
-                Err(e) => { failed = true; println!("Simulator route: NOT restored ({e:#})") }
+                Err(e) => { code = COULD_NOT; println!("Simulator route: NOT restored ({e:#})") }
             }
             let report = fault_proxy::device::restore(&dir);
             for (serial, r) in &report {
                 match r {
                     Ok(None) => println!("{serial}: restored"),
-                    Ok(Some(note)) => { failed = true; println!("{serial}: restored, but {note}") }
-                    Err(e) => { failed = true; println!("{serial}: NOT restored ({e:#})") }
+                    Ok(Some(note)) => { code = code.max(SAID_NO); println!("{serial}: restored, but {note}") }
+                    Err(e) => { code = COULD_NOT; println!("{serial}: NOT restored ({e:#})") }
                 }
             }
             if report.is_empty() && none { println!("nothing to restore"); }
-            if failed { std::process::exit(1); }
+            if code != 0 { std::process::exit(code); }
             Ok(())
         }
         Command::Runs { action } => {

@@ -490,6 +490,7 @@ fn an_unreadable_journal_is_never_nothing_to_undo() {
     assert!(mac.refused(&d, ATTACH).contains("unreadable"));
     assert!(mac.refused(&d, DETACH).contains("unreadable"));
     assert!(mac.refused(&d, &["restore"]).contains("NOT restored"));
+    assert_eq!(mac.run(&d, &["restore"]).status.code(), Some(3), "couldn't be done");
     assert_eq!(mac.doctor(&d)[0].0, "fail");
     // Nor is one that names a setting there is no such thing as.
     std::fs::write(mac.dir.join("home/simulator-journal.json"), format!(r#"{{"location":"Automatic","service":"{WIFI}","device":"en0","pac":"http://127.0.0.1:1/fault-proxy.pac","previous":{{"url":null,"on":false}},"session":"sim","hosts":[],"newest_flow":0,"switched_off":[{{"kind":"htp","server":"a","port":"1"}}],"restoring":false}}"#)).unwrap();

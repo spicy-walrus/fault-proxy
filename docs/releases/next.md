@@ -46,6 +46,7 @@ that uses `fault-proxy mcp`: [three of its tools have a new name](#what-changed)
 - **`truncate` when the API breaks off first** is `upstream-error`, and the app gets a 502. It used to read `failed:truncate`, a fault that was never served.
 - **`serve --bind`** to more than this machine says at the start that anybody on the network can use the proxy, without a password.
 - **`restore`** puts this Mac's own settings back first, and gives each device at most 15 seconds. A frozen emulator used to hold up everything.
+- **`restore` exits with 3,** no longer 1, when it couldn't put everything back, as the help has said since 0.4.0. It still exits with 1 when all is back but a person should look.
 - **`device detach` takes about 3 seconds longer for an emulator:** it waits until Android has saved the change. An emulator closed right after it used to start again with our proxy, and
   without a network.
 - **`spikes/`,** finished experiments, is no longer in the download.

@@ -67,6 +67,7 @@ that uses `fault-proxy mcp`: [three of its tools have a new name](#what-changed)
 
 ## Fixed
 
+- **A `wait` or `wait-flow` keeps its session** for as long as it runs. One that was longer than the session's `--ttl` used to lose it half-way.
 - **The app names your own server** when a rule sent the request there and it was down. It used to blame the real API.
 - **A mock file's numbers:** `lint`, `arm` and `session new` say when one changes on the way, such as `12.50` to `12.5` or a very long id. `serve --rules` sends them as written.
 - **npm:** `session.warnings` also says when a rule armed on its own can never be served. The warning used to be dropped.

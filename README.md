@@ -15,7 +15,7 @@ Make the first HTTPS request fail and the retry succeed: `fault-proxy` shows you
 
 ```sh
 brew install spicy-walrus/tap/fault-proxy                   # Apple silicon Mac, or x86_64 Linux
-docker pull ghcr.io/spicy-walrus/zesty-fault-proxy:0.5.1    # or in containers and CI
+docker pull ghcr.io/spicy-walrus/zesty-fault-proxy:0.5.2    # or in containers and CI
 ```
 
 [By hand, from source, or from an older version](docs/install.md) · [The Docker guide](docs/containers.md)

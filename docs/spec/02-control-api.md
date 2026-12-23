@@ -258,7 +258,8 @@ and a phone may lose its Wi-Fi in the middle. A connection closed for that is a 
 3 minutes, the connection is closed: a line in the log, and an `abandoned` flow.
 
 **Silence:** a connection that is passed on unread is closed when nothing has moved on it for 30 minutes, in either direction, and so is every connection of a phone over WireGuard.
-A late answer starts the time again, also when the app has closed its side.
+A late answer starts the time again, also when the app has closed its side. TCP keep-alives don't: nothing moves with them. On a proxy port the app sees an ordinary end, not an error.
+The reason is only in the daemon's log, as the row stays `tunnelled`.
 
 Ordinary GET, HEAD and OPTIONS requests, including pass-through matches and `forward: {}`, can reuse an
 upstream HTTP/1.1 or HTTP/2 connection within the same session instance, origin, route and HTTP version.

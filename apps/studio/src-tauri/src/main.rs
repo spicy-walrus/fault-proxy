@@ -1040,16 +1040,18 @@ pub(crate) mod tests {
         // The daemon may well have armed it. By the time the app closes, somebody else's rule may have that id.
         let theirs = || (200, json!({"rules": [{"id": "x", "arm": 8, "remaining": 1, "says": "x"}]}));
         let can = || (200, json!({"features": ["disarm_if_safe"]}));
-        let ((armed, kept), requests) = answered(vec![(500, json!({})), theirs(), can(), (200, json!({})), can(), (200, json!({}))], async |c| {
-            let faults = Faults::default();
-            let armed = arm_in(&c, &faults, "phone", 3, wanted(json!({"kind": "no_connection"}), true)).await;
-            closing_undoes(&c, &faults, Duration::from_secs(1)).await;
-            undo_all(&c, &faults, Duration::from_secs(1), &yes(&c, &faults)).await;
-            undo_all(&c, &faults, Duration::from_secs(1), &HashSet::new()).await;
-            (armed.map(|_| ()), faults.at(&c).len())
-        });
-        assert_eq!((armed, kept), (Err(Problem::Unsure), 0));
-        assert!(!requests.iter().any(|r| r.starts_with("DELETE")), "{requests:?}");
+        for lost in [(500, json!({})), (201, json!({"id": "x"}))] {
+            let ((armed, kept), requests) = answered(vec![lost, theirs(), can(), (200, json!({})), can(), (200, json!({}))], async |c| {
+                let faults = Faults::default();
+                let armed = arm_in(&c, &faults, "phone", 3, wanted(json!({"kind": "no_connection"}), true)).await;
+                closing_undoes(&c, &faults, Duration::from_secs(1)).await;
+                undo_all(&c, &faults, Duration::from_secs(1), &yes(&c, &faults)).await;
+                undo_all(&c, &faults, Duration::from_secs(1), &HashSet::new()).await;
+                (armed.map(|_| ()), faults.at(&c).len())
+            });
+            assert_eq!((armed, kept), (Err(Problem::Unsure), 0));
+            assert!(!requests.iter().any(|r| r.starts_with("DELETE")), "{requests:?}");
+        }
     }
 
     /// A journal that holds one fault for each (id, token), in the daemon `client` talks to.

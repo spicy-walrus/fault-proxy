@@ -466,3 +466,26 @@ async fn a_running_daemon_lets_a_new_phone_in_and_a_removed_one_out() {
     assert!(core.handshake(&two).is_some());
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[tokio::test]
+async fn a_phone_may_send_much_before_it_waits_for_an_answer() {
+    let dir = temp_config("window");
+    let public = PublicKey::from(&wireguard::server_secret(&dir).unwrap());
+    let me = wireguard::add_peer(&dir, "phone").unwrap();
+    let core = Arc::new(WgCore::new(wireguard::server_secret(&dir).unwrap(), std::slice::from_ref(&me)).unwrap());
+    let scope = rama::graceful::Scope::new();
+    let sessions = Sessions::new(&rules::parse("version: 1\n").unwrap(), 1, Instant::now()).unwrap();
+    let ca = Arc::new(Ca::from_pem(&ca::generate_pem("wg window CA").unwrap()).unwrap());
+    let shared = Arc::new(Shared::new(sessions, ca, ProxyConfig { config_dir: dir.clone(), allow_private_tunnels: true, ..Default::default() }, scope.clone_weak()));
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server = socket.local_addr().unwrap();
+    tokio::spawn(wireguard::serve(socket, core, shared));
+    let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dst = backend.local_addr().unwrap();
+
+    let mut phone = Phone::new(&me, public, server).await;
+    phone.send(&tcp_packet(me.address, dst, 0x02, 100, 0, b"")).await;
+    let answer = phone.next(Duration::from_secs(5)).await.expect("SYN-ACK");
+    assert_eq!(u16::from_be_bytes([answer[34], answer[35]]), 48 * 1024, "what the phone may send before an answer");
+    std::fs::remove_dir_all(dir).ok();
+}

@@ -671,15 +671,31 @@ export interface RulesReply {
 }
 export interface ArmedRule {
   arm: number;
+  /**
+   * Who armed it, as they call themselves: only a label. Absent when unknown.
+   */
+  by?: string;
   hits: number;
   id: string;
   matches: number;
+  /**
+   * It answers a write itself that the session would let through: once it is disarmed, such a write may be real.
+   */
+  real_after?: boolean;
   remaining: number | null;
   /**
    * The rule as it was armed, except the values `withheld` points at. `body_file` is the path, never its contents.
    * Absent when it is too large for this reply (`withheld` is then `[""]`, the whole rule).
    */
   rule?: Rule | null;
+  /**
+   * What it still does, in one sentence, for a person. It names headers and query keys, never values.
+   */
+  says: string;
+  /**
+   * It does nothing any more: its `times` are used up, or its `window_ms` is over.
+   */
+  spent?: boolean;
   /**
    * JSON Pointers into `rule`: values replaced by a note, because they may be private, are text, or are too large.
    * Arm the rule again only when this is empty.
@@ -810,10 +826,26 @@ export interface Summary {
 }
 export interface RuleStatus {
   arm: number;
+  /**
+   * Who armed it, as they call themselves: only a label. Absent when unknown.
+   */
+  by?: string;
   hits: number;
   id: string;
   matches: number;
+  /**
+   * It answers a write itself that the session would let through: once it is disarmed, such a write may be real.
+   */
+  real_after?: boolean;
   remaining: number | null;
+  /**
+   * What it still does, in one sentence, for a person. It names headers and query keys, never values.
+   */
+  says: string;
+  /**
+   * It does nothing any more: its `times` are used up, or its `window_ms` is over.
+   */
+  spent?: boolean;
 }
 export interface RunReceipt {
   id: string;

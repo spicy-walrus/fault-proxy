@@ -21,13 +21,15 @@ pub fn config_dir() -> PathBuf {
 pub struct Client {
     pub addr: SocketAddr,
     secret: String,
+    /// Who is calling, to stand beside the rules it arms: at most `BY_MAX` characters are sent.
+    pub by: Option<String>,
     /// The most of a reply read: `MAX_REPLY` (a field so a test can check the limit with a small one).
     max_reply: usize,
 }
 
 impl Client {
     pub fn new(addr: SocketAddr, secret: String) -> Self {
-        Self { addr, secret, max_reply: MAX_REPLY }
+        Self { addr, secret, by: None, max_reply: MAX_REPLY }
     }
 
     /// Address from `$FAULT_PROXY_CONTROL` (default 127.0.0.1:8790); secret from `$FAULT_PROXY_SECRET` or the file.
@@ -41,6 +43,10 @@ impl Client {
                 .to_string(),
         };
         Ok(Self::new(addr, secret))
+    }
+
+    pub fn named(self, by: impl Into<String>) -> Self {
+        Self { by: Some(by.into()), ..self }
     }
 
     /// Call the API. Returns the status and the JSON body (or the raw text as a JSON string). A daemon that stops
@@ -58,8 +64,11 @@ impl Client {
     async fn exchange(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, Value)> {
         let mut sock = TcpStream::connect(self.addr).await.with_context(|| format!("fault-proxy is not listening on {}", self.addr))?;
         let body = body.unwrap_or("");
+        // Its name comes from elsewhere: nothing in it may start another header.
+        let by: String = self.by.iter().flat_map(|b| b.chars()).filter(|c| !c.is_control()).take(BY_MAX).collect();
+        let by = if by.trim().is_empty() { String::new() } else { format!("Armed-By: {by}\r\n") };
         let req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n{by}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             self.addr,
             self.secret,
             body.len()
@@ -110,6 +119,9 @@ pub struct Refused {
 
 /// The most of a control reply read (a HAR of 10,000 flows with captured bodies is well under this).
 const MAX_REPLY: usize = 256 * 1024 * 1024;
+
+/// The longest name a client may give itself.
+pub const BY_MAX: usize = 40;
 
 /// The most of a streamed reply's head read.
 const MAX_HEAD: u64 = 64 * 1024;

@@ -362,6 +362,8 @@ async fn route(req: Request, c: &Control) -> Response {
     let method = req.method().clone();
     let path = req.uri().path_or_root().into_owned();
     let query = req.uri().request_target().split_once('?').map(|(_, q)| q.to_string()).unwrap_or_default();
+    // Who arms, for showing only: nothing is allowed or refused by it.
+    let by = req.headers().get("armed-by").and_then(|v| std::str::from_utf8(v.as_bytes()).ok()).map(str::trim).filter(|b| (1..=crate::client::BY_MAX).contains(&b.chars().count()) && !b.chars().any(char::is_control)).map(str::to_string);
     let last_event_id = req.headers().get("last-event-id").map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).filter(|v| !v.is_empty());
     let body = match req.into_body().collect().await {
         Ok(b) => b.to_bytes(),
@@ -529,6 +531,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 // By the ids they got.
                 let armed: Vec<Rule> = s.engine.armed_rules().into_iter().map(|(at, rule)| Rule { id: Some(at.id), ..rule }).collect();
                 warnings = s.engine.rule_warnings(&armed);
+                s.engine.armed_by(&armed.iter().filter_map(|r| r.id.clone()).collect::<Vec<_>>(), by.as_deref());
                 s.engine.recording = recording;
                 capture_turn = (req.capture_bodies == Some(true)).then(|| s.capture_on());
                 crate::capture::add_keys(&mut s.redact, req.redact.unwrap_or_default());
@@ -628,6 +631,7 @@ async fn route(req: Request, c: &Control) -> Response {
             let ahead = if position.as_deref() == Some("last") { Vec::new() } else { engine.ahead(&rule.matcher, behind, now).0 };
             match engine.arm_at(rule.clone(), place, false, now) {
                 Ok(id) => {
+                    engine.armed_by(std::slice::from_ref(&id), by.as_deref());
                     shared.retarget();
                     let mut warnings = engine.rule_warnings(&[Rule { id: Some(id.clone()), ..rule }]);
                     if !ahead.is_empty() {
@@ -677,6 +681,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 warnings.extend(std::str::from_utf8(&body).map(crate::yaml::warnings).unwrap_or_default());
                 match s.engine.arm_all(doc.rules, doc.expect, now) {
                     Ok(ids) => {
+                        s.engine.armed_by(&ids, by.as_deref());
                         shared.retarget();
                         crate::capture::add_keys(&mut s.redact, doc.redact);
                         let arms: Vec<Option<u64>> = ids.iter().map(|id| s.engine.arm_of(id)).collect();
@@ -853,6 +858,7 @@ async fn route(req: Request, c: &Control) -> Response {
             match s.engine.arm_from_flow(rule, Instant::now()) {
                 Ok(replaced) => {
                     out.id = out.rule.id.clone();
+                    s.engine.armed_by(out.id.as_slice(), by.as_deref());
                     out.arm = out.id.as_deref().and_then(|id| s.engine.arm_of(id));
                     out.replaced = replaced;
                     shared.retarget();
@@ -883,6 +889,7 @@ async fn route(req: Request, c: &Control) -> Response {
             out.rule.id = Some(id.clone());
             match s.engine.arm_at(out.rule.clone(), out.place, true, now) {
                 Ok(id) => {
+                    s.engine.armed_by(std::slice::from_ref(&id), by.as_deref());
                     out.arm = s.engine.arm_of(&id);
                     out.id = Some(id);
                     shared.retarget();

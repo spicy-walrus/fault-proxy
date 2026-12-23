@@ -64,7 +64,7 @@ Client config example (Claude Code / Codex):
 | Tool | Hints | Purpose |
 |---|---|---|
 | `rule_arm` | — | Arm a full rule ([01 Rules](01-rules.md)); `position: first\|last` |
-| `rule_list` | read-only | Armed rules in the order they are tried: what each matches and does, its hits and remaining limits. No values of headers and no bodies: those can be large or private, and don't belong in an agent's context. The [control API](02-control-api.md#reading-a-rule-back) returns it |
+| `rule_list` | read-only | Armed rules in the order they are tried: what each still does in a sentence, who armed it, its hits and remaining uses ([the fields](02-control-api.md#what-each-rule-does-and-whose-it-is)). No values of headers and no bodies: those can be large or private, and don't belong in an agent's context. The [control API](02-control-api.md#reading-a-rule-back) returns it |
 | `rule_disarm` | idempotent | A rule by its `id`, or a check by its name: `{check}`. A session that records a saved run keeps its checks |
 | `rule_disarm_all` | destructive, idempotent | Every rule in the session → `count`, and how many `checks` stay |
 | `scenario_arm` | — | Arm a rules document given as text `{document}` → the armed ids and `warnings` (what it won't do in this running session) |

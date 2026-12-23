@@ -217,7 +217,7 @@ pub fn plan(ask: &Ask, s: &Session) -> Result<FailReply, String> {
 
     let kept = s.captures.newest(|c: &Captured| c.method == "GET" && crate::rules::host_matches(&host, &c.host) && pattern.matches(&c.path));
     let list = if ask.what == What::EmptyList { list(ask, kept.map(|c| &c.body), &mut guessed)? } else { String::new() };
-    let refuse = |default: Option<u16>| -> Result<(u16, Action), String> {
+    let refuse = |default: Option<u16>| -> Result<Action, String> {
         let status = ask.status.or(default).ok_or(WHICH_STATUS)?;
         if !(400..=599).contains(&status) {
             return Err(format!("{status} is no error: name a status from 400 to 599"));
@@ -226,18 +226,18 @@ pub fn plan(ask: &Ask, s: &Session) -> Result<FailReply, String> {
         // A 401 has to say how to sign in (RFC 9110).
         let headers = (status == 401).then(|| ("WWW-Authenticate".to_string(), "Bearer".to_string())).into_iter().collect();
         let answer = Answer { status: Some(status), headers, body: Some(json!({"error": reason, "by": "fault-proxy"})), ..Default::default() };
-        Ok((status, Action::Respond(Respond { answer, sequence: Vec::new() })))
+        Ok(Action::Respond(Respond { answer, sequence: Vec::new() }))
     };
-    let (does, outcome, action) = match ask.what {
+    let (more, outcome, action) = match ask.what {
         What::Error | What::Payment | What::Login => {
-            let (status, action) = refuse(match ask.what {
+            let action = refuse(match ask.what {
                 What::Payment => Some(402),
                 What::Login => Some(401),
                 _ => None,
             })?;
-            (format!("gets a {status} from fault-proxy. The real API is not called."), "served", action)
+            (" The real API is not called.".to_string(), "served", action)
         }
-        What::NoConnection => ("is cut off without an answer. The real API is not called.".into(), "failed:reset", Action::Fail(Fail { kind: FailKind::Reset, after_bytes: None, for_ms: None, bytes_per_sec: None, body_text: None })),
+        What::NoConnection => (" The real API is not called.".into(), "failed:reset", Action::Fail(Fail { kind: FailKind::Reset, after_bytes: None, for_ms: None, bytes_per_sec: None, body_text: None })),
         What::Slow => {
             let seconds = ask.seconds.ok_or(HOW_LONG)?;
             if !(0.001..=LONGEST).contains(&seconds) {
@@ -245,12 +245,11 @@ pub fn plan(ask: &Ask, s: &Session) -> Result<FailReply, String> {
             }
             let real = if passes { " A write really happens there." } else { "" };
             let blocked = if writes && !passes { " A write gets a 403 at once: this session blocks it." } else { "" };
-            (format!("gets its real answer {seconds} s late.{real}{blocked}"), "throttled", Action::Throttle(Throttle { latency_ms: (seconds * 1000.0).round() as u64, ..Default::default() }))
+            (format!("{real}{blocked}"), "throttled", Action::Throttle(Throttle { latency_ms: (seconds * 1000.0).round() as u64, ..Default::default() }))
         }
         What::EmptyList => {
-            let named = if list.is_empty() { "in the list".into() } else { format!("in {}", list.trim_start_matches('/')) };
             let set = vec![PointerSet { pointer: list, value: json!([]) }];
-            (format!("gets the real answer with nothing {named}. A total beside it stays as it is."), "rewritten", Action::Forward(Forward { rewrite: Some(Rewrite { status: None, merge: None, set, headers: Default::default(), only_status: vec![200], only_if: Vec::new() }), ..Default::default() }))
+            (" A total beside it stays as it is.".into(), "rewritten", Action::Forward(Forward { rewrite: Some(Rewrite { status: None, merge: None, set, headers: Default::default(), only_status: vec![200], only_if: Vec::new() }), ..Default::default() }))
         }
     };
 
@@ -261,15 +260,6 @@ pub fn plan(ask: &Ask, s: &Session) -> Result<FailReply, String> {
     // other fault goes first.
     let place = if ask.what == What::Slow { s.engine.behind_answers(&matcher, true, now) } else { 0 };
     let (ahead, covered) = s.engine.ahead(&matcher, place, now);
-    let subject = {
-        let m = method.as_deref().unwrap_or("request");
-        let to = if path == "/**" { format!("{m} to {host}") } else if method.is_some() { format!("{m} {path} on {host}") } else { format!("{m} for {path} on {host}") };
-        match times {
-            None => format!("Every {to}"),
-            Some(1) => format!("The next {to}"),
-            Some(n) => format!("Each of the next {n}: {to}"),
-        }
-    };
     let next = if others { "is up to the other rules" } else { "gets the real answer" };
     let then = match times {
         Some(_) if others => format!("The one after that {next}."),
@@ -302,7 +292,7 @@ pub fn plan(ask: &Ask, s: &Session) -> Result<FailReply, String> {
     if ask.arm && !guessed.is_empty() {
         return Err("a guess is only to look at: send it with arm: false, then arm it with every value named".into());
     }
-    Ok(FailReply { note: [&[format!("{subject} {does}")][..], &ahead, &[then], &Vec::from_iter(get.then(|| ONLY_GET.to_string()))].concat().join(" "), until_undone: times.is_none(), outcome, guessed, matching: Matching { count, of }, warnings, rule, place, id: None, arm: None })
+    Ok(FailReply { note: [&[format!("{}{more}", crate::says::says(&rule, times, None))][..], &ahead, &[then], &Vec::from_iter(get.then(|| ONLY_GET.to_string()))].concat().join(" "), until_undone: times.is_none(), outcome, guessed, matching: Matching { count, of }, warnings, rule, place, id: None, arm: None })
 }
 
 const ONLY_GET: &str = "Only a GET: name the method if you mean another.";

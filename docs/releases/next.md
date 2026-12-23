@@ -37,6 +37,7 @@ that uses `fault-proxy mcp`: [three of its tools have a new name](#what-changed)
   `status` is shorter, `flows_list` leaves out what passed by unread unless asked with `all`, and `rules_lint` can show the whole format of a rules document. A script that reads `flows` as
   numbers from `wait_for_flow` must read `flows[].id` now. The API keeps the numbers, with `rows` beside them.
 - **`fail` with a path and no method** used to hold for every method until undone. It fails the next GET now; where the session lets some writes through, it asks for the method.
+- **Every armed rule says what it still does,** in one sentence, and who armed it, in the API and in `rule_list`.
 - **A request without an answer yet** shows: `waiting` in the API and in `flows_list`, a line from `flows` on the command line.
 - **`slow_body` counts as served when its body has ended.** Until then it reads `failed:slow_body-pending`, so a `wait-flow` returns later than before.
 - **A `body` that is a text, with a `content-type` that isn't JSON,** goes out as it is. It used to arrive in quotes.

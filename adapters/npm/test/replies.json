@@ -2233,6 +2233,12 @@
             "minimum": 0,
             "type": "integer"
           },
+          "by": {
+            "description": "Who armed it, as they call themselves: only a label. Absent when unknown.",
+            "type": [
+              "string"
+            ]
+          },
           "hits": {
             "format": "uint64",
             "minimum": 0,
@@ -2245,6 +2251,10 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "real_after": {
+            "description": "It answers a write itself that the session would let through: once it is disarmed, such a write may be real.",
+            "type": "boolean"
           },
           "remaining": {
             "format": "uint64",
@@ -2265,6 +2275,14 @@
             ],
             "description": "The rule as it was armed, except the values `withheld` points at. `body_file` is the path, never its contents.\nAbsent when it is too large for this reply (`withheld` is then `[\"\"]`, the whole rule)."
           },
+          "says": {
+            "description": "What it still does, in one sentence, for a person. It names headers and query keys, never values.",
+            "type": "string"
+          },
+          "spent": {
+            "description": "It does nothing any more: its `times` are used up, or its `window_ms` is over.",
+            "type": "boolean"
+          },
           "withheld": {
             "description": "JSON Pointers into `rule`: values replaced by a note, because they may be private, are text, or are too large.\nArm the rule again only when this is empty.",
             "items": {
@@ -2279,6 +2297,7 @@
           "matches",
           "hits",
           "remaining",
+          "says",
           "withheld"
         ],
         "type": "object"
@@ -3449,6 +3468,12 @@
             "minimum": 0,
             "type": "integer"
           },
+          "by": {
+            "description": "Who armed it, as they call themselves: only a label. Absent when unknown.",
+            "type": [
+              "string"
+            ]
+          },
           "hits": {
             "format": "uint64",
             "minimum": 0,
@@ -3462,6 +3487,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "real_after": {
+            "description": "It answers a write itself that the session would let through: once it is disarmed, such a write may be real.",
+            "type": "boolean"
+          },
           "remaining": {
             "format": "uint64",
             "minimum": 0,
@@ -3469,6 +3498,14 @@
               "integer",
               "null"
             ]
+          },
+          "says": {
+            "description": "What it still does, in one sentence, for a person. It names headers and query keys, never values.",
+            "type": "string"
+          },
+          "spent": {
+            "description": "It does nothing any more: its `times` are used up, or its `window_ms` is over.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -3476,7 +3513,8 @@
           "arm",
           "matches",
           "hits",
-          "remaining"
+          "remaining",
+          "says"
         ],
         "type": "object"
       },
@@ -3700,6 +3738,12 @@
             "minimum": 0,
             "type": "integer"
           },
+          "by": {
+            "description": "Who armed it, as they call themselves: only a label. Absent when unknown.",
+            "type": [
+              "string"
+            ]
+          },
           "hits": {
             "format": "uint64",
             "minimum": 0,
@@ -3713,6 +3757,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "real_after": {
+            "description": "It answers a write itself that the session would let through: once it is disarmed, such a write may be real.",
+            "type": "boolean"
+          },
           "remaining": {
             "format": "uint64",
             "minimum": 0,
@@ -3720,6 +3768,14 @@
               "integer",
               "null"
             ]
+          },
+          "says": {
+            "description": "What it still does, in one sentence, for a person. It names headers and query keys, never values.",
+            "type": "string"
+          },
+          "spent": {
+            "description": "It does nothing any more: its `times` are used up, or its `window_ms` is over.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -3727,7 +3783,8 @@
           "arm",
           "matches",
           "hits",
-          "remaining"
+          "remaining",
+          "says"
         ],
         "type": "object"
       }

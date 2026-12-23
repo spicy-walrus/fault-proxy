@@ -5699,7 +5699,7 @@ async fn an_agent_sees_what_waits_what_came_and_what_is_armed() {
     let made = agent.call("fail", json!({"what": "slow", "path": "/v1/bills", "seconds": 0.6, "id": "late"})).await.unwrap();
     assert!(made["note"].as_str().unwrap().ends_with("Only a GET: name the method if you mean another."), "{made}");
     let list = agent.call("rule_list", json!({})).await.unwrap();
-    assert_eq!(list["rules"][0], json!({"id": "late", "matches": 0, "hits": 0, "remaining": 1, "match": {"host": "localhost", "method": "GET", "path": "/v1/bills"}, "action": "throttle", "limits": {"after": 0, "times": 1}}));
+    assert_eq!(list, json!({"rules": [{"id": "late", "matches": 0, "hits": 0, "remaining": 1, "by": "test", "says": "The next GET /v1/bills on localhost gets its real answer 0.6 s late."}]}));
     // Held: listed as waiting; `match` answers now, the rule only later.
     let (_, seen) = meanwhile(&h, "/v1/bills", async {
         agent.call("wait_for_flow", json!({"match": {"path": "/v1/bills"}})).await.unwrap();
@@ -5716,7 +5716,7 @@ async fn an_agent_sees_what_waits_what_came_and_what_is_armed() {
     // What a rule holds stays out of an agent's context: fixtures, and the values of headers.
     agent.call("rule_arm", json!({"rule": {"id": "private", "match": {"path": "/p", "headers": {"x-key": "hush-1"}}, "respond": {"status": 200, "body": {"a": "hush-2"}, "headers": {"x-b": "hush-3"}}}})).await.unwrap();
     let list = agent.ask("tools/call", json!({"name": "rule_list", "arguments": {}})).await.to_string();
-    assert!(list.contains("private") && list.contains("x-key") && !list.contains("hush"), "{list}");
+    assert!(list.contains("if the header x-key fits, gets a 200") && !list.contains("hush"), "{list}");
     agent.call("rule_disarm", json!({"id": "private"})).await.unwrap();
     // Checks go by name, rules by id, and one of them must be given.
     agent.call("expect_add", json!({"expectations": [{"name": "twice, please", "match": {"path": "/x"}, "count": 2}]})).await.unwrap();
@@ -5739,4 +5739,34 @@ async fn an_agent_sees_what_waits_what_came_and_what_is_armed() {
     assert_eq!(agent.call("flows_list", json!({"all": true})).await.unwrap()["flows"].as_array().unwrap().len(), 3);
     h.control.ok("DELETE", "/v1/sessions/lane", None).await.unwrap();
     assert!(agent.call("verify", json!({})).await.unwrap_err().contains("the session lane has ended: choose another with session_use"));
+}
+
+#[tokio::test]
+async fn each_rule_says_what_it_does_who_armed_it_and_what_undoing_it_lets_out() {
+    use serde_json::json;
+    let doc = "version: 1\ntargets: [localhost]\nallow_writes: [{ method: [GET, POST], path: /v1/pay }]\nrules:\n  - { id: look, match: { path: /v1/pay, method: GET }, block: {} }\n  - { id: file, match: { path: /f }, block: {} }\n";
+    let h = harness("version: 1\n", false).await;
+    let as_ = |by: &str| h.control.clone().named(by);
+    as_("rules file").ok("POST", "/v1/sessions", Some(&json!({"name": "lane", "client": {"port": 0}, "document": doc}).to_string())).await.unwrap();
+    let port = h.control.ok("GET", "/v1/sessions/lane", None).await.unwrap()["client"]["port"].as_u64().unwrap() as u16;
+    let arm = async |by: &str, rule: serde_json::Value| as_(by).ok("POST", "/v1/sessions/lane/rules", Some(&rule.to_string())).await.unwrap();
+    arm("Zoe\u{e9}\r\nX-Evil: 1", json!({"id": "pay", "match": {"path": "/v1/pay", "method": "POST"}, "respond": {"status": 402}})).await;
+    arm(&"x".repeat(60), json!({"id": "once", "match": {"path": "/v1/once"}, "respond": {"status": 503}, "limits": {"times": 1}})).await;
+    arm("  ", json!({"id": "read", "match": {"path": "/v1/pay", "method": "GET"}, "respond": {"status": 503}, "limits": {"window_ms": 1}})).await;
+    as_("test").ok("POST", "/v1/sessions/lane/fail", Some(r#"{"what": "payment", "path": "/v1/pay", "id": "failed"}"#)).await.unwrap();
+    as_("test").ok("POST", "/v1/sessions/lane/scenarios", Some("version: 1\nrules: [{ id: scene, match: { path: /s }, pass: true }]\n")).await.unwrap();
+    https_via(&h, ([127, 0, 0, 1], port).into(), &h.proxy_ca, &get("/v1/once")).await.unwrap();
+    let rules = h.control.ok("GET", "/v1/sessions/lane", None).await.unwrap()["rules"].clone();
+    let of = |id: &str| rules.as_array().unwrap().iter().find(|r| r["id"] == id).unwrap().clone();
+    assert_eq!(of("pay")["says"], "Every POST /v1/pay gets a 402 from fault-proxy.");
+    for (id, by) in [("file", json!("rules file")), ("pay", json!("Zoe\u{e9}X-Evil: 1")), ("once", json!("x".repeat(40))), ("read", json!(null)), ("failed", json!("test")), ("scene", json!("test"))] {
+        assert_eq!(of(id)["by"], by, "{id}");
+    }
+    for (id, spent, real) in [("look", false, false), ("file", false, false), ("pay", false, true), ("once", true, false), ("read", true, false), ("failed", false, true), ("scene", false, false)] {
+        assert_eq!((of(id)["spent"] == true, of(id)["real_after"] == true), (spent, real), "{id}: {}", of(id));
+    }
+    assert!(of("once")["says"].as_str().unwrap().starts_with("Used up: ") && of("read")["says"].as_str().unwrap().starts_with("Its time is over: "));
+    // A name may be a person's: it stays with the armed rule.
+    let kept = [h.control.ok("GET", "/v1/sessions/lane/har", None).await.unwrap(), h.control.ok("GET", "/v1/sessions/lane/flows", None).await.unwrap()].map(|v| v.to_string()).concat();
+    assert!(!kept.contains("xxxx") && !kept.contains("\"by\""), "{kept}");
 }

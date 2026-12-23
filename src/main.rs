@@ -924,7 +924,7 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Session { action } => {
-            let c = Client::from_env(&dir)?;
+            let c = Client::from_env(&dir)?.named("rules file");
             match action {
                 SessionAction::New { name, peer, source, port, rules: file, seed, ttl, capture_bodies, no_cache, save_run, label } => {
                     anyhow::ensure!(!save_run || client::supports(&c, "saved_runs_v1").await?, "daemon does not support saved runs");
@@ -1041,7 +1041,8 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         command => {
-            let c = Client::from_env(&dir)?;
+            let by = if matches!(command, Command::Arm { .. }) { "rules file" } else { "command line" };
+            let c = Client::from_env(&dir)?.named(by);
             match command {
                 Command::Status => {
                     let health = c.ok("GET", "/v1/health", None).await?;
@@ -1265,8 +1266,10 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port
         None => (rules::Document { version: 1, ..Default::default() }, PathBuf::from(".")),
     };
     let scope = rama::graceful::Scope::new();
-    let sessions = Sessions::new(&doc, seed, Instant::now()).map_err(anyhow::Error::msg)?;
-    if let (Some(f), Some(s)) = (&rules_file, sessions.get("default")) {
+    let mut sessions = Sessions::new(&doc, seed, Instant::now()).map_err(anyhow::Error::msg)?;
+    if let (Some(f), Some(s)) = (&rules_file, sessions.get_mut("default")) {
+        let ids: Vec<String> = s.engine.rules().into_iter().map(|r| r.id).collect();
+        s.engine.armed_by(&ids, Some("rules file"));
         for w in s.engine.rule_warnings(&doc.rules) {
             log::err(format!("WARNING: {}: {w}", f.display()));
         }

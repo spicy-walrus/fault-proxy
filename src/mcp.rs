@@ -636,14 +636,13 @@ impl FaultProxyMcp {
         }
     }
 
-    #[tool(description = "The armed rules in the order they are tried: what each matches and does, how often it matched and fired, how often it still will.", annotations(read_only_hint = true, open_world_hint = false))]
+    #[tool(description = "The armed rules in the order they are tried: what each still does in a sentence (`says`), who armed it (`by`), and how often it matched and fired. `real_after`: once undone, a write may be real.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn rule_list(&self) -> Result<CallToolResult, McpError> {
-        let mut result = self.api("GET", &format!("{}/rules", self.s()), None).await?;
-        // Fixtures don't belong in an agent's context.
-        for r in result.structured_content.iter_mut().filter_map(|v| v["rules"].as_array_mut()).flatten().filter_map(Value::as_object_mut) {
-            let rule = r.remove("rule").unwrap_or_default();
-            r.retain(|k, v| matches!(k.as_str(), "id" | "matches" | "hits" | "remaining") && !v.is_null());
-            r.extend(rule_summary(&rule).as_object_mut().map(std::mem::take).unwrap_or_default());
+        // From the session's own reply: `/rules` also holds each rule, whose fixtures don't belong in an agent's context.
+        let mut result = self.api("GET", &self.s(), None).await?;
+        if result.is_error != Some(true) && let Some(v) = &mut result.structured_content {
+            *v = json!({"rules": v["rules"]});
+            v["rules"].as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut).for_each(|r| r.retain(|k, v| k != "arm" && !v.is_null()));
         }
         Ok(result)
     }
@@ -922,9 +921,12 @@ impl ServerHandler for FaultProxyMcp {
             };
             return Ok(CallToolResponse::Complete(once(CallToolResult::structured_error(json!({"detail": format!("{} is gone{now}", request.name)})))));
         };
+        // Rules it arms stand beside its name.
+        let name = context.peer.peer_info().map(|i| i.client_info.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "an agent".into());
+        let named = Self { client: self.client.clone().named(name), session: self.session.clone() };
         let reply = match request.arguments.as_ref().and_then(|a| unknown_argument(tool, a)) {
             Some(why) => Err(McpError::invalid_params(why, None)),
-            None => router.call(rmcp::handler::server::tool::ToolCallContext::new(self, request, context)).await,
+            None => router.call(rmcp::handler::server::tool::ToolCallContext::new(&named, request, context)).await,
         };
         Ok(match reply {
             Ok(CallToolResponse::Complete(result)) => CallToolResponse::Complete(once(result)),
@@ -961,6 +963,14 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn listing_rules_never_asks_for_the_rules_themselves() {
+        let (addr, seen) = old_daemon().await;
+        let out = FaultProxyMcp::new(Client::new(addr, "x".into()), "lane").rule_list().await.unwrap();
+        assert_eq!(out.structured_content.unwrap().as_object().unwrap().keys().collect::<Vec<_>>(), ["rules"], "nothing else of the session");
+        assert_eq!(*seen.lock().unwrap(), ["GET /v1/sessions/lane HTTP/1.1"], "`/rules` holds each rule, fixtures included");
+    }
 
     /// A daemon that answers health without `har_share` (an older one) and records every request it gets.
     async fn old_daemon() -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {

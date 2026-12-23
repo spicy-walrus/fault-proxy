@@ -163,6 +163,17 @@ saved to. Skipped files stay on disk outside these limits. Nothing can be pinned
 | POST | `/v1/sessions/{id}/scenarios` | Arm a rules document (its rules, expectations and redact keys) → `{armed: [ids], arms: [tokens], warnings: [...]}` (`arms[i]` is `armed[i]`'s token, for `DELETE ...?arm=`): what it won't do in a running session (its targets and allow_writes stay as the session was created; a rule that will never see a request) |
 | POST | `/v1/lint` | Validate a rules document without arming it |
 
+### What each rule does, and whose it is
+
+Every rule in a reply (`GET /v1/sessions/{id}`, `.../rules`, the summary) has its counts and:
+
+| Field | Meaning |
+|---|---|
+| `says` | What it still does, in one sentence for a person: "The next GET /v1/bills on api.example.com gets a 503 from fault-proxy." It names headers and query keys, never their values, and nothing of a body |
+| `by` | Who armed it: `command line`, `rules file`, `npm`, or what the program of an agent calls itself. A client says so in the header `Armed-By` (40 printable characters at most). **It is a label, not proof,** and may be a person's name: it is in no flow, HAR or saved run. Absent when unknown |
+| `spent` | `true` when it does nothing any more: its `times` are used up, or its `window_ms` is over |
+| `real_after` | `true` when it answers a write itself that the session would let through. Once it is undone, such a write may be real |
+
 ### Reading a rule back
 
 Each entry of `GET .../rules` has the `rule` as it was armed, to show, copy or arm again, and `withheld`: JSON Pointers to

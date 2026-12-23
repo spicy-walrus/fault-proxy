@@ -18,12 +18,13 @@
   import { story } from "./recover.ts";
   import type { About } from "./setup.ts";
   import Rules from "./Rules.svelte";
-  import { handled, waits, type Held, type Rule } from "./rules.ts";
+  import { handled, waits, type Earlier, type Held, type Rule } from "./rules.ts";
   import Sessions from "./Sessions.svelte";
   import Setup from "./Setup.svelte";
   import Story from "./Story.svelte";
   import Panel from "./Panel.svelte";
   import Standing from "./Standing.svelte";
+  import StillArmed from "./StillArmed.svelte";
   import UndoAsk from "./UndoAsk.svelte";
 
   /** `sessions` as last heard; `refresh` asks again. */
@@ -204,6 +205,7 @@
       link = message.event;
       if (link === "open") {
         void findLeft();
+        void invoke<Earlier[]>("earlier").then(found => still.ask(found));
         void learn();
       } else {
         if (link !== "lost") forget();
@@ -262,6 +264,7 @@
   }
 
   let askUndo: ReturnType<typeof UndoAsk>;
+  let still: ReturnType<typeof StillArmed>;
   /** The strip's and the sheet's Undo. Whether it may let a write out is known once zesty has told how the rule stands. */
   async function undoOwn(fault: Armed) {
     if (!fault.check) await look();
@@ -280,7 +283,7 @@
 
   function dismiss(id: string) {
     // A used-up rule stays in its session, and a reset would arm it again.
-    void invoke("undo", { id }).catch(() => {});
+    void invoke("tidy", { id }).catch(() => {});
     faults = faults.filter(a => a.id !== id);
   }
 
@@ -336,6 +339,7 @@
 }} />
 
 <UndoAsk bind:this={askUndo} />
+<StillArmed bind:this={still} onundo={id => void undo(id)} />
 <dialog bind:this={ask} aria-labelledby="drop">
   <h2 id="drop">Drop your edit?</h2>
   <p>What you changed in this answer isn’t armed, and isn’t kept anywhere.</p>

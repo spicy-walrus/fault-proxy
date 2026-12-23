@@ -562,7 +562,7 @@ enum RulesAction {
     /// What is armed in the session, in the order it is tried: what each rule still does, who armed it and how often it was used.
     /// Undo one with `fault-proxy disarm ID`.
     Armed {
-        /// As JSON: `{rules: [{id, says, by?, hits, spent?, real_after?, ...}]}`, as `GET /v1/sessions/S` has them.
+        /// As JSON: `{rules: [{id, says, by?, hits, spent?, if_undone?, ...}], if_all_undone?}`, as `GET /v1/sessions/S` has them.
         #[arg(long)]
         json: bool,
     },
@@ -605,14 +605,11 @@ enum CaAction {
     },
 }
 
-/// Said of an Undo that the daemon marks `real_after`: the app says the same.
-const REAL: &str = "WARNING: undone, a write may reach the real API.";
-
-/// What the daemon says of rules it has disarmed: a `note` when a write may get out now.
-fn undone_rules(v: &Value) {
-    print(v);
-    if v["note"].is_string() {
-        eprintln!("{REAL}");
+/// The reply of a disarm. What it lets out is said beside it, where a person looks.
+fn disarmed(r: &Value) {
+    print(r);
+    if let Some(note) = r["note"].as_str() {
+        eprintln!("WARNING: {note}");
     }
 }
 
@@ -624,8 +621,8 @@ fn armed_line(r: &Value) -> String {
         1 => "used once".into(),
         n => format!("used {n} times"),
     };
-    let real = if r["real_after"] == true { "; undone, a write may reach the real API" } else { "" };
-    format!("{}  ({}{by}, {used}{real})", r["says"].as_str().unwrap_or("this daemon doesn't say what it does"), text(&r["id"])).chars().map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect()
+    let real = r["if_undone"].as_str().map(|why| format!("  {why}")).unwrap_or_default();
+    format!("{}  ({}{by}, {used}){real}", r["says"].as_str().unwrap_or("this daemon doesn't say what it does"), text(&r["id"])).chars().map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect()
 }
 
 /// Undo the Simulator's route: through the daemon that holds it, or here when none does (it crashed).
@@ -1024,9 +1021,14 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Rules { action: RulesAction::Armed { json } } => {
-            let rules = Client::from_env(&dir)?.ok("GET", &session, None).await?["rules"].take();
+            let mut s = Client::from_env(&dir)?.ok("GET", &session, None).await?;
+            let rules = s["rules"].take();
             if json {
-                print(&json!({"rules": rules}));
+                let mut all = json!({"rules": rules});
+                if let Some(why) = s.get("if_all_undone") {
+                    all["if_all_undone"] = why.clone();
+                }
+                print(&all);
                 return Ok(());
             }
             let rules = rules.as_array().map(Vec::as_slice).unwrap_or_default();
@@ -1152,10 +1154,10 @@ async fn run(cli: Cli) -> Result<()> {
                 Command::Disarm { id: Some(id), arm, .. } => {
                     anyhow::ensure!(rules::valid_id(&id), Usage(format!("{id:?} is not a rule id")));
                     let only = arm.map(|n| format!("?arm={n}")).unwrap_or_default();
-                    undone_rules(&c.ok("DELETE", &format!("{session}/rules/{id}{only}"), None).await?);
+                    disarmed(&c.ok("DELETE", &format!("{session}/rules/{id}{only}"), None).await?);
                 }
                 Command::Disarm { check: Some(name), .. } => print(&c.ok("DELETE", &format!("{session}/expect?{}", client::query(&[("name", Some(name))])), None).await?),
-                Command::Disarm { .. } => undone_rules(&c.ok("DELETE", &format!("{session}/rules"), None).await?),
+                Command::Disarm { .. } => disarmed(&c.ok("DELETE", &format!("{session}/rules"), None).await?),
                 Command::Flows { limit, host, outcome, path, method, status, rule, since, follow, json } => {
                     let q = fault_proxy::client::query(&[
                         ("limit", Some(limit.to_string())),
@@ -1408,7 +1410,7 @@ mod tests {
         };
         assert_eq!(line(json!({})), "The next GET /p gets a 503.  (r1, not used yet)");
         assert_eq!(line(json!({"by": "claude-code", "hits": 1, "spent": true})), "The next GET /p gets a 503.  (r1, by claude-code, used once)");
-        assert_eq!(line(json!({"hits": 3, "real_after": true})), "The next GET /p gets a 503.  (r1, used 3 times; undone, a write may reach the real API)");
+        assert_eq!(line(json!({"hits": 3, "real_after": true, "if_undone": "Undone, x is real."})), "The next GET /p gets a 503.  (r1, used 3 times)  Undone, x is real.");
         assert!(!line(json!({"by": "a\u{1b}[2J\nb", "says": "x\ry"})).contains(char::is_control));
         assert!(armed_line(&json!({"id": "old", "hits": 0})).starts_with("this daemon doesn't say"), "an older daemon");
     }

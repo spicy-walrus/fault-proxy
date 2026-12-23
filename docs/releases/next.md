@@ -30,6 +30,7 @@ that uses `fault-proxy mcp`: [three of its tools have a new name](#what-changed)
   arm, undo or change anything. "Stop agents" in the window ends it. [How](../spec/02-control-api.md#showing-something-in-zesty-studio)
 - **See what is armed, by whom, and undo it:** "armed" in the app, or `fault-proxy rules armed`. The app asks before it undoes a rule from a file or from somebody else, and both say when a
   write may reach the real API then. `disarm ID --arm N` undoes only that arming. Requests that still wait for an answer stand above the list, with the rule that holds them.
+  A fault of the app's own that keeps writes in stays armed when the app ends without being able to ask, as on logging out; the next start asks about it.
 - **`fault-proxy reset`** starts a new run in a session: its requests and counts go, its rules stay. The API, the MCP tools and the npm client could do that already.
 - **`simulator attach --ca`** also trusts the certificate in every running Simulator, so one command is enough. `detach` leaves it there.
 - **The app** (built from source) has a list at the side to switch devices, also with Command-1 to Command-9. Its first screen asks what you are testing, an iOS Simulator,

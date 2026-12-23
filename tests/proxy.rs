@@ -6364,6 +6364,10 @@ async fn a_session_is_given_hosts_to_read_while_it_runs_default_too() {
     let rev = added["targets_rev"].as_u64().unwrap();
     assert_eq!(call("DELETE", "/localhost?if_safe=1", None).await, (409, json!({"title": "Conflict", "status": 409, "detail": MAY})));
     assert_eq!((call("DELETE", "/b.test?if_safe=1", None).await.0, call("DELETE", &format!("/localhost?rev={}", rev + 1), None).await.0, call("POST", &format!("?rev={}", rev + 1), Some(r#"{"host": "b.test"}"#)).await.0), (404, 409, 409));
+    // Adding goes by the body and taking away by the path, never the other way round: that would stop reading a host unasked.
+    for (method, more) in [("POST", "/localhost"), ("DELETE", ""), ("DELETE", "/localhost/x")] {
+        assert_eq!(call(method, more, Some(r#"{"host": "b.test"}"#)).await.0, 404, "{method} {more}");
+    }
     assert_eq!(state().await["targets_rev"], rev, "refused, so nothing changed");
     let (_, gone) = call("DELETE", &format!("/localhost?rev={rev}"), None).await;
     assert_eq!((&gone["targets"], &gone["hosts"], &gone["note"]), (&json!(["a.test"]), &json!(["a.test"]), &json!(MAY)), "{gone}");

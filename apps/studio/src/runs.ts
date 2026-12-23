@@ -87,7 +87,7 @@ export function ticket(run: SavedRun): string {
   const passed = unread(h, flows);
   // zesty keeps the newest 10,000 of them.
   const gone = h.total - flows.length;
-  const rest = [more && `${more} more that a rule handled`, others && (handled.length ? n(others, "other request") : `${n(others, "request")} that no rule handled`), gone > 0 && `${n(gone, "earlier one")} that the run doesn't keep`].filter(Boolean).join(", and ");
+  const rest = [more && `${more.toLocaleString("en")} more that a rule handled`, others && (handled.length ? n(others, "other request") : `${n(others, "request")} that no rule handled`), gone > 0 && `${n(gone, "earlier one")} that the run doesn't keep`].filter(Boolean).join(", and ");
   const blocks = [
     [`${h.label ?? "Run without a title"}: ${!checks.length ? "no checks" : failed.length ? `${failed.length} of ${n(checks.length, "check")} failed` : `${n(checks.length, "check")} ${verdict({ ...h, verdict: "pass" }, flows).word}`}`, `${day}, zesty ${h.daemon_version}, ${counted(h, flows)}`],
     [

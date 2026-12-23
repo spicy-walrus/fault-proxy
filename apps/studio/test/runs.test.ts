@@ -75,6 +75,8 @@ test("a run from before 0.5.2 says only what it knows", () => {
 test("a long run counts apart what a rule handled and doesn't list", () => {
   const long = ticket({ ...run, header: { ...run.header, total: 30 }, flows: [...Array.from({ length: 25 }, (_, i) => flow(i + 1)), ...Array.from({ length: 5 }, (_, i) => flow(i + 26, { rule: null }))] });
   assert.match(long, /\nand 5 more that a rule handled, and 5 other requests\n/);
+  const all = { ...run, header: { ...run.header, total: 5000 }, flows: Array.from({ length: 5000 }, (_, i) => flow(i + 1)) };
+  assert.match(ticket(all), /\nand 4,980 more that a rule handled\n/);
 });
 
 test("the ticket says it too when nothing was seen", () => {

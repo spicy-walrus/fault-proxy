@@ -252,8 +252,10 @@ has a request line, so both are omitted from HAR. If no data has passed, the pro
 
 ### Forwarding and timings
 
-A connection to a proxy port that hasn't sent its whole `CONNECT` within 30 seconds is closed. After that there is no time limit: a
-browser may keep a spare connection open unused, which [isn't a failed handshake](#devices) once it has lasted 5 seconds.
+A connection to a proxy port that hasn't sent its whole `CONNECT` within 30 seconds is closed. After that a
+whole request head must come within 60 seconds: a browser may keep a spare connection open unused, which [isn't a failed handshake](#devices) once it has lasted 5 seconds,
+and a phone may lose its Wi-Fi in the middle. A connection closed for that is a line in the daemon's log, not a flow. Between two requests one may rest for
+90 seconds, over WireGuard 60. The body of a request has no limit here.
 
 Ordinary GET, HEAD and OPTIONS requests, including pass-through matches and `forward: {}`, can reuse an
 upstream HTTP/1.1 or HTTP/2 connection within the same session instance, origin, route and HTTP version.

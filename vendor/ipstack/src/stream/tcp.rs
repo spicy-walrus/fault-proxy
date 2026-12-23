@@ -2940,6 +2940,7 @@ mod tests {
         )
         .await;
         assert!(again < 20_000, "{again} bytes were sent again");
+        assert!(packets < 30_000, "{packets} packets: they must not shrink to crumbs");
         assert!(took < ms(length + 19_000), "{took:?}"); // 15.4 s without a stall
     }
 
@@ -2958,6 +2959,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_line_that_loses_packets_gets_them_again_and_little_else(#[case] line: Line, #[case] most: usize, #[case] seconds: f64) {
         let (again, took, packets) = download(12_000_000, line).await;
+        assert!(packets < 30_000, "{packets} packets: they must not shrink to crumbs");
         assert!(again <= most && took.as_secs_f64() < seconds, "{again} bytes sent again, {took:?}");
     }
 

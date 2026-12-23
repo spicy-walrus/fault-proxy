@@ -16,6 +16,9 @@ export type Pressed = { state: "done"; said: string } | { state: "old" | "unsure
 /** Every host that some session reads. */
 export const reads = (counts: Count[]) => [...new Set(counts.flatMap(c => c.hosts))].sort();
 
+/** What was read when zesty was last seen. No counts are no answer: `default` is always there. It may have died between two questions. */
+export const lastRead = (was: string[], counts: Count[]) => (counts.length ? reads(counts) : was);
+
 /** Whether `rule`, a host or `*.host`, takes in `host`. As zesty has it: `*.host` isn't the bare name. */
 const covers = (rule: string, host: string) => rule === host || (rule.startsWith("*.") && host.endsWith(rule.slice(1)));
 

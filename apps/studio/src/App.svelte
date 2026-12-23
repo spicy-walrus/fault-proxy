@@ -6,7 +6,7 @@
   import Closing from "./Closing.svelte";
   import type { Count, Place } from "./devices.ts";
   import { and, type Read } from "./reads.ts";
-  import { dropped, reads, startedAgain, stuck, type Begin as Missing } from "./start.ts";
+  import { dropped, lastRead, startedAgain, stuck, type Begin as Missing } from "./start.ts";
   import Traffic from "./Traffic.svelte";
 
   // `Daemon` in src-tauri/src/main.rs.
@@ -23,6 +23,7 @@
   let checking = false;
   // Every host that was read before zesty was started again, and what isn't read of them now, by anybody.
   let before = $state.raw<string[]>([]);
+  let last = $state.raw<string[]>([]);
   const lost = $derived(known && daemon?.state === "connected" ? dropped(before, known.counts) : []);
   // What the start had to say, and what "Read again" didn't do.
   let said = $state("");
@@ -38,8 +39,9 @@
     try {
       const now = await invoke<Daemon>("daemon");
       if (now.state === "connected") {
-        if (known && startedAgain(known, now, daemon?.state === "missing")) before = [...new Set([...before, ...reads(known.counts)])];
+        if (known && startedAgain(known, now, daemon?.state === "missing")) before = [...new Set([...before, ...last])];
         known = now;
+        last = lastRead(last, now.counts);
       }
       daemon = now;
     } finally {
@@ -67,7 +69,7 @@
   {#snippet name()}<h1><img src={mark} alt="" width="28" height="28" />zesty Studio</h1>{/snippet}
   {#if !known}{@render name()}{/if}
   {#if daemon?.state === "missing"}
-    <Begin address={daemon.address} begin={daemon.begin} hosts={[...new Set([...before, ...reads(known?.counts ?? [])])].sort()} refresh={check} told={words => (said = words)} />
+    <Begin address={daemon.address} begin={daemon.begin} hosts={[...new Set([...before, ...last])].sort()} refresh={check} told={words => (said = words)} />
   {:else if !known || daemon?.state !== "connected"}
     <div class="card" role="status">
       {#if !daemon || daemon.state === "connected"}

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { before, came, dropped, reads, startedAgain, stuck, typed } from "../src/start.ts";
+import { before, came, dropped, lastRead, reads, startedAgain, stuck, typed } from "../src/start.ts";
 
 const count = (name: string, ...hosts: string[]) => ({ name, armed: 0, flows: 0, hosts });
 
@@ -11,6 +11,12 @@ test("after a start only a host that no session reads is a danger", () => {
   assert.deepEqual(dropped(was, [count("default"), count("phone", "a.test")]), ["b.test"]);
   assert.deepEqual(dropped(["x.a.test", "a.test", "*.a.test"], [count("default", "*.a.test")]), ["a.test"], "the bare name isn't in it");
   assert.deepEqual(dropped(was, []), [], "nobody knows, so nothing is said");
+});
+
+test("zesty that dies between two questions doesn't make the window forget what it read", () => {
+  assert.deepEqual(lastRead(["a.test"], []), ["a.test"]);
+  assert.deepEqual(lastRead(["a.test"], [count("default")]), [], "it said so itself");
+  assert.deepEqual(lastRead([], [count("default", "b.test")]), ["b.test"]);
 });
 
 test("a restart is another process at the same address, seen or not", () => {

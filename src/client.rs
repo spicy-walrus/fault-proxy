@@ -57,11 +57,11 @@ fn is_zesty_now(addr: SocketAddr) -> bool {
 
 /// The usual address, if `addr` is another one and a fault-proxy answers there.
 pub async fn another(addr: SocketAddr) -> Option<SocketAddr> {
-    tokio::task::spawn_blocking(move || another_now(addr)).await.ok().flatten()
+    let usual = DEFAULT_CONTROL.parse().ok()?;
+    tokio::task::spawn_blocking(move || another_now(addr, usual)).await.ok().flatten()
 }
 
-fn another_now(addr: SocketAddr) -> Option<SocketAddr> {
-    let usual = DEFAULT_CONTROL.parse().ok()?;
+fn another_now(addr: SocketAddr, usual: SocketAddr) -> Option<SocketAddr> {
     (addr != usual && is_zesty_now(usual)).then_some(usual)
 }
 
@@ -105,7 +105,7 @@ impl Client {
         let secret = match std::env::var("FAULT_PROXY_SECRET") {
             Ok(s) => s,
             Err(_) => std::fs::read_to_string(dir.join("control-secret"))
-                .with_context(|| format!("no control secret in {} — has it been started? `fault-proxy start`{}", dir.display(), elsewhere(another_now(addr))))?
+                .with_context(|| format!("no control secret in {} — has it been started? `fault-proxy start`{}", dir.display(), elsewhere(DEFAULT_CONTROL.parse().ok().and_then(|usual| another_now(addr, usual)))))?
                 .trim()
                 .to_string(),
         };
@@ -555,6 +555,24 @@ mod tests {
     fn the_usual_folder_is_the_one_in_the_home_folder() {
         let home = std::env::var_os("HOME").expect("tests have a home");
         assert_eq!(usual_dir(), Path::new(&home).join(".config/fault-proxy"));
+    }
+
+    #[test]
+    fn another_zesty_is_named_only_if_one_answers_at_the_usual_address_and_that_is_not_the_one_asked() {
+        use std::io::{Read as _, Write as _};
+        let zesty = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let usual = zesty.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut sock in zesty.incoming().flatten() {
+                let _ = sock.read(&mut [0; 1024]);
+                let _ = sock.write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\n\r\n{\"detail\": \"the secret is in the control-secret file\"}");
+            }
+        });
+        let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap(); // closed again
+        assert_eq!(another_now(nobody, usual), Some(usual));
+        assert_eq!(another_now(usual, usual), None, "the one asked is no other");
+        assert_eq!(another_now(usual, nobody), None, "none answers there");
+        assert_eq!((elsewhere(Some(usual)), elsewhere(None)), (format!(". Another zesty answers at {usual}"), String::new()));
     }
 
     #[test]

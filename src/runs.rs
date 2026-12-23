@@ -258,10 +258,6 @@ impl Recording {
                 }
             })
             .collect();
-        let summary = session.flows.summary();
-        // Counted for the whole run. A refused connection may have been read or not: that only its row tells.
-        let passed: u64 = ["tunnelled", "tunnelled-closed"].iter().filter_map(|o| summary.by_outcome.get(*o)).sum();
-        let refused = flows.iter().filter(|f| f.method.is_none() && !f.outcome.starts_with("tunnelled")).count() as u64;
         SavedRun {
             header: RunHeader {
                 id: self.id,
@@ -272,8 +268,8 @@ impl Recording {
                 saved_ms: 0,
                 ordinal: 0,
                 verdict,
-                total: summary.total,
-                unread: Some(passed + refused),
+                total: session.flows.summary().total,
+                unread: Some(session.flows.unread()),
             },
             rules: self.rules,
             checks,
@@ -477,6 +473,29 @@ mod tests {
         let mut sessions = crate::sessions::Sessions::new(&Default::default(), 1, Instant::now()).unwrap();
         let s = sessions.get_mut("default").unwrap();
         Recording { id: random_id().unwrap(), rules: vec![], label: None }.finish(s)
+    }
+
+    #[test]
+    fn what_was_not_read_is_counted_also_when_its_row_is_gone() {
+        let mut sessions = crate::sessions::Sessions::new(&Default::default(), 1, Instant::now()).unwrap();
+        let s = sessions.get_mut("default").unwrap();
+        let flow = |outcome: &str, method: Option<&str>| crate::flows::NewFlow { host: "h.test".into(), outcome: outcome.into(), method: method.map(str::to_string), ..Default::default() };
+        let counted = |s: &Session| {
+            let run = Recording { id: random_id().unwrap(), rules: vec![], label: None }.finish(s);
+            (run.header.total, run.header.unread, run.flows.len())
+        };
+        s.flows.record(flow("refused", None), Instant::now());
+        for _ in 0..9_999 {
+            s.flows.record(flow("tunnelled", None), Instant::now());
+        }
+        assert_eq!(counted(s), (10_000, Some(10_000), 10_000), "all rows are kept");
+        s.flows.record(flow("tunnelled", None), Instant::now());
+        assert_eq!(counted(s), (10_001, Some(10_001), 10_000), "the refused one's row is gone, and it was no request");
+        s.flows.record(flow("refused", Some("GET")), Instant::now());
+        assert_eq!(counted(s).1, Some(10_001), "a request that was refused had been read");
+        s.flows.clear();
+        s.flows.record(flow("refused", None), Instant::now());
+        assert_eq!(counted(s), (1, Some(1), 1), "a reset begins again");
     }
 
     /// A temporary home, its open store and the store's folder.

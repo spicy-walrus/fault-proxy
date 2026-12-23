@@ -3,7 +3,7 @@
   import type { RunHeader, RunsReply, SavedFlow, SavedRun } from "../../../adapters/npm/src/contract.ts";
   import Icon from "./Icon.svelte";
   import Outcome from "./Outcome.svelte";
-  import { armed, counted, path, since, ticket, title, verdict, wanted } from "./runs.ts";
+  import { armed, counted, none, path, since, ticket, title, verdict, wanted } from "./runs.ts";
 
   let all = $state.raw<RunsReply>();
   let run = $state.raw<SavedRun>();
@@ -74,7 +74,7 @@
         {/each}
       </ul>
       {#if all.skipped}<p class="quiet">{all.skipped === 1 ? "One more file" : `${all.skipped} more files`} couldn’t be read.</p>{/if}
-      <p class="quiet">Kept on this computer only, for 30 days at most.</p>
+      <p class="quiet">Kept on this computer only. When a run is saved, zesty removes those that are 30 days old.</p>
     </nav>
   {/if}
   <section aria-label="One run">
@@ -82,7 +82,8 @@
     {#if trouble}<p role="alert">{trouble}</p>{/if}
     {#if gone && !away}<p role="alert">This run was deleted. Once you pick another, it is gone.</p>{/if}
     {#if all && !all.runs.length && !run}
-      <h2>No saved runs yet</h2>
+      <h2>{none(all.skipped).title}</h2>
+      {#if all.skipped}<p>{none(all.skipped).why}</p>{/if}
       {@render how()}
     {:else if run}
       <h2>{title(run.header)}</h2>

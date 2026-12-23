@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { SavedRun } from "../../../adapters/npm/src/contract.ts";
-import { armed, counted, path, ticket, title, verdict, wanted } from "../src/runs.ts";
+import { armed, counted, path, ticket, title, verdict, wanted, none } from "../src/runs.ts";
 
 const pay = { host: "api.example.com", path: "/v1/accounts/1234567/payments", path_regex: null, methods: ["POST"], headers: false, query: false, body: false };
 const flow = (id: number, more = {}) => ({ id, at_ms: id * 900, host: "h1.invalid", port: null, method: "POST", path: "/p1", status: 402, outcome: "served", rule: 1, duration_ms: 0, ...more });
@@ -114,4 +114,10 @@ test("a request has its rule's path, as zesty keeps no real ones", () => {
   assert.equal(path(run.flows[0]!, run.rules), "/v1/accounts/1234567/payments");
   assert.equal(path(run.flows[3]!, run.rules), "path 2");
   assert.equal(path(flow(9, { path: null }) as never, []), "—");
+});
+
+test("an empty list says whether there are none, or none that can be read", () => {
+  assert.deepEqual(none(0), { title: "No saved runs yet", why: "" });
+  assert.deepEqual(none(1), { title: "No run could be read", why: "One file couldn’t be read. It may be damaged, or from a newer zesty." });
+  assert.equal(none(2).why, "2 files couldn’t be read. They may be damaged, or from a newer zesty.");
 });

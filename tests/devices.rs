@@ -649,8 +649,12 @@ fn an_emulator_that_took_anothers_serial_is_left_alone_and_the_other_is_not_forg
     b.ok(&d, &["device", "detach", EMULATOR]);
     assert_eq!(b.proxy_of(EMULATOR), "10.0.2.2:9");
 
-    // A comes back: still known, and still ours to undo.
+    // A comes back: still known, still ours to undo, and not for another home to attach.
     becomes("Pixel_A", &a);
+    let elsewhere = |c: &mut Command| c.env("FAULT_PROXY_HOME", b.dir.join("home2")).output().unwrap();
+    let other = b.start(b.command(&["serve", "--port", "0", "--control-port", "0"]).env("FAULT_PROXY_HOME", b.dir.join("home2")).stderr(Stdio::null()));
+    let theirs = elsewhere(b.command(&["device", "attach", EMULATOR]).env("FAULT_PROXY_CONTROL", &other.control));
+    assert!(!theirs.status.success() && String::from_utf8_lossy(&theirs.stderr).contains("attached from another fault-proxy home"), "{theirs:?}");
     b.ok(&d, &["device", "detach", EMULATOR]);
     assert_eq!(b.proxy_of(EMULATOR), ":0");
     assert!(b.devices(&d.control).is_empty());

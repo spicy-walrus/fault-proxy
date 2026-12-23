@@ -12,7 +12,10 @@ export type Read =
 
 /** The host in what somebody typed or pasted: an address, a link, with or without a port. null: there is none, and zesty takes no wildcard. */
 export function hostOf(text: string): string | null {
-  const host = text.trim().toLowerCase().replace(/^[a-z][a-z0-9+.-]*:\/\//, "").replace(/[/?#].*$/, "").replace(/^.*@/, "").replace(/:\d*$/, "");
+  const rest = text.trim().toLowerCase().replace(/^[a-z][a-z0-9+.-]*:\/\//, "").replace(/[/?#].*$/, "").replace(/^.*@/, "");
+  const six = rest.replace(/^\[(.*)\](:\d*)?$/, "$1");
+  if (/^[0-9a-f.]*:[0-9a-f.]*:[0-9a-f:.]*$/.test(six) && (six.includes("::") || six.split(":").length > 6)) return six;
+  const host = rest.replace(/:\d*$/, "");
   return /^[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*$/.test(host) ? host : null;
 }
 
@@ -65,3 +68,14 @@ export const gone = (was: string[], targets: string[], hosts: string[]) => was.f
 
 /** zesty reads https only, and refuses plain http to a host that it reads. */
 export const plain = (text: string) => /^\s*http:\/\//i.test(text);
+
+/** What to say in the details of a request that zesty didn't read. `trouble`: what went wrong with "Read this host". */
+export function afterReading(flow: Flow, targets: string[], trouble: string): string | undefined {
+  if (!readable(flow)) return trouble || undefined;
+  if (targets.includes(flow.host)) return `${readsNow([flow.host])} Do the same in your app again: the request shows up here then.`;
+  const real = unread(flow) ? `zesty can’t tell what it was. If it changed something, that really happened: writes to ${flow.host} aren’t blocked.` : "";
+  return [trouble, real].filter(Boolean).join(" ") || undefined;
+}
+
+/** What the end of a session lets out: in zesty's words, or, when it was started again and can't know, by what this window had seen it read. */
+export const over = (ending: string, hosts: string[]) => ending || (hosts.length ? `zesty read ${and(hosts)} for it. Now a write there may reach the real API.` : "");

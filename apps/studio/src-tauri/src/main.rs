@@ -718,7 +718,7 @@ fn texts(list: &Value) -> Vec<String> {
 /// state. Without it the daemon refuses if one may, and that is what to ask with. Stopping is always asked about first.
 async fn read_in(client: &Client, session: &str, host: &str, stop: bool, rev: Option<u64>) -> Result<Read, Problem> {
     fault_proxy::sessions::check_name(session).map_err(|_| Problem::Refused)?;
-    if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_*".contains(&b)) || stop && rev.is_none() {
+    if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_*:".contains(&b)) || stop && rev.is_none() {
         return Err(Problem::Refused);
     }
     let targets = format!("/v1/sessions/{session}/targets");
@@ -1598,6 +1598,7 @@ pub(crate) mod tests {
             assert_eq!(read(status, json!({}), stop, Some(3)).0, why, "{status}");
         }
         // Never sent: a stop that nobody was asked about, and what is no host.
+        assert_eq!(asked(&answered(vec![(200, json!({}))], async |c| read_in(&c, "phone", "2001:db8::1", true, Some(3)).await).1), ["DELETE /v1/sessions/phone/targets/2001:db8::1?rev=3"]);
         for (session, host, stop, rev) in [("phone", "a.test", true, None), ("phone", "", false, None), ("phone", "a/../b", false, None), ("phone", "a?x", false, None), ("a/b", "a.test", false, None)] {
             let (got, requests) = answered(vec![], async |c| read_in(&c, session, host, stop, rev).await);
             assert_eq!((got, requests.len()), (Err(Problem::Refused), 0), "{session} {host}");

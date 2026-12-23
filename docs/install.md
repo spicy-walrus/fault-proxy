@@ -22,7 +22,7 @@ are real from the moment it runs. `start` takes the options that you gave to `se
 v=v0.5.2; n=fault-proxy-$v-aarch64-apple-darwin    # on Linux: n=fault-proxy-$v-x86_64-unknown-linux-gnu
 u=https://github.com/spicy-walrus/zesty-fault-proxy/releases/download/$v/$n.tar.gz
 curl -fsSLO $u -O $u.sha256
-shasum -a 256 -c $n.tar.gz.sha256 && tar -xzf $n.tar.gz
+shasum -a 256 -c $n.tar.gz.sha256 && tar -xzf $n.tar.gz    # on Linux: sha256sum -c $n.tar.gz.sha256 && tar -xzf $n.tar.gz
 ```
 
 Then put `$n/fault-proxy` in a folder on your `PATH`. macOS stops a copy downloaded with a browser, because the program isn't signed. This way it runs.

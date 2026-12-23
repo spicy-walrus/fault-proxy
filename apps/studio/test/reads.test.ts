@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Flow } from "../../../adapters/npm/src/contract.ts";
-import { and, gone, hostOf, keep, passedBy, plain, readsNow, remember, remembered } from "../src/reads.ts";
+import { afterReading, and, gone, hostOf, keep, over, passedBy, plain, readsNow, remember, remembered } from "../src/reads.ts";
 
 test("the address can be typed or pasted in any shape people have it in", () => {
   for (const text of ["api.example.com", " API.example.com ", "https://api.example.com", "https://api.example.com/v1/bills?x=1", "http://user:pw@api.example.com:8443/", "api.example.com:443", "api.example.com/v1"])
@@ -43,6 +43,31 @@ test("a host that was read and isn't any more is told", () => {
   assert.deepEqual(gone(["a"], [], ["a"]), [], "a rule names it, so it is read all the same");
   assert.deepEqual(gone(["a"], ["b"], ["b", "a"]), ["a"], "with hosts of its own a session reads no others: that list is an old one");
   assert.deepEqual(gone([], [], []), []);
+});
+
+test("doing the same again is asked for only when the host is read: else the write is real once more", () => {
+  const row = { host: "api.example.com", outcome: "tunnelled", method: null } as Flow;
+  assert.match(afterReading(row, ["api.example.com"], "")!, /^zesty reads api\.example\.com now.*Do the same in your app again/);
+  for (const trouble of ["zesty didn’t answer. Try again.", "zesty doesn’t take that address.", ""]) {
+    const said = afterReading(row, [], trouble)!;
+    assert.ok(said.startsWith(trouble));
+    assert.doesNotMatch(said, /Do the same/);
+    assert.match(said, /writes to api\.example\.com aren’t blocked/);
+  }
+  const refused = afterReading({ ...row, outcome: "refused" }, [], "zesty didn’t answer. Try again.");
+  assert.equal(refused, "zesty didn’t answer. Try again.", "nothing got through there");
+  assert.equal(afterReading({ ...row, outcome: "forwarded", method: "GET" }, [], ""), undefined);
+});
+
+test("a session that is gone: what this window knew is said, where the new zesty can't know", () => {
+  assert.equal(over("Ended, a write may reach the real API.", ["a"]), "Ended, a write may reach the real API.");
+  assert.equal(over("", ["a", "b"]), "zesty read a and b for it. Now a write there may reach the real API.");
+  assert.equal(over("", []), "");
+});
+
+test("an IPv6 address is one", () => {
+  for (const text of ["[2001:db8::1]", "https://[2001:db8::1]:8443/v1", "2001:db8::1"]) assert.equal(hostOf(text), "2001:db8::1", text);
+  assert.equal(hostOf("a:b:c"), null);
 });
 
 test("an address for plain http is not taken for one that can be read", () => {

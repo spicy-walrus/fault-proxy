@@ -16,7 +16,7 @@
   import { KEEP, find, merge } from "./flows.ts";
   import { matches, unread, words, type Kind } from "./list.ts";
   import { story } from "./recover.ts";
-  import { and, gone, keep, passedBy, readable, readsNow, remember, remembered, type Read } from "./reads.ts";
+  import { afterReading, and, gone, keep, over, passedBy, readable, readsNow, remember, remembered, type Read } from "./reads.ts";
   import type { About } from "./setup.ts";
   import Rules from "./Rules.svelte";
   import { handled, isOwn, known, letsOut, listed, once, usedUp, waits, type Earlier, type Held, type Rule } from "./rules.ts";
@@ -80,6 +80,7 @@
     if (asked !== session || !ms || !found || turn !== changes) return; // an answer from before a change of ours is an old one
     [started, about] = [ms, found];
     seen(found.targets);
+    lastRead = found.targets.length ? found.targets : named;
     reach();
   }
 
@@ -90,6 +91,9 @@
   let changes = 0;
   // What the end of this session lets out, in zesty's words.
   let ending = $state("");
+  // What this session read when it was last seen, also by its rules alone.
+  let lastRead = $state.raw<string[]>([]);
+  const ended = $derived(over(ending, lastRead));
   // Every host that this window has seen read here, but for those that the person took away.
   const wasIn = new SvelteMap<string, string[]>();
   const was = $derived(wasIn.get(session) ?? []);
@@ -102,7 +106,7 @@
   let news = $state("");
   // This session allows some writes: then a host doesn't end the question.
   let grants = $state(false);
-  const UNREAD: Record<Problem, string> = { ended: "This session has ended.", refused: "zesty doesn’t take that address.", unsure: "zesty didn’t answer. Try again." };
+  const UNREAD: Record<Problem, string> = { ended: "This session has ended.", refused: "zesty doesn’t take that address.", unsure: "zesty didn’t answer. Ask it once more with the button." };
 
   /** Have zesty read `host` in this session, or stop. `rev`: the person said yes to what may come of it, with the hosts as they were then. Whether it was done. */
   async function readHost(host: string, stop: boolean, rev: number | null): Promise<boolean> {
@@ -308,7 +312,7 @@
     session = name;
     started = 0;
     about = undefined;
-    [news, grants, came, ending] = ["", false, [], ""];
+    [news, grants, came, ending, lastRead] = ["", false, [], "", []];
     link = "opening";
     follow = true;
     connecting = false;
@@ -574,9 +578,9 @@
   {#if link === "lost"}
     <p>Lost the connection to zesty. Trying again… If it stopped, start it in a terminal: <code>fault-proxy serve</code></p>
   {:else if link === "end"}
-    <p>This session has ended. These were its last requests.{#if ending}{" "}<strong>{ending}</strong>{/if}</p>
+    <p>This session has ended. These were its last requests.{#if ended}{" "}<strong>{ended}</strong>{/if}</p>
   {:else if link === "missing"}
-    <p>There is no session called {session} any more.{#if ending}{" "}<strong>{ending}</strong>{/if}</p>
+    <p>There is no session called {session} any more.{#if ended}{" "}<strong>{ended}</strong>{/if}</p>
   {:else if note === "gap"}
     <p>Some requests are missing here: zesty had to drop them before this window could show them.</p>
   {:else if note === "reset"}
@@ -621,7 +625,7 @@
       <ChangeAnswer flow={selected} next={newer(rows, past ?? selected)} wait={!!past} {session} ended={link === "end" || link === "missing"} {stale} onarmed={armed} ondirty={d => (dirty = d)} onclose={close} />
     </Panel>
   {:else if panel && selected}
-    <Detail flow={selected} told={news || (readable(selected) && targets.includes(selected.host) ? readsNow([selected.host]) : "")} onread={readable(selected) && canRead && !targets.includes(selected.host) ? () => void readHost(selected!.host, false, null) : undefined} mine={!!selected.rule && mineHere.has(selected.rule)} onclose={close} onfail={() => open("fail")} onchange={() => open("change")} />
+    <Detail flow={selected} told={afterReading(selected, targets, news)} onread={readable(selected) && canRead && !targets.includes(selected.host) ? () => void readHost(selected!.host, false, null) : undefined} mine={!!selected.rule && mineHere.has(selected.rule)} onclose={close} onfail={() => open("fail")} onchange={() => open("change")} />
   {/if}
   {#if rows.length && !read.length && !panel}
     <div class="empty">
@@ -637,7 +641,7 @@
           <p>Pick only your own API: another service may refuse to work while zesty reads it.</p>
         {/if}
         {#if news}<p role="alert">{news}</p>{/if}
-        {#if targets.length}<p role="status"><strong>{readsNow(targets)}</strong> Do the same in your app again, and the request shows up here.</p>{/if}
+        {#if targets.length && !news}<p role="status"><strong>{readsNow(targets)}</strong> Do the same in your app again, and the request shows up here.</p>{/if}
       {/if}
     </div>
   {:else if read.length && !shown.length}

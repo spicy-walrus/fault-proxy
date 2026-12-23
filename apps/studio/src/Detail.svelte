@@ -5,10 +5,9 @@
   import { host, means, took } from "./flows.ts";
   import Icon from "./Icon.svelte";
   import Outcome from "./Outcome.svelte";
-  import { unread } from "./list.ts";
   import Panel from "./Panel.svelte";
 
-  let { flow, mine, onclose, onfail, onchange, onread, told }: { flow: Flow; mine: boolean; onclose: () => void; onfail: () => void; onchange: () => void; /** It wasn't read, and it can be. */ onread: (() => void) | undefined; told: string } = $props();
+  let { flow, mine, onclose, onfail, onchange, onread, told }: { flow: Flow; mine: boolean; onclose: () => void; onfail: () => void; onchange: () => void; /** It wasn't read, and it can be. */ onread: (() => void) | undefined; told: string | undefined } = $props();
   const said = $derived(mine ? served(flow) : means(flow));
 
   const fields = $derived<[string, string | number | null | undefined][]>([
@@ -29,8 +28,7 @@
 <Panel title="Request {flow.id}" {onclose}>
   <p><Outcome name={flow.outcome} /></p>
   {#if said}<p>{said}</p>{/if}
-  {#if told}<p role="status">{told}{unread(flow) ? " Do the same in your app again: the request shows up here then." : ""}</p>{/if}
-  {#if unread(flow) && !told}<p>zesty can’t tell what it was. If it changed something, that really happened: writes to {flow.host} aren’t blocked.</p>{/if}
+  {#if told}<p role="status">{told}</p>{/if}
   <div class="acts">
     {#if onread}<button class="main" onclick={onread}>Read this host</button>{/if}
     {#if flow.method && flow.path}<button class="main" onclick={onfail}><Icon name="bolt" />Fail this next time</button>{/if}

@@ -844,7 +844,7 @@ fn one_line_makes_one_request_fail_and_says_how_to_undo_it() {
         let armed = || printed(&run(&["session", "list"]))["sessions"].as_array().expect("sessions").iter().find(|s| s["name"] == "app").expect("app")["armed"].clone();
 
         let (code, said, warned) = app(&["fail", "GET", "/v1/bills", "503"]);
-        assert_eq!((code, said.as_str(), warned.as_str()), (Some(0), "The next GET /v1/bills on api.example.com gets a 503 from zesty. The real API is not called. The one after that gets the real answer.\nUndo: fault-proxy --session app disarm fail-1\n", ""));
+        assert_eq!((code, said.as_str(), warned.as_str()), (Some(0), "The next GET /v1/bills on api.example.com gets a 503 from fault-proxy. The real API is not called. The one after that gets the real answer.\nUndo: fault-proxy --session app disarm fail-1\n", ""));
         assert_eq!(armed(), 1);
         // The line it printed, as it stands.
         let undo: Vec<&str> = said.lines().last().expect("undo").split(' ').skip(2).collect();

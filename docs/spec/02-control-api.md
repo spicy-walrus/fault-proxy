@@ -326,7 +326,7 @@ the app all use it, so they do and say the same. Health lists it as `fail`.
 
 | `what` | The app gets | Needs | Holds |
 |---|---|---|---|
-| `error` | `status` | `path`, `status` (400 to 599) | A read once. A write, or no `method`: until undone |
+| `error` | `status` | `path`, `status` (400 to 599) | A read once, a write until undone. No `method`: GET, or a 422 that asks for it when the session lets some writes through |
 | `slow` | The real answer, `seconds` late | `seconds` (at most 600) | Once with a `path`, else until undone |
 | `no-connection` | Its connection cut | | Until undone |
 | `payment` | 402, or `status` | `path` | Until undone |

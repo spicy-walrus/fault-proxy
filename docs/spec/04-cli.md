@@ -62,7 +62,7 @@ exit gets what the pipe held, and if that was full (about 64 KB), those are its 
 
 ```
 $ fault-proxy --session app fail GET /v1/bills 503
-The next GET /v1/bills on api.example.com gets a 503 from zesty. The real API is not called. The one after that gets the real answer.
+The next GET /v1/bills on api.example.com gets a 503 from fault-proxy. The real API is not called. The one after that gets the real answer.
 Undo: fault-proxy --session app disarm fail-1
 ```
 
@@ -75,7 +75,7 @@ Undo: fault-proxy --session app disarm fail-1
 | `fail login` | 401 for everything, also the request that would refresh the login |
 | `fail empty-list /v1/bills bills` | The real answer with nothing in `bills` |
 
-- **A read with a path fails once.** A write, no connection and a whole host hold until you undo it: the next try would be real. `--times` and `--until-undone` change that. For a write the
+- **A read with a path fails once,** and a path alone means a GET. If the session lets some writes through, it asks which method, as the app's own request could be a real one. A write, no connection and a whole host hold until you undo it: the next try would be real. `--times` and `--until-undone` change that. For a write the
   session lets through, `--times` needs `--then-real`.
 - **A path or list that is missing** is guessed from the newest requests only when you are at a terminal, and armed only when you say yes. In a script it is an error.
 - `--print` prints a rules document to keep, for `arm`. `--json` prints [the daemon's reply](02-control-api.md#one-fault-from-a-few-words).

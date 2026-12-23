@@ -482,7 +482,7 @@ test("one word makes a payment or a login fail, until it is disarmed", async () 
   assert.equal(await ask("/v1/me"), "HTTP/1.1 204 No Content");
   const made = await s.fail("login");
   assert.ok(ajv.validate(replies.FailReply, made), ajv.errorsText());
-  assert.match(made.note, /^Every request to api\.example\.test gets a 401 from zesty\./);
+  assert.match(made.note, /^Every request to api\.example\.test gets a 401 from fault-proxy\./);
   for (let i = 0; i < 2; i++) assert.equal(await ask("/v1/me"), "HTTP/1.1 401 Unauthorized");
   assert.equal((await s.waitForFlow({ rule: made.id, outcome: made.outcome }, { count: 2, timeoutMs: 2000 })).length, 2);
   await s.disarm(made.id!);

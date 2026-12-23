@@ -150,13 +150,20 @@ fn is_method(word: &str) -> bool {
 /// The rule for `ask` in session `s`, and the words for it. `Err`: what is missing or can't work, and the way out.
 pub fn plan(ask: &Ask, s: &Session) -> Result<FailReply, String> {
     fits(ask)?;
+    missing(ask, s)?;
     let host = host(ask, s)?;
     let mut guessed = Map::new();
+    // A path alone means a read, but not where the app's own request could be a write that is then real.
+    let get = ask.method.is_none() && ask.path.is_some() && matches!(ask.what, What::Error | What::Slow);
+    if get && s.engine.write_may_pass(&Match { host: Some(host.clone()), ..Default::default() }) {
+        return Err("which method? This session lets some writes through, so a request that is no GET would be real".into());
+    }
     let method = match (ask.what, &ask.method) {
         (What::Payment, Some(m)) if !is_write(m) => return Err(format!("a payment is a write, and {m} is not: name its method, such as POST")),
         (What::EmptyList, Some(m)) if !m.eq_ignore_ascii_case("GET") => return Err("only the answer to a GET can have its list emptied".into()),
         (What::Payment, None) => Some("POST".to_string()),
         (What::EmptyList, None) => Some("GET".to_string()),
+        (_, None) if get => Some("GET".to_string()),
         (_, m) => m.as_ref().map(|m| m.to_ascii_uppercase()),
     };
     let whole = ask.path.is_none() && matches!(ask.what, What::Slow | What::NoConnection | What::Login);
@@ -171,7 +178,7 @@ pub fn plan(ask: &Ask, s: &Session) -> Result<FailReply, String> {
                     p
                 }
                 Some((m, p)) => return Err(format!("which path? The newest request that looks like a payment is {m} {p}")),
-                None => return Err("which path? Name it, such as /v1/bills".into()),
+                None => return Err(WHICH_PATH.into()),
             }
         }
     };
@@ -211,7 +218,7 @@ pub fn plan(ask: &Ask, s: &Session) -> Result<FailReply, String> {
     let kept = s.captures.newest(|c: &Captured| c.method == "GET" && crate::rules::host_matches(&host, &c.host) && pattern.matches(&c.path));
     let list = if ask.what == What::EmptyList { list(ask, kept.map(|c| &c.body), &mut guessed)? } else { String::new() };
     let refuse = |default: Option<u16>| -> Result<(u16, Action), String> {
-        let status = ask.status.or(default).ok_or("which status? Name one from 400 to 599, such as 503")?;
+        let status = ask.status.or(default).ok_or(WHICH_STATUS)?;
         if !(400..=599).contains(&status) {
             return Err(format!("{status} is no error: name a status from 400 to 599"));
         }
@@ -228,11 +235,11 @@ pub fn plan(ask: &Ask, s: &Session) -> Result<FailReply, String> {
                 What::Login => Some(401),
                 _ => None,
             })?;
-            (format!("gets a {status} from zesty. The real API is not called."), "served", action)
+            (format!("gets a {status} from fault-proxy. The real API is not called."), "served", action)
         }
         What::NoConnection => ("is cut off without an answer. The real API is not called.".into(), "failed:reset", Action::Fail(Fail { kind: FailKind::Reset, after_bytes: None, for_ms: None, bytes_per_sec: None, body_text: None })),
         What::Slow => {
-            let seconds = ask.seconds.ok_or("how many seconds? Name them, such as 3")?;
+            let seconds = ask.seconds.ok_or(HOW_LONG)?;
             if !(0.001..=LONGEST).contains(&seconds) {
                 return Err(format!("seconds must be more than 0 and at most {LONGEST}"));
             }
@@ -295,7 +302,25 @@ pub fn plan(ask: &Ask, s: &Session) -> Result<FailReply, String> {
     if ask.arm && !guessed.is_empty() {
         return Err("a guess is only to look at: send it with arm: false, then arm it with every value named".into());
     }
-    Ok(FailReply { note: [&[format!("{subject} {does}")][..], &ahead, &[then]].concat().join(" "), until_undone: times.is_none(), outcome, guessed, matching: Matching { count, of }, warnings, rule, place, id: None, arm: None })
+    Ok(FailReply { note: [&[format!("{subject} {does}")][..], &ahead, &[then], &Vec::from_iter(get.then(|| ONLY_GET.to_string()))].concat().join(" "), until_undone: times.is_none(), outcome, guessed, matching: Matching { count, of }, warnings, rule, place, id: None, arm: None })
+}
+
+const ONLY_GET: &str = "Only a GET: name the method if you mean another.";
+const WHICH_PATH: &str = "which path? Name it, such as /v1/bills";
+const WHICH_STATUS: &str = "which status? Name one from 400 to 599, such as 503";
+const HOW_LONG: &str = "how many seconds? Name them, such as 3";
+
+/// Everything that is missing, when that is more than one thing: asked one after another, each costs a try.
+fn missing(ask: &Ask, s: &Session) -> Result<(), String> {
+    let no_path = ask.path.is_none() && (ask.what == What::Error || ask.what == What::EmptyList || ask.what == What::Payment && !ask.guess);
+    let asks: Vec<String> = [
+        (ask.host.is_none() && s.engine.targets().len() > 1).then(|| host(ask, s).err()).flatten(),
+        no_path.then(|| WHICH_PATH.into()),
+        (ask.what == What::Error && ask.status.is_none()).then(|| WHICH_STATUS.into()),
+        (ask.what == What::Slow && ask.seconds.is_none()).then(|| HOW_LONG.into()),
+        (ask.what == What::EmptyList && ask.list.is_none() && ask.path.is_none()).then(|| "which list? Name it, such as bills".into()),
+    ].into_iter().flatten().collect();
+    if asks.len() > 1 { Err(asks.join(". And ")) } else { Ok(()) }
 }
 
 /// Refuses a value that doesn't go with the fault: ignored, it would arm something else than was meant.
@@ -444,22 +469,25 @@ mod tests {
         let (reads, pays) = (session(ONE, &[], None), session(PAYS, &[], None));
         const REAL: &str = "The real API is not called.";
         const HELD: &str = "This holds until you undo it.";
+        const GET: &str = "Only a GET: name the method if you mean another.";
         for (all, v, note, times) in [
-            (&reads, json!({"what": "error", "method": "get", "path": "/v1/bills", "status": 503}), format!("The next GET /v1/bills on api.example.com gets a 503 from zesty. {REAL} The one after that gets the real answer."), Some(1)),
-            (&reads, json!({"what": "error", "method": "GET", "path": "/v1/bills", "status": 503, "times": 3}), format!("Each of the next 3: GET /v1/bills on api.example.com gets a 503 from zesty. {REAL} The one after that gets the real answer."), Some(3)),
-            (&reads, json!({"what": "error", "method": "GET", "path": "/v1/bills", "status": 503, "until_undone": true}), format!("Every GET /v1/bills on api.example.com gets a 503 from zesty. {REAL} {HELD}"), None),
-            (&reads, json!({"what": "error", "path": "/v1/bills", "status": 500}), format!("Every request for /v1/bills on api.example.com gets a 500 from zesty. {REAL} {HELD} After that, this session blocks writes with a 403."), None),
-            (&reads, json!({"what": "payment", "path": "/v1/payments"}), format!("Every POST /v1/payments on api.example.com gets a 402 from zesty. {REAL} {HELD} After that, this session blocks writes with a 403."), None),
-            (&pays, json!({"what": "payment", "path": "/v1/payments"}), format!("Every POST /v1/payments on api.example.com gets a 402 from zesty. {REAL} {HELD} After that, the next write is real."), None),
-            (&pays, json!({"what": "payment", "path": "/v1/payments", "times": 1, "then_real": true}), format!("The next POST /v1/payments on api.example.com gets a 402 from zesty. {REAL} The one after that is real."), Some(1)),
-            (&reads, json!({"what": "payment", "path": "/v1/payments", "times": 1}), format!("The next POST /v1/payments on api.example.com gets a 402 from zesty. {REAL} The one after that gets a 403: this session blocks it."), Some(1)),
-            (&pays, json!({"what": "login"}), format!("Every request to api.example.com gets a 401 from zesty. {REAL} {HELD} After that, the next write is real."), None),
-            (&reads, json!({"what": "login", "times": 1}), format!("The next request to api.example.com gets a 401 from zesty. {REAL} After that, a read gets the real answer, and a write a 403: this session blocks it."), Some(1)),
+            (&reads, json!({"what": "error", "method": "get", "path": "/v1/bills", "status": 503}), format!("The next GET /v1/bills on api.example.com gets a 503 from fault-proxy. {REAL} The one after that gets the real answer."), Some(1)),
+            (&reads, json!({"what": "error", "method": "GET", "path": "/v1/bills", "status": 503, "times": 3}), format!("Each of the next 3: GET /v1/bills on api.example.com gets a 503 from fault-proxy. {REAL} The one after that gets the real answer."), Some(3)),
+            (&reads, json!({"what": "error", "method": "GET", "path": "/v1/bills", "status": 503, "until_undone": true}), format!("Every GET /v1/bills on api.example.com gets a 503 from fault-proxy. {REAL} {HELD}"), None),
+            (&reads, json!({"what": "error", "path": "/v1/bills", "status": 500}), format!("The next GET /v1/bills on api.example.com gets a 500 from fault-proxy. {REAL} The one after that gets the real answer. {GET}"), Some(1)),
+            (&reads, json!({"what": "slow", "path": "/v1/bills", "seconds": 3}), format!("The next GET /v1/bills on api.example.com gets its real answer 3 s late. The one after that gets the real answer. {GET}"), Some(1)),
+            (&reads, json!({"what": "no-connection", "path": "/v1/bills"}), format!("Every request for /v1/bills on api.example.com is cut off without an answer. {REAL} {HELD} After that, this session blocks writes with a 403."), None),
+            (&reads, json!({"what": "payment", "path": "/v1/payments"}), format!("Every POST /v1/payments on api.example.com gets a 402 from fault-proxy. {REAL} {HELD} After that, this session blocks writes with a 403."), None),
+            (&pays, json!({"what": "payment", "path": "/v1/payments"}), format!("Every POST /v1/payments on api.example.com gets a 402 from fault-proxy. {REAL} {HELD} After that, the next write is real."), None),
+            (&pays, json!({"what": "payment", "path": "/v1/payments", "times": 1, "then_real": true}), format!("The next POST /v1/payments on api.example.com gets a 402 from fault-proxy. {REAL} The one after that is real."), Some(1)),
+            (&reads, json!({"what": "payment", "path": "/v1/payments", "times": 1}), format!("The next POST /v1/payments on api.example.com gets a 402 from fault-proxy. {REAL} The one after that gets a 403: this session blocks it."), Some(1)),
+            (&pays, json!({"what": "login"}), format!("Every request to api.example.com gets a 401 from fault-proxy. {REAL} {HELD} After that, the next write is real."), None),
+            (&reads, json!({"what": "login", "times": 1}), format!("The next request to api.example.com gets a 401 from fault-proxy. {REAL} After that, a read gets the real answer, and a write a 403: this session blocks it."), Some(1)),
             (&reads, json!({"what": "no-connection", "method": "GET", "path": "/v1/bills"}), format!("Every GET /v1/bills on api.example.com is cut off without an answer. {REAL} {HELD}"), None),
             (&reads, json!({"what": "slow", "method": "GET", "path": "/v1/bills", "seconds": 3}), "The next GET /v1/bills on api.example.com gets its real answer 3 s late. The one after that gets the real answer.".into(), Some(1)),
             (&reads, json!({"what": "slow", "seconds": 0.5}), format!("Every request to api.example.com gets its real answer 0.5 s late. A write gets a 403 at once: this session blocks it. {HELD}"), None),
             (&pays, json!({"what": "slow", "method": "POST", "path": "/v1/payments", "seconds": 3}), "The next POST /v1/payments on api.example.com gets its real answer 3 s late. A write really happens there. The one after that gets the real answer.".into(), Some(1)),
-            (&reads, json!({"what": "payment", "method": "put", "path": "/v1/payments"}), format!("Every PUT /v1/payments on api.example.com gets a 402 from zesty. {REAL} {HELD} After that, this session blocks writes with a 403."), None),
+            (&reads, json!({"what": "payment", "method": "put", "path": "/v1/payments"}), format!("Every PUT /v1/payments on api.example.com gets a 402 from fault-proxy. {REAL} {HELD} After that, this session blocks writes with a 403."), None),
             (&reads, json!({"what": "empty-list", "method": "get", "path": "/v1/bills", "list": "bills"}), "The next GET /v1/bills on api.example.com gets the real answer with nothing in bills. A total beside it stays as it is. The one after that gets the real answer.".into(), Some(1)),
         ] {
             let p = ask(all, v.clone()).unwrap_or_else(|e| panic!("{v}: {e}"));
@@ -479,6 +507,14 @@ mod tests {
             (&one, json!({"what": "login", "host": "other.example"}), "no target of session default: it has api.example.com"),
             (&two, json!({"what": "login"}), "which host? This session has api.example.com, b.example.com"),
             (&one, json!({"what": "error", "method": "GET", "status": 503}), "which path?"),
+            // Everything at once.
+            (&two, json!({"what": "error"}), "which host? This session has api.example.com, b.example.com. And which path? Name it, such as /v1/bills. And which status? Name one from 400 to 599, such as 503"),
+            (&two, json!({"what": "slow"}), "which host? This session has api.example.com, b.example.com. And how many seconds?"),
+            (&two, json!({"what": "payment"}), "And which path?"),
+            (&one, json!({"what": "empty-list"}), "And which list?"),
+            // GET would leave the app's own request to go through for real.
+            (&pays, json!({"what": "error", "path": "/v1/payments", "status": 503}), "which method? This session lets some writes through"),
+            (&pays, json!({"what": "slow", "path": "/v1/paymets", "seconds": 3}), "which method?"),
             (&one, json!({"what": "error", "method": "GET", "path": "v1/bills", "status": 503}), "must start with /"),
             (&one, json!({"what": "payment", "path": "/v1/payments?a=1"}), "without ?"),
             (&one, json!({"what": "payment", "path": "/v1/payments#a"}), "without ?"),
@@ -527,7 +563,7 @@ mod tests {
         for (rule, v) in [
             ("{ id: r, match: { method: GET, path: /v1/a }, respond: { status: 500 } }", all.clone()), // answers no write
             ("{ id: r, match: { method: POST, path: /v1/a }, pass: true }", all.clone()),              // answers nothing
-            ("{ id: r, match: { method: POST, path: /v1/a }, respond: { status: 500 } }", json!({"what": "slow", "seconds": 3, "path": "/v1/b"})),
+            ("{ id: r, match: { method: POST, path: /v1/a }, respond: { status: 500 } }", json!({"what": "slow", "seconds": 3, "method": "POST", "path": "/v1/b"})),
             ("{ id: r, match: { path: /v1/a }, respond: { status: 500 } }", json!({"what": "slow", "seconds": 3, "path": "/v1/a", "method": "GET"})),
             ("{ id: r, match: { path: /v1/a, method: [GET, POST] }, respond: { status: 500 } }", json!({"what": "slow", "seconds": 3, "path": "/v1/a", "method": "GET"})), // no write that both get
             ("{ id: r, match: { path: /v1/a }, respond: { status: 500 } }", json!({"what": "login"})),
@@ -596,7 +632,7 @@ mod tests {
         }
         assert!(ask(&session(&PAYS.replace("/v1/payments", "/v1/**"), &[("POST", "/v1/payment")], None), typo.clone()).unwrap().warnings.is_empty(), "seen before");
         assert!(ask(&session(ONE, &[], None), typo).unwrap().warnings.is_empty(), "the session blocks it anyway");
-        for v in [json!({"what": "no-connection", "path": "/v1/paymets"}), json!({"what": "login", "path": "/v1/paymets"}), json!({"what": "error", "path": "/v1/paymets", "status": 500})] {
+        for v in [json!({"what": "no-connection", "path": "/v1/paymets"}), json!({"what": "login", "path": "/v1/paymets"})] {
             assert!(ask(&session(&PAYS.replace("/v1/payments", "/v1/**"), &[], None), v.clone()).unwrap().warnings[0].contains("goes through for real"), "{v}: without a method too");
         }
         let unchecked = json!({"what": "empty-list", "path": "/v1/bills", "list": "bills"});

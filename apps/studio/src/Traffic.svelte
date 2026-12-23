@@ -30,8 +30,8 @@
   import StillArmed from "./StillArmed.svelte";
   import UndoAsk from "./UndoAsk.svelte";
 
-  /** `sessions` as last heard; `refresh` asks again. */
-  let { sessions, devices, counts, proxy, refresh, name, version, agents = $bindable() }: { sessions: string[]; devices: Place[]; counts: Count[]; proxy: string; refresh: () => void; name: Snippet; version: string; agents: boolean } = $props();
+  /** `sessions` as last heard; `refresh` asks again. `dropped`: hosts that nobody reads since a restart, which the window says itself. */
+  let { sessions, devices, counts, proxy, refresh, name, version, dropped, agents = $bindable() }: { sessions: string[]; devices: Place[]; counts: Count[]; proxy: string; refresh: () => void; name: Snippet; version: string; dropped: string[]; agents: boolean } = $props();
 
   // `Event` in src-tauri/src/main.rs.
   type Message = FlowEvent | { event: "open" | "lost" | "missing" };
@@ -100,7 +100,7 @@
   // Every host that this window has seen read here, but for those that the person took away.
   const wasIn = new SvelteMap<string, string[]>();
   const was = $derived(wasIn.get(session) ?? []);
-  const lost = $derived(canRead ? gone(was, targets, named) : []);
+  const lost = $derived(canRead ? gone(was, targets, named).filter(h => !dropped.includes(h)) : []);
   // Hosts that the first one brought along, as rules name them.
   let came = $state.raw<string[]>([]);
   const along = $derived(came.filter(h => targets.includes(h)));
@@ -596,7 +596,7 @@
 
 <div class="notes" role="status">
   {#if link === "lost"}
-    <p>Lost the connection to zesty. Trying again… If it stopped, start it in a terminal: <code>fault-proxy serve</code></p>
+    <p>Lost the connection to zesty. Trying again…</p>
   {:else if link === "end"}
     <p>This session has ended. These were its last requests.{#if ended}{" "}<strong>{ended}</strong>{/if}</p>
   {:else if link === "missing"}
@@ -837,30 +837,11 @@
   }
   .agent,
   .notes p,
-  .again,
-  .strip {
+  .again {
     margin: 0;
     border-top: 1px solid var(--line);
     padding: 8px 14px;
     background: var(--panel);
-  }
-  .strip:has(> p) {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 8px 12px;
-  }
-  .strip > p {
-    flex: 1 1 320px;
-    margin: 0;
-    overflow-wrap: anywhere;
-  }
-  .strip > p + button {
-    margin: 0;
-  }
-  .gone {
-    border-left: 4px solid #ff7b7b;
-    background: #2a171a;
   }
   .split {
     position: relative;

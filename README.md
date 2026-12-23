@@ -22,15 +22,11 @@ docker pull ghcr.io/spicy-walrus/zesty-fault-proxy:0.5.1    # or in containers a
 
 ## Try it
 
-This needs only curl. Every answer comes from `fault-proxy`, so no API is called. Start it, and leave it running:
+This needs only curl. Every answer comes from `fault-proxy`, so no API is called. In an empty folder:
 
 ```sh
-fault-proxy serve
-```
+fault-proxy start                 # in the background, until: fault-proxy stop
 
-In a second terminal, in an empty folder:
-
-```sh
 cat > app.yaml <<'YAML'
 version: 1
 targets: [api.example.test]       # the hosts to read
@@ -60,7 +56,7 @@ The first request failed, the retry worked, and the write was blocked. Newest fi
     1  served               GET     503       0 ms  api.example.test/status
 ```
 
-`fault-proxy session end demo` cleans up.
+`fault-proxy session end demo`, then `fault-proxy stop`, cleans up.
 
 ## Send your program through it
 

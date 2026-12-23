@@ -170,6 +170,13 @@ pub fn journal(dir: &Path) -> Result<Option<Journal>> {
     }
 }
 
+impl Journal {
+    /// Whether the route goes by the daemon at `control`: another one may use the same folder.
+    pub fn goes_by(&self, control: SocketAddr) -> bool {
+        self.pac.starts_with(&format!("http://{control}/"))
+    }
+}
+
 fn save(dir: &Path, j: &Journal) -> Result<()> {
     crate::device::write_atomically(&journal_path(dir), serde_json::to_string_pretty(j)?)
 }

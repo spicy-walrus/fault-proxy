@@ -1,0 +1,239 @@
+//! `fault-proxy start` and `stop`, through the real binary. Each test has a home and ports of its own.
+#![allow(clippy::unwrap_used)]
+
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+
+use serde_json::Value;
+
+struct Home {
+    dir: tempfile::TempDir,
+    control: String,
+}
+
+/// A port that nobody has now.
+fn free() -> String {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string()
+}
+
+impl Home {
+    fn new() -> Self {
+        Self { dir: tempfile::tempdir().unwrap(), control: free() }
+    }
+
+    fn folder(&self) -> PathBuf {
+        self.dir.path().join("cfg")
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_fault-proxy"));
+        c.args(args).env("HOME", self.dir.path()).env("FAULT_PROXY_HOME", self.folder()).env("FAULT_PROXY_CONTROL", &self.control).env_remove("FAULT_PROXY_SECRET").stdin(Stdio::null());
+        c
+    }
+
+    fn run(&self, args: &[&str]) -> (Option<i32>, String, String) {
+        said(self.command(args).output().unwrap())
+    }
+
+    fn health(&self) -> Option<Value> {
+        let (code, out, _) = self.run(&["status"]);
+        (code == Some(0)).then(|| serde_json::from_str::<Value>(&out).unwrap()["health"].clone())
+    }
+}
+
+/// Nothing that a test started goes on after it.
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = self.command(&["stop", "--anyway"]).output();
+    }
+}
+
+fn said(out: Output) -> (Option<i32>, String, String) {
+    (out.status.code(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+}
+
+#[test]
+fn start_puts_it_in_the_background_says_what_it_reads_and_stop_ends_it() {
+    let h = Home::new();
+    // `output()` waits until nobody holds its pipes any more: the daemon must not.
+    let (code, out, err) = h.run(&["start", "--port", "0"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert!(out.contains(" started: ") && out.contains(&h.control) && out.contains("It reads: nothing yet. What your apps send through it is real"), "{out}");
+    let health = h.health().unwrap();
+    assert_eq!(health["started_by"], "start");
+    let pid = health["pid"].as_u64().unwrap();
+    assert!(out.contains(&format!("process {pid}")), "{out}");
+    let log = std::fs::metadata(h.folder().join("start.log")).unwrap();
+    assert_eq!(log.permissions().mode() & 0o777, 0o600);
+
+    let (code, out, err) = h.run(&["start"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert!(out.contains("runs already") && out.contains("It reads: nothing yet"), "{out}");
+    // What wasn't done isn't passed over.
+    let (code, out, err) = h.run(&["start", "--target", "api.example.test", "--wireguard"]);
+    assert_eq!(code, Some(3));
+    assert!(out.contains("It reads: nothing yet") && err.contains("NOT applied: --target api.example.test --wireguard"), "{out}{err}");
+    assert_eq!(h.health().unwrap()["pid"], pid);
+
+    let (code, out, err) = h.run(&["stop"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert!(out.starts_with("Stopped."), "{out}");
+    assert!(!Command::new("/bin/kill").args(["-0", &pid.to_string()]).stderr(Stdio::null()).status().unwrap().success(), "the process is gone");
+    let (code, out, _) = h.run(&["stop"]);
+    assert!(code == Some(0) && out.contains("isn't running"), "{out}");
+}
+
+#[test]
+fn start_reads_the_hosts_it_is_given_from_the_first_moment_and_finds_no_file_of_the_users() {
+    let h = Home::new();
+    let (code, out, err) = said(h.command(&["start", "--port", "0", "--target", "api.example.test", "--target", "shop.example.test"]).current_dir("/").output().unwrap());
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert!(out.contains("It reads: api.example.test, shop.example.test. Everything else passes unread"), "{out}");
+    // Two windows may start it together: only what isn't so is told.
+    let (code, _, err) = h.run(&["start", "--target", "Shop.example.test"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    let (code, _, err) = h.run(&["start", "--target", "shop.example.test", "--target", "new.example.test", "--wireguard"]);
+    assert!(code == Some(3) && err.contains("NOT applied: --target new.example.test --wireguard"), "{err}");
+
+    // Started in `/`, as a window does: a path from there would lead to any file of the user.
+    let private = h.dir.path().canonicalize().unwrap().join("private");
+    std::fs::write(&private, "mine").unwrap();
+    std::fs::write(h.folder().join("files/here"), "of its own folder").unwrap();
+    let proxy = h.health().unwrap()["proxy"].as_str().unwrap().to_string();
+    let served = |file: &str| {
+        let secret = std::fs::read_to_string(h.folder().join("control-secret")).unwrap();
+        let body = serde_json::json!({"id": "f", "match": {"path": "/a"}, "respond": {"status": 200, "body_file": file}}).to_string();
+        let curl = |args: &[&str]| String::from_utf8(Command::new("curl").args(["-sS", "-m", "10"]).args(args).output().unwrap().stdout).unwrap();
+        curl(&["-X", "DELETE", "-H", &format!("Authorization: Bearer {}", secret.trim()), &format!("http://{}/v1/sessions/default/rules", h.control)]);
+        curl(&["-H", &format!("Authorization: Bearer {}", secret.trim()), "-d", &body, &format!("http://{}/v1/sessions/default/rules", h.control)]);
+        curl(&["-k", "--noproxy", "", "--proxy", &format!("http://{proxy}"), "https://api.example.test/a"])
+    };
+    assert_eq!(served("here"), "of its own folder");
+    for file in [private.strip_prefix("/").unwrap(), &private, std::path::Path::new("../../private")] {
+        assert!(!served(file.to_str().unwrap()).contains("mine"), "{file:?}");
+    }
+}
+
+#[test]
+fn two_starts_at_once_make_one_daemon_and_leave_its_log_alone() {
+    let h = Home::new();
+    let both: Vec<_> = (0..2).map(|_| h.command(&["start", "--port", "0"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()).collect();
+    let mut ends: Vec<_> = both.into_iter().map(|c| said(c.wait_with_output().unwrap())).collect();
+    ends.sort();
+    assert!(ends[0].0 == Some(0) && ends[0].1.contains(" started: "), "{ends:?}");
+    assert!(ends[1].0 == Some(3) && ends[1].1.contains("runs already") && ends[1].2.contains("NOT applied: --port 0"), "{ends:?}");
+    assert!(std::fs::read_to_string(h.folder().join("start.log")).unwrap().contains(&h.control), "the log of the one that runs");
+    assert!(!h.folder().join("start.log.old").exists());
+}
+
+#[test]
+fn a_secret_in_the_environment_is_for_another_daemon() {
+    let h = Home::new();
+    let (code, out, err) = said(h.command(&["start", "--port", "0"]).env("FAULT_PROXY_SECRET", "of another one").output().unwrap());
+    assert_eq!(code, Some(0), "{out}{err}");
+    let (code, out, err) = said(h.command(&["stop"]).env("FAULT_PROXY_SECRET", "of another one").output().unwrap());
+    assert_eq!(code, Some(0), "{out}{err}");
+}
+
+#[test]
+fn start_says_why_it_did_not() {
+    let h = Home::new();
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    let udp = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let wg = udp.local_addr().unwrap().port().to_string();
+    let rules = h.dir.path().join("none.yaml");
+    for (args, why) in [
+        (vec!["start", "--port", &port], "with --port"),
+        // Before it answers: else it would be said to run, and die.
+        (vec!["start", "--port", "0", "--wireguard", "--wg-port", &wg], "with --wg-port"),
+        (vec!["start", "--port", "0", "--target", "not a host"], "--target"),
+        (vec!["start", "--port", "0", "--rules", rules.to_str().unwrap()], "none.yaml"),
+    ] {
+        let (code, out, err) = h.run(&args);
+        assert!(code == Some(3) && out.is_empty() && err.contains("didn't start") && err.contains(why), "{args:?}: {out}{err}");
+        assert!(h.health().is_none(), "{args:?}: nothing is left running");
+    }
+    // None of these came up. The words of one that did, and died, outlive any number of them.
+    std::fs::write(h.folder().join("start.log"), "fault-proxy 0\n  proxy    x\n  control  x\nwhy it died\n").unwrap();
+    for _ in 0..2 {
+        assert_eq!(h.run(&["start", "--port", &port]).0, Some(3));
+        assert!(std::fs::read_to_string(h.folder().join("start.log.old")).unwrap().contains("why it died"));
+    }
+
+    // The control address: another program, another machine, and one more word of `serve`.
+    let elsewhere = |control: &str, args: &[&str]| said(h.command(args).env("FAULT_PROXY_CONTROL", control).output().unwrap());
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = other.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        while let Ok((mut sock, _)) = other.accept() {
+            let _ = sock.read(&mut [0; 1024]);
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        }
+    });
+    for args in [["start"], ["stop"]] {
+        let (code, _, err) = elsewhere(&address, &args);
+        assert!(code == Some(3) && err.contains("isn't fault-proxy, or it hangs. Nothing was st"), "{args:?}: {err}");
+    }
+    for control in ["192.0.2.1:8790", "127.0.0.1:0", "[::1]:8790"] {
+        let (code, _, err) = elsewhere(control, &["start"]);
+        assert!(code == Some(3) && err.contains("this machine only"), "{control}: {err}");
+    }
+    assert_eq!(h.run(&["start", "--control-port", "9000"]).0, Some(2));
+    assert_eq!(h.run(&["serve", "--started-by", "start"]).0, Some(2), "stop goes by it");
+}
+
+#[test]
+fn stop_ends_only_what_start_started_and_nothing_that_is_in_use_unasked() {
+    let h = Home::new();
+    let port = h.control.rsplit(':').next().unwrap().to_string();
+    let mut typed = h.command(&["serve", "--port", "0", "--control-port", &port]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let up = || (0..200).any(|_| h.health().is_some() || { std::thread::sleep(std::time::Duration::from_millis(50)); false });
+    assert!(up());
+    for args in [&["stop"][..], &["stop", "--anyway"]] {
+        let (code, _, err) = h.run(args);
+        assert!(code == Some(3) && err.contains("wasn't started with fault-proxy start"), "{err}");
+    }
+    // Another folder: neither is touched, nor asked with the other's secret.
+    let theirs = Home { dir: tempfile::tempdir().unwrap(), control: h.control.clone() };
+    for (args, why) in [(["start"], "another fault-proxy runs"), (["stop"], "folder of its own")] {
+        let (code, _, err) = theirs.run(&args);
+        assert!(code == Some(3) && err.contains(why), "{err}");
+    }
+    assert!(typed.try_wait().unwrap().is_none(), "it still runs");
+    typed.kill().unwrap();
+    typed.wait().unwrap();
+
+    assert_eq!(h.run(&["start", "--port", "0"]).0, Some(0));
+    let pid = h.health().unwrap()["pid"].clone();
+    assert_eq!(h.run(&["session", "new", "lane", "--port", "0", "--target", "api.example.test"]).0, Some(0));
+    // What any session reads is read, whoever asks.
+    let (code, out, _) = h.run(&["start"]);
+    assert!(code == Some(0) && out.contains("It reads: nothing in the session default, and api.example.test in others. Everything else passes unread"), "{out}");
+    let (code, out, err) = h.run(&["stop"]);
+    assert!(code == Some(3) && out.is_empty() && err.contains("session lane ends, with 0 rules armed\n") && err.contains("--anyway"), "{out}{err}");
+    assert_eq!(h.run(&["session", "new", "rec", "--port", "0", "--save-run"]).0, Some(0));
+    assert!(h.run(&["stop"]).2.contains("session rec ends, with 0 rules armed, and its run is NOT saved"));
+    let run = serde_json::from_str::<Value>(&h.run(&["session", "list"]).1).unwrap()["sessions"].as_array().unwrap().iter().find_map(|s| s["run_id"].as_str().map(str::to_string)).unwrap();
+    assert_eq!(h.run(&["session", "end", "rec", "--run-id", &run]).0, Some(0));
+    assert_eq!(h.health().unwrap()["pid"], pid);
+    assert_eq!(h.run(&["session", "end", "lane"]).0, Some(0));
+    let rules = h.dir.path().join("rules.yaml");
+    std::fs::write(&rules, "version: 1\nrules:\n  - { id: one, match: { path: /a }, respond: { status: 503 } }\n").unwrap();
+    assert_eq!(h.run(&["arm", rules.to_str().unwrap()]).0, Some(0));
+    let (code, _, err) = h.run(&["stop"]);
+    assert!(code == Some(3) && err.contains("session default ends, with 1 rule armed"), "{err}");
+    let (code, out, _) = h.run(&["stop", "--anyway"]);
+    assert!(code == Some(0) && out.starts_with("Stopped."), "{out}");
+}
+
+#[tokio::test]
+async fn a_zesty_is_known_without_its_secret() {
+    let h = Home::new();
+    assert!(!fault_proxy::client::is_zesty(h.control.parse().unwrap()).await);
+    assert_eq!(h.run(&["start", "--port", "0"]).0, Some(0));
+    assert!(fault_proxy::client::is_zesty(h.control.parse().unwrap()).await);
+    assert_eq!(fault_proxy::client::another(fault_proxy::client::DEFAULT_CONTROL.parse().unwrap()).await, None, "it is no other than itself");
+}

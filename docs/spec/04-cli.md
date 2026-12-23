@@ -5,6 +5,8 @@ One binary, `fault-proxy`. Every command that talks to a running daemon uses the
 | Command | Purpose |
 |---|---|
 | `fault-proxy serve [--port 8899] [--bind 127.0.0.1] [--control-port 8790] [--rules file \| --target HOST...] [--seed N] [--wireguard [--wg-port 51820]] [--upstream-proxy host:port [--upstream-ca ca.pem]] [--started-by LABEL]` | Run the daemon in the foreground. With another `--control-port`, every other command needs `FAULT_PROXY_CONTROL=127.0.0.1:PORT`. `--target HOST`, repeated for more, names the hosts that the session `default` reads, without a rules file: their writes are blocked, and undoing a rule there doesn't ask, as long as it has one of them. `--started-by` (1 to 32 letters, digits, `-` or `_`; default `cli`) is shown in its health; it is a label, not proof of who started it. `--upstream-proxy` sends forwarded requests and tunnels on through another HTTP proxy (tunnels CONNECT to the address fault-proxy checked); `--upstream-ca` trusts that proxy's CA when it decrypts too: it is added to the trust store for every forwarded TLS connection, since the upstream sits in front of all of them |
+| `fault-proxy start [options of serve]` | Start `serve` in the background, unless it runs already, and say what it [reads](#start-and-stop). Its address is `FAULT_PROXY_CONTROL`, so there is no `--control-port`, and its `started_by` is `start` |
+| `fault-proxy stop [--anyway]` | End what `start` started, and nothing else. In use, it says what would be lost and stops nothing: exit 3 |
 | `fault-proxy mcp` | MCP server on stdio; needs a running daemon |
 | `fault-proxy status` | Health, CA fingerprint and the session summary |
 | `fault-proxy session new NAME [--save-run [--label LABEL]] [--port 0] [--peer P] [--source IP] [--rules file \| --target HOST...] [--seed N] [--ttl SECS] [--capture-bodies] [--no-cache] / list / end NAME... [--run-id ID] [--har file [--share]]` | Sessions: one per device or test. `--target HOST`, repeated for more, names the hosts to read, without a rules file. `--ttl` ends an idle session: no traffic, and no command that names it, also one that only looks (`session list` doesn't count; a wait counts for as long as it runs) (default 1800 s with only `--port`, which closes, else never): a device or browser still connected then carries on without its rules and write block. `end` saves the HAR from the same step, staged so an existing file is never left half-written; exits 1 if an expectation failed, 3 if a session could not be ended or the HAR not written |
@@ -98,6 +100,25 @@ same id, when they end. The filters are those of `flows`; `--limit` is refused.
 - Exit 0 when the session ends, on Ctrl+C, and when the reader of the output has gone (noticed at the next line). Exit 3 without such a session, or when the daemon no longer accepts the secret.
 - While the daemon is stopped it keeps trying. In a CI job that runs it in the background, end the session first (`session end` is enough) or stop the command.
 - Like any [stream](02-control-api.md#following-flows), it keeps its session from expiring for as long as it runs.
+
+## `start` and `stop`
+
+`start` returns once the daemon answers, for 10 s at most. Its last line is what is read **now**, asked from the daemon:
+go by that, not by the exit code. stdout has what went well, stderr what a person has to know.
+
+| It finds | It does | Exit |
+|---|---|---|
+| Nothing at the address | Starts it: a process group of its own, with its output in `start.log` in the config folder (that of the last one that ran is `start.log.old`) | 0 |
+| This daemon | Starts nothing. Options that were given are named as not applied | 0, with options 3 |
+| A daemon with another config folder, or another program | Starts nothing, and says so | 3 |
+| It ends at once, such as when a port is taken | Shows its last words | 3 |
+
+- **While it is gone, an app that uses its main port has no connection. As soon as it runs again, that app's requests pass, and a write it kept trying
+  is real,** unless the daemon reads its host from the first moment: `fault-proxy start --target api.example.com`.
+- A daemon that died with the iOS Simulator attached left the Mac's route behind. The next start undoes it, also when it fails afterwards, and says so. It
+  doesn't set it again: the Simulator goes straight to the real API until `simulator attach`.
+- Without a rules file, a `body_file` is looked up in `files` in the config folder.
+- `stop` counts as in use: a session besides `default` (a run being recorded in it is not saved), an armed rule, and the Simulator's route.
 
 ## `doctor` checks
 

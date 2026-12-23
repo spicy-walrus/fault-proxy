@@ -1060,3 +1060,79 @@ fn running_out_of_files_takes_nothing_off() {
     mac.ok(&d, DETACH);
     mac.assert_as_before("afterwards");
 }
+
+/// A daemon that `start` starts, at an address of its own. Gone when the test is.
+struct Background<'a>(&'a Mac, String);
+
+impl<'a> Background<'a> {
+    fn new(mac: &'a Mac) -> Self {
+        Self(mac, std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string())
+    }
+
+    /// Exit code, what was said, and what a person has to know.
+    fn run(&self, args: &[&str]) -> (Option<i32>, String, String) {
+        let out = self.0.command(args).env("FAULT_PROXY_CONTROL", &self.1).output().unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    }
+
+    fn attached(&self) {
+        assert_eq!(self.run(&["start", "--port", "0"]).0, Some(0));
+        assert_eq!(self.run(&["session", "new", "sim", "--port", "0", "--rules", self.0.dir.join("rules.yaml").to_str().unwrap()]).0, Some(0));
+        let (code, _, err) = self.run(&["--session", "sim", "simulator", "attach"]);
+        assert_eq!(code, Some(0), "{err}");
+    }
+}
+
+impl Drop for Background<'_> {
+    fn drop(&mut self) {
+        let _ = self.run(&["stop", "--anyway"]);
+    }
+}
+
+#[test]
+fn start_says_what_became_of_a_route_that_a_dead_daemon_left_also_when_it_fails() {
+    for (plan, start, exit, said) in [
+        ("", &["start", "--port", "0"][..], Some(0), "undone and NOT set again"),
+        ("", &["start", "--port", "0", "--target", "not a host"], Some(3), "undone and NOT set again"),
+        ("fail 1", &["start", "--port", "0"], Some(0), "NOT undone: fault-proxy restore"),
+    ] {
+        let mac = Mac::new(NOTHING);
+        let mut d = mac.ready();
+        mac.ok(&d, &["--session", "sim", "simulator", "attach"]);
+        // The route is a living one's: not a word, and it stays.
+        let b = Background::new(&mac);
+        let (_, _, err) = b.run(&["start", "--port", "0"]);
+        assert!(!err.contains("Simulator") && mac.journaled(), "{err}");
+        let (code, out, err) = b.run(&["stop"]);
+        assert!(code == Some(0) && out.starts_with("Stopped.") && mac.journaled(), "nor to undo it: {out}{err}");
+        d.child.kill().unwrap();
+        d.child.wait().unwrap();
+
+        mac.plan(plan);
+        let (code, _, err) = b.run(start);
+        assert_eq!(code, exit, "{err}");
+        assert!(err.contains(said), "{plan} {start:?}: {err}");
+        mac.plan("");
+    }
+}
+
+#[test]
+fn stop_names_the_simulator_and_says_when_its_route_stays() {
+    let mac = Mac::new(PAC_ON);
+    let b = Background::new(&mac);
+    assert_eq!(b.run(&["start", "--port", "0"]).0, Some(0));
+    assert_eq!(b.run(&["session", "new", "sim", "--port", "0", "--rules", mac.dir.join("rules.yaml").to_str().unwrap()]).0, Some(0));
+    assert_eq!(b.run(&["--session", "sim", "simulator", "attach", "--replace"]).0, Some(0));
+    let (code, _, err) = b.run(&["stop"]);
+    assert!(code == Some(3) && err.contains("go straight to the real API then"), "{err}");
+    let (code, out, err) = b.run(&["stop", "--anyway"]);
+    assert!(code == Some(0) && out.starts_with("Stopped."), "{out}{err}");
+    mac.assert_as_before("stopped");
+
+    let mac = Mac::new(NOTHING);
+    let b = Background::new(&mac);
+    b.attached();
+    mac.plan("fail 1");
+    let (code, out, err) = b.run(&["stop", "--anyway"]);
+    assert!(code == Some(3) && out.is_empty() && err.contains("has stopped, but the Simulator's route is NOT undone: fault-proxy restore"), "{out}{err}");
+}

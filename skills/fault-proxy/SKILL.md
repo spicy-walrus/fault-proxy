@@ -39,7 +39,7 @@ The MCP tool first, then the command. Commands act on `--session S`, MCP tools o
 
 ## The loop
 
-1. **`doctor` first** (the daemon is `fault-proxy serve`). Fix every `fail` before driving a device: a stale proxy setting looks just like a broken app.
+1. **`doctor` first** (no daemon? `fault-proxy start --target api.example.com` puts it in the background; go by its last line, what it reads now). Fix every `fail` before driving a device: a stale proxy setting looks just like a broken app.
 2. **Has the device a session already?** `devices_list` says so: `session_use` it, which names its targets. **Else make one with its targets. No target, no fault:** `session_create` with `document: "version: 1\ntargets: [api.example.com]"`. When you
    arm something, read the `warnings`: a rule can be armed and never be served. Slow, cut short or rewritten needs the real answer: for a write, only with `allow_writes`.
 3. **Arm the smallest fault,** with `fail` if one of its words fits: one method, and the path exactly as the app asks it (with a wrong one, a write that is allowed goes through for real). It says in `note` what will happen and how long it holds: pass that on. **A read by its path fails

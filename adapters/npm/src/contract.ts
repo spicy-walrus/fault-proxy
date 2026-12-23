@@ -688,9 +688,13 @@ export interface HealthReply {
    */
   features: string[];
   /**
-   * The label `serve --started-by` was given; `cli` without one.
+   * The label `serve --started-by` was given; `cli` without one, `start` for one that `fault-proxy start` started.
    */
   started_by: string;
+  /**
+   * The daemon's process id, on the machine or in the container it runs in.
+   */
+  pid: number;
   /**
    * Proxy connections open now, including any whose session has ended.
    */

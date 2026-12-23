@@ -2,6 +2,7 @@
 //! request fail. The control secret stays on this side: the page gets typed replies, never an error as the daemon wrote it.
 
 mod answer;
+mod begin;
 mod journal;
 
 use std::collections::HashSet;
@@ -9,7 +10,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use fault_proxy::client::{Client, DEFAULT_CONTROL, config_dir};
+use fault_proxy::client::Client;
 use fault_proxy::follow::{self, Event};
 use journal::{Entry, Journal};
 use serde_json::{Value, json};
@@ -21,9 +22,9 @@ use tauri::{Manager as _, State};
 #[derive(serde::Serialize, Debug, PartialEq)]
 #[serde(tag = "state", rename_all = "snake_case")]
 enum Daemon {
-    Connected { address: String, version: String, proxy: String, sessions: Vec<String>, devices: Vec<Value>, counts: Vec<Value> },
+    Connected { address: String, version: String, pid: Option<u64>, proxy: String, sessions: Vec<String>, devices: Vec<Value>, counts: Vec<Value> },
     /// Nothing listens there.
-    Missing { address: String },
+    Missing { address: String, begin: begin::Begin },
     /// Something listens, but it refused our secret or (`secret: false`) gave no answer a daemon would.
     Refused { address: String, secret: bool },
     /// It can't stream flows, which the app is built on.
@@ -31,8 +32,7 @@ enum Daemon {
 }
 
 fn client() -> Client {
-    // Without a secret to read, ask anyway: whether a daemon is there is what the window has to say.
-    Client::from_env(&config_dir()).unwrap_or_else(|_| Client::new(DEFAULT_CONTROL.parse().expect("a valid address"), String::new())).named("zesty Studio")
+    begin::client().named("zesty Studio")
 }
 
 #[tauri::command]
@@ -79,7 +79,7 @@ async fn find(client: &Client, limit: Duration) -> Daemon {
     let address = client.addr.to_string();
     let (status, health) = match tokio::time::timeout(limit, client.call("GET", "/v1/health", None)).await {
         Ok(Ok(reply)) => reply,
-        Ok(Err(e)) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) => return Daemon::Missing { address },
+        Ok(Err(e)) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) => return Daemon::Missing { address, begin: begin::begin(client).await },
         _ => return Daemon::Refused { address, secret: false },
     };
     let text = |key: &str| health[key].as_str().map(str::to_string);
@@ -98,7 +98,7 @@ async fn find(client: &Client, limit: Duration) -> Daemon {
                     Ok(Ok((200, v))) => v["sessions"].as_array().into_iter().flatten().map(|s| json!({"name": s["name"], "armed": s["armed"], "flows": s["flows"], "hosts": s["hosts"]})).collect(),
                     _ => Vec::new(),
                 };
-                Daemon::Connected { address, version, proxy, sessions, devices, counts }
+                Daemon::Connected { address, version, pid: health["pid"].as_u64(), proxy, sessions, devices, counts }
             } else {
                 Daemon::Old { address, version }
             }
@@ -866,7 +866,7 @@ fn main() {
             app.manage(Faults { earlier: Mutex::new(earlier), journal: Mutex::new(journal), ..Default::default() });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![daemon, watch, agents, armed, disarm, held, check, arm, undo, tidy, left, own, read_host, ended, runs, run, earlier, close, stay, editing, about, answer::answer, answer::compare, answer::keep, answer::change])
+        .invoke_handler(tauri::generate_handler![daemon, watch, agents, armed, disarm, held, check, arm, undo, tidy, left, own, read_host, ended, runs, run, earlier, close, stay, editing, about, begin::start, begin::use_other, answer::answer, answer::compare, answer::keep, answer::change])
         .build(tauri::generate_context!())
         .expect("zesty Studio could not start")
         .run(|app, event| {
@@ -1005,7 +1005,7 @@ pub(crate) mod tests {
     #[test]
     fn nothing_listening_is_missing() {
         let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap(); // closed again
-        assert_eq!(found_at(addr), Daemon::Missing { address: addr.to_string() });
+        assert!(matches!(found_at(addr), Daemon::Missing { address, .. } if address == addr.to_string()));
     }
 
     #[test]

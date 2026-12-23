@@ -51,7 +51,7 @@ const ENVIRONMENT: &str = "Exit codes:
   3  It couldn't be done: no daemon, no such session or file
 
 Environment:
-  FAULT_PROXY_CONTROL  Where the other commands find the daemon, if not at 127.0.0.1:8790 (see serve --control-port)
+  FAULT_PROXY_CONTROL  Where the other commands find the daemon, and start puts it, if not at 127.0.0.1:8790 (see serve --control-port)
   FAULT_PROXY_HOME     Folder of the CA, the control secret and saved runs, if not ~/.config/fault-proxy. The same for serve and the others";
 
 #[derive(Parser)]
@@ -64,46 +64,86 @@ struct Cli {
     command: Command,
 }
 
+/// What `serve` and `start` take alike.
+#[derive(clap::Args)]
+struct ServeOptions {
+    /// Address the proxy listens on. With `0.0.0.0` anybody on the network can use it, without a password; the control API stays local.
+    #[arg(long, default_value = "127.0.0.1")]
+    bind: String,
+    /// The main proxy port, for traffic no session claims (0 = any free port).
+    #[arg(long, default_value_t = 8899)]
+    port: u16,
+    /// Rules document to start with (YAML or JSON).
+    #[arg(long)]
+    rules: Option<PathBuf>,
+    /// A host to read, such as `api.example.com` or `*.example.com`, for the session `default`. Repeat it for more. Its writes are
+    /// blocked. A rules document has its own list, `targets`.
+    #[arg(long = "target", value_name = "HOST", conflicts_with = "rules")]
+    targets: Vec<String>,
+    /// Seed for probability limits (same seed, same pattern).
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
+    /// Also accept phones over WireGuard (one peer per device: `fault-proxy wg peer add`).
+    #[arg(long)]
+    wireguard: bool,
+    /// UDP port the phones' tunnels connect to.
+    #[arg(long, default_value_t = 51820)]
+    wg_port: u16,
+    /// Send everything on through this HTTP proxy (`host:port`), e.g. Proxyman, to watch the run there.
+    #[arg(long)]
+    upstream_proxy: Option<String>,
+    /// PEM file of a CA to trust for upstream TLS: the upstream proxy's own CA, if it decrypts too.
+    /// Without an upstream proxy, for an API with a private certificate: start serve with `SSL_CERT_EXTRA_FILE=ca.pem`.
+    #[arg(long, requires = "upstream_proxy")]
+    upstream_ca: Option<PathBuf>,
+}
+
+impl ServeOptions {
+    /// Those that aren't as they are by themselves, as they are typed.
+    fn given(self) -> Vec<std::ffi::OsString> {
+        let mut out: Vec<std::ffi::OsString> = Vec::new();
+        let mut add = |name: &str, value: std::ffi::OsString| out.extend([name.into(), value]);
+        if self.bind != "127.0.0.1" { add("--bind", self.bind.into()) }
+        if self.port != 8899 { add("--port", self.port.to_string().into()) }
+        if let Some(f) = self.rules { add("--rules", f.into()) }
+        for host in self.targets { add("--target", host.into()) }
+        if self.seed != 1 { add("--seed", self.seed.to_string().into()) }
+        if self.wg_port != 51820 { add("--wg-port", self.wg_port.to_string().into()) }
+        if let Some(p) = self.upstream_proxy { add("--upstream-proxy", p.into()) }
+        if let Some(f) = self.upstream_ca { add("--upstream-ca", f.into()) }
+        if self.wireguard { out.push("--wireguard".into()) }
+        out
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Run the proxy and the control API in the foreground.
     Serve {
-        /// Address the proxy listens on. With `0.0.0.0` anybody on the network can use it, without a password; the control API stays local.
-        #[arg(long, default_value = "127.0.0.1")]
-        bind: String,
-        /// The main proxy port, for traffic no session claims (0 = any free port).
-        #[arg(long, default_value_t = 8899)]
-        port: u16,
+        #[command(flatten)]
+        options: ServeOptions,
         /// The control API's port, on this machine only. With another than 8790, the other commands need
         /// `FAULT_PROXY_CONTROL=127.0.0.1:PORT`.
         #[arg(long, default_value_t = 8790)]
         control_port: u16,
-        /// Rules document to start with (YAML or JSON).
-        #[arg(long)]
-        rules: Option<PathBuf>,
-        /// A host to read, such as `api.example.com` or `*.example.com`, for the session `default`. Repeat it for more. Its writes are
-        /// blocked. A rules document has its own list, `targets`.
-        #[arg(long = "target", value_name = "HOST", conflicts_with = "rules")]
-        targets: Vec<String>,
-        /// Seed for probability limits (same seed, same pattern).
-        #[arg(long, default_value_t = 1)]
-        seed: u64,
-        /// Also accept phones over WireGuard (one peer per device: `fault-proxy wg peer add`).
-        #[arg(long)]
-        wireguard: bool,
-        /// UDP port the phones' tunnels connect to.
-        #[arg(long, default_value_t = 51820)]
-        wg_port: u16,
-        /// Send everything on through this HTTP proxy (`host:port`), e.g. Proxyman, to watch the run there.
-        #[arg(long)]
-        upstream_proxy: Option<String>,
-        /// PEM file of a CA to trust for upstream TLS: the upstream proxy's own CA, if it decrypts too.
-        /// Without an upstream proxy, for an API with a private certificate: start serve with `SSL_CERT_EXTRA_FILE=ca.pem`.
-        #[arg(long, requires = "upstream_proxy")]
-        upstream_ca: Option<PathBuf>,
         /// Who is starting this daemon, shown in its health: 1 to 32 letters, digits, - or _.
         #[arg(long, default_value = "cli", value_parser = label)]
         started_by: String,
+        /// As `start` runs it.
+        #[arg(long, hide = true, conflicts_with = "started_by")]
+        background: bool,
+    },
+    /// Start `serve` in the background, unless it runs already, and say what it reads. It goes on when the terminal closes.
+    /// The control API's address is `FAULT_PROXY_CONTROL`.
+    Start {
+        #[command(flatten)]
+        options: ServeOptions,
+    },
+    /// End what `start` started. With a session, an armed rule or the Simulator attached it says what would be lost, and stops nothing.
+    Stop {
+        /// Stop it all the same.
+        #[arg(long)]
+        anyway: bool,
     },
     /// Sessions: one per device or test, each with its own rules, counters and flows.
     Session {
@@ -545,6 +585,9 @@ fn label(s: &str) -> Result<String, String> {
     if s.len() > 32 || fault_proxy::sessions::check_name(s).is_err() {
         return Err("use 1 to 32 letters, digits, - or _".into());
     }
+    if s == fault_proxy::start::LABEL {
+        return Err("that one is for fault-proxy start: fault-proxy stop goes by it".into());
+    }
     Ok(s.into())
 }
 
@@ -798,7 +841,27 @@ async fn run(cli: Cli) -> Result<()> {
     let dir = client::config_dir();
     let session = format!("/v1/sessions/{}", cli.session);
     match cli.command {
-        Command::Serve { bind, port, control_port, rules: rules_file, targets, seed, wireguard, wg_port, upstream_proxy, upstream_ca, started_by } => {
+        Command::Start { options } => {
+            let said = fault_proxy::start::start(&dir, client::control_address()?, &options.given()).await?;
+            if !said.out.is_empty() {
+                println!("{}", said.out);
+            }
+            said.warn.iter().for_each(|w| eprintln!("{w}"));
+            if !said.done {
+                std::process::exit(COULD_NOT);
+            }
+            Ok(())
+        }
+        Command::Stop { anyway } => {
+            println!("{}", fault_proxy::start::stop(&dir, client::control_address()?, anyway).await?);
+            Ok(())
+        }
+        Command::Serve { options, control_port, started_by, background } => {
+            let ServeOptions { bind, port, rules: rules_file, targets, seed, wireguard, wg_port, upstream_proxy, upstream_ca } = options;
+            let files = dir.join(fault_proxy::start::FILES);
+            if background {
+                std::fs::create_dir_all(&files).with_context(|| format!("create {}", files.display()))?;
+            }
             let upstream_ca = match upstream_ca {
                 Some(f) => {
                     let pem = std::fs::read_to_string(&f).with_context(|| format!("read {}", f.display()))?;
@@ -813,7 +876,8 @@ async fn run(cli: Cli) -> Result<()> {
                 bind: bind.parse().map_err(|_| Usage(format!("--bind {bind}: not an IP address")))?,
                 upstream_proxy,
                 upstream_ca,
-                started_by,
+                started_by: if background { fault_proxy::start::LABEL.into() } else { started_by },
+                rules_dir: if background { files } else { PathBuf::from(".") },
                 config_dir: dir.clone(),
                 ..Default::default()
             };
@@ -1361,7 +1425,7 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, (port, control_port): (
             }
             (rules::parse(&text).map_err(|e| anyhow::anyhow!("{}:\n{e}", f.display()))?, f.parent().map(PathBuf::from).unwrap_or_default())
         }
-        None => (rules::parse(&reading(targets)).map_err(|e| anyhow::anyhow!("--target:\n{e}"))?, PathBuf::from(".")),
+        None => (rules::parse(&reading(targets)).map_err(|e| anyhow::anyhow!("--target:\n{e}"))?, base.rules_dir.clone()),
     };
     let scope = rama::graceful::Scope::new();
     let mut sessions = Sessions::new(&doc, seed, Instant::now()).map_err(anyhow::Error::msg)?;
@@ -1397,6 +1461,16 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, (port, control_port): (
     }
     let proxy_listener = TcpListener::bind((bind, port)).await.with_context(|| format!("bind proxy {bind}:{port}"))?;
     let proxy_addr: SocketAddr = proxy_listener.local_addr()?;
+    // Before the control API answers: whoever hears it may count on all of it.
+    let wireguard = match wg_port {
+        Some(wg_port) => {
+            let peers = fault_proxy::wireguard::list_peers(dir)?;
+            let core = Arc::new(fault_proxy::wireguard::WgCore::new(fault_proxy::wireguard::server_secret(dir)?, &peers)?);
+            let socket = tokio::net::UdpSocket::bind(("0.0.0.0", wg_port)).await.with_context(|| format!("bind WireGuard UDP {wg_port}"))?;
+            Some((wg_port, peers, core, socket))
+        }
+        None => None,
+    };
     // The control API is loopback-only, whatever the proxy binds to.
     let control_listener = TcpListener::bind(("127.0.0.1", control_port)).await.with_context(|| format!("bind control 127.0.0.1:{control_port}"))?;
     let control = Arc::new(Control { shared: shared.clone(), secret, proxy_addr, control_addr: control_listener.local_addr()? });
@@ -1411,10 +1485,7 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, (port, control_port): (
         rules_file.map(|f| f.display().to_string()).unwrap_or_else(|| "none (arm some with `fault-proxy arm`)".into()),
     ));
     let wireguard = async {
-        let Some(wg_port) = wg_port else { return std::future::pending::<Result<()>>().await };
-        let peers = fault_proxy::wireguard::list_peers(dir)?;
-        let core = Arc::new(fault_proxy::wireguard::WgCore::new(fault_proxy::wireguard::server_secret(dir)?, &peers)?);
-        let socket = tokio::net::UdpSocket::bind(("0.0.0.0", wg_port)).await.with_context(|| format!("bind WireGuard UDP {wg_port}"))?;
+        let Some((wg_port, peers, core, socket)) = wireguard else { return std::future::pending::<Result<()>>().await };
         log::out(format!("  wireguard udp {wg_port}, {} peer(s): {}  (CA for phones: http://10.66.0.1/ca.crt)", peers.len(), peers.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")));
         fault_proxy::wireguard::serve(socket, core, shared.clone()).await
     };

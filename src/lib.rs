@@ -30,6 +30,7 @@ pub mod simulator;
 pub mod show;
 pub mod shown;
 pub mod sniff;
+pub mod start;
 pub mod upstream;
 pub mod wireguard;
 pub mod yaml;

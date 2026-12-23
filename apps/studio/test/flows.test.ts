@@ -36,6 +36,8 @@ test("an outcome without a shape keeps the daemon's word", () => {
   assert.deepEqual(outcome("something-new"), { word: "something-new" });
   assert.deepEqual(outcome("constructor"), { word: "constructor" });
   assert.deepEqual([outcome("failed:reset").word, outcome("failed:reset").shape], ["failed · reset", "diamond"]);
+  assert.deepEqual(["", "-pending", "-incomplete"].map(s => outcome(`failed:slow_body${s}`).word), Array(3).fill("failed · slow body"));
+  assert.match(outcome("failed:slow_body-incomplete").means!, /ended early/);
   assert.equal(outcome("throttled").word, "slowed");
 });
 

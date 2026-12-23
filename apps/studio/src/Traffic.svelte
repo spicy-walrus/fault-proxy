@@ -280,7 +280,7 @@
 
   function dismiss(id: string) {
     // A used-up rule stays in its session, and a reset would arm it again.
-    void invoke("undo", { id }).catch(() => {});
+    void invoke("tidy", { id }).catch(() => {});
     faults = faults.filter(a => a.id !== id);
   }
 

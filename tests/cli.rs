@@ -730,10 +730,13 @@ fn what_is_armed_is_listed_with_who_did_it_and_one_arming_is_undone_not_the_next
         assert!(empty.status.success() && empty.stdout.is_empty() && stderr(&empty).contains("nothing is armed in session default"), "{empty:?}");
         assert!(run(&["session", "new", "app", "--port", "0", "--rules", &file]).status.success());
         assert!(app(&["fail", "GET", "/bills", "503", "--id", "mine"]).status.success());
+        let list = || serde_json::from_str::<serde_json::Value>(&out(&app(&["rules", "armed", "--json"]))).expect("JSON");
+        // The daemon's own sentences, whatever they are, and nothing of ours before them.
+        let guards = list()["rules"][1]["if_undone"].as_str().expect("a write that the session lets through").to_string();
         let said = out(&app(&["rules", "armed"]));
         assert_eq!(said.lines().collect::<Vec<_>>(), [
             "The next GET /bills on api.example.test gets a 503 from fault-proxy.  (mine, by command line, not used yet)",
-            "Every POST /pay gets a 402 from fault-proxy.  (pay, by rules file, not used yet; undone, a write may reach the real API)",
+            format!("{}  (pay, by rules file, not used yet)  {guards}", list()["rules"][1]["says"].as_str().expect("says")).as_str(),
         ]);
         let json = out(&app(&["rules", "armed", "--json"]));
         assert!(!json.contains("hush"), "{json}");
@@ -751,18 +754,20 @@ fn what_is_armed_is_listed_with_who_did_it_and_one_arming_is_undone_not_the_next
         assert!(app(&["disarm", "mine", "--arm", &now]).status.success());
         assert!(!out(&app(&["rules", "armed"])).contains("mine"));
         // Undoing what kept a write from the real API is told, one or all; undoing another isn't.
-        const REAL: &str = "undone, a write may reach the real API";
         assert!(app(&["fail", "GET", "/bills", "503", "--id", "read"]).status.success());
         let quiet = app(&["disarm", "read"]);
-        assert!(quiet.status.success() && !stderr(&quiet).contains(REAL), "{quiet:?}");
-        assert!(stderr(&app(&["disarm", "--all"])).contains(REAL));
+        assert!(quiet.status.success() && quiet.stderr.is_empty(), "{quiet:?}");
+        let all = list()["if_all_undone"].as_str().expect("all of them guard one").to_string();
+        assert_eq!(stderr(&app(&["disarm", "--all"])).trim_end(), format!("WARNING: {all}"));
+        assert!(list().get("if_all_undone").is_none());
         assert!(app(&["arm", &file]).status.success());
-        assert!(stderr(&app(&["disarm", "pay"])).contains(REAL));
+        assert_eq!(stderr(&app(&["disarm", "pay"])).trim_end(), format!("WARNING: {guards}"));
         // Without targets a rule makes its host read. Each of these two alone may go, not both at once.
         std::fs::write(tmp.path().join("two.yaml"), "version: 1\nrules:\n  - { id: a, match: { host: h.example.test, method: GET, path: /a }, block: {} }\n  - { id: b, match: { host: h.example.test, method: GET, path: /b }, block: {} }\n").expect("write");
         assert!(run(&["session", "new", "two", "--port", "0", "--rules", tmp.path().join("two.yaml").to_str().expect("utf-8")]).status.success());
-        assert!(!out(&run(&["--session", "two", "rules", "armed"])).contains(REAL));
-        assert!(stderr(&run(&["--session", "two", "disarm", "--all"])).contains(REAL));
+        let two = serde_json::from_str::<serde_json::Value>(&out(&run(&["--session", "two", "rules", "armed", "--json"]))).expect("JSON");
+        assert!(two["rules"].as_array().expect("rules").iter().all(|r| r.get("if_undone").is_none()), "{two}");
+        assert_eq!(stderr(&run(&["--session", "two", "disarm", "--all"])).trim_end(), format!("WARNING: {}", two["if_all_undone"].as_str().expect("both hold the host")));
         for args in [&["disarm", "--arm", "5"][..], &["disarm", "--all", "--arm", "5"], &["disarm", "mine", "--arm", "x"]] {
             assert_eq!(run(args).status.code(), Some(2), "asked wrongly: {args:?}");
         }

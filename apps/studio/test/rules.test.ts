@@ -14,14 +14,15 @@ test("a rule says who armed it, or that nobody knows", () => {
 
 test("an own rule is undone at once, unless that lets a write out", () => {
   assert.deepEqual(before(rule({ by: "zesty Studio" }), true), []);
-  assert.deepEqual(before(rule({ real_after: true }), true), ["Undone, a write may reach the real API."]);
+  const why = "api.example.com is no longer read, so its writes can reach the real API.";
+  assert.deepEqual(before(rule({ real_after: true, if_undone: why }), true), [why]);
 });
 
 test("somebody else's rule, or a file's, is asked about first, and why", () => {
   assert.deepEqual(before(rule({ by: "claude-code" }), false), ["Armed by claude-code. Whoever did may still count on it."]);
   assert.match(before(rule(), false)[0]!, /isn’t known who armed it\. Whoever did/);
   assert.match(before(rule({ by: "rules file" }), false)[0]!, /until the file is loaded again/);
-  assert.equal(before(rule({ by: "npm", real_after: true }), false).length, 2);
+  assert.equal(before(rule({ by: "npm", real_after: true, if_undone: "x" }), false).length, 2);
 });
 
 test("how often it was used, and by which request last", () => {

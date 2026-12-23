@@ -71,7 +71,9 @@ const OUTCOMES: Record<string, Outcome> = {
 /** How to show an outcome. One with no shape yet keeps the daemon's own word. */
 export function outcome(name: string): Outcome {
   if (name.startsWith("failed:")) {
-    return { word: `failed · ${name.slice(7)}`, means: "zesty broke this one on purpose.", shape: "diamond" };
+    const slow = /^slow_body(-pending|-incomplete)?$/.exec(name.slice(7));
+    const means = slow?.[1] === "-pending" ? "zesty is sending its answer very slowly, on purpose." : slow?.[1] ? "zesty sent its answer very slowly, on purpose, and it ended early: the app left, or the server broke off." : "zesty broke this one on purpose.";
+    return { word: `failed · ${slow ? "slow body" : name.slice(7)}`, means, shape: "diamond" };
   }
   return Object.hasOwn(OUTCOMES, name) ? OUTCOMES[name]! : { word: name };
 }

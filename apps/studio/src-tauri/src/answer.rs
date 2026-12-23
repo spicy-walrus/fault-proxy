@@ -482,7 +482,7 @@ mod tests {
             let (kept, requests) = answered(vec![(status, json!({}))], async |c| {
                 faults.journal().keeping(Kept { control: c.addr, session: "phone".into(), turn });
                 faults.journal().keeping(Kept { control: "127.0.0.1:1".parse().unwrap(), session: "phone".into(), turn: Some(4) });
-                crate::undo_all(&c, &faults, Duration::from_secs(5)).await;
+                crate::undo_all(&c, &faults, Duration::from_secs(5), true).await;
                 faults.journal().kept.len() - 1 // another daemon's stays
             });
             assert_eq!((kept, requests.len()), (left, sent), "{status} {turn:?}");

@@ -3,10 +3,15 @@ import type { Flow, RuleStatus } from "../../../adapters/npm/src/contract.ts";
 /** An armed rule: what it still does, who armed it (a label, no proof), and what undoing it lets out. */
 export type Rule = RuleStatus;
 
-const FILE = "rules file";
+/** A rule that an earlier run of the app left armed, as it could not ask. `Earlier` in src-tauri/src/main.rs. */
+export interface Earlier {
+  id: string;
+  session: string;
+  says: string;
+  why: string;
+}
 
-/** Said before any Undo that the daemon marks `real_after`. The Herdr panel and `disarm` say the same. */
-export const REAL = "Undone, a write may reach the real API.";
+const FILE = "rules file";
 
 /** Who armed `rule`. `mine`: this window did. */
 export function who(rule: Rule, mine: boolean): string {
@@ -22,7 +27,7 @@ export const used = (rule: Rule) => (rule.hits === 0 ? "not used yet" : rule.hit
 export function before(rule: Rule, mine: boolean): string[] {
   const why: string[] = [];
   if (!mine) why.push(rule.by === FILE ? "It comes from a rules file, so it stays away until the file is loaded again." : `${who(rule, false)}. Whoever did may still count on it.`);
-  if (rule.real_after) why.push(REAL);
+  if (rule.if_undone) why.push(rule.if_undone); // the daemon's own words: the reason differs
   return why;
 }
 

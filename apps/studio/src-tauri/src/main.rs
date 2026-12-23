@@ -177,6 +177,8 @@ async fn ask(client: &Client, method: &str, path: &str, body: Option<&str>) -> R
 /// The faults this copy of the app armed, or took over from one that is gone.
 #[derive(Default)]
 struct Faults {
+    /// Those it took over, until it is known whether to ask about them.
+    earlier: Mutex<std::collections::HashSet<String>>,
     journal: Mutex<Journal>,
     /// Held while one is on its way to the daemon: until it has answered, a rule that isn't there may still come.
     arming: tokio::sync::Mutex<()>,
@@ -274,6 +276,22 @@ async fn undo(id: String, faults: State<'_, Faults>) -> Result<(), Problem> {
     undo_in(&client(), &faults, &id).await
 }
 
+/// Take away a rule that is done with, unasked: a reset would arm it again. Not one that keeps a write from the real API even so. It
+/// stays, and closing the app asks.
+async fn tidy_in(client: &Client, faults: &Faults, id: &str) -> Result<(), Problem> {
+    let Some(entry) = faults.at(client).into_iter().find(|e| e.id == id) else { return Ok(()) };
+    match check_in(client, &entry.session, entry.flow, Some(id)).await {
+        Ok(Check { rule: Some(rule), .. }) if rule["if_undone"].is_string() => Ok(()),
+        Ok(_) | Err(Problem::Ended) => undo_in(client, faults, id).await,
+        Err(why) => Err(why),
+    }
+}
+
+#[tauri::command]
+async fn tidy(id: String, faults: State<'_, Faults>) -> Result<(), Problem> {
+    tidy_in(&client(), &faults, &id).await
+}
+
 /// Every rule of the session, in the order they are tried, whoever armed it. `Rule` in rules.ts.
 async fn armed_in(client: &Client, session: &str) -> Result<Vec<Value>, Problem> {
     fault_proxy::sessions::check_name(session).map_err(|_| Problem::Refused)?;
@@ -321,12 +339,13 @@ async fn held(session: String) -> Result<Value, Problem> {
     held_in(&client(), &session).await
 }
 
-/// Take back all of them. One that can't be undone now stays in the journal, for the next opening.
-async fn undo_all(client: &Client, faults: &Faults, limit: Duration) {
+/// Take back all of them. One that can't be undone now stays in the journal, for the next opening. So does one that keeps a write from the
+/// real API, unless the person was asked: each is looked at when its turn comes, as two may do that only together.
+async fn undo_all(client: &Client, faults: &Faults, limit: Duration, asked: bool) {
     let all = async {
         let _none_on_its_way = faults.arming.lock().await;
         for entry in faults.at(client) {
-            let _ = undo_in(client, faults, &entry.id).await;
+            let _ = if asked { undo_in(client, faults, &entry.id).await } else { tidy_in(client, faults, &entry.id).await };
         }
         answer::stop_keeping(client, faults).await;
     };
@@ -344,9 +363,46 @@ fn within(limit: Duration, work: impl FnOnce() + Send + 'static) {
     let _ = over.recv_timeout(limit);
 }
 
-/// This copy's faults that can still fail a request, each with whether undoing it may let a write out. One that is used up, or gone with its session, is tidied away, but not
-/// while the request that used it up is still held.
-async fn waiting(client: &Client, faults: &Faults, limit: Duration) -> Vec<(Entry, bool)> {
+/// A fault of this copy at closing time.
+struct Waiting {
+    entry: Entry,
+    /// It can still fail a request.
+    live: bool,
+    /// What undoing it lets out, in the daemon's words.
+    why: Option<String>,
+}
+
+fn why(rule: &Value) -> Option<String> {
+    rule["if_undone"].as_str().map(str::to_string)
+}
+
+/// Where the daemon has no sentence for just these.
+const MAY: &str = "Undone, a write may reach the real API.";
+
+/// What undoing all of `left` lets out. Each alone may leave a host read that all together do not.
+async fn lets_out(client: &Client, left: &[Waiting]) -> Vec<String> {
+    let mut whys: Vec<String> = left.iter().filter_map(|w| w.why.clone()).collect();
+    if whys.is_empty() {
+        let sessions: std::collections::BTreeSet<&str> = left.iter().map(|w| w.entry.session.as_str()).collect();
+        for session in sessions {
+            let own: Vec<&str> = left.iter().filter(|w| w.entry.session == session).map(|w| w.entry.id.as_str()).collect();
+            if own.len() > 1
+                && let Ok((200, s)) = ask(client, "GET", &format!("/v1/sessions/{session}"), None).await
+                && let Some(all) = s["if_all_undone"].as_str()
+            {
+                let only_ours = s["rules"].as_array().is_some_and(|rules| rules.iter().all(|r| own.iter().any(|id| r["id"] == *id)));
+                whys.push(if only_ours { all.into() } else { MAY.into() });
+            }
+        }
+    }
+    whys.sort_unstable();
+    whys.dedup();
+    whys
+}
+
+/// This copy's faults that can still fail a request, and those that keep a write in although they are used up. Any other that is used up, or
+/// gone with its session, is tidied away, but not while the request that used it up is still held.
+async fn waiting(client: &Client, faults: &Faults, limit: Duration) -> Vec<Waiting> {
     let mut found = Vec::new();
     let all = async {
         let _none_on_its_way = faults.arming.lock().await;
@@ -357,9 +413,10 @@ async fn waiting(client: &Client, faults: &Faults, limit: Duration) -> Vec<(Entr
                         entry.arm = rule["arm"].as_u64();
                         faults.journal().armed(entry.clone());
                     }
-                    found.push((entry, rule["real_after"] == true));
+                    found.push(Waiting { entry, live: true, why: why(&rule) });
                 }
                 Ok(Check { rule: Some(_), served: None, .. }) => {}
+                Ok(Check { rule: Some(rule), .. }) if why(&rule).is_some() => found.push(Waiting { entry, live: false, why: why(&rule) }),
                 Ok(_) | Err(Problem::Ended) => drop(undo_in(client, faults, &entry.id).await),
                 Err(_) => {}
             }
@@ -373,14 +430,50 @@ async fn waiting(client: &Client, faults: &Faults, limit: Duration) -> Vec<(Entr
 /// none can be armed and out of its sight.
 #[tauri::command]
 async fn left(faults: State<'_, Faults>) -> Result<Vec<Entry>, Problem> {
-    Ok(waiting(&client(), &faults, Duration::from_secs(5)).await.into_iter().map(|(entry, _)| entry).collect())
+    Ok(waiting(&client(), &faults, Duration::from_secs(5)).await.into_iter().filter(|w| w.live).map(|w| w.entry).collect())
+}
+
+/// A rule that an earlier run left armed, as it could not ask. `Earlier` in rules.ts.
+#[derive(serde::Serialize, Debug, PartialEq)]
+struct Earlier {
+    id: String,
+    session: String,
+    says: String,
+    why: String,
+}
+
+/// What an earlier run left that keeps a write from the real API: to be asked about, once. An answer that doesn't come is asked for again.
+async fn earlier_in(client: &Client, faults: &Faults) -> Vec<Earlier> {
+    let told = |id: &str| faults.earlier.lock().map(|mut ids| ids.remove(id));
+    let mut found = Vec::new();
+    for Entry { id, session, flow, .. } in faults.at(client) {
+        if !faults.earlier.lock().is_ok_and(|ids| ids.contains(&id)) {
+            continue;
+        }
+        match check_in(client, &session, flow, Some(&id)).await {
+            Ok(Check { rule, .. }) => {
+                let _ = told(&id);
+                if let Some((rule, why)) = rule.and_then(|r| why(&r).map(|w| (r, w))) {
+                    found.push(Earlier { says: rule["says"].as_str().unwrap_or_default().into(), id, session, why });
+                }
+            }
+            Err(Problem::Ended) => drop(told(&id)),
+            Err(_) => {}
+        }
+    }
+    found
+}
+
+#[tauri::command]
+async fn earlier(faults: State<'_, Faults>) -> Result<Vec<Earlier>, Problem> {
+    Ok(earlier_in(&client(), &faults).await)
 }
 
 /// Undo this copy's faults, then close. A daemon that doesn't answer can't keep the app open.
 #[tauri::command]
 async fn close(window: tauri::Window) {
     window.state::<Faults>().closing.store(true, Ordering::Relaxed);
-    undo_all(&client(), &window.state::<Faults>(), Duration::from_secs(3)).await;
+    undo_all(&client(), &window.state::<Faults>(), Duration::from_secs(3), true).await;
     let _ = window.destroy();
 }
 
@@ -409,11 +502,12 @@ fn on_close(window: &tauri::Window, api: &tauri::CloseRequestApi) {
     let window = window.clone();
     tauri::async_runtime::spawn(async move {
         let left = if sure { Vec::new() } else { waiting(&client(), &window.state::<Faults>(), Duration::from_secs(3)).await };
-        let (count, real) = (left.len(), left.iter().any(|(_, real)| *real));
-        if count == 0 && (sure || !editing) {
+        let why = lets_out(&client(), &left).await;
+        let count = left.iter().filter(|w| w.live).count();
+        if count == 0 && why.is_empty() && (sure || !editing) {
             close(window).await;
         } else if let Some(page) = window.webviews().first() {
-            let _ = page.eval(format!("dispatchEvent(new CustomEvent('closing', {{ detail: {{ count: {count}, editing: {editing}, real: {real} }} }}))"));
+            let _ = page.eval(format!("dispatchEvent(new CustomEvent('closing', {{ detail: {{ count: {count}, editing: {editing}, why: {} }} }}))", json!(why)));
         }
     });
 }
@@ -555,21 +649,22 @@ fn main() {
         })
         .setup(|app| {
             let journal = Journal::open(&app.path().app_data_dir()?.join("armed")).unwrap_or_default();
-            app.manage(Faults { journal: Mutex::new(journal), ..Default::default() });
+            let earlier = journal.entries.iter().map(|e| e.id.clone()).collect();
+            app.manage(Faults { earlier: Mutex::new(earlier), journal: Mutex::new(journal), ..Default::default() });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![daemon, watch, agents, armed, disarm, held, check, arm, undo, left, close, stay, editing, about, answer::answer, answer::compare, answer::keep, answer::change])
+        .invoke_handler(tauri::generate_handler![daemon, watch, agents, armed, disarm, held, check, arm, undo, tidy, left, earlier, close, stay, editing, about, answer::answer, answer::compare, answer::keep, answer::change])
         .build(tauri::generate_context!())
         .expect("zesty Studio could not start")
         .run(|app, event| {
-            // Quit from the Dock, or by logging out, comes straight here: too late to ask, not to undo.
+            // Quit from the Dock, or by logging out, comes straight here: too late to ask, not to undo what needs no asking.
             if let tauri::RunEvent::Exit = event {
                 let faults = app.state::<Faults>();
                 faults.closing.store(true, Ordering::Relaxed);
                 let app = app.clone();
                 within(Duration::from_secs(2), move || {
                     if let Ok(own) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                        own.block_on(undo_all(&client(), &app.state::<Faults>(), Duration::from_secs(2)));
+                        own.block_on(undo_all(&client(), &app.state::<Faults>(), Duration::from_secs(2), false));
                     }
                 });
                 drop(std::mem::take(&mut *faults.journal()));
@@ -881,7 +976,7 @@ pub(crate) mod tests {
     fn closing_undoes_every_fault_and_keeps_what_it_could_not() {
         let (left, requests) = answered(vec![(200, json!({})), (500, json!({})), (404, json!({}))], async |c| {
             let faults = holding(&c, &[("studio-1", Some(7)), ("studio-2", None), ("studio-3", Some(9))]);
-            undo_all(&c, &faults, Duration::from_secs(5)).await;
+            undo_all(&c, &faults, Duration::from_secs(5), true).await;
             faults.at(&c)
         });
         assert_eq!(asked(&requests), ["DELETE /v1/sessions/phone/rules/studio-1?arm=7", "DELETE /v1/sessions/phone/rules/studio-2", "DELETE /v1/sessions/phone/rules/studio-3?arm=9"]);
@@ -890,7 +985,7 @@ pub(crate) mod tests {
         let start = std::time::Instant::now();
         let silent = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = Client::new(silent.local_addr().unwrap(), SECRET.into());
-        tauri::async_runtime::block_on(undo_all(&client, &holding(&client, &[("studio-1", Some(7))]), Duration::from_millis(200)));
+        tauri::async_runtime::block_on(undo_all(&client, &holding(&client, &[("studio-1", Some(7))]), Duration::from_millis(200), true));
         assert!(start.elapsed() < Duration::from_secs(3));
     }
 
@@ -921,7 +1016,7 @@ pub(crate) mod tests {
                 let arming = arm_in(&client, &faults, "phone", 3, wanted(json!({"kind": "no_connection"}), true));
                 let closing = async {
                     tokio::time::sleep(Duration::from_millis(20)).await;
-                    undo_all(&client, &faults, Duration::from_millis(limit)).await;
+                    undo_all(&client, &faults, Duration::from_millis(limit), true).await;
                     faults.at(&client)
                 };
                 tokio::join!(arming, closing).1
@@ -978,6 +1073,8 @@ pub(crate) mod tests {
             (vec![session(json!([{"id": "studio-1", "remaining": null}])), none(), none()], 1, 1),
             (vec![session(json!([{"id": "studio-1", "remaining": 0, "hits": 1}])), none(), none(), (200, json!({}))], 0, 1), // held
             (vec![session(json!([{"id": "studio-1", "remaining": 0, "hits": 1}])), (200, json!({"flows": [{"id": 5}]})), none(), none(), (200, json!({}))], 0, 0),
+            // Used up, but the last that names its host: undone, writes there would be real. It stays, and closing asks.
+            (vec![session(json!([{"id": "studio-1", "remaining": 0, "hits": 1, "if_undone": GONE}])), (200, json!({"flows": [{"id": 5}]})), none(), none()], 1, 1),
             (vec![session(json!([])), none(), none(), none()], 0, 0),
             (vec![none(), none()], 0, 0),
             (vec![(500, json!({}))], 0, 1),
@@ -988,6 +1085,68 @@ pub(crate) mod tests {
             });
             assert_eq!((found, left), (count, kept));
         }
+    }
+
+    const GONE: &str = "h is no longer read, so its writes can reach the real API.";
+
+    #[test]
+    fn a_rule_that_is_done_with_is_taken_away_but_not_one_that_still_keeps_writes_in() {
+        for (more, sent) in [(json!({}), true), (json!({"if_undone": GONE}), false)] {
+            let mut rule = json!({"id": "studio-1", "arm": 7, "remaining": 0, "hits": 1});
+            rule.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            let (left, requests) = answered(vec![(200, json!({"rules": [rule]})), (200, json!({"flows": [{"id": 5}]})), (404, json!({})), (404, json!({})), (200, json!({}))], async |c| {
+                let faults = holding(&c, &[("studio-1", Some(7))]);
+                tidy_in(&c, &faults, "studio-1").await.unwrap();
+                faults.at(&c).len()
+            });
+            assert_eq!((left, asked(&requests).iter().any(|r| r.starts_with("DELETE"))), (usize::from(!sent), sent), "{requests:?}");
+        }
+    }
+
+    #[test]
+    fn unasked_a_fault_that_keeps_writes_in_stays_and_the_others_go() {
+        let session = |rules: Value| (200, json!({ "rules": rules }));
+        let none = || (404, json!({}));
+        let quit = |replies: Vec<(u16, Value)>| answered(replies, async |c| {
+            let faults = holding(&c, &[("studio-1", Some(7)), ("studio-2", Some(8))]);
+            undo_all(&c, &faults, Duration::from_secs(5), false).await;
+            faults.at(&c).into_iter().map(|e| e.id).collect::<Vec<_>>()
+        });
+        let undone = |requests: &[String]| asked(requests).iter().filter(|r| r.starts_with("DELETE")).map(|r| r.to_string()).collect::<Vec<_>>();
+        let live = |id: &str| json!({"id": id, "remaining": 1});
+        let marked = |id: &str| json!({"id": id, "remaining": 1, "if_undone": GONE});
+        let (left, requests) = quit(vec![session(json!([marked("studio-1"), live("studio-2")])), none(), none(), session(json!([marked("studio-1"), live("studio-2")])), none(), none(), (200, json!({}))]);
+        assert_eq!((left, undone(&requests)), (vec!["studio-1".to_string()], vec!["DELETE /v1/sessions/phone/rules/studio-2?arm=8".to_string()]));
+        // Neither alone lets anything out. Once the first is gone, the second does.
+        let (left, requests) = quit(vec![session(json!([live("studio-1"), live("studio-2")])), none(), none(), (200, json!({})), session(json!([marked("studio-2")])), none(), none()]);
+        assert_eq!((left, undone(&requests)), (vec!["studio-2".to_string()], vec!["DELETE /v1/sessions/phone/rules/studio-1?arm=7".to_string()]));
+    }
+
+    #[test]
+    fn what_an_earlier_run_left_is_asked_about_once_if_undoing_it_lets_a_write_out() {
+        let rule = |more: Value| { let mut r = json!({"id": "studio-1", "remaining": 1, "says": "Every POST /p gets a 503."}); r.as_object_mut().unwrap().extend(more.as_object().unwrap().clone()); (200, json!({"rules": [r]})) };
+        let start = |first: (u16, Value), took_over: bool| answered(vec![first, (404, json!({})), (404, json!({})), rule(json!({"if_undone": GONE})), (404, json!({})), (404, json!({}))], async |c| {
+            let faults = holding(&c, &[("studio-1", Some(7))]);
+            if took_over { faults.earlier.lock().unwrap().insert("studio-1".into()); }
+            (earlier_in(&c, &faults).await, earlier_in(&c, &faults).await.len())
+        }).0;
+        let (found, again) = start(rule(json!({"if_undone": GONE})), true);
+        assert_eq!((found, again), (vec![Earlier { id: "studio-1".into(), session: "phone".into(), says: "Every POST /p gets a 503.".into(), why: GONE.into() }], 0));
+        assert_eq!(start(rule(json!({})), true), (vec![], 0), "nothing to ask about");
+        assert_eq!(start(rule(json!({"if_undone": GONE})), false), (vec![], 0), "this run's own");
+    }
+
+    #[test]
+    fn closing_says_what_its_undoing_lets_out_also_when_only_all_together_do() {
+        let left = |c: &Client, whys: [Option<&str>; 2]| holding(c, &[("studio-1", Some(7)), ("studio-2", Some(8))]).at(c).into_iter().zip(whys).map(|(entry, why)| Waiting { entry, live: true, why: why.map(str::to_string) }).collect::<Vec<_>>();
+        let says = |replies, whys: [Option<&'static str>; 2]| answered(replies, async |c| lets_out(&c, &left(&c, whys)).await);
+        let (why, requests) = says(vec![], [Some(GONE), Some(GONE)]);
+        assert_eq!((why, requests.len()), (vec![GONE.to_string()], 0), "once, and nothing more is asked");
+        let own = json!([{"id": "studio-1"}, {"id": "studio-2"}]);
+        assert_eq!(says(vec![(200, json!({"rules": own, "if_all_undone": GONE}))], [None, None]).0, [GONE]);
+        assert!(says(vec![(200, json!({"rules": own}))], [None, None]).0.is_empty());
+        // Somebody else's rule is there too: it can't be told whether that one keeps the host.
+        assert_eq!(says(vec![(200, json!({"rules": [{"id": "studio-1"}, {"id": "studio-2"}, {"id": "x"}], "if_all_undone": GONE}))], [None, None]).0, [MAY]);
     }
 
     #[test]

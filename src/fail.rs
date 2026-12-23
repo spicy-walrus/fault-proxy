@@ -300,11 +300,11 @@ const WHICH_PATH: &str = "which path? Name it, such as /v1/bills";
 const WHICH_STATUS: &str = "which status? Name one from 400 to 599, such as 503";
 const HOW_LONG: &str = "how many seconds? Name them, such as 3";
 
-/// Everything that is missing, when that is more than one thing: asked one after another, each costs a try.
+/// Everything that is missing or no host of this session, when that is more than one thing: asked one after another, each costs a try.
 fn missing(ask: &Ask, s: &Session) -> Result<(), String> {
     let no_path = ask.path.is_none() && (ask.what == What::Error || ask.what == What::EmptyList || ask.what == What::Payment && !ask.guess);
     let asks: Vec<String> = [
-        (ask.host.is_none() && s.engine.targets().len() > 1).then(|| host(ask, s).err()).flatten(),
+        host(ask, s).err(),
         no_path.then(|| WHICH_PATH.into()),
         (ask.what == What::Error && ask.status.is_none()).then(|| WHICH_STATUS.into()),
         (ask.what == What::Slow && ask.seconds.is_none()).then(|| HOW_LONG.into()),
@@ -502,6 +502,7 @@ mod tests {
             (&two, json!({"what": "slow"}), "which host? This session has api.example.com, b.example.com. And how many seconds?"),
             (&two, json!({"what": "payment"}), "And which path?"),
             (&one, json!({"what": "empty-list"}), "And which list?"),
+            (&one, json!({"what": "error", "host": "other.example", "status": 503}), "other.example is no target of session default: it has api.example.com. And which path?"),
             // GET would leave the app's own request to go through for real.
             (&pays, json!({"what": "error", "path": "/v1/payments", "status": 503}), "which method? This session lets some writes through"),
             (&pays, json!({"what": "slow", "path": "/v1/paymets", "seconds": 3}), "which method?"),
@@ -610,6 +611,14 @@ mod tests {
         assert!(guess(&session(ONE, &[], Some(("/v1/other", json!([1]))))).unwrap_err().contains("capture on"), "another path's answer says nothing");
         let no_list = session(ONE, &[], Some(("/v1/bills", json!({"a": 1}))));
         assert!([guess(&no_list).map(|_| ()), set(&no_list, json!("a")).map(|_| ())].iter().all(|r| r.as_ref().unwrap_err().ends_with("has no list")));
+    }
+
+    #[test]
+    fn a_path_alone_is_a_read_where_only_another_host_lets_writes_through() {
+        let all = session("version: 1\ntargets: [api.example.com, b.example.com]\nallow_writes: [{ host: b.example.com, method: POST, path: /** }]\n", &[], None);
+        let on = |host: &str| ask(&all, json!({"what": "error", "path": "/v1/a", "status": 503, "host": host}));
+        assert!(on("api.example.com").unwrap().note.starts_with("The next GET /v1/a on api.example.com"));
+        assert!(on("b.example.com").unwrap_err().contains("which method?"));
     }
 
     #[test]

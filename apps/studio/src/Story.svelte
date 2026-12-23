@@ -51,7 +51,8 @@
 <div class="buttons">
   {#if trouble}<p class="problem" role="alert">{trouble}</p>{/if}
   {#if onagain}<button class="main" onclick={again} disabled={busy}><Icon name="again" />Do it again</button>{/if}
-  <button class={{ copied }} onclick={copy}><Icon name={copied ? "check" : "ticket"} />{copied ? "Copied" : "Copy for a ticket"}</button>
+  <!-- One word, and the same one when it is done, so that the three stay side by side. -->
+  <button class={{ copied }} onclick={copy} title="Copy for a ticket" aria-label={copied ? "Copied for a ticket" : "Copy for a ticket"}><Icon name={copied ? "check" : "ticket"} />Copy</button>
   <button onclick={ondone} {@attach (b: HTMLButtonElement) => { if (document.activeElement === document.body) b.focus(); }}>Done</button>
 </div>
 

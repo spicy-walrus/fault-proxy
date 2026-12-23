@@ -13,8 +13,7 @@ A phone's TCP over WireGuard, by Narrowlink, under the Apache License 2.0 ([its 
      for its own timer.
 - **Used through** `[patch.crates-io]` in `Cargo.toml`, also by `cargo install` from git. The desktop app has a `Cargo.toml` of its own without it: it opens no tunnel.
 - **Its tests:** `cargo test --locked --lib --manifest-path vendor/ipstack/Cargo.toml`. CI runs them.
-- **Known faults:** `cargo deny` may not warn about a crate that comes from a folder. Look at the
-  [advisories](https://rustsec.org/advisories/) and the library's releases before each release of ours.
+- **Known faults:** `cargo deny` says nothing about a crate from a folder (tried). The app's lock file still names the original, so CI checks the advisories there as well.
 
-**To go back to the original,** once a version has both: take out `[patch.crates-io]` and this folder, set the new version, run `cargo update ipstack`, and leave our tests in
+**To go back to the original,** once a version has both fixes, or a server's TCP of another kind takes its place: take out `[patch.crates-io]` and this folder, set the new version, run `cargo update ipstack`, and leave our tests in
 `tests/wireguard.rs` as they are. `what_a_stop_lost_comes_back_at_once_and_not_one_packet_for_each_timer` and `a_gap_in_an_upload_changes_nothing_in_the_answers` fail while either fault is there.

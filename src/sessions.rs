@@ -459,5 +459,6 @@ mod tests {
         assert_eq!(s.if_ended("b").as_deref(), Some("Ended, *.example.com is no longer read, so its writes can reach the real API."), "the others read only one of them");
         assert_eq!(s.if_ended(DEFAULT), None);
         assert_eq!(s.expire(now + Duration::from_secs(2)), [("a".to_string(), Some("Ended, b.example is no longer read, so its writes can reach the real API.".to_string()))]);
+        assert_eq!(s.if_ended("c"), None, "one that reads all its subdomains still does");
     }
 }

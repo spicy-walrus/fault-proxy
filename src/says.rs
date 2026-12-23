@@ -246,6 +246,8 @@ mod tests {
             ("match: { path: /a }, block: {}", None, "Every request for /a gets a 403 from fault-proxy."),
             ("match: { path: /a }, pass: true", None, "Every request for /a goes on to the real API."),
             ("match: { path: /a }, block: {}, limits: { probability: 1 }", None, "Every request for /a gets a 403 from fault-proxy."), // no chance in it
+            ("match: { path: /a }, block: {}, limits: { probability: 0.33333 }", None, "Every request for /a gets a 403 from fault-proxy, in 33.3 % of cases, by chance."),
+            ("match: { path: /a }, block: {}, limits: { probability: 0.9933333 }", None, "Every request for /a gets a 403 from fault-proxy, in 99.333 % of cases, by chance."),
             ("match: { path: /a }, forward: { delay_ms: 1000, response_delay_ms: 500 }", None, "Every request for /a gets the real answer 1.5 s late."),
             ("match: { path: /a }, forward: { to: 'http://localhost:3000' }", None, "Every request for /a goes to http://localhost:3000, not to the real API."),
             ("match: { path: /a }, forward: { rewrite: { set: [{ pointer: /data/bills, value: [] }] } }", None, "Every request for /a gets the real answer with nothing in \"data/bills\", if that is a 200."),

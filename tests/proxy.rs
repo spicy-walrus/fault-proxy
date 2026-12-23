@@ -4808,13 +4808,23 @@ async fn capture_turned_off_and_on_again_drops_the_answer_that_was_on_its_way() 
         let id = e.flow().await["id"].clone();
         h.control.call("GET", &format!("/v1/sessions/lane/flows/{id}/body"), None).await.unwrap().0
     };
+    // Which stretch a request belongs to is settled in the moment it is listed: with those that wait, or in a row of its own.
+    let listed = async || {
+        let l = h.control.ok("GET", "/v1/sessions/lane/flows?path=/json-stream", None).await.unwrap();
+        l["flows"].as_array().unwrap().len() + l["waiting"].as_array().map_or(0, Vec::len)
+    };
+    let under_way = async |before: usize| {
+        let seen = async { while listed().await == before { tokio::time::sleep(Duration::from_millis(5)).await } };
+        tokio::time::timeout(Duration::from_secs(60), seen).await.expect("the request never came");
+    };
     for late in [false, true] {
         if late {
             assert_eq!(e.call("/rules", serde_json::json!({"match": {"path": "/json-stream"}, "throttle": {"latency_ms": 100}})).await.0, 201);
         }
         let slow = get("/json-stream");
+        let before = listed().await;
         let (_, ()) = tokio::join!(https_via(&h, port, &h.proxy_ca, &slow), async {
-            tokio::time::sleep(Duration::from_millis(if late { 40 } else { 250 })).await;
+            under_way(before).await;
             for on in [false, true] {
                 assert_eq!(e.call("/capture", serde_json::json!({"on": on})).await.0, 200);
             }
@@ -4822,8 +4832,9 @@ async fn capture_turned_off_and_on_again_drops_the_answer_that_was_on_its_way() 
         assert_eq!(kept().await, 404, "late {late}: asked for before it was turned on again");
         // One more who asks, and the first who is done, stop nothing.
         let first = e.call("/capture", serde_json::json!({"on": true})).await.1["turn"].clone();
+        let before = listed().await;
         let (_, ()) = tokio::join!(https_via(&h, port, &h.proxy_ca, &slow), async {
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            under_way(before).await;
             e.call("/capture", serde_json::json!({"on": true})).await;
             assert_eq!(e.call("/capture", serde_json::json!({"on": false, "turn": first})).await.1["capture_bodies"], true);
         });

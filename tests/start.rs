@@ -124,7 +124,7 @@ fn two_starts_at_once_make_one_daemon_and_leave_its_log_alone() {
     ends.sort();
     assert!(ends[0].0 == Some(0) && ends[0].1.contains(" started: "), "{ends:?}");
     assert!(ends[1].0 == Some(3) && ends[1].1.contains("runs already") && ends[1].2.contains("NOT applied: --port 0"), "{ends:?}");
-    assert!(std::fs::read_to_string(h.folder().join("start.log")).unwrap().contains(&h.control), "the log of the one that runs");
+    assert!(std::fs::read_to_string(h.folder().join("start.log")).unwrap().contains(&format!("\n  control  {}", h.control)), "the log of the one that runs");
     assert!(!h.folder().join("start.log.old").exists());
 }
 

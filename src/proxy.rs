@@ -20,6 +20,7 @@ use rama::extensions::{Egress, Extension, Extensions, ExtensionsRef};
 use rama::graceful::WeakScope;
 use rama::http::client::{EasyHttpWebClient, HttpConnectorLayer, HttpPooledConnectorConfig};
 use rama::http::layer::remove_header::{RemoveRequestHeaderLayer, RemoveResponseHeaderLayer};
+use rama::http::core::server::conn::{HeaderReadTimeout, IdleTimeout};
 use rama::http::server::HttpServer;
 use rama::http::{Body, HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Version, header};
 use rama::layer::{HijackLayer, MapInputLayer};
@@ -57,6 +58,8 @@ pub struct ProxyConfig {
     pub rules_dir: PathBuf,
     /// Let tunnels reach loopback and private addresses. Off by default (DNS rebinding guard); tests turn it on.
     pub allow_private_tunnels: bool,
+    /// How long a client may take over a whole request head, and how long a connection may stay open before its first one.
+    pub head_wait: Duration,
     /// Verify upstream certificates. Only tests with a self-signed upstream turn this off.
     pub verify_upstream: bool,
     /// Address session listeners (`client.port`) bind to: the same as the main proxy.
@@ -78,6 +81,7 @@ impl Default for ProxyConfig {
         Self {
             rules_dir: PathBuf::from("."),
             allow_private_tunnels: false,
+            head_wait: Duration::from_secs(60),
             verify_upstream: true,
             bind: std::net::Ipv4Addr::LOCALHOST.into(),
             upstream_proxy: None,
@@ -488,15 +492,17 @@ where
     let abort = io.abort.clone();
     let visit = Arc::new(visit);
     let (hello, sent) = (Arc::new(AtomicBool::new(false)), Arc::new(OnceLock::new()));
+    let asked = Arc::new(AtomicBool::new(false));
     let resolver = Arc::new(Hello { ca: shared.ca.clone(), host: host.clone(), came: hello.clone() });
     let tls = TlsServerConfig::new().with_alpn_http_auto().with_modify_rustls_config(move |mut config| {
         config.cert_resolver = resolver.clone();
         Ok(config)
     });
     let handler = {
-        let (shared, visit, host) = (shared.clone(), visit.clone(), host.clone());
+        let (shared, visit, host, asked) = (shared.clone(), visit.clone(), host.clone(), asked.clone());
         service_fn(move |req: Request| {
             visit.decrypted(&host);
+            asked.store(true, Ordering::Relaxed);
             let (host, shared, abort, client) = (host.clone(), shared.clone(), abort.clone(), client.clone());
             let page = req.headers().get(header::ORIGIN).cloned();
             async move {
@@ -520,17 +526,34 @@ where
             }
         })
     };
-    let http = HttpServer::auto(shared.scope.clone())
+    // Rama's own 10 seconds cost a phone its upload when the line stopped for a while just then. After a request a
+    // connection may rest for 90 seconds, as Rama has it.
+    let wait = shared.config.head_wait;
+    let head = HeaderReadTimeout { grace: wait, min_rate: 0, ceiling: wait };
+    let idle = IdleTimeout { first_request: wait, ..IdleTimeout::DEFAULT };
+    let mut http = HttpServer::auto(shared.scope.clone());
+    http.http1_mut().set_header_read_timeout(head).set_idle_timeout(idle);
+    http.h2_mut().set_header_read_timeout(head).set_idle_timeout(idle);
+    let http = http
         .service((RemoveRequestHeaderLayer::hop_by_hop(), RemoveResponseHeaderLayer::hop_by_hop()).into_layer(handler));
     let http = Shaken { http, sent: sent.clone() };
     let served = TlsAcceptorLayer::new(tls).into_layer(http).serve(io).await;
     // A client can also refuse the certificate once the handshake is over (OkHttp's pins, newer curl): it leaves unheard.
     // No error, so no line in the log: a browser's spare connections end like this too.
+    if served.is_ok() && !asked.load(Ordering::Relaxed) && let Some(line) = sent.get().and_then(|(_, since)| let_go(&host, since.elapsed(), wait)) {
+        crate::log::err(line);
+    }
     let alert = served.as_ref().err().and_then(|e| crate::devices::alert(&**e));
     if hello.load(Ordering::Relaxed) && sent.get().is_none_or(|(sent, since)| sent.read() == 0 && (alert.is_some() || since.elapsed() < UNUSED)) {
         visit.handshake_failed(&host, alert);
     }
     served.map_err(|e| anyhow!("{e}"))
+}
+
+/// What to say of a connection that ended without a request: nothing, unless we closed it for that. Rama reports only a head cut
+/// in the middle, and what came of a request may be half a TLS record, which nobody could read.
+fn let_go(host: &str, open_for: Duration, wait: Duration) -> Option<String> {
+    (open_for >= wait).then(|| format!("connection to {host}: closed, as no whole request came in {} seconds", wait.as_secs()))
 }
 
 /// Marks an answer made here on purpose. Not the 502 for a server that can't be reached: a page sees a network error then.
@@ -1514,4 +1537,17 @@ fn reuse_requires_the_same_origin_and_protocol() {
     assert_ne!(warm, key("a.example:443", Version::HTTP_2));
     assert_ne!(warm, key("b.example:443", Version::HTTP_11));
     assert_ne!(warm, key("a.example:8443", Version::HTTP_11));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_connection_closed_for_want_of_a_request_is_said_and_one_the_client_left_is_not() {
+        let wait = ProxyConfig::default().head_wait;
+        assert_eq!(wait, Duration::from_secs(60), "docs/spec/02-control-api.md says so");
+        assert_eq!(let_go("h.test", wait - Duration::from_millis(1), wait), None);
+        assert_eq!(let_go("h.test", wait, wait).as_deref(), Some("connection to h.test: closed, as no whole request came in 60 seconds"));
+    }
 }

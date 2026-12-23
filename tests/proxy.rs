@@ -256,6 +256,10 @@ enum Verify {
 }
 
 async fn harness_full(yaml: &str, allow_private_tunnels: bool, upstream_proxy: Option<String>, verify: Verify) -> Harness {
+    harness_with(yaml, ProxyConfig { allow_private_tunnels, upstream_proxy, ..Default::default() }, verify).await
+}
+
+async fn harness_with(yaml: &str, config: ProxyConfig, verify: Verify) -> Harness {
     let scope = rama::graceful::Scope::new();
     let connections = Arc::new(AtomicUsize::new(0));
     let (upstream_port, upstream_hits, upstream_ca) = upstream(&scope, connections.clone(), true).await;
@@ -266,15 +270,13 @@ async fn harness_full(yaml: &str, allow_private_tunnels: bool, upstream_proxy: O
     let config = ProxyConfig {
         home: home.path().canonicalize().unwrap(),
         rules_dir: "examples".into(),
-        allow_private_tunnels,
         verify_upstream: !matches!(verify, Verify::Off),
         upstream_ca: match verify {
             Verify::UpstreamCa => Some(upstream_ca.clone()),
             Verify::WrongCa => Some(Ca::from_pem(&ca::generate_pem("some other CA").unwrap()).unwrap().cert_der().to_vec()),
             _ => None,
         },
-        upstream_proxy,
-        ..Default::default()
+        ..config
     };
     let shared = Arc::new(Shared::new(Sessions::new(&doc, 1, Instant::now()).unwrap(), ca, config, scope.clone_weak()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -535,6 +537,50 @@ async fn a_phone_left_alone_keeps_its_session_and_its_write_block() {
     h.control.ok("DELETE", "/v1/sessions/phone", None).await.unwrap();
     h.control.ok("POST", "/v1/sessions", Some(&lane(r#", "ttl_secs": 60"#))).await.unwrap();
     assert_eq!(h.shared.sessions.lock().unwrap().expire(days)[0].0, "phone", "an idle limit that was asked for is kept");
+}
+
+/// A line that stops for a few seconds must not cost a request, wherever it stops; and a client that is gone is let go.
+#[tokio::test]
+async fn a_request_may_pause_anywhere_but_not_for_ever() {
+    const WAIT: Duration = Duration::from_millis(1500);
+    let yaml = "version: 1\ntargets: [localhost]\nrules:\n  - match: { path: /x }\n    respond: { status: 200 }\n";
+    let h = harness_with(yaml, ProxyConfig { head_wait: WAIT, ..Default::default() }, Verify::Off).await;
+    let request = get("/x").replace("Connection: close\r\n", "");
+    let request = request.as_bytes();
+    let one = async |before: usize, cut_record: bool, pause: Duration, asked_before: bool| {
+        let mut tls = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap();
+        let mut reply = [0; 12];
+        if asked_before {
+            tls.write_all(request).await.unwrap();
+            tls.read_exact(&mut reply).await.unwrap();
+            while tokio::time::timeout(Duration::from_millis(100), tls.read(&mut [0; 1024])).await.is_ok() {}
+        }
+        // The rest is written below TLS, so that it can stop inside a record.
+        let (sock, conn) = tls.get_mut();
+        let mut cipher = Vec::new();
+        for part in [&request[..before], &request[before..]] {
+            std::io::Write::write_all(&mut conn.writer(), part).unwrap();
+            while conn.wants_write() {
+                conn.write_tls(&mut cipher).unwrap();
+            }
+            if part.len() == before && !cut_record {
+                sock.write_all(&std::mem::take(&mut cipher)).await.unwrap();
+                tokio::time::sleep(pause).await;
+            }
+        }
+        if cut_record {
+            sock.write_all(&cipher[..20]).await.unwrap();
+            tokio::time::sleep(pause).await;
+            cipher.drain(..20);
+        }
+        let _ = sock.write_all(&cipher).await;
+        matches!(tokio::time::timeout(Duration::from_secs(5), tls.read_exact(&mut reply)).await, Ok(Ok(_)))
+    };
+    for (what, before, cut_record) in [("before the request", 0, false), ("in its head", 9, false), ("in its first TLS record", 0, true)] {
+        assert!(one(before, cut_record, WAIT / 2, false).await, "a pause {what}");
+        assert!(!one(before, cut_record, WAIT * 2, false).await, "{what}: it is let go");
+    }
+    assert!(one(0, false, WAIT * 2, true).await, "between two requests a connection may rest longer");
 }
 
 #[tokio::test]

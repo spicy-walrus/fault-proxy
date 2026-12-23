@@ -257,7 +257,7 @@ pub async fn stop(dir: &Path, control: SocketAddr, anyway: bool) -> Result<Strin
         There::Other => bail!("what answers at {control} isn't fault-proxy, or it hangs. Nothing was stopped"),
     };
     ensure!(health["started_by"] == LABEL, "this fault-proxy wasn't started with fault-proxy start. End it where it was started. Nothing was stopped");
-    let pid = health["pid"].as_i64().and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 1).and_then(Pid::from_raw).context("fault-proxy doesn't say which process it is. Nothing was stopped")?;
+    let pid = process(&health).context("fault-proxy doesn't say which process it is. Nothing was stopped")?;
     let lost = in_use(dir, &client).await;
     ensure!(anyway || lost.is_empty(), "nothing was stopped, as it is in use:\n  {}\nTo stop it all the same: fault-proxy stop --anyway", lost.join("\n  "));
     kill_process(pid, Signal::TERM).context("stop fault-proxy")?;
@@ -271,6 +271,11 @@ pub async fn stop(dir: &Path, control: SocketAddr, anyway: bool) -> Result<Strin
         Ok(_) => Ok("Stopped. Its sessions, rules and hosts are forgotten".into()),
         Err(e) => Err(e.context("fault-proxy has stopped. Whether the Simulator's route is undone can't be told")),
     }
+}
+
+/// The process to end. Never 1: that is the machine's own, or all of a container.
+fn process(health: &Value) -> Option<Pid> {
+    health["pid"].as_i64().and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 1).and_then(Pid::from_raw)
 }
 
 /// In a container without an init process nobody collects one that has ended: it keeps its number, as a zombie.
@@ -312,6 +317,15 @@ mod tests {
         // Not a port closed again: a process that another test starts just then can hold it open.
         assert!(matches!(look(&Client::new(NOBODY, "x".into())).await, There::Nobody));
         assert!(matches!(look(&Client::new(answers(String::new(), usize::MAX), "x".into())).await, There::Other), "it hangs up");
+    }
+
+    #[test]
+    fn only_a_process_of_its_own_is_ever_ended() {
+        let read = |pid: &str| process(&serde_json::from_str(&format!(r#"{{"pid": {pid}}}"#)).unwrap()).map(|p| p.as_raw_nonzero().get());
+        assert_eq!(["2", "4321"].map(read), [Some(2), Some(4321)]);
+        for pid in ["1", "0", "-1", "-4321", "4294967298", "null", "\"4321\""] {
+            assert_eq!(read(pid), None, "{pid}");
+        }
     }
 
     /// A program that answers everything with this, until the tests end; first it hangs up so many times.

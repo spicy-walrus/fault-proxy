@@ -5578,3 +5578,114 @@ async fn a_client_with_a_session_of_its_own_cannot_pick_another() {
     assert!(https(&h, &h.proxy_ca, &pay("loose")).await.unwrap().starts_with("HTTP/1.1 200"));
     assert_eq!((flows("own").await.as_array().unwrap().len(), flows("loose").await.as_array().unwrap().len()), (3, 1));
 }
+
+/// Runs `request` while `look` looks on.
+async fn meanwhile<T>(h: &Harness, path: &str, look: impl Future<Output = T>) -> (String, T) {
+    let request = get(path);
+    let (reply, seen) = tokio::join!(https(h, &h.proxy_ca, &request), look);
+    (reply.unwrap(), seen)
+}
+
+#[tokio::test]
+async fn a_dripping_answer_counts_as_served_once_it_is_out() {
+    let h = harness(&format!("{TARGET}rules:\n  - {{ id: drip, match: {{ path: /v1/items }}, fail: {{ kind: slow_body, bytes_per_sec: 100 }} }}\n"), false).await;
+    let (_, early) = meanwhile(&h, "/v1/items", async {
+        while h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap()["flows"].as_array().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let row = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap()["flows"][0]["outcome"].clone();
+        (row, h.control.call("POST", "/v1/sessions/default/flows/wait?rule=drip&timeout_ms=50", None).await.unwrap().0)
+    })
+    .await;
+    assert_eq!(early, ("failed:slow_body-pending".into(), 408));
+    let done = h.control.ok("POST", "/v1/sessions/default/flows/wait?rule=drip&outcome=failed:slow_body", None).await.unwrap();
+    assert!(done["rows"][0]["duration_ms"].as_u64().unwrap() >= 250, "{done}");
+}
+
+#[tokio::test]
+async fn a_wait_gives_the_rows_and_says_what_came_instead() {
+    let h = harness(&format!("{TARGET}rules:\n  - {{ id: once, match: {{ path: /v1/bill }}, respond: {{ status: 503 }} }}\n"), false).await;
+    let wait = async |q: &str| h.control.call("POST", &format!("/v1/sessions/default/flows/wait?timeout_ms=20&{q}"), None).await.unwrap();
+    let (status, none) = wait("rule=once").await;
+    assert!(status == 408 && none["detail"].as_str().unwrap().contains("saw 0 of 1 matching flows. No request was read since the last arm or reset"), "{none}");
+    https(&h, &h.proxy_ca, &get("/v1/bills")).await.unwrap();
+    let (status, other) = wait("rule=once").await;
+    assert!(status == 408 && other["detail"].as_str().unwrap().contains("saw 0 of 1 matching flows. What came instead, newest first: GET /v1/bills got 200 (forwarded, flow 1)"), "{other}");
+    let arrival = h.control.call("POST", "/v1/sessions/default/wait", Some(r#"{"match": {"path": "/x"}, "timeout_ms": 20}"#)).await.unwrap().1;
+    assert!(arrival["detail"].as_str().unwrap().contains("GET /v1/bills got 200"), "{arrival}");
+    https(&h, &h.proxy_ca, &get("/v1/bill")).await.unwrap();
+    let (_, seen) = wait("rule=once").await;
+    assert_eq!((&seen["flows"], &seen["matched"], &seen["rows"][0]["status"], &seen["rows"][0]["outcome"]), (&serde_json::json!([2]), &1.into(), &503.into(), &"served".into()), "{seen}");
+}
+
+#[tokio::test]
+async fn a_request_that_has_no_answer_yet_is_listed_until_it_has() {
+    let h = harness(&format!("{TARGET}rules:\n  - {{ id: late, match: {{ path: /v1/late }}, throttle: {{ latency_ms: 600 }} }}\n"), false).await;
+    let list = async || h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap();
+    let held = async |path: &'static str| {
+        meanwhile(&h, path, async {
+            for _ in 0..100 {
+                let l = list().await;
+                if l["waiting"].is_array() {
+                    let told = h.control.call("POST", "/v1/sessions/default/flows/wait?timeout_ms=1&path=/nowhere", None).await.unwrap().1["detail"].clone();
+                    return (l, told);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("never listed");
+        })
+        .await
+        .1
+    };
+    let (seen, told) = held("/v1/late").await;
+    let w = &seen["waiting"][0];
+    assert_eq!((&w["method"], &w["host"], &w["path"], &w["rule"], seen["flows"].as_array().unwrap().len()), (&"GET".into(), &"localhost".into(), &"/v1/late".into(), &"late".into(), 0), "{seen}");
+    assert!(w["waiting_ms"].as_u64().unwrap() < 600 && told.as_str().unwrap().contains("GET /v1/late has no answer yet (rule late)"), "{told}");
+    assert!(list().await["waiting"].is_null(), "answered: its row is there instead");
+    // A reset starts another run: what waits is none of its own.
+    let (_, after) = meanwhile(&h, "/v1/late", async {
+        while list().await["waiting"].is_null() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        h.control.ok("POST", "/v1/sessions/default/reset", None).await.unwrap();
+        list().await
+    })
+    .await;
+    assert!(after["waiting"].is_null(), "{after}");
+    // One that a fault cuts off leaves nothing behind either.
+    h.control.ok("POST", "/v1/sessions/default/rules", Some(r#"{"match": {"path": "/cut"}, "fail": {"kind": "reset"}}"#)).await.unwrap();
+    https(&h, &h.proxy_ca, &get("/cut")).await.unwrap_err();
+    assert!(list().await["waiting"].is_null());
+}
+
+#[tokio::test]
+async fn a_check_can_be_taken_back_but_not_from_a_saved_run() {
+    let h = harness(TARGET, false).await;
+    let checks = r#"[{"name": "a b&c", "match": {"path": "/x"}, "count": 1}, {"name": "never", "match": {"path": "/x"}, "count": 0}]"#;
+    h.control.ok("POST", "/v1/sessions/default/expect", Some(checks)).await.unwrap();
+    let drop = async |s: &str, name: &str| h.control.call("DELETE", &format!("/v1/sessions/{s}/expect?name={name}"), None).await.unwrap();
+    let (status, no) = drop("default", "nope").await;
+    assert!(status == 404 && no["detail"].as_str().unwrap().contains("\"a b&c\", \"never\""), "{no}");
+    let (status, left) = drop("default", "a%20b%26c").await;
+    assert_eq!((status, &left["dropped"], &left["expectations"][0]["name"], left["expectations"].as_array().unwrap().len()), (200, &"a b&c".into(), &"never".into(), 1), "{left}");
+    assert_eq!(h.control.ok("POST", "/v1/sessions/default/verify", None).await.unwrap()["passed"], true);
+    assert_eq!(h.control.call("DELETE", "/v1/sessions/default/expect", None).await.unwrap().0, 400, "never all of them by a slip");
+    // Its verdict rests on them.
+    let doc = serde_json::json!({"name": "kept", "save_run": true, "document": format!("version: 1\ntargets: [localhost]\nexpect: [{{ name: never, match: {{ path: /x }}, count: 1 }}]\n")});
+    h.control.ok("POST", "/v1/sessions", Some(&doc.to_string())).await.unwrap();
+    assert_eq!(drop("kept", "never").await.0, 409);
+    let all = h.control.ok("DELETE", "/v1/sessions/default/rules", None).await.unwrap();
+    assert_eq!(all, serde_json::json!({"disarmed": "all", "count": 0, "checks": 1}));
+    assert_eq!(h.control.ok("GET", "/v1/sessions/default", None).await.unwrap()["targets"], serde_json::json!(["localhost"]));
+}
+
+#[tokio::test]
+async fn text_with_a_type_of_its_own_is_sent_as_it_is() {
+    let rule = |id: &str, more: &str| format!("  - {{ id: {id}, match: {{ path: /{id} }}, respond: {{ status: 200, body: '<a href=\"x\">'{more} }} }}\n");
+    let h = harness(&format!("{TARGET}rules:\n{}{}{}", rule("html", ", headers: { Content-Type: text/html }"), rule("json", ""), rule("problem", ", headers: { content-type: application/problem+json }")), false).await;
+    let body = async |path: &str| https(&h, &h.proxy_ca, &get(path)).await.unwrap().split_once("\r\n\r\n").unwrap().1.to_string();
+    assert_eq!(body("/html").await, "<a href=\"x\">");
+    for json in ["/json", "/problem"] {
+        assert_eq!(body(json).await, r#""<a href=\"x\">""#, "{json}");
+    }
+}

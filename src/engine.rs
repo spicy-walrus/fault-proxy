@@ -991,6 +991,13 @@ impl Engine {
         self.expectations.iter().map(|x| (&x.e, x.count))
     }
 
+    /// Take back the expectations with this name: how many there were.
+    pub fn drop_expectations(&mut self, name: &str) -> usize {
+        let before = self.expectations.len();
+        self.expectations.retain(|x| x.e.name != name);
+        before - self.expectations.len()
+    }
+
     /// Every expectation's count, and whether it passes.
     pub fn verify(&self) -> Vec<ExpectationResult> {
         self.checks().map(|(e, count)| ExpectationResult { name: e.name.clone(), count, wanted: e.count, passed: e.count.accepts(count) }).collect()

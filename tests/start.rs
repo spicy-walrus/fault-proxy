@@ -91,6 +91,11 @@ fn start_reads_the_hosts_it_is_given_from_the_first_moment_and_finds_no_file_of_
     let (code, out, err) = said(h.command(&["start", "--port", "0", "--target", "api.example.test", "--target", "shop.example.test"]).current_dir("/").output().unwrap());
     assert_eq!((code, err.as_str()), (Some(0), ""));
     assert!(out.contains("It reads: api.example.test, shop.example.test. Everything else passes unread"), "{out}");
+    // Two windows may start it together: only what isn't so is told.
+    let (code, _, err) = h.run(&["start", "--target", "Shop.example.test"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    let (code, _, err) = h.run(&["start", "--target", "shop.example.test", "--target", "new.example.test", "--wireguard"]);
+    assert!(code == Some(3) && err.contains("NOT applied: --target new.example.test --wireguard"), "{err}");
 
     // Started in `/`, as a window does: a path from there would lead to any file of the user.
     let private = h.dir.path().canonicalize().unwrap().join("private");

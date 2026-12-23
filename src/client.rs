@@ -29,21 +29,40 @@ pub fn control_address() -> Result<SocketAddr> {
 
 /// Whether a fault-proxy answers there. Asked without a secret: it says no to that in its own words, and not which version it is.
 pub async fn is_zesty(addr: SocketAddr) -> bool {
-    let ask = async {
-        let mut sock = TcpStream::connect(addr).await.ok()?;
-        sock.write_all(format!("GET /v1/health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes()).await.ok()?;
-        let mut raw = Vec::new();
-        sock.take(MAX_HEAD).read_to_end(&mut raw).await.ok()?;
-        let (status, said) = parse_response(&raw).ok()?;
+    tokio::task::spawn_blocking(move || is_zesty_now(addr)).await.unwrap_or(false)
+}
+
+fn is_zesty_now(addr: SocketAddr) -> bool {
+    use std::io::{Read as _, Write as _};
+    let limit = std::time::Duration::from_secs(1);
+    let ask = || {
+        let mut sock = std::net::TcpStream::connect_timeout(&addr, limit).ok()?;
+        sock.set_read_timeout(Some(limit)).ok()?;
+        sock.write_all(format!("GET /v1/health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes()).ok()?;
+        let mut raw = [0; 4096]; // its answer is one short sentence: nobody can keep us here with a long one
+        let mut n = 0;
+        while let Ok(more @ 1..) = sock.read(&mut raw[n..]) {
+            n += more;
+        }
+        let (status, said) = parse_response(&raw[..n]).ok()?;
         Some(status == 401 && said["detail"].as_str()?.contains("control-secret file"))
     };
-    tokio::time::timeout(std::time::Duration::from_secs(1), ask).await.ok().flatten().unwrap_or(false)
+    ask().unwrap_or(false)
 }
 
 /// The usual address, if `addr` is another one and a fault-proxy answers there.
 pub async fn another(addr: SocketAddr) -> Option<SocketAddr> {
+    tokio::task::spawn_blocking(move || another_now(addr)).await.ok().flatten()
+}
+
+fn another_now(addr: SocketAddr) -> Option<SocketAddr> {
     let usual = DEFAULT_CONTROL.parse().ok()?;
-    (addr != usual && is_zesty(usual).await).then_some(usual)
+    (addr != usual && is_zesty_now(usual)).then_some(usual)
+}
+
+/// For whoever looks in the wrong place.
+fn elsewhere(other: Option<SocketAddr>) -> String {
+    other.map_or(String::new(), |a| format!(". Another zesty answers at {a}"))
 }
 
 async fn connect(addr: SocketAddr) -> Result<TcpStream> {
@@ -51,7 +70,7 @@ async fn connect(addr: SocketAddr) -> Result<TcpStream> {
         Ok(sock) => return Ok(sock),
         Err(e) => e,
     };
-    let other = another(addr).await.map_or(String::new(), |a| format!(". Another zesty answers at {a}"));
+    let other = elsewhere(another(addr).await);
     Err(e).with_context(|| format!("fault-proxy is not listening on {addr}{other}"))
 }
 
@@ -81,7 +100,7 @@ impl Client {
         let secret = match std::env::var("FAULT_PROXY_SECRET") {
             Ok(s) => s,
             Err(_) => std::fs::read_to_string(dir.join("control-secret"))
-                .with_context(|| format!("no control secret in {} — has it been started? `fault-proxy start`", dir.display()))?
+                .with_context(|| format!("no control secret in {} — has it been started? `fault-proxy start`{}", dir.display(), elsewhere(another_now(addr))))?
                 .trim()
                 .to_string(),
         };

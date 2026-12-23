@@ -92,7 +92,7 @@ pub async fn start(dir: &Path, control: SocketAddr, options: &[OsString]) -> Res
             let text = |key: &str| health[key].as_str().unwrap_or_default().to_string();
             let out = format!(
                 "fault-proxy {} started: proxy {}, control {control}, process {}\nIt goes on in the background. To end it: fault-proxy stop\nIts log: {}\n{}",
-                text("version"), text("proxy"), child.id(), log.display(), reads(dir, control).await?
+                text("version"), text("proxy"), child.id(), log.display(), reads(&targets(dir, control).await?)
             );
             Ok(Said { out, warn, done: true })
         }
@@ -142,21 +142,34 @@ async fn came_up(dir: &Path, control: SocketAddr, child: &mut Child) -> Came {
 }
 
 async fn running(dir: &Path, control: SocketAddr, health: &Value, options: &[OsString]) -> Result<Said> {
-    let out = format!("fault-proxy {} runs already: proxy {}, control {control}\n{}", health["version"].as_str().unwrap_or_default(), health["proxy"].as_str().unwrap_or_default(), reads(dir, control).await?);
-    let asked: Vec<String> = options.iter().map(|o| o.to_string_lossy().into_owned()).collect();
+    let targets = targets(dir, control).await?;
+    let out = format!("fault-proxy {} runs already: proxy {}, control {control}\n{}", health["version"].as_str().unwrap_or_default(), health["proxy"].as_str().unwrap_or_default(), reads(&targets));
+    // A host that it reads already is as it was asked for: two windows may start it together.
+    let mut asked = Vec::new();
+    let mut options = options.iter().map(|o| o.to_string_lossy());
+    while let Some(option) = options.next() {
+        match (&*option, if option == "--target" { options.next() } else { None }) {
+            (_, Some(host)) if targets.iter().any(|t| t.eq_ignore_ascii_case(&host)) => {}
+            (_, Some(host)) => asked.push(format!("--target {host}")),
+            (option, None) => asked.push(option.to_string()),
+        }
+    }
     let warn = if asked.is_empty() { vec![] } else { vec![format!("It ran already, so this was NOT applied: {}", asked.join(" "))] };
     Ok(Said { out, done: warn.is_empty(), warn })
 }
 
 /// What the session `default` reads now.
-async fn reads(dir: &Path, control: SocketAddr) -> Result<String> {
+async fn targets(dir: &Path, control: SocketAddr) -> Result<Vec<String>> {
     let default = Client::of_folder(control, dir).ok("GET", &format!("/v1/sessions/{}", sessions::DEFAULT), None).await?;
-    let hosts: Vec<&str> = default["targets"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    Ok(if hosts.is_empty() {
+    Ok(default["targets"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect())
+}
+
+fn reads(targets: &[String]) -> String {
+    if targets.is_empty() {
         "It reads: nothing yet. What your apps send through it is real, until you name your API: fault-proxy read HOST".into()
     } else {
-        format!("It reads: {}. Everything else passes unread", hosts.join(", "))
-    })
+        format!("It reads: {}. Everything else passes unread", targets.join(", "))
+    }
 }
 
 /// Whether a daemon that is gone left a Simulator route behind. One that can't be read counts.

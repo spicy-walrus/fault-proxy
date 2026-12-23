@@ -49,6 +49,12 @@ export function hangUp(places: Place[]): HangUp | undefined {
   };
 }
 
+/** The phones that never came, perhaps because this computer has another address now. Only the settings saved here are known: the phone's may have been changed since. */
+export const strayed = (places: Place[]) => places.flatMap(p => p.old_address ? [{
+  what: `${p.names[0] ?? "A phone"} hasn’t connected since zesty started.`,
+  why: `The settings saved for it on this Mac lead to ${p.old_address.was}, an address that this Mac doesn’t have. If its WireGuard app says that too, change only the Endpoint there to ${p.old_address.now}. No key has to be typed.`,
+}] : []);
+
 /** What can be said of the certificate, and what to do about it. */
 function trust({ kind, names, read_ms }: Place): string {
   const shared = kind === "port" || kind === "address";

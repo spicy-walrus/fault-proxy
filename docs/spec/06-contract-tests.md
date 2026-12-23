@@ -241,6 +241,8 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 
 110. A running daemon lets a peer in, and puts a removed one out, within a second. The removed one's open connections end, its keys open nothing, and no new phone gets
      its address before the others have had their turn. The other phones keep their tunnels, also when a peer file or the folder can't be read.
+137. A phone that is connected is fine for `doctor`, whatever address its settings name as saved here. One that never came, and whose saved settings lead to an address this
+     machine doesn't have, is told with the address to put there, its port kept.
 
 ## MCP
 

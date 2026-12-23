@@ -96,6 +96,17 @@ pub struct Device {
     /// The newest one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handshake_failed: Option<HandshakeFailed>,
+    /// This phone has not connected since the daemon started, and its settings as saved here lead to an address this machine doesn't have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_address: Option<OldAddress>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct OldAddress {
+    /// The `Endpoint` in the saved settings. The phone's own may have been changed since.
+    pub was: String,
+    /// What to put there: this machine's address on its default route, with the same port.
+    pub now: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
@@ -268,7 +279,7 @@ impl Seen {
 
 impl Device {
     fn new(id: String, kind: DeviceKind, port: Option<u16>) -> Self {
-        Self { id, kind, names: vec![], session: None, port, shared: false, ca_placed: false, attached_earlier: false, open_connections: 0, handshake_ms_ago: None, connected_ms_ago: None, decrypted: None, handshake_failed: None }
+        Self { id, kind, names: vec![], session: None, port, shared: false, ca_placed: false, attached_earlier: false, open_connections: 0, handshake_ms_ago: None, connected_ms_ago: None, decrypted: None, handshake_failed: None, old_address: None }
     }
 
     /// Fill in what was seen on connections opened `since` this device got its way in: an earlier one is another's, however
@@ -323,6 +334,15 @@ pub async fn list(shared: &Shared, main: SocketAddr, now: Instant) -> Result<Vec
     let (peers, journal) = (wireguard::list_peers(dir)?, newest(device::journal(dir)?));
     let simulator = shared.simulator.attached().await;
     let rows = shared.devices.rows();
+    // Before the lock: it reads files.
+    let served: Vec<_> = peers
+        .iter()
+        .map(|p| {
+            let served = shared.devices.wireguard.get().and_then(|core| core.handshake(p));
+            let old = served.filter(|(_, handshake)| handshake.is_none()).and_then(|_| crate::doctor::old_address(&wireguard::saved_endpoint(dir, &p.name)?, crate::doctor::lan_ip()));
+            (p, served, old)
+        })
+        .collect();
 
     // Everything that owns a port, with when it got it. The wall clock is read first, right before the other: a pause between
     // them dates an attach too late, which hides a connection, never too early, which would credit it with another's.
@@ -342,9 +362,9 @@ pub async fn list(shared: &Shared, main: SocketAddr, now: Instant) -> Result<Vec
     let by_port = |source: IpAddr, port: u16| live.contains(&port).then(|| sessions.pick(&Client { source, wireguard_peer: None, port: Some(port) }, None));
 
     let mut out: Vec<Device> = Vec::new();
-    for p in &peers {
-        let device = Device { names: vec![p.name.clone()], ..Device::new(wireguard_id(&p.name), DeviceKind::Wireguard, None) };
-        let Some((since, handshake)) = shared.devices.wireguard.get().and_then(|core| core.handshake(p)) else {
+    for (p, served, old_address) in served {
+        let device = Device { names: vec![p.name.clone()], old_address, ..Device::new(wireguard_id(&p.name), DeviceKind::Wireguard, None) };
+        let Some((since, handshake)) = served else {
             out.push(device); // it runs without WireGuard, or hasn't read the file yet
             continue;
         };

@@ -87,7 +87,7 @@ CHROME=google-chrome    # on a Mac: "/Applications/Google Chrome.app/Contents/Ma
 Its requests must be in `fault-proxy --session demo flows`. In a test, wait for the fault itself: `fault-proxy --session demo wait-flow --rule fails-once --status 503`.
 
 [Older Node, Java and containers](docs/containers.md#trust-the-ca) · [a browser test with Playwright](adapters/npm/) · [an Android emulator or phone](docs/testable-apps.md#android) ·
-[an iPhone or the iOS Simulator](docs/testable-apps.md#ios) · [any phone on Wi-Fi](docs/testable-apps.md#wireguard-a-phone-on-wi-fi)
+[an iPhone or the iOS Simulator](docs/testable-apps.md#ios) · [any phone on Wi-Fi](docs/testable-apps.md#wireguard-a-phone-on-wi-fi), best with a fixed address for your computer in the router
 
 ## What it can do
 

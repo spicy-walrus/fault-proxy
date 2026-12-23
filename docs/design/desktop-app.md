@@ -360,6 +360,9 @@ says for certain only what an app said itself in a TLS alert. What was read befo
 route, and programs of a computer one port. Only an iPhone's own tunnel shows that the phone trusts the certificate. The condition is the one of `fault-proxy doctor`: a spare connection to a
 host that was read is no problem. It says when it was, stands first on the first screen and as one line with "Why?" in the list, and goes after ten minutes.
 
+**A phone that never came** may be looking for this computer at an address it no longer has. If the settings saved here name such an address, the first screen says so, with the one to put there. It says "if its WireGuard
+app says that too": the phone may have been mended since, and nobody here can see it.
+
 **The steps are for somebody who has never done it:** commands go into the Terminal app, and the guide says so. WireGuard begins with `serve --wireguard` and the app for the phone. The browser guide
 starts a Chrome of its own that has the proxy and takes the certificate.
 

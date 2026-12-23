@@ -3998,6 +3998,17 @@
               }
             ],
             "description": "The newest one."
+          },
+          "old_address": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/OldAddress"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "This phone has not connected since the daemon started, and its settings as saved here lead to an address this machine doesn't have."
           }
         },
         "required": [
@@ -4072,6 +4083,23 @@
           "ms_ago"
         ],
         "description": "A TLS connection that ended before the client sent anything in it: during the handshake, or right after."
+      },
+      "OldAddress": {
+        "type": "object",
+        "properties": {
+          "was": {
+            "type": "string",
+            "description": "The `Endpoint` in the saved settings. The phone's own may have been changed since."
+          },
+          "now": {
+            "type": "string",
+            "description": "What to put there: this machine's address on its default route, with the same port."
+          }
+        },
+        "required": [
+          "was",
+          "now"
+        ]
       }
     }
   },

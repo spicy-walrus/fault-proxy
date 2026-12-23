@@ -2,6 +2,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import type { Flow, FlowExplained } from "../../../adapters/npm/src/contract.ts";
   import { holds, promise, template, type Armed, type Check, type Fault, type Problem, type Wanted } from "./fault.ts";
+  import Icon from "./Icon.svelte";
   import { STATUSES } from "./flows.ts";
 
   interface Props {
@@ -114,7 +115,7 @@
   <div class="buttons">
     {#if will?.write && !over}<p class="write"><strong>{will.write}</strong></p>{/if}
     {#if problem && !over}<p class="problem" role="alert">{WHY[problem]}</p>{/if}
-    <button class="main" type="submit" disabled={!will?.possible || busy || over}>Arm it</button>
+    <button class="main" type="submit" disabled={!will?.possible || busy || over}><Icon name="bolt" />Arm it</button>
     <button type="button" onclick={onclose}>Cancel</button>
   </div>
 </form>

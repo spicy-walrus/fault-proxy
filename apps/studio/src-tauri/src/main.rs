@@ -20,7 +20,7 @@ use tauri::{Manager as _, State};
 #[derive(serde::Serialize, Debug, PartialEq)]
 #[serde(tag = "state", rename_all = "snake_case")]
 enum Daemon {
-    Connected { address: String, version: String, proxy: String, sessions: Vec<String>, devices: Vec<Value> },
+    Connected { address: String, version: String, proxy: String, sessions: Vec<String>, devices: Vec<Value>, counts: Vec<Value> },
     /// Nothing listens there.
     Missing { address: String },
     /// Something listens, but it refused our secret or (`secret: false`) gave no answer a daemon would.
@@ -74,16 +74,30 @@ async fn find(client: &Client, limit: Duration) -> Daemon {
             if list("features").is_some_and(|f| f.iter().any(|f| f == "flow_stream")) {
                 // Only what the page shows. Without an answer, or from an older daemon, it shows the sessions' names.
                 let devices = match tokio::time::timeout(limit, client.call("GET", "/v1/devices", None)).await {
-                    Ok(Ok((200, v))) => v["devices"].as_array().into_iter().flatten().map(|d| json!({"session": d["session"], "names": d.get("names").unwrap_or(&json!([]))})).collect(),
+                    Ok(Ok((200, v))) => v["devices"].as_array().into_iter().flatten().map(place).collect(),
                     _ => Vec::new(),
                 };
-                Daemon::Connected { address, version, proxy, sessions, devices }
+                // One request for all of them, and it keeps none from expiring.
+                let counts = match tokio::time::timeout(limit, client.call("GET", "/v1/sessions", None)).await {
+                    Ok(Ok((200, v))) => v["sessions"].as_array().into_iter().flatten().map(|s| json!({"name": s["name"], "armed": s["armed"], "flows": s["flows"]})).collect(),
+                    _ => Vec::new(),
+                };
+                Daemon::Connected { address, version, proxy, sessions, devices, counts }
             } else {
                 Daemon::Old { address, version }
             }
         }
         _ => Daemon::Refused { address, secret: false },
     }
+}
+
+/// A device as the page may know it: no serial, no address. `Place` in devices.ts.
+fn place(d: &Value) -> Value {
+    let emulator = d["id"].as_str().is_some_and(|id| id.starts_with("android:emulator-"));
+    // A phone's tunnel says hello every two minutes while it is used.
+    let on = d["open_connections"].as_u64().is_some_and(|n| n > 0) || d["handshake_ms_ago"].as_u64().is_some_and(|ms| ms < 180_000);
+    let seen = [&d["connected_ms_ago"], &d["handshake_ms_ago"]].into_iter().filter_map(Value::as_u64).min();
+    json!({"session": d["session"], "names": d.get("names").cloned().unwrap_or_else(|| json!([])), "kind": if emulator { json!("emulator") } else { d["kind"].clone() }, "on": on, "seen_ms": seen})
 }
 
 /// The faults the page can ask for. It can't send a rule of its own. A changed answer is armed by `change` only.
@@ -547,15 +561,27 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn of_the_devices_the_page_gets_the_names_and_sessions_only() {
-        let devices = json!({"devices": [{"id": "android:SERIAL", "session": "phone", "names": ["Jo’s phone"], "port": 1}, {"id": "port:2", "session": "default"}]});
-        let (daemon, requests) = answered(vec![(200, health(&["flow_stream"])), (200, devices)], async |c| find(&c, Duration::from_secs(5)).await);
-        let Daemon::Connected { devices, .. } = daemon else { panic!("{daemon:?}") };
-        assert_eq!(devices, [json!({"session": "phone", "names": ["Jo’s phone"]}), json!({"session": "default", "names": []})]);
-        assert!(requests[1].starts_with("GET /v1/devices "));
+    fn of_devices_and_sessions_the_page_gets_what_its_list_shows_and_no_more() {
+        let devices = json!({"devices": [
+            {"id": "android:SERIAL", "kind": "android", "session": "phone", "names": ["Jo’s phone"], "port": 1, "open_connections": 0, "connected_ms_ago": 70},
+            {"id": "android:emulator-5554", "kind": "android", "session": "emu", "open_connections": 1},
+            {"id": "wireguard:p", "kind": "wireguard", "session": "p", "names": ["p"], "open_connections": 0, "connected_ms_ago": 400_000, "handshake_ms_ago": 179_999},
+            {"id": "wireguard:q", "kind": "wireguard", "names": ["q"], "open_connections": 0, "handshake_ms_ago": 180_000},
+        ]});
+        let sessions = json!({"sessions": [{"name": "phone", "armed": 2, "flows": 9, "client": {"source": "192.0.2.1"}}]});
+        let (daemon, requests) = answered(vec![(200, health(&["flow_stream"])), (200, devices), (200, sessions)], async |c| find(&c, Duration::from_secs(5)).await);
+        let Daemon::Connected { devices, counts, .. } = daemon else { panic!("{daemon:?}") };
+        assert_eq!(devices, [
+            json!({"session": "phone", "names": ["Jo’s phone"], "kind": "android", "on": false, "seen_ms": 70}),
+            json!({"session": "emu", "names": [], "kind": "emulator", "on": true, "seen_ms": null}),
+            json!({"session": "p", "names": ["p"], "kind": "wireguard", "on": true, "seen_ms": 179_999}),
+            json!({"session": null, "names": ["q"], "kind": "wireguard", "on": false, "seen_ms": 180_000}),
+        ]);
+        assert_eq!(counts, [json!({"name": "phone", "armed": 2, "flows": 9})]);
+        assert_eq!(asked(&requests), ["GET /v1/health", "GET /v1/devices", "GET /v1/sessions"], "however many sessions there are");
         // An error there is no reason to lose the daemon.
-        let (daemon, _) = answered(vec![(200, health(&["flow_stream"])), (500, json!({"error": "x"}))], async |c| find(&c, Duration::from_secs(5)).await);
-        assert!(matches!(daemon, Daemon::Connected { devices, .. } if devices.is_empty()));
+        let (daemon, _) = answered(vec![(200, health(&["flow_stream"])), (500, json!({"error": "x"})), (500, json!({}))], async |c| find(&c, Duration::from_secs(5)).await);
+        assert!(matches!(daemon, Daemon::Connected { devices, counts, .. } if devices.is_empty() && counts.is_empty()));
     }
 
     #[test]

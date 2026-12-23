@@ -3,6 +3,7 @@
   import type { Flow, FlowExplained } from "../../../adapters/npm/src/contract.ts";
   import { EMPTY, changeable, promise, refusal, sends, times, type Answer, type Change, type Compared, type NotChanged, type NotJson } from "./answer.ts";
   import type { Armed, Check, Problem } from "./fault.ts";
+  import Icon from "./Icon.svelte";
   import { STATUSES } from "./flows.ts";
 
   interface Props {
@@ -189,9 +190,9 @@
     {#if will.write && !wrong && !ended && !stale}<p><strong>{will.write}</strong></p>{/if}
     {#if will.needs && !wrong && !stale}<p>{will.needs}</p>{/if}
     {#if trouble || ended}<p class="problem" role="alert">{ended ? refusal({ why: "ended" }) : trouble}</p>{/if}
-    <button class="main" type="submit" disabled={!found || !!wrong || !will.possible || busy || ended || stale || (!editing && status === null)}>Arm it</button>
+    <button class="main" type="submit" disabled={!found || !!wrong || !will.possible || busy || ended || stale || (!editing && status === null)}><Icon name="bolt" />Arm it</button>
     <button type="button" onclick={onclose} bind:this={cancel}>Cancel</button>
-    {#if editing}<button type="button" onclick={startAgain} disabled={!edits && !wrong && status === null}>Start again</button>{/if}
+    {#if editing}<button type="button" onclick={startAgain} disabled={!edits && !wrong && status === null}><Icon name="undo" />Start again</button>{/if}
   </div>
 </form>
 

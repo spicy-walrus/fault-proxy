@@ -3,6 +3,7 @@
   import { changeable } from "./answer.ts";
   import { served } from "./fault.ts";
   import { host, means, took } from "./flows.ts";
+  import Icon from "./Icon.svelte";
   import Outcome from "./Outcome.svelte";
   import Panel from "./Panel.svelte";
 
@@ -27,8 +28,8 @@
   <p><Outcome name={flow.outcome} /></p>
   {#if said}<p>{said}</p>{/if}
   <div class="acts">
-    {#if flow.method && flow.path}<button onclick={onfail}>Fail this next time…</button>{/if}
-    {#if changeable(flow)}<button onclick={onchange}>Change this answer…</button>{/if}
+    {#if flow.method && flow.path}<button class="main" onclick={onfail}><Icon name="bolt" />Fail this next time</button>{/if}
+    {#if changeable(flow)}<button onclick={onchange}><Icon name="pen" />Change this answer</button>{/if}
   </div>
   <dl>
     {#each fields as [name, value] (name)}

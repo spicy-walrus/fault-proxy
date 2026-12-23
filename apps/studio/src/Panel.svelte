@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
+  import Icon from "./Icon.svelte";
 
   let { title, wide = false, onclose, children }: { title: string; wide?: boolean; onclose: () => void; children: Snippet } = $props();
 </script>
@@ -7,7 +8,7 @@
 <aside class={{ wide }} aria-label={title}>
   <header>
     <h2>{title}</h2>
-    <button onclick={onclose}>Close</button>
+    <button class="bare" onclick={onclose} aria-label="Close"><Icon name="x" /></button>
   </header>
   {@render children()}
 </aside>
@@ -67,7 +68,9 @@
       inset: 3px 0 0;
       border-left: 0;
     }
-    :global(main:has(aside) > :not(.split, .card)),
+    :global(main:has(aside) > :not(.body, .card)),
+    :global(main:has(aside) .body > nav),
+    :global(main:has(aside) .rest > :not(.split)),
     :global(main:has(aside) .grid) {
       visibility: hidden;
     }

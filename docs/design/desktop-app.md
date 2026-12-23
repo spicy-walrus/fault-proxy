@@ -189,19 +189,25 @@ Done button.
 
 ```mermaid
 flowchart TD
-  Q{{What are you<br/>testing?}} -->|Android emulator| E[Set the proxy<br/>and CA]
+  Q{{What are you<br/>testing?}} -->|Android Emulator| E[Set the proxy<br/>and CA]
   Q -->|iOS Simulator| I[Scoped PAC on<br/>the Mac, CA in<br/>the Simulator]
   Q -->|Browser or tests| B[Its own profile<br/>or test fixture]
+  Q -->|BrowserStack| K[Its Local program,<br/>CA uploaded once]
   Q -->|Real phone| W[WireGuard, or<br/>the Wi-Fi proxy<br/>if you pick it]
   W --> C[Install and<br/>trust the CA]
   E --> R{{Decrypted<br/>request seen?}}
   I --> R
   B --> R
+  K --> R
   C --> R
   R -->|yes| Y[Ready: suggest<br/>a first fault]
   R -->|not yet| N[Show which step<br/>has no evidence]
   N --> R
 ```
+
+**Built:** the first screen of a session that has had no request yet. It has the six choices, the steps with their commands and what is good to know,
+with the session's own name, port, phone and address filled in. What this session can't do is faded, and says why and what to do instead. A phone's own session opens on
+its phone. The page only shows commands and runs none. A BrowserStack access key is never asked for: the command says `YOUR_ACCESS_KEY`.
 
 The Simulator's route changes a Mac setting, on the terms of [0006](../decisions/0006-scoped-pac-for-the-simulator.md). The guide must
 say that macOS sends requests straight to the real API if the daemon dies, with no faults and no write block.
@@ -299,6 +305,20 @@ Only what is still happening moves:
 | A response is being slowed | Drips, until the last byte is sent |
 | A request has no answer yet | The ring turns |
 | A row has just arrived | One pop and one ring, then still. In a burst, only the newest row |
+
+## Switching devices
+
+A list at the side, one row for each session: the kind of device, its own name, the session's name (commands need it), whether it is connected or when it last was, and how many
+rules still wait there. `default` comes last, and only if it is open or something uses it. Rows never change places: a new one joins at the end. A small square on the icon says
+that a session that isn't open has new requests. ⌘1 to ⌘9 and the arrow keys switch, and an edit that isn't armed is asked about first. "Connect a device" opens the
+first screen again, with a way back. Below 760 px, folded by hand, or beside an open sheet in a window under 1120 px, only the icons are left.
+All of it comes from three requests every two seconds, however many sessions there are, and none of them keeps a session from expiring.
+
+## Buttons
+
+All have one style, in `App.svelte`. Under the pointer orange rises from below and the button's icon makes one small move; pressed, the button gives. A list to pick from fills the
+same way. With Reduce Motion only the colours change. The keyboard ring stands 2 px off the button, so it is seen on an orange one too. A button that can't be used is faded
+and doesn't move. Icons are hidden from screen readers: a button that is only an icon has a name. **In the list of requests nothing moves:** a row changes its ground, no more.
 
 ## The mark, and when it moves
 

@@ -314,4 +314,20 @@ mod tests {
         other.join().unwrap(); // and closes
         assert!(matches!(look(&Client::new(at, "x".into())).await, There::Nobody));
     }
+
+    #[tokio::test]
+    async fn another_program_that_has_a_version_is_not_taken_for_ours() {
+        use std::io::{Read as _, Write as _};
+        for (body, ours) in [(r#"{"version": "1"}"#, false), (r#"{"proxy": "127.0.0.1:1"}"#, false), (r#"{"version": "1", "proxy": "127.0.0.1:1"}"#, true)] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                for mut sock in listener.incoming().flatten() {
+                    let _ = sock.read(&mut [0; 1024]);
+                    let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes());
+                }
+            });
+            assert_eq!(matches!(look(&Client::new(at, "x".into())).await, There::Ours(_)), ours, "{body}");
+        }
+    }
 }

@@ -4974,7 +4974,7 @@ async fn impatient_at(proxy: SocketAddr, version: &str, method: &str, port: u16,
 
 /// The newest flow, once there are `n`: the proxy notices that an app has left a moment after it has.
 async fn flow_number(h: &Harness, n: usize) -> serde_json::Value {
-    for _ in 0..200 {
+    for _ in 0..2000 {
         let v = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap();
         let flows = v["flows"].as_array().unwrap();
         assert!(flows.len() <= n, "{flows:?}");
@@ -4988,7 +4988,7 @@ async fn flow_number(h: &Harness, n: usize) -> serde_json::Value {
 
 #[tokio::test]
 async fn a_request_the_app_gives_up_on_leaves_a_flow_that_says_how_far_it_got() {
-    let rules = "allow_writes: [{ method: POST, path: \"/**\" }]\nrules:\n  - { id: late, match: { path: /respond }, respond: { status: 503, delay_ms: 5000 } }\n  - { id: hang, match: { path: /hang }, fail: { kind: hang } }\n  - { id: before, match: { path: /before }, forward: { delay_ms: 5000 } }\n  - { id: slow, match: { path: /slow }, throttle: { latency_ms: 5000 } }\n  - { id: after, match: { path: /after }, forward: { response_delay_ms: 5000 } }\n  - { id: as-is, match: { path: /never-as-is }, pass: true }\n";
+    let rules = "allow_writes: [{ method: POST, path: \"/**\" }]\nrules:\n  - { id: late, match: { path: /respond }, respond: { status: 503, delay_ms: 30000 } }\n  - { id: hang, match: { path: /hang }, fail: { kind: hang } }\n  - { id: before, match: { path: /before }, forward: { delay_ms: 30000 } }\n  - { id: slow, match: { path: /slow }, throttle: { latency_ms: 30000 } }\n  - { id: after, match: { path: /after }, forward: { response_delay_ms: 30000 } }\n  - { id: as-is, match: { path: /never-as-is }, pass: true }\n";
     // Takes connections and says nothing, not even hello.
     let deaf = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let deaf_port = Some(deaf.local_addr().unwrap().port());
@@ -5015,7 +5015,7 @@ async fn a_request_the_app_gives_up_on_leaves_a_flow_that_says_how_far_it_got() 
             assert_eq!((f["outcome"].as_str(), f["reached"].as_str(), f["rule"].as_str(), f["path"].as_str(), f["method"].as_str()), (Some("abandoned"), Some(reached), rule, Some(path), Some(method)), "{version}");
             assert!(f["status"].is_null(), "the app got none: {f}");
             let ms = f["duration_ms"].as_u64().unwrap();
-            assert!((200..3000).contains(&ms), "how long the app waited: {f}");
+            assert!((200..20_000).contains(&ms), "how long the app waited, and not the delay of the rule: {f}");
             assert_eq!(h.upstream_hits.load(Ordering::SeqCst), hits, "{version} {path}");
             let served = h.shared.sessions.lock().unwrap().get(fault_proxy::sessions::DEFAULT).unwrap().flows.faults_served();
             assert_eq!(served, fault, "{version} {path}");

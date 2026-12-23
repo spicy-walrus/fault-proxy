@@ -1,6 +1,6 @@
 #!/bin/sh
 # A stand-in for macOS's networksetup: one folder per service, every call logged. `plan` picks what goes wrong at the
-# n-th change: "fail N", "ignore N" (exits 0 and does nothing, as the real one can), "crash-before N", "crash-after N",
+# n-th change: "fail N", "fail all", "ignore N" (exits 0 and does nothing, as the real one can), "crash-before N", "crash-after N",
 # "slow N" (takes 1.5 s), "hang N".
 d=$(dirname "$0")
 cmd=$1
@@ -19,7 +19,7 @@ n=$(($(cat "$d/changes" 2>/dev/null || echo 0) + 1))
 echo "$n" > "$d/changes"
 plan=$(cat "$d/plan" 2>/dev/null)
 case "$plan" in
-  "fail $n") echo "** Error: refused"; exit 4 ;;
+  "fail $n" | "fail all") echo "** Error: refused"; exit 4 ;;
   "ignore $n") exit 0 ;;
   "crash-before $n") kill -9 $PPID; exit ;;
   "slow $n") sleep 1.5 ;;

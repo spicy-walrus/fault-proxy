@@ -1094,7 +1094,8 @@ fn start_says_what_became_of_a_route_that_a_dead_daemon_left_also_when_it_fails(
     for (plan, start, exit, said) in [
         ("", &["start", "--port", "0"][..], Some(0), "undone and NOT set again"),
         ("", &["start", "--port", "0", "--target", "not a host"], Some(3), "undone and NOT set again"),
-        ("fail 1", &["start", "--port", "0"], Some(0), "NOT undone: fault-proxy restore"),
+        // All of them: the new daemon tries it again by itself at once, and may be done before `start` looks.
+        ("fail all", &["start", "--port", "0"], Some(0), "NOT undone: fault-proxy restore"),
     ] {
         let mac = Mac::new(NOTHING);
         let mut d = mac.ready();

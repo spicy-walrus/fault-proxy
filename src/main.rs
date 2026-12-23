@@ -173,11 +173,14 @@ enum Command {
     /// Disarm one rule, or all of them.
     Disarm {
         /// The rule's id.
-        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        #[arg(required_unless_present_any = ["all", "check"], conflicts_with = "all")]
         id: Option<String>,
-        /// Every rule in the session.
+        /// Every rule in the session. Expectations stay.
         #[arg(long)]
         all: bool,
+        /// Take back an expectation instead, by its name.
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["id", "all"])]
+        check: Option<String>,
     },
     /// Validate a rules document locally (no daemon needed).
     Lint {
@@ -1097,6 +1100,7 @@ async fn run(cli: Cli) -> Result<()> {
                     anyhow::ensure!(rules::valid_id(&id), Usage(format!("{id:?} is not a rule id")));
                     print(&c.ok("DELETE", &format!("{session}/rules/{id}"), None).await?)
                 }
+                Command::Disarm { check: Some(name), .. } => print(&c.ok("DELETE", &format!("{session}/expect?{}", client::query(&[("name", Some(name))])), None).await?),
                 Command::Disarm { .. } => print(&c.ok("DELETE", &format!("{session}/rules"), None).await?),
                 Command::Flows { limit, host, outcome, path, method, status, rule, since, follow, json } => {
                     let q = fault_proxy::client::query(&[
@@ -1128,6 +1132,10 @@ async fn run(cli: Cli) -> Result<()> {
                         print(&v);
                     } else {
                         flows.iter().for_each(|f| println!("{}", fault_proxy::follow::line(f)));
+                    }
+                    for w in v["waiting"].as_array().into_iter().flatten() {
+                        let by = w["rule"].as_str().map(|r| format!(", rule {r}")).unwrap_or_default();
+                        eprintln!("no answer yet for {:.1} s{by}: {} {}{}", w["waiting_ms"].as_f64().unwrap_or_default() / 1000.0, text(&w["method"]), text(&w["host"]), text(&w["path"]).escape_debug());
                     }
                     if flows.is_empty() {
                         eprintln!("session {} has no such request", cli.session);

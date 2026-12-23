@@ -77,6 +77,8 @@ respond:
     - { status: 200, body_file: fixtures/bills.json }
 ```
 
+A `body` that is a text goes out as JSON, in quotes. With a `content-type` of your own that isn't JSON, such as `text/html`, it goes out as it is.
+
 A missing `body_file` is an error when the rules are read: `serve --rules`, `arm`, `session new` and `lint` name it. If an answer
 can't be made later, because its file was moved, the app gets a 500 with the outcome `answer-failed`, and the flow's `reason` says why.
 
@@ -164,7 +166,7 @@ and a port; the path and query stay as the app sent them. `delay_ms`, `response_
 | `close` | Clean close with no response |
 | `hang` | Accept and never answer; `for_ms` bounds it (default: until the client gives up, at most 10 minutes). The outcome is `abandoned` if the client gives up first, `failed:hang` if it was still waiting at the end |
 | `truncate` | Send headers and `after_bytes` (at most 8 MB) of the real or fixture body, then close. Reads only up to the cut, so a large or endless body is cut at once; promises the upstream's length, or one byte past the cut. The app has the headers and those bytes before the reply breaks off (over HTTP/2, a stream error). The backend is asked for an uncompressed reply, so `after_bytes` counts bytes of the text (not for a `Range`). A reply that ends before the cut, or to a HEAD, arrives whole: the outcome is `forwarded`, with a `reason`. If the real API breaks off before the cut, that is no fault of yours: a 502 and `upstream-error` |
-| `slow_body` | Drip the body at `bytes_per_sec` |
+| `slow_body` | Drip the body at `bytes_per_sec`. Its flow reads `failed:slow_body-pending` until the body has ended |
 | `malformed` | Valid headers, body replaced with invalid JSON (or `body_text`) |
 
 An option that its `kind` doesn't use is refused: `for_ms` is only for `hang`, `after_bytes` for `truncate`, `bytes_per_sec` for `slow_body`, `body_text` for

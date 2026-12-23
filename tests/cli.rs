@@ -677,6 +677,18 @@ fn a_wait_takes_a_mark_as_it_was_printed() {
 }
 
 #[test]
+fn a_check_is_taken_back_and_a_request_without_an_answer_is_told() {
+    const WAITS: &str = r#"{"flows":[],"waiting":[{"method":"GET","host":"api.example.com","path":"/v1/b\\u001b[2J","rule":"late","waiting_ms":2100}]}"#;
+    let (addr, seen) = stub_daemon(|method, _| if method == "GET" { WAITS } else { "{}" }.into());
+    let dir = tempfile::tempdir().expect("dir");
+    assert!(against(&addr, dir.path(), &["disarm", "--check", "paid & once"]).status.success());
+    assert_eq!(seen.lock().expect("log").as_slice(), ["DELETE /v1/sessions/default/expect?name=paid%20%26%20once"]);
+    assert_eq!(against(&addr, dir.path(), &["disarm", "a", "--check", "b"]).status.code(), Some(2));
+    let said = stderr(&against(&addr, dir.path(), &["flows"]));
+    assert!(said.contains("no answer yet for 2.1 s, rule late: GET api.example.com/v1/b") && !said.contains('\u{1b}'), "{said:?}");
+}
+
+#[test]
 fn a_session_can_be_reset_from_the_command_line() {
     let (addr, seen) = stub_daemon(|_, _| r#"{"reset":true}"#.into());
     let dir = tempfile::tempdir().expect("dir");

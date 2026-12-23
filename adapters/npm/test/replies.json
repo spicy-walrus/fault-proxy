@@ -1606,7 +1606,7 @@
             ]
           },
           "outcome": {
-            "description": "`served`, `forwarded` (to the real host), `rerouted` (to `to`), `rewritten`, `rewrite-skipped`, `failed:<kind>`,\n`blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.\nA tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.\n`abandoned`: the app left before it had an answer (its own time-out, or it cancelled), `duration_ms` after it asked.\n`dropped`: a fault on another request closed the connection the two shared.",
+            "description": "`served`, `forwarded` (to the real host), `rerouted` (to `to`), `rewritten`, `rewrite-skipped`, `failed:<kind>`,\n`blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A body still being sent slowly reads `throttled-pending` or `failed:slow_body-pending`.\nA tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.\n`abandoned`: the app left before it had an answer (its own time-out, or it cancelled), `duration_ms` after it asked.\n`dropped`: a fault on another request closed the connection the two shared.",
             "type": "string"
           },
           "path": {
@@ -1691,6 +1691,13 @@
               "$ref": "#/$defs/Flow"
             },
             "type": "array"
+          },
+          "waiting": {
+            "description": "Requests that have no answer yet, whatever the filter: a rule holds them back, or the API does. Absent without any, and in\nthe stream.",
+            "items": {
+              "$ref": "#/$defs/Waiting"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -1717,6 +1724,39 @@
             "type": "string"
           }
         ]
+      },
+      "Waiting": {
+        "description": "A request that has no answer yet, and so no row.",
+        "properties": {
+          "host": {
+            "type": "string"
+          },
+          "method": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "rule": {
+            "description": "The rule it met, which may be holding it back. Absent: the API has not answered yet.",
+            "type": [
+              "string"
+            ]
+          },
+          "waiting_ms": {
+            "description": "For how long it has been waiting.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "method",
+          "host",
+          "path",
+          "waiting_ms"
+        ],
+        "type": "object"
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1879,7 +1919,7 @@
             ]
           },
           "outcome": {
-            "description": "`served`, `forwarded` (to the real host), `rerouted` (to `to`), `rewritten`, `rewrite-skipped`, `failed:<kind>`,\n`blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.\nA tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.\n`abandoned`: the app left before it had an answer (its own time-out, or it cancelled), `duration_ms` after it asked.\n`dropped`: a fault on another request closed the connection the two shared.",
+            "description": "`served`, `forwarded` (to the real host), `rerouted` (to `to`), `rewritten`, `rewrite-skipped`, `failed:<kind>`,\n`blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A body still being sent slowly reads `throttled-pending` or `failed:slow_body-pending`.\nA tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.\n`abandoned`: the app left before it had an answer (its own time-out, or it cancelled), `duration_ms` after it asked.\n`dropped`: a fault on another request closed the connection the two shared.",
             "type": "string"
           },
           "path": {
@@ -1976,6 +2016,39 @@
             "type": "string"
           }
         ]
+      },
+      "Waiting": {
+        "description": "A request that has no answer yet, and so no row.",
+        "properties": {
+          "host": {
+            "type": "string"
+          },
+          "method": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "rule": {
+            "description": "The rule it met, which may be holding it back. Absent: the API has not answered yet.",
+            "type": [
+              "string"
+            ]
+          },
+          "waiting_ms": {
+            "description": "For how long it has been waiting.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "method",
+          "host",
+          "path",
+          "waiting_ms"
+        ],
+        "type": "object"
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1983,6 +2056,13 @@
       "flows": {
         "items": {
           "$ref": "#/$defs/Flow"
+        },
+        "type": "array"
+      },
+      "waiting": {
+        "description": "Requests that have no answer yet, whatever the filter: a rule holds them back, or the API does. Absent without any, and in\nthe stream.",
+        "items": {
+          "$ref": "#/$defs/Waiting"
         },
         "type": "array"
       }
@@ -3689,6 +3769,13 @@
         "minimum": 0,
         "type": "integer"
       },
+      "targets": {
+        "description": "The hosts it reads, as its document names them. Without any, a host counts while a rule that names it is armed.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
       "write_block": {
         "type": "boolean"
       }
@@ -3697,6 +3784,7 @@
       "name",
       "client",
       "started_ms",
+      "targets",
       "rules",
       "expectations",
       "write_block",

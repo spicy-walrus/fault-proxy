@@ -230,5 +230,9 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
     ends it with the run's id, and read back without its flows. A daemon that can't save runs is not asked to. An argument a tool doesn't have is refused, and so are two that exclude each other. A fault that can never fire comes
     back with a warning, from arming it or from the session made with it: its host is no target, or it needs the backend for a write that isn't allowed.
     A daemon of another version is named.
+111. An agent sees which requests have no answer yet and which rule they met, gets the rows it waited for, and on a time-out what came instead. A
+    reset or a cut connection leaves nothing waiting. No header value or body of a rule is in `rule_list`.
+112. An expectation can be taken back by its name, but not in a session that records a saved run.
+113. The format that `rules_lint` shows is a document that works.
 100. Every command and argument has a help text. The skill and the page on the MCP server name no command, flag or tool that doesn't exist, and the page lists every tool.
 25. **Planned**: outputs over the size cap are truncated with `truncated: true`.

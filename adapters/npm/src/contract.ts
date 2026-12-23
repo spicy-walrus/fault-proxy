@@ -528,6 +528,11 @@ export interface FailMatching {
 }
 export interface FlowsReply {
   flows: Flow[];
+  /**
+   * Requests that have no answer yet, whatever the filter: a rule holds them back, or the API does. Absent without any, and in
+   * the stream.
+   */
+  waiting?: Waiting[];
 }
 export interface Flow {
   /**
@@ -540,7 +545,7 @@ export interface Flow {
   method: string | null;
   /**
    * `served`, `forwarded` (to the real host), `rerouted` (to `to`), `rewritten`, `rewrite-skipped`, `failed:<kind>`,
-   * `blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.
+   * `blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A body still being sent slowly reads `throttled-pending` or `failed:slow_body-pending`.
    * A tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.
    * `abandoned`: the app left before it had an answer (its own time-out, or it cancelled), `duration_ms` after it asked.
    * `dropped`: a fault on another request closed the connection the two shared.
@@ -569,6 +574,22 @@ export interface Flow {
    * The server a rule sent this to instead of `host` (`forward.to`).
    */
   to?: string;
+}
+/**
+ * A request that has no answer yet, and so no row.
+ */
+export interface Waiting {
+  host: string;
+  method: string;
+  path: string;
+  /**
+   * The rule it met, which may be holding it back. Absent: the API has not answered yet.
+   */
+  rule?: string;
+  /**
+   * For how long it has been waiting.
+   */
+  waiting_ms: number;
 }
 /**
  * What the rules armed now would do with a flow's request (`flows/{flow}/explain`).
@@ -811,6 +832,10 @@ export interface SessionReply {
    * When the session started, in milliseconds since the Unix epoch. A flow's or mark's `at_ms` counts from here.
    */
   started_ms: number;
+  /**
+   * The hosts it reads, as its document names them. Without any, a host counts while a rule that names it is armed.
+   */
+  targets: string[];
   write_block: boolean;
 }
 export interface SessionsReply {

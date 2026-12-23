@@ -5671,7 +5671,7 @@ async fn a_check_can_be_taken_back_but_not_from_a_saved_run() {
     assert_eq!(h.control.ok("POST", "/v1/sessions/default/verify", None).await.unwrap()["passed"], true);
     assert_eq!(h.control.call("DELETE", "/v1/sessions/default/expect", None).await.unwrap().0, 400, "never all of them by a slip");
     // Its verdict rests on them.
-    let doc = serde_json::json!({"name": "kept", "save_run": true, "document": format!("version: 1\ntargets: [localhost]\nexpect: [{{ name: never, match: {{ path: /x }}, count: 1 }}]\n")});
+    let doc = serde_json::json!({"name": "kept", "save_run": true, "document": "version: 1\ntargets: [localhost]\nexpect: [{ name: never, match: { path: /x }, count: 1 }]\n"});
     h.control.ok("POST", "/v1/sessions", Some(&doc.to_string())).await.unwrap();
     assert_eq!(drop("kept", "never").await.0, 409);
     let all = h.control.ok("DELETE", "/v1/sessions/default/rules", None).await.unwrap();
@@ -5688,4 +5688,55 @@ async fn text_with_a_type_of_its_own_is_sent_as_it_is() {
     for json in ["/json", "/problem"] {
         assert_eq!(body(json).await, r#""<a href=\"x\">""#, "{json}");
     }
+}
+
+#[tokio::test]
+async fn an_agent_sees_what_waits_what_came_and_what_is_armed() {
+    use serde_json::json;
+    let h = harness(TARGET, false).await;
+    let mut agent = Agent::new(&h).await;
+    assert_eq!(agent.call("session_use", json!({"name": "default"})).await.unwrap()["targets"], json!(["localhost"]));
+    let made = agent.call("fail", json!({"what": "slow", "path": "/v1/bills", "seconds": 0.6, "id": "late"})).await.unwrap();
+    assert!(made["note"].as_str().unwrap().ends_with("Only a GET: name the method if you mean another."), "{made}");
+    let list = agent.call("rule_list", json!({})).await.unwrap();
+    assert_eq!(list["rules"][0], json!({"id": "late", "matches": 0, "hits": 0, "remaining": 1, "match": {"host": "localhost", "method": "GET", "path": "/v1/bills"}, "action": "throttle", "limits": {"after": 0, "times": 1}}));
+    // Held: listed as waiting; `match` answers now, the rule only later.
+    let (_, seen) = meanwhile(&h, "/v1/bills", async {
+        agent.call("wait_for_flow", json!({"match": {"path": "/v1/bills"}})).await.unwrap();
+        let seen = agent.call("flows_list", json!({})).await.unwrap();
+        (seen, agent.call("wait_for_flow", json!({"rule": "late"})).await.unwrap())
+    })
+    .await;
+    assert_eq!((&seen.0["flows"], &seen.0["waiting"][0]["rule"]), (&json!([]), &json!("late")), "{}", seen.0);
+    let row = &seen.1["flows"][0];
+    assert_eq!((&row["status"], &row["outcome"], &row["rule"], &row["path"]), (&json!(200), &json!("throttled"), &json!("late"), &json!("/v1/bills")), "{row}");
+    assert!(row["duration_ms"].as_u64().unwrap() >= 600 && row.get("host").is_none() && seen.1.get("rows").is_none(), "{}", seen.1);
+    let late = agent.call("wait_for_flow", json!({"rule": "nobody", "timeout_ms": 10})).await.unwrap_err();
+    assert!(late.contains("GET /v1/bills got 200 (throttled"), "{late}");
+    // What a rule holds stays out of an agent's context: fixtures, and the values of headers.
+    agent.call("rule_arm", json!({"rule": {"id": "private", "match": {"path": "/p", "headers": {"x-key": "hush-1"}}, "respond": {"status": 200, "body": {"a": "hush-2"}, "headers": {"x-b": "hush-3"}}}})).await.unwrap();
+    let list = agent.ask("tools/call", json!({"name": "rule_list", "arguments": {}})).await.to_string();
+    assert!(list.contains("private") && list.contains("x-key") && !list.contains("hush"), "{list}");
+    agent.call("rule_disarm", json!({"id": "private"})).await.unwrap();
+    // Checks go by name, rules by id, and one of them must be given.
+    agent.call("expect_add", json!({"expectations": [{"name": "twice, please", "match": {"path": "/x"}, "count": 2}]})).await.unwrap();
+    assert_eq!(agent.call("rule_disarm_all", json!({})).await.unwrap(), json!({"disarmed": "all", "count": 1, "checks": 1}));
+    assert_eq!(agent.call("rule_disarm", json!({"check": "twice, please"})).await.unwrap()["expectations"], json!([]));
+    for wrong in [json!({}), json!({"id": "a", "check": "b"})] {
+        assert!(agent.call("rule_disarm", wrong).await.unwrap_err().contains("either a rule's"));
+    }
+    // The format of a document, where there is no page to read.
+    assert!(agent.call("rules_lint", json!({"document": " "})).await.unwrap()["format"].as_str().unwrap().contains("expect:"));
+    let bad = agent.call("rules_lint", json!({"document": "version: 1\nrule: []\n"})).await.unwrap();
+    assert!(bad["valid"] == false && bad["format"].is_string());
+    assert!(agent.call("rules_lint", json!({"document": "version: 1\n"})).await.unwrap().get("format").is_none(), "nothing to learn");
+    // What passed by unread stays out, but not without a word.
+    h.control.ok("POST", "/v1/sessions", Some(r#"{"name": "lane"}"#)).await.unwrap();
+    record(&h, "lane", 3, "tunnelled");
+    agent.call("session_use", json!({"name": "lane"})).await.unwrap();
+    let none = agent.call("flows_list", json!({})).await.unwrap();
+    assert!(none["flows"] == json!([]) && none["unread"].as_str().unwrap().starts_with("3 connections"), "{none}");
+    assert_eq!(agent.call("flows_list", json!({"all": true})).await.unwrap()["flows"].as_array().unwrap().len(), 3);
+    h.control.ok("DELETE", "/v1/sessions/lane", None).await.unwrap();
+    assert!(agent.call("verify", json!({})).await.unwrap_err().contains("the session lane has ended: choose another with session_use"));
 }

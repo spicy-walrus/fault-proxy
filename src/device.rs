@@ -190,12 +190,20 @@ pub(crate) fn output_within(command: &mut Command, limit: Duration) -> std::io::
     child.wait_with_output().map(Some)
 }
 
+/// `normal`, or the milliseconds in `variable`, for tests that run the real binary and can't sit out every wait. Only a debug
+/// build looks: in a released one nobody can shorten a wait, not even by accident.
+pub(crate) fn wait(normal: Duration, variable: &str) -> Duration {
+    let set = if cfg!(debug_assertions) { std::env::var(variable).ok() } else { None };
+    set.and_then(|ms| ms.parse().ok()).map_or(normal, Duration::from_millis)
+}
+
 /// The longest one `adb` may take: a frozen emulator never answers, and other devices wait for this one.
 const LIMIT: Duration = Duration::from_secs(15);
 
 fn adb(serial: &str, args: &[&str]) -> Result<String> {
-    let out = output_within(Command::new("adb").arg("-s").arg(serial).args(args).stdin(Stdio::null()), LIMIT).context("run adb (is it installed?)")?;
-    let out = out.with_context(|| format!("adb {}: {serial} did not answer in {} seconds", args.join(" "), LIMIT.as_secs()))?;
+    let limit = wait(LIMIT, "FAULT_PROXY_TEST_ADB_MS");
+    let out = output_within(Command::new("adb").arg("-s").arg(serial).args(args).stdin(Stdio::null()), limit).context("run adb (is it installed?)")?;
+    let out = out.with_context(|| format!("adb {}: {serial} did not answer in {} seconds", args.join(" "), limit.as_secs()))?;
     if !out.status.success() {
         bail!("adb {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -378,7 +386,7 @@ fn undo(e: &Entry) -> Result<Option<String>> {
     if is_emulator(&e.serial) {
         // Android writes a setting up to 2 seconds later. An emulator killed before that would start with our proxy again, and
         // by then nothing here remembers it.
-        std::thread::sleep(Duration::from_millis(2500));
+        std::thread::sleep(wait(Duration::from_millis(2500), "FAULT_PROXY_TEST_SAVED_MS"));
     }
     flush(&e.serial);
     Ok(note)
@@ -604,6 +612,12 @@ fn install_ca(serial: &str, pem: &str, target: &str) -> (bool, Result<()>) {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wait_is_shorter_only_where_a_test_says_so() {
+        assert_eq!(LIMIT, Duration::from_secs(15), "the tests of the real binary set a shorter one");
+        assert_eq!(wait(LIMIT, "FAULT_PROXY_TEST_UNSET_MS"), LIMIT);
+    }
 
     #[test]
     fn routes_and_cert_extraction() {

@@ -612,11 +612,14 @@ async fn a_request_may_pause_anywhere_but_not_for_ever() {
         let _ = sock.write_all(&cipher).await;
         matches!(tokio::time::timeout(Duration::from_secs(5), tls.read_exact(&mut reply)).await, Ok(Ok(_)))
     };
-    for (what, before, cut_record) in [("before the request", 0, false), ("in its head", 9, false), ("in its first TLS record", 0, true)] {
-        assert!(one(before, cut_record, WAIT / 2, false).await, "a pause {what}");
-        assert!(!one(before, cut_record, WAIT * 2, false).await, "{what}: it is let go");
-    }
-    assert!(one(0, false, WAIT * 2, true).await, "between two requests a connection may rest longer");
+    // Side by side: they wait for real.
+    let first = futures_util::future::join_all([("before the request", 0, false), ("in its head", 9, false), ("in its first TLS record", 0, true)].map(async |(what, before, cut_record)| {
+        let (short, long) = tokio::join!(one(before, cut_record, WAIT / 2, false), one(before, cut_record, WAIT * 2, false));
+        assert!(short, "a pause {what}");
+        assert!(!long, "{what}: it is let go");
+    }));
+    let (_, rested) = tokio::join!(first, one(0, false, WAIT * 2, true));
+    assert!(rested, "between two requests a connection may rest longer");
 }
 
 #[tokio::test]
@@ -4845,11 +4848,10 @@ async fn flow_number(h: &Harness, n: usize) -> serde_json::Value {
 #[tokio::test]
 async fn a_request_the_app_gives_up_on_leaves_a_flow_that_says_how_far_it_got() {
     let rules = "allow_writes: [{ method: POST, path: \"/**\" }]\nrules:\n  - { id: late, match: { path: /respond }, respond: { status: 503, delay_ms: 5000 } }\n  - { id: hang, match: { path: /hang }, fail: { kind: hang } }\n  - { id: before, match: { path: /before }, forward: { delay_ms: 5000 } }\n  - { id: slow, match: { path: /slow }, throttle: { latency_ms: 5000 } }\n  - { id: after, match: { path: /after }, forward: { response_delay_ms: 5000 } }\n  - { id: as-is, match: { path: /never-as-is }, pass: true }\n";
-    let h = harness(&format!("{TARGET}{rules}"), true).await;
     // Takes connections and says nothing, not even hello.
     let deaf = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let deaf_port = deaf.local_addr().unwrap().port();
-    let api = h.upstream_port;
+    let deaf_port = Some(deaf.local_addr().unwrap().port());
+    let api = None;
     // path, method, port, rule, how far, requests at the API, faults served
     let cases = [
         ("/respond", "GET", api, Some("late"), "not_sent", 0, 1),
@@ -4862,32 +4864,33 @@ async fn a_request_the_app_gives_up_on_leaves_a_flow_that_says_how_far_it_got() 
         ("/never-as-is", "GET", api, Some("as-is"), "sent", 1, 0),
         ("/after", "POST", api, Some("after"), "answered", 1, 1),
     ];
-    let (mut n, mut faults) = (0, 0);
+    // Side by side, each with a proxy of its own: every app waits for real.
+    let mut last = None;
     for version in ["--http1.1", "--http2"] {
-        for (path, method, port, rule, reached, hits, fault) in cases {
-            let before = h.upstream_hits.load(Ordering::SeqCst);
-            impatient(&h, version, method, port, path).await;
-            n += 1;
-            faults += fault;
-            let f = flow_number(&h, n).await;
+        let gives_up = async |(path, method, port, rule, reached, hits, fault): (&str, &str, Option<u16>, Option<&str>, &str, usize, u64)| {
+            let h = harness(&format!("{TARGET}{rules}"), true).await;
+            impatient(&h, version, method, port.unwrap_or(h.upstream_port), path).await;
+            let f = flow_number(&h, 1).await;
             assert_eq!((f["outcome"].as_str(), f["reached"].as_str(), f["rule"].as_str(), f["path"].as_str(), f["method"].as_str()), (Some("abandoned"), Some(reached), rule, Some(path), Some(method)), "{version}");
             assert!(f["status"].is_null(), "the app got none: {f}");
             let ms = f["duration_ms"].as_u64().unwrap();
             assert!((200..3000).contains(&ms), "how long the app waited: {f}");
-            assert_eq!(h.upstream_hits.load(Ordering::SeqCst) - before, hits, "{version} {path}");
+            assert_eq!(h.upstream_hits.load(Ordering::SeqCst), hits, "{version} {path}");
             let served = h.shared.sessions.lock().unwrap().get(fault_proxy::sessions::DEFAULT).unwrap().flows.faults_served();
-            assert_eq!(served, faults, "{version} {path}");
-        }
+            assert_eq!(served, fault, "{version} {path}");
+            assert_eq!(default_summary(&h).by_outcome, [("abandoned".to_string(), 1)].into());
+            h
+        };
+        last = futures_util::future::join_all(cases.map(gives_up)).await.pop();
     }
-    let summary = default_summary(&h);
-    assert_eq!(summary.by_outcome, [("abandoned".to_string(), n as u64)].into());
+    let h = last.unwrap();
     let har = h.control.ok("GET", "/v1/sessions/default/har?share=1", None).await.unwrap();
     let last = har["log"]["entries"].as_array().unwrap().last().unwrap().clone();
     // The saved run says it too: "was that payment sent?" is asked later.
     let create = serde_json::json!({"name": "pay", "client": {"port": 0}, "save_run": true, "document": format!("{TARGET}{rules}")}).to_string();
     let made = h.control.ok("POST", "/v1/sessions", Some(&create)).await.unwrap();
     let (port, id) = (made["port"].as_u64().unwrap() as u16, made["run_id"].as_str().unwrap().to_string());
-    impatient_at(SocketAddr::from(([127, 0, 0, 1], port)), "--http2", "POST", api, "/never").await;
+    impatient_at(SocketAddr::from(([127, 0, 0, 1], port)), "--http2", "POST", h.upstream_port, "/never").await;
     while h.control.ok("GET", "/v1/sessions/pay/flows", None).await.unwrap()["flows"].as_array().unwrap().is_empty() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }

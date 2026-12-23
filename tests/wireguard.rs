@@ -438,11 +438,11 @@ async fn a_running_daemon_lets_a_new_phone_in_and_a_removed_one_out() {
         phone.send(&tcp_packet(peer.address, dst, 0x02, 100, 0, b"")).await;
         let answer = phone.next(Duration::from_secs(5)).await.expect("SYN-ACK");
         let ack = u32::from_be_bytes(answer[24..28].try_into().unwrap()) + 1;
-        phone.send(&tcp_packet(peer.address, dst, 0x18, 101, ack, b"hello there")).await;
+        phone.send(&tcp_packet(peer.address, dst, 0x18, 101, ack, b"hey there\r\n")).await; // no request: nothing to wait for
         let (mut heard, _) = tokio::time::timeout(Duration::from_secs(10), backend.accept()).await.expect("reached the server").unwrap();
         let mut said = [0; 11];
         heard.read_exact(&mut said).await.unwrap();
-        assert_eq!(&said, b"hello there");
+        assert_eq!(&said, b"hey there\r\n");
         open.push((phone, heard));
     }
     assert_eq!(shared.open_connections(), 2);
@@ -533,7 +533,7 @@ const LOST_PATCH: &str = "is vendor/ipstack still the one that is built? See ven
 async fn what_a_stop_lost_comes_back_at_once_and_not_one_packet_for_each_timer() {
     use tokio::io::AsyncWriteExt as _;
     let mut c = Opened::new("stop").await;
-    c.send(101, c.first, b"hello there").await;
+    c.send(101, c.first, b"hey there\r\n").await; // no request: nothing to wait for
     let (mut api, _) = tokio::time::timeout(Duration::from_secs(10), c.backend.accept()).await.expect("reached the server").unwrap();
     tokio::spawn(async move { api.write_all(&[b'x'; 200_000]).await });
     // The phone hears none of the first packets, until the library's timer sends the first one again.

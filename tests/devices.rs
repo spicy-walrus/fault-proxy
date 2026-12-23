@@ -16,6 +16,9 @@ const SERIAL: &str = "PRIVATESERIAL1";
 
 struct Bench {
     dir: PathBuf,
+    /// The waits a debug build lets a test set. By default detach doesn't wait for Android to save: one test here has a stand-in
+    /// that saves as late as Android does.
+    waits: &'static [(&'static str, &'static str)],
 }
 
 struct Daemon {
@@ -64,7 +67,7 @@ impl Bench {
             std::fs::set_permissions(bin.join("adb-tools").join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         std::fs::write(dir.join("rules.yaml"), RULES).unwrap();
-        Self { dir }
+        Self { dir, waits: &[("FAULT_PROXY_TEST_SAVED_MS", "0")] }
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -72,7 +75,7 @@ impl Bench {
             assert!(!Path::new("/usr/bin").join(real).exists() && !Path::new("/bin").join(real).exists(), "the real {real} must be out of reach");
         }
         let mut c = Command::new(env!("CARGO_BIN_EXE_fault-proxy"));
-        c.args(args).env_clear().env("PATH", format!("{}:/usr/bin:/bin", self.dir.join("bin").display())).env("HOME", &self.dir).env("FAULT_PROXY_HOME", self.dir.join("home"));
+        c.args(args).env_clear().env("PATH", format!("{}:/usr/bin:/bin", self.dir.join("bin").display())).env("HOME", &self.dir).env("FAULT_PROXY_HOME", self.dir.join("home")).envs(self.waits.iter().copied());
         c
     }
 
@@ -345,23 +348,31 @@ fn a_proxy_is_seen_on_an_android_whose_dump_has_no_proxy_lines_and_none_is_never
 fn a_connection_kept_open_unused_is_no_refusal() {
     let b = Bench::new("kept", &[]);
     let d = b.serve();
-    let made: Value = serde_json::from_str(&b.ok(&d, &["session", "new", "a", "--port", "0", "--rules", b.dir.join("rules.yaml").to_str().unwrap()])).unwrap();
-    let failed = || b.devices(&d.control)[0]["handshake_failed"].clone();
-    handshake_for(&made["port"], &b.trusting(), std::time::Duration::from_millis(5500)).unwrap();
-    assert!(failed().is_null(), "{}", failed());
-    handshake_for(&made["port"], &b.trusting(), std::time::Duration::from_millis(1500)).unwrap();
-    assert_eq!(failed()["host"], "api.example.test", "a slow refusal still counts");
-
-    // One that says what was wrong counts whenever it comes. Its alert follows a record it can't read.
-    let (mut sock, tls) = shaken(&made["port"], &b.trusting()).unwrap();
-    let mut tls = tls.unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(5500));
-    tls.read_tls(&mut &[0x17, 3, 3, 0, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0][..]).unwrap();
-    tls.process_new_packets().unwrap_err();
-    tls.write_tls(&mut sock).unwrap();
-    sock.shutdown(std::net::Shutdown::Write).unwrap();
-    let _ = sock.read_to_end(&mut Vec::new());
-    assert!(failed()["alert"].is_string(), "{}", failed());
+    let [kept, slow, late] = ["kept", "slow", "late"].map(|name| serde_json::from_str::<Value>(&b.ok(&d, &["session", "new", name, "--port", "0", "--rules", b.dir.join("rules.yaml").to_str().unwrap()])).unwrap()["port"].clone());
+    let failed = |port: &Value| b.devices(&d.control).into_iter().find(|seen| seen["port"] == *port).unwrap()["handshake_failed"].clone();
+    // Side by side, each in a session of its own: they wait for real.
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            handshake_for(&kept, &b.trusting(), std::time::Duration::from_millis(5500)).unwrap();
+            assert!(failed(&kept).is_null(), "{}", failed(&kept));
+        });
+        s.spawn(|| {
+            handshake_for(&slow, &b.trusting(), std::time::Duration::from_millis(1500)).unwrap();
+            assert_eq!(failed(&slow)["host"], "api.example.test", "a slow refusal still counts");
+        });
+        s.spawn(|| {
+            // One that says what was wrong counts whenever it comes. Its alert follows a record it can't read.
+            let (mut sock, tls) = shaken(&late, &b.trusting()).unwrap();
+            let mut tls = tls.unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5500));
+            tls.read_tls(&mut &[0x17, 3, 3, 0, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0][..]).unwrap();
+            tls.process_new_packets().unwrap_err();
+            tls.write_tls(&mut sock).unwrap();
+            sock.shutdown(std::net::Shutdown::Write).unwrap();
+            let _ = sock.read_to_end(&mut Vec::new());
+            assert!(failed(&late)["alert"].is_string(), "{}", failed(&late));
+        });
+    });
 }
 
 #[test]
@@ -386,7 +397,7 @@ fn spare_connections_never_fill_a_log_nobody_reads() {
 fn a_log_nobody_reads_never_stops_the_daemon_and_a_slow_reader_still_gets_its_end() {
     // Lines of up to 400 bytes; how long the reader waits after SIGTERM, and what it reads each 100 ms until the exit.
     let (soon, slow, after_exit) = ((300, u64::MAX), (0, 2048), (0, 0));
-    for (lines, (wait, pace)) in [(1000, soon), (1000, slow), (100, after_exit), (1000, after_exit)] {
+    let one = |(lines, (wait, pace)): (usize, (u64, u64))| {
         let case = format!("{lines}-{wait}-{pace}");
         let b = Bench::new(&format!("log-{case}"), &[]);
         // Every request but /x fails, with a line: nothing listens at its next proxy.
@@ -416,7 +427,12 @@ fn a_log_nobody_reads_never_stops_the_daemon_and_a_slow_reader_still_gets_its_en
         } else {
             assert_eq!(arrived + dropped, lines, "{case}: the last line arrived, and what is missing is counted");
         }
-    }
+    };
+    std::thread::scope(|s| {
+        for case in [(1000, soon), (1000, slow), (100, after_exit), (1000, after_exit)] {
+            s.spawn(move || one(case));
+        }
+    });
 }
 
 #[test]
@@ -642,7 +658,8 @@ fn an_emulator_that_took_anothers_serial_is_left_alone_and_the_other_is_not_forg
 
 #[test]
 fn an_adb_that_never_answers_keeps_no_other_device_waiting_for_ever() {
-    let b = Bench::new("hangs", &[SERIAL, EMULATOR]);
+    let mut b = Bench::new("hangs", &[SERIAL, EMULATOR]);
+    b.waits = &[("FAULT_PROXY_TEST_SAVED_MS", "0"), ("FAULT_PROXY_TEST_ADB_MS", "2000")];
     let d = b.serve();
     b.attach(&d, "a", EMULATOR);
     b.attach(&d, "b", SERIAL);
@@ -650,14 +667,15 @@ fn an_adb_that_never_answers_keeps_no_other_device_waiting_for_ever() {
     let start = std::time::Instant::now();
     let out = b.run(&d.control, &["restore"]);
     let said = String::from_utf8_lossy(&out.stdout).into_owned();
-    assert!(start.elapsed() < std::time::Duration::from_secs(50), "{said}");
+    assert!(start.elapsed() < std::time::Duration::from_secs(20), "{said}");
     assert!(!out.status.success() && said.contains("did not answer") && said.contains("still in the journal"), "{said}");
     assert_eq!(b.proxy_of(SERIAL), ":0", "the other one is put back");
 }
 
 #[test]
 fn an_emulator_killed_right_after_detach_comes_back_without_our_proxy() {
-    let b = Bench::new("saved", &[EMULATOR]);
+    let mut b = Bench::new("saved", &[EMULATOR]);
+    b.waits = &[]; // the real one
     let d = b.serve();
     b.attach(&d, "a", EMULATOR);
     let saved = || std::fs::read_to_string(b.dir.join("bin/adb-saved").join(EMULATOR)).unwrap_or_default().trim().to_string();

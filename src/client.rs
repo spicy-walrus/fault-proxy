@@ -717,11 +717,13 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let (_sock, _) = listener.accept().await.unwrap();
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await; // accepts, never replies
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.read_u8().await.unwrap();
+            tokio::time::pause(); // asked: from here on the clock jumps to the next deadline
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await; // never replies
         });
         let c = Client::new(addr, "x".into());
-        let t = std::time::Instant::now();
+        let t = tokio::time::Instant::now();
         let err = c.call("POST", "/v1/sessions/s/wait", Some(r#"{"timeout_ms":0}"#)).await.unwrap_err().to_string();
         let took = t.elapsed();
         assert!(err.contains("outcome is unknown") && took >= std::time::Duration::from_secs(9) && took < std::time::Duration::from_secs(12), "{err} after {took:?}: given up at the deadline, not before");

@@ -284,7 +284,7 @@ async fn take_away(client: &Client, session: &str, id: &str, arm: Option<u64>, s
         let (_, health) = ask(client, "GET", "/v1/health", None).await?;
         // One that doesn't know the question would pass over it, and undo.
         if !health["features"].as_array().is_some_and(|f| f.iter().any(|f| f == "disarm_if_safe")) {
-            return match look_at(client, session, id).await {
+            return match look_at(client, session, id, arm).await {
                 Look::Rule(rule) => Ok(Taken::Stays(why(&rule).unwrap_or_else(|| MAY.into()))),
                 Look::Gone => Ok(Taken::Missing),
                 Look::Nobody | Look::Unknown => Err(Problem::Unsure),
@@ -319,6 +319,11 @@ async fn undo(id: String, said: bool, faults: State<'_, Faults>) -> Result<Optio
     undo_in(&client(), &faults, &id, said).await
 }
 
+/// Whether `rule` is the one with this `id`, as it was armed then: another arming of the same id is somebody else's. Without an `arm` the id has to do.
+fn is_that(rule: &Value, id: &str, arm: Option<u64>) -> bool {
+    rule["id"] == id && arm.is_none_or(|arm| rule["arm"] == arm)
+}
+
 /// What is known of a rule when it is looked at once.
 enum Look {
     /// As the daemon tells it (`RuleStatus`).
@@ -331,10 +336,10 @@ enum Look {
     Unknown,
 }
 
-async fn look_at(client: &Client, session: &str, id: &str) -> Look {
+async fn look_at(client: &Client, session: &str, id: &str, arm: Option<u64>) -> Look {
     match ask(client, "GET", &format!("/v1/sessions/{session}"), None).await {
         Ok((200, mut s)) => match s["rules"].as_array_mut() {
-            Some(rules) => rules.iter_mut().find(|r| r["id"] == id).map_or(Look::Gone, |r| Look::Rule(r.take())),
+            Some(rules) => rules.iter_mut().find(|r| is_that(r, id, arm)).map_or(Look::Gone, |r| Look::Rule(r.take())),
             None => Look::Unknown,
         },
         Ok((404, _)) => Look::Gone,
@@ -505,7 +510,7 @@ async fn waiting(client: &Client, faults: &Faults, end: tokio::time::Instant) ->
     let Ok(_none_on_its_way) = tokio::time::timeout_at(end, faults.arming.lock()).await else { return faults.at(client).into_iter().map(unknown).collect() };
     let mut found = Vec::new();
     for mut entry in faults.at(client) {
-        let rule = match tokio::time::timeout_at(end, look_at(client, &entry.session, &entry.id)).await.unwrap_or(Look::Unknown) {
+        let rule = match tokio::time::timeout_at(end, look_at(client, &entry.session, &entry.id, entry.arm)).await.unwrap_or(Look::Unknown) {
             Look::Rule(rule) => rule,
             Look::Gone => {
                 let _ = tokio::time::timeout_at(end, undo_in(client, faults, &entry.id, false)).await;
@@ -563,7 +568,7 @@ async fn earlier_in(client: &Client, faults: &Faults) -> Vec<Earlier> {
         if !faults.earlier.lock().is_ok_and(|ids| ids.contains(&entry.id)) {
             continue;
         }
-        match look_at(client, &entry.session, &entry.id).await {
+        match look_at(client, &entry.session, &entry.id, entry.arm).await {
             Look::Rule(rule) => {
                 let _ = told(&entry.id);
                 if let Some(why) = why(&rule) {
@@ -645,7 +650,7 @@ struct Check {
     started_ms: u64,
 }
 
-async fn check_in(client: &Client, session: &str, flow: u64, id: Option<&str>) -> Result<Check, Problem> {
+async fn check_in(client: &Client, session: &str, flow: u64, id: Option<&str>, arm: Option<u64>) -> Result<Check, Problem> {
     if fault_proxy::sessions::check_name(session).is_err() || id.is_some_and(|id| !ours(id)) {
         return Err(Problem::Refused);
     }
@@ -657,7 +662,7 @@ async fn check_in(client: &Client, session: &str, flow: u64, id: Option<&str>) -
     };
     let mut check = Check { started_ms: found["started_ms"].as_u64().unwrap_or_default(), ..Default::default() };
     if let Some(id) = id {
-        check.rule = found["rules"].as_array_mut().and_then(|rules| rules.iter_mut().find(|r| r["id"] == id)).map(Value::take);
+        check.rule = found["rules"].as_array_mut().and_then(|rules| rules.iter_mut().find(|r| is_that(r, id, arm))).map(Value::take);
         if let (200, mut page) = ask(client, "GET", &format!("{base}/flows?limit=1&rule={id}"), None).await? {
             check.served = page["flows"].get_mut(0).map(Value::take);
         }
@@ -714,8 +719,8 @@ async fn about(session: String) -> Result<(u64, About), Problem> {
 
 /// What the rules would do with a request seen before, and how a rule armed here stands. It changes nothing.
 #[tauri::command]
-async fn check(session: String, flow: u64, id: Option<String>) -> Result<Check, Problem> {
-    check_in(&client(), &session, flow, id.as_deref()).await
+async fn check(session: String, flow: u64, id: Option<String>, arm: Option<u64>) -> Result<Check, Problem> {
+    check_in(&client(), &session, flow, id.as_deref(), arm).await
 }
 
 const QUIT: &str = "quit";
@@ -1066,6 +1071,11 @@ pub(crate) mod tests {
         faults
     }
 
+    /// The arm that `holding` gets for it in these tests: studio-1 has 7.
+    fn armed_as(id: &str) -> Option<u64> {
+        Some(id.strip_prefix(OURS)?.parse::<u64>().ok()? + 6)
+    }
+
     /// The person was asked about all there are.
     pub fn yes(client: &Client, faults: &Faults) -> HashSet<String> {
         faults.at(client).into_iter().map(|e| e.id).collect()
@@ -1194,14 +1204,14 @@ pub(crate) mod tests {
         let can = || (200, json!({"features": ["disarm_if_safe"]}));
         let none = || (404, json!({}));
         for (replies, count, kept) in [
-            (vec![session(json!([{"id": "studio-1", "says": "x", "remaining": 1}])), none(), none()], 1, 1),
-            (vec![session(json!([{"id": "studio-1", "says": "x", "remaining": null}])), none(), none()], 1, 1),
-            (vec![session(json!([{"id": "studio-1", "says": "x", "remaining": 0, "hits": 1}])), none(), none(), (200, json!({}))], 0, 1), // held
-            (vec![session(json!([{"id": "studio-1", "says": "x", "remaining": 0, "hits": 1}])), (200, json!({"flows": [{"id": 5}]})), can(), (200, json!({}))], 0, 0),
+            (vec![session(json!([{"id": "studio-1", "arm": 7, "says": "x", "remaining": 1}])), none(), none()], 1, 1),
+            (vec![session(json!([{"id": "studio-1", "arm": 7, "says": "x", "remaining": null}])), none(), none()], 1, 1),
+            (vec![session(json!([{"id": "studio-1", "arm": 7, "says": "x", "remaining": 0, "hits": 1}])), none(), none(), (200, json!({}))], 0, 1), // held
+            (vec![session(json!([{"id": "studio-1", "arm": 7, "says": "x", "remaining": 0, "hits": 1}])), (200, json!({"flows": [{"id": 5}]})), can(), (200, json!({}))], 0, 0),
             // By now it is the last that names its host: the daemon refuses, and the next start asks.
-            (vec![session(json!([{"id": "studio-1", "says": "x", "remaining": 0, "hits": 1}])), (200, json!({"flows": [{"id": 5}]})), can(), (409, json!({"detail": GONE}))], 0, 1),
+            (vec![session(json!([{"id": "studio-1", "arm": 7, "says": "x", "remaining": 0, "hits": 1}])), (200, json!({"flows": [{"id": 5}]})), can(), (409, json!({"detail": GONE}))], 0, 1),
             // Used up, but the last that names its host: undone, writes there would be real. It stays, and closing asks.
-            (vec![session(json!([{"id": "studio-1", "says": "x", "remaining": 0, "hits": 1, "if_undone": GONE}])), (200, json!({"flows": [{"id": 5}]})), none(), none()], 1, 1),
+            (vec![session(json!([{"id": "studio-1", "arm": 7, "says": "x", "remaining": 0, "hits": 1, "if_undone": GONE}])), (200, json!({"flows": [{"id": 5}]})), none(), none()], 1, 1),
             (vec![session(json!([])), can(), none()], 0, 0),
             (vec![none(), can(), none()], 0, 0),
             (vec![none(), (200, json!({"features": []})), none()], 0, 0),
@@ -1220,7 +1230,7 @@ pub(crate) mod tests {
     #[test]
     fn unasked_a_rule_goes_only_if_the_daemon_finds_that_no_write_gets_out() {
         let can = || (200, json!({"features": ["disarm_if_safe"]}));
-        let rule = |more: Value| (200, json!({"rules": [{"id": "studio-1", "remaining": 1, "says": more["says"], "if_undone": more["if_undone"]}]}));
+        let rule = |more: Value| (200, json!({"rules": [{"id": "studio-1", "arm": 7, "remaining": 1, "says": more["says"], "if_undone": more["if_undone"]}]}));
         let old = || (200, json!({"features": ["show"]}));
         for (replies, done, left) in [
             (vec![can(), (200, json!({}))], Ok(None), 0),
@@ -1251,6 +1261,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn another_arming_of_the_same_id_is_not_this_copys() {
+        let theirs = || (200, json!({"rules": [{"id": "studio-1", "arm": 8, "remaining": 1, "says": "x", "if_undone": GONE}]}));
+        let can = (200, json!({"features": ["disarm_if_safe"]}));
+        let ((closing, left), requests) = answered(vec![theirs(), can, (404, json!({}))], async |c| {
+            let faults = holding(&c, &[("studio-1", Some(7))]);
+            (closing_undoes(&c, &faults, Duration::from_secs(5)).await, faults.at(&c).len())
+        });
+        assert_eq!((closing, left), (Closing::default(), 0), "nothing of its own is left, so nothing is asked");
+        assert_eq!(asked(&requests)[2], "DELETE /v1/sessions/phone/rules/studio-1?arm=7&if_safe=1");
+        for (arm, there) in [(Some(8), true), (None, true), (Some(7), false)] {
+            let (check, _) = answered(vec![theirs(), (404, json!({})), (404, json!({}))], async |c| check_in(&c, "phone", 3, Some("studio-1"), arm).await);
+            assert_eq!(check.unwrap().rule.is_some(), there, "{arm:?}");
+        }
+    }
+
+    #[test]
     fn what_is_done_with_goes_one_after_another() {
         let (client, left) = two_name_a_host(true);
         let faults = holding(&client, &[("studio-1", Some(7)), ("studio-2", Some(8))]);
@@ -1266,7 +1292,7 @@ pub(crate) mod tests {
 
     #[test]
     fn what_an_earlier_run_left_is_asked_about_once_if_undoing_it_lets_a_write_out() {
-        let rule = |more: Value| { let mut r = json!({"id": "studio-1", "remaining": 1, "says": "Every POST /p gets a 503."}); r.as_object_mut().unwrap().extend(more.as_object().unwrap().clone()); (200, json!({"rules": [r]})) };
+        let rule = |more: Value| { let mut r = json!({"id": "studio-1", "arm": 7, "remaining": 1, "says": "Every POST /p gets a 503."}); r.as_object_mut().unwrap().extend(more.as_object().unwrap().clone()); (200, json!({"rules": [r]})) };
         let start = |first: (u16, Value), took_over: bool| answered(vec![first, rule(json!({"if_undone": GONE}))], async |c| {
             let faults = holding(&c, &[("studio-1", Some(7))]);
             if took_over { faults.earlier.lock().unwrap().insert("studio-1".into()); }
@@ -1276,14 +1302,14 @@ pub(crate) mod tests {
         assert_eq!((found, again), (vec![Earlier { id: "studio-1".into(), session: "phone".into(), says: "Every POST /p gets a 503.".into(), why: GONE.into(), older: false }], 0));
         assert_eq!(start(rule(json!({})), true), (vec![], 0), "nothing to ask about");
         assert_eq!(start((500, json!({})), true).1, 1, "no answer: asked about the next time");
-        let (found, _) = start((200, json!({"rules": [{"id": "studio-1", "remaining": 1}]})), true);
+        let (found, _) = start((200, json!({"rules": [{"id": "studio-1", "arm": 7, "remaining": 1}]})), true);
         assert_eq!((found[0].says.as_str(), found[0].why.as_str(), found[0].older), ("A fault for GET /v1/accounts/{id} on api.example.com.", MAY, true));
         assert_eq!(start(rule(json!({"if_undone": GONE})), false), (vec![], 0), "this run's own");
     }
 
     #[test]
     fn closing_says_what_its_undoing_lets_out_also_when_only_all_together_do() {
-        let rule = |id: &str, more: Value| { let mut r = json!({"id": id, "remaining": 1, "says": "x"}); r.as_object_mut().unwrap().extend(more.as_object().unwrap().clone()); r };
+        let rule = |id: &str, more: Value| { let mut r = json!({"id": id, "arm": armed_as(id), "remaining": 1, "says": "x"}); r.as_object_mut().unwrap().extend(more.as_object().unwrap().clone()); r };
         let plain = || json!([rule("studio-1", json!({})), rule("studio-2", json!({}))]);
         let says = |rules: Value, then: Option<(u16, Value)>| answered([Some((200, json!({"rules": rules.clone()}))), Some((200, json!({ "rules": rules }))), then].into_iter().flatten().collect(), async |c| {
             let faults = holding(&c, &[("studio-1", Some(7)), ("studio-2", Some(8))]);
@@ -1299,7 +1325,7 @@ pub(crate) mod tests {
         assert_eq!(says(plain(), Some((200, json!({"rules": [{"id": "studio-1"}, {"id": "studio-2"}, {"id": "x"}], "if_all_undone": GONE})))).why, [MAY]);
         assert_eq!(says(plain(), Some((500, json!({})))), Closing { count: 2, why: vec![MAY.into()], silent: true, older: false });
         // A daemon from before `says`.
-        let old = json!([{"id": "studio-1", "remaining": 1}, {"id": "studio-2", "remaining": 0}]);
+        let old = json!([{"id": "studio-1", "arm": 7, "remaining": 1}, {"id": "studio-2", "arm": 8, "remaining": 0}]);
         assert_eq!(says(old.clone(), Some((200, json!({ "rules": old })))), Closing { count: 1, why: vec![MAY.into()], silent: false, older: true });
     }
 
@@ -1378,7 +1404,7 @@ pub(crate) mod tests {
                     } else {
                         let now = rules.lock().unwrap().clone();
                         both.wait();
-                        (200, json!({"rules": now.iter().map(|id| { let mut r = json!({"id": id, "remaining": 1, "says": "x"}); if now.len() == 1 { r["if_undone"] = json!(GONE); } r }).collect::<Vec<_>>()}))
+                        (200, json!({"rules": now.iter().map(|id| { let mut r = json!({"id": id, "arm": armed_as(id), "remaining": 1, "says": "x"}); if now.len() == 1 { r["if_undone"] = json!(GONE); } r }).collect::<Vec<_>>()}))
                     };
                     let body = body.to_string();
                     let _ = write!(sock, "HTTP/1.1 {status} x\r\nContent-Length: {}\r\n\r\n{body}", body.len());
@@ -1431,7 +1457,7 @@ pub(crate) mod tests {
     #[test]
     fn closing_names_what_all_let_out_together_also_when_one_alone_lets_something_out() {
         const BOTH: &str = "All undone, one and two are no longer read, so their writes can reach the real API.";
-        let of = |id: &str| json!({"id": id, "remaining": 1, "says": "x"});
+        let of = |id: &str| json!({"id": id, "arm": armed_as(id), "remaining": 1, "says": "x"});
         let ours = || { let mut all = json!([of("studio-1"), of("studio-2"), of("studio-3")]); all[0]["if_undone"] = json!(GONE); all };
         let close = |rules: Value, last: Value| answered(vec![(200, json!({"rules": rules})); 3].into_iter().chain([(200, last)]).collect(), async |c| {
             closing_undoes(&c, &holding(&c, &[("studio-1", Some(7)), ("studio-2", Some(8)), ("studio-3", Some(9))]), Duration::from_secs(5)).await.why
@@ -1445,7 +1471,7 @@ pub(crate) mod tests {
     #[test]
     fn the_look_at_all_together_ends_with_the_time_for_the_others() {
         let start = std::time::Instant::now();
-        let session = json!({"rules": [{"id": "studio-1", "remaining": 1, "says": "x"}, {"id": "studio-2", "remaining": 1, "says": "x"}]});
+        let session = json!({"rules": [{"id": "studio-1", "arm": 7, "remaining": 1, "says": "x"}, {"id": "studio-2", "arm": 8, "remaining": 1, "says": "x"}]});
         // It tells how each stands, and then it is silent.
         let quiet = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = Client::new(quiet.local_addr().unwrap(), SECRET.into());
@@ -1527,23 +1553,23 @@ pub(crate) mod tests {
     /// The command as the page calls it: refused before anything is sent.
     #[test]
     fn the_page_may_not_ask_about_another_rule() {
-        assert_eq!(tauri::async_runtime::block_on(check("phone".into(), 3, Some("bills-down".into()))), Err(Problem::Refused));
+        assert_eq!(tauri::async_runtime::block_on(check("phone".into(), 3, Some("bills-down".into()), None)), Err(Problem::Refused));
     }
 
     #[test]
     fn a_check_gives_the_rule_what_it_served_and_what_would_happen() {
-        let session = || (200, json!({"started_ms": 9, "rules": [{"id": "other", "hits": 9}, {"id": "studio-1", "hits": 1}]}));
-        let (check, requests) = answered(vec![session(), (200, json!({"flows": [{"id": 5}]})), (200, json!({"flows": []})), (200, json!({"result": "r"}))], async |c| check_in(&c, "phone", 3, Some("studio-1")).await);
-        assert_eq!(check, Ok(Check { explained: Some(json!({"result": "r"})), rule: Some(json!({"id": "studio-1", "hits": 1})), served: Some(json!({"id": 5})), next: None, started_ms: 9 }));
+        let session = || (200, json!({"started_ms": 9, "rules": [{"id": "other", "hits": 9}, {"id": "studio-1", "arm": 7, "hits": 1}]}));
+        let (check, requests) = answered(vec![session(), (200, json!({"flows": [{"id": 5}]})), (200, json!({"flows": []})), (200, json!({"result": "r"}))], async |c| check_in(&c, "phone", 3, Some("studio-1"), None).await);
+        assert_eq!(check, Ok(Check { explained: Some(json!({"result": "r"})), rule: Some(json!({"id": "studio-1", "arm": 7, "hits": 1})), served: Some(json!({"id": 5})), next: None, started_ms: 9 }));
         assert_eq!(asked(&requests), ["GET /v1/sessions/phone", "GET /v1/sessions/phone/flows?limit=1&rule=studio-1", "GET /v1/sessions/phone/flows?limit=100&since=5", "GET /v1/sessions/phone/flows/3/explain"]);
 
         // Before arming there is no rule to ask about, and a request the daemon dropped can't be explained.
-        assert_eq!(answered(vec![session(), (404, json!({}))], async |c| check_in(&c, "phone", 3, None).await).0, Ok(Check { started_ms: 9, ..Default::default() }));
-        assert_eq!(answered(vec![(200, json!({"rules": []})), (200, json!({"flows": []})), (404, json!({}))], async |c| check_in(&c, "phone", 3, Some("studio-1")).await).0, Ok(Check::default()));
-        assert_eq!(answered(vec![(404, json!({}))], async |c| check_in(&c, "phone", 3, None).await).0, Err(Problem::Ended));
-        assert_eq!(answered(vec![(500, json!({}))], async |c| check_in(&c, "phone", 3, None).await).0, Err(Problem::Unsure));
+        assert_eq!(answered(vec![session(), (404, json!({}))], async |c| check_in(&c, "phone", 3, None, None).await).0, Ok(Check { started_ms: 9, ..Default::default() }));
+        assert_eq!(answered(vec![(200, json!({"rules": []})), (200, json!({"flows": []})), (404, json!({}))], async |c| check_in(&c, "phone", 3, Some("studio-1"), None).await).0, Ok(Check::default()));
+        assert_eq!(answered(vec![(404, json!({}))], async |c| check_in(&c, "phone", 3, None, None).await).0, Err(Problem::Ended));
+        assert_eq!(answered(vec![(500, json!({}))], async |c| check_in(&c, "phone", 3, None, None).await).0, Err(Problem::Unsure));
         for (session, id) in [("a/b", None), ("phone", Some("other"))] {
-            let (check, requests) = answered(vec![(200, json!({}))], async |c| check_in(&c, session, 3, id).await);
+            let (check, requests) = answered(vec![(200, json!({}))], async |c| check_in(&c, session, 3, id, None).await);
             assert_eq!((check, requests.len()), (Err(Problem::Refused), 0));
         }
     }

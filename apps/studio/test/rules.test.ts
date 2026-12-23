@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Flow } from "../../../adapters/npm/src/contract.ts";
-import { OLDER, SILENT, before, letsOut, handled, known, used, waits, who, type Rule } from "../src/rules.ts";
+import { OLDER, SILENT, before, isOwn, letsOut, handled, known, used, waits, who, type Rule } from "../src/rules.ts";
 
 const rule = (more: Partial<Rule> = {}): Rule => ({ id: "r", arm: 1, hits: 0, matches: 0, remaining: 1, says: "The next GET /p gets a 503.", ...more });
 
@@ -34,6 +34,19 @@ test("what isn't known is asked about, never undone at once", () => {
   assert.deepEqual(before(old as Rule, false), ["It isn’t known who armed it. Whoever did may still count on it.", MAY, OLDER]);
 });
 
+test("a rule is this window's only by session, id and arm together", async () => {
+  const own = [{ session: "default", id: "studio-1", arm: 7 }, { session: "default", id: "studio-2", arm: null }];
+  assert.ok(isOwn(own, "default", { id: "studio-1", arm: 7 }));
+  assert.ok(!isOwn(own, "b", { id: "studio-1", arm: 7 }), "a copied id in another session");
+  assert.ok(!isOwn(own, "default", { id: "studio-1", arm: 8 }), "armed again by somebody else");
+  assert.ok(!isOwn(own, "default", { id: "x", arm: 7 }));
+  assert.ok(isOwn(own, "default", { id: "studio-2", arm: 9 }), "the reply with its arm was lost: only the id is known");
+  // The look before an Undo is at that arming too.
+  const there = rule({ id: "studio-1", arm: 8 });
+  assert.equal(await known(Promise.resolve([there]), "studio-1", 7), null);
+  assert.equal(await known(Promise.resolve([there]), "studio-1", null), there);
+});
+
 test("whose rule it is says nothing about writes", () => {
   assert.deepEqual(letsOut(rule()), []); // asked about for another reason: zesty may still refuse
   assert.equal(before(rule(), false).length, 1);
@@ -42,11 +55,11 @@ test("whose rule it is says nothing about writes", () => {
 
 test("a look that fails or takes too long leaves it unknown; a rule or session that is gone is known", async () => {
   const there = rule();
-  assert.equal(await known(Promise.resolve([there]), there.id), there);
-  assert.equal(await known(Promise.resolve([]), there.id), null);
-  assert.equal(await known(Promise.reject("ended"), there.id), null);
-  assert.equal(await known(Promise.reject("unsure"), there.id), undefined);
-  assert.equal(await known(new Promise(() => {}), there.id, 5), undefined);
+  assert.equal(await known(Promise.resolve([there]), there.id, there.arm), there);
+  assert.equal(await known(Promise.resolve([]), there.id, there.arm), null);
+  assert.equal(await known(Promise.reject("ended"), there.id, there.arm), null);
+  assert.equal(await known(Promise.reject("unsure"), there.id, there.arm), undefined);
+  assert.equal(await known(new Promise(() => {}), there.id, there.arm, 5), undefined);
 });
 
 test("how often it was used, and by which request last", () => {

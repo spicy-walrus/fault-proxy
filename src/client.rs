@@ -568,7 +568,7 @@ mod tests {
                 let _ = sock.write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\n\r\n{\"detail\": \"the secret is in the control-secret file\"}");
             }
         });
-        let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap(); // closed again
+        let nobody = SocketAddr::from(([127, 0, 0, 1], 1));
         assert_eq!(another_now(nobody, usual), Some(usual));
         assert_eq!(another_now(usual, usual), None, "the one asked is no other");
         assert_eq!(another_now(usual, nobody), None, "none answers there");

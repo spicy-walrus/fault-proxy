@@ -305,29 +305,49 @@ async fn in_use(dir: &Path, client: &Client) -> Vec<String> {
 mod tests {
     use super::*;
 
+    const NOBODY: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
+
     #[tokio::test]
     async fn only_a_refused_connection_says_that_nobody_is_there() {
+        // Not a port closed again: a process that another test starts just then can hold it open.
+        assert!(matches!(look(&Client::new(NOBODY, "x".into())).await, There::Nobody));
+        assert!(matches!(look(&Client::new(answers(String::new(), usize::MAX), "x".into())).await, There::Other), "it hangs up");
+    }
+
+    /// A program that answers everything with this, until the tests end; first it hangs up so many times.
+    fn answers(body: String, hang_ups: usize) -> SocketAddr {
+        use std::io::{Read as _, Write as _};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let at = listener.local_addr().unwrap();
-        let other = std::thread::spawn(move || listener.incoming().take(2).for_each(drop)); // hangs up on whoever comes: on `look`, and on `is_zesty`
-        assert!(matches!(look(&Client::new(at, "x".into())).await, There::Other));
-        other.join().unwrap(); // and closes
-        assert!(matches!(look(&Client::new(at, "x".into())).await, There::Nobody));
+        std::thread::spawn(move || {
+            for mut sock in listener.incoming().skip(hang_ups).flatten() {
+                let _ = sock.read(&mut [0; 1024]);
+                let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes());
+            }
+        });
+        at
     }
 
     #[tokio::test]
     async fn another_program_that_has_a_version_is_not_taken_for_ours() {
-        use std::io::{Read as _, Write as _};
         for (body, ours) in [(r#"{"version": "1"}"#, false), (r#"{"proxy": "127.0.0.1:1"}"#, false), (r#"{"version": "1", "proxy": "127.0.0.1:1"}"#, true)] {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let at = listener.local_addr().unwrap();
-            std::thread::spawn(move || {
-                for mut sock in listener.incoming().flatten() {
-                    let _ = sock.read(&mut [0; 1024]);
-                    let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes());
-                }
-            });
-            assert_eq!(matches!(look(&Client::new(at, "x".into())).await, There::Ours(_)), ours, "{body}");
+            assert_eq!(matches!(look(&Client::new(answers(body.into(), 0), "x".into())).await, There::Ours(_)), ours, "{body}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_daemon_that_somebody_else_started_in_the_same_moment_is_not_taken_for_ones_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        for (pid, own) in [(child.id(), true), (1, false)] {
+            let at = answers(format!(r#"{{"version": "1", "proxy": "127.0.0.1:1", "pid": {pid}}}"#), 0);
+            let came = came_up(dir.path(), at, &mut child, Instant::now() + WAIT).await;
+            assert!(if own { matches!(came, Came::Up(_)) } else { matches!(came, Came::Before(_)) }, "process {pid}");
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // Its own has died, as the other one has the port, but that one doesn't answer at once.
+        let at = answers(r#"{"version": "1", "proxy": "127.0.0.1:1", "pid": 1}"#.into(), 2);
+        assert!(matches!(came_up(dir.path(), at, &mut child, Instant::now() + WAIT).await, Came::Before(_)), "it is asked once more");
     }
 }

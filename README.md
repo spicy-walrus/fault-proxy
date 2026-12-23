@@ -9,7 +9,7 @@ Make the first HTTPS request fail and the retry succeed: `fault-proxy` shows you
 
 - **Who drives it:** you, your tests, or an AI agent.
 - **It reads only the hosts you name.** Everything else passes through unread.
-- **It blocks writes to those hosts,** such as a POST, unless you allow them.
+- **It blocks writes to those hosts,** such as a POST, unless you allow them when you make the session.
 
 ## Install
 
@@ -60,9 +60,32 @@ The first request failed, the retry worked, and the write was blocked. Newest fi
     1  served               GET     503       0 ms  api.example.test/status
 ```
 
-`fault-proxy session end demo` cleans up. For your own app, put your API's host in `targets`, let the device trust the certificate, and send the app through the session:
-[an Android emulator or phone](docs/testable-apps.md#android), [an iPhone or the iOS Simulator](docs/testable-apps.md#ios),
-[any phone on Wi-Fi](docs/testable-apps.md#wireguard-a-phone-on-wi-fi) or [a browser test](adapters/npm/).
+`fault-proxy session end demo` cleans up.
+
+## Send your program through it
+
+Put your API's host in `targets`. Then your program has to use the session's port and trust the certificate:
+
+```sh
+P=http://127.0.0.1:8901
+
+curl --proxy $P --cacert demo-ca.pem https://api.example.test/status
+
+NODE_USE_ENV_PROXY=1 HTTPS_PROXY=$P NODE_EXTRA_CA_CERTS=demo-ca.pem node app.mjs    # Node 24.5 or later
+
+cat "$(python3 -m certifi)" demo-ca.pem > bundle.pem
+HTTPS_PROXY=$P SSL_CERT_FILE=bundle.pem REQUESTS_CA_BUNDLE=bundle.pem python3 app.py
+
+KEY=$(openssl x509 -in demo-ca.pem -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64)
+CHROME=google-chrome    # on a Mac: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+"$CHROME" --user-data-dir=/tmp/demo-chrome --proxy-server=$P --ignore-certificate-errors-spki-list=$KEY    # with a profile of its own
+```
+
+**Then look whether it does.** A program that goes past fault-proxy says nothing: it gets the real answers, and a test of it can pass. Without `NODE_USE_ENV_PROXY=1`, Node does just that.
+Its requests must be in `fault-proxy --session demo flows`. In a test, wait for the fault itself: `fault-proxy --session demo wait-flow --rule fails-once --status 503`.
+
+[Older Node, Java and containers](docs/containers.md#trust-the-ca) · [a browser test with Playwright](adapters/npm/) · [an Android emulator or phone](docs/testable-apps.md#android) ·
+[an iPhone or the iOS Simulator](docs/testable-apps.md#ios) · [any phone on Wi-Fi](docs/testable-apps.md#wireguard-a-phone-on-wi-fi)
 
 ## What it can do
 

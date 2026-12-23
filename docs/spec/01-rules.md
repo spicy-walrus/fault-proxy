@@ -39,7 +39,8 @@ requests go by unread, past the write block too. A rule that will never see a re
 - If nothing matches: safe methods are forwarded; non-safe methods hit the write block (see overview).
 - The write block comes before rules that would reach the real backend: a write to a target host skips any
   `forward`, `throttle`, `pass`, or `fail` of kind `truncate` / `slow_body` unless an `allow_writes` entry
-  permits it (the rule is not used up). A `forward` with [`to`](#to--another-server) is the exception: it stops the
+  permits it (the rule is not used up). A session takes its `allow_writes` only when it is made, from the document of
+  `session new` or `serve --rules`: neither `arm` nor `fail` adds one. A `forward` with [`to`](#to--another-server) is the exception: it stops the
   write there. Rules that answer locally (`respond`, `block`, other `fail` kinds)
   apply to writes as usual.
 

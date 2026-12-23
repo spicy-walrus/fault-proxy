@@ -9,13 +9,13 @@ Make the first HTTPS request fail and the retry succeed: `fault-proxy` shows you
 
 - **Who drives it:** you, your tests, or an AI agent.
 - **It reads only the hosts you name.** Everything else passes through unread.
-- **It blocks writes to those hosts,** such as a POST, unless you allow them.
+- **It blocks writes to those hosts,** such as a POST, unless you allow them when you make the session.
 
 ## Install
 
 ```sh
 brew install spicy-walrus/tap/fault-proxy                   # Apple silicon Mac, or x86_64 Linux
-docker pull ghcr.io/spicy-walrus/zesty-fault-proxy:0.5.0    # or in containers and CI
+docker pull ghcr.io/spicy-walrus/zesty-fault-proxy:0.5.1    # or in containers and CI
 ```
 
 [By hand, from source, or from an older version](docs/install.md) · [The Docker guide](docs/containers.md)
@@ -60,14 +60,39 @@ The first request failed, the retry worked, and the write was blocked. Newest fi
     1  served               GET     503       0 ms  api.example.test/status
 ```
 
-`fault-proxy session end demo` cleans up. For your own app, put your API's host in `targets`, let the device trust the certificate, and send the app through the session:
-[an Android emulator or phone](docs/testable-apps.md#android), [an iPhone or the iOS Simulator](docs/testable-apps.md#ios),
-[any phone on Wi-Fi](docs/testable-apps.md#wireguard-a-phone-on-wi-fi) or [a browser test](adapters/npm/).
+`fault-proxy session end demo` cleans up.
+
+## Send your program through it
+
+Put your API's host in `targets`. Then your program has to use the session's port and trust the certificate.
+A host that any session reads is opened for every program on every port: one without the certificate gets "self signed certificate" there, also in a session that doesn't read it.
+
+```sh
+P=http://127.0.0.1:8901
+
+curl --proxy $P --cacert demo-ca.pem https://api.example.test/status
+
+NODE_USE_ENV_PROXY=1 HTTPS_PROXY=$P NODE_EXTRA_CA_CERTS=demo-ca.pem node app.mjs    # Node 24.5 or later
+
+# certifi comes with requests and httpx. macOS's own Python 3.9 ignores SSL_CERT_FILE: use a newer one.
+cat "$(python3 -m certifi)" demo-ca.pem > bundle.pem
+HTTPS_PROXY=$P SSL_CERT_FILE=bundle.pem REQUESTS_CA_BUNDLE=bundle.pem python3 app.py
+
+KEY=$(openssl x509 -in demo-ca.pem -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64)
+CHROME=google-chrome    # on a Mac: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+"$CHROME" --user-data-dir=/tmp/demo-chrome --proxy-server=$P --ignore-certificate-errors-spki-list=$KEY    # with a profile of its own
+```
+
+**Then look whether it does.** A program that goes past fault-proxy says nothing: it gets the real answers, and a test of it can pass. Without `NODE_USE_ENV_PROXY=1`, Node does just that.
+Its requests must be in `fault-proxy --session demo flows`. In a test, wait for the fault itself: `fault-proxy --session demo wait-flow --rule fails-once --status 503`.
+
+[Older Node, Java and containers](docs/containers.md#trust-the-ca) · [a browser test with Playwright](adapters/npm/) · [an Android emulator or phone](docs/testable-apps.md#android) ·
+[an iPhone or the iOS Simulator](docs/testable-apps.md#ios) · [any phone on Wi-Fi](docs/testable-apps.md#wireguard-a-phone-on-wi-fi)
 
 ## What it can do
 
 **Make a request fail**
-- One command, no file: `fault-proxy fail GET /v1/bills 503`, `fault-proxy fail payment /v1/payments` or `fault-proxy fail login`.
+- No file needed: name your API with `fault-proxy read api.example.com`, then `fault-proxy fail GET /v1/bills 503`, `fault-proxy fail payment /v1/payments` or `fault-proxy fail login`.
 - An error, a cut connection, no answer, half an answer or a slow one: once, every time, or by chance. [All the rules](docs/spec/01-rules.md)
 
 **Change an answer**

@@ -12,7 +12,7 @@ The CLI and the MCP server are clients of this API. They cover most of it, with 
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/health` | `version`, `proxy` (its address), `ca_sha256`, `sessions` (names), `orphaned_flows` (requests and stream completions whose session had ended, and writes that were held back when it was reset; recorded nowhere), `features` (what this daemon can do, for clients that must check first: `har_share`, before ending a session with a share-safe HAR; `flow_stream`, the [flow stream](#following-flows); `saved_runs_v1`, [saved runs](#saved-runs); `devices`, the [devices](#devices); `change_answer`, [changing an answer](#changing-an-answer); `fail`, [one fault from a few words](#one-fault-from-a-few-words); `disarm_if_safe`, `?if_safe=1` when [undoing a rule](#rules-and-scenarios)), `started_by` (the `serve --started-by` label, `cli` without one), `open_connections` (proxy connections open now), `active_sessions` (names of the sessions used lately) |
+| GET | `/v1/health` | `version`, `proxy` (its address), `ca_sha256`, `sessions` (names), `orphaned_flows` (requests and stream completions whose session had ended, and writes that were held back when it was reset; recorded nowhere), `features` (what this daemon can do, for clients that must check first: `har_share`, before ending a session with a share-safe HAR; `flow_stream`, the [flow stream](#following-flows); `saved_runs_v1`, [saved runs](#saved-runs); `devices`, the [devices](#devices); `change_answer`, [changing an answer](#changing-an-answer); `fail`, [one fault from a few words](#one-fault-from-a-few-words); `disarm_if_safe`, `?if_safe=1` when [undoing a rule](#rules-and-scenarios); `targets_change`, [changing the targets](#changing-the-targets)), `started_by` (the `serve --started-by` label, `cli` without one), `open_connections` (proxy connections open now), `active_sessions` (names of the sessions used lately) |
 
 `active_sessions` lists the sessions used within their ttl (30 minutes for `default`; with ttl 0, until ended). Use is
 creating the session, any API call on it that isn't a GET, or a recorded request, timed from when the request began.
@@ -88,14 +88,30 @@ this lists `show` in `/v1/health`'s `features`.
 |---|---|---|
 | GET | `/v1/sessions` | List: `name`, `client`, `rules` (all of them, used-up ones too), `armed` (those that can still handle a request), `flows`, [`faults_served`](#counts-and-clocks), `hosts` (those it reads: its targets, or without any those that its rules name; `[]` while it reads none), [`rules_rev`, `flows_rev`](#counts-and-clocks), [`started_ms`](#counts-and-clocks), `ttl_secs`, `run_id` when recording. Reading it keeps no session alive |
 | POST | `/v1/sessions` | Create `{name, client?: {wireguard_peer?, source?, port?}, seed?, document?, ttl_secs?, save_run?, label?, capture_bodies?, no_cache?, redact?}`; `port` opens a proxy listener for the session (0 = any free port, returned), closed when it ends; `seed` is at most 2^53 - 1, so every JSON client sends it exactly; `ttl_secs` ends it after that long idle: no traffic, and no call to `/v1/sessions/{id}` or below, a GET included; a wait and an open [stream](#following-flows) count for as long as they run (0 = never; default 1800 for a session with only a `port`, which closes, else never), and a device or browser still connected then goes on in `default`, without its rules and write block; `capture_bodies` keeps masked JSON answers, `no_cache` stops the app from caching a target's answers, `redact` lists more names to mask; 409 if the name, client or port is taken. → `{name, port, run_id?, capture_turn?, warnings?}` (`warnings`: about the document, as in `scenarios`) |
-| GET | `/v1/sessions/{id}` | Its `targets`, rule counts, expectation status, `started_ms`, `run_id` when recording, `write_block`, `no_cache`, `capture_bodies` |
-| DELETE | `/v1/sessions/{id}` | End: returns the session summary, with `passed` and `requests` as in [`verify`](#waiting-and-asserting), and disarms its rules. `note`: "Ended, a write may reach the real API.", if a host of its own is read by no other session, or any other session has `allow_writes`: its app may go on there. `?har=1` adds `har`, built in the same step from the same flow log: the summary counts every flow since the session was created or last reset, the HAR holds the request flows still kept (the newest 10,000; connection-only ones have no request line). `&share=1` makes it share-safe as for `/har`. A paced flow still streaming at the end shows as `throttled-pending` |
+| GET | `/v1/sessions/{id}` | Its `targets` and `targets_rev`, rule counts, expectation status, `started_ms`, `run_id` when recording, `write_block`, `no_cache`, `capture_bodies` |
+| DELETE | `/v1/sessions/{id}` | End: returns the session summary, with `passed` and `requests` as in [`verify`](#waiting-and-asserting), and disarms its rules. `note`: "Ended, a write may reach the real API.", if a host of its own is read by no other session, or any other session has `allow_writes`: its app may go on there. The 404 of every route for a session that ended so, by its ttl or by hand, says it too: "no session S. Ended, a write may reach the real API." The daemon remembers the last 100 names, until one is used again. `?har=1` adds `har`, built in the same step from the same flow log: the summary counts every flow since the session was created or last reset, the HAR holds the request flows still kept (the newest 10,000; connection-only ones have no request line). `&share=1` makes it share-safe as for `/har`. A paced flow still streaming at the end shows as `throttled-pending` |
+| POST | `/v1/sessions/{id}/targets` | Read one host more from now on, `default` included: `{host}`, no wildcard (422) → `{targets, targets_rev, hosts, added, warnings, note?}`. See [changing the targets](#changing-the-targets) |
+| DELETE | `/v1/sessions/{id}/targets/{host}` | Stop reading one of `targets` → the same without `added`, always with a `note`. 404 if it isn't one: only the list counts, not a wildcard that covers it |
 | POST | `/v1/sessions/{id}/reset` | Clear counters and flows, keep rules. A request that began before it touches no rule and no count of the new run, and gets no row: a read goes on, a write that is still arriving, or held back by a rule, gets a 403 and is not sent |
 
 A default session (`default`) always exists for clients that never create one, and can't be ended. Routing: own proxy
 port, then WireGuard peer (by name: a new phone under an old name gets its session, `allow_writes` included), then an `X-Fault-Session: NAME` request header that names an existing session (browsers), then source address. The header
 is stripped before forwarding. On a port or a phone with a session of its own, one that names another session is a 403, `blocked` with a `reason`, and nothing is sent. A host is decrypted if any session targets it; a session that doesn't target it
 forwards the request unchanged, unless it is a write: those need that session's own `allow_writes`.
+
+### Changing the targets
+
+- **With the first target a session takes in every host that its rules name,** used-up and expired rules too, in the same step. It read them only because of those rules, and
+  with a list of its own it reads no other. `added` names them all; it is empty if the host was there. A rule armed later for a host outside the list is never served, and says so.
+- **Adding can let a write out too, if the session has any `allow_writes`:** a rule for any host may send the write on, or be used up by a request to the new host. Then
+  `note` says "Added, a write may reach the real API." Without `allow_writes` it never does.
+- **Taking one away always warns:** "Undone, a write may reach the real API." With the last one gone the session reads what its rules name again: `hosts` shows it.
+  New connections to that host go by unread. On one that is open, and for an upload under way, the session's rules no longer count, and a write gets a 403 or, if `allow_writes` covers it, is real.
+- `?if_safe=1`: refused where there would be a `note`, a 409 with that sentence as its `detail`, and nothing changes. `?rev=N`: only if `targets_rev` is still N, else a
+  409. It moves when a target is added or taken away and when a rule is armed or undone. So a yes that somebody gave is for what they saw, and never for another session of that name.
+- **No MCP tool adds a target:** it would stay for everybody who uses the session. An agent names the hosts of a session of its own when it makes it. In a session without `targets` a rule still makes
+  its host read while it is armed, an agent's too, and the first target takes that host in for good: `warnings` names each such host.
+- `warnings`: the hosts that came along with the first target, and the session's rules that are never served as things are, and why. The list isn't saved: after a restart it is what `serve` was given.
 
 ### Counts and clocks
 
@@ -105,7 +121,7 @@ forwards the request unchanged, unless it is a write: those need that session's 
   failure does not count. A delayed reroute counts because the rule slowed it down, and so
   does a request the app abandoned (or that was dropped) once a rule had held it back.
 - **`rules_rev` and `flows_rev`** say whether there is something new, so that a program can watch many sessions with this one list. Compare them for
-  different, not greater. `rules_rev` changes when a rule is armed, disarmed or matched, and at a reset; not when a `window_ms` runs out by itself. `flows_rev`
+  different, not greater. `rules_rev` changes when a rule is armed, disarmed or matched, when a target is added or taken away (whether an undo asks can depend on it), and at a reset; not when a `window_ms` runs out by itself. `flows_rev`
   changes when a flow is recorded or finished, and at a reset; not for a request that has no answer yet.
 - **`started_ms`** is when the session started, in milliseconds since the Unix epoch. `at_ms` in a flow and in a mark
   counts from it, so `started_ms + at_ms` is the clock time. A reset doesn't move it. shortcut: `at_ms` follows the
@@ -235,7 +251,7 @@ A secret under any other name stays visible. So does one inside a longer string,
 | GET | `/v1/sessions/{id}/flows/stream` | The same flows as they happen, including paced completions and tunnel closures, as server-sent events: see [Following flows](#following-flows) |
 | GET | `/v1/sessions/{id}/flows/{flow}` | One flow, plus `curl`: a cURL command for its method and URL (null for a connection-only flow) |
 | GET | `/v1/sessions/{id}/flows/{flow}/explain` | What the rules armed now would do with that request: see [Dry run of a flow](#dry-run-of-a-flow) |
-| GET | `/v1/sessions/{id}/flows/{flow}/body` | The captured JSON body of a forwarded flow, [masked by name](#what-is-masked) (sessions with `capture_bodies` on, optional `redact` key list). The body streams to the client unchanged while a copy is kept: JSON up to 256 KB, the last 50 per session The backend is asked for an uncompressed reply (`Accept-Encoding: identity`), whatever the app asked for: a compressed one can't be kept. A HEAD or a request for a range is left as it is |
+| GET | `/v1/sessions/{id}/flows/{flow}/body` | The captured JSON body of an answer the API gave, also of one that came late by `latency_ms` or a `forward` delay, [masked by name](#what-is-masked) (sessions with `capture_bodies` on, optional `redact` key list). The body streams to the client unchanged while a copy is kept: JSON up to 256 KB, the last 50 per session. An answer asked for before capture was turned off is not kept, also when it was turned on again. Nor is one of another server (`to`), or one slowed by `down_kbps`: uncompressed it would be longer, and later than at that speed. The backend is asked for an uncompressed reply (`Accept-Encoding: identity`), whatever the app asked for: a compressed one can't be kept. A HEAD or a request for a range is left as it is |
 | POST | `/v1/sessions/{id}/flows/{flow}/change` | Give the app a changed answer to its next request like this one: see [Changing an answer](#changing-an-answer) |
 | POST | `/v1/sessions/{id}/capture` | `{on: true}` keeps answers from now on, `{on: false, turn?}` stops and drops the kept ones → `{capture_bodies, turn?}`. Each time it is turned on gives a `turn`. Give it back when you turn it off: answers are kept until everyone who asked is done, and `capture_bodies` says whether they still are. Without a `turn` they stop for all. Creating a session with `capture_bodies: true` gives one too, `capture_turn` |
 | — | `http://fault-proxy.test/` through the proxy | The CA certificate as a download, for a device whose proxy is set to fault-proxy (`.test` never resolves elsewhere). Over WireGuard, `http://<gateway>/` or `/ca.crt` (GET or HEAD; anything else there is a 404) |
@@ -255,8 +271,11 @@ A connection to a proxy port that hasn't sent its whole `CONNECT` within 30 seco
 whole request head must come within 60 seconds: a browser may keep a spare connection open unused, which [isn't a failed handshake](#devices) once it has lasted 5 seconds,
 and a phone may lose its Wi-Fi in the middle. A connection closed for that is a line in the daemon's log, not a flow. Between two requests one may rest for
 90 seconds. The TLS handshake must be done in 60 seconds too. The body of a request may take its time, but when nothing comes of it for
-3 minutes, the connection is closed: a line in the log, and an `abandoned` flow. Over WireGuard, a connection on which nothing moves for 21 minutes is reset,
-as long as both sides are open. Once the phone has closed its side of one to a host that isn't read, nothing limits it: it stays until the server closes the other side.
+3 minutes, the connection is closed: a line in the log, and an `abandoned` flow.
+
+**Silence:** a connection that is passed on unread is closed when nothing has moved on it for 30 minutes, in either direction, and so is every connection of a phone over WireGuard.
+A late answer starts the time again, also when the app has closed its side. TCP keep-alives don't: nothing moves with them. On a proxy port the app sees an ordinary end, not an error.
+The reason is only in the daemon's log, as the row stays `tunnelled`.
 
 Ordinary GET, HEAD and OPTIONS requests, including pass-through matches and `forward: {}`, can reuse an
 upstream HTTP/1.1 or HTTP/2 connection within the same session instance, origin, route and HTTP version.
@@ -316,6 +335,7 @@ request with that method, host and path. `body` is an edited copy of what `.../b
   `reason` in its row, **and the change waits for the next:** after a 401 and a new token, the app gets it. If an edited place is no longer
   there, it passes too, as `rewrite-skipped` with the `reason`, and the change is used up. So is one whose request the app gave up on: its row reads `abandoned` with the change as its `rule`, and the next answer is unchanged. The
   request loses `If-None-Match` and `If-Modified-Since`: a 304 has nothing in it to change.
+  A new field also needs its parent to be an object still. That is not in the rule as it reads back: arm it again from there, and only `exists` is asked.
 - **In a list, a change lands on the item that was edited or on none.** The answer must have as many items, and each edited item
   must still show what the copy shows, the old value of the edited field too, with the same fields and no more. If the API added an order on top meanwhile, the answer
   passes as `rewrite-skipped`. Two items that look the same in every visible field can't be told apart.
@@ -327,10 +347,13 @@ request with that method, host and path. `body` is an edited copy of what `.../b
   masked values can't be reordered or copied either: each would be shown with another one's. Edits that look like that are
   refused too: change one row at a time. A row copied over another and then edited further is not noticed: it would be shown with the
   hidden values of the row it replaced.
+- The answer keeps the order of its keys; a new key comes last. It comes on one line, whatever the API's text looked like.
+- Whatever was edited, a key that is there twice in one object becomes one with the last value, and a whole number above 64 bits is rounded.
 - Numbers count as edited only when their value changed: an editor in JavaScript may write 10.0 as 10, and rounds integers past 2^53.
 - Without a kept copy only `status` can be changed: the session keeps no answers (409: turn `capture` on and make the app ask again), or
-  the answer was not JSON, over 256 KB, compressed anyway, or came from another server or a rule.
-- With only `status`, a read keeps the API's body. A write gets the kept one, or an empty body when there is none.
+  the answer was not JSON, over 256 KB, compressed anyway, sent at a set speed (`down_kbps`), or came from another server or a rule.
+- With only `status`, a read keeps the API's body. A write gets the kept one, or an empty body when there is none. With a masked value in
+  the kept one it is a 422: send a `body` with that filled in too.
 - The query is not kept and the rule can't name a port, so a change meant for page 1 can reach page 2, or the same path on another port.
 - A session that lists other `targets` gets a 422: none of its rules would see this host.
 

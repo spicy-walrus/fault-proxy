@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { ICONS } from "../src/icons.ts";
 import { first, possible, start, ways, type About } from "../src/setup.ts";
 
-const none: About = { port: null, peer: null, address: "192.168.7.9" };
+const none: About = { port: null, peer: null, address: "192.168.7.9", targets: [], rev: 1 };
 const at = (session: string, about: About, proxy = "127.0.0.1:8899") => ways(session, proxy, about);
 const can = (session: string, about: About) => at(session, about).filter(possible).map(w => w.id);
 /** The commands of one choice, and of one way to do it. */

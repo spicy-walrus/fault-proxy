@@ -10,13 +10,19 @@
     mine: Set<string>;
     /** The newest request that each handled. */
     by: Map<string, Flow>;
+    /** How many of the used-up ones are this window's. */
+    used: number;
+    /** Undo those. */
+    onclear: () => void;
+    /** That got no answer, for one at least. */
+    silent: boolean;
     /** Undo it by `then`, asking first where there is something to say. */
     onask: (rule: Rule, then: (said: boolean) => void) => void;
     /** `said`: it was said that a write may get out. Whether it worked. */
     onundo: (rule: Rule, said: boolean) => Promise<boolean>;
     onshow: (flow: Flow) => void;
   }
-  let { rules, mine, by, onask, onundo, onshow }: Props = $props();
+  let { rules, mine, by, used: own, onclear, silent, onask, onundo, onshow }: Props = $props();
 
   let stuck = $state("");
   const live = $derived(rules?.filter(r => !r.spent) ?? []);
@@ -50,6 +56,8 @@
 {/if}
 {#if spent.length}
   <h3>These do nothing any more</h3>
+  {#if own}<div class="acts"><button onclick={onclear}><Icon name="undo" />{own === spent.length ? "Undo the used-up ones" : "Undo yours"}</button></div>{/if}
+  {#if own && silent}<p role="alert">zesty didn’t answer, so some may still be there. Try again.</p>{/if}
   <ol>{#each spent as rule (rule.arm)}{@render item(rule)}{/each}</ol>
 {/if}
 

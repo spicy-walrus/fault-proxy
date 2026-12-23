@@ -649,8 +649,12 @@ fn an_emulator_that_took_anothers_serial_is_left_alone_and_the_other_is_not_forg
     b.ok(&d, &["device", "detach", EMULATOR]);
     assert_eq!(b.proxy_of(EMULATOR), "10.0.2.2:9");
 
-    // A comes back: still known, and still ours to undo.
+    // A comes back: still known, still ours to undo, and not for another home to attach.
     becomes("Pixel_A", &a);
+    let elsewhere = |c: &mut Command| c.env("FAULT_PROXY_HOME", b.dir.join("home2")).output().unwrap();
+    let other = b.start(b.command(&["serve", "--port", "0", "--control-port", "0"]).env("FAULT_PROXY_HOME", b.dir.join("home2")).stderr(Stdio::null()));
+    let theirs = elsewhere(b.command(&["device", "attach", EMULATOR]).env("FAULT_PROXY_CONTROL", &other.control));
+    assert!(!theirs.status.success() && String::from_utf8_lossy(&theirs.stderr).contains("attached from another fault-proxy home"), "{theirs:?}");
     b.ok(&d, &["device", "detach", EMULATOR]);
     assert_eq!(b.proxy_of(EMULATOR), ":0");
     assert!(b.devices(&d.control).is_empty());
@@ -754,7 +758,8 @@ fn text_from_a_device_never_ends_up_in_a_command_to_paste() {
     assert_eq!(proxies.len(), 2);
     b.ok(&d, &["session", "new", "a", "--port", "0"]);
     std::fs::write(state.join(hostile), "").unwrap();
-    b.ok(&d, &["device", "attach", hostile, "--session", "a"]);
+    let said = b.ok(&d, &["device", "attach", hostile, "--session", "a"]);
+    assert!(said.trim_end().ends_with("undo: fault-proxy device detach 'a$(touch P1)'"), "{said}");
     b.ok(&d, &["session", "end", "a"]);
     let left = b.checks(&d, "attached_device");
     assert_eq!(left[0]["run"][4], hostile, "a program can still run it, without a shell");
@@ -768,7 +773,8 @@ fn the_fix_works_for_a_serial_that_looks_like_an_option() {
     let b = Bench::new("option", &["-h"]);
     let d = b.serve();
     b.ok(&d, &["session", "new", "a", "--port", "0"]);
-    b.ok(&d, &["device", "attach", "--session", "a", "--", "-h"]);
+    let said = b.ok(&d, &["device", "attach", "--session", "a", "--", "-h"]);
+    assert!(said.trim_end().ends_with("undo: fault-proxy device detach -- -h"), "{said}");
     b.ok(&d, &["session", "end", "a"]);
     let run: Vec<String> = serde_json::from_value(b.checks(&d, "attached_device")[0]["run"].clone()).unwrap();
     b.ok(&d, &run[1..].iter().map(String::as_str).collect::<Vec<_>>());

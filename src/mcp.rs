@@ -375,8 +375,10 @@ impl FaultProxyMcp {
             Ok((status, value)) if (200..300).contains(&status) => Ok(CallToolResult::structured(value)),
             Ok((status, mut value)) => {
                 // It ended meanwhile, perhaps by somebody else's hand.
-                if status == 404 && value["detail"] == json!(format!("no session {}", self.current())) {
-                    value["detail"] = json!(format!("the session {} has ended: choose another with session_use (session_list names them)", self.current()));
+                let current = self.current();
+                let more = value["detail"].as_str().and_then(|d| d.strip_prefix(&format!("no session {current}"))).filter(|more| more.is_empty() || more.starts_with(". "));
+                if let Some(more) = more.filter(|_| status == 404) {
+                    value["detail"] = json!(format!("the session {current} has ended: choose another with session_use (session_list names them){more}"));
                 }
                 Ok(CallToolResult::structured_error(value))
             }
@@ -426,7 +428,8 @@ impl FaultProxyMcp {
         if list["sessions"].as_array().is_some_and(|all| all.iter().any(|s| s["name"] == current)) {
             return Ok(CallToolResult::structured(json!({"current": current, "sessions": list["sessions"]})));
         }
-        Ok(CallToolResult::structured(json!({"current": null, "note": format!("session {current} has ended: choose another with session_use"), "sessions": list["sessions"]})))
+        let gone = self.api("GET", &self.s(), None).await?.structured_content.unwrap_or_default();
+        Ok(CallToolResult::structured(json!({"current": null, "note": gone["detail"], "sessions": list["sessions"]})))
     }
 
     #[tool(description = "Start a session that claims one device's traffic (a WireGuard peer, a source IP or a port of its own), and switch to it unless `use` is false.", annotations(open_world_hint = false))]
@@ -490,7 +493,7 @@ impl FaultProxyMcp {
         {
             *s = crate::sessions::DEFAULT.into();
         }
-        let har = v.as_object_mut().and_then(|o| o.remove("har"));
+        let har = v.as_object_mut().and_then(|o| o.shift_remove("har"));
         if !crate::client::is_end_summary(&v, &p.name) {
             // The reply is not echoed: a malformed one can hold evidence (a partial HAR).
             return Ok(CallToolResult::structured_error(json!({"detail": format!("the daemon's reply is not the summary of session {}; the outcome is unknown (it may have ended)", p.name)})));
@@ -530,7 +533,7 @@ impl FaultProxyMcp {
         if let Some(v) = &mut result.structured_content
             && let Some(devices) = v.get_mut("devices").and_then(Value::as_array_mut)
         {
-            devices.iter_mut().filter_map(Value::as_object_mut).for_each(|d| drop(d.remove("names")));
+            devices.iter_mut().filter_map(Value::as_object_mut).for_each(|d| drop(d.shift_remove("names")));
             return Ok(CallToolResult::structured(v.take()));
         }
         Ok(result)
@@ -588,7 +591,7 @@ impl FaultProxyMcp {
         {
             // The rule holds the body the agent just sent.
             v["armed"] = rule_summary(&v["rule"].take());
-            v.as_object_mut().map(|o| o.remove("rule"));
+            v.as_object_mut().map(|o| o.shift_remove("rule"));
             v["session"] = json!(self.current());
             return Ok(CallToolResult::structured(v.take()));
         }
@@ -755,7 +758,7 @@ impl FaultProxyMcp {
         let mut result = self.api("POST", &format!("{}/flows/wait?{q}", self.s()), None).await?;
         // The rows themselves, short: an id alone costs a second call.
         if let Some(v) = &mut result.structured_content
-            && let Some(Value::Array(mut rows)) = v.as_object_mut().and_then(|o| o.remove("rows"))
+            && let Some(Value::Array(mut rows)) = v.as_object_mut().and_then(|o| o.shift_remove("rows"))
         {
             rows.iter_mut().filter_map(Value::as_object_mut).for_each(|r| r.retain(|k, v| !v.is_null() && !matches!(k.as_str(), "host" | "at_ms")));
             v["flows"] = Value::Array(rows);
@@ -785,7 +788,7 @@ impl FaultProxyMcp {
         let mut result = self.api("POST", &format!("{}/expect", self.s()), Some(p.expectations.to_string())).await?;
         // Before anything has happened, a check has neither passed nor failed: `verify` says.
         if let Some(v) = result.structured_content.as_mut().filter(|v| v["expectations"].is_array()) {
-            v["expectations"].as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut).for_each(|e| drop(e.remove("passed")));
+            v["expectations"].as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut).for_each(|e| drop(e.shift_remove("passed")));
             return Ok(CallToolResult::structured(v.take()));
         }
         Ok(result)
@@ -818,7 +821,7 @@ impl FaultProxyMcp {
             v["session"] = json!(self.current());
             if ask.arm {
                 v["armed"] = rule_summary(&v["rule"].take());
-                v.as_object_mut().map(|o| o.remove("rule"));
+                v.as_object_mut().map(|o| o.shift_remove("rule"));
             }
         }
         Ok(result)
@@ -885,7 +888,7 @@ fn once(mut result: CallToolResult) -> CallToolResult {
     }
     if let Some(v) = &mut result.structured_content {
         if result.is_error == Some(true) {
-            v.as_object_mut().map(|o| o.remove("title"));
+            v.as_object_mut().map(|o| o.shift_remove("title"));
         }
         result.content = vec![ContentBlock::text(v["detail"].as_str().filter(|_| result.is_error == Some(true)).map_or_else(|| line(v, true), str::to_string))];
     }

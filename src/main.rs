@@ -81,6 +81,10 @@ enum Command {
         /// Rules document to start with (YAML or JSON).
         #[arg(long)]
         rules: Option<PathBuf>,
+        /// A host to read, such as `api.example.com` or `*.example.com`, for the session `default`. Repeat it for more. Its writes are
+        /// blocked. A rules document has its own list, `targets`.
+        #[arg(long = "target", value_name = "HOST", conflicts_with = "rules")]
+        targets: Vec<String>,
         /// Seed for probability limits (same seed, same pattern).
         #[arg(long, default_value_t = 1)]
         seed: u64,
@@ -337,6 +341,15 @@ enum Command {
         #[arg(long, default_value_t = 30_000)]
         timeout_ms: u64,
     },
+    /// Read this host too, from now on: its requests can fail, and its writes are blocked unless the session allows them. For the
+    /// session `default` as well.
+    Read {
+        /// Such as `api.example.com`.
+        host: String,
+        /// Stop reading it instead: a write may reach the real API then.
+        #[arg(long)]
+        stop: bool,
+    },
     /// Start a new run in the session: forget its requests and counts, keep its rules. A request still on its way counts for
     /// nothing afterwards, and a write that is still arriving or held back is not sent. A session with a saved run can't: end it.
     Reset,
@@ -397,6 +410,10 @@ enum SessionAction {
         /// Rules document to start with.
         #[arg(long)]
         rules: Option<PathBuf>,
+        /// A host to read, such as `api.example.com` or `*.example.com`. Repeat it for more. Its writes are blocked. A rules document
+        /// has its own list, `targets`.
+        #[arg(long = "target", value_name = "HOST", conflicts_with = "rules")]
+        targets: Vec<String>,
         /// Seed for this session's probability limits, at most 2^53 - 1. Default: the daemon's.
         #[arg(long)]
         seed: Option<u64>,
@@ -611,11 +628,14 @@ enum CaAction {
     },
 }
 
-/// The reply of a disarm. What it lets out is said beside it, where a person looks.
+/// The reply of a disarm, or of a host added or taken away. What it lets out, and what else to know, is said beside it, where a person looks.
 fn disarmed(r: &Value) {
     print(r);
     if let Some(note) = r["note"].as_str() {
         eprintln!("WARNING: {note}");
+    }
+    for w in r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        eprintln!("WARNING: {w}");
     }
 }
 
@@ -675,7 +695,7 @@ async fn end_session(c: &Client, name: &str, har: Option<&std::path::Path>, shar
         ("run_id", run_id.map(str::to_string)),
     ]);
     let mut v = c.ok("DELETE", &format!("/v1/sessions/{name}?{query}"), None).await?;
-    let doc = v.as_object_mut().and_then(|o| o.remove("har"));
+    let doc = v.as_object_mut().and_then(|o| o.shift_remove("har"));
     if !client::is_end_summary(&v, name) {
         // Not echoed: a malformed reply can hold evidence (a partial HAR).
         anyhow::bail!("the daemon's reply is not the summary of session {name}, so the outcome is unknown (the session may have ended)");
@@ -718,11 +738,16 @@ fn read_rules(file: &std::path::Path) -> Result<String> {
     Ok(document)
 }
 
+/// A rules document that only names the hosts to read.
+fn reading(targets: &[String]) -> String {
+    json!({"version": 1, "targets": targets}).to_string()
+}
+
 /// What a fault does, in the daemon's words, and what to know about it.
 fn tell(v: &Value) {
     println!("{}", v["note"].as_str().unwrap_or_default());
     if let (Some(count), Some(of @ 1..)) = (v["matching"]["count"].as_u64(), v["matching"]["of"].as_u64()) {
-        println!("{count} of the newest {of} requests {} like this.", if count == 1 { "was" } else { "were" });
+        println!("{count} of the newest {of} requests would have matched.");
     }
     for w in v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         eprintln!("WARNING: {w}");
@@ -773,7 +798,7 @@ async fn run(cli: Cli) -> Result<()> {
     let dir = client::config_dir();
     let session = format!("/v1/sessions/{}", cli.session);
     match cli.command {
-        Command::Serve { bind, port, control_port, rules: rules_file, seed, wireguard, wg_port, upstream_proxy, upstream_ca, started_by } => {
+        Command::Serve { bind, port, control_port, rules: rules_file, targets, seed, wireguard, wg_port, upstream_proxy, upstream_ca, started_by } => {
             let upstream_ca = match upstream_ca {
                 Some(f) => {
                     let pem = std::fs::read_to_string(&f).with_context(|| format!("read {}", f.display()))?;
@@ -795,7 +820,7 @@ async fn run(cli: Cli) -> Result<()> {
             std::panic::set_hook(Box::new(log::panicked));
             let ended = {
                 let _last = log::LastLines;
-                let ended = serve(&dir, base, port, control_port, rules_file, seed, wireguard.then_some(wg_port)).await;
+                let ended = serve(&dir, base, (port, control_port), rules_file, &targets, seed, wireguard.then_some(wg_port)).await;
                 if let Err(e) = &ended {
                     log::err(format!("Error: {e:?}"));
                 }
@@ -855,7 +880,9 @@ async fn run(cli: Cli) -> Result<()> {
                     };
                     let pem = if ca { Some(std::fs::read_to_string(dir.join("ca.pem")).context("read the CA")?) } else { None };
                     let e = device::attach(&dir, &serial, port, pem.as_deref())?;
-                    println!("{serial}: proxy {} (was {:?}){}{}  — undo: fault-proxy device detach {serial}", e.proxy, e.previous_proxy,
+                    let named = if fault_proxy::doctor::pasteable(&serial) { serial.clone() } else { fault_proxy::flows::for_shell(&serial) };
+                    let dashes = if serial.starts_with('-') { "-- " } else { "" };
+                    println!("{serial}: proxy {} (was {:?}){}{}  — undo: fault-proxy device detach {dashes}{named}", e.proxy, e.previous_proxy,
                         e.reverse_port.map_or(String::new(), |p| format!(", adb reverse tcp:{p}")),
                         if e.ca_file.is_some() { ", CA in the user store" } else { "" });
                 }
@@ -968,9 +995,9 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Session { action } => {
             let c = Client::from_env(&dir)?.named("rules file");
             match action {
-                SessionAction::New { name, peer, source, port, rules: file, seed, ttl, capture_bodies, no_cache, save_run, label } => {
+                SessionAction::New { name, peer, source, port, rules: file, targets, seed, ttl, capture_bodies, no_cache, save_run, label } => {
                     anyhow::ensure!(!save_run || client::supports(&c, "saved_runs_v1").await?, "daemon does not support saved runs");
-                    let document = file.map(|f| read_rules(&f)).transpose()?;
+                    let document = file.map_or_else(|| Ok(reading(&targets)), |f| read_rules(&f))?;
                     let body = json!({"name": name, "save_run": save_run, "label": label, "client": {"wireguard_peer": peer, "source": source, "port": port}, "seed": seed, "document": document, "ttl_secs": ttl, "capture_bodies": capture_bodies, "no_cache": no_cache});
                     print(&c.ok("POST", "/v1/sessions", Some(&body.to_string())).await?);
                 }
@@ -1172,6 +1199,8 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 Command::Disarm { check: Some(name), .. } => print(&c.ok("DELETE", &format!("{session}/expect?{}", client::query(&[("name", Some(name))])), None).await?),
                 Command::Disarm { .. } => disarmed(&c.ok("DELETE", &format!("{session}/rules"), None).await?),
+                Command::Read { host, stop: true } => disarmed(&c.ok("DELETE", &format!("{session}/targets/{}", client::encode(&host)), None).await?),
+                Command::Read { host, .. } => disarmed(&c.ok("POST", &format!("{session}/targets"), Some(&json!({"host": host}).to_string())).await?),
                 Command::Flows { limit, host, outcome, path, method, status, rule, since, follow, json } => {
                     let q = fault_proxy::client::query(&[
                         ("limit", Some(limit.to_string())),
@@ -1314,7 +1343,7 @@ fn raise_file_limit() {
 }
 
 #[deny(clippy::print_stdout, clippy::print_stderr)] // they wait for the reader: use `log`
-async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port: u16, rules_file: Option<PathBuf>, seed: u64, wg_port: Option<u16>) -> Result<()> {
+async fn serve(dir: &std::path::Path, base: ProxyConfig, (port, control_port): (u16, u16), rules_file: Option<PathBuf>, targets: &[String], seed: u64, wg_port: Option<u16>) -> Result<()> {
     let bind = base.bind;
     raise_file_limit();
     match simulator::recover(dir, std::time::Duration::from_secs(3)) {
@@ -1332,7 +1361,7 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port
             }
             (rules::parse(&text).map_err(|e| anyhow::anyhow!("{}:\n{e}", f.display()))?, f.parent().map(PathBuf::from).unwrap_or_default())
         }
-        None => (rules::Document { version: 1, ..Default::default() }, PathBuf::from(".")),
+        None => (rules::parse(&reading(targets)).map_err(|e| anyhow::anyhow!("--target:\n{e}"))?, PathBuf::from(".")),
     };
     let scope = rama::graceful::Scope::new();
     let mut sessions = Sessions::new(&doc, seed, Instant::now()).map_err(anyhow::Error::msg)?;

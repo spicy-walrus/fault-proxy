@@ -155,6 +155,8 @@ pub struct SessionReply {
     started_ms: u64,
     /// The hosts it reads, as its document names them. Without any, a host counts while a rule that names it is armed.
     targets: Vec<String>,
+    /// Another number than before: its targets or which rules are armed have changed, or it is another session of that name.
+    targets_rev: u64,
     rules: Vec<crate::engine::RuleStatus>,
     /// Why not to disarm all of them unasked: a write may reach the real API then. Absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -165,6 +167,30 @@ pub struct SessionReply {
     capture_bodies: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     run_id: Option<String>,
+}
+
+/// What a session reads, once a target was added or taken away.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct TargetsReply {
+    /// The session's own list.
+    targets: Vec<String>,
+    targets_rev: u64,
+    /// Every host it reads: the same, or without a list those that its rules name.
+    hosts: Vec<String>,
+    /// What the list has gained: with the first target also the hosts that its rules name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    added: Option<Vec<String>>,
+    /// The hosts that came along with the first target, and its rules that are never served, and why.
+    warnings: Vec<String>,
+    /// A write may reach the real API from now on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<&'static str>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AddTarget {
+    host: String,
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
@@ -398,12 +424,13 @@ async fn route(req: Request, c: &Control) -> Response {
     }
     // The named session, mutably, or a 404.
     macro_rules! session {
-        ($guard:ident, $name:expr) => {
+        ($guard:ident, $name:expr) => {{
+            let missing = $guard.missing($name);
             match $guard.get_mut($name) {
                 Some(s) => s,
-                None => return problem(StatusCode::NOT_FOUND, format!("no session {}", $name)),
+                None => return problem(StatusCode::NOT_FOUND, missing),
             }
-        };
+        }};
     }
 
     if let ["v1", "sessions", name, ..] = segments.as_slice()
@@ -445,7 +472,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 ca_sha256: fingerprint(shared.ca.cert_der()),
                 sessions,
                 orphaned_flows,
-                features: vec!["har_share".into(), "flow_stream".into(), "saved_runs_v1".into(), "devices".into(), "change_answer".into(), "fail".into(), "show".into(), "disarm_if_safe".into()],
+                features: vec!["har_share".into(), "flow_stream".into(), "saved_runs_v1".into(), "devices".into(), "change_answer".into(), "fail".into(), "show".into(), "disarm_if_safe".into(), "targets_change".into()],
                 started_by: shared.config.started_by.clone(),
                 open_connections,
                 active_sessions,
@@ -624,6 +651,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 client: s.client.clone(),
                 started_ms: s.flows.started_unix_ms(),
                 targets: s.engine.targets().to_vec(),
+                targets_rev: s.engine.targets_rev,
                 rules: s.engine.rules(),
                 if_all_undone: s.engine.if_all_undone().map(str::to_string),
                 expectations: s.engine.verify(),
@@ -632,6 +660,45 @@ async fn route(req: Request, c: &Control) -> Response {
                 capture_bodies: s.capturing(),
                 run_id: s.engine.recording.as_ref().map(|r| r.id.clone()),
             }))
+        }
+        (&Method::POST | &Method::DELETE, ["v1", "sessions", name, "targets", which @ ..]) if which.len() == usize::from(method == Method::DELETE) => {
+            let host = match which {
+                [host] => crate::flows::percent_decode(host).unwrap_or_default(),
+                _ => match serde_json::from_slice::<AddTarget>(&body) {
+                    Ok(add) => add.host,
+                    Err(e) => return problem(StatusCode::BAD_REQUEST, format!("not a host to read, as {{\"host\": \"api.example.com\"}}: {e}")),
+                },
+            };
+            let adds = which.is_empty();
+            if adds && host.starts_with('*') {
+                return problem(StatusCode::UNPROCESSABLE_ENTITY, format!("{host:?}: one host at a time while a session runs. A wildcard goes into the targets it starts with"));
+            }
+            if adds && let Some(why) = rules::host_problem(&host) {
+                return problem(StatusCode::UNPROCESSABLE_ENTITY, format!("{host:?}: {why}"));
+            }
+            let mut g = sessions!();
+            let engine = &mut session!(g, name).engine;
+            let there = engine.has_target(&host);
+            if !adds && !there {
+                return problem(StatusCode::NOT_FOUND, format!("{host} is no target of session {name}"));
+            }
+            if query_param(&query, "rev").is_some_and(|rev| rev != engine.targets_rev.to_string()) {
+                return problem(StatusCode::CONFLICT, format!("the targets or rules of session {name} are not what they were: look again"));
+            }
+            // More hosts can also let a write out, where some are allowed: a rule for any host sends it on, or is used up by a request to the new one.
+            let note = if adds { (!there && engine.grants_writes()).then_some("Added, a write may reach the real API.") } else { Some(crate::engine::UNDONE) };
+            if query_param(&query, "if_safe").is_some() && let Some(why) = note {
+                return problem(StatusCode::CONFLICT, why);
+            }
+            let added = if adds { Some(engine.add_target(&host)) } else { engine.remove_target(&host); None };
+            shared.retarget();
+            let mut warnings = engine.idle_rules();
+            // Nobody asked for these: a rule named them, perhaps an agent's, and they stay when it is undone.
+            let brought: Vec<&str> = added.iter().flatten().map(String::as_str).filter(|h| !crate::engine::same_host(h, &host)).collect();
+            if !brought.is_empty() {
+                warnings.insert(0, format!("Also read from now on, as rules name them: {}", brought.join(", ")));
+            }
+            reply(StatusCode::OK, json!(TargetsReply { targets: engine.targets().to_vec(), targets_rev: engine.targets_rev, hosts: engine.hosts(), added, warnings, note }))
         }
         (&Method::GET, ["v1", "sessions", name, "rules"]) => {
             // Copied out under the lock, checked after it: every proxied request needs this lock.
@@ -719,7 +786,7 @@ async fn route(req: Request, c: &Control) -> Response {
             Ok(doc) => {
                 let mut g = sessions!();
                 let s = session!(g, name);
-                let mut warnings = s.engine.arm_warnings(&doc);
+                let mut warnings = s.engine.arm_warnings(&doc, name);
                 warnings.extend(std::str::from_utf8(&body).map(crate::yaml::warnings).unwrap_or_default());
                 match s.engine.arm_all(doc.rules, doc.expect, now) {
                     Ok(ids) => {
@@ -840,7 +907,7 @@ async fn route(req: Request, c: &Control) -> Response {
             match found {
                 Some(c) => reply(StatusCode::OK, serde_json::to_value(c.redacted_again(&keys)).unwrap_or_default()),
                 None if !capturing => problem(StatusCode::NOT_FOUND, format!("session {name} keeps no answers: turn capture on, and make the app ask again")),
-                None => problem(StatusCode::NOT_FOUND, format!("no captured body for flow {id}: only forwarded JSON responses up to 256 KB, last 50 kept")),
+                None => problem(StatusCode::NOT_FOUND, format!("no captured body for flow {id}: only the API's own JSON answers up to 256 KB are kept, the last 50, and none slowed by down_kbps")),
             }
         }
         (&Method::POST, ["v1", "sessions", name, "flows", id, "change"]) => {
@@ -868,7 +935,7 @@ async fn route(req: Request, c: &Control) -> Response {
             }
             if change.body.is_some() && kept.is_none() {
                 return problem(StatusCode::CONFLICT, if capturing {
-                    format!("no answer is kept for flow {id}, so only its status can be changed: only the last 50 forwarded JSON answers up to 256 KB are")
+                    format!("no answer is kept for flow {id}, so only its status can be changed: only the API's own JSON answers up to 256 KB are, the last 50, and none slowed by down_kbps")
                 } else {
                     format!("session {name} doesn't keep answers: turn it on (CLI: capture on), then make the app ask again")
                 });
@@ -890,7 +957,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 (_, _, true) => "every request like it is answered with this and not sent, until you undo it: an app may retry after an error",
                 (_, _, false) => "the next request like it is answered with this and not sent; the one after that goes to the API, if allow_writes allows it",
             };
-            let mut out = ChangeReply { how: if instead { "instead" } else { "next_answer" }, until_undone, note: format!("{note}{}", if json_edited { ". The JSON arrives on one line, its keys may come in another order." } else { "" }), rule: rule.clone(), id: None, arm: None, replaced: None };
+            let mut out = ChangeReply { how: if instead { "instead" } else { "next_answer" }, until_undone, note: format!("{note}{}", if json_edited { ". The JSON arrives on one line." } else { "" }), rule: rule.clone(), id: None, arm: None, replaced: None };
             if !change.arm {
                 return reply(StatusCode::OK, json!(out));
             }
@@ -1232,6 +1299,7 @@ fn check_query(method: &Method, segments: &[&str], query: &str) -> Result<(), St
         (&Method::POST, ["v1", "sessions", _, "wait"]) => &["since"],
         (&Method::POST, ["v1", "sessions", _, "rules"]) => &["position"],
         (&Method::DELETE, ["v1", "sessions", _, "rules", _]) => &["arm", "if_safe"],
+        (&Method::POST, ["v1", "sessions", _, "targets"]) | (&Method::DELETE, ["v1", "sessions", _, "targets", _]) => &["if_safe", "rev"],
         (&Method::DELETE, ["v1", "sessions", _, "expect"]) => &["name"],
         _ => &[],
     };

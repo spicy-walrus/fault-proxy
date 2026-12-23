@@ -9,6 +9,10 @@ export interface About {
   peer: string | null;
   /** The address this Mac sends from now. With a VPN on, that is the VPN's. */
   address: string | null;
+  /** The hosts it was told to read. Without any it reads those that its rules name. */
+  targets: string[];
+  /** Which state of them this is. null: this zesty can't change them while it runs. */
+  rev: number | null;
 }
 
 export interface Step {
@@ -79,7 +83,7 @@ export function ways(session: string, proxy: string, about: About): Way[] {
         steps: [
           {
             title: "Connect it",
-            does: "Start the Simulator first. This trusts the certificate in it and sends the hosts that this session’s rules name to zesty. Everything else goes on as before.",
+            does: "Start the Simulator first. This trusts the certificate in it and sends the hosts that this session reads to zesty. Everything else goes on as before.",
             command: `fault-proxy${of} simulator attach --ca`,
           },
           { title: "Open your app in the Simulator", does: OPEN },

@@ -145,12 +145,14 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 66. A changed write is answered here and does not reach the API. A copy with a masked value left in it is refused.
 67. A change can be returned as a rule to keep, with `{id}` in its path and nothing armed. The two can be armed side by side.
 68. A saved run holds neither the host nor the path of a change.
-69. A session that keeps answers asks for uncompressed ones and keeps them, whatever the app asked for. Others ask as the app did.
+69. A session that keeps answers asks for uncompressed ones and keeps them, late ones too, whatever the app asked for. Others ask as the app did, and so does an answer sent at a set speed, which isn't kept.
 70. An edit in a list lands on the item that was edited, or the answer passes unchanged with a reason. Rows with hidden values
     can't be reordered.
 71. Numbers that an editor in JavaScript rounds are not edits, and reach the app as the API sent them.
 72. An app that revalidates gets the change, not a 304. A request for a range keeps its `Accept-Encoding`.
 73. A write changed to a status of 400 or more is never sent, however often the app retries, until it is undone.
+133. A slowed answer can be changed. A changed answer keeps the order of its keys.
+134. An answer asked for before capture was turned off is never kept, also when it is on again by the time it comes.
 74. A change that no rule of its session could make is refused.
 75. A later change for the same request replaces the earlier one if neither has an id of its own, and says so. A new field whose parent is gone is not added.
 
@@ -185,6 +187,10 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 87. A target, `match.host` or `allow_writes.host` that is no host name is refused, with the right form, in a document, a rule and an expectation.
     The daemon and the JSON Schema accept and refuse the same documents (`tests/rules-corpus/`).
 88. `verify` and `session end` give no pass without an expectation, and say how many requests they rest on.
+132. Adding a host to a running session warns if the session lets any write through, and else lets none out, in sessions made at random (`tests/says.rs`).
+131. A session that runs is given hosts to read, `default` too. The first takes in those that its rules name; taking one away warns, and a yes holds only for the targets and rules as they were. An open connection or upload to it is left to `allow_writes`.
+130. `serve` and `session new` take the hosts to read as `--target HOST`, not beside a rules file.
+129. Whoever asks for a session that has run out is told if a write may be real since.
 128. Undoing with `if_safe` is refused, and changes nothing, in a session that has `allow_writes` or no `targets`, for every rule: also one for a read, a used-up and an expired one.
 127. Ending a session, by hand or by its ttl, warns if a host of its own is read by no other session, in whatever spelling, or if any other session has `allow_writes`.
 126. A rule with `to` says only where it goes, not whose API is there.
@@ -197,6 +203,8 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 120. A wait keeps its session from ending when idle for as long as it runs, but not once its caller has gone.
 89. A `wait` for 0 requests, with an unknown field or with a `since` that is no number is refused.
 90. A request over 8 MB gets a 413 and a flow, is not sent on, and counts for expectations.
+135. A connection passed on unread ends when nothing has moved on it for 30 minutes in either direction, also when the app has closed its side. A late answer before that arrives, and starts the time again.
+136. While 256 requests of one address are still sending their body, one more with a body gets a 503 and a `blocked` flow. A request without a body, another address and this machine's own are served.
 
 ## Late first bytes over WireGuard
 

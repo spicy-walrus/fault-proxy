@@ -115,6 +115,9 @@ pub struct BodyCheck {
     /// An object with exactly this many fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<usize>,
+    /// An object, whatever is in it. Not in the format: only a changed answer asks for it, beside `exists`.
+    #[serde(skip)]
+    pub object: bool,
 }
 
 /// A value that was given, if only `null`.
@@ -143,6 +146,7 @@ impl BodyCheck {
         self.exists.is_none_or(|e| found.is_some() == e)
             && self.equals.as_ref().is_none_or(|want| found.is_some_and(|found| alike(found, want, &same_number)))
             && self.fields.is_none_or(|n| found.and_then(Value::as_object).is_some_and(|o| o.len() == n))
+            && (!self.object || found.is_some_and(Value::is_object))
     }
 }
 
@@ -577,7 +581,7 @@ fn check_forward(fw: &Forward) -> Vec<String> {
 
 /// Why `text` can never equal the host of a request: it isn't a name, `*.` and a name, or an IP address. A target like
 /// that would leave its host unread and its writes unblocked. The value itself is not echoed, as a URL can hold a password.
-fn host_problem(text: &str) -> Option<String> {
+pub(crate) fn host_problem(text: &str) -> Option<String> {
     if is_host(text) {
         return None;
     }

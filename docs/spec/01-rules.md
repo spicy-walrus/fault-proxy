@@ -27,7 +27,7 @@ or an answer pasted into it with its quoted keys. **One exception:** beside or b
 **In a mock file** (`body_file`), `serve --rules` sends every number as written. `arm` and `session new` send the file's JSON along, where `12.50` becomes
 `12.5` and an id of more than 19 digits may become another one: they warn, and so does `lint`.
 
-**List the hosts in `targets`.** In a session without any, a host counts as a target only while a rule that names it is armed: before and after that its
+**List the hosts in `targets`,** or without a file: `--target HOST` on `serve` and `session new`, `fault-proxy read HOST` while it runs. In a session without any, a host counts as a target only while a rule that names it is armed: before and after that its
 requests go by unread, past the write block too. A rule that will never see a request is armed all the same, with a warning in the reply.
 
 ## Evaluation
@@ -39,7 +39,8 @@ requests go by unread, past the write block too. A rule that will never see a re
 - If nothing matches: safe methods are forwarded; non-safe methods hit the write block (see overview).
 - The write block comes before rules that would reach the real backend: a write to a target host skips any
   `forward`, `throttle`, `pass`, or `fail` of kind `truncate` / `slow_body` unless an `allow_writes` entry
-  permits it (the rule is not used up). A `forward` with [`to`](#to--another-server) is the exception: it stops the
+  permits it (the rule is not used up). A session takes its `allow_writes` only when it is made, from the document of
+  `session new` or `serve --rules`: neither `arm` nor `fail` adds one. A `forward` with [`to`](#to--another-server) is the exception: it stops the
   write there. Rules that answer locally (`respond`, `block`, other `fail` kinds)
   apply to writes as usual.
 
@@ -124,7 +125,8 @@ pointer is missing, the body is over 8 MB or ends with an error), the original i
 first, then the rest) and the flow is marked `rewrite-skipped`; the rule's `on_error: fail` turns that into a 502.
 A body that fails `only_if` is passed on the same way.
 The flow's `reason` says why. For a `merge` or `set`, the backend is asked for an uncompressed reply
-(`Accept-Encoding: identity`), whatever the app asked for. If it compresses anyway, the rewrite can't be done.
+(`Accept-Encoding: identity`), whatever the app asked for. The new body keeps the order of its keys, on one
+line. If it compresses anyway, the rewrite can't be done.
 A request with a `Range` keeps the app's own `Accept-Encoding`, or a resumed download would join two different files. A HEAD
 reply has no body, so only `status` and `headers` apply.
 
@@ -239,6 +241,8 @@ run summary aggregates these per rule and per session.
 
 **A request with a body over 8 MB is answered with 413** and `blocked`, with a `reason`, whatever the rules and `allow_writes` say: fault-proxy
 reads a request whole before it decides, and 8 MB is the most it reads. It counts for expectations and `wait`, except those that check its body.
+While 256 requests from one address are still sending their body, one more with a body gets a 503 in the same way. That bounds the memory for half-sent bodies of each address, and nothing else.
+This machine's own addresses have no such limit. To a daemon in a container, everything on the machine it runs on is one address, and not its own.
 
 **WebSockets don't work on a target yet.** The upgrade is passed on, but no message after it: the app may see `101`, then nothing, or
 a 502 from an API that speaks HTTP/2. The flow's `reason` says so. Leave a host out of `targets` if the app needs its WebSocket.

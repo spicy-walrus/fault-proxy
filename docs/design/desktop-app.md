@@ -196,7 +196,7 @@ flowchart TD
 
 ### Adding a device
 
-One question, "What are you testing?", picks the guide. Setup ends on proof, a decrypted request from that device, and never on a
+One question, "Where does your app run?", picks the guide ("What are you testing?" with a zesty that can't be told what to read). Setup ends on proof, a decrypted request from that device, and never on a
 Done button.
 
 ```mermaid
@@ -286,12 +286,13 @@ hosts and ask first, run only scripts the user picked, and not offer active scan
 
 Each outcome has a shape that can be named without its colour, and the word is always beside it. **Solid: zesty did it.
 Outline: it didn't.** The shapes and words are the same in every mood and edition. Every solid shape also has a thin edge in the mood's
-text colour, so it stands out on any background. An outcome the app doesn't know keeps the API's word and gets no shape, never the nearest one.
+text colour, so it stands out on any background. An outcome the app doesn't know keeps the API's word and gets no shape, never the nearest one. The details of a request also give zesty's own reason, where it has one.
 
 | Shown as | API outcome | Meaning | Shape | Colour |
 |---|---|---|---|---|
 | forwarded | `forwarded` | It went to the real API and back, untouched | Plain arrow, outline | `--fwd` |
 | served | `served` | zesty answered. The real API was never called | Citrus wedge | `--srv` |
+| answer failed | `answer-failed` | zesty couldn't make the answer that its rule describes, so the app got a 500. The real API was not called | Page, crossed out | `--srv` |
 | rewritten | `rewritten` | A real answer, changed on the way back | Two halves, slipped | `--srv` |
 | rewrite skipped | `rewrite-skipped` | The change could not be made, so the app got the real answer, untouched | Two halves, not slipped, outline | `--srv` |
 | rewrite failed | `rewrite-failed` | The change could not be made, and the rule says to fail then: the app got a 502 | One half left, the other crossed out | `--srv` |
@@ -326,11 +327,30 @@ that a session that isn't open has new requests. ⌘1 to ⌘9 and the arrow keys
 first screen again, with a way back. Below 760 px, folded by hand, or beside an open sheet in a window under 1120 px, only the icons are left.
 All of it comes from three requests every two seconds, however many sessions there are, and none of them keeps a session from expiring.
 
+## Which API is tested
+
+Without a host to read, zesty lets everything pass by, and there is nothing to fail or change. So the first screen asks "Which address does your app talk to?" above
+the six choices. A pasted link will do. zesty forgets its hosts when it is started again, so the app remembers the last five, on this Mac only, and offers each with
+one press; none is added by itself, and one taken away is forgotten. It can be skipped, as many testers don't know the
+address: once the app is connected, the empty list shows the hosts it didn't read, each with **Read it** (also those it refused: unread, zesty connects to no private address), and the details of an unread request have "Read this host".
+Both say that what an app changed at a host that passed by really happened. In all three places the host goes to the session that is open, `default` too, and the app says what follows:
+"zesty reads api.example.com now, and blocks every write there that this session doesn't allow."
+
+- **Nothing is asked if no write can get out by it.** If the session allows some writes, a further host can let one out (it may use up a one-time fault), and zesty
+  refuses until the person has said yes. "Stop reading", under "Connect a device", always asks. A yes is for the hosts as they were on screen (`targets_rev`).
+- **What is said of reading is never kept.** zesty forgets its hosts when it is started again, and anybody may take one away. So every such sentence is made from what the
+  session reads now, asked for each second, and none is shown while zesty doesn't answer. If a host that this window has seen read isn't any more, that comes first, above
+  everything: "zesty doesn't read api.example.com any more, so a write there may reach the real API", with "Read it again". After a restart the question stands there again.
+- The daemon doesn't tell whether a session allows some writes, so no sentence claims that all are blocked. The end of a session is told with zesty's own words about what it lets out.
+- **It ends the question at Undo.** In a session without hosts of its own, that question offers "Undo, and go on reading": zesty takes in the hosts that the rules name,
+  and then undoes without a warning, as their writes stay blocked.
+- A zesty that can't change its hosts while it runs (no `targets_rev`) gets none of this.
+
 ## What is armed
 
 "4 armed" at the top (it is there while the session has any rule, used-up ones too) opens a list of every rule in the session, whoever armed it: one plain sentence, the same that `fail`, the MCP server and `rules armed` say, who armed it, how
 often it was used, and which request used it last. Rules that do nothing any more, used up or out of time, stand below. **Undo** works at once for a rule of this window. It asks first, and says why, for one from a rules file or from somebody
-else, and for any rule that keeps a write from the real API, with the daemon's own reason (`if_undone`). The Undo that stands there right after arming asks the same way for such a rule, and for one that couldn't be looked at. Closing the app, which undoes its own, says it too. A used-up rule of the app's own is taken away by itself, but not one that still keeps writes in: that one stays until the app is closed. **When the app can't ask,** as it is quit from the Dock, by logging out or by a crash, such a rule, or one it couldn't look at, stays armed and the next start asks about it; until then `rules armed` shows it, armed by zesty Studio. The others are undone; after a crash the next start shows them, with Undo. It undoes only the arming that was on screen. Who armed a rule is what a program calls itself: a label, no proof.
+else, and for any rule that keeps a write from the real API, with the daemon's own reason (`if_undone`). The Undo that stands there right after arming asks the same way for such a rule, and for one that couldn't be looked at. Closing the app, which undoes its own, says it too. A used-up rule of the app's own is taken away by itself, but not one that still keeps writes in: that one stays until the app is closed, or until **Undo the used-up ones** is pressed ("Undo yours", if others have some too): one question for all, and not for one whose request still waits. It takes in what the app's list has from an earlier start. **When the app can't ask,** as it is quit from the Dock, by logging out or by a crash, such a rule, or one it couldn't look at, stays armed and the next start asks about it; until then `rules armed` shows it, armed by zesty Studio. The others are undone; after a crash the next start shows them, with Undo. It undoes only the arming that was on screen. Who armed a rule is what a program calls itself: a label, no proof.
 
 A request that has no answer yet stands above the list, with how long it has waited and the rule that holds it.
 

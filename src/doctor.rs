@@ -117,9 +117,9 @@ pub async fn run(dir: &Path, client: Result<&Client, &anyhow::Error>, binary: &P
         Err(e) => Err(daemon_problem(e)),
     };
     let client = client.ok();
-    let (main, daemon) = match main {
-        Ok((proxy, port)) => (Some(port), good(Kind::Daemon, "daemon", format!("running, proxy {proxy}"))),
-        Err(problem) => (None, problem),
+    let (main, proxy, daemon) = match main {
+        Ok((proxy, port)) => (Some(port), Some(proxy.clone()), good(Kind::Daemon, "daemon", format!("running, proxy {proxy}"))),
+        Err(problem) => (None, None, problem),
     };
     out.push(daemon);
     out.extend(files(dir));
@@ -133,15 +133,18 @@ pub async fn run(dir: &Path, client: Result<&Client, &anyhow::Error>, binary: &P
     }
     let ports = ports.as_deref();
     let lan = lan_ip();
+    let seen: Option<Vec<Device>> = match (client, main) {
+        (Some(c), Some(_)) => c.ok("GET", "/v1/devices", None).await.ok().and_then(|v| serde_json::from_value::<DevicesReply>(v).ok()).map(|r| r.devices),
+        _ => None,
+    };
     if cfg!(target_os = "macos") {
         out.push(mac_proxy(&run_cmd("scutil", &["--proxy"]).await.unwrap_or_default()));
-        out.push(firewall(binary).await);
+        if !only_here(proxy.as_deref(), seen.as_deref()) {
+            out.push(firewall(binary).await);
+        }
     }
     // A daemon that can't answer (an older one, or a file it can't read) has nothing to add.
-    let seen: Vec<Device> = match (client, main) {
-        (Some(c), Some(_)) => c.ok("GET", "/v1/devices", None).await.ok().and_then(|v| serde_json::from_value::<DevicesReply>(v).ok()).map_or_else(Vec::new, |r| r.devices),
-        _ => Vec::new(),
-    };
+    let seen = seen.unwrap_or_default();
     let journal = crate::device::journal(dir);
     // Attached emulators that aren't there now, with what has their serial instead.
     let mut away: Vec<(&crate::device::Entry, String)> = Vec::new();
@@ -225,7 +228,7 @@ fn has_reverse(list: &str, port: u16) -> bool {
 }
 
 /// Whether text from a device may stand in a command someone will paste: nothing a shell would act on.
-fn pasteable(text: &str) -> bool {
+pub fn pasteable(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || ".:_-[]".contains(c))
 }
 
@@ -366,6 +369,13 @@ fn simulator_route(journal: anyhow::Result<Option<simulator::Journal>>, held: bo
         out.push(bad(Kind::SimulatorRoute, NAME, Status::Warn, "A Simulator route was not undone.", format!("changes to {} not undone", j.service), "").run(DETACH));
     }
     out.into_iter().map(|c| c.on("simulator".into())).collect()
+}
+
+/// Whether the daemon is reached from this machine alone, so that no firewall matters: its proxy, and no phone over
+/// WireGuard, which always listens to the network. False when it didn't say.
+fn only_here(proxy: Option<&str>, seen: Option<&[Device]>) -> bool {
+    proxy.and_then(|p| p.parse::<std::net::SocketAddr>().ok()).is_some_and(|p| p.ip().is_loopback())
+        && seen.is_some_and(|seen| !seen.iter().any(|d| d.kind == DeviceKind::Wireguard && d.session.is_some()))
 }
 
 async fn firewall(binary: &Path) -> Check {
@@ -551,6 +561,29 @@ pub fn as_json(checks: Vec<Check>) -> Value {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_firewall_matters_only_to_what_the_network_can_reach() {
+        let phone = |kind: &str, session: Option<&str>| -> Vec<Device> {
+            let mut d = serde_json::json!({"id": "x:1", "kind": kind, "shared": false, "ca_placed": false, "open_connections": 0});
+            if let Some(session) = session {
+                d["session"] = session.into();
+            }
+            vec![serde_json::from_value(d).unwrap()]
+        };
+        for proxy in ["127.0.0.1:8899", "[::1]:8899"] {
+            assert!(only_here(Some(proxy), Some(&[])), "{proxy}");
+        }
+        let here = Some("127.0.0.1:8899");
+        assert!(only_here(here, Some(&phone("port", Some("lane")))));
+        assert!(only_here(here, Some(&phone("wireguard", None))), "the daemon runs without --wireguard");
+        assert!(!only_here(here, Some(&phone("wireguard", Some("default")))));
+        assert!(!only_here(here, None), "it didn't say");
+        assert!(!only_here(None, Some(&[])), "it doesn't run");
+        for open in ["0.0.0.0:8899", "192.0.2.1:8899", "[::]:8899"] {
+            assert!(!only_here(Some(open), Some(&[])), "{open}");
+        }
+    }
 
     #[test]
     fn android_proxy_flags_stale_and_dead_settings() {

@@ -95,7 +95,7 @@ async fn find(client: &Client, limit: Duration) -> Daemon {
                 };
                 // One request for all of them, and it keeps none from expiring.
                 let counts = match tokio::time::timeout(limit, client.call("GET", "/v1/sessions", None)).await {
-                    Ok(Ok((200, v))) => v["sessions"].as_array().into_iter().flatten().map(|s| json!({"name": s["name"], "armed": s["armed"], "flows": s["flows"]})).collect(),
+                    Ok(Ok((200, v))) => v["sessions"].as_array().into_iter().flatten().map(|s| json!({"name": s["name"], "armed": s["armed"], "flows": s["flows"], "hosts": s["hosts"]})).collect(),
                     _ => Vec::new(),
                 };
                 Daemon::Connected { address, version, proxy, sessions, devices, counts }
@@ -456,6 +456,8 @@ fn older(rule: &Value) -> bool {
 struct Closing {
     /// How many can still fail a request.
     count: usize,
+    /// How many are used up.
+    used: usize,
     why: Vec<String>,
     /// Why no more is known.
     silent: bool,
@@ -466,7 +468,7 @@ struct Closing {
 async fn closing_undoes(client: &Client, faults: &Faults, limit: Duration) -> Closing {
     let end = tokio::time::Instant::now() + limit;
     let left = waiting(client, faults, end).await;
-    let mut closing = Closing { count: left.iter().filter(|w| w.live).count(), why: left.iter().filter_map(|w| w.why.clone()).collect(), silent: left.iter().any(|w| w.silent), older: left.iter().any(|w| w.older) };
+    let mut closing = Closing { count: left.iter().filter(|w| w.live).count(), used: left.iter().filter(|w| !w.live).count(), why: left.iter().filter_map(|w| w.why.clone()).collect(), silent: left.iter().any(|w| w.silent), older: left.iter().any(|w| w.older) };
     let mut told: HashSet<&str> = left.iter().filter(|w| w.why.is_some()).map(|w| w.entry.session.as_str()).collect();
     // Together they may let out more than each alone. Where one is unknown, that is said already.
     let sessions: std::collections::BTreeSet<&str> = left.iter().map(|w| w.entry.session.as_str()).collect();
@@ -537,6 +539,12 @@ async fn waiting(client: &Client, faults: &Faults, end: tokio::time::Instant) ->
 #[tauri::command]
 async fn left(faults: State<'_, Faults>) -> Result<Vec<Entry>, Problem> {
     Ok(waiting(&client(), &faults, tokio::time::Instant::now() + Duration::from_secs(5)).await.into_iter().filter(|w| w.live && !w.silent).map(|w| w.entry).collect())
+}
+
+/// All that this copy has in its journal here, used up or not: closing will ask about them. `left` gives only those that can still be met.
+#[tauri::command]
+fn own(faults: State<'_, Faults>) -> Vec<Entry> {
+    faults.at(&client())
 }
 
 /// A rule that an earlier run left armed, as it could not ask. `Earlier` in rules.ts.
@@ -685,6 +693,69 @@ struct About {
     port: Option<u64>,
     peer: Option<String>,
     address: Option<std::net::IpAddr>,
+    /// The hosts it was told to read. Without any it reads those that its rules name.
+    targets: Vec<String>,
+    /// Which state of them this is. None: this daemon can't change them while it runs.
+    rev: Option<u64>,
+}
+
+/// What came of `read_host`. `Read` in reads.ts.
+#[derive(serde::Serialize, Debug, PartialEq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum Read {
+    Done { targets: Vec<String>, rev: Option<u64>, added: Vec<String> },
+    /// Nothing was changed: a write may get out by it, and nobody was told.
+    Ask { why: String },
+    /// Nothing was changed: the hosts aren't those that the person saw, or the session is another one.
+    Changed,
+}
+
+fn texts(list: &Value) -> Vec<String> {
+    list.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+}
+
+/// Have `session` read `host`, or `stop` it. `rev`: the person was told that a write may get out by it and said yes, when the hosts were at that
+/// state. Without it the daemon refuses if one may, and that is what to ask with. Stopping is always asked about first.
+async fn read_in(client: &Client, session: &str, host: &str, stop: bool, rev: Option<u64>) -> Result<Read, Problem> {
+    fault_proxy::sessions::check_name(session).map_err(|_| Problem::Refused)?;
+    if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_*:".contains(&b)) || stop && rev.is_none() {
+        return Err(Problem::Refused);
+    }
+    let targets = format!("/v1/sessions/{session}/targets");
+    let guard = rev.map_or("if_safe=1".into(), |rev| format!("rev={rev}"));
+    let done = if stop {
+        ask(client, "DELETE", &format!("{targets}/{host}?{guard}"), None).await?
+    } else {
+        ask(client, "POST", &format!("{targets}?{guard}"), Some(&json!({ "host": host }).to_string())).await?
+    };
+    match done {
+        (200, s) => Ok(Read::Done { targets: texts(&s["targets"]), rev: s["targets_rev"].as_u64(), added: texts(&s["added"]) }),
+        (409, _) if rev.is_some() => Ok(Read::Changed),
+        (409, refused) => Ok(Read::Ask { why: refused["detail"].as_str().unwrap_or(MAY).into() }),
+        (404, _) if stop => Ok(Read::Changed),
+        (404, _) => Err(Problem::Ended),
+        (400..500, _) => Err(Problem::Refused),
+        _ => Err(Problem::Unsure),
+    }
+}
+
+/// What the end of `session` lets out, in the daemon's words. None: nothing, or it doesn't say.
+async fn ended_in(client: &Client, session: &str) -> Option<String> {
+    fault_proxy::sessions::check_name(session).ok()?;
+    match ask(client, "GET", &format!("/v1/sessions/{session}"), None).await {
+        Ok((404, s)) => s["detail"].as_str()?.strip_prefix(&format!("no session {session}. ")).map(str::to_string),
+        _ => None,
+    }
+}
+
+#[tauri::command]
+async fn ended(session: String) -> Option<String> {
+    ended_in(&client(), &session).await
+}
+
+#[tauri::command]
+async fn read_host(session: String, host: String, stop: bool, rev: Option<u64>) -> Result<Read, Problem> {
+    read_in(&client(), &session, &host, stop, rev).await
 }
 
 async fn about_in(client: &Client, session: &str) -> Result<(u64, About), Problem> {
@@ -693,7 +764,7 @@ async fn about_in(client: &Client, session: &str) -> Result<(u64, About), Proble
         (200, s) => {
             // The address on the default route. Nothing is sent: connecting a UDP socket only picks one.
             let address = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|s| s.connect("192.0.2.1:9").and(s.local_addr())).ok().map(|a| a.ip());
-            let about = About { port: s["client"]["port"].as_u64(), peer: s["client"]["wireguard_peer"].as_str().map(str::to_string), address };
+            let about = About { port: s["client"]["port"].as_u64(), peer: s["client"]["wireguard_peer"].as_str().map(str::to_string), address, targets: texts(&s["targets"]), rev: s["targets_rev"].as_u64() };
             Ok((s["started_ms"].as_u64().unwrap_or_default(), about))
         }
         (404, _) => Err(Problem::Ended),
@@ -766,7 +837,7 @@ fn main() {
             app.manage(Faults { earlier: Mutex::new(earlier), journal: Mutex::new(journal), ..Default::default() });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![daemon, watch, agents, armed, disarm, held, check, arm, undo, tidy, left, earlier, close, stay, editing, about, answer::answer, answer::compare, answer::keep, answer::change])
+        .invoke_handler(tauri::generate_handler![daemon, watch, agents, armed, disarm, held, check, arm, undo, tidy, left, own, read_host, ended, earlier, close, stay, editing, about, answer::answer, answer::compare, answer::keep, answer::change])
         .build(tauri::generate_context!())
         .expect("zesty Studio could not start")
         .run(|app, event| {
@@ -840,7 +911,7 @@ pub(crate) mod tests {
             {"id": "wireguard:p", "kind": "wireguard", "session": "p", "names": ["p"], "open_connections": 0, "connected_ms_ago": 400_000, "handshake_ms_ago": 179_999},
             {"id": "wireguard:q", "kind": "wireguard", "names": ["q"], "open_connections": 0, "handshake_ms_ago": 180_000},
         ]});
-        let sessions = json!({"sessions": [{"name": "phone", "armed": 2, "flows": 9, "client": {"source": "192.0.2.1"}}]});
+        let sessions = json!({"sessions": [{"name": "phone", "armed": 2, "flows": 9, "hosts": ["h.test"], "client": {"source": "192.0.2.1"}}]});
         let (daemon, requests) = answered(vec![(200, health(&["flow_stream"])), (200, devices), (200, sessions)], async |c| find(&c, Duration::from_secs(5)).await);
         let Daemon::Connected { devices, counts, .. } = daemon else { panic!("{daemon:?}") };
         assert_eq!(devices, [
@@ -849,7 +920,7 @@ pub(crate) mod tests {
             json!({"session": "p", "names": ["p"], "kind": "wireguard", "on": true, "seen_ms": 179_999}),
             json!({"session": null, "names": ["q"], "kind": "wireguard", "on": false, "seen_ms": 180_000}),
         ]);
-        assert_eq!(counts, [json!({"name": "phone", "armed": 2, "flows": 9})]);
+        assert_eq!(counts, [json!({"name": "phone", "armed": 2, "flows": 9, "hosts": ["h.test"]})]);
         assert_eq!(asked(&requests), ["GET /v1/health", "GET /v1/devices", "GET /v1/sessions"], "however many sessions there are");
         // An error there is no reason to lose the daemon.
         let (daemon, _) = answered(vec![(200, health(&["flow_stream"])), (500, json!({"error": "x"})), (500, json!({}))], async |c| find(&c, Duration::from_secs(5)).await);
@@ -882,7 +953,7 @@ pub(crate) mod tests {
     fn one_that_cannot_is_old() {
         assert!(matches!(found(Some((200, health(&["har_share"])))).0, Daemon::Old { version, .. } if version == "9.9.9"));
         let mut before_features = health(&[]);
-        before_features.as_object_mut().unwrap().remove("features");
+        before_features.as_object_mut().unwrap().shift_remove("features");
         assert!(matches!(found(Some((200, before_features))).0, Daemon::Old { .. }));
     }
 
@@ -1297,15 +1368,15 @@ pub(crate) mod tests {
             closing
         }).0;
         let marked = json!({"if_undone": GONE});
-        assert_eq!(says(json!([rule("studio-1", marked.clone()), rule("studio-2", marked)]), Some((200, json!({"rules": plain(), "if_all_undone": GONE})))), Closing { count: 2, why: vec![GONE.into()], silent: false, older: false }, "once");
+        assert_eq!(says(json!([rule("studio-1", marked.clone()), rule("studio-2", marked)]), Some((200, json!({"rules": plain(), "if_all_undone": GONE})))), Closing { count: 2, used: 0, why: vec![GONE.into()], silent: false, older: false }, "once");
         assert_eq!(says(plain(), Some((200, json!({"rules": plain(), "if_all_undone": GONE})))).why, [GONE]);
         assert!(says(plain(), Some((200, json!({"rules": plain()})))).why.is_empty());
         // Somebody else's rule is there too: it can't be told whether that one keeps the host.
         assert_eq!(says(plain(), Some((200, json!({"rules": [{"id": "studio-1"}, {"id": "studio-2"}, {"id": "x"}], "if_all_undone": GONE})))).why, [MAY]);
-        assert_eq!(says(plain(), Some((500, json!({})))), Closing { count: 2, why: vec![MAY.into()], silent: true, older: false });
+        assert_eq!(says(plain(), Some((500, json!({})))), Closing { count: 2, used: 0, why: vec![MAY.into()], silent: true, older: false });
         // A daemon from before `says`.
         let old = json!([{"id": "studio-1", "arm": 7, "remaining": 1}, {"id": "studio-2", "arm": 8, "remaining": 0}]);
-        assert_eq!(says(old.clone(), Some((200, json!({ "rules": old })))), Closing { count: 1, why: vec![MAY.into()], silent: false, older: true });
+        assert_eq!(says(old.clone(), Some((200, json!({ "rules": old })))), Closing { count: 1, used: 1, why: vec![MAY.into()], silent: false, older: true });
     }
 
     #[test]
@@ -1465,7 +1536,7 @@ pub(crate) mod tests {
         });
         let faults = holding(&client, &[("studio-1", 7), ("studio-2", 8)]);
         let closing = tauri::async_runtime::block_on(closing_undoes(&client, &faults, Duration::from_millis(700)));
-        assert_eq!(closing, Closing { count: 2, why: vec![MAY.into()], silent: true, older: false });
+        assert_eq!(closing, Closing { count: 2, used: 0, why: vec![MAY.into()], silent: true, older: false });
         assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
         drop(server.join());
     }
@@ -1508,6 +1579,53 @@ pub(crate) mod tests {
         assert_eq!(answered(vec![(404, json!({}))], async |c| about_in(&c, "phone").await).0, Err(Problem::Ended));
         assert_eq!(answered(vec![(500, json!({}))], async |c| about_in(&c, "phone").await).0, Err(Problem::Unsure));
         assert_eq!(answered(vec![], async |c| about_in(&c, "a/b").await).0, Err(Problem::Refused));
+    }
+
+    #[test]
+    fn a_host_is_read_unasked_only_if_no_write_gets_out_and_a_yes_is_for_the_hosts_that_were_seen() {
+        let read = |status: u16, body: Value, stop: bool, rev: Option<u64>| answered(vec![(status, body)], async |c| read_in(&c, "phone", "api.example.com", stop, rev).await);
+        let (got, requests) = read(200, json!({"targets": ["api.example.com"], "targets_rev": 4, "hosts": ["api.example.com"], "added": ["api.example.com"]}), false, None);
+        let now = |added: &[&str]| Ok(Read::Done { targets: vec!["api.example.com".into()], rev: Some(4), added: added.iter().map(|h| h.to_string()).collect() });
+        assert_eq!((got, asked(&requests)), (now(&["api.example.com"]), vec!["POST /v1/sessions/phone/targets?if_safe=1"]));
+        assert!(requests[0].ends_with(r#"{"host":"api.example.com"}"#), "{}", requests[0]);
+        assert_eq!(read(409, json!({"detail": GONE}), false, None).0, Ok(Read::Ask { why: GONE.into() }));
+        let (got, requests) = read(200, json!({"targets": ["api.example.com"], "targets_rev": 4, "hosts": ["api.example.com"], "note": GONE}), false, Some(3));
+        assert_eq!((got, asked(&requests)), (now(&[]), vec!["POST /v1/sessions/phone/targets?rev=3"]));
+        assert_eq!(read(409, json!({}), false, Some(3)).0, Ok(Read::Changed));
+        let (got, requests) = read(409, json!({}), true, Some(3));
+        assert_eq!((got, asked(&requests)), (Ok(Read::Changed), vec!["DELETE /v1/sessions/phone/targets/api.example.com?rev=3"]));
+        for (status, stop, why) in [(404, false, Err(Problem::Ended)), (404, true, Ok(Read::Changed)), (422, false, Err(Problem::Refused)), (500, false, Err(Problem::Unsure))] {
+            assert_eq!(read(status, json!({}), stop, Some(3)).0, why, "{status}");
+        }
+        // Never sent: a stop that nobody was asked about, and what is no host.
+        assert_eq!(asked(&answered(vec![(200, json!({}))], async |c| read_in(&c, "phone", "2001:db8::1", true, Some(3)).await).1), ["DELETE /v1/sessions/phone/targets/2001:db8::1?rev=3"]);
+        for (session, host, stop, rev) in [("phone", "a.test", true, None), ("phone", "", false, None), ("phone", "a/../b", false, None), ("phone", "a?x", false, None), ("a/b", "a.test", false, None)] {
+            let (got, requests) = answered(vec![], async |c| read_in(&c, session, host, stop, rev).await);
+            assert_eq!((got, requests.len()), (Err(Problem::Refused), 0), "{session} {host}");
+        }
+    }
+
+    #[test]
+    fn the_hosts_never_change_without_the_state_that_a_yes_was_for_or_the_daemons_own_refusal() {
+        for stop in [false, true] {
+            for rev in [None, Some(3)] {
+                let (got, requests) = answered(vec![(409, json!({"detail": GONE}))], async |c| read_in(&c, "phone", "api.example.com", stop, rev).await);
+                match (stop, rev) {
+                    (true, None) => assert_eq!((got, requests.len()), (Err(Problem::Refused), 0), "taking one away always needs a yes"),
+                    (false, None) => assert_eq!((got, asked(&requests)[0].ends_with("?if_safe=1")), (Ok(Read::Ask { why: GONE.into() }), true)),
+                    (_, Some(_)) => assert_eq!((got, asked(&requests)[0].ends_with("?rev=3")), (Ok(Read::Changed), true)),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_the_end_of_a_session_lets_out_is_told_in_the_daemons_words() {
+        let said = |status: u16, detail: &str| answered(vec![(status, json!({ "detail": detail }))], async |c| ended_in(&c, "phone").await).0;
+        assert_eq!(said(404, "no session phone. Ended, a write may reach the real API.").as_deref(), Some("Ended, a write may reach the real API."));
+        assert_eq!(said(404, "no session phone"), None);
+        assert_eq!(said(200, "no session phone. x"), None, "one of that name is there again");
+        assert_eq!(answered(vec![], async |c| ended_in(&c, "a/b").await).1.len(), 0);
     }
 
     #[test]

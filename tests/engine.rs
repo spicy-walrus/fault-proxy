@@ -602,29 +602,30 @@ fn the_history_keeps_no_value_of_a_header_named_like_a_secret() {
 fn arming_into_a_running_session_says_what_it_wont_do() {
     let (e, _) = engine("version: 1\ntargets: [api.example.com]\n");
     let doc = rules::parse("version: 1\ntargets: [api.example.com, other.example.com]\nallow_writes:\n  - { method: POST, path: /x }\nredact: [email]\nrules:\n  - id: here\n    match: { host: api.example.com, path: /a }\n    block: {}\n  - id: elsewhere\n    match: { host: cdn.example.net, path: /b }\n    block: {}\n").unwrap();
-    let w = e.arm_warnings(&doc).join("\n");
+    let w = e.arm_warnings(&doc, "lane").join("\n");
     assert!(w.contains("other.example.com") && !w.contains("[\"api.example.com\""), "only the new target: {w}");
+    assert!(w.contains("`fault-proxy --session=lane read HOST`"), "in this session, not in default: {w}");
     assert!(w.contains("allow_writes not applied") && !w.contains("redact"), "{w}");
     assert!(w.contains("elsewhere: host cdn.example.net") && !w.lines().any(|l| l.starts_with("here:")), "{w}");
     let (empty, _) = engine("version: 1\n");
     let path_only = rules::parse("version: 1\nrules:\n  - id: p\n    match: { path: /a }\n    block: {}\n").unwrap();
-    assert!(empty.arm_warnings(&path_only).iter().any(|x| x.contains("never see a request")));
+    assert!(empty.arm_warnings(&path_only, "lane").iter().any(|x| x.contains("never see a request")));
     let with_a_host = rules::parse("version: 1\nrules:\n  - id: p\n    match: { path: /a }\n    block: {}\n  - id: h\n    match: { host: api.example.com, path: /b }\n    block: {}\n").unwrap();
-    assert!(empty.arm_warnings(&with_a_host).is_empty(), "a sibling names a host, so the path-only rule sees it");
+    assert!(empty.arm_warnings(&with_a_host, "lane").is_empty(), "a sibling names a host, so the path-only rule sees it");
     let clean = rules::parse("version: 1\nrules:\n  - id: ok\n    match: { host: api.example.com, path: /a }\n    block: {}\n").unwrap();
-    assert!(e.arm_warnings(&clean).is_empty(), "nothing to say");
+    assert!(e.arm_warnings(&clean, "lane").is_empty(), "nothing to say");
     // A wildcard on either side covers the other.
     let (wild, _) = engine("version: 1
 targets: [\"*.example.com\"]
 ");
-    assert!(wild.arm_warnings(&clean).is_empty(), "a rule under a wildcard target");
+    assert!(wild.arm_warnings(&clean, "lane").is_empty(), "a rule under a wildcard target");
     let under = rules::parse("version: 1
 rules:
   - id: w
     match: { host: \"*.example.com\", path: /a }
     block: {}
 ").unwrap();
-    assert!(e.arm_warnings(&under).iter().all(|w| !w.contains("never applies")), "a wildcard rule over a target");
+    assert!(e.arm_warnings(&under, "lane").iter().all(|w| !w.contains("never applies")), "a wildcard rule over a target");
 }
 
 #[test]

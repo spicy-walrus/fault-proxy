@@ -243,7 +243,7 @@ fn inline_answer(answer: &mut serde_json::Value, base: &Path, warnings: &mut Vec
     if map.contains_key("body") || map.contains_key("body_text") {
         bail!("use one of body, body_text, body_file (body_file {rel} is given with another)");
     }
-    map.remove("body_file");
+    map.shift_remove("body_file");
     let bytes = std::fs::read(fixture_path(base, &rel)?).with_context(|| format!("read fixture {rel}"))?;
     match serde_json::from_slice::<serde_json::Value>(&bytes) {
         Ok(json) => {
@@ -267,7 +267,7 @@ pub fn query(pairs: &[(&str, Option<String>)]) -> String {
         .join("&")
 }
 
-fn encode(value: &str) -> String {
+pub fn encode(value: &str) -> String {
     value
         .bytes()
         .map(|b| match b {

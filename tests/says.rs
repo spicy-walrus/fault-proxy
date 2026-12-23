@@ -230,3 +230,50 @@ fn no_session_ends_and_lets_a_write_out_unsaid() {
     println!("ending: {warned} warnings, {to_spare} of them for nothing");
     assert!(let_out > 1000 && warned < 600, "too few to mean anything: {let_out} let out, {warned} warned");
 }
+
+/// Reading one host more blocks its writes, and can let out another's all the same: by a rule that is for any host.
+#[test]
+fn no_host_is_added_and_lets_a_write_out_unsaid() {
+    let mut dice = Dice(3);
+    let (mut let_out, mut warned) = (0, 0);
+    let client = Client { source: std::net::IpAddr::from([10, 0, 0, 2]), port: None, wireguard_peer: None };
+    let all = rules::parse("version: 1\ntargets: ['*.localhost', example.net]\n").unwrap();
+    for n in 0..300 {
+        let text = session(&mut dice).replace(", limits: { probability: 0.5 }", "");
+        let doc = rules::parse(&text).unwrap();
+        for host in HOSTS {
+            // Another session reads every host already, so none is new to zesty.
+            let make = |more: bool| {
+                let now = Instant::now();
+                let mut s = Sessions::new(&doc, 1, now).unwrap();
+                s.create("other", ClientMatch { source: Some([10, 0, 0, 3].into()), ..Default::default() }, &all, None, now).unwrap();
+                if more {
+                    s.get_mut("default").unwrap().engine.add_target(host);
+                }
+                s
+            };
+            let before = make(false).get("default").unwrap().engine.hosts();
+            let after = make(true).get("default").unwrap().engine.hosts();
+            assert!(before.iter().all(|h| after.contains(h)) && after.iter().any(|h| host_matches(h, host)), "session {n}: {before:?} and {host} gave {after:?}\n{text}");
+            let warns = make(false).get("default").unwrap().engine.grants_writes();
+            warned += usize::from(warns);
+            for q in every_request().filter(|q| is_write(q.method)) {
+                for first in [None, Some(Request { host, method: "GET", path: q.path, ..Default::default() })] {
+                    let fate = |more: bool| {
+                        let mut s = make(more);
+                        if let Some(f) = &first {
+                            fate_among(&mut s, &client, None, f);
+                        }
+                        fate_among(&mut s, &client, None, &q)
+                    };
+                    if !out(&fate(false)) && out(&fate(true)) {
+                        let_out += 1;
+                        assert!(warns, "session {n}, {host} added: {} {}{} is real, unsaid\n{text}", q.method, q.host, q.path);
+                    }
+                }
+            }
+        }
+    }
+    println!("adding: {warned} warnings, {let_out} writes let out");
+    assert!(let_out > 20 && warned < 1200, "too few to mean anything: {let_out} let out");
+}

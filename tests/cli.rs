@@ -216,6 +216,36 @@ fn printed(out: &std::process::Output) -> serde_json::Value {
     serde_json::from_slice(&out.stdout).expect("prints JSON")
 }
 
+/// Without a rules file: a session with targets lets no write to them out, and never asks before an undo.
+#[test]
+fn hosts_to_read_are_named_in_the_command() {
+    let tmp = tempfile::tempdir().expect("home");
+    with_daemon(tmp.path(), &["--target", "api.example.test", "--target", "*.example.org"], |run| {
+        let targets = |name: &str| printed(&run(&["session", "list"]))["sessions"].as_array().expect("sessions").iter().find(|s| s["name"] == name).expect("it")["hosts"].clone();
+        let both = serde_json::json!(["*.example.org", "api.example.test"]);
+        assert_eq!(targets("default"), both);
+        printed(&run(&["session", "new", "lane", "--port", "0", "--target", "api.example.test", "--target", "*.example.org"]));
+        assert_eq!(targets("lane"), both);
+        // And while it runs. Taking one away warns.
+        let more = run(&["--session", "lane", "read", "b.example.test"]);
+        assert!(printed(&more)["targets"].as_array().expect("targets").len() == 3 && more.stderr.is_empty(), "{more:?}");
+        assert_eq!(run(&["--session", "lane", "read", "c.example.test", "d.example.test"]).status.code(), Some(2), "one at a time: each has its own answer");
+        let less = run(&["--session", "lane", "read", "--stop", "b.example.test"]);
+        assert!(printed(&less)["targets"].as_array().expect("targets").len() == 2 && stderr(&less).trim_end() == "WARNING: Undone, a write may reach the real API.", "{less:?}");
+        assert_eq!(run(&["read", "--stop", "b.example.test"]).status.code(), Some(3), "never a target of default");
+        // What a rule had brought in stays with the first target, and is said.
+        run(&["session", "new", "ruled"]);
+        std::fs::write(tmp.path().join("wide.yaml"), "version: 1\nrules: [{ match: { host: '*.example.com' }, block: {} }]\n").expect("write");
+        printed(&run(&["--session", "ruled", "arm", tmp.path().join("wide.yaml").to_str().expect("utf-8")]));
+        assert_eq!(stderr(&run(&["--session", "ruled", "read", "h.test"])).trim_end(), "WARNING: Also read from now on, as rules name them: *.example.com");
+        assert_eq!(run(&["read"]).status.code(), Some(2));
+        let wrong = run(&["session", "new", "wrong", "--target", "https://api.example.test/v1"]);
+        assert!(wrong.status.code() == Some(3) && stderr(&wrong).contains("targets[0]"), "{wrong:?}");
+        let twice = run(&["session", "new", "wrong", "--target", "h.test", "--rules", "app.yaml"]);
+        assert!(twice.status.code() == Some(2) && stderr(&twice).contains("cannot be used with"), "a file has its own list: {twice:?}");
+    });
+}
+
 fn health_of(home: &std::path::Path, args: &[&str]) -> serde_json::Value {
     with_daemon(home, args, |run| printed(&run(&["status"]))["health"].clone())
 }
@@ -1009,7 +1039,7 @@ fn at_a_terminal_a_guess_is_armed_only_after_a_yes() {
                 shown.push(byte[0]);
             }
             let asked = String::from_utf8_lossy(&shown).into_owned();
-            assert!(asked.contains("Every POST /v1/orders/{id}/pay on api.example.com gets a 402") && asked.contains("1 of the newest 1 requests was like this"), "what it would do, before the question: {asked}");
+            assert!(asked.contains("Every POST /v1/orders/{id}/pay on api.example.com gets a 402") && asked.contains("1 of the newest 1 requests would have matched"), "what it would do, before the question: {asked}");
             assert_eq!(rules(), 1, "nothing armed yet");
             keys.write_all(answer.as_bytes()).expect("answer");
             let mut after = String::new();

@@ -316,6 +316,7 @@ request with that method, host and path. `body` is an edited copy of what `.../b
   `reason` in its row, **and the change waits for the next:** after a 401 and a new token, the app gets it. If an edited place is no longer
   there, it passes too, as `rewrite-skipped` with the `reason`, and the change is used up. So is one whose request the app gave up on: its row reads `abandoned` with the change as its `rule`, and the next answer is unchanged. The
   request loses `If-None-Match` and `If-Modified-Since`: a 304 has nothing in it to change.
+  A new field also needs its parent to be an object still. That is not in the rule as it reads back: arm it again from there, and only `exists` is asked.
 - **In a list, a change lands on the item that was edited or on none.** The answer must have as many items, and each edited item
   must still show what the copy shows, the old value of the edited field too, with the same fields and no more. If the API added an order on top meanwhile, the answer
   passes as `rewrite-skipped`. Two items that look the same in every visible field can't be told apart.
@@ -332,7 +333,8 @@ request with that method, host and path. `body` is an edited copy of what `.../b
 - Numbers count as edited only when their value changed: an editor in JavaScript may write 10.0 as 10, and rounds integers past 2^53.
 - Without a kept copy only `status` can be changed: the session keeps no answers (409: turn `capture` on and make the app ask again), or
   the answer was not JSON, over 256 KB, compressed anyway, sent at a set speed (`down_kbps`), or came from another server or a rule.
-- With only `status`, a read keeps the API's body. A write gets the kept one, or an empty body when there is none.
+- With only `status`, a read keeps the API's body. A write gets the kept one, or an empty body when there is none. With a masked value in
+  the kept one it is a 422: send a `body` with that filled in too.
 - The query is not kept and the rule can't name a port, so a change meant for page 1 can reach page 2, or the same path on another port.
 - A session that lists other `targets` gets a 422: none of its rules would see this host.
 

@@ -134,11 +134,8 @@ impl Edit {
                     match o.get(key) {
                         Some(old) => within(at, key, |at| self.compare(at, old, value, in_list))?,
                         None => {
-                            // A merge patch would make a parent that is gone: another of its fields shows that it isn't.
-                            match o.keys().next() {
-                                Some(other) => self.exists(at, other, true),
-                                None => self.equals(at, old),
-                            }
+                            // A merge patch would make a parent that is gone, or is no object any more.
+                            self.check(at, |c| (c.exists, c.object) = (Some(true), true));
                             // Added by the merge, then given its value: a merge patch can't carry a null.
                             self.patch(at, key, json!(true));
                             within(at, key, |at| self.set(at, value));
@@ -339,6 +336,22 @@ mod tests {
         let next = json!({"user": {"email": "new@example.test", "name": "Kim"}, "bills": [], "note": "later"});
         assert_eq!(next_answer(&real, &next, |v| v["note"] = json!("edited")).unwrap(), json!({"user": {"email": "new@example.test", "name": "Kim"}, "bills": [], "note": "edited"}));
         assert_eq!(next_answer(&real, &real, |_| {}).unwrap_err(), "nothing was changed");
+    }
+
+    #[test]
+    fn a_new_field_needs_its_parent_and_none_of_its_neighbours() {
+        let add = |real: Value, next: Value| {
+            std::panic::catch_unwind(|| next_answer(&real, &next, |v| v["user"]["new"] = json!(true)).unwrap()["user"].clone()).ok()
+        };
+        for (was, now) in [(json!({"z": 1, "a": 2}), json!({"a": 2})), (json!({"a": 2, "z": 1}), json!({"a": 2})), (json!({"a": 2, "z": 1}), json!({"z": 1})), (json!({}), json!({"a": 1})), (json!({"a": 1}), json!({}))] {
+            let mut want = now.clone();
+            want["new"] = json!(true);
+            assert_eq!(add(json!({"user": was}), json!({"user": now})), Some(want), "{was} then {now}");
+        }
+        // A merge patch would make an object of these.
+        for next in [json!({}), json!({"user": null}), json!({"user": "gone"}), json!({"user": [1]})] {
+            assert_eq!(add(json!({"user": {"a": 1}}), next.clone()), None, "{next}");
+        }
     }
 
     #[test]

@@ -4729,8 +4729,7 @@ async fn numbers_a_javascript_editor_rounds_are_not_edits() {
 async fn a_slowed_answer_can_be_changed_and_an_edit_keeps_the_order_of_its_keys() {
     // [133]
     let h = harness("version: 1\n", false).await;
-    let text = |name: &str, end: &str| format!("{{\n  \"name\": \"{name}\",\n  \"id\": 7,\n  \"email\": \"a@example.com\",\n  \"city\": \"Here\"{end}\n}}");
-    let e = Editing::new(&h, &text("Ann", "")).await;
+    let e = Editing::new(&h, "{\n  \"name\": \"Ann\",\n  \"id\": 7,\n  \"email\": \"a@example.com\",\n  \"city\": \"Here\"\n}").await;
     let (status, slow) = e.call("/fail", serde_json::json!({"what": "slow", "seconds": 0.05, "method": "GET", "path": "/v1/accounts/123456"})).await;
     assert_eq!(status, 201, "{slow}");
     e.ask("").await;
@@ -4746,14 +4745,7 @@ async fn a_slowed_answer_can_be_changed_and_an_edit_keeps_the_order_of_its_keys(
     let (status, made) = e.edit(flow["id"].as_u64().unwrap(), edit).await;
     assert_eq!((status, &made["how"]), (201, &"next_answer".into()), "{made}");
     let changed = e.ask("").await;
-    assert!(changed.ends_with(&text("Bo", ",\n  \"added\": 1").replace("  \"id\": 7,\n", "")), "{changed}");
-
-    // On one line if it came so: a line break after it doesn't count.
-    answers(&h, "{\"b\": 1, \"a\": 2}\n");
-    e.ask("").await;
-    let (_, made) = e.edit(e.flow().await["id"].as_u64().unwrap(), |b| b["a"] = 3.into()).await;
-    assert_eq!(made["how"], "next_answer", "{made}");
-    assert!(e.ask("").await.ends_with(r#"{"b":1,"a":3}"#));
+    assert!(changed.ends_with(r#"{"name":"Bo","email":"a@example.com","city":"Here","added":1}"#), "on one line, so that indentation can't swell it: {changed}");
     // What a person wrote in a rule is read back, and served, in their order.
     let (status, armed) = e.call("/rules", serde_json::from_str(r#"{"id": "mine", "match": {"path": "/v1/mine"}, "respond": {"status": 200, "body": {"z": 1, "a": 2}}}"#).unwrap()).await;
     assert_eq!(status, 201, "{armed}");
@@ -4784,6 +4776,52 @@ async fn capture_off_also_drops_the_answer_that_is_on_its_way() {
         h.control.ok("POST", "/v1/sessions/lane/capture", Some(r#"{"on":false}"#)).await.unwrap();
     });
     assert_eq!(h.control.call("GET", "/v1/sessions/lane/flows/2/body", None).await.unwrap().0, 404);
+}
+
+#[tokio::test]
+async fn capture_turned_off_and_on_again_drops_the_answer_that_was_on_its_way() {
+    // [134] However it is held up: by a rule or by the API itself.
+    let h = harness("version: 1\n", false).await;
+    let (port, _) = changing(&h, serde_json::json!({"capture_bodies": true})).await;
+    let e = Editing(&h, port);
+    let kept = async || {
+        let id = e.flow().await["id"].clone();
+        h.control.call("GET", &format!("/v1/sessions/lane/flows/{id}/body"), None).await.unwrap().0
+    };
+    for late in [false, true] {
+        if late {
+            assert_eq!(e.call("/rules", serde_json::json!({"match": {"path": "/json-stream"}, "throttle": {"latency_ms": 100}})).await.0, 201);
+        }
+        let slow = get("/json-stream");
+        let (_, ()) = tokio::join!(https_via(&h, port, &h.proxy_ca, &slow), async {
+            tokio::time::sleep(Duration::from_millis(if late { 40 } else { 250 })).await;
+            for on in [false, true] {
+                assert_eq!(e.call("/capture", serde_json::json!({"on": on})).await.0, 200);
+            }
+        });
+        assert_eq!(kept().await, 404, "late {late}: asked for before it was turned on again");
+        // One more who asks, and the first who is done, stop nothing.
+        let first = e.call("/capture", serde_json::json!({"on": true})).await.1["turn"].clone();
+        let (_, ()) = tokio::join!(https_via(&h, port, &h.proxy_ca, &slow), async {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            e.call("/capture", serde_json::json!({"on": true})).await;
+            assert_eq!(e.call("/capture", serde_json::json!({"on": false, "turn": first})).await.1["capture_bodies"], true);
+        });
+        assert_eq!(kept().await, 200, "late {late}: it went on all the while");
+    }
+}
+
+#[tokio::test]
+async fn the_answer_of_another_server_is_not_kept() {
+    let h = harness("version: 1\n", false).await;
+    let dev = other(&h, "127.0.0.1:0", false).await;
+    let e = Editing::new(&h, "{}").await;
+    let forward = serde_json::json!({"to": format!("http://localhost:{}", dev.port), "delay_ms": 1});
+    assert_eq!(e.call("/rules", serde_json::json!({"match": {"path": "/v1/accounts/{id}"}, "forward": forward})).await.0, 201);
+    assert!(e.ask("").await.ends_with(r#"{"from":"other"}"#));
+    let flow = e.flow().await;
+    assert_eq!(flow["outcome"], "rerouted", "{flow}");
+    assert_eq!(h.control.call("GET", &format!("/v1/sessions/lane/flows/{}/body", flow["id"]), None).await.unwrap().0, 404);
 }
 
 #[tokio::test]
@@ -4857,12 +4895,12 @@ async fn small_things_a_person_can_do_to_a_change() {
     assert!(e.ask("").await.ends_with("\r\n\r\nnull"));
     // A new field whose parent is gone or something else by now.
     for next in [r#"{"user":null,"n":1}"#, r#"{"user":[1,2],"n":1}"#, r#"{"n":1}"#] {
-        for edit in [(|b: &mut serde_json::Value| b["user"]["y"] = 2.into()) as fn(&mut serde_json::Value), |b| drop(b["user"].as_object_mut().unwrap().shift_remove("a"))] {
+        for (at, edit) in [("at /user", (|b: &mut serde_json::Value| b["user"]["y"] = 2.into()) as fn(&mut serde_json::Value)), ("at /user/a", |b| drop(b["user"].as_object_mut().unwrap().shift_remove("a")))] {
             assert_eq!(e.edit(1, edit).await.0, 201);
             answers(&h, next);
             assert!(e.ask("").await.ends_with(next), "unchanged");
             let flow = e.flow().await;
-            assert!(flow["outcome"] == "rewrite-skipped" && flow["reason"].as_str().unwrap().contains("/user/a"), "{flow}");
+            assert!(flow["outcome"] == "rewrite-skipped" && flow["reason"].as_str().unwrap().ends_with(at), "{flow}");
         }
     }
     let (status, refused) = e.edit(1, |b| b["user"]["a"] = "new [redacted]".into()).await;
@@ -6246,7 +6284,7 @@ async fn a_list_of_sessions_names_none_that_has_ended_as_the_current_one() {
 }
 
 #[tokio::test]
-async fn only_an_answer_that_is_not_the_apis_own_text_says_so() {
+async fn an_edited_answer_says_that_its_text_looks_different() {
     use serde_json::json;
     let h = harness(TARGET, false).await;
     let mut agent = Agent::new(&h).await;
@@ -6256,5 +6294,7 @@ async fn only_an_answer_that_is_not_the_apis_own_text_says_so() {
     let mut body = agent.call("flow_get", json!({"flow": id, "include_body": true})).await.unwrap()["answer"]["body"].clone();
     body["added"] = json!(1);
     let made = agent.call("change_answer", json!({"flow": id, "body": body})).await.unwrap();
-    assert!(!made["note"].as_str().unwrap().contains("one line"), "{made}");
+    assert!(made["note"].as_str().unwrap().ends_with("The JSON arrives on one line."), "{made}");
+    let status = agent.call("change_answer", json!({"flow": id, "status": 500})).await.unwrap();
+    assert!(!status["note"].as_str().unwrap().contains("one line"), "{status}");
 }

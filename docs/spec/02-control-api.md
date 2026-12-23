@@ -235,7 +235,7 @@ A secret under any other name stays visible. So does one inside a longer string,
 | GET | `/v1/sessions/{id}/flows/stream` | The same flows as they happen, including paced completions and tunnel closures, as server-sent events: see [Following flows](#following-flows) |
 | GET | `/v1/sessions/{id}/flows/{flow}` | One flow, plus `curl`: a cURL command for its method and URL (null for a connection-only flow) |
 | GET | `/v1/sessions/{id}/flows/{flow}/explain` | What the rules armed now would do with that request: see [Dry run of a flow](#dry-run-of-a-flow) |
-| GET | `/v1/sessions/{id}/flows/{flow}/body` | The captured JSON body of an answer the API gave, also of one that came late by `latency_ms` or a `forward` delay, [masked by name](#what-is-masked) (sessions with `capture_bodies` on, optional `redact` key list). The body streams to the client unchanged while a copy is kept: JSON up to 256 KB, the last 50 per session. Not one slowed by `down_kbps`: uncompressed it would be longer, and later than at that speed. The backend is asked for an uncompressed reply (`Accept-Encoding: identity`), whatever the app asked for: a compressed one can't be kept. A HEAD or a request for a range is left as it is |
+| GET | `/v1/sessions/{id}/flows/{flow}/body` | The captured JSON body of an answer the API gave, also of one that came late by `latency_ms` or a `forward` delay, [masked by name](#what-is-masked) (sessions with `capture_bodies` on, optional `redact` key list). The body streams to the client unchanged while a copy is kept: JSON up to 256 KB, the last 50 per session. An answer asked for before capture was turned off is not kept, also when it was turned on again. Nor is one of another server (`to`), or one slowed by `down_kbps`: uncompressed it would be longer, and later than at that speed. The backend is asked for an uncompressed reply (`Accept-Encoding: identity`), whatever the app asked for: a compressed one can't be kept. A HEAD or a request for a range is left as it is |
 | POST | `/v1/sessions/{id}/flows/{flow}/change` | Give the app a changed answer to its next request like this one: see [Changing an answer](#changing-an-answer) |
 | POST | `/v1/sessions/{id}/capture` | `{on: true}` keeps answers from now on, `{on: false, turn?}` stops and drops the kept ones → `{capture_bodies, turn?}`. Each time it is turned on gives a `turn`. Give it back when you turn it off: answers are kept until everyone who asked is done, and `capture_bodies` says whether they still are. Without a `turn` they stop for all. Creating a session with `capture_bodies: true` gives one too, `capture_turn` |
 | — | `http://fault-proxy.test/` through the proxy | The CA certificate as a download, for a device whose proxy is set to fault-proxy (`.test` never resolves elsewhere). Over WireGuard, `http://<gateway>/` or `/ca.crt` (GET or HEAD; anything else there is a 404) |
@@ -327,11 +327,11 @@ request with that method, host and path. `body` is an edited copy of what `.../b
   masked values can't be reordered or copied either: each would be shown with another one's. Edits that look like that are
   refused too: change one row at a time. A row copied over another and then edited further is not noticed: it would be shown with the
   hidden values of the row it replaced.
-- The answer keeps the order of its keys; a new key comes last. If the API's text came on several lines, the edited one does too, indented by two spaces;
-  otherwise, and for a write, it is on one line.
+- The answer keeps the order of its keys; a new key comes last. It comes on one line, whatever the API's text looked like.
+- Whatever was edited, a key that is there twice in one object becomes one with the last value, and a whole number above 64 bits is rounded.
 - Numbers count as edited only when their value changed: an editor in JavaScript may write 10.0 as 10, and rounds integers past 2^53.
 - Without a kept copy only `status` can be changed: the session keeps no answers (409: turn `capture` on and make the app ask again), or
-  the answer was not JSON, over 256 KB, compressed anyway, or came from another server or a rule.
+  the answer was not JSON, over 256 KB, compressed anyway, sent at a set speed (`down_kbps`), or came from another server or a rule.
 - With only `status`, a read keeps the API's body. A write gets the kept one, or an empty body when there is none.
 - The query is not kept and the rule can't name a port, so a change meant for page 1 can reach page 2, or the same path on another port.
 - A session that lists other `targets` gets a 422: none of its rules would see this host.

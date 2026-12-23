@@ -678,17 +678,17 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 if write {
                     return Ok(over_reply("was reset"));
                 }
-                (Decision::Forward, false, false)
+                (Decision::Forward, false, None)
             }
-            Some(s) if s.engine.is_target(&host) => (s.engine.decide(&req, started), s.no_cache, s.capturing()),
+            Some(s) if s.engine.is_target(&host) => (s.engine.decide(&req, started), s.no_cache, s.capturing_since()),
             // Decrypted because another session targets this host: this one's rules don't apply, but the write block
             // does. A device whose own session has ended lands here while other tests still run.
-            Some(s) if s.engine.may_send(&req) => (s.engine.unjudged(&req), false, s.capturing()),
-            Some(_) => (Decision::Blocked, false, false),
+            Some(s) if s.engine.may_send(&req) => (s.engine.unjudged(&req), false, s.capturing_since()),
+            Some(_) => (Decision::Blocked, false, None),
             // The session ended (or was replaced) while this request was arriving: never send a write on without the
             // policy it came in under, and never judge it by another session's rules.
-            None if write => (Decision::Blocked, false, false),
-            None => (Decision::Forward, false, false),
+            None if write => (Decision::Blocked, false, None),
+            None => (Decision::Forward, false, None),
         };
         if let Some(s) = sessions.by_instance_mut(session).filter(|s| !s.engine.before_reset(started)) {
             let rule = match &judged.0 {
@@ -708,10 +708,10 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     let plain = whole && matches!(&decision, Decision::Rule { action, .. } if works_on_text(action));
     // Capture keeps the API's own answers, late ones too. Not at a set speed: a copy needs an answer that isn't compressed, and
     // that is a longer one.
-    let copied = capture && match &decision {
+    let copied = capture.is_some() && match &decision {
         Decision::Forward | Decision::Rule { action: Action::Pass(_), .. } => true,
         Decision::Rule { action: Action::Throttle(t), .. } => t.down_kbps.is_none(),
-        Decision::Rule { action: Action::Forward(fw), .. } => fw.rewrite.is_none(),
+        Decision::Rule { action: Action::Forward(fw), .. } => fw.rewrite.is_none() && fw.to.is_none(),
         _ => false,
     };
     if plain || whole && copied {
@@ -780,7 +780,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             let Some(first) = crate::capture::redact_json(&bytes, &keys) else { return };
             if let Ok(mut s) = shared.sessions.lock()
                 && let Some(s) = s.by_instance_mut(session)
-                && s.capturing() // turned off meanwhile: nothing more is kept
+                && s.capturing_since() == capture // turned off meanwhile, if only for a moment: nothing from before is kept
                 && s.flows.get(id).is_some()
             {
                 // Keys added while this ran (a scenario armed): redact again with them, rarely, under the lock.
@@ -1330,8 +1330,7 @@ pub fn rewrite_body(body: &[u8], rw: &Rewrite) -> Result<Vec<u8>> {
     for s in &rw.set {
         *doc.pointer_mut(&s.pointer).with_context(|| format!("pointer {} not found", s.pointer))? = s.value.clone();
     }
-    // On several lines if it came so, for whoever reads it in a browser.
-    Ok(if body.trim_ascii().contains(&b'\n') { serde_json::to_vec_pretty(&doc)? } else { serde_json::to_vec(&doc)? })
+    Ok(serde_json::to_vec(&doc)?)
 }
 
 fn merge_patch(target: &mut Value, patch: &Value) {

@@ -151,7 +151,8 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 71. Numbers that an editor in JavaScript rounds are not edits, and reach the app as the API sent them.
 72. An app that revalidates gets the change, not a 304. A request for a range keeps its `Accept-Encoding`.
 73. A write changed to a status of 400 or more is never sent, however often the app retries, until it is undone.
-133. A slowed answer can be changed. A changed answer keeps the order of its keys, and several lines stay several.
+133. A slowed answer can be changed. A changed answer keeps the order of its keys.
+134. An answer asked for before capture was turned off is never kept, also when it is on again by the time it comes.
 74. A change that no rule of its session could make is refused.
 75. A later change for the same request replaces the earlier one if neither has an id of its own, and says so. A new field whose parent is gone is not added.
 

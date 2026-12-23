@@ -56,6 +56,8 @@ pub struct Session {
     /// Opt-in body capture for fixtures (off by default).
     /// A number for each time it was asked for and not given back: it goes on until everyone who asked is done.
     pub capture_turns: Vec<u64>,
+    /// The turn that began the present stretch of keeping answers.
+    capture_began: u64,
     /// Keys whose values are masked in captured bodies, and in a rule read back, capturing or not.
     pub redact: Vec<String>,
     pub captures: crate::capture::Captures,
@@ -105,9 +107,17 @@ impl Session {
         !self.capture_turns.is_empty()
     }
 
+    /// Which stretch of keeping answers this is, if it is on: an answer asked for in an earlier one is not kept.
+    pub fn capturing_since(&self) -> Option<u64> {
+        self.capturing().then_some(self.capture_began)
+    }
+
     /// Keep answers for one more who asks. Gives the turn to give back.
     pub fn capture_on(&mut self) -> u64 {
         let turn = crate::engine::next_arm();
+        if !self.capturing() {
+            self.capture_began = turn;
+        }
         self.capture_turns.push(turn);
         turn
     }
@@ -125,7 +135,7 @@ impl Sessions {
     pub fn new(default_doc: &Document, seed: u64, now: Instant) -> Result<Self, String> {
         let mut map = BTreeMap::new();
         let engine = Engine::new(default_doc, seed, now)?;
-        map.insert(DEFAULT.into(), Session { name: DEFAULT.into(), client: ClientMatch::default(), engine, flows: FlowLog::default(), listener: None, ttl: None, last_active: now, last_used: None, capture_turns: Vec::new(), redact: crate::capture::redact_keys(&default_doc.redact), captures: Default::default(), no_cache: false, instance: 0 });
+        map.insert(DEFAULT.into(), Session { name: DEFAULT.into(), client: ClientMatch::default(), engine, flows: FlowLog::default(), listener: None, ttl: None, last_active: now, last_used: None, capture_turns: Vec::new(), capture_began: 0, redact: crate::capture::redact_keys(&default_doc.redact), captures: Default::default(), no_cache: false, instance: 0 });
         Ok(Self { map, seed, next_instance: 1, orphaned: 0 })
     }
 
@@ -139,7 +149,7 @@ impl Sessions {
         }
         let engine = Engine::new(doc, seed.unwrap_or(self.seed), now)?;
         let ttl = (client.port.is_some() && client.wireguard_peer.is_none() && client.source.is_none()).then_some(DEFAULT_TTL);
-        self.map.insert(name.into(), Session { name: name.into(), client, engine, flows: FlowLog::default(), listener: None, ttl, last_active: now, last_used: Some(now), capture_turns: Vec::new(), redact: crate::capture::redact_keys(&doc.redact), captures: Default::default(), no_cache: false, instance: self.next_instance });
+        self.map.insert(name.into(), Session { name: name.into(), client, engine, flows: FlowLog::default(), listener: None, ttl, last_active: now, last_used: Some(now), capture_turns: Vec::new(), capture_began: 0, redact: crate::capture::redact_keys(&doc.redact), captures: Default::default(), no_cache: false, instance: self.next_instance });
         self.next_instance += 1;
         Ok(())
     }

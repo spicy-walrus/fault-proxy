@@ -1,0 +1,45 @@
+import type { Flow, RuleStatus } from "../../../adapters/npm/src/contract.ts";
+
+/** An armed rule: what it still does, who armed it (a label, no proof), and what undoing it lets out. */
+export type Rule = RuleStatus;
+
+const FILE = "rules file";
+
+/** Said before any Undo that the daemon marks `real_after`. The Herdr panel and `disarm` say the same. */
+export const REAL = "Undone, a write may reach the real API.";
+
+/** Who armed `rule`. `mine`: this window did. */
+export function who(rule: Rule, mine: boolean): string {
+  if (mine) return "Armed by you, in this window";
+  if (!rule.by) return "It isn’t known who armed it";
+  if (rule.by === FILE) return "From a rules file";
+  return `Armed ${rule.by === "command line" ? "on the command line" : rule.by === "zesty Studio" ? "in zesty Studio, not in this window" : `by ${rule.by}`}`;
+}
+
+export const used = (rule: Rule) => (rule.hits === 0 ? "not used yet" : rule.hits === 1 ? "used once" : `used ${rule.hits.toLocaleString("en")} times`);
+
+/** What to say before `rule` is undone. Nothing: undo it at once. */
+export function before(rule: Rule, mine: boolean): string[] {
+  const why: string[] = [];
+  if (!mine) why.push(rule.by === FILE ? "It comes from a rules file, so it stays away until the file is loaded again." : `${who(rule, false)}. Whoever did may still count on it.`);
+  if (rule.real_after) why.push(REAL);
+  return why;
+}
+
+/** The newest request that each rule handled. */
+export function handled(rows: Flow[]): Map<string, Flow> {
+  return new Map(rows.flatMap(f => (f.rule ? [[f.rule, f] as const] : [])));
+}
+
+/** A request that has no answer yet. */
+export interface Held {
+  method: string;
+  host: string;
+  path: string;
+  /** The rule it met. None: only the server is slow. */
+  rule?: string;
+  waiting_ms: number;
+}
+
+/** "GET /v1/bills has waited 5 s for its answer, held by slow-1." */
+export const waits = (h: Held) => `${h.method} ${h.path} has waited ${Math.floor(h.waiting_ms / 1000)} s for its answer${h.rule ? `, held by the rule ${h.rule}` : ""}.`;

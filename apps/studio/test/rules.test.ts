@@ -1,0 +1,37 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { Flow } from "../../../adapters/npm/src/contract.ts";
+import { before, handled, used, waits, who, type Rule } from "../src/rules.ts";
+
+const rule = (more: Partial<Rule> = {}): Rule => ({ id: "r", arm: 1, hits: 0, matches: 0, remaining: 1, says: "The next GET /p gets a 503.", ...more });
+
+test("a rule says who armed it, or that nobody knows", () => {
+  const says = (by?: string, mine = false) => who(rule(by === undefined ? {} : { by }), mine);
+  assert.deepEqual([says("zesty Studio", true), says("zesty Studio"), says("command line"), says("rules file"), says("npm"), says("claude-code"), says()], [
+    "Armed by you, in this window", "Armed in zesty Studio, not in this window", "Armed on the command line", "From a rules file", "Armed by npm", "Armed by claude-code", "It isn’t known who armed it",
+  ]);
+});
+
+test("an own rule is undone at once, unless that lets a write out", () => {
+  assert.deepEqual(before(rule({ by: "zesty Studio" }), true), []);
+  assert.deepEqual(before(rule({ real_after: true }), true), ["Undone, a write may reach the real API."]);
+});
+
+test("somebody else's rule, or a file's, is asked about first, and why", () => {
+  assert.deepEqual(before(rule({ by: "claude-code" }), false), ["Armed by claude-code. Whoever did may still count on it."]);
+  assert.match(before(rule(), false)[0]!, /isn’t known who armed it\. Whoever did/);
+  assert.match(before(rule({ by: "rules file" }), false)[0]!, /until the file is loaded again/);
+  assert.equal(before(rule({ by: "npm", real_after: true }), false).length, 2);
+});
+
+test("how often it was used, and by which request last", () => {
+  assert.deepEqual([0, 1, 1200].map(hits => used(rule({ hits }))), ["not used yet", "used once", "used 1,200 times"]);
+  const rows = [{ id: 1, rule: "a" }, { id: 2, rule: null }, { id: 3, rule: "a" }, { id: 4, rule: "b" }] as Flow[];
+  assert.deepEqual([...handled(rows)].map(([id, f]) => [id, f.id]), [["a", 3], ["b", 4]]);
+});
+
+test("a request without an answer says how long, and what holds it", () => {
+  const held = { method: "GET", host: "api.example.com", path: "/v1/bills", waiting_ms: 5900 };
+  assert.equal(waits({ ...held, rule: "slow-1" }), "GET /v1/bills has waited 5 s for its answer, held by the rule slow-1.");
+  assert.equal(waits(held), "GET /v1/bills has waited 5 s for its answer.");
+});

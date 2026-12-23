@@ -17,6 +17,8 @@
   import { matches, unread, words, type Kind } from "./list.ts";
   import { story } from "./recover.ts";
   import type { About } from "./setup.ts";
+  import Rules from "./Rules.svelte";
+  import { handled, waits, type Held, type Rule } from "./rules.ts";
   import Sessions from "./Sessions.svelte";
   import Setup from "./Setup.svelte";
   import Story from "./Story.svelte";
@@ -35,7 +37,7 @@
   let note = $state<"" | "gap" | "reset">("");
   let rows = $state.raw<Flow[]>([]);
   let selected = $state.raw<Flow>();
-  let panel = $state<"" | "detail" | "fail" | "change">("");
+  let panel = $state<"" | "detail" | "fail" | "change" | "rules">("");
   const sheet = $derived(panel === "fail" || panel === "change");
   // The change sheet then waits for an answer after this one.
   let past = $state.raw<Flow>();
@@ -81,10 +83,10 @@
   let aim = $state.raw<{ show: ShowEvent; asked: boolean }>();
   let touched = 0;
   // On screen until the person goes somewhere else.
-  const showing = $derived(agent && (!agent.on || (agent.show.session === session && query === (agent.show.search ?? "") && (aim ? aim.show.flow : selected?.id) === agent.show.flow)) ? agent : undefined);
+  const showing = $derived(agent && (!agent.on || (aim?.show === agent.show || (agent.show.session === session && query === (agent.show.search ?? "") && selected?.id === agent.show.flow))) ? agent : undefined);
   const forget = () => ([agent, aim] = [undefined, undefined]);
   // What an agent opened itself may give way to its next.
-  const mayMove = () => free(Date.now(), touched, sheet || dirty || connecting || (!showing?.on && (!!panel || !!query)));
+  const mayMove = () => free(Date.now(), touched, sheet || dirty || connecting || panel === "rules" || (!showing?.on && (!!panel || !!query)));
   $effect(() => {
     void version; // another daemon may have come: the last one may have had no such stream
     const to = new Channel<{ event: string; data: ShowEvent }>();
@@ -100,7 +102,7 @@
   function bring(show: ShowEvent, asked: boolean) {
     if (show.session !== session || started !== show.started_ms || (link !== "open" && link !== "lost")) watch(show.session);
     if (!sessions.includes(show.session)) refresh();
-    [query, kind, selected, panel, connecting] = [show.search ?? "", "all", undefined, "", false];
+    [query, kind, selected, panel, connecting] = ["", "all", undefined, "", false];
     [agent, aim] = [{ show, on: true }, { show, asked }];
     reach();
   }
@@ -114,10 +116,35 @@
     if (next === "wait") return;
     aim = undefined;
     if (next !== "move") return void (agent = { show, on: false, gone: next === "gone" });
+    query = show.search ?? ""; // not before: in another session it would only hide rows
     if (!flow) return;
     if (unread(flow)) all = true;
     [selected, panel] = [flow, "detail"];
     void tick().then(() => list.bring(flow.id));
+  }
+
+  // What waits in this session, whoever armed it, and the requests without an answer.
+  let rules = $state.raw<Rule[]>();
+  let held = $state.raw<Held[]>([]);
+  const waiting = $derived(counts.find(c => c.name === session)?.armed ?? 0);
+  async function review() {
+    const asked = session;
+    if (link !== "open") return void (held = []);
+    const [now, all] = await Promise.all([
+      invoke<Held[] | null>("held", { session }).catch(() => null),
+      panel === "rules" ? invoke<Rule[]>("armed", { session }).catch(() => undefined) : undefined,
+    ]);
+    if (asked !== session) return;
+    held = now ?? [];
+    if (all) rules = all;
+  }
+  /** Undo one of them. An own one is on the strip as well. Whether it worked. */
+  async function takeBack(rule: Rule): Promise<boolean> {
+    const own = faults.some(a => a.id === rule.id);
+    const done = own ? (await undo(rule.id), !faults.find(a => a.id === rule.id)?.stuck) : await invoke("disarm", { session, id: rule.id, arm: rule.arm }).then(() => true, () => false);
+    await review();
+    refresh();
+    return done;
   }
 
   /** The person did something: what an agent has under way moves nothing any more, and is only offered. */
@@ -139,6 +166,7 @@
     follow = true;
     connecting = false;
     aim = undefined;
+    [rules, held] = [undefined, []];
     clear("");
     const to = (current = new Channel<Message>());
     to.onmessage = message => {
@@ -216,7 +244,7 @@
     }));
   }
   $effect(() => {
-    const timers = [setInterval(look, 1000), setInterval(findLeft, 10_000)];
+    const timers = [setInterval(look, 1000), setInterval(findLeft, 10_000), setInterval(review, 1000)];
     return () => timers.forEach(clearInterval);
   });
 
@@ -312,6 +340,9 @@
   {@render name()}
   <p class="session"><b title={device || session}>{device || session}</b>{#if device}<small>{session}</small>{/if}</p>
   <input type="search" bind:value={query} placeholder="Find a path, status or outcome" aria-label="Find a request" spellcheck="false" autocomplete="off" autocapitalize="off" />
+  {#if waiting || panel === "rules"}
+    <button aria-pressed={panel === "rules"} onclick={() => leave(() => { panel = panel === "rules" ? "" : "rules"; void review(); })}><Icon name="bolt" />{waiting} armed</button>
+  {/if}
   <button aria-pressed={!follow} onclick={() => (follow ? list.hold() : (follow = true))}><Icon name={follow ? "pause" : "play"} />{follow ? "Pause" : "Follow"}</button>
   <span class="count">{searching ? `${shown.length.toLocaleString("en")} of ` : ""}{plural(read.length, "request")}</span>
 </div>
@@ -365,8 +396,16 @@
   <p class="again"><button onclick={() => watch(session)}>Show the new {session}</button></p>
 {/if}
 
+{#if held.length}
+  <!-- Not read out: it changes each second. -->
+  <div class="held">
+    {#each held.slice(0, 3) as h, i (i)}<p><Icon name="wait" />{waits(h)}</p>{/each}
+    {#if held.length > 3}<p>and {plural(held.length - 3, "more request")}</p>{/if}
+  </div>
+{/if}
+
 <div class="split">
-  {#if about && (connecting || (!rows.length && link === "open" && note !== "reset"))}<div class="cover"><Setup {session} {proxy} {about} onback={rows.length ? () => { connecting = false; } : undefined} /></div>{/if}
+  {#if about && (connecting || (!rows.length && link === "open" && note !== "reset"))}<div class={{ cover: true, beside: panel === "rules" }}><Setup {session} {proxy} {about} onback={rows.length ? () => { connecting = false; } : undefined} /></div>{/if}
   <FlowList bind:this={list} rows={shown} bind:follow {selected} {mine} narrow={panel === "change"} tight={!!panel} {started} onselect={(flow, show) => leave(() => { selected = flow; if (show || panel) panel = "detail"; })} />
   {#if sheet && last}
     <Panel title={told?.title ?? (last.wanted.fault.kind === "answer" ? "Change this answer" : "Fail this next time")} wide={panel === "change"} onclose={close}>
@@ -377,6 +416,10 @@
       {/if}
       {#if last.flow !== selected?.id && standing(last).live}<p class="one">One at a time: undo this one to arm another.</p>{/if}
       {#if selected && last.check?.served?.outcome === "rewrite-skipped"}<p class="one"><button class="main" onclick={() => newerThan(last)}><Icon name="pen" />Edit a newer answer</button></p>{/if}
+    </Panel>
+  {:else if panel === "rules"}
+    <Panel title="Armed in {session}" onclose={close}>
+      <Rules {rules} {mine} by={handled(rows)} onundo={takeBack} onshow={flow => { selected = flow; panel = "detail"; void tick().then(() => list.bring(flow.id)); }} />
     </Panel>
   {:else if panel === "fail" && selected}
     <Panel title="Fail this next time" onclose={close}>
@@ -501,6 +544,15 @@
     display: flex;
     background: var(--win);
   }
+  /* In the list's place, so that the sheet has its own. */
+  .beside {
+    position: relative;
+    flex: 1 1 0;
+    min-width: 0;
+  }
+  .beside + :global(.grid) {
+    display: none;
+  }
   .count {
     margin-left: auto;
     color: var(--muted);
@@ -508,6 +560,19 @@
   .one {
     margin-top: 14px;
     color: var(--muted);
+  }
+  .held {
+    border-top: 1px solid var(--line);
+    padding: 6px 14px;
+    background: var(--panel);
+    font-size: 13px;
+  }
+  .held p {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0;
+    overflow-wrap: anywhere;
   }
   .agent {
     display: flex;

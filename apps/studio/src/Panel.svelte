@@ -71,6 +71,7 @@
     :global(main:has(aside) > :not(.body, .card)),
     :global(main:has(aside) .body > nav),
     :global(main:has(aside) .rest > :not(.split)),
+    :global(main:has(aside) .cover),
     :global(main:has(aside) .grid) {
       visibility: hidden;
     }

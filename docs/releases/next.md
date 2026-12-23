@@ -4,7 +4,7 @@
 
 ## Before you update: rule files that are now refused
 
-`fault-proxy lint app.yaml` finds each of these and says what to write. `serve --rules` doesn't start with such a file.
+`fault-proxy lint app.yaml` finds these and says what to write. Run it again after a correction: some show only then. `serve --rules` doesn't start with such a file.
 
 - **`fail` with `tls_alert`, `h2_rst_stream` or `dns_fail`:** write `close`. They only ever closed the connection, though the results said something else. Their options
   `alert`, `error_code` and `dns_answer` never did anything: take them out.

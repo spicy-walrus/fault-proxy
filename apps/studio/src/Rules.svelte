@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { Flow } from "../../../adapters/npm/src/contract.ts";
   import Icon from "./Icon.svelte";
-  import { before, used, who, type Rule } from "./rules.ts";
+  import { used, who, type Rule } from "./rules.ts";
 
   interface Props {
     /** None: zesty hasn't said yet. */
@@ -10,39 +10,22 @@
     mine: Set<string>;
     /** The newest request that each handled. */
     by: Map<string, Flow>;
+    /** Undo it by `then`, asking first where there is something to say. */
+    onask: (rule: Rule, then: () => void) => void;
+    /** Whether it worked. */
     onundo: (rule: Rule) => Promise<boolean>;
     onshow: (flow: Flow) => void;
   }
-  let { rules, mine, by, onundo, onshow }: Props = $props();
+  let { rules, mine, by, onask, onundo, onshow }: Props = $props();
 
-  let asked = $state.raw<Rule>();
   let stuck = $state("");
-  let ask: HTMLDialogElement;
   const live = $derived(rules?.filter(r => !r.spent) ?? []);
   const spent = $derived(rules?.filter(r => r.spent) ?? []);
 
   async function undo(rule: Rule) {
     stuck = (await onundo(rule)) ? "" : rule.id;
   }
-
-  function press(rule: Rule) {
-    if (!before(rule, mine.has(rule.id)).length) return void undo(rule);
-    asked = rule;
-    ask.showModal();
-  }
 </script>
-
-<dialog bind:this={ask} aria-labelledby="undo-this">
-  <h2 id="undo-this">Undo this rule?</h2>
-  {#if asked}
-    <p>{asked.says}</p>
-    {#each before(asked, mine.has(asked.id)) as why (why)}<p>{why}</p>{/each}
-  {/if}
-  <form method="dialog">
-    <button class="main">Keep it</button>
-    <button onclick={() => void undo(asked!)}><Icon name="undo" />Undo it</button>
-  </form>
-</dialog>
 
 {#snippet item(rule: Rule)}
   <li>
@@ -51,7 +34,7 @@
     {#if stuck === rule.id}<p role="alert">zesty didn’t answer, so this may still be armed. Try again.</p>{/if}
     <div class="acts">
       {#if by.has(rule.id)}<button onclick={() => onshow(by.get(rule.id)!)}>{rule.spent ? "Used by" : "Last used by"} request {by.get(rule.id)!.id}</button>{/if}
-      {#if !rule.spent}<button onclick={() => press(rule)}><Icon name="undo" />Undo</button>{/if}
+      {#if !rule.spent}<button onclick={() => onask(rule, () => void undo(rule))}><Icon name="undo" />Undo</button>{/if}
     </div>
   </li>
 {/snippet}

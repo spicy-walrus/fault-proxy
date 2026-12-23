@@ -24,6 +24,7 @@
   import Story from "./Story.svelte";
   import Panel from "./Panel.svelte";
   import Standing from "./Standing.svelte";
+  import UndoAsk from "./UndoAsk.svelte";
 
   /** `sessions` as last heard; `refresh` asks again. */
   let { sessions, devices, counts, proxy, refresh, name, version, agents = $bindable() }: { sessions: string[]; devices: Place[]; counts: Count[]; proxy: string; refresh: () => void; name: Snippet; version: string; agents: boolean } = $props();
@@ -260,6 +261,13 @@
     void look();
   }
 
+  let askUndo: ReturnType<typeof UndoAsk>;
+  /** The strip's and the sheet's Undo. Whether it may let a write out is known once zesty has told how the rule stands. */
+  async function undoOwn(fault: Armed) {
+    if (!fault.check) await look();
+    askUndo.undo((faults.find(a => a.id === fault.id) ?? fault).check?.rule, true, () => void undo(fault.id));
+  }
+
   async function undo(id: string) {
     change(id, { stuck: false });
     try {
@@ -327,6 +335,7 @@
   leave(close);
 }} />
 
+<UndoAsk bind:this={askUndo} />
 <dialog bind:this={ask} aria-labelledby="drop">
   <h2 id="drop">Drop your edit?</h2>
   <p>What you changed in this answer isn’t armed, and isn’t kept anywhere.</p>
@@ -359,7 +368,7 @@
 <!-- Over the whole width: they may be of another session. -->
 {#each faults as fault (fault.id)}
   {#if !sheet || fault !== last}
-    <div class="strip"><Standing {fault} more={story(fault, now)?.steps[1]?.title} onundo={() => undo(fault.id)} ondone={() => { dismiss(fault.id); list.focus(); }} /></div>
+    <div class="strip"><Standing {fault} more={story(fault, now)?.steps[1]?.title} onundo={() => undoOwn(fault)} ondone={() => { dismiss(fault.id); list.focus(); }} /></div>
   {/if}
 {/each}
 <div class="body">
@@ -412,14 +421,14 @@
       {#if told}
         <Story fault={last} story={told} onagain={last.wanted.fault.kind !== "answer" || repeat.has(last.id) ? () => again(last) : undefined} ondone={() => { dismiss(last.id); void close(); }} />
       {:else}
-        <Standing fault={last} onundo={() => undo(last.id)} ondone={() => { dismiss(last.id); void close(); }} focus />
+        <Standing fault={last} onundo={() => undoOwn(last)} ondone={() => { dismiss(last.id); void close(); }} focus />
       {/if}
       {#if last.flow !== selected?.id && standing(last).live}<p class="one">One at a time: undo this one to arm another.</p>{/if}
       {#if selected && last.check?.served?.outcome === "rewrite-skipped"}<p class="one"><button class="main" onclick={() => newerThan(last)}><Icon name="pen" />Edit a newer answer</button></p>{/if}
     </Panel>
   {:else if panel === "rules"}
     <Panel title="Armed in {session}" onclose={close}>
-      <Rules {rules} {mine} by={handled(rows)} onundo={takeBack} onshow={flow => { selected = flow; panel = "detail"; void tick().then(() => list.bring(flow.id)); }} />
+      <Rules {rules} {mine} by={handled(rows)} onask={(rule, then) => askUndo.undo(rule, mine.has(rule.id), then)} onundo={takeBack} onshow={flow => { selected = flow; panel = "detail"; void tick().then(() => list.bring(flow.id)); }} />
     </Panel>
   {:else if panel === "fail" && selected}
     <Panel title="Fail this next time" onclose={close}>

@@ -318,7 +318,7 @@ All of it comes from three requests every two seconds, however many sessions the
 
 "4 armed" at the top opens a list of every rule in the session, whoever armed it: one plain sentence, the same that `fail`, the MCP server and `rules armed` say, who armed it, how
 often it was used, and which request used it last. Rules that do nothing any more, used up or out of time, stand below. **Undo** works at once for a rule of this window. It asks first, and says why, for one from a rules file or from somebody
-else, and for any rule that keeps a write from the real API: "Undone, a write may reach the real API." Closing the app, which undoes its own, says it too. It undoes only the arming that was on screen. Who armed a rule is what a program calls itself: a label, no proof.
+else, and for any rule that keeps a write from the real API: "Undone, a write may reach the real API." The Undo that stands there right after arming asks the same way for such a rule. Closing the app, which undoes its own, says it too. It undoes only the arming that was on screen. Who armed a rule is what a program calls itself: a label, no proof.
 
 A request that has no answer yet stands above the list, with how long it has waited and the rule that holds it.
 

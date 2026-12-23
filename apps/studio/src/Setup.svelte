@@ -9,12 +9,14 @@
     about: About;
     /** Back to the list, when there is one behind this. */
     onback: (() => void) | undefined;
-    /** What came of the last host, in words. */
+    /** The hosts it reads because rules name them, if it has none of its own. */
+    named: string[];
+    /** What went wrong with the last host, in words. */
     told: string;
     onread: (host: string) => void;
     onstop: (host: string) => void;
   }
-  let { session, proxy, about, onback, told, onread, onstop }: Props = $props();
+  let { session, proxy, about, onback, named, told, onread, onstop }: Props = $props();
   const all = $derived(ways(session, proxy, about));
   // What the person picked. Until then, what fits the session.
   let picked = $state<string>();
@@ -33,7 +35,7 @@
 
 <section>
   {#if onback}<p class="back"><button onclick={onback}><Icon name="back" />Back to the requests</button></p>{/if}
-  {#if about.rev !== null}<Hosts targets={about.targets} {told} {onread} {onstop} />{/if}
+  {#if about.rev !== null}<Hosts targets={about.targets} {named} {told} {onread} {onstop} />{/if}
   <h2>{about.rev !== null ? "Where does your app run?" : "What are you testing?"}</h2>
   <p class="quiet">Pick one and follow its steps. {onback ? "The commands are for the session that is open." : "This turns into the list of requests by itself."}</p>
   <!-- Radio buttons, so that the arrow keys go between them and the focus stays. -->

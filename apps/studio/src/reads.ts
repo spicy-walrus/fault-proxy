@@ -3,8 +3,8 @@ import { unread } from "./list.ts";
 
 /** What came of asking zesty to read a host, or to stop. `Read` in src-tauri/src/main.rs. */
 export type Read =
-  /** `hosts`: what the session reads now. `grants`: it allows some writes. */
-  | { state: "done"; targets: string[]; rev: number; hosts: string[]; grants: boolean }
+  /** `added`: also those that came along, as rules name them. */
+  | { state: "done"; targets: string[]; rev: number; added: string[] }
   /** A write may get out by it, and the person hasn't been told: `why` says so. */
   | { state: "ask"; why: string }
   /** The session's hosts aren't those that the person saw. */
@@ -54,4 +54,14 @@ export const keep = (hosts: string[]) => localStorage.setItem(KEPT, JSON.stringi
 
 export const and = (names: string[]) => (names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`);
 
-export const reading = (host: string, grants: boolean) => `zesty reads ${host} from now on, and blocks its writes${grants ? ", except those that this session allows" : ""}.`;
+/**
+ * What may be said of `targets`, made anew each time from what the session reads now, and never kept: zesty forgets them when it is started again, and
+ * anybody may take one away. Whether a session allows some writes isn't known here, so this is true for either.
+ */
+export const readsNow = (targets: string[]) => (targets.length ? `zesty reads ${and(targets)} now, and blocks every write there that this session doesn’t allow.` : "");
+
+/** Those of `was` that aren't read any more. `hosts`: what the session reads, as counted every two seconds. Without targets of its own it reads those that its rules name. */
+export const gone = (was: string[], targets: string[], hosts: string[]) => was.filter(h => !targets.includes(h) && (targets.length > 0 || !hosts.includes(h)));
+
+/** zesty reads https only, and refuses plain http to a host that it reads. */
+export const plain = (text: string) => /^\s*http:\/\//i.test(text);

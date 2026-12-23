@@ -334,10 +334,14 @@ the six choices. A pasted link will do. zesty forgets its hosts when it is start
 one press; none is added by itself, and one taken away is forgotten. It can be skipped, as many testers don't know the
 address: once the app is connected, the empty list shows the hosts it didn't read, each with **Read it** (also those it refused: unread, zesty connects to no private address), and the details of an unread request have "Read this host".
 Both say that what an app changed at a host that passed by really happened. In all three places the host goes to the session that is open, `default` too, and the app says what follows:
-"zesty reads api.example.com from now on, and blocks its writes."
+"zesty reads api.example.com now, and blocks every write there that this session doesn't allow."
 
 - **Nothing is asked if no write can get out by it.** If the session allows some writes, a further host can let one out (it may use up a one-time fault), and zesty
   refuses until the person has said yes. "Stop reading", under "Connect a device", always asks. A yes is for the hosts as they were on screen (`targets_rev`).
+- **What is said of reading is never kept.** zesty forgets its hosts when it is started again, and anybody may take one away. So every such sentence is made from what the
+  session reads now, asked for each second, and none is shown while zesty doesn't answer. If a host that this window has seen read isn't any more, that comes first, above
+  everything: "zesty doesn't read api.example.com any more, so a write there may reach the real API", with "Read it again". After a restart the question stands there again.
+- The daemon doesn't tell whether a session allows some writes, so no sentence claims that all are blocked. The end of a session is told with zesty's own words about what it lets out.
 - **It ends the question at Undo.** In a session without hosts of its own, that question offers "Undo, and go on reading": zesty takes in the hosts that the rules name,
   and then undoes without a warning, as their writes stay blocked.
 - A zesty that can't change its hosts while it runs (no `targets_rev`) gets none of this.

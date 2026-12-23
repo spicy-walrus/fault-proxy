@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Flow } from "../../../adapters/npm/src/contract.ts";
-import { and, hostOf, keep, passedBy, reading, remember, remembered } from "../src/reads.ts";
+import { and, gone, hostOf, keep, passedBy, plain, readsNow, remember, remembered } from "../src/reads.ts";
 
 test("the address can be typed or pasted in any shape people have it in", () => {
   for (const text of ["api.example.com", " API.example.com ", "https://api.example.com", "https://api.example.com/v1/bills?x=1", "http://user:pw@api.example.com:8443/", "api.example.com:443", "api.example.com/v1"])
@@ -30,9 +30,22 @@ test("a few addresses are remembered, the newest first, and nothing that is none
   assert.deepEqual(remembered(), []);
 });
 
-test("it says what reading does, and with allowed writes no more than is true", () => {
-  assert.equal(reading("api.example.com", false), "zesty reads api.example.com from now on, and blocks its writes.");
-  assert.equal(reading("api.example.com", true), "zesty reads api.example.com from now on, and blocks its writes, except those that this session allows.");
+test("what is said of reading is made from what is read now, and claims no more than is true for any session", () => {
+  assert.equal(readsNow(["api.example.com"]), "zesty reads api.example.com now, and blocks every write there that this session doesn’t allow.");
+  assert.equal(readsNow(["a", "b"]), "zesty reads a and b now, and blocks every write there that this session doesn’t allow.");
+  assert.equal(readsNow([]), "");
   assert.equal(and(["a", "b", "c"]), "a, b and c");
-  assert.equal(and(["a"]), "a");
+});
+
+test("a host that was read and isn't any more is told", () => {
+  assert.deepEqual(gone(["a", "b"], ["b"], ["b"]), ["a"], "taken away by somebody");
+  assert.deepEqual(gone(["a"], [], []), ["a"], "zesty was started again");
+  assert.deepEqual(gone(["a"], [], ["a"]), [], "a rule names it, so it is read all the same");
+  assert.deepEqual(gone(["a"], ["b"], ["b", "a"]), ["a"], "with hosts of its own a session reads no others: that list is an old one");
+  assert.deepEqual(gone([], [], []), []);
+});
+
+test("an address for plain http is not taken for one that can be read", () => {
+  assert.ok(plain("http://api.example.com/v1") && plain("  HTTP://x"));
+  assert.ok(!plain("https://api.example.com") && !plain("api.example.com") && !plain("http.example.com"));
 });

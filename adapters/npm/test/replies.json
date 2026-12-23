@@ -181,7 +181,7 @@
             ]
           },
           "to": {
-            "description": "Send it to this server instead of the real one: `http://localhost:3000`. Scheme, host and port only.",
+            "description": "Send it to this address: `http://localhost:3000`. Scheme, host and port only.",
             "type": [
               "string"
             ]
@@ -1115,7 +1115,7 @@
             ]
           },
           "to": {
-            "description": "Send it to this server instead of the real one: `http://localhost:3000`. Scheme, host and port only.",
+            "description": "Send it to this address: `http://localhost:3000`. Scheme, host and port only.",
             "type": [
               "string"
             ]
@@ -2427,7 +2427,7 @@
             ]
           },
           "to": {
-            "description": "Send it to this server instead of the real one: `http://localhost:3000`. Scheme, host and port only.",
+            "description": "Send it to this address: `http://localhost:3000`. Scheme, host and port only.",
             "type": [
               "string"
             ]

@@ -137,7 +137,7 @@ export interface Forward {
   response_delay_ms?: number;
   rewrite?: Rewrite | null;
   /**
-   * Send it to this server instead of the real one: `http://localhost:3000`. Scheme, host and port only.
+   * Send it to this address: `http://localhost:3000`. Scheme, host and port only.
    */
   to?: string | null;
 }

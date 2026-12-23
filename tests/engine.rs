@@ -1374,7 +1374,7 @@ fn a_sentence_promises_only_what_the_session_does() {
         ("rules: [{ id: a, match: { method: POST, path: /pay }, block: {} }, { id: b, match: { host: api.example.com, path: /b }, block: {} }]".into(), "a", "Every POST /pay on api.example.com gets a 403 from fault-proxy."),
         // To another server: without an entry for that one the write stops here.
         (format!("{ON}rules: [{{ id: a, match: {{ method: POST, path: /pay }}, forward: {{ to: 'http://localhost:1' }} }}]"), "a", "Every POST /pay on api.example.com gets a 403: no allow_writes entry names http://localhost:1."),
-        (format!("{ON}rules: [{{ id: a, match: {{ path: /pay }}, forward: {{ to: 'http://localhost:1' }} }}]"), "a", "Every request for /pay on api.example.com goes to http://localhost:1, not to the real API, but a write gets a 403."),
+        (format!("{ON}rules: [{{ id: a, match: {{ path: /pay }}, forward: {{ to: 'http://localhost:1' }} }}]"), "a", "Every request for /pay on api.example.com goes to http://localhost:1, but a write gets a 403."),
         // Another rule may come first.
         (format!("{ON}rules: [{{ id: a, match: {{ method: GET, path: /seq }}, block: {{ status: 409 }} }}, {{ id: b, match: {{ method: GET, path: '/{{x}}' }}, block: {{ status: 418 }} }}]"), "b", "Unless a takes it first, every GET /{x} on api.example.com gets a 418 from fault-proxy."),
         (format!("{ON}rules: [{{ id: a, match: {{ method: GET, path: /other }}, block: {{}} }}, {{ id: b, match: {{ method: GET, path: /seq }}, block: {{ status: 418 }} }}]"), "b", "Every GET /seq on api.example.com gets a 418 from fault-proxy."),
@@ -1405,6 +1405,14 @@ fn undoing_a_rule_warns_when_a_write_can_then_reach_the_real_api() {
     assert!(!said(&format!("{on}{rule}"))["a"].1);
     let let_through = said(&format!("{on}allow_writes: [{{ method: POST, path: /pay }}]\n{rule}"));
     assert_eq!((let_through["a"].1, let_through["a"].2.as_deref()), (true, Some("Undone, a write like it can reach the real API.")));
+    // A rule behind it that sends such a write to an address: whose API is there, nobody here knows.
+    let sends = |grant: &str, first: &str, to: &str| said(&format!("{on}allow_writes: [{{ host: {grant}, method: POST, path: '/**' }}]\nrules: [{first}, {{ id: b, match: {{ host: api.example.com, path: '/**' }}, forward: {{ to: '{to}' }} }}]"));
+    const PAY: &str = "{ id: a, match: { host: api.example.com, method: POST, path: /pay }, respond: { status: 402 } }";
+    let then = sends("localhost", PAY, "https://localhost:9");
+    assert_eq!((then["a"].1, then["a"].2.as_deref(), then["b"].1), (true, Some("Undone, rule b can send a write like it to https://localhost:9."), false));
+    assert!(!sends("localhost", "{ id: a, match: { host: api.example.com, path: /pay }, pass: true }", "https://localhost:9")["a"].1, "it kept nothing in");
+    assert!(!sends("dev.example", PAY, "https://localhost:9")["a"].1, "no entry names that address");
+    assert!(!sends("localhost", "{ id: a, match: { method: GET, path: /pay }, block: {} }", "https://localhost:9")["a"].1, "only a read");
     // One that is used up still holds its host.
     let (mut e, now) = engine("version: 1\nrules: [{ id: a, match: { host: api.example.com, path: /a }, block: {}, limits: { times: 1 } }]\n");
     e.decide(&Request { host: "api.example.com", method: "GET", path: "/a", ..Default::default() }, now);

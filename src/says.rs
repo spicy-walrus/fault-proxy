@@ -204,9 +204,11 @@ fn does(action: &Action, left: Option<u64>, hits: u64) -> String {
 }
 
 fn forwards(fw: &Forward, late: impl Fn(u64) -> String) -> String {
-    let answer = fw.to.as_ref().map_or("gets the real answer".into(), |to| format!("goes to {to}, not to the real API,"));
+    // Only where it goes: whose API is at that address, nobody here can know.
+    let answer = fw.to.as_ref().map_or("gets the real answer".into(), |to| format!("goes to {to}"));
     let answer = format!("{answer}{}", late(fw.delay_ms.saturating_add(fw.response_delay_ms)));
-    let Some(rw) = &fw.rewrite else { return answer.trim_end_matches(',').into() };
+    let Some(rw) = &fw.rewrite else { return answer };
+    let answer = if fw.to.is_some() { format!("{answer}, and its answer comes back") } else { answer };
     let place = |pointer: &str| if pointer.is_empty() { "the list".to_string() } else { quoted(pointer.trim_start_matches('/')) };
     let mut with = Vec::new();
     if let ([only], None, None, true) = (rw.set.as_slice(), &rw.merge, rw.status, rw.headers.is_empty())
@@ -272,7 +274,8 @@ mod tests {
             ("match: { path: /a }, block: {}, limits: { probability: 0.33333 }", None, "Every request for /a gets a 403 from fault-proxy, in 33.3 % of cases, by chance."),
             ("match: { path: /a }, block: {}, limits: { probability: 0.9933333 }", None, "Every request for /a gets a 403 from fault-proxy, in 99.333 % of cases, by chance."),
             ("match: { path: /a }, forward: { delay_ms: 1000, response_delay_ms: 500 }", None, "Every request for /a gets the real answer 1.5 s late."),
-            ("match: { path: /a }, forward: { to: 'http://localhost:3000' }", None, "Every request for /a goes to http://localhost:3000, not to the real API."),
+            ("match: { path: /a }, forward: { to: 'http://localhost:3000' }", None, "Every request for /a goes to http://localhost:3000."),
+            ("match: { path: /a }, forward: { to: 'http://localhost:3000', delay_ms: 1000, rewrite: { status: 500 } }", None, "Every request for /a goes to http://localhost:3000 1 s late, and its answer comes back with the status 500, if that is a 200."),
             ("match: { path: /a }, forward: { rewrite: { set: [{ pointer: /data/bills, value: [] }] } }", None, "Every request for /a gets the real answer with nothing in \"data/bills\", if that is a 200."),
             ("match: { path: /a }, forward: { rewrite: { status: 500, set: [{ pointer: /n, value: hush }], merge: { name: hush }, headers: { x-a: hush } } }", None, "Every request for /a gets the real answer with the status 500 and a changed \"n\", \"name\", header \"x-a\", if that is a 200."),
             ("match: { path: /a }, forward: { rewrite: { status: 502, only_status: [404, 410], only_if: [{ pointer: /x, exists: true }] } }", None, "Every request for /a gets the real answer with the status 502, if that is a 404 or 410 and holds what the rule asks for."),

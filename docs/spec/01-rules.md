@@ -141,8 +141,10 @@ rules:
     forward: { to: "http://localhost:3000" }
 ```
 
-Sends matching requests to that server, such as one you are developing, instead of the real one. `to` is a scheme, a host
-and a port; the path and query stay as the app sent them. `delay_ms`, `response_delay_ms` and `rewrite` work as usual.
+Sends matching requests to that address, such as a server you are developing. `to` is a scheme, a host and a port; the path and
+query stay as the app sent them. `delay_ms`, `response_delay_ms` and `rewrite` work as usual.
+
+**Whose API is at that address, fault-proxy can't know.** With the API's own address there, or another name for it, an allowed write is real.
 
 - **`http` only goes to `localhost` or a loopback or private IP address.** Any other host needs `https`, and its certificate is
   checked. `localhost` is the machine fault-proxy runs on, not the phone. With `--upstream-proxy` these requests go through that
@@ -154,7 +156,7 @@ and a port; the path and query stay as the app sent them. `delay_ms`, `response_
   removed (also `Idempotency-Key`, whose name holds `key`) unless `to` is `localhost` or a loopback address, and any `--upstream-proxy` is too. A secret in a body, a query or another header still goes.
 - The server gets its own name as `Host`. Its answer goes back as it is, cookies included, so a cookie it sets can replace the
   app's real login: use a test account. A redirect to that server itself is changed to name the real host; others stay.
-- **If it can't be reached, the app gets a 502 (`upstream-error`), never the real API's answer.** A rule used up by its `limits`
+- **If it can't be reached, the app gets a 502 (`upstream-error`).** The request is not sent to the host that the app asked instead. A rule used up by its `limits`
   stops applying, as any rule does: the next request then goes to the real API.
 - A flow it answered reads `rerouted`, not `forwarded`, and carries `to`.
 

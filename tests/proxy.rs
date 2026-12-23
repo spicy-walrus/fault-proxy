@@ -2278,6 +2278,7 @@ async fn every_route_refuses_a_query_key_it_does_not_read_before_doing_anything(
         ("GET", "/v1/sessions/q/har?share=true"),
         ("DELETE", "/v1/sessions/q?har=true"),
         ("DELETE", "/v1/sessions/q?share=1"),
+        ("DELETE", "/v1/sessions/default/rules/r?if_safe=true"),
     ] {
         let (status, body) = h.control.call(method, path, if method == "POST" { Some("{}") } else { None }).await.unwrap();
         assert_eq!(status, 400, "{method} {path}: {body}");
@@ -5963,6 +5964,45 @@ async fn undoing_a_rule_says_when_its_host_is_no_longer_read() {
     h.control.ok("POST", "/v1/sessions/default/rules", Some(r#"{"id": "c", "match": {"host": "localhost"}, "block": {}}"#)).await.unwrap();
     assert_eq!(h.control.ok("DELETE", "/v1/sessions/default/rules/c", None).await.unwrap()["note"], ONE);
     assert!(https(&h, &h.proxy_ca, post).await.unwrap().starts_with("HTTP/1.1 403"), "the other one does");
+}
+
+/// Two that each look first, see the other's rule and then undo: only the daemon can tell who is the last.
+#[tokio::test]
+async fn the_last_rule_that_keeps_writes_in_stays_when_it_is_undone_only_if_safe() {
+    use serde_json::json;
+    let h = harness("version: 1\nrules:\n  - { id: a, match: { host: localhost, method: GET, path: /a }, block: {}, limits: { times: 1 } }\n  - { id: b, match: { host: localhost, method: GET, path: /b }, block: {} }\n", true).await;
+    assert!(h.control.ok("GET", "/v1/health", None).await.unwrap()["features"].as_array().unwrap().contains(&"disarm_if_safe".into()));
+    let state = async || h.control.ok("GET", "/v1/sessions/default", None).await.unwrap();
+    https(&h, &h.proxy_ca, &get("/a")).await.unwrap(); // used up, and still the one that names the host
+    let seen = state().await;
+    let arm = |i: usize| seen["rules"][i]["arm"].as_u64().unwrap();
+    assert!(seen["rules"].as_array().unwrap().iter().all(|r| r.get("if_undone").is_none()), "each sees the other: {seen}");
+    let undo = async |id: &str, arm: u64, more: &str| h.control.call("DELETE", &format!("/v1/sessions/default/rules/{id}?arm={arm}{more}"), None).await.unwrap();
+    let (one, two) = tokio::join!(undo("a", arm(0), "&if_safe=1"), undo("b", arm(1), "&if_safe=1"));
+    let mut both = [one, two];
+    both.sort_by_key(|(status, _)| *status);
+    assert_eq!((both[0].0, both[1].0), (200, 409), "{both:?}");
+    let left = state().await;
+    let (id, token) = (left["rules"][0]["id"].as_str().unwrap().to_string(), left["rules"][0]["arm"].as_u64().unwrap());
+    assert!(left["rules"].as_array().unwrap().len() == 1 && both[1].1["detail"] == left["rules"][0]["if_undone"], "{left} {both:?}");
+    let post = "POST /pay HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    assert!(https(&h, &h.proxy_ca, post).await.unwrap().starts_with("HTTP/1.1 403"), "kept in");
+    let rev = async || h.control.ok("GET", "/v1/sessions", None).await.unwrap()["sessions"][0]["rules_rev"].clone();
+    let before = rev().await;
+    assert_eq!((undo(&id, token + 1000, "&if_safe=1").await.0, undo("gone", 1, "&if_safe=1").await.0, undo(&id, token, "&if_safe=1").await.0), (404, 404, 409));
+    assert_eq!(rev().await, before, "a refusal changes nothing");
+    assert_eq!(undo(&id, token, "").await.1, json!({"disarmed": id, "note": left["rules"][0]["if_undone"]}), "asked for, it goes");
+}
+
+#[tokio::test]
+async fn a_session_with_only_a_port_says_what_its_open_connections_can_do_next() {
+    let h = harness("version: 1\ntargets: [localhost]\nallow_writes: [{ method: POST, path: /pay }]\n", false).await;
+    h.control.ok("POST", "/v1/sessions", Some(r#"{"name": "lane", "client": {"port": 0}, "document": "version: 1\ntargets: [localhost]\n"}"#)).await.unwrap();
+    let post = "POST /pay HTTP/1.1\r\nHost: localhost\r\nX-Fault-Session: lane\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    assert!(https(&h, &h.proxy_ca, post).await.unwrap().starts_with("HTTP/1.1 403"));
+    let ended = h.control.ok("DELETE", "/v1/sessions/lane", None).await.unwrap();
+    assert_eq!(ended["note"], "Ended, its app may go on in session default, which can let writes to localhost through.");
+    assert!(https(&h, &h.proxy_ca, post).await.unwrap().starts_with("HTTP/1.1 200"), "as it said");
 }
 
 #[tokio::test]

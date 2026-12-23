@@ -26,7 +26,7 @@ fn session(d: &mut Dice) -> String {
     let mut text = format!(
         "version: 1\ntargets: {}\nallow_writes: {}\nrules:\n",
         d.of(&["[]", "[api.localhost]", "['*.localhost']", "[api.localhost, example.net]"]),
-        d.of(&["[]", "[]", "[{ method: POST, path: /pay }]", "[{ method: [POST, DELETE], path: '/**' }]", "[{ host: api.localhost, method: POST, path: '/**' }]", "[{ host: localhost, method: POST, path: '/**' }]"]),
+        d.of(&["[]", "[]", "[{ method: POST, path: /pay }]", "[{ method: [POST, DELETE], path: '/**' }]", "[{ host: api.localhost, method: POST, path: '/**' }]", "[{ host: localhost, method: POST, path: '/**' }]", "[{ host: api.localhost, method: [POST, DELETE], path: '/**' }, { host: localhost, method: POST, path: '/**' }]"]),
     );
     for id in &["r1", "r2", "r3"][..d.of(&["1", "2", "3"]).parse::<usize>().unwrap()] {
         text += &format!(
@@ -34,7 +34,7 @@ fn session(d: &mut Dice) -> String {
             d.of(&["", "host: api.localhost, ", "host: '*.localhost', ", "host: '*.api.localhost', ", "host: example.net, "]),
             d.of(&["", "method: GET, ", "method: POST, ", "method: [GET, DELETE], "]),
             d.of(&["/pay", "/a", "'/{x}'", "'/**'"]),
-            d.of(&["respond: { status: 402 }", "block: {}", "pass: true", "throttle: { latency_ms: 5 }", "fail: { kind: reset }", "forward: { to: 'http://localhost:1' }", "forward: { delay_ms: 5 }"]),
+            d.of(&["respond: { status: 402 }", "block: {}", "pass: true", "throttle: { latency_ms: 5 }", "fail: { kind: reset }", "forward: { to: 'http://localhost:1' }", "forward: { to: 'https://api.localhost' }", "forward: { delay_ms: 5 }"]),
             d.of(&["", "", "", ", limits: { times: 1 }", ", limits: { after: 1 }", ", limits: { probability: 0.5 }"]),
         );
     }
@@ -47,8 +47,15 @@ enum Fate {
     Real,
     /// The write block, or a rule's own server that may not have it.
     Refused,
-    /// Answered here, or by another server that a rule names.
+    /// Answered here.
     Kept,
+    /// Sent to an address that a rule names. Nobody here can know whose API is there.
+    Sent,
+}
+
+/// Whether the request leaves for a server: the real API, or one that may be.
+fn out(fate: &Fate) -> bool {
+    matches!(fate, Fate::Real | Fate::Sent)
 }
 
 /// What becomes of a request, and which rule decided. `gone`: rules undone before.
@@ -71,13 +78,14 @@ fn judged(e: &mut Engine, req: &Request<'_>, now: Instant) -> (Fate, Option<Stri
         Decision::NotAllowedThere { rule_id, .. } => (Fate::Refused, Some(rule_id)),
         Decision::Question { .. } => unreachable!("no browser's question is asked here"),
         Decision::Rule { rule_id, action, .. } => {
-            let sent = match &action {
-                Action::Pass(_) | Action::Throttle(_) => true,
-                Action::Forward(Forward { to, .. }) => to.is_none(),
-                Action::Fail(f) => matches!(f.kind, FailKind::Truncate | FailKind::SlowBody),
-                _ => false,
+            let fate = match &action {
+                Action::Pass(_) | Action::Throttle(_) | Action::Forward(Forward { to: None, .. }) => Fate::Real,
+                // The API's own address, or one that may be.
+                Action::Forward(Forward { to: Some(to), .. }) => if HOSTS.iter().any(|h| to.ends_with(&format!("//{h}"))) { Fate::Real } else { Fate::Sent },
+                Action::Fail(f) if matches!(f.kind, FailKind::Truncate | FailKind::SlowBody) => Fate::Real,
+                _ => Fate::Kept,
             };
-            (if sent { Fate::Real } else { Fate::Kept }, Some(rule_id))
+            (fate, Some(rule_id))
         }
     }
 }
@@ -114,12 +122,12 @@ fn no_sentence_says_something_that_does_not_happen() {
                     told += usize::from(holds_after(said, &q, &fate(&doc, &all, &q).0).unwrap_or_else(|| panic!("{}\n  all undone: {said}", wrong("untrue once all are undone", &q))));
                 }
                 // Undoing it, or all: a write that is real then and wasn't before was warned of.
-                if is_write(q.method) && before != Fate::Real {
-                    if fate(&doc, &[&r.id], &q).0 == Fate::Real {
+                if is_write(q.method) && !out(&before) {
+                    if out(&fate(&doc, &[&r.id], &q).0) {
                         warned += 1;
                         assert!(r.if_undone.is_some(), "{}", wrong("undone without a warning", &q));
                     }
-                    if fate(&doc, &all, &q).0 == Fate::Real {
+                    if out(&fate(&doc, &all, &q).0) {
                         assert!(e.if_all_undone().is_some(), "{}", wrong("all undone without a warning", &q));
                     }
                 }
@@ -151,6 +159,8 @@ fn no_sentence_says_something_that_does_not_happen() {
                     continue;
                 } else if does.contains("but a write gets a 403") && is_write(q.method) || does.starts_with("gets a 403: no allow_writes") {
                     before == Fate::Refused
+                } else if does.starts_with("goes to ") {
+                    matches!(before, Fate::Real | Fate::Sent) && by.as_ref() == Some(&r.id) && !(before == Fate::Real && does.contains("not to the real API"))
                 } else if does.starts_with("goes on to the real API") || does.starts_with("gets its real answer") || does.starts_with("gets the real answer") {
                     before == Fate::Real && by.as_ref() == Some(&r.id)
                 } else {
@@ -185,7 +195,7 @@ fn holds_after(said: &str, q: &Request<'_>, fate: &Fate) -> Option<bool> {
         return Some(false);
     }
     let so = match (write, does) {
-        (true, d) if d.contains("if allow_writes lets it") => *fate != Fate::Kept,
+        (true, d) if d.contains("if allow_writes lets it") => matches!(fate, Fate::Real | Fate::Refused),
         (true, d) if d.contains("a 403") => *fate == Fate::Refused,
         _ => *fate == Fate::Real,
     };
@@ -216,15 +226,17 @@ fn no_session_ends_and_lets_a_write_out_unsaid() {
         let texts = [session(&mut dice), session(&mut dice), session(&mut dice)].map(|t| t.replace(", limits: { probability: 0.5 }", "").replace(", limits: { after: 1 }", ""));
         let docs = [0, 1, 2].map(|i| rules::parse(&texts[i]).unwrap());
         let phone = std::net::IpAddr::from([10, 0, 0, 2]);
+        // Every other one has only a port: its app may go on by a connection still open.
+        let port = (n % 2 == 1).then_some(8901);
         let make = || {
             let now = Instant::now();
             let mut s = Sessions::new(&docs[0], 1, now).unwrap();
-            s.create("phone", ClientMatch { source: Some(phone), ..Default::default() }, &docs[1], None, now).unwrap();
+            s.create("phone", ClientMatch { source: port.is_none().then_some(phone), port, ..Default::default() }, &docs[1], None, now).unwrap();
             s.create("other", ClientMatch { source: Some([10, 0, 0, 3].into()), ..Default::default() }, &docs[2], None, now).unwrap();
             s.get_mut("phone").unwrap().ttl = Some(Duration::from_secs(60));
             s
         };
-        let client = Client { source: phone, port: None, wireguard_peer: None };
+        let client = Client { source: phone, port, wireguard_peer: None };
         let note = make().if_ended("phone").unwrap_or_default();
         let by_itself = make().expire(Instant::now() + Duration::from_secs(1_000_000));
         assert_eq!(by_itself, [("phone".to_string(), Some(note.clone()).filter(|n| !n.is_empty()))], "session {n}");
@@ -234,7 +246,7 @@ fn no_session_ends_and_lets_a_write_out_unsaid() {
             let before = fate_among(&mut make(), &client, &q);
             let mut after = make();
             after.end("phone").unwrap();
-            if before != Fate::Real && fate_among(&mut after, &client, &q) == Fate::Real {
+            if !out(&before) && out(&fate_among(&mut after, &client, &q)) {
                 let_out += 1;
                 assert!(named(q.host), "session {n}: {} {}{} is real once it has ended, and it says: {note:?}\ndefault: {}\nphone: {}\nother: {}", q.method, q.host, q.path, texts[0], texts[1], texts[2]);
             }

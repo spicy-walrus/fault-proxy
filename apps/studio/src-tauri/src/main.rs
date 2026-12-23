@@ -95,7 +95,7 @@ async fn find(client: &Client, limit: Duration) -> Daemon {
                 };
                 // One request for all of them, and it keeps none from expiring.
                 let counts = match tokio::time::timeout(limit, client.call("GET", "/v1/sessions", None)).await {
-                    Ok(Ok((200, v))) => v["sessions"].as_array().into_iter().flatten().map(|s| json!({"name": s["name"], "armed": s["armed"], "flows": s["flows"]})).collect(),
+                    Ok(Ok((200, v))) => v["sessions"].as_array().into_iter().flatten().map(|s| json!({"name": s["name"], "armed": s["armed"], "flows": s["flows"], "hosts": s["hosts"]})).collect(),
                     _ => Vec::new(),
                 };
                 Daemon::Connected { address, version, proxy, sessions, devices, counts }
@@ -693,6 +693,55 @@ struct About {
     port: Option<u64>,
     peer: Option<String>,
     address: Option<std::net::IpAddr>,
+    /// The hosts it was told to read. Without any it reads those that its rules name.
+    targets: Vec<String>,
+    /// Which state of them this is. None: this daemon can't change them while it runs.
+    rev: Option<u64>,
+}
+
+/// What came of `read_host`. `Read` in reads.ts.
+#[derive(serde::Serialize, Debug, PartialEq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum Read {
+    Done { targets: Vec<String>, rev: Option<u64>, hosts: Vec<String>, grants: bool },
+    /// Nothing was changed: a write may get out by it, and nobody was told.
+    Ask { why: String },
+    /// Nothing was changed: the hosts aren't those that the person saw, or the session is another one.
+    Changed,
+}
+
+fn texts(list: &Value) -> Vec<String> {
+    list.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+}
+
+/// Have `session` read `host`, or `stop` it. `rev`: the person was told that a write may get out by it and said yes, when the hosts were at that
+/// state. Without it the daemon refuses if one may, and that is what to ask with. Stopping is always asked about first.
+async fn read_in(client: &Client, session: &str, host: &str, stop: bool, rev: Option<u64>) -> Result<Read, Problem> {
+    fault_proxy::sessions::check_name(session).map_err(|_| Problem::Refused)?;
+    if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_*".contains(&b)) || stop && rev.is_none() {
+        return Err(Problem::Refused);
+    }
+    let targets = format!("/v1/sessions/{session}/targets");
+    let guard = rev.map_or("if_safe=1".into(), |rev| format!("rev={rev}"));
+    let done = if stop {
+        ask(client, "DELETE", &format!("{targets}/{host}?{guard}"), None).await?
+    } else {
+        ask(client, "POST", &format!("{targets}?{guard}"), Some(&json!({ "host": host }).to_string())).await?
+    };
+    match done {
+        (200, s) => Ok(Read::Done { targets: texts(&s["targets"]), rev: s["targets_rev"].as_u64(), hosts: texts(&s["hosts"]), grants: s["note"].is_string() }),
+        (409, _) if rev.is_some() => Ok(Read::Changed),
+        (409, refused) => Ok(Read::Ask { why: refused["detail"].as_str().unwrap_or(MAY).into() }),
+        (404, _) if stop => Ok(Read::Changed),
+        (404, _) => Err(Problem::Ended),
+        (400..500, _) => Err(Problem::Refused),
+        _ => Err(Problem::Unsure),
+    }
+}
+
+#[tauri::command]
+async fn read_host(session: String, host: String, stop: bool, rev: Option<u64>) -> Result<Read, Problem> {
+    read_in(&client(), &session, &host, stop, rev).await
 }
 
 async fn about_in(client: &Client, session: &str) -> Result<(u64, About), Problem> {
@@ -701,7 +750,7 @@ async fn about_in(client: &Client, session: &str) -> Result<(u64, About), Proble
         (200, s) => {
             // The address on the default route. Nothing is sent: connecting a UDP socket only picks one.
             let address = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|s| s.connect("192.0.2.1:9").and(s.local_addr())).ok().map(|a| a.ip());
-            let about = About { port: s["client"]["port"].as_u64(), peer: s["client"]["wireguard_peer"].as_str().map(str::to_string), address };
+            let about = About { port: s["client"]["port"].as_u64(), peer: s["client"]["wireguard_peer"].as_str().map(str::to_string), address, targets: texts(&s["targets"]), rev: s["targets_rev"].as_u64() };
             Ok((s["started_ms"].as_u64().unwrap_or_default(), about))
         }
         (404, _) => Err(Problem::Ended),
@@ -774,7 +823,7 @@ fn main() {
             app.manage(Faults { earlier: Mutex::new(earlier), journal: Mutex::new(journal), ..Default::default() });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![daemon, watch, agents, armed, disarm, held, check, arm, undo, tidy, left, own, earlier, close, stay, editing, about, answer::answer, answer::compare, answer::keep, answer::change])
+        .invoke_handler(tauri::generate_handler![daemon, watch, agents, armed, disarm, held, check, arm, undo, tidy, left, own, read_host, earlier, close, stay, editing, about, answer::answer, answer::compare, answer::keep, answer::change])
         .build(tauri::generate_context!())
         .expect("zesty Studio could not start")
         .run(|app, event| {
@@ -848,7 +897,7 @@ pub(crate) mod tests {
             {"id": "wireguard:p", "kind": "wireguard", "session": "p", "names": ["p"], "open_connections": 0, "connected_ms_ago": 400_000, "handshake_ms_ago": 179_999},
             {"id": "wireguard:q", "kind": "wireguard", "names": ["q"], "open_connections": 0, "handshake_ms_ago": 180_000},
         ]});
-        let sessions = json!({"sessions": [{"name": "phone", "armed": 2, "flows": 9, "client": {"source": "192.0.2.1"}}]});
+        let sessions = json!({"sessions": [{"name": "phone", "armed": 2, "flows": 9, "hosts": ["h.test"], "client": {"source": "192.0.2.1"}}]});
         let (daemon, requests) = answered(vec![(200, health(&["flow_stream"])), (200, devices), (200, sessions)], async |c| find(&c, Duration::from_secs(5)).await);
         let Daemon::Connected { devices, counts, .. } = daemon else { panic!("{daemon:?}") };
         assert_eq!(devices, [
@@ -857,7 +906,7 @@ pub(crate) mod tests {
             json!({"session": "p", "names": ["p"], "kind": "wireguard", "on": true, "seen_ms": 179_999}),
             json!({"session": null, "names": ["q"], "kind": "wireguard", "on": false, "seen_ms": 180_000}),
         ]);
-        assert_eq!(counts, [json!({"name": "phone", "armed": 2, "flows": 9})]);
+        assert_eq!(counts, [json!({"name": "phone", "armed": 2, "flows": 9, "hosts": ["h.test"]})]);
         assert_eq!(asked(&requests), ["GET /v1/health", "GET /v1/devices", "GET /v1/sessions"], "however many sessions there are");
         // An error there is no reason to lose the daemon.
         let (daemon, _) = answered(vec![(200, health(&["flow_stream"])), (500, json!({"error": "x"})), (500, json!({}))], async |c| find(&c, Duration::from_secs(5)).await);
@@ -1516,6 +1565,29 @@ pub(crate) mod tests {
         assert_eq!(answered(vec![(404, json!({}))], async |c| about_in(&c, "phone").await).0, Err(Problem::Ended));
         assert_eq!(answered(vec![(500, json!({}))], async |c| about_in(&c, "phone").await).0, Err(Problem::Unsure));
         assert_eq!(answered(vec![], async |c| about_in(&c, "a/b").await).0, Err(Problem::Refused));
+    }
+
+    #[test]
+    fn a_host_is_read_unasked_only_if_no_write_gets_out_and_a_yes_is_for_the_hosts_that_were_seen() {
+        let read = |status: u16, body: Value, stop: bool, rev: Option<u64>| answered(vec![(status, body)], async |c| read_in(&c, "phone", "api.example.com", stop, rev).await);
+        let (got, requests) = read(200, json!({"targets": ["api.example.com"], "targets_rev": 4, "hosts": ["api.example.com"], "added": ["api.example.com"]}), false, None);
+        let now = |grants| Ok(Read::Done { targets: vec!["api.example.com".into()], rev: Some(4), hosts: vec!["api.example.com".into()], grants });
+        assert_eq!((got, asked(&requests)), (now(false), vec!["POST /v1/sessions/phone/targets?if_safe=1"]));
+        assert!(requests[0].ends_with(r#"{"host":"api.example.com"}"#), "{}", requests[0]);
+        assert_eq!(read(409, json!({"detail": GONE}), false, None).0, Ok(Read::Ask { why: GONE.into() }));
+        let (got, requests) = read(200, json!({"targets": ["api.example.com"], "targets_rev": 4, "hosts": ["api.example.com"], "note": GONE}), false, Some(3));
+        assert_eq!((got, asked(&requests)), (now(true), vec!["POST /v1/sessions/phone/targets?rev=3"]));
+        assert_eq!(read(409, json!({}), false, Some(3)).0, Ok(Read::Changed));
+        let (got, requests) = read(409, json!({}), true, Some(3));
+        assert_eq!((got, asked(&requests)), (Ok(Read::Changed), vec!["DELETE /v1/sessions/phone/targets/api.example.com?rev=3"]));
+        for (status, stop, why) in [(404, false, Err(Problem::Ended)), (404, true, Ok(Read::Changed)), (422, false, Err(Problem::Refused)), (500, false, Err(Problem::Unsure))] {
+            assert_eq!(read(status, json!({}), stop, Some(3)).0, why, "{status}");
+        }
+        // Never sent: a stop that nobody was asked about, and what is no host.
+        for (session, host, stop, rev) in [("phone", "a.test", true, None), ("phone", "", false, None), ("phone", "a/../b", false, None), ("phone", "a?x", false, None), ("a/b", "a.test", false, None)] {
+            let (got, requests) = answered(vec![], async |c| read_in(&c, session, host, stop, rev).await);
+            assert_eq!((got, requests.len()), (Err(Problem::Refused), 0), "{session} {host}");
+        }
     }
 
     #[test]

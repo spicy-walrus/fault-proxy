@@ -1,0 +1,57 @@
+import type { Flow } from "../../../adapters/npm/src/contract.ts";
+import { unread } from "./list.ts";
+
+/** What came of asking zesty to read a host, or to stop. `Read` in src-tauri/src/main.rs. */
+export type Read =
+  /** `hosts`: what the session reads now. `grants`: it allows some writes. */
+  | { state: "done"; targets: string[]; rev: number; hosts: string[]; grants: boolean }
+  /** A write may get out by it, and the person hasn't been told: `why` says so. */
+  | { state: "ask"; why: string }
+  /** The session's hosts aren't those that the person saw. */
+  | { state: "changed" };
+
+/** The host in what somebody typed or pasted: an address, a link, with or without a port. null: there is none. */
+export function hostOf(text: string): string | null {
+  const host = text.trim().toLowerCase().replace(/^[a-z][a-z0-9+.-]*:\/\//, "").replace(/[/?#].*$/, "").replace(/^.*@/, "").replace(/:\d*$/, "");
+  return /^(\*\.)?[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*$/.test(host) ? host : null;
+}
+
+/** A connection that zesty didn't read, and would if it was told to. One to a private address, or to a name it can't find, it refuses unread. */
+export const readable = (f: Flow) => unread(f) || (f.outcome === "refused" && !f.method);
+
+export interface Missed {
+  host: string;
+  times: number;
+  /** None got through, so nothing was changed there. */
+  refused: boolean;
+}
+
+/** The hosts of connections that weren't read, and aren't by now, the most used first. */
+export function passedBy(rows: Flow[], targets: string[]): Missed[] {
+  const all = new Map<string, Missed>();
+  for (const f of rows)
+    if (readable(f) && !targets.includes(f.host)) {
+      const { times, refused } = all.get(f.host) ?? { times: 0, refused: true };
+      all.set(f.host, { host: f.host, times: times + 1, refused: refused && !unread(f) });
+    }
+  return [...all.values()].sort((a, b) => b.times - a.times);
+}
+
+/** `hosts` with `host` as the newest of the few that are remembered. */
+export const remember = (hosts: string[], host: string) => [host, ...hosts.filter(h => h !== host)].slice(0, 5);
+
+const KEPT = "apis";
+/** The addresses that somebody typed or picked on this Mac: only offered again, never sent by themselves. A restarted zesty has forgotten them. */
+export function remembered(): string[] {
+  try {
+    const hosts: unknown = JSON.parse(localStorage.getItem(KEPT) ?? "[]");
+    return Array.isArray(hosts) ? hosts.filter(h => typeof h === "string" && hostOf(h) === h) : [];
+  } catch {
+    return [];
+  }
+}
+export const keep = (hosts: string[]) => localStorage.setItem(KEPT, JSON.stringify(hosts));
+
+export const and = (names: string[]) => (names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`);
+
+export const reading = (host: string, grants: boolean) => `zesty reads ${host} from now on, and blocks its writes${grants ? ", except those that this session allows" : ""}.`;

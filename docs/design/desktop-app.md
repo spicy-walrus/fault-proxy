@@ -196,7 +196,7 @@ flowchart TD
 
 ### Adding a device
 
-One question, "What are you testing?", picks the guide. Setup ends on proof, a decrypted request from that device, and never on a
+One question, "Where does your app run?", picks the guide ("What are you testing?" with a zesty that can't be told what to read). Setup ends on proof, a decrypted request from that device, and never on a
 Done button.
 
 ```mermaid
@@ -326,6 +326,21 @@ rules still wait there. `default` comes last, and only if it is open or somethin
 that a session that isn't open has new requests. ⌘1 to ⌘9 and the arrow keys switch, and an edit that isn't armed is asked about first. "Connect a device" opens the
 first screen again, with a way back. Below 760 px, folded by hand, or beside an open sheet in a window under 1120 px, only the icons are left.
 All of it comes from three requests every two seconds, however many sessions there are, and none of them keeps a session from expiring.
+
+## Which API is tested
+
+Without a host to read, zesty lets everything pass by, and there is nothing to fail or change. So the first screen asks "Which address does your app talk to?" above
+the six choices. A pasted link will do. zesty forgets its hosts when it is started again, so the app remembers the last five, on this Mac only, and offers each with
+one press; none is added by itself, and one taken away is forgotten. It can be skipped, as many testers don't know the
+address: once the app is connected, the empty list shows the hosts it didn't read, each with **Read it** (also those it refused: unread, zesty connects to no private address), and the details of an unread request have "Read this host".
+Both say that what an app changed at a host that passed by really happened. In all three places the host goes to the session that is open, `default` too, and the app says what follows:
+"zesty reads api.example.com from now on, and blocks its writes."
+
+- **Nothing is asked if no write can get out by it.** If the session allows some writes, a further host can let one out (it may use up a one-time fault), and zesty
+  refuses until the person has said yes. "Stop reading", under "Connect a device", always asks. A yes is for the hosts as they were on screen (`targets_rev`).
+- **It ends the question at Undo.** In a session without hosts of its own, that question offers "Undo, and go on reading": zesty takes in the hosts that the rules name,
+  and then undoes without a warning, as their writes stay blocked.
+- A zesty that can't change its hosts while it runs (no `targets_rev`) gets none of this.
 
 ## What is armed
 

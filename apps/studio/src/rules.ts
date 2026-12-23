@@ -3,6 +3,14 @@ import type { Flow, RuleStatus } from "../../../adapters/npm/src/contract.ts";
 /** An armed rule: what it still does, who armed it (a label, no proof), and what undoing it lets out. */
 export type Rule = RuleStatus;
 
+/** A rule that an earlier run of the app left armed, as it could not ask. `Earlier` in src-tauri/src/main.rs. */
+export interface Earlier {
+  id: string;
+  session: string;
+  says: string;
+  why: string;
+}
+
 const FILE = "rules file";
 
 /** Who armed `rule`. `mine`: this window did. */

@@ -2,7 +2,8 @@
   import Icon from "./Icon.svelte";
   import { before, letsOut, type Rule } from "./rules.ts";
 
-  let asked = $state.raw<{ what: string; why: string[]; then: () => void }>();
+  let asked = $state.raw<{ what: string; why: string[]; then: () => void; many: boolean }>();
+  const it = $derived(asked?.many ? "them" : "it");
   let dialog: HTMLDialogElement;
 
   /** Undo `rule` by `then`: at once, or after a yes when there is something to say first. null: it is gone. undefined: how it stands isn't
@@ -14,21 +15,21 @@
     ask(rule?.says ?? what, why, () => then(said));
   }
 
-  /** `why` comes from zesty, which didn't undo it for that reason. */
-  export function ask(what: string, why: string[], then: () => void) {
-    asked = { what, why, then };
+  /** Ask in any case. `many`: `what` stands for more than one rule. */
+  export function ask(what: string, why: string[], then: () => void, many = false) {
+    asked = { what, why, then, many };
     if (!dialog.open) dialog.showModal();
   }
 </script>
 
 <dialog bind:this={dialog} aria-labelledby="undo-this">
-  <h2 id="undo-this">Undo this rule?</h2>
+  <h2 id="undo-this">{asked?.many ? "Undo them?" : "Undo this rule?"}</h2>
   {#if asked}
     <p>{asked.what}</p>
     {#each asked.why as why (why)}<p>{why}</p>{/each}
   {/if}
   <form method="dialog">
-    <button class="main">Keep it</button>
-    <button onclick={() => asked!.then()}><Icon name="undo" />Undo it</button>
+    <button class="main">Keep {it}</button>
+    <button onclick={() => asked!.then()}><Icon name="undo" />Undo {it}</button>
   </form>
 </dialog>

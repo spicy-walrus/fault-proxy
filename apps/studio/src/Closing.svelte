@@ -4,6 +4,7 @@
 
   // `on_close` in src-tauri/src/main.rs sends this when a fault could still be met, or an edit would be lost.
   let count = $state(0);
+  let used = $state(0);
   let editing = $state(false);
   // What undoing lets out, in the daemon's words.
   let why = $state<string[]>([]);
@@ -14,7 +15,7 @@
   const them = $derived(count === 1 ? "the fault" : "the faults");
 
   function ask(e: Event) {
-    ({ count, editing, why, silent, older } = (e as CustomEvent<{ count: number; editing: boolean; why: string[]; silent: boolean; older: boolean }>).detail);
+    ({ count, used, editing, why, silent, older } = (e as CustomEvent<{ count: number; used: number; editing: boolean; why: string[]; silent: boolean; older: boolean }>).detail);
     dialog.showModal();
   }
 
@@ -32,7 +33,7 @@
 <dialog bind:this={dialog} aria-labelledby="closing" onclose={() => closing || invoke("stay")}>
   <h2 id="closing">{!count ? (editing ? "Drop your edit?" : "Close zesty Studio?") : `${count === 1 ? "A fault is" : `${count} faults are`} still waiting`}</h2>
   {#if count}<p>Closing undoes {count === 1 ? "it" : "them"}, so the app you are testing gets its usual answers again.</p>{/if}
-  {#if !count && why.length}<p>A fault that is used up is still there, and closing takes it away.</p>{/if}
+  {#if used}<p>{used === 1 ? "A fault that is used up is still there, and closing takes it away." : `${used} faults that are used up are still there, and closing takes them away.`}</p>{/if}
   {#each why as line (line)}<p><strong>{line}</strong></p>{/each}
   {#if silent}<p>{SILENT}</p>{:else if older}<p>{OLDER}</p>{/if}
   {#if editing}<p>What you changed in an answer isn’t armed, and closing drops it.</p>{/if}

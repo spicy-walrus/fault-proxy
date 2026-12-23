@@ -58,6 +58,13 @@ export function before(rule: Rule | undefined, mine: boolean): string[] {
 /** Whether there is a rule to show, used-up ones included. `armed`: how many zesty counts that still do something. */
 export const listed = (armed: number, rules: Rule[] | undefined) => armed > 0 || !!rules?.length;
 
+/** This window's used-up faults among `rules`, without one whose request still waits for its answer. */
+export const usedUp = (rules: Rule[], own: Pick<Armed, "session" | "id" | "arm">[], session: string, held: Held[]) =>
+  rules.filter(r => r.spent && isOwn(own, session, r) && !held.some(h => h.rule === r.id));
+
+/** Each sentence once, however many rules it is about. */
+export const once = (whys: string[]) => [...new Set(whys)];
+
 /** The newest request that each rule handled. */
 export function handled(rows: Flow[]): Map<string, Flow> {
   return new Map(rows.flatMap(f => (f.rule ? [[f.rule, f] as const] : [])));

@@ -21,6 +21,7 @@
     ["Took", took(flow.duration_ms)],
     ["Sending the body", flow.receive_ms === undefined ? undefined : took(flow.receive_ms)],
     ["zesty’s word for it", flow.outcome],
+    ["zesty’s reason", flow.reason],
   ]);
 </script>
 

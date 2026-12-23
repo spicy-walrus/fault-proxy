@@ -456,6 +456,8 @@ fn older(rule: &Value) -> bool {
 struct Closing {
     /// How many can still fail a request.
     count: usize,
+    /// How many are used up.
+    used: usize,
     why: Vec<String>,
     /// Why no more is known.
     silent: bool,
@@ -466,7 +468,7 @@ struct Closing {
 async fn closing_undoes(client: &Client, faults: &Faults, limit: Duration) -> Closing {
     let end = tokio::time::Instant::now() + limit;
     let left = waiting(client, faults, end).await;
-    let mut closing = Closing { count: left.iter().filter(|w| w.live).count(), why: left.iter().filter_map(|w| w.why.clone()).collect(), silent: left.iter().any(|w| w.silent), older: left.iter().any(|w| w.older) };
+    let mut closing = Closing { count: left.iter().filter(|w| w.live).count(), used: left.iter().filter(|w| !w.live).count(), why: left.iter().filter_map(|w| w.why.clone()).collect(), silent: left.iter().any(|w| w.silent), older: left.iter().any(|w| w.older) };
     let mut told: HashSet<&str> = left.iter().filter(|w| w.why.is_some()).map(|w| w.entry.session.as_str()).collect();
     // Together they may let out more than each alone. Where one is unknown, that is said already.
     let sessions: std::collections::BTreeSet<&str> = left.iter().map(|w| w.entry.session.as_str()).collect();
@@ -537,6 +539,12 @@ async fn waiting(client: &Client, faults: &Faults, end: tokio::time::Instant) ->
 #[tauri::command]
 async fn left(faults: State<'_, Faults>) -> Result<Vec<Entry>, Problem> {
     Ok(waiting(&client(), &faults, tokio::time::Instant::now() + Duration::from_secs(5)).await.into_iter().filter(|w| w.live && !w.silent).map(|w| w.entry).collect())
+}
+
+/// All that this copy has in its journal here, used up or not: closing will ask about them. `left` gives only those that can still be met.
+#[tauri::command]
+fn own(faults: State<'_, Faults>) -> Vec<Entry> {
+    faults.at(&client())
 }
 
 /// A rule that an earlier run left armed, as it could not ask. `Earlier` in rules.ts.
@@ -766,7 +774,7 @@ fn main() {
             app.manage(Faults { earlier: Mutex::new(earlier), journal: Mutex::new(journal), ..Default::default() });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![daemon, watch, agents, armed, disarm, held, check, arm, undo, tidy, left, earlier, close, stay, editing, about, answer::answer, answer::compare, answer::keep, answer::change])
+        .invoke_handler(tauri::generate_handler![daemon, watch, agents, armed, disarm, held, check, arm, undo, tidy, left, own, earlier, close, stay, editing, about, answer::answer, answer::compare, answer::keep, answer::change])
         .build(tauri::generate_context!())
         .expect("zesty Studio could not start")
         .run(|app, event| {
@@ -1297,15 +1305,15 @@ pub(crate) mod tests {
             closing
         }).0;
         let marked = json!({"if_undone": GONE});
-        assert_eq!(says(json!([rule("studio-1", marked.clone()), rule("studio-2", marked)]), Some((200, json!({"rules": plain(), "if_all_undone": GONE})))), Closing { count: 2, why: vec![GONE.into()], silent: false, older: false }, "once");
+        assert_eq!(says(json!([rule("studio-1", marked.clone()), rule("studio-2", marked)]), Some((200, json!({"rules": plain(), "if_all_undone": GONE})))), Closing { count: 2, used: 0, why: vec![GONE.into()], silent: false, older: false }, "once");
         assert_eq!(says(plain(), Some((200, json!({"rules": plain(), "if_all_undone": GONE})))).why, [GONE]);
         assert!(says(plain(), Some((200, json!({"rules": plain()})))).why.is_empty());
         // Somebody else's rule is there too: it can't be told whether that one keeps the host.
         assert_eq!(says(plain(), Some((200, json!({"rules": [{"id": "studio-1"}, {"id": "studio-2"}, {"id": "x"}], "if_all_undone": GONE})))).why, [MAY]);
-        assert_eq!(says(plain(), Some((500, json!({})))), Closing { count: 2, why: vec![MAY.into()], silent: true, older: false });
+        assert_eq!(says(plain(), Some((500, json!({})))), Closing { count: 2, used: 0, why: vec![MAY.into()], silent: true, older: false });
         // A daemon from before `says`.
         let old = json!([{"id": "studio-1", "arm": 7, "remaining": 1}, {"id": "studio-2", "arm": 8, "remaining": 0}]);
-        assert_eq!(says(old.clone(), Some((200, json!({ "rules": old })))), Closing { count: 1, why: vec![MAY.into()], silent: false, older: true });
+        assert_eq!(says(old.clone(), Some((200, json!({ "rules": old })))), Closing { count: 1, used: 1, why: vec![MAY.into()], silent: false, older: true });
     }
 
     #[test]
@@ -1465,7 +1473,7 @@ pub(crate) mod tests {
         });
         let faults = holding(&client, &[("studio-1", 7), ("studio-2", 8)]);
         let closing = tauri::async_runtime::block_on(closing_undoes(&client, &faults, Duration::from_millis(700)));
-        assert_eq!(closing, Closing { count: 2, why: vec![MAY.into()], silent: true, older: false });
+        assert_eq!(closing, Closing { count: 2, used: 0, why: vec![MAY.into()], silent: true, older: false });
         assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
         drop(server.join());
     }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Flow } from "../../../adapters/npm/src/contract.ts";
-import { OLDER, SILENT, before, isOwn, letsOut, listed, handled, known, used, waits, who, type Rule } from "../src/rules.ts";
+import { OLDER, SILENT, before, isOwn, letsOut, listed, once, usedUp, handled, known, used, waits, who, type Rule } from "../src/rules.ts";
 
 const rule = (more: Partial<Rule> = {}): Rule => ({ id: "r", arm: 1, hits: 0, matches: 0, remaining: 1, says: "The next GET /p gets a 503.", ...more });
 
@@ -60,6 +60,16 @@ test("a look that fails or takes too long leaves it unknown; a rule or session t
   assert.equal(await known(Promise.reject("ended"), there.id, there.arm), null);
   assert.equal(await known(Promise.reject("unsure"), there.id, there.arm), undefined);
   assert.equal(await known(new Promise(() => {}), there.id, there.arm, 5), undefined);
+});
+
+test("the used-up ones to undo are this window's, and none that a request still waits for", () => {
+  const own = ["a", "b", "live", "held"].map(id => ({ session: "s", id, arm: 1 }));
+  const used = (id: string, more: Partial<Rule> = {}) => rule({ id, remaining: 0, spent: true, ...more });
+  const rules = [used("a"), used("b", { arm: 2 }), rule({ id: "live" }), used("held"), used("theirs")];
+  const held = [{ method: "GET", host: "h", path: "/p", rule: "held", waiting_ms: 1 }];
+  assert.deepEqual(usedUp(rules, own, "s", held).map(r => r.id), ["a"], "b was armed again by somebody");
+  assert.deepEqual(usedUp(rules, own, "other", []), []);
+  assert.deepEqual(once(["x", "y", "x"]), ["x", "y"]);
 });
 
 test("used-up rules can be looked at too: closing asks about them", () => {

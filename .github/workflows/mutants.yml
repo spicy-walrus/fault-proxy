@@ -23,14 +23,16 @@ jobs:
         run: git diff "origin/${BASE_REF}.." | tee git.diff
       - run: rustup toolchain install # the version in rust-toolchain.toml
       - run: cargo install cargo-mutants --version 27.1.0 --locked
-      # The whole suite takes about 70 seconds here, and it has to fit in the limit without a mutant too. If it no longer does, make the
-      # slow tests quicker first: every mutant pays for them.
-      # Exit 3 is timeouts: a mutant that hangs the tests was detected (an endless loop), not missed. But it is also 3 when some
-      # were missed besides, so the list decides.
+      # A mutant that only runs out of time counts as detected (exit 3 passes): it hangs the tests, as an endless loop does. Exit 3 also
+      # comes when some were missed besides, so the list decides. A missed mutant is only known once the whole suite has passed, so a
+      # limit too tight would hide it as a timeout. The run without a mutant has the same limit and fails first, if the suite no longer
+      # fits; between the two is room: the suite takes about 70 seconds here. Keep the limit at twice that or more, by making slow
+      # tests quicker first (every mutant pays for them). The mutants that ran out of time are printed: look when there are many.
       - run: |
           code=0
           cargo mutants --no-shuffle --in-diff git.diff --timeout 180 --sharding round-robin --shard ${{ matrix.shard }}/16 || code=$?
-          cat mutants.out/missed.txt || true
+          echo "Missed:"; cat mutants.out/missed.txt || true
+          echo "Out of time, counted as detected:"; cat mutants.out/timeout.txt || true
           [ "$code" -eq 0 ] || { [ "$code" -eq 3 ] && [ ! -s mutants.out/missed.txt ]; }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

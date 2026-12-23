@@ -81,6 +81,10 @@ enum Command {
         /// Rules document to start with (YAML or JSON).
         #[arg(long)]
         rules: Option<PathBuf>,
+        /// A host to read, such as `api.example.com` or `*.example.com`, for the session `default`. Repeat it for more. Its writes are
+        /// blocked. A rules document has its own list, `targets`.
+        #[arg(long = "target", value_name = "HOST", conflicts_with = "rules")]
+        targets: Vec<String>,
         /// Seed for probability limits (same seed, same pattern).
         #[arg(long, default_value_t = 1)]
         seed: u64,
@@ -397,6 +401,10 @@ enum SessionAction {
         /// Rules document to start with.
         #[arg(long)]
         rules: Option<PathBuf>,
+        /// A host to read, such as `api.example.com` or `*.example.com`. Repeat it for more. Its writes are blocked. A rules document
+        /// has its own list, `targets`.
+        #[arg(long = "target", value_name = "HOST", conflicts_with = "rules")]
+        targets: Vec<String>,
         /// Seed for this session's probability limits, at most 2^53 - 1. Default: the daemon's.
         #[arg(long)]
         seed: Option<u64>,
@@ -718,6 +726,11 @@ fn read_rules(file: &std::path::Path) -> Result<String> {
     Ok(document)
 }
 
+/// A rules document that only names the hosts to read.
+fn reading(targets: &[String]) -> String {
+    json!({"version": 1, "targets": targets}).to_string()
+}
+
 /// What a fault does, in the daemon's words, and what to know about it.
 fn tell(v: &Value) {
     println!("{}", v["note"].as_str().unwrap_or_default());
@@ -773,7 +786,7 @@ async fn run(cli: Cli) -> Result<()> {
     let dir = client::config_dir();
     let session = format!("/v1/sessions/{}", cli.session);
     match cli.command {
-        Command::Serve { bind, port, control_port, rules: rules_file, seed, wireguard, wg_port, upstream_proxy, upstream_ca, started_by } => {
+        Command::Serve { bind, port, control_port, rules: rules_file, targets, seed, wireguard, wg_port, upstream_proxy, upstream_ca, started_by } => {
             let upstream_ca = match upstream_ca {
                 Some(f) => {
                     let pem = std::fs::read_to_string(&f).with_context(|| format!("read {}", f.display()))?;
@@ -795,7 +808,7 @@ async fn run(cli: Cli) -> Result<()> {
             std::panic::set_hook(Box::new(log::panicked));
             let ended = {
                 let _last = log::LastLines;
-                let ended = serve(&dir, base, port, control_port, rules_file, seed, wireguard.then_some(wg_port)).await;
+                let ended = serve(&dir, base, (port, control_port), rules_file, &targets, seed, wireguard.then_some(wg_port)).await;
                 if let Err(e) = &ended {
                     log::err(format!("Error: {e:?}"));
                 }
@@ -968,9 +981,9 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Session { action } => {
             let c = Client::from_env(&dir)?.named("rules file");
             match action {
-                SessionAction::New { name, peer, source, port, rules: file, seed, ttl, capture_bodies, no_cache, save_run, label } => {
+                SessionAction::New { name, peer, source, port, rules: file, targets, seed, ttl, capture_bodies, no_cache, save_run, label } => {
                     anyhow::ensure!(!save_run || client::supports(&c, "saved_runs_v1").await?, "daemon does not support saved runs");
-                    let document = file.map(|f| read_rules(&f)).transpose()?;
+                    let document = file.map_or_else(|| Ok(reading(&targets)), |f| read_rules(&f))?;
                     let body = json!({"name": name, "save_run": save_run, "label": label, "client": {"wireguard_peer": peer, "source": source, "port": port}, "seed": seed, "document": document, "ttl_secs": ttl, "capture_bodies": capture_bodies, "no_cache": no_cache});
                     print(&c.ok("POST", "/v1/sessions", Some(&body.to_string())).await?);
                 }
@@ -1314,7 +1327,7 @@ fn raise_file_limit() {
 }
 
 #[deny(clippy::print_stdout, clippy::print_stderr)] // they wait for the reader: use `log`
-async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port: u16, rules_file: Option<PathBuf>, seed: u64, wg_port: Option<u16>) -> Result<()> {
+async fn serve(dir: &std::path::Path, base: ProxyConfig, (port, control_port): (u16, u16), rules_file: Option<PathBuf>, targets: &[String], seed: u64, wg_port: Option<u16>) -> Result<()> {
     let bind = base.bind;
     raise_file_limit();
     match simulator::recover(dir, std::time::Duration::from_secs(3)) {
@@ -1332,7 +1345,7 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port
             }
             (rules::parse(&text).map_err(|e| anyhow::anyhow!("{}:\n{e}", f.display()))?, f.parent().map(PathBuf::from).unwrap_or_default())
         }
-        None => (rules::Document { version: 1, ..Default::default() }, PathBuf::from(".")),
+        None => (rules::parse(&reading(targets)).map_err(|e| anyhow::anyhow!("--target:\n{e}"))?, PathBuf::from(".")),
     };
     let scope = rama::graceful::Scope::new();
     let mut sessions = Sessions::new(&doc, seed, Instant::now()).map_err(anyhow::Error::msg)?;

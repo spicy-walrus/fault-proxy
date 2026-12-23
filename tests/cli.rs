@@ -216,6 +216,23 @@ fn printed(out: &std::process::Output) -> serde_json::Value {
     serde_json::from_slice(&out.stdout).expect("prints JSON")
 }
 
+/// Without a rules file: a session with targets lets no write to them out, and never asks before an undo.
+#[test]
+fn hosts_to_read_are_named_in_the_command() {
+    let tmp = tempfile::tempdir().expect("home");
+    with_daemon(tmp.path(), &["--target", "api.example.test", "--target", "*.example.org"], |run| {
+        let targets = |name: &str| printed(&run(&["session", "list"]))["sessions"].as_array().expect("sessions").iter().find(|s| s["name"] == name).expect("it")["hosts"].clone();
+        let both = serde_json::json!(["*.example.org", "api.example.test"]);
+        assert_eq!(targets("default"), both);
+        printed(&run(&["session", "new", "lane", "--port", "0", "--target", "api.example.test", "--target", "*.example.org"]));
+        assert_eq!(targets("lane"), both);
+        let wrong = run(&["session", "new", "wrong", "--target", "https://api.example.test/v1"]);
+        assert!(wrong.status.code() == Some(3) && stderr(&wrong).contains("targets[0]"), "{wrong:?}");
+        let twice = run(&["session", "new", "wrong", "--target", "h.test", "--rules", "app.yaml"]);
+        assert!(twice.status.code() == Some(2) && stderr(&twice).contains("cannot be used with"), "a file has its own list: {twice:?}");
+    });
+}
+
 fn health_of(home: &std::path::Path, args: &[&str]) -> serde_json::Value {
     with_daemon(home, args, |run| printed(&run(&["status"]))["health"].clone())
 }

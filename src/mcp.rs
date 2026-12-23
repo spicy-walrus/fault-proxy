@@ -375,8 +375,10 @@ impl FaultProxyMcp {
             Ok((status, value)) if (200..300).contains(&status) => Ok(CallToolResult::structured(value)),
             Ok((status, mut value)) => {
                 // It ended meanwhile, perhaps by somebody else's hand.
-                if status == 404 && value["detail"] == json!(format!("no session {}", self.current())) {
-                    value["detail"] = json!(format!("the session {} has ended: choose another with session_use (session_list names them)", self.current()));
+                let current = self.current();
+                let more = value["detail"].as_str().and_then(|d| d.strip_prefix(&format!("no session {current}"))).filter(|more| more.is_empty() || more.starts_with(". "));
+                if let Some(more) = more.filter(|_| status == 404) {
+                    value["detail"] = json!(format!("the session {current} has ended: choose another with session_use (session_list names them){more}"));
                 }
                 Ok(CallToolResult::structured_error(value))
             }
@@ -426,7 +428,8 @@ impl FaultProxyMcp {
         if list["sessions"].as_array().is_some_and(|all| all.iter().any(|s| s["name"] == current)) {
             return Ok(CallToolResult::structured(json!({"current": current, "sessions": list["sessions"]})));
         }
-        Ok(CallToolResult::structured(json!({"current": null, "note": format!("session {current} has ended: choose another with session_use"), "sessions": list["sessions"]})))
+        let gone = self.api("GET", &self.s(), None).await?.structured_content.unwrap_or_default();
+        Ok(CallToolResult::structured(json!({"current": null, "note": gone["detail"], "sessions": list["sessions"]})))
     }
 
     #[tool(description = "Start a session that claims one device's traffic (a WireGuard peer, a source IP or a port of its own), and switch to it unless `use` is false.", annotations(open_world_hint = false))]

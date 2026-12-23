@@ -158,6 +158,15 @@ export class FaultProxy {
 /** A rule id as the daemon checks it: "." or ".." in a URL would be read as the rules list, or the session itself. */
 const RULE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
+/** What holds once a rule is undone, in the daemon's words. Neither: nothing was undone, or the daemon is older than 0.5. */
+export interface Undone {
+  /** A warning: a write may reach the real API from now on. */
+  note?: string;
+  /** No write to the session's targets gets out. */
+  now?: string;
+}
+const said = ({ note, now }: Undone): Undone => ({ ...(note && { note }), ...(now && { now }) });
+
 type EndResult = Omit<SessionEnded, "har"> & {
   har?: { log: { entries: unknown[]; _shared?: boolean } };
   harError?: string;
@@ -204,8 +213,9 @@ export class Session {
     return r.id;
   }
 
-  /** Disarm every rule armed through this object: in a shared lane, a test's own rules and nobody else's. */
-  async disarmOwned(): Promise<void> {
+  /** Disarm every rule armed through this object: in a shared lane, a test's own rules and nobody else's. Gives what the daemon said of the last. */
+  async disarmOwned(): Promise<Undone> {
+    let undone: Undone = {};
     const unsafe: string[] = [];
     for (const [id, arm] of [...this.#owned]) {
       // Only ever this arming: without a token (an older daemon), removing by id could take a rule someone else
@@ -216,7 +226,7 @@ export class Session {
         continue;
       }
       try {
-        await this.#fp.call("DELETE", this.#path(`/rules/${encodeURIComponent(id)}?arm=${arm}`));
+        undone = said(await this.#fp.call<Undone>("DELETE", this.#path(`/rules/${encodeURIComponent(id)}?arm=${arm}`)));
       } catch (e) {
         if (!(e instanceof FaultProxyError && e.status === 404)) throw e; // already gone (or re-armed) is fine
       }
@@ -225,6 +235,7 @@ export class Session {
     if (unsafe.length) {
       throw new FaultProxyError(0, `not removed, as the daemon gave no arming token (is it older than this client?): ${unsafe.join(", ")}`, "disarm owned");
     }
+    return undone;
   }
 
   /** Arm a whole rules document (YAML or JSON text): its rules and expectations. */
@@ -235,16 +246,20 @@ export class Session {
   }
 
 
-  async disarm(id: string): Promise<void> {
+  /** Disarm one rule. `note` warns when a write may reach the real API from now on. */
+  async disarm(id: string): Promise<Undone> {
     // As the daemon checks ids: "." or ".." in a URL would be read as the rules list, or the session itself.
     if (!RULE_ID.test(id)) throw new FaultProxyError(0, `${JSON.stringify(id)} is not a rule id`, "disarm");
-    await this.#fp.call("DELETE", this.#path(`/rules/${encodeURIComponent(id)}`));
+    const undone = said(await this.#fp.call<Undone>("DELETE", this.#path(`/rules/${encodeURIComponent(id)}`)));
     this.#owned.delete(id);
+    return undone;
   }
 
-  async disarmAll(): Promise<void> {
-    await this.#fp.call("DELETE", this.#path("/rules"));
+  /** Disarm every rule of the session, whoever armed it. */
+  async disarmAll(): Promise<Undone> {
+    const undone = said(await this.#fp.call<Undone>("DELETE", this.#path("/rules")));
     this.#owned.clear(); // nothing of ours is left: a later disarmOwned must not touch whoever arms those ids next
+    return undone;
   }
 
   /** Block until `count` requests match (throws on timeout). Use it to sync with the app before checking the UI. */

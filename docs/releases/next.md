@@ -28,7 +28,8 @@ that uses `fault-proxy mcp`: [three of its tools have a new name](#what-changed)
   the request would be answered here, so is that question. [How](../spec/01-rules.md#respond--answer-locally-never-contact-the-backend)
 - **`fault-proxy reset`** starts a new run in a session: its requests and counts go, its rules stay. The API, the MCP tools and the npm client could do that already.
 - **`simulator attach --ca`** also trusts the certificate in every running Simulator, so one command is enough. `detach` leaves it there.
-- **The app** (built from source) lists the iOS Simulator on its first screen, and calls a session after its device.
+- **The app** (built from source) has a list at the side to switch devices, also with Command-1 to Command-9. Its first screen asks what you are testing, an iOS Simulator,
+  an Android emulator, an iPhone, an Android phone, a browser or BrowserStack, and gives the steps. The buttons are new, and a session is called after its device.
 
 ## What changed
 

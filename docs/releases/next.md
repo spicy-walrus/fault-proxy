@@ -49,7 +49,7 @@ that uses `fault-proxy mcp`: [three of its tools have a new name](#what-changed)
 - **`rules_rev` and `flows_rev`** in the list of sessions tell a program when there is something new, without keeping a session alive. `hosts` there names what each session reads.
 - **A path with a line break or another control character** is refused, also between `{` and `}`.
 - **A request without an answer yet** shows: `waiting` in the API and in `flows_list`, a line from `flows` on the command line.
-- **`fail --method M`,** for programs that build the command: among the words, a method called `login` is the fault of that name.
+- **`fail --method M`,** for programs that build the command: among the words, a method called `login` is the fault of that name. `fail` and `arm` take `--by NAME`, which stands beside the rule instead of `command line`.
 - **`slow_body` counts as served when its body has ended.** Until then it reads `failed:slow_body-pending`, so a `wait-flow` returns later than before. One that was broken off reads `failed:slow_body-incomplete`.
 - **A `body` that is a text, with a `content-type` that isn't JSON,** goes out as it is. It used to arrive in quotes.
 - **MCP:** `fault_status`, `fault_delay` and `fault_connection` are gone; `fail` takes their place, `mock_response` and `rule_arm` do the rest. A call to an old one is an error that

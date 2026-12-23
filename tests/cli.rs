@@ -744,6 +744,16 @@ fn what_is_armed_is_listed_with_who_did_it_and_one_arming_is_undone_not_the_next
         let arm = first["arm"].as_u64().expect("arm").to_string();
         assert_eq!((first["id"].as_str(), first["by"].as_str(), first["hits"].as_u64(), first["remaining"].as_u64()), (Some("mine"), Some("command line"), Some(0), Some(1)));
 
+        // A program that calls this one gives its own name.
+        assert!(app(&["fail", "GET", "/bills", "503", "--id", "theirs", "--by", "A panel"]).status.success());
+        let more = tmp.path().join("more.yaml");
+        std::fs::write(&more, "version: 1\nrules: [{ id: filed, match: { method: GET, path: /filed }, block: {} }]\n").expect("written");
+        let filed = app(&["arm", more.to_str().expect("utf-8"), "--by", "A panel"]);
+        assert!(filed.status.success(), "{filed:?}");
+        let by = |id: &str| list()["rules"].as_array().expect("rules").iter().find(|r| r["id"] == id).expect("armed")["by"].clone();
+        assert_eq!((by("theirs"), by("filed"), by("pay"), by("mine")), ("A panel".into(), "A panel".into(), "rules file".into(), "command line".into()));
+        assert!(app(&["disarm", "theirs"]).status.success() && app(&["disarm", "filed"]).status.success());
+
         // Somebody undoes it and arms another under the same id: an Undo of the first leaves that alone.
         assert!(app(&["disarm", "mine"]).status.success());
         assert!(app(&["fail", "GET", "/usage", "500", "--id", "mine"]).status.success());

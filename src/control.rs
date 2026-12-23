@@ -153,6 +153,9 @@ pub struct SessionReply {
     /// The hosts it reads, as its document names them. Without any, a host counts while a rule that names it is armed.
     targets: Vec<String>,
     rules: Vec<crate::engine::RuleStatus>,
+    /// Why not to disarm all of them unasked: a write may reach the real API then. Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    if_all_undone: Option<String>,
     expectations: Vec<crate::engine::ExpectationResult>,
     write_block: bool,
     no_cache: bool,
@@ -618,6 +621,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 started_ms: s.flows.started_unix_ms(),
                 targets: s.engine.targets().to_vec(),
                 rules: s.engine.rules(),
+                if_all_undone: s.engine.if_all_undone(),
                 expectations: s.engine.verify(),
                 write_block: s.engine.write_block,
                 no_cache: s.no_cache,
@@ -678,8 +682,9 @@ async fn route(req: Request, c: &Control) -> Response {
             let mut g = sessions!();
             let engine = &mut session!(g, name).engine;
             let count = engine.rules().len();
+            let note = engine.if_all_undone();
             engine.disarm_all();
-            reply(StatusCode::OK, json!({"disarmed": "all", "count": count, "checks": engine.verify().len()}))
+            reply(StatusCode::OK, noted(json!({"disarmed": "all", "count": count, "checks": engine.verify().len()}), note))
         }
         (&Method::DELETE, ["v1", "sessions", name, "rules", id]) => {
             let mut g = sessions!();
@@ -690,12 +695,13 @@ async fn route(req: Request, c: &Control) -> Response {
                 None => None,
             };
             let engine = &mut session!(g, name).engine;
+            let note = engine.if_disarmed(id);
             let gone = match arm {
                 Some(a) => engine.disarm_arm(id, a),
                 None => engine.disarm(id),
             };
             if gone {
-                reply(StatusCode::OK, json!({"disarmed": id}))
+                reply(StatusCode::OK, noted(json!({"disarmed": id}), note))
             } else {
                 problem(StatusCode::NOT_FOUND, if arm.is_some() { format!("no armed rule {id} from that arming (removed, or re-armed since)") } else { format!("no armed rule {id}") })
             }
@@ -746,11 +752,12 @@ async fn route(req: Request, c: &Control) -> Response {
             if engine.recording.is_some() {
                 return problem(StatusCode::CONFLICT, "a saved run keeps its expectations: its verdict rests on them");
             }
-            if engine.drop_expectations(&wanted) == 0 {
+            let count = engine.drop_expectations(&wanted);
+            if count == 0 {
                 let there: Vec<String> = engine.verify().iter().map(|e| format!("{:?}", e.name)).collect();
                 return problem(StatusCode::NOT_FOUND, format!("no expectation {wanted:?}: there {}", if there.is_empty() { "is none".into() } else { format!("are {}", there.join(", ")) }));
             }
-            reply(StatusCode::OK, json!({"dropped": wanted, "expectations": engine.verify()}))
+            reply(StatusCode::OK, json!({"dropped": wanted, "count": count, "expectations": engine.verify()}))
         }
         (&Method::POST, ["v1", "sessions", name, "verify"]) => {
             let mut g = sessions!();
@@ -1001,7 +1008,7 @@ async fn route(req: Request, c: &Control) -> Response {
                     let ids: Vec<u64> = found.iter().map(|f| f.id).collect();
                     return Ok(json!({"matched": ids.len(), "flows": ids, "rows": &found[found.len().saturating_sub(20)..]}));
                 }
-                Err(format!("saw {} of {count} matching flows. {}", found.len(), instead(s, armed, |f| !found.iter().any(|x| x.id == f.id) && s.flows.started_after(f, after))))
+                Err(format!("saw {} of {count} matching flows. {}", found.len(), instead(s, |t| t >= armed && s.flows.is_after(t, after), |f| !found.iter().any(|x| x.id == f.id))))
             };
             wait_until(shared, name, (instance, resets), deadline, look).await
         }
@@ -1037,7 +1044,7 @@ async fn route(req: Request, c: &Control) -> Response {
             let look = |s: &mut Session| {
                 counter.look(&s.engine);
                 let seen = counter.matched();
-                if seen >= w.count { Ok(json!({"matched": seen})) } else { Err(format!("saw {seen} of {} matching requests. {}", w.count, instead(s, since, |_| true))) }
+                if seen >= w.count { Ok(json!({"matched": seen})) } else { Err(format!("saw {seen} of {} matching requests. {}", w.count, instead(s, |t| t >= since, |_| true))) }
             };
             wait_until(shared, name, (instance, resets), deadline, look).await
         }
@@ -1045,15 +1052,24 @@ async fn route(req: Request, c: &Control) -> Response {
     }
 }
 
-/// For a wait that ran out: the newest requests since `from` that `other` lets through, and those without an answer.
-fn instead(s: &Session, from: Instant, other: impl Fn(&crate::flows::Flow) -> bool) -> String {
+/// `v` with the warning of what was undone, if there is one.
+fn noted(mut v: Value, note: Option<String>) -> Value {
+    if let Some(note) = note {
+        v["note"] = json!(note);
+    }
+    v
+}
+
+/// For a wait that ran out: the newest requests that started within its time (`meant`), without an answer yet or `other` than the
+/// ones it counted.
+fn instead(s: &Session, meant: impl Fn(Instant) -> bool, other: impl Fn(&crate::flows::Flow) -> bool) -> String {
     const SHOWN: usize = 5;
-    let read = |f: &&crate::flows::Flow| f.path.is_some() && f.started.is_some_and(|t| t >= from) && other(f);
+    let read = |f: &&crate::flows::Flow| f.path.is_some() && f.started.is_some_and(&meant) && other(f);
     let came = s.flows.iter().rev().filter(read).take(SHOWN).map(|f| {
         let status = f.status.map_or("no answer".into(), |s| s.to_string());
         format!("{} {} got {status} ({}, flow {})", f.method.as_deref().unwrap_or("?"), f.path.as_deref().unwrap_or("?"), f.outcome, f.id)
     });
-    let waiting = s.flows.waiting().into_iter().take(SHOWN).map(|w| format!("{} {} has no answer yet{}", w.method, w.path, w.rule.map_or(String::new(), |r| format!(" (rule {r})"))));
+    let waiting = s.flows.waiting_since(&meant).into_iter().rev().take(SHOWN).map(|w| format!("{} {} has no answer yet{}", w.method, w.path, w.rule.map_or(String::new(), |r| format!(" (rule {r})"))));
     let all: Vec<String> = waiting.chain(came).collect();
     if all.is_empty() { "No request was read since the last arm or reset, or the mark given".into() } else { format!("What came instead, newest first: {}", all.join("; ")) }
 }

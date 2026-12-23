@@ -139,10 +139,10 @@ impl Kept {
     }
 }
 
-/// Numbers every change in the daemon, whatever its session, so a log made later (after a reset, or for a new session of
+/// Numbers every change in the daemon, to flows or to rules, whatever its session, so a log made later (after a reset, or for a new session of
 /// the same name) starts above every cursor handed out before it. It starts from the clock (microseconds, well under
 /// 2^53), so a restarted daemon does too. Two sessions live at once share the range: a cursor says nothing of whose it is.
-fn next_change() -> u64 {
+pub(crate) fn next_change() -> u64 {
     static LAST: std::sync::LazyLock<AtomicU64> = std::sync::LazyLock::new(|| {
         AtomicU64::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64))
     });
@@ -213,7 +213,12 @@ impl FlowLog {
 
     /// The requests without an answer, oldest first, 100 at most.
     pub fn waiting(&self) -> Vec<Waiting> {
-        self.waiting.iter().take(100).map(|(t, w)| Waiting { waiting_ms: t.elapsed().as_millis() as u64, ..w.clone() }).collect()
+        self.waiting_since(|_| true)
+    }
+
+    /// Those of them that started when `meant` says.
+    pub fn waiting_since(&self, meant: impl Fn(Instant) -> bool) -> Vec<Waiting> {
+        self.waiting.iter().filter(|(t, _)| meant(*t)).take(100).map(|(t, w)| Waiting { waiting_ms: t.elapsed().as_millis() as u64, ..w.clone() }).collect()
     }
 
     pub fn record(&mut self, f: NewFlow, started: Instant) -> u64 {
@@ -274,6 +279,11 @@ impl FlowLog {
     /// `t` on the clock of a flow's `at_ms`: milliseconds since the session started.
     pub fn at_ms(&self, t: Instant) -> u64 {
         t.duration_since(self.started).as_millis() as u64
+    }
+
+    /// The number of the last change: a row recorded or finished, or a reset.
+    pub fn rev(&self) -> u64 {
+        self.kept.last
     }
 
     pub fn started_unix_ms(&self) -> u64 {
@@ -352,7 +362,12 @@ impl FlowLog {
 
     /// Whether `f`'s request started at or after `mark` (see `mark`).
     pub fn started_after(&self, f: &Flow, mark: u64) -> bool {
-        mark == 0 || f.started.is_some_and(|t| t >= *epoch() + std::time::Duration::from_nanos(mark))
+        mark == 0 || f.started.is_some_and(|t| self.is_after(t, mark))
+    }
+
+    /// The same for a request without a row.
+    pub fn is_after(&self, started: Instant, mark: u64) -> bool {
+        mark == 0 || started >= *epoch() + std::time::Duration::from_nanos(mark)
     }
 
     /// The flows, oldest first, without copying them.

@@ -1345,3 +1345,70 @@ fn a_turn_is_given_back_once_and_not_to_the_next_run() {
     e.give_back(arm, t0);
     assert_eq!(hits(&e), [0, 1], "a late answer from the run before");
 }
+
+/// What each rule of a session says, by its id, with what undoing it does.
+fn said(yaml: &str) -> std::collections::BTreeMap<String, (String, bool, Option<String>)> {
+    let (e, _) = engine(&format!("version: 1\n{yaml}"));
+    e.rules().into_iter().map(|r| (r.id, (r.says, r.real_after, r.if_undone))).collect()
+}
+
+#[test]
+fn a_sentence_promises_only_what_the_session_does() {
+    const ON: &str = "targets: [api.example.com]\n";
+    let grant = "allow_writes: [{ method: POST, path: /pay }]\n";
+    for (yaml, id, sentence) in [
+        // Blocked: the rule is passed over.
+        (format!("{ON}rules: [{{ id: a, match: {{ host: api.example.com, method: POST, path: /pay }}, pass: true }}]"), "a", "Does nothing: this session blocks every POST /pay on api.example.com."),
+        (format!("{ON}rules: [{{ id: a, match: {{ path: /pay }}, pass: true }}]"), "a", "Every read for /pay goes on to the real API."),
+        (format!("{ON}rules: [{{ id: a, match: {{ path: '/**' }}, throttle: {{ latency_ms: 500 }} }}]"), "a", "Every read gets its real answer 0.5 s late."),
+        (format!("{ON}rules: [{{ id: a, match: {{ method: GET, path: /pay }}, pass: true }}]"), "a", "Every GET /pay goes on to the real API."),
+        // Let through perhaps: an entry may name less than the rule does.
+        (format!("{ON}{grant}rules: [{{ id: a, match: {{ method: POST, path: /pay }}, pass: true }}]"), "a", "Every POST /pay goes on to the real API, if allow_writes lets it."),
+        (format!("{ON}{grant}rules: [{{ id: a, match: {{ path: /pay }}, pass: true }}]"), "a", "Every request for /pay goes on to the real API, a write only if allow_writes lets it."),
+        // To another server: without an entry for that one the write stops here.
+        (format!("{ON}rules: [{{ id: a, match: {{ method: POST, path: /pay }}, forward: {{ to: 'http://localhost:1' }} }}]"), "a", "Every POST /pay gets a 403: no allow_writes entry names http://localhost:1."),
+        (format!("{ON}rules: [{{ id: a, match: {{ path: /pay }}, forward: {{ to: 'http://localhost:1' }} }}]"), "a", "Every request for /pay goes to http://localhost:1, not to the real API, but a write gets a 403."),
+        // Another rule may come first.
+        (format!("{ON}rules: [{{ id: a, match: {{ method: GET, path: /seq }}, block: {{ status: 409 }} }}, {{ id: b, match: {{ method: GET, path: '/{{x}}' }}, block: {{ status: 418 }} }}]"), "b", "Unless a takes it first, every GET /{x} gets a 418 from fault-proxy."),
+        (format!("{ON}rules: [{{ id: a, match: {{ method: GET, path: /other }}, block: {{}} }}, {{ id: b, match: {{ method: GET, path: /seq }}, block: {{ status: 418 }} }}]"), "b", "Every GET /seq gets a 418 from fault-proxy."),
+        (format!("{ON}rules: [{{ id: a, match: {{ path: /s }}, block: {{}} }}, {{ id: b, match: {{ path: /s }}, block: {{}} }}, {{ id: c, match: {{ path: /s }}, block: {{}} }}, {{ id: d, match: {{ path: /s }}, block: {{}} }}]"), "d", "Unless a, b or c takes it first, every request for /s gets a 403 from fault-proxy."),
+        // It never sees a request.
+        (format!("{ON}rules: [{{ id: a, match: {{ host: other.example, path: /s }}, block: {{}} }}]"), "a", "Does nothing: other.example is no target of this session."),
+        ("rules: [{ id: a, match: { path: /s }, block: {} }]".into(), "a", "Does nothing: neither it nor its session names a host."),
+    ] {
+        assert_eq!(said(&yaml)[id].0, sentence, "{yaml}");
+    }
+}
+
+#[test]
+fn undoing_a_rule_warns_when_a_write_can_then_reach_the_real_api() {
+    const GONE: &str = "api.example.com is no longer read, so its writes can reach the real API.";
+    // Without targets, a rule makes its host one: also a rule for a read.
+    for rule in ["match: { host: api.example.com, method: POST, path: /pay }, respond: { status: 402 }", "match: { host: api.example.com, method: GET, path: /a }, block: {}"] {
+        let one = said(&format!("rules: [{{ id: a, {rule} }}]"));
+        assert_eq!((one["a"].1, one["a"].2.as_deref()), (true, Some(GONE)), "{rule}");
+    }
+    let two = said("rules: [{ id: a, match: { host: api.example.com, path: /a }, block: {} }, { id: b, match: { host: '*.example.com', path: /b }, block: {} }]");
+    assert_eq!((two["a"].1, two["b"].1, two["b"].2.as_deref()), (false, true, Some("*.example.com is no longer read, so its writes can reach the real API.")));
+    // With them, only what the session lets through.
+    let on = "targets: [api.example.com]\n";
+    let rule = "rules: [{ id: a, match: { method: POST, path: /pay }, respond: { status: 402 } }]";
+    assert!(!said(&format!("{on}{rule}"))["a"].1);
+    let let_through = said(&format!("{on}allow_writes: [{{ method: POST, path: /pay }}]\n{rule}"));
+    assert_eq!((let_through["a"].1, let_through["a"].2.as_deref()), (true, Some("A write like it can reach the real API.")));
+    // One that is used up still holds its host.
+    let (mut e, now) = engine("version: 1\nrules: [{ id: a, match: { host: api.example.com, path: /a }, block: {}, limits: { times: 1 } }]\n");
+    e.decide(&Request { host: "api.example.com", method: "GET", path: "/a", ..Default::default() }, now);
+    let r = &e.rules()[0];
+    assert!(r.spent && r.real_after && r.if_undone.as_deref() == Some(GONE) && r.says.starts_with("Used up: The next"), "{r:?}");
+}
+
+#[test]
+fn a_line_break_has_no_place_in_a_path_or_a_sentence() {
+    for path in ["/v1/{a\\nb}", "/v1/{a\\u2028b}", "/v1/{a\\tb}"] {
+        let e = rules::parse(&format!("version: 1\nrules: [{{ match: {{ path: \"{path}\" }}, block: {{}} }}]\n"));
+        assert!(e.is_err_and(|e| e.to_string().contains("line break")), "{path}");
+    }
+    let all = said("targets: [h.example]\nrules: [{ id: a, match: { path_regex: \"/a\\n.*\", query: { \"q\\n\\u202e\": x } }, block: {} }]\n");
+    assert_eq!(all["a"].0, "Every request for a path like /a\\n.*, if the query key q\\n\\u{202e} fits, gets a 403 from fault-proxy.");
+}

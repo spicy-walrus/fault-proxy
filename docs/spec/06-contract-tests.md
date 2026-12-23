@@ -184,6 +184,7 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 87. A target, `match.host` or `allow_writes.host` that is no host name is refused, with the right form, in a document, a rule and an expectation.
     The daemon and the JSON Schema accept and refuse the same documents (`tests/rules-corpus/`).
 88. `verify` and `session end` give no pass without an expectation, and say how many requests they rest on.
+121. `rules_rev` and `flows_rev` move with every change to rules and rows, and with nothing else. Another session of the same name has others.
 120. A wait keeps its session from ending when idle for as long as it runs, but not once its caller has gone.
 89. A `wait` for 0 requests, with an unknown field or with a `since` that is no number is refused.
 90. A request over 8 MB gets a 413 and a flow, is not sent on, and counts for expectations.
@@ -233,7 +234,8 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
     A daemon of another version is named.
 116. An agent sees which requests have no answer yet and which rule they met, gets the rows it waited for, and on a time-out what came instead. A
     reset or a cut connection leaves nothing waiting. No header value or body of a rule is in `rule_list`.
-119. Each armed rule says what it still does and who armed it, whether it is spent, and whether undoing it lets a write out. The first sentence of `fail` is the
+119. Each armed rule says what it still does and who armed it, whether it is spent, and whether undoing it, or all of them, lets a write out. It promises nothing that another rule, the write block or an entry of
+    `allow_writes` can change, and stays on one line whatever is in the rule. The first sentence of `fail` is the
     same one. No value of a header, query or body is in it, and the name of who armed it is in no flow or HAR.
 117. An expectation can be taken back by its name, but not in a session that records a saved run.
 118. The format that `rules_lint` shows is a document that works.

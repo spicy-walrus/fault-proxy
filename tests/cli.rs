@@ -677,6 +677,20 @@ fn a_wait_takes_a_mark_as_it_was_printed() {
 }
 
 #[test]
+fn a_program_can_name_a_method_that_is_also_a_fault() {
+    let home = tempfile::tempdir().expect("home");
+    let rules = home.path().join("r.yaml");
+    std::fs::write(&rules, "version: 1\ntargets: [api.example.com]\n").expect("write");
+    with_daemon(home.path(), &["--rules", rules.to_str().expect("utf-8")], |run| {
+        let armed = |args: &[&str]| serde_json::from_slice::<serde_json::Value>(&run(&[&["fail", "--json"], args].concat()).stdout).expect("json")["rule"].clone();
+        let one = armed(&["--method", "login", "/first", "503"]);
+        assert_eq!((&one["match"]["method"], &one["match"]["path"], &one["respond"]["status"]), (&"LOGIN".into(), &"/first".into(), &503.into()), "{one}");
+        assert!(armed(&["login", "/first", "503"])["match"]["method"].is_null(), "among the words it is the fault");
+        assert_eq!(run(&["fail", "--method", "GET", "POST", "/first", "503"]).status.code(), Some(2));
+    });
+}
+
+#[test]
 fn a_check_is_taken_back_and_a_request_without_an_answer_is_told() {
     const WAITS: &str = r#"{"flows":[],"waiting":[{"method":"GET","host":"api.example.com","path":"/v1/b\\u001b[2J","rule":"late","waiting_ms":2100}]}"#;
     let (addr, seen) = stub_daemon(|method, _| if method == "GET" { WAITS } else { "{}" }.into());

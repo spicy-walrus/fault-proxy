@@ -86,7 +86,7 @@ this lists `show` in `/v1/health`'s `features`.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/sessions` | List: `name`, `client`, `rules` (all of them, used-up ones too), `armed` (those that can still handle a request), `flows`, [`faults_served`](#counts-and-clocks), [`started_ms`](#counts-and-clocks), `ttl_secs`, `run_id` when recording. Reading it keeps no session alive |
+| GET | `/v1/sessions` | List: `name`, `client`, `rules` (all of them, used-up ones too), `armed` (those that can still handle a request), `flows`, [`faults_served`](#counts-and-clocks), [`rules_rev`, `flows_rev`](#counts-and-clocks), [`started_ms`](#counts-and-clocks), `ttl_secs`, `run_id` when recording. Reading it keeps no session alive |
 | POST | `/v1/sessions` | Create `{name, client?: {wireguard_peer?, source?, port?}, seed?, document?, ttl_secs?, save_run?, label?, capture_bodies?, no_cache?, redact?}`; `port` opens a proxy listener for the session (0 = any free port, returned), closed when it ends; `seed` is at most 2^53 - 1, so every JSON client sends it exactly; `ttl_secs` ends it after that long idle: no traffic, and no call to `/v1/sessions/{id}` or below, a GET included; a wait and an open [stream](#following-flows) count for as long as they run (0 = never; default 1800 for a session with only a `port`, which closes, else never), and a device or browser still connected then goes on in `default`, without its rules and write block; `capture_bodies` keeps masked JSON answers, `no_cache` stops the app from caching a target's answers, `redact` lists more names to mask; 409 if the name, client or port is taken. → `{name, port, run_id?, capture_turn?, warnings?}` (`warnings`: about the document, as in `scenarios`) |
 | GET | `/v1/sessions/{id}` | Its `targets`, rule counts, expectation status, `started_ms`, `run_id` when recording, `write_block`, `no_cache`, `capture_bodies` |
 | DELETE | `/v1/sessions/{id}` | End: returns the session summary, with `passed` and `requests` as in [`verify`](#waiting-and-asserting), and disarms its rules. `?har=1` adds `har`, built in the same step from the same flow log: the summary counts every flow since the session was created or last reset, the HAR holds the request flows still kept (the newest 10,000; connection-only ones have no request line). `&share=1` makes it share-safe as for `/har`. A paced flow still streaming at the end shows as `throttled-pending` |
@@ -104,6 +104,9 @@ forwards the request unchanged, unless it is a write: those need that session's 
   last reset. A block rule counts. A missing write grant, a plain pass-through, a reroute on its own or a backend
   failure does not count. A delayed reroute counts because the rule slowed it down, and so
   does a request the app abandoned (or that was dropped) once a rule had held it back.
+- **`rules_rev` and `flows_rev`** say whether there is something new, so that a program can watch many sessions with this one list. Compare them for
+  different, not greater. `rules_rev` changes when a rule is armed, disarmed or matched, and at a reset; not when a `window_ms` runs out by itself. `flows_rev`
+  changes when a flow is recorded or finished, and at a reset; not for a request that has no answer yet.
 - **`started_ms`** is when the session started, in milliseconds since the Unix epoch. `at_ms` in a flow and in a mark
   counts from it, so `started_ms + at_ms` is the clock time. A reset doesn't move it. shortcut: `at_ms` follows the
   machine's steady clock, so after a sleep or a clock change the sum can be off by that much; compare `at_ms` values.
@@ -181,10 +184,14 @@ Every rule in a reply (`GET /v1/sessions/{id}`, `.../rules`, the summary) has it
 
 | Field | Meaning |
 |---|---|
-| `says` | What it still does, in one sentence for a person: "The next GET /v1/bills on api.example.com gets a 503 from fault-proxy." It names headers and query keys, never their values, and nothing of a body |
+| `says` | What it still does, in one sentence for a person: "The next GET /v1/bills on api.example.com gets a 503 from fault-proxy." It names headers and query keys, never their values, and nothing of a body. It promises no more than is certain: "Unless pay takes it first, ..." when another rule comes before it, "if allow_writes lets it" when an entry might, and "Does nothing: ..." when the session blocks all it is for |
 | `by` | Who armed it: `command line`, `rules file`, `npm`, or what the program of an agent calls itself. A client says so in the header `Armed-By` (40 printable characters at most). **It is a label, not proof,** and may be a person's name: it is in no flow, HAR or saved run. Absent when unknown |
 | `spent` | `true` when it does nothing any more: its `times` are used up, or its `window_ms` is over |
-| `real_after` | `true` when it answers a write itself that the session would let through. Once it is undone, such a write may be real |
+| `real_after` | `true` when a write may reach the real API once this rule is undone. **Ask before you undo it.** Either it answers a write that the session would let through, or it is the last that names its host in a session without `targets`: that host is then no longer read. That holds for a rule for reads and for a `spent` one too |
+| `if_undone` | With `real_after`: why, in a sentence to ask with: "api.example.com is no longer read, so its writes can reach the real API." |
+
+The session's reply also has `if_all_undone`, the same for disarming all of them at once: each alone may leave a host read that all together do not. Disarming
+one or all gives the sentence as `note`.
 
 ### Reading a rule back
 
@@ -225,7 +232,7 @@ A secret under any other name stays visible. So does one inside a longer string,
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/sessions/{id}/flows` | Newest first. `limit` (default 100, max 1000), `host` (as in rules, so `*.example.com` too), `outcome`, `path` (rules path syntax), `method`, `status`, `rule`, `since` (flow id, exclusive). With `since`, the page is the oldest `limit` matches after it, so polling with the newest id seen skips nothing among the flows still kept (the newest 10,000 per session). Values are percent-decoded, `+` as a space (send a literal plus as `%2B`); a bad value is a 400. `waiting`, when there are any: the requests that have no answer yet, whatever the filter (100 at most): `{method, host, path, rule?, waiting_ms}`. `rule` is the one a request met, which may hold it back; without one it waits for the API. A paced flow changes outcome in place (`throttled-pending` to `throttled` or `throttled-incomplete`, `failed:slow_body-pending` to `failed:slow_body`): a `since` cursor passes it while pending, so re-read pending ids by id, or follow the stream below |
+| GET | `/v1/sessions/{id}/flows` | Newest first. `limit` (default 100, max 1000), `host` (as in rules, so `*.example.com` too), `outcome`, `path` (rules path syntax), `method`, `status`, `rule`, `since` (flow id, exclusive). With `since`, the page is the oldest `limit` matches after it, so polling with the newest id seen skips nothing among the flows still kept (the newest 10,000 per session). Values are percent-decoded, `+` as a space (send a literal plus as `%2B`); a bad value is a 400. `waiting`, when there are any: the requests that have no answer yet, whatever the filter (100 at most): `{method, host, path, rule?, waiting_ms}`. `rule` is the one a request met, which may hold it back; without one it waits for the API. A paced flow changes outcome in place (`throttled-pending` to `throttled` or `throttled-incomplete`, `failed:slow_body-pending` to `failed:slow_body`, or `failed:slow_body-incomplete` if the app or the API broke it off): a `since` cursor passes it while pending, so re-read pending ids by id, or follow the stream below |
 | GET | `/v1/sessions/{id}/flows/stream` | The same flows as they happen, including paced completions and tunnel closures, as server-sent events: see [Following flows](#following-flows) |
 | GET | `/v1/sessions/{id}/flows/{flow}` | One flow, plus `curl`: a cURL command for its method and URL (null for a connection-only flow) |
 | GET | `/v1/sessions/{id}/flows/{flow}/explain` | What the rules armed now would do with that request: see [Dry run of a flow](#dry-run-of-a-flow) |
@@ -405,7 +412,7 @@ each flow as it is recorded and again when a paced body finishes or a tunnel clo
 | POST | `/v1/sessions/{id}/flows/wait` | Block until `count` (default 1, at least 1) flows with a final outcome ([`abandoned`](01-rules.md#identity-and-evidence) included: add `status` or `outcome` to tell it from an answered one) match the flow filters (`rule`, `status`, `outcome`, `path`, `method`, `host`; query string) → `{matched, flows: [ids], rows: [the newest 20 of them]}`, or 408, which says what came instead; `timeout_ms` (default 5000, max 120000). Only flows of this run: requests that started at or after the last arm or reset (exact times) and, with `since`, after that flow id too (a log position); with `after`, only requests started after that mark (see `mark`). 409 if the session ends, is replaced or is reset meanwhile. "The fault was served", where `wait` is "a request arrived" |
 | POST | `/v1/sessions/{id}/wait` | Block until `count` requests match: `{match, count?: 1, timeout_ms?: 5000}` (max 120000) → `{matched}`, or 408. Counts requests since the session's last arm or reset; `?since=<ms>` reaches that far back instead. A `count` of 0 is refused, as no wait can show that nothing came: use an expectation with `count: 0` |
 | POST | `/v1/sessions/{id}/expect` | Add expectations |
-| DELETE | `/v1/sessions/{id}/expect?name=NAME` | Take back those with that name → `{dropped, expectations}`. 404 without one; 409 in a session that records a saved run, whose verdict rests on them |
+| DELETE | `/v1/sessions/{id}/expect?name=NAME` | Take back those with that name → `{dropped, count, expectations}`: every one of that name goes, and `count` says how many. 404 without one; 409 in a session that records a saved run, whose verdict rests on them |
 | POST | `/v1/sessions/{id}/verify` | Check expectations now → `{passed, expectations: [{name, count, wanted, passed}], requests}`. `wanted` is the expectation's own `count`: a number, or `{min?, max?}`. `passed` is null without expectations. `requests`: how many the session's targets got since it began or was reset; with 0, a `count: 0` holds though the app may never have used the proxy |
 
 `wait` is how a test synchronises with the app ("wait until the app has called /bills, then check the UI"). A call the app

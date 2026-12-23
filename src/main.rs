@@ -148,6 +148,9 @@ enum Command {
         /// Method, path and fault, in any order. Without a path, `slow`, `no-connection` and `login` are for the whole host.
         #[arg(required = true)]
         words: Vec<String>,
+        /// The method, for a program: among the words, a method called `login` or `slow` would be the fault of that name.
+        #[arg(long, value_name = "METHOD")]
+        method: Option<String>,
         /// Which target, when the session has more than one.
         #[arg(long)]
         host: Option<String>,
@@ -1053,8 +1056,11 @@ async fn run(cli: Cli) -> Result<()> {
                     let text = read_rules(&file)?;
                     print(&c.ok("POST", &format!("{session}/scenarios"), Some(&text)).await?);
                 }
-                Command::Fail { words, host, times, until_undone, then_real, id, print: only_print, json: as_json } => {
+                Command::Fail { words, method, host, times, until_undone, then_real, id, print: only_print, json: as_json } => {
                     let mut ask = fault_proxy::fail::words(&words).map_err(Usage)?;
+                    if let Some(m) = method {
+                        anyhow::ensure!(ask.insert("method".into(), json!(m)).is_none(), Usage(format!("{m}: a second method")));
+                    }
                     anyhow::ensure!(client::supports(&c, "fail").await?, "the running daemon doesn't know fail (it is older than this command): restart fault-proxy serve");
                     for (key, value) in [("host", json!(host)), ("times", json!(times)), ("until_undone", json!(until_undone)), ("then_real", json!(then_real)), ("id", json!(id)), ("arm", json!(!only_print))] {
                         ask.insert(key.into(), value);

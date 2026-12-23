@@ -165,7 +165,7 @@ pub enum Position {
 pub struct Undo {
     /// A rule's id, as arming it returned.
     pub id: Option<String>,
-    /// Instead: the name of a check (`expect_add`) to take back.
+    /// Instead: the name of a check (`expect_add`). All of that name go.
     pub check: Option<String>,
 }
 
@@ -650,18 +650,22 @@ impl FaultProxyMcp {
         }
     }
 
-    #[tool(description = "The armed rules in the order they are tried: what each still does in a sentence (`says`), who armed it (`by`), and how often it matched and fired. `real_after`: once undone, a write may be real.", annotations(read_only_hint = true, open_world_hint = false))]
+    #[tool(description = "The armed rules in the order they are tried: what each still does in a sentence (`says`), who armed it (`by`), how often it matched and fired. `if_undone`: what undoing it lets out.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn rule_list(&self) -> Result<CallToolResult, McpError> {
         // From the session's own reply: `/rules` also holds each rule, whose fixtures don't belong in an agent's context.
         let mut result = self.api("GET", &self.s(), None).await?;
         if result.is_error != Some(true) && let Some(v) = &mut result.structured_content {
+            let all = v["if_all_undone"].take();
             *v = json!({"rules": v["rules"]});
-            v["rules"].as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut).for_each(|r| r.retain(|k, v| k != "arm" && !v.is_null()));
+            if !all.is_null() {
+                v["if_all_undone"] = all;
+            }
+            v["rules"].as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut).for_each(|r| r.retain(|k, v| !matches!(k.as_str(), "arm" | "real_after") && !v.is_null()));
         }
         Ok(result)
     }
 
-    #[tool(description = "Undo one rule by id, or take back one check by its name.", annotations(idempotent_hint = true, open_world_hint = false))]
+    #[tool(description = "Undo one rule by id, or take back the checks of a name. `rule_list` says with `if_undone` when a real write could follow: ask the person first.", annotations(idempotent_hint = true, open_world_hint = false))]
     async fn rule_disarm(&self, Parameters(p): Parameters<Undo>) -> Result<CallToolResult, McpError> {
         let path = match (p.id, p.check) {
             (Some(id), None) if crate::rules::valid_id(&id) => format!("rules/{id}"),
@@ -672,7 +676,7 @@ impl FaultProxyMcp {
         self.api("DELETE", &format!("{}/{path}", self.s()), None).await
     }
 
-    #[tool(description = "Disarm every rule in the session. Checks stay.", annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
+    #[tool(description = "Disarm every rule in the session. Checks stay. The reply's `note` says when a real write can follow.", annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     async fn rule_disarm_all(&self) -> Result<CallToolResult, McpError> {
         self.api("DELETE", &format!("{}/rules", self.s()), None).await
     }

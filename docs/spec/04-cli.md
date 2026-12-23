@@ -103,13 +103,13 @@ same id, when they end. The filters are those of `flows`; `--limit` is refused.
 
 ## `start` and `stop`
 
-`start` returns once the daemon answers, for 10 s at most. Its last line is what is read **now**, asked from the daemon:
+`start` returns once the daemon answers, after about 10 s at most, waiting for another start included. Its last line is what is read **now**, asked from the daemon:
 go by that, not by the exit code. stdout has what went well, stderr what a person has to know.
 
 | It finds | It does | Exit |
 |---|---|---|
 | Nothing at the address | Starts it: a process group of its own, with its output in `start.log` in the config folder (that of the last one that ran is `start.log.old`) | 0 |
-| This daemon | Starts nothing. Options that were given are named as not applied | 0, with options 3 |
+| This daemon | Starts nothing. Options that were given are named as not applied, but for a host that `default` reads already and the port that it has | 0, with options 3 |
 | A daemon with another config folder, or another program | Starts nothing, and says so | 3 |
 | It ends at once, such as when a port is taken | Shows its last words | 3 |
 

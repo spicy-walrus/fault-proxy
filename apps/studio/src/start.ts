@@ -19,6 +19,19 @@ export const reads = (counts: Count[]) => [...new Set(counts.flatMap(c => c.host
 /** What was read when zesty was last seen. No counts are no answer: `default` is always there. It may have died between two questions. */
 export const lastRead = (was: string[], counts: Count[]) => (counts.length ? reads(counts) : was);
 
+/** `last`: what was read when zesty was last seen. `before`: what was read before it was started again, and isn't since. */
+export interface Memory {
+  before: string[];
+  last: string[];
+}
+
+/** `was`, now that `now` has answered; `known` is the one that answered before it. A host that is read again is settled: taken away later, it was meant so. */
+export function remember(was: Memory, known: { address: string; pid: number | null } | undefined, now: { address: string; pid: number | null; counts: Count[] }, gap: boolean): Memory {
+  if (known && known.address !== now.address) was = { before: [], last: [] };
+  const before = known && startedAgain(known, now, gap) ? [...new Set([...was.before, ...was.last])] : was.before;
+  return { before: now.counts.length ? dropped(before, now.counts) : before, last: lastRead(was.last, now.counts) };
+}
+
 /** Whether `rule`, a host or `*.host`, takes in `host`. As zesty has it: `*.host` isn't the bare name. */
 const covers = (rule: string, host: string) => rule === host || (rule.startsWith("*.") && host.endsWith(rule.slice(1)));
 

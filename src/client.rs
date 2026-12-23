@@ -35,14 +35,19 @@ pub async fn is_zesty(addr: SocketAddr) -> bool {
 fn is_zesty_now(addr: SocketAddr) -> bool {
     use std::io::{Read as _, Write as _};
     let limit = std::time::Duration::from_secs(1);
+    let until = std::time::Instant::now() + limit;
     let ask = || {
         let mut sock = std::net::TcpStream::connect_timeout(&addr, limit).ok()?;
-        sock.set_read_timeout(Some(limit)).ok()?;
         sock.write_all(format!("GET /v1/health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes()).ok()?;
         let mut raw = [0; 4096]; // its answer is one short sentence: nobody can keep us here with a long one
         let mut n = 0;
-        while let Ok(more @ 1..) = sock.read(&mut raw[n..]) {
-            n += more;
+        // All of it within the limit, not each piece of it.
+        loop {
+            sock.set_read_timeout(Some(until.checked_duration_since(std::time::Instant::now()).filter(|left| !left.is_zero())?)).ok()?;
+            match sock.read(&mut raw[n..]) {
+                Ok(more @ 1..) => n += more,
+                _ => break,
+            }
         }
         let (status, said) = parse_response(&raw[..n]).ok()?;
         Some(status == 401 && said["detail"].as_str()?.contains("control-secret file"))

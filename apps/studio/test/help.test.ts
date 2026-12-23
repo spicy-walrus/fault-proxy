@@ -31,7 +31,7 @@ test("a phone that never came gets the address to change, only as a perhaps: wha
   const phone = place({ kind: "wireguard", names: ["jos-iphone"], old_address: { was: "192.168.7.5:51821", now: "192.168.7.9:51821" } });
   assert.deepEqual(strayed([jo, phone]), [{
     what: "jos-iphone hasn’t connected since zesty started.",
-    why: "The settings saved for it on this Mac lead to 192.168.7.5:51821, an address that this Mac doesn’t have. If its WireGuard app says that too, change only the Endpoint there to 192.168.7.9:51821. No key has to be typed. With a VPN on, use this Mac’s Wi-Fi address instead.",
+    why: "The settings saved for it on this Mac lead to 192.168.7.5:51821, an address that this Mac doesn’t have. If its WireGuard app says that too, change only the Endpoint there to 192.168.7.9:51821, or to the port of --wg-port if zesty runs with another one now. No key has to be typed. With a VPN on, use this Mac’s Wi-Fi address instead.",
   }]);
 });
 

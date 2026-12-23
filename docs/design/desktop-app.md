@@ -16,7 +16,7 @@ refused secret, or another program on that port), and when the daemon is older t
 never tells you to stop a daemon that something else may be using.
 
 **The list.** Pick a session and its requests appear as they happen, newest last: time of day, outcome, method, host, path, status and how long it
-took. With one host, that is said once, in the column's head. A path that doesn't fit loses its middle, not its end. The list follows the newest until you scroll up, press Pause or select a row, and then stays where it is. Enter or a click opens what is known about a request,
+took. With one host, that is said once, in the column's head. A path that doesn't fit loses its middle, not its end. The list follows the newest until you scroll up, press “Hold the list” or select a row, and then stays where it is. Enter or a click opens what is known about a request,
 and Escape closes it. The window says when a session was reset or has ended, when requests are missing, and when the connection is lost, which it
 then tries again. It holds the 10,000 requests the daemon keeps, and up to 20,000 while you have scrolled up. It opens on `default`, which never
 expires, so looking keeps no other session alive.

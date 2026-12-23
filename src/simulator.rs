@@ -193,9 +193,10 @@ fn run(program: &str, args: &[&str], held: Option<&File>) -> Result<String> {
         bail!("a unit test must not run {program}: it could change this Mac"); // tests/simulator.rs has a stand-in
     }
     let stdin = held.map_or(Ok(Stdio::null()), |f| f.try_clone().map(Stdio::from))?;
-    let out = crate::device::output_within(Command::new(program).args(args).process_group(0).stdin(stdin), LIMIT).with_context(|| format!("run {program} (macOS only)"))?;
+    let limit = crate::device::wait(LIMIT, "FAULT_PROXY_TEST_NETWORKSETUP_MS");
+    let out = crate::device::output_within(Command::new(program).args(args).process_group(0).stdin(stdin), limit).with_context(|| format!("run {program} (macOS only)"))?;
     let what = args.first().unwrap_or(&"");
-    let out = out.with_context(|| format!("{program} {what} did not finish in {} seconds and was stopped", LIMIT.as_secs()))?;
+    let out = out.with_context(|| format!("{program} {what} did not finish in {} seconds and was stopped", limit.as_secs()))?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     ensure!(out.status.success(), "{program} {what}: {}{}", text.trim(), String::from_utf8_lossy(&out.stderr).trim());
     Ok(text)
@@ -675,6 +676,11 @@ pub async fn tick(shared: &Shared) {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_real_limit_is_ten_seconds() {
+        assert_eq!(LIMIT, Duration::from_secs(10), "tests/simulator.rs sets a shorter one");
+    }
 
     #[test]
     fn services_are_the_enabled_ones_with_their_devices() {

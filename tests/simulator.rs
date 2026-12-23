@@ -23,6 +23,8 @@ const ALL_ON: &[(&str, &str)] = &[("url", CORP), ("pac", "Yes"), ("webproxy", "Y
 struct Mac {
     dir: PathBuf,
     before: String,
+    /// The waits a debug build lets a test set.
+    waits: &'static [(&'static str, &'static str)],
 }
 
 impl Drop for Mac {
@@ -81,7 +83,7 @@ impl Mac {
             std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         std::fs::write(dir.join("rules.yaml"), RULES).unwrap();
-        let mut mac = Self { dir, before: String::new() };
+        let mut mac = Self { dir, before: String::new(), waits: &[] };
         mac.primary("en0");
         mac.before = mac.settings();
         mac
@@ -100,7 +102,7 @@ impl Mac {
             assert!(!Path::new(folder).join("networksetup").exists(), "the real networksetup must be out of reach");
         }
         let mut c = Command::new(env!("CARGO_BIN_EXE_fault-proxy"));
-        c.args(args).env_clear().env("PATH", format!("{}:/usr/bin:/bin", self.bin().display())).env("HOME", &self.dir).env("XDG_CONFIG_HOME", self.dir.join("config")).env("FAULT_PROXY_HOME", self.dir.join("home"));
+        c.args(args).env_clear().env("PATH", format!("{}:/usr/bin:/bin", self.bin().display())).env("HOME", &self.dir).env("XDG_CONFIG_HOME", self.dir.join("config")).env("FAULT_PROXY_HOME", self.dir.join("home")).envs(self.waits.iter().copied());
         c
     }
 
@@ -631,7 +633,8 @@ fn a_change_a_killed_daemon_left_running_is_undone_too() {
 
 #[test]
 fn a_networksetup_that_hangs_stops_neither_the_pac_nor_the_exit() {
-    let mac = Mac::new(PAC_ON);
+    let mut mac = Mac::new(PAC_ON);
+    mac.waits = &[("FAULT_PROXY_TEST_NETWORKSETUP_MS", "3000")]; // longer than the PAC's answer may take below
     let mut d = mac.ready();
     mac.ok(&d, REPLACE);
     mac.plan("hang 1");

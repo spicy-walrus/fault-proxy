@@ -1,6 +1,6 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
-  import type { Earlier } from "./rules.ts";
+  import { OLDER, type Earlier } from "./rules.ts";
 
   let { onundo }: { onundo: (id: string) => void } = $props();
   let left = $state.raw<Earlier[]>([]);
@@ -9,9 +9,9 @@
 
   /** Ask about what an earlier run left armed. */
   export function ask(found: Earlier[]) {
-    if (!found.length || dialog.open) return;
-    left = found;
-    dialog.showModal();
+    if (!found.length) return;
+    left = dialog.open ? [...left, ...found] : found;
+    if (!dialog.open) dialog.showModal();
   }
 </script>
 
@@ -21,6 +21,7 @@
   {#each left as { id, session, says, why } (id)}
     <p>{says} In the session {session}.<br /><strong>{why}</strong></p>
   {/each}
+  {#if left.some(l => l.older)}<p>{OLDER}</p>{/if}
   <form method="dialog">
     <button class="main">Keep {it}</button>
     <button onclick={() => left.forEach(l => onundo(l.id))}><Icon name="undo" />Undo {it}</button>

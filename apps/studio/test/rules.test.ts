@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Flow } from "../../../adapters/npm/src/contract.ts";
-import { before, handled, used, waits, who, type Rule } from "../src/rules.ts";
+import { OLDER, SILENT, before, handled, known, used, waits, who, type Rule } from "../src/rules.ts";
 
 const rule = (more: Partial<Rule> = {}): Rule => ({ id: "r", arm: 1, hits: 0, matches: 0, remaining: 1, says: "The next GET /p gets a 503.", ...more });
 
@@ -23,6 +23,24 @@ test("somebody else's rule, or a file's, is asked about first, and why", () => {
   assert.match(before(rule(), false)[0]!, /isn’t known who armed it\. Whoever did/);
   assert.match(before(rule({ by: "rules file" }), false)[0]!, /until the file is loaded again/);
   assert.equal(before(rule({ by: "npm", real_after: true, if_undone: "x" }), false).length, 2);
+});
+
+test("what isn't known is asked about, never undone at once", () => {
+  const MAY = "Undone, a write may reach the real API.";
+  assert.deepEqual(before(undefined, true), [MAY, SILENT]);
+  assert.deepEqual(before(undefined, false), ["Whoever armed it may still count on it.", MAY, SILENT]);
+  const { says: _, ...old } = rule(); // a daemon from before `says`
+  assert.deepEqual(before(old as Rule, true), [MAY, OLDER]);
+  assert.deepEqual(before(old as Rule, false), ["It isn’t known who armed it. Whoever did may still count on it.", MAY, OLDER]);
+});
+
+test("a look that fails or takes too long leaves it unknown; a rule or session that is gone is known", async () => {
+  const there = rule();
+  assert.equal(await known(Promise.resolve([there]), there.id), there);
+  assert.equal(await known(Promise.resolve([]), there.id), null);
+  assert.equal(await known(Promise.reject("ended"), there.id), null);
+  assert.equal(await known(Promise.reject("unsure"), there.id), undefined);
+  assert.equal(await known(new Promise(() => {}), there.id, 5), undefined);
 });
 
 test("how often it was used, and by which request last", () => {

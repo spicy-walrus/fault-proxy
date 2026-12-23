@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::client::Client;
-use crate::devices::{self, Device, DeviceKind, DevicesReply};
+use crate::devices::{self, Device, DeviceKind, DevicesReply, OldAddress};
 use crate::simulator;
 use crate::wireguard;
 
@@ -155,7 +155,7 @@ pub async fn run(dir: &Path, client: Result<&Client, &anyhow::Error>, binary: &P
     let instead = |e: &crate::device::Entry| away.iter().find(|(a, _)| *a == e).map(|(_, now)| now);
     let ours: Vec<&str> = journal.iter().flatten().filter(|e| instead(e).is_none()).map(|e| e.serial.as_str()).collect();
     out.extend(android(dir, lan, ports, &ours).await);
-    out.extend(wireguard_endpoints(dir, lan));
+    out.extend(wireguard_endpoints(dir, lan, &seen));
     out.extend(simulator(dir, client).await);
     match &journal {
         Ok(entries) => {
@@ -489,37 +489,54 @@ pub fn android_proxy(serial: &str, proxy: &str, global: bool, lan: Option<IpAddr
     check.on(id)
 }
 
-/// WireGuard peer configs carry this machine's address; DHCP can move it.
-fn wireguard_endpoints(dir: &Path, lan: Option<IpAddr>) -> Vec<Check> {
+/// WireGuard peer configs carry this machine's address; DHCP can move it. `seen`: a phone that is connected has found its way, whatever
+/// the file here says.
+fn wireguard_endpoints(dir: &Path, lan: Option<IpAddr>, seen: &[Device]) -> Vec<Check> {
     let Ok(peers) = wireguard::list_peers(dir) else { return Vec::new() };
     peers
         .iter()
         .filter_map(|p| {
             let conf = std::fs::read_to_string(dir.join("wireguard").join(format!("{}.conf", p.name))).ok()?;
-            let endpoint = conf.lines().find_map(|l| l.strip_prefix("Endpoint = "))?.trim().to_string();
-            let host = endpoint.rsplit_once(':').map_or(endpoint.as_str(), |(h, _)| h);
+            let endpoint = wireguard::saved_endpoint(dir, &p.name)?;
             let name = format!("wireguard {}", p.name);
-            let check = match lan {
-                Some(ip) if !own(host, lan) => bad(
+            let id = devices::wireguard_id(&p.name);
+            let old = old_address(&endpoint, lan);
+            // A tunnel in use says hello every two minutes, and is void after three.
+            let connected = seen.iter().find(|d| d.id == id).and_then(|d| d.handshake_ms_ago).filter(|ms| *ms < 180_000);
+            let check = match (&old, connected) {
+                (None, _) => good(Kind::WireguardEndpoint, &name, format!("endpoint {endpoint}")),
+                (Some(old), Some(ms)) => good(
+                    Kind::WireguardEndpoint,
+                    &name,
+                    format!("connected {} s ago, though the settings saved here say {}, which this machine doesn't have. If the phone's WireGuard app says that too, change its Endpoint to {}. With a VPN on, use this machine's Wi-Fi address instead", ms / 1000, old.was, old.now),
+                ),
+                (Some(old), None) => bad(
                     Kind::WireguardEndpoint,
                     &name,
                     Status::Fail,
-                    "This phone's tunnel points at an old address of this machine.",
-                    format!("peer config points at {endpoint}, this machine is now {ip}"),
-                    &format!("fault-proxy wg peer config {} --endpoint {ip}  (then re-import on the phone)", p.name),
+                    "The settings saved for this phone lead to an address this machine doesn't have.",
+                    format!("they say {}, this machine is at {}, and nothing shows that the phone is connected", old.was, old.now),
+                    &format!("in the phone's WireGuard app, edit the tunnel and change only the Endpoint to {0}; no key has to be typed. With a VPN on, use this machine's Wi-Fi address instead, in both places. Then save it here too: fault-proxy wg peer config {1} --endpoint {0}", old.now, p.name),
                 ),
-                _ => good(Kind::WireguardEndpoint, &name, format!("endpoint {endpoint}")),
             };
             // 0.3.0 made configs without it. On an iPhone, IPv6 then goes around the tunnel, and with it a target's traffic.
             let around = !conf.lines().any(|l| l.starts_with("AllowedIPs") && l.contains("::/0"));
             let around = around.then(|| {
-                let fix = format!("fault-proxy wg peer config {} --endpoint {}  (then import it on the phone in place of the old one)", p.name, lan.filter(|_| !own(host, lan)).map_or(host.to_string(), |ip| ip.to_string()));
+                let fix = format!("fault-proxy wg peer config {} --endpoint {}  (then import it on the phone in place of the old one)", p.name, old.map_or(endpoint, |o| o.now));
                 bad(Kind::WireguardEndpoint, &name, Status::Warn, "This phone's IPv6 traffic can go around the tunnel, unseen.", "its config was made by an older fault-proxy: AllowedIPs lacks ::/0", &fix)
             });
-            Some([Some(check), around].into_iter().flatten().map(|c| c.on(devices::wireguard_id(&p.name))).collect::<Vec<_>>())
+            Some([Some(check), around].into_iter().flatten().map(|c| c.on(id.clone())).collect::<Vec<_>>())
         })
         .flatten()
         .collect()
+}
+
+/// `endpoint`, and what to put in its place, if this machine doesn't have that address. None too for a name that somebody wrote there, and without a network.
+pub fn old_address(endpoint: &str, lan: Option<IpAddr>) -> Option<OldAddress> {
+    let (host, port) = endpoint.rsplit_once(':')?;
+    host.trim_matches(['[', ']']).parse::<IpAddr>().ok()?;
+    let now = lan.filter(|_| !own(host, lan))?;
+    Some(OldAddress { was: endpoint.into(), now: std::net::SocketAddr::new(now, port.parse().ok()?).to_string() })
 }
 
 /// Whether `host` is an address of this machine that others can reach. It can have several, as with Wi-Fi and a cable, or a VPN:
@@ -529,7 +546,7 @@ fn own(host: &str, lan: Option<IpAddr>) -> bool {
 }
 
 /// This machine's address on its default route (no packet is sent).
-fn lan_ip() -> Option<IpAddr> {
+pub fn lan_ip() -> Option<IpAddr> {
     let s = UdpSocket::bind("0.0.0.0:0").ok()?;
     s.connect("192.0.2.1:9").ok()?;
     s.local_addr().ok().map(|a| a.ip())
@@ -703,26 +720,39 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fp-doctor-wg-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("wireguard/peers")).unwrap();
         std::fs::write(dir.join("wireguard/peers/phone.json"), r#"{"name":"phone","address":"10.66.0.2","private_key":"k","public_key":"p"}"#).unwrap();
-        std::fs::write(dir.join("wireguard/phone.conf"), "[Peer]\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 192.168.1.5:51820\n").unwrap();
-        let here = wireguard_endpoints(&dir, "192.168.1.5".parse().ok());
-        let moved = wireguard_endpoints(&dir, "192.168.1.9".parse().ok());
-        // Another address of this machine, as with Wi-Fi and a cable; and its own loopback, which no phone can reach.
-        let at = |ip: &str| {
-            std::fs::write(dir.join("wireguard/phone.conf"), format!("[Peer]\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = {ip}:51820\n")).unwrap();
-            wireguard_endpoints(&dir, "192.168.1.9".parse().ok())[0].status
+        let phone = |handshake: Option<u64>| -> Vec<Device> {
+            vec![serde_json::from_value(serde_json::json!({"id": "wireguard:phone", "kind": "wireguard", "shared": false, "ca_placed": false, "open_connections": 0, "handshake_ms_ago": handshake})).unwrap()]
         };
-        let second = lan_ip().map(|ip| at(&ip.to_string()));
-        let loopback = at("127.0.0.1");
-        std::fs::write(dir.join("wireguard/phone.conf"), "[Peer]\nAllowedIPs = 0.0.0.0/0\nEndpoint = 192.168.1.5:51820\n").unwrap();
-        let old = wireguard_endpoints(&dir, "192.168.1.5".parse().ok());
+        let look = |endpoint: &str, allowed: &str, lan: &str, seen: &[Device]| {
+            std::fs::write(dir.join("wireguard/phone.conf"), format!("[Peer]\nAllowedIPs = {allowed}\nEndpoint = {endpoint}\n")).unwrap();
+            wireguard_endpoints(&dir, lan.parse().ok(), seen)
+        };
+        const ALL: &str = "0.0.0.0/0, ::/0";
+        let here = look("192.168.1.5:51820", ALL, "192.168.1.5", &[]);
+        let moved = look("192.168.1.5:51821", ALL, "192.168.1.9", &phone(None));
+        // Another address of this machine, as with Wi-Fi and a cable; and its own loopback, which no phone can reach.
+        let second = lan_ip().map(|ip| look(&format!("{ip}:51820"), ALL, "192.168.1.9", &[])[0].status);
+        let loopback = look("127.0.0.1:51820", ALL, "192.168.1.9", &[])[0].status;
+        let old = look("192.168.1.5:51820", "0.0.0.0/0", "192.168.1.5", &[]);
+        // Written there by hand: nobody looks it up here.
+        let named = look("this-machine.local:51820", ALL, "192.168.1.5", &[])[0].status;
+        // It answers, so its app has another address than the file here, or found the way by itself.
+        let connected = look("192.168.1.5:51820", ALL, "192.168.1.9", &phone(Some(12_000)));
+        let long_ago = look("192.168.1.5:51820", ALL, "192.168.1.9", &phone(Some(180_000)))[0].status;
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(here.len(), 1);
         assert_eq!(here[0].status, Status::Ok);
         assert_eq!((moved.len(), moved[0].status), (1, Status::Fail));
+        let fix = moved[0].fix.as_deref().unwrap();
+        assert!(fix.find("With a VPN on, use this machine's Wi-Fi address instead").unwrap() < fix.find("fault-proxy wg").unwrap(), "before the step that would save the VPN's: {fix}");
+        assert!(fix.contains("change only the Endpoint to 192.168.1.9:51821") && fix.contains("wg peer config phone --endpoint 192.168.1.9:51821"), "with the port it had: {fix}");
         assert!(second.is_none_or(|s| s == Status::Ok), "a tunnel that works");
         assert_eq!(loopback, Status::Fail);
         assert_eq!((old.len(), old[0].status, old[1].status), (2, Status::Ok, Status::Warn));
-        assert!(old[1].problem.as_deref().unwrap().contains("IPv6") && old[1].fix.as_deref().unwrap().contains("wg peer config phone --endpoint 192.168.1.5 "));
+        assert!(old[1].problem.as_deref().unwrap().contains("IPv6") && old[1].fix.as_deref().unwrap().contains("wg peer config phone --endpoint 192.168.1.5:51820 "));
+        assert_eq!(named, Status::Ok);
+        assert_eq!((connected.len(), connected[0].status, long_ago), (1, Status::Ok, Status::Fail));
+        assert!(connected[0].detail.starts_with("connected 12 s ago") && connected[0].detail.contains("192.168.1.5:51820") && connected[0].detail.contains("With a VPN on"), "{}", connected[0].detail);
     }
 
     #[test]

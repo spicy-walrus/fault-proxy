@@ -918,6 +918,10 @@ export interface Device {
    * The newest one.
    */
   handshake_failed?: HandshakeFailed | null;
+  /**
+   * This phone has not connected since the daemon started, and its settings as saved here lead to an address this machine doesn't have.
+   */
+  old_address?: OldAddress | null;
 }
 /**
  * A request that was read inside TLS: the app that sent it accepted our certificate for this host.
@@ -941,6 +945,16 @@ export interface HandshakeFailed {
    * takes the place of an alert for the same host. A connection kept open unused for 5 seconds that ends without an alert is no failure, and isn't here.
    */
   alert?: string;
+}
+export interface OldAddress {
+  /**
+   * The `Endpoint` in the saved settings. The phone's own may have been changed since.
+   */
+  was: string;
+  /**
+   * What to put there: this machine's address on its default route, with the same port.
+   */
+  now: string;
 }
 /**
  * The `show` event of `/v1/show/stream`.

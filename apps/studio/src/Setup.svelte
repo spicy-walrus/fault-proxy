@@ -1,7 +1,7 @@
 <script lang="ts">
   import Hosts from "./Hosts.svelte";
   import type { Place } from "./devices.ts";
-  import { hangUp, seen } from "./help.ts";
+  import { hangUp, seen, strayed } from "./help.ts";
   import Icon from "./Icon.svelte";
   import { first, possible, start, ways, type About } from "./setup.ts";
 
@@ -44,6 +44,7 @@
 <section>
   {#if onback}<p class="back"><button onclick={onback}><Icon name="back" />Back to the requests</button></p>{/if}
   {#if hung}<div class="hung" role="status"><h3>{hung.what}</h3><p>{hung.why}</p></div>{/if}
+  {#each strayed(devices) as { what, why } (what)}<div class="hung" role="status"><h3>{what}</h3><p>{why}</p></div>{/each}
   {#if about.rev !== null}<Hosts targets={about.targets} {named} {told} {onread} {onstop} />{/if}
   <h2>{about.rev !== null ? "Where does your app run?" : "What are you testing?"}</h2>
   <p class="quiet">Pick one and follow its steps. {onback ? "The commands are for the session that is open." : "This turns into the list of requests by itself."}</p>

@@ -107,7 +107,7 @@ async fn find(client: &Client, limit: Duration) -> Daemon {
     }
 }
 
-/// A device as the page may know it: no serial, no address. `Place` in devices.ts.
+/// A device as the page may know it: no serial, and no address but this computer's own. `Place` in devices.ts.
 fn place(d: &Value) -> Value {
     let emulator = d["id"].as_str().is_some_and(|id| id.starts_with("android:emulator-"));
     // A phone's tunnel says hello every two minutes while it is used.
@@ -120,7 +120,7 @@ fn place(d: &Value) -> Value {
     let fine = !read.is_null() && !(failed["ms_ago"].as_u64() < read["ms_ago"].as_u64() && (alert || failed["host"] != read["host"]));
     let refused = failed["alert"].as_str().is_some_and(|a| ["UnknownCA", "BadCertificate", "CertificateUnknown", "CertificateExpired", "CertificateRevoked", "UnsupportedCertificate", "AccessDenied"].contains(&a));
     let hung = if failed.is_null() || fine { Value::Null } else { json!({"host": failed["host"], "ms": failed["ms_ago"], "refused": refused}) };
-    json!({"read_ms": read["ms_ago"], "hung": hung, "attached_earlier": d["attached_earlier"] == true, "session": d["session"], "names": d.get("names").cloned().unwrap_or_else(|| json!([])), "kind": if emulator { json!("emulator") } else { d["kind"].clone() }, "on": on, "seen_ms": seen})
+    json!({"read_ms": read["ms_ago"], "hung": hung, "attached_earlier": d["attached_earlier"] == true, "old_address": d["old_address"], "session": d["session"], "names": d.get("names").cloned().unwrap_or_else(|| json!([])), "kind": if emulator { json!("emulator") } else { d["kind"].clone() }, "on": on, "seen_ms": seen})
 }
 
 /// The faults the page can ask for. It can't send a rule of its own. A changed answer is armed by `change` only.
@@ -938,16 +938,16 @@ pub(crate) mod tests {
             {"id": "android:SERIAL", "kind": "android", "session": "phone", "names": ["Jo’s phone"], "port": 1, "open_connections": 0, "connected_ms_ago": 70},
             {"id": "android:emulator-5554", "kind": "android", "session": "emu", "open_connections": 1},
             {"id": "wireguard:p", "kind": "wireguard", "session": "p", "names": ["p"], "open_connections": 0, "connected_ms_ago": 400_000, "handshake_ms_ago": 179_999},
-            {"id": "wireguard:q", "kind": "wireguard", "names": ["q"], "open_connections": 0, "handshake_ms_ago": 180_000},
+            {"id": "wireguard:q", "kind": "wireguard", "names": ["q"], "open_connections": 0, "handshake_ms_ago": 180_000, "old_address": {"was": "192.0.2.1:51820", "now": "192.0.2.2:51820"}},
         ]});
         let sessions = json!({"sessions": [{"name": "phone", "armed": 2, "flows": 9, "hosts": ["h.test"], "client": {"source": "192.0.2.1"}}]});
         let (daemon, requests) = answered(vec![(200, health(&["flow_stream"])), (200, devices), (200, sessions)], async |c| find(&c, Duration::from_secs(5)).await);
         let Daemon::Connected { devices, counts, .. } = daemon else { panic!("{daemon:?}") };
         assert_eq!(devices, [
-            json!({"session": "phone", "names": ["Jo’s phone"], "kind": "android", "on": false, "seen_ms": 70, "read_ms": null, "hung": null, "attached_earlier": false}),
-            json!({"session": "emu", "names": [], "kind": "emulator", "on": true, "seen_ms": null, "read_ms": null, "hung": null, "attached_earlier": false}),
-            json!({"session": "p", "names": ["p"], "kind": "wireguard", "on": true, "seen_ms": 179_999, "read_ms": null, "hung": null, "attached_earlier": false}),
-            json!({"session": null, "names": ["q"], "kind": "wireguard", "on": false, "seen_ms": 180_000, "read_ms": null, "hung": null, "attached_earlier": false}),
+            json!({"session": "phone", "names": ["Jo’s phone"], "kind": "android", "on": false, "seen_ms": 70, "read_ms": null, "hung": null, "attached_earlier": false, "old_address": null}),
+            json!({"session": "emu", "names": [], "kind": "emulator", "on": true, "seen_ms": null, "read_ms": null, "hung": null, "attached_earlier": false, "old_address": null}),
+            json!({"session": "p", "names": ["p"], "kind": "wireguard", "on": true, "seen_ms": 179_999, "read_ms": null, "hung": null, "attached_earlier": false, "old_address": null}),
+            json!({"session": null, "names": ["q"], "kind": "wireguard", "on": false, "seen_ms": 180_000, "read_ms": null, "hung": null, "attached_earlier": false, "old_address": {"was": "192.0.2.1:51820", "now": "192.0.2.2:51820"}}),
         ]);
         assert_eq!(counts, [json!({"name": "phone", "armed": 2, "flows": 9, "hosts": ["h.test"]})]);
         assert_eq!(asked(&requests), ["GET /v1/health", "GET /v1/devices", "GET /v1/sessions"], "however many sessions there are");

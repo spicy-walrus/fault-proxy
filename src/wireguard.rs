@@ -165,6 +165,12 @@ pub fn client_config(peer: &PeerFile, server_public: &PublicKey, endpoint: Socke
     )
 }
 
+/// Where the settings that were made for a phone lead, as `show_peer` in main.rs saved them.
+pub fn saved_endpoint(config: &Path, name: &str) -> Option<String> {
+    let conf = std::fs::read_to_string(wg_dir(config).join(format!("{name}.conf"))).ok()?;
+    Some(conf.lines().find_map(|l| l.strip_prefix("Endpoint = "))?.trim().to_string())
+}
+
 struct PeerState {
     /// In the top 24 bits of our session indexes, so data packets name their peer. Never given out twice.
     index: u32,

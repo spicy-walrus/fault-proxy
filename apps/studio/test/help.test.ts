@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Place } from "../src/devices.ts";
-import { hangUp, seen } from "../src/help.ts";
+import { hangUp, seen, strayed } from "../src/help.ts";
 import { ways, type Guide } from "../src/setup.ts";
 
-const place = (more: Partial<Place> = {}): Place => ({ session: "default", names: [], kind: "port", on: false, seen_ms: null, read_ms: null, hung: null, attached_earlier: false, ...more });
+const place = (more: Partial<Place> = {}): Place => ({ session: "default", names: [], kind: "port", on: false, seen_ms: null, read_ms: null, hung: null, attached_earlier: false, old_address: null, ...more });
 const all = ways("default", "127.0.0.1:8899", { port: null, peer: null, address: "192.168.7.9", targets: [], rev: 1 });
 const guide = (id: string, how = 0): Guide => all.find(w => w.id === id)!.guides[how]!;
 const jo = place({ kind: "wireguard", names: ["jos-iphone"], seen_ms: 5 });
@@ -25,6 +25,14 @@ test("it says what was seen, and ticks a step only for the very device that the 
   assert.deepEqual(seen(guide("sim"), [place({ kind: "simulator", names: ["iPhone 17e", "iPad"], seen_ms: 5 })], 8899), { text: "Seen: something over iPhone 17e’s or iPad’s connection", tick: false });
   assert.equal(seen(guide("sim"), [curl, jo], 8899), undefined);
   assert.equal(seen(guide("web", 1), [curl], 8899), undefined, "Playwright makes sessions of its own");
+});
+
+test("a phone that never came gets the address to change, only as a perhaps: what stands in the phone nobody here can see", () => {
+  const phone = place({ kind: "wireguard", names: ["jos-iphone"], old_address: { was: "192.168.7.5:51821", now: "192.168.7.9:51821" } });
+  assert.deepEqual(strayed([jo, phone]), [{
+    what: "jos-iphone hasn’t connected since zesty started.",
+    why: "The settings saved for it on this Mac lead to 192.168.7.5:51821, an address that this Mac doesn’t have. If its WireGuard app says that too, change only the Endpoint there to 192.168.7.9:51821. No key has to be typed. With a VPN on, use this Mac’s Wi-Fi address instead.",
+  }]);
 });
 
 const hung = { host: "api.example.com", ms: 125_000, refused: false };

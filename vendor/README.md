@@ -8,7 +8,8 @@ A phone's TCP over WireGuard, by Narrowlink, under the Apache License 2.0 ([its 
   we did. Its examples, scripts and workflows are left out.
 - **What we changed,** in `src/stream/tcb.rs` and `src/stream/tcp.rs`, with tests:
   1. *After a stop, all that was lost comes back at once.* As published, it resends one lost packet for each timer, and the timer doubles: 1, 2, 4, 8 seconds. With the line gone
-     for 5 seconds, most downloads never finished.
+     for 5 seconds, most downloads never finished. When the answers were only late, it notices by the first that comes sooner than a round trip, and stops: else up to
+     the whole download would be sent twice.
   2. *A gap in an upload no longer shrinks the window.* As published, it refuses packets it had allowed, and a phone can't tell from the answers that one is missing. So it waits
      for its own timer.
 - **Used through** `[patch.crates-io]` in `Cargo.toml`, also by `cargo install` from git. The desktop app has a `Cargo.toml` of its own without it: it opens no tunnel.

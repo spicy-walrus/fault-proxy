@@ -2782,6 +2782,147 @@ mod tests {
         assert!(stream.tcb.lock().unwrap().is_inflight_queue_empty());
     }
 
+    /// A line to a simulated peer: each way takes `delay`, and a packet a tenth of a millisecond more than the one before.
+    #[derive(Clone, Copy)]
+    struct Line {
+        delay: Duration,
+        /// One packet in so many is lost on its way down, by a fixed pattern.
+        lose: Option<u64>,
+        /// From when, for how long, and whether what was sent meanwhile is lost or only late.
+        stop: Option<(Duration, Duration, bool)>,
+        /// The peer answers every so many segments, and at once when one is out of order.
+        answers: usize,
+    }
+
+    /// Sends `total` bytes over `line`: how many were sent again, and how long it took.
+    async fn download(total: usize, line: Line) -> (usize, Duration) {
+        type Queue<T> = std::collections::VecDeque<(tokio::time::Instant, T)>;
+        let config = TcpConfig {
+            max_unacked_bytes: 256 * 1024,
+            ..TcpConfig::default()
+        };
+        let mut syn = TcpHeader::new(12345, 80, 1000, u16::MAX);
+        syn.syn = true;
+        syn.set_options(&[TcpOptionElement::WindowScale(7)]).unwrap();
+        let (up_tx, mut up_rx) = tokio::sync::mpsc::unbounded_channel::<NetworkPacket>();
+        let (peer, local) = (PEER.parse().unwrap(), LOCAL.parse().unwrap());
+        let mut stream = IpStackTcpStream::new(peer, local, syn, 7, up_tx, 1500, None, Arc::new(config)).unwrap();
+        let first = tcp_header_of(&up_rx.recv().await.unwrap()).sequence_number + 1;
+        let answer = |have: usize| peer_segment(1001, first.wrapping_add(have as u32), TcpFlags::ACK, 8192, &[]);
+        let to_stack = stream.stream_sender();
+        tokio::time::sleep(2 * line.delay).await;
+        to_stack.send(answer(0)).unwrap();
+        wait_for_handshake(&stream).await.unwrap();
+        let writer = tokio::spawn(async move {
+            stream.write_all(&vec![7; total]).await.unwrap();
+            stream
+        });
+
+        let start = tokio::time::Instant::now();
+        let (mut down, mut up): (Queue<(usize, usize)>, Queue<usize>) = Default::default();
+        let (mut sent, mut have, mut unanswered, mut seed) = (0, 0, 0, 88172645463325252u64);
+        let mut ahead = std::collections::BTreeMap::new();
+        let arrives = |last: Option<tokio::time::Instant>| {
+            let now = tokio::time::Instant::now();
+            let mut at = now + line.delay;
+            if let Some((from, length, lost)) = line.stop
+                && now >= start + from
+                && now < start + from + length
+            {
+                if lost {
+                    return None;
+                }
+                at = start + from + length + line.delay;
+            }
+            Some(at.max(last.unwrap_or(at) + Duration::from_micros(100)))
+        };
+        while have < total {
+            assert!(start.elapsed() < Duration::from_secs(600), "stuck at {have} of {total}");
+            let next = [down.front().map(|d| d.0), up.front().map(|u| u.0)].into_iter().flatten().min();
+            tokio::select! {
+                biased;
+                packet = up_rx.recv() => {
+                    let packet = packet.unwrap();
+                    let length = packet.payload.as_ref().map_or(0, |p| p.len());
+                    if length == 0 {
+                        continue;
+                    }
+                    sent += length;
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let at = tcp_header_of(&packet).sequence_number.wrapping_sub(first) as usize;
+                    if let Some(due) = arrives(down.back().map(|d| d.0))
+                        && line.lose.is_none_or(|n| seed % n != 0)
+                    {
+                        down.push_back((due, (at, length)));
+                    }
+                }
+                _ = tokio::time::sleep_until(next.unwrap_or(start + Duration::from_secs(601))) => {
+                    let now = tokio::time::Instant::now();
+                    if let Some((_, have)) = up.pop_front_if(|u| u.0 <= now) {
+                        to_stack.send(answer(have)).unwrap();
+                    } else if let Some((_, (at, length))) = down.pop_front_if(|d| d.0 <= now) {
+                        let before = have;
+                        ahead.insert(at, length);
+                        while let Some((&at, &length)) = ahead.first_key_value()
+                            && at <= have
+                        {
+                            have = have.max(at + length);
+                            ahead.pop_first();
+                        }
+                        unanswered += 1;
+                        let in_order = at == before && ahead.is_empty();
+                        if (!in_order || unanswered >= line.answers || down.is_empty() || have >= total)
+                            && let Some(due) = arrives(up.back().map(|u| u.0))
+                        {
+                            up.push_back((due, have));
+                            unanswered = 0;
+                        }
+                    }
+                }
+            }
+        }
+        drop(writer.await.unwrap());
+        (sent - total, start.elapsed())
+    }
+
+    const LINE: Line = Line {
+        delay: Duration::from_millis(20),
+        lose: None,
+        stop: None,
+        answers: 1,
+    };
+
+    /// The timer fires while everything is only late. What is sent again then is answered by duplicate ACKs, which must not
+    /// make the stack send more again: it could go on so until the end, at half the speed of the line.
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn a_stall_that_lost_nothing_sends_next_to_nothing_again(
+        #[values(1, 2, 8)] answers: usize,
+        #[values(0, 100)] from: u64,
+        #[values(1400, 5000)] length: u64,
+    ) {
+        let ms = Duration::from_millis;
+        let stop = Some((ms(from), ms(length), false));
+        let (again, took) = download(12_000_000, Line { stop, answers, ..LINE }).await;
+        assert!(again < 20_000, "{again} bytes were sent again");
+        assert!(took < ms(length + 2500), "{took:?}");
+    }
+
+    /// Whatever a line loses is sent again, and little else. The bounds are what was measured, and a quarter more.
+    #[rstest]
+    #[case::nothing(LINE, 0, 2.4)]
+    #[case::gone_for_a_while(Line { stop: Some((Duration::from_millis(100), Duration::from_secs(5), true)), ..LINE }, 46_000, 11.4)]
+    #[case::gone_at_once(Line { stop: Some((Duration::ZERO, Duration::from_secs(5), true)), ..LINE }, 350_000, 11.6)]
+    #[case::one_in_a_hundred(Line { lose: Some(100), ..LINE }, 165_000, 5.9)]
+    #[case::one_in_twenty(Line { lose: Some(20), answers: 2, ..LINE }, 1_265_000, 20.7)]
+    #[tokio::test(start_paused = true)]
+    async fn a_line_that_loses_packets_gets_them_again_and_little_else(#[case] line: Line, #[case] most: usize, #[case] seconds: f64) {
+        let (again, took) = download(12_000_000, line).await;
+        assert!(again <= most && took.as_secs_f64() < seconds, "{again} bytes sent again, {took:?}");
+    }
+
     // --- Reset (RST) handling tests ---
 
     /// A reset wakes blocked operations and ends the session task without waiting for a timer

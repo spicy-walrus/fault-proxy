@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Flow } from "../../../adapters/npm/src/contract.ts";
-import { KEEP, find, host, merge, outcome, took, step } from "../src/flows.ts";
+import { KEEP, find, host, means, merge, outcome, took, step } from "../src/flows.ts";
 
 const flow = (id: number, outcome = "forwarded") => ({ id, outcome, host: "api.example.com" }) as Flow;
 const ids = (rows: Flow[]) => rows.map(r => r.id);
@@ -36,6 +36,8 @@ test("an outcome without a shape keeps the daemon's word", () => {
   assert.deepEqual(outcome("something-new"), { word: "something-new" });
   assert.deepEqual(outcome("constructor"), { word: "constructor" });
   assert.deepEqual([outcome("failed:reset").word, outcome("failed:reset").shape], ["failed · reset", "diamond"]);
+  assert.deepEqual(["", "-pending", "-incomplete"].map(s => outcome(`failed:slow_body${s}`).word), Array(3).fill("failed · slow body"));
+  assert.match(outcome("failed:slow_body-incomplete").means!, /ended early/);
   assert.equal(outcome("throttled").word, "slowed");
 });
 
@@ -46,6 +48,15 @@ test("every outcome the owner approved a shape for has it, with its own word and
     ["slowed, cut short", "sliced"], ["rewrite failed", "halved"],
   ]);
   assert.ok(approved.every(o => o.means));
+});
+
+test("a server a rule names is said to be down, not the real API", () => {
+  const down = flow(1, "upstream-error");
+  assert.equal(means({ ...down, to: "http://localhost:3000" }), "http://localhost:3000, where a rule sends it, could not be reached.");
+  assert.match(means(down)!, /^The real API could not be reached/);
+  assert.equal(means({ ...flow(1, "rerouted"), to: "http://localhost:3000" }), outcome("rerouted").means);
+  assert.doesNotMatch(outcome("rerouted").means, /real API/, "a rule may send it to that very one");
+  assert.ok(!outcome("throttled-incomplete").means!.includes("real API"), "either server may have broken off");
 });
 
 test("times and hosts read plainly", () => {

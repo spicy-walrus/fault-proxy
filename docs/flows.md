@@ -115,17 +115,18 @@ flowchart LR
 ## How a request finds its session
 
 The header is `X-Fault-Session`, and a name that doesn't exist counts as no. It can only be read in a decrypted request, so a
-tunnelled connection starts at the second question.
+tunnelled connection skips that question. A port or a phone with a session of its own can't use another: a request there whose
+header names one gets a 403, isn't sent on, and is `blocked` in its own session's flows, with the reason.
 
 ```mermaid
 flowchart TD
-  H{{Does its header<br/>name a session?}} -->|no| P{{Is it on a<br/>session's port?}}
-  P -->|no| W{{Is it a session's<br/>WireGuard peer?}}
-  W -->|no| S{{Is it a session's<br/>source address?}}
+  P{{Is it on a<br/>session's port?}} -->|no| W{{Is it a session's<br/>WireGuard peer?}}
+  W -->|no| H{{Does its header<br/>name a session?}}
+  H -->|no| S{{Is it a session's<br/>source address?}}
   S -->|no| D[default session]
-  H -->|yes| U[That session]
-  P -->|yes| U
+  P -->|yes| U[That session]
   W -->|yes| U
+  H -->|yes| U
   S -->|yes| U
 ```
 

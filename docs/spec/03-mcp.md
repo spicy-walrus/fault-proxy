@@ -27,7 +27,7 @@ Client config example (Claude Code / Codex):
   local daemon, and `doctor` to local tools).
 - **Arguments** a tool doesn't have, and those that exclude each other, are refused, and nothing is done: a misspelt `times` would arm a fault that never stops.
 - **Errors** are the tool's own answer (`isError`), always `{detail, status?}`: `detail` says why, `status` is the control API's.
-- **Gone since 0.3.0**: `wait_for` and `session_summary`. A call to one is an error that names the tool to use instead.
+- **Gone**: `wait_for`, `session_summary`, `fault_status`, `fault_delay` and `fault_connection`. A call to one is an error that names the tool to use instead.
 - **Undo**: rule tools return the rule `id`, for `rule_disarm`, the `session` it is armed in, and `warnings` when it will never be served there. `session_create` says the same of its document, and, like
   `status`, when the daemon is of another version than this server.
 - **Paging**: `flows_list` takes `limit` (default 20, max 1000) and `since` (a flow id) to page.
@@ -44,7 +44,7 @@ Client config example (Claude Code / Codex):
 
 | Tool | Hints | Purpose |
 |---|---|---|
-| `status` | read-only | The daemon's health (version, proxy address, CA fingerprint, sessions) and this session's `summary`: counts per rule and outcome, expectation results, blocked writes |
+| `status` | read-only | This session's `summary`: counts per rule and outcome, checks. Also the daemon's version and proxy address |
 | `doctor` | read-only | Every check from `fault-proxy doctor`, each with its `status`, the `problem`, the evidence (`detail`) and a `fix` hint |
 
 ### Sessions
@@ -52,10 +52,10 @@ Client config example (Claude Code / Codex):
 | Tool | Hints | Purpose |
 |---|---|---|
 | `session_create` | — | `{name, wireguard_peer?, source?, port?, document?, ttl_secs?, capture_bodies?, no_cache?, save_run?, label?, use?: true}`; switches to it unless `use: false`. With `save_run`, keep the `run_id` it returns; with `capture_bodies`, the `capture_turn` |
-| `session_use` | idempotent | Make every other tool act on this session |
-| `session_list` | read-only | Sessions with rule and flow counts, and which one this connection uses |
+| `session_use` | idempotent | Make every other tool act on this session. The reply names its `targets`, rules and checks |
+| `session_list` | read-only | Sessions with rule and flow counts, and which one this connection uses (`current`, null with a `note` once that one has ended) |
 | `session_reset` | idempotent | Clear counters and flows, keep rules. Requests that began before it count for nothing afterwards |
-| `session_end` | destructive | Disarm everything in it and return the final summary; `har_path` (+ `har_share`) also writes its HAR to a new file, and a failed write keeps the summary with `detail` saying why. A session that records a [saved run](02-control-api.md#saved-runs) needs its `run_id`; `run` then says whether it was saved |
+| `session_end` | destructive | Disarm everything in it and return the final summary; `har_path` (+ `har_share`) also writes its HAR to a new file, and a failed write keeps the summary with `detail` saying why. `note`: a write may reach the real API from now on. A session that records a [saved run](02-control-api.md#saved-runs) needs its `run_id`; `run` then says whether it was saved |
 | `runs_list` | read-only | Saved runs on this machine, newest first: `{limit?: 20}` → `{runs, skipped, left_out}` |
 | `run_get` | read-only | One saved run: header, rules and checks. `flows: N` adds its newest N; `flows_left_out` counts the rest |
 
@@ -64,11 +64,11 @@ Client config example (Claude Code / Codex):
 | Tool | Hints | Purpose |
 |---|---|---|
 | `rule_arm` | — | Arm a full rule ([01 Rules](01-rules.md)); `position: first\|last` |
-| `rule_list` | read-only | Armed rules with hits and remaining limits. Not the rule itself: its fixtures can be large or private, and don't belong in an agent's context. The [control API](02-control-api.md#reading-a-rule-back) returns it |
-| `rule_disarm` | idempotent | By `id` |
-| `rule_disarm_all` | destructive, idempotent | Every rule in the session |
+| `rule_list` | read-only | Armed rules in the order they are tried: what each still does in a sentence, who armed it, its hits and remaining uses ([the fields](02-control-api.md#what-each-rule-does-and-whose-it-is)). No values of headers and no bodies: those can be large or private, and don't belong in an agent's context. The [control API](02-control-api.md#reading-a-rule-back) returns it |
+| `rule_disarm` | idempotent | A rule by its `id`, or the checks of a name: `{check}` → `count`. A `note` in the reply says when a write can reach the real API now, else `now` says what holds. A session that records a saved run keeps its checks |
+| `rule_disarm_all` | destructive, idempotent | Every rule in the session → `count`, and how many `checks` stay, with `note` or `now` |
 | `scenario_arm` | — | Arm a rules document given as text `{document}` → the armed ids and `warnings` (what it won't do in this running session) |
-| `rules_lint` | read-only | Validate a rules document given as text: its problems, or valid with rule and expectation counts |
+| `rules_lint` | read-only | Validate a rules document given as text: its problems, or valid with rule and expectation counts, and `warnings`. With problems, or for an empty document, also `format`: a document that shows all there is |
 | `rules_explain` | read-only | Which rule would handle a request, and why the others don't (the failing part of each match, the write policy, whether the host is decrypted). For `{flow}`: a [flow already seen](02-control-api.md#dry-run-of-a-flow), by the rules armed now. For `{document, method, url, headers?, body?}`: offline, by that document |
 
 ### Fault shortcuts
@@ -78,18 +78,18 @@ segment, a trailing `**`), and optionally `method`, `host` and `times`; probabil
 
 | Tool | Purpose |
 |---|---|
-| `fault_status` | Answer with a status code and optional body: `{status, body?}` |
-| `fault_delay` | Hold the request or response: `{ms, phase: request\|response}` |
-| `fault_connection` | `{kind: reset\|close\|hang\|truncate\|slow_body\|malformed\|tls_alert\|h2_rst_stream, ...}` |
+| `fail` | [One fault from a few words](02-control-api.md#one-fault-from-a-few-words): `{what: error\|slow\|no-connection\|payment\|login\|empty-list, method?, path?, status?, seconds?, list?, ...}` → `note`, `until_undone`, `outcome`, the `id` that undoes it. `arm: false` only says what would happen; with `guess: true` also what is missing |
 | `fault_flaky` | Random failures, reproducible with the session's seed: `{probability, kind\|status}` |
-| `mock_response` | Local answer from JSON: `{status?, body?, sequence?}` |
-| `rewrite_response` | Forward, then merge-patch or set JSON Pointer values in the real response |
+| `mock_response` | A made-up answer: `{status?, body?, sequence?}` |
+| `rewrite_response` | Every real answer, changed the same way: merge-patch, JSON Pointer values, status |
+
+To edit one real answer you have seen: `change_answer`. To give a real answer again and again: `fixture_from_flow`, then `rule_arm`.
 
 ### Traffic
 
 | Tool | Hints | Purpose |
 |---|---|---|
-| `flows_list` | read-only | Filter by host, path, method, status, outcome, rule, since; `limit` 20 by default (max 1000), empty fields left out; with `since`, the oldest page after it |
+| `flows_list` | read-only | The requests that were read; with `all: true` also connections that passed by unread. `waiting`: requests without an answer yet, and the rule that may hold them. Filter by host, path, method, status, outcome, rule, since; `limit` 20 by default (max 1000), empty fields left out; with `since`, the oldest page after it |
 | `flow_get` | read-only | One flow and a cURL command for its method and URL (no headers, body or query are kept). `include_body` adds `answer: {status, body, redacted}`, or null and `no_answer` with the reason |
 | `capture_set` | destructive | `{on, turn?}`: keep the session's JSON answers from now on, or stop and drop them. Turning it on returns a `turn`; turning it off with that `turn` leaves it on for anyone else who asked |
 | `change_answer` | — | `{flow, body?, status?, id?, arm?: true}`: [change that flow's answer](02-control-api.md#changing-an-answer) for the app's next request like it → `how`, `until_undone`, `note`, the `id` that undoes it and a summary of the rule. `arm: false` returns the rule itself, to keep |
@@ -100,8 +100,8 @@ segment, a trailing `**`), and optionally `method`, `host` and `times`; probabil
 | Tool | Hints | Purpose |
 |---|---|---|
 | `flow_mark` | read-only | A mark in the session's time: take it right before an action, then pass it as `after` to `wait_for_flow` |
-| `wait_for_flow` | read-only | Block until flows with a final outcome match `{rule?, host?, status?, outcome?, path?, method?, since?, after?, count?, timeout_ms?}` (`after`: only requests started after a `flow_mark`): the fault was served by that rule, or the retry forwarded. Counts from the last arm or reset. Do this before describing the UI. With `{match, count?, timeout_ms?}` instead: until such requests have arrived, also ones still held or unanswered; `match` is as in [rules](01-rules.md#match), so it can look at headers, query and body |
-| `expect_add` | — | Add expectations ([01 Rules](01-rules.md#expectations)) |
+| `wait_for_flow` | read-only | Block until flows with a final outcome match `{rule?, host?, status?, outcome?, path?, method?, since?, after?, count?, timeout_ms?}` (`after`: only requests started after a `flow_mark`): the fault was served by that rule, or the retry forwarded. Counts from the last arm or reset. Gives their rows (the newest 20, also when `matched` is more), and on a time-out what came instead. Do this before describing the UI. With `{match, count?, timeout_ms?}` instead: until such requests have arrived, also ones still held or unanswered; `match` is as in [rules](01-rules.md#match), so it can look at headers, query and body |
+| `expect_add` | — | Add expectations ([01 Rules](01-rules.md#expectations)). They count from now on, and pass or fail only in `verify`; `rule_disarm` takes one back |
 | `verify` | read-only | Check expectations now; counts and pass/fail only. `passed` is null without any |
 
 ### Recording and fixtures
@@ -114,7 +114,8 @@ segment, a trailing `**`), and optionally `method`, `host` and `times`; probabil
 
 | Tool | Hints | Purpose |
 |---|---|---|
-| `devices_list` | read-only | [The devices](02-control-api.md#devices) the daemon knows, and what their traffic has shown. It holds serials, peer names and addresses |
+| `devices_list` | read-only | [The devices](02-control-api.md#devices) the daemon knows, and what their traffic has shown. It holds serials, peer names and addresses, but not `names`: a phone is often named after its owner |
+| `show` | — | Bring the current session, one `flow` or a `search` up in zesty Studio beside the agent, if its person allows that ([how](02-control-api.md#showing-something-in-zesty-studio)). `listening: 0`: nobody got it |
 | `ca_info` | read-only | The CA's SHA-256 fingerprint. The certificate itself is at `http://fault-proxy.test/` through the proxy, or `fault-proxy ca export` |
 
 ## Trust boundary

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Number, Value};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -122,11 +122,26 @@ pub(crate) fn given<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Val
     Value::deserialize(d).map(Some)
 }
 
+/// Equal as JSON, with numbers compared by `same`.
+pub(crate) fn alike(a: &Value, b: &Value, same: &impl Fn(&Number, &Number) -> bool) -> bool {
+    match (a, b) {
+        (Value::Number(a), Value::Number(b)) => same(a, b),
+        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| alike(a, b, same)),
+        (Value::Object(a), Value::Object(b)) => a.len() == b.len() && a.iter().all(|(k, a)| b.get(k).is_some_and(|b| alike(a, b, same))),
+        _ => a == b,
+    }
+}
+
+/// 10 is 10.0. Two whole numbers are compared exactly: a long id past 2^53 is not the next one.
+fn same_number(a: &Number, b: &Number) -> bool {
+    a == b || (a.is_f64() || b.is_f64()) && a.as_f64() == b.as_f64()
+}
+
 impl BodyCheck {
     pub fn holds(&self, body: Option<&Value>) -> bool {
         let found = body.and_then(|b| b.pointer(&self.pointer));
         self.exists.is_none_or(|e| found.is_some() == e)
-            && self.equals.as_ref().is_none_or(|want| found == Some(want))
+            && self.equals.as_ref().is_none_or(|want| found.is_some_and(|found| alike(found, want, &same_number)))
             && self.fields.is_none_or(|n| found.and_then(Value::as_object).is_some_and(|o| o.len() == n))
     }
 }
@@ -173,7 +188,7 @@ pub struct Respond {
 #[derive(schemars::JsonSchema, Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Forward {
-    /// Send it to this server instead of the real one: `http://localhost:3000`. Scheme, host and port only.
+    /// Send it to this address: `http://localhost:3000`. Scheme, host and port only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
     #[serde(default)]
@@ -239,9 +254,6 @@ pub enum FailKind {
     Truncate,
     SlowBody,
     Malformed,
-    TlsAlert,
-    H2RstStream,
-    DnsFail,
 }
 
 #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -256,12 +268,6 @@ pub struct Fail {
     pub bytes_per_sec: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_text: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub alert: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error_code: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dns_answer: Option<String>,
 }
 
 #[derive(schemars::JsonSchema, Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -351,9 +357,23 @@ pub fn raw_problems(rule: &Value, at: &str) -> Vec<String> {
     for key in rule.as_object().into_iter().flat_map(|r| r.keys()).filter(|k| !known.contains(&k.as_str())) {
         out.push(format!("{at}: unknown key {key:?}{}", meant(key, &known, "a rule has")));
     }
+    // Its keys come in two parts, so the types can't say which there are.
+    const ANSWER: [&str; 7] = ["status", "headers", "body", "body_text", "body_file", "delay_ms", "sequence"];
+    for key in rule.get("respond").and_then(Value::as_object).into_iter().flat_map(|r| r.keys()).filter(|k| !ANSWER.contains(&k.as_str())) {
+        out.push(format!("{at}.respond: unknown key {key:?}{}", meant(key, &ANSWER, "an answer has")));
+    }
     // Read as "not given", which matches everything.
     let matcher = rule.get("match").unwrap_or(&Value::Null);
     out.extend(empty_keys(matcher, &["host", "method", "path", "path_regex"]).map(|key| format!("{at}.match: {key} is empty: write it, or leave the line out to match any")));
+    // Gone in 0.5.0.
+    let fail = rule.get("fail").unwrap_or(&Value::Null);
+    if let Some(kind) = fail.get("kind").and_then(Value::as_str).filter(|k| ["tls_alert", "h2_rst_stream", "dns_fail"].contains(k)) {
+        out.push(format!("{at}: fail.kind {kind} only ever closed the connection: write close"));
+    }
+    out.extend(["alert", "error_code", "dns_answer"].iter().filter(|key| fail.get(key).is_some()).map(|key| format!("{at}: fail.{key} never did anything: take it out")));
+    // Read as "no limit": a fault meant for once would go on.
+    let limits = rule.get("limits").unwrap_or(&Value::Null);
+    out.extend(empty_keys(limits, &["times", "window_ms", "probability"]).map(|key| format!("{at}.limits: {key} is empty: write it, or leave it out for no such limit")));
     out
 }
 
@@ -393,6 +413,10 @@ pub fn parse(text: &str) -> Result<Document, RulesError> {
         // Read as "no host given", which allows the write to every target.
         problems.extend(empty_keys(&entry, &["host"]).map(|_| format!("allow_writes[{i}]: host is empty: write the host, or leave the line out to allow every target")));
         problems.extend(empty_keys(&entry, &["method", "path"]).map(|key| format!("allow_writes[{i}]: {key} is empty: write it")));
+    }
+    for (i, entry) in each("expect") {
+        let name = entry.get("name").and_then(Value::as_str).map_or(format!("[{i}]"), |name| format!(" {name}"));
+        problems.extend(empty_keys(&entry, &["within_ms"]).map(|_| format!("expect{name}: within_ms is empty: write it, or leave it out for no time limit")));
     }
     match crate::yaml::read::<Document>(text) {
         Ok(doc) => {
@@ -501,7 +525,7 @@ fn check_rule(rule: &Rule, place: &str) -> Vec<String> {
 }
 
 /// The longest wait a rule can ask for: 10 minutes.
-const MAX_WAIT_MS: u64 = 600_000;
+pub const MAX_WAIT_MS: u64 = 600_000;
 
 fn check_fail(f: &Fail) -> Vec<String> {
     let mut out = Vec::new();
@@ -517,13 +541,14 @@ fn check_fail(f: &Fail) -> Vec<String> {
     if f.for_ms.is_some_and(|ms| !(1..=MAX_WAIT_MS).contains(&ms)) {
         out.push(format!("fail.for_ms is 1 to {MAX_WAIT_MS} (10 minutes)"));
     }
-    for (name, given, known) in [
-        ("alert", &f.alert, ["handshake_failure", "bad_certificate", "unknown_ca", "protocol_version", "internal_error"].as_slice()),
-        ("error_code", &f.error_code, &["NO_ERROR", "PROTOCOL_ERROR", "INTERNAL_ERROR", "REFUSED_STREAM", "CANCEL", "ENHANCE_YOUR_CALM"]),
-        ("dns_answer", &f.dns_answer, &["SERVFAIL", "NXDOMAIN"]),
+    for (name, given, kind, word) in [
+        ("after_bytes", f.after_bytes.is_some(), FailKind::Truncate, "truncate"),
+        ("for_ms", f.for_ms.is_some(), FailKind::Hang, "hang"),
+        ("bytes_per_sec", f.bytes_per_sec.is_some(), FailKind::SlowBody, "slow_body"),
+        ("body_text", f.body_text.is_some(), FailKind::Malformed, "malformed"),
     ] {
-        if given.as_deref().is_some_and(|g| !known.contains(&g)) {
-            out.push(format!("fail.{name} is one of {}", known.join(", ")));
+        if given && f.kind != kind {
+            out.push(format!("fail.{name} is only for kind {word}: take it out"));
         }
     }
     out
@@ -861,6 +886,12 @@ impl PathPattern {
         let Some(stripped) = pattern.strip_prefix('/') else {
             return Err(format!("path must start with /: {pattern}"));
         };
+        if pattern.contains(['?', '#']) {
+            return Err(format!("path is without ? and #, which no request's path holds (a rule's `query` looks at what follows a ?): {pattern}"));
+        }
+        if pattern.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) {
+            return Err(format!("a path holds no line break or other control character: {pattern:?}"));
+        }
         let parts: Vec<&str> = if stripped.is_empty() { vec![] } else { stripped.split('/').collect() };
         let mut segments = Vec::new();
         let mut rest = false;
@@ -872,8 +903,12 @@ impl PathPattern {
                 rest = true;
             } else if part.contains('*') {
                 return Err(format!("* is only allowed as a whole ** segment at the end: {pattern}"));
-            } else if part.starts_with('{') && part.ends_with('}') && part.len() > 2 {
+            } else if part.strip_prefix('{').and_then(|p| p.strip_suffix('}')).is_some_and(|name| !name.is_empty() && !name.contains(['{', '}'])) {
                 segments.push(Segment::Any);
+            } else if part.contains(['{', '}']) {
+                return Err(format!("{{name}} stands for everything between two slashes: for a part of that, use path_regex, as in /items/[^/]+\\.json: {pattern}"));
+            } else if as_sent(part) != *part {
+                return Err(format!("no request has this path: write {}, as it is sent: {pattern}", parts.iter().map(|p| if p.starts_with('{') { p.to_string() } else { as_sent(p) }).fold(String::new(), |all, p| all + "/" + &p)));
             } else {
                 segments.push(Segment::Exact((*part).to_string()));
             }
@@ -899,6 +934,14 @@ impl PathPattern {
             Segment::Any => !part.is_empty(),
         })
     }
+}
+
+/// Text of a path as a request has it: whatever a client sends raw, HTTP reads as its `%` form.
+fn as_sent(text: &str) -> String {
+    let b = text.as_bytes();
+    let escape = |i: usize| b.get(i + 1..i + 3).is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit));
+    let plain = |i: usize| b[i].is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&b[i]) || b[i] == b'%' && escape(i);
+    (0..b.len()).map(|i| if plain(i) { char::from(b[i]).to_string() } else { format!("%{:02X}", b[i]) }).collect()
 }
 
 /// Whether a server could read `path` as a different one: a `.` or `..` segment, also percent-encoded, behind an

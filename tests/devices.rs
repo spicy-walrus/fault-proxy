@@ -16,6 +16,9 @@ const SERIAL: &str = "PRIVATESERIAL1";
 
 struct Bench {
     dir: PathBuf,
+    /// The waits a debug build lets a test set. By default detach doesn't wait for Android to save: one test here has a stand-in
+    /// that saves as late as Android does.
+    waits: &'static [(&'static str, &'static str)],
 }
 
 struct Daemon {
@@ -64,7 +67,7 @@ impl Bench {
             std::fs::set_permissions(bin.join("adb-tools").join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         std::fs::write(dir.join("rules.yaml"), RULES).unwrap();
-        Self { dir }
+        Self { dir, waits: &[("FAULT_PROXY_TEST_SAVED_MS", "0")] }
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -72,7 +75,7 @@ impl Bench {
             assert!(!Path::new("/usr/bin").join(real).exists() && !Path::new("/bin").join(real).exists(), "the real {real} must be out of reach");
         }
         let mut c = Command::new(env!("CARGO_BIN_EXE_fault-proxy"));
-        c.args(args).env_clear().env("PATH", format!("{}:/usr/bin:/bin", self.dir.join("bin").display())).env("HOME", &self.dir).env("FAULT_PROXY_HOME", self.dir.join("home"));
+        c.args(args).env_clear().env("PATH", format!("{}:/usr/bin:/bin", self.dir.join("bin").display())).env("HOME", &self.dir).env("FAULT_PROXY_HOME", self.dir.join("home")).envs(self.waits.iter().copied());
         c
     }
 
@@ -122,6 +125,23 @@ impl Bench {
     fn attach(&self, d: &Daemon, name: &str, serial: &str) {
         self.ok(d, &["session", "new", name, "--port", "0", "--rules", self.dir.join("rules.yaml").to_str().unwrap()]);
         self.ok(d, &["device", "attach", serial, "--session", name]);
+    }
+
+    /// All that `fault-proxy mcp` answers to `devices_list`, as text and as data.
+    fn agents_devices(&self, d: &Daemon) -> String {
+        let mut child = self.command(&["mcp"]).env("FAULT_PROXY_CONTROL", &d.control).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        for m in [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "devices_list", "arguments": {}}}),
+        ] {
+            writeln!(stdin, "{m}").unwrap();
+        }
+        let answer = std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok).find(|l| l.contains("\"id\":2")).unwrap();
+        drop(stdin);
+        child.wait().unwrap();
+        answer
     }
 
     fn devices(&self, control: &str) -> Vec<Value> {
@@ -328,23 +348,31 @@ fn a_proxy_is_seen_on_an_android_whose_dump_has_no_proxy_lines_and_none_is_never
 fn a_connection_kept_open_unused_is_no_refusal() {
     let b = Bench::new("kept", &[]);
     let d = b.serve();
-    let made: Value = serde_json::from_str(&b.ok(&d, &["session", "new", "a", "--port", "0", "--rules", b.dir.join("rules.yaml").to_str().unwrap()])).unwrap();
-    let failed = || b.devices(&d.control)[0]["handshake_failed"].clone();
-    handshake_for(&made["port"], &b.trusting(), std::time::Duration::from_millis(5500)).unwrap();
-    assert!(failed().is_null(), "{}", failed());
-    handshake_for(&made["port"], &b.trusting(), std::time::Duration::from_millis(1500)).unwrap();
-    assert_eq!(failed()["host"], "api.example.test", "a slow refusal still counts");
-
-    // One that says what was wrong counts whenever it comes. Its alert follows a record it can't read.
-    let (mut sock, tls) = shaken(&made["port"], &b.trusting()).unwrap();
-    let mut tls = tls.unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(5500));
-    tls.read_tls(&mut &[0x17, 3, 3, 0, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0][..]).unwrap();
-    tls.process_new_packets().unwrap_err();
-    tls.write_tls(&mut sock).unwrap();
-    sock.shutdown(std::net::Shutdown::Write).unwrap();
-    let _ = sock.read_to_end(&mut Vec::new());
-    assert!(failed()["alert"].is_string(), "{}", failed());
+    let [kept, slow, late] = ["kept", "slow", "late"].map(|name| serde_json::from_str::<Value>(&b.ok(&d, &["session", "new", name, "--port", "0", "--rules", b.dir.join("rules.yaml").to_str().unwrap()])).unwrap()["port"].clone());
+    let failed = |port: &Value| b.devices(&d.control).into_iter().find(|seen| seen["port"] == *port).unwrap()["handshake_failed"].clone();
+    // Side by side, each in a session of its own: they wait for real.
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            handshake_for(&kept, &b.trusting(), std::time::Duration::from_millis(5500)).unwrap();
+            assert!(failed(&kept).is_null(), "{}", failed(&kept));
+        });
+        s.spawn(|| {
+            handshake_for(&slow, &b.trusting(), std::time::Duration::from_millis(1500)).unwrap();
+            assert_eq!(failed(&slow)["host"], "api.example.test", "a slow refusal still counts");
+        });
+        s.spawn(|| {
+            // One that says what was wrong counts whenever it comes. Its alert follows a record it can't read.
+            let (mut sock, tls) = shaken(&late, &b.trusting()).unwrap();
+            let mut tls = tls.unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5500));
+            tls.read_tls(&mut &[0x17, 3, 3, 0, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0][..]).unwrap();
+            tls.process_new_packets().unwrap_err();
+            tls.write_tls(&mut sock).unwrap();
+            sock.shutdown(std::net::Shutdown::Write).unwrap();
+            let _ = sock.read_to_end(&mut Vec::new());
+            assert!(failed(&late)["alert"].is_string(), "{}", failed(&late));
+        });
+    });
 }
 
 #[test]
@@ -369,7 +397,7 @@ fn spare_connections_never_fill_a_log_nobody_reads() {
 fn a_log_nobody_reads_never_stops_the_daemon_and_a_slow_reader_still_gets_its_end() {
     // Lines of up to 400 bytes; how long the reader waits after SIGTERM, and what it reads each 100 ms until the exit.
     let (soon, slow, after_exit) = ((300, u64::MAX), (0, 2048), (0, 0));
-    for (lines, (wait, pace)) in [(1000, soon), (1000, slow), (100, after_exit), (1000, after_exit)] {
+    let one = |(lines, (wait, pace)): (usize, (u64, u64))| {
         let case = format!("{lines}-{wait}-{pace}");
         let b = Bench::new(&format!("log-{case}"), &[]);
         // Every request but /x fails, with a line: nothing listens at its next proxy.
@@ -399,7 +427,12 @@ fn a_log_nobody_reads_never_stops_the_daemon_and_a_slow_reader_still_gets_its_en
         } else {
             assert_eq!(arrived + dropped, lines, "{case}: the last line arrived, and what is missing is counted");
         }
-    }
+    };
+    std::thread::scope(|s| {
+        for case in [(1000, soon), (1000, slow), (100, after_exit), (1000, after_exit)] {
+            s.spawn(move || one(case));
+        }
+    });
 }
 
 #[test]
@@ -437,7 +470,7 @@ fn a_daemon_starts_and_stops_when_its_output_is_stuck_or_closed() {
                 let mut child = serve(&port).stdout(stdout.try_clone().unwrap()).stderr(Stdio::null()).spawn().unwrap();
                 let answers = (0..200).any(|_| {
                     std::thread::sleep(std::time::Duration::from_millis(50));
-                    child.try_wait().unwrap().is_none() && b.run(&format!("127.0.0.1:{port}"), &["device", "list"]).status.success()
+                    child.try_wait().unwrap().is_none() && b.run(&format!("127.0.0.1:{port}"), &["status"]).status.success() // not `device list`: that answers without a daemon too
                 });
                 (answers || attempt == 5 || child.try_wait().unwrap().is_none()).then_some((child, answers))
             })
@@ -500,6 +533,17 @@ fn a_device_in_use_is_fine_and_one_left_behind_is_detached_alone() {
     assert_eq!((&left["status"], &left["run"]), (&json!("fail"), &detach), "undone by detaching, not by a bare adb command");
     assert!(left["undo"].is_null(), "detaching is the undo: {left}");
     assert!(b.devices(&d.control).iter().find(|x| x["id"] == json!(id)).unwrap()["session"].is_null(), "nothing listens there");
+
+    // A person may write this machine as localhost. In use it is fine; left behind it points at a closed port, not elsewhere.
+    let port = |serial: &str| b.proxy_of(serial).rsplit(':').next().unwrap().to_string();
+    for (serial, status) in [("emulator-5554", "ok"), (SERIAL, "fail")] {
+        let was = b.proxy_of(serial);
+        let state = b.dir.join("bin/adb-state").join(serial);
+        std::fs::write(&state, format!("localhost:{}", port(serial))).unwrap();
+        let c = b.checks(&d, "android_proxy").into_iter().find(|c| c["device"] == json!(format!("android:{serial}"))).unwrap();
+        assert!(c["status"] == status && !c.to_string().contains("another machine"), "{c}");
+        std::fs::write(&state, was).unwrap();
+    }
 
     // The fix as doctor gives it.
     b.ok(&d, &["device", "detach", SERIAL]);
@@ -569,6 +613,76 @@ fn a_doctor_that_cannot_ask_the_daemon_tells_nobody_to_detach_a_device_in_use() 
     let c = of(&checks, "android_proxy");
     assert!(c["status"] == "warn" && c["detail"].as_str().unwrap().contains(b.dir.join("home").to_str().unwrap()), "{c}");
     assert!(c["run"].is_null() && c["undo"].is_null() && !c["fix"].as_str().unwrap().contains("adb"), "{c}");
+}
+
+#[test]
+fn an_emulator_that_took_anothers_serial_is_left_alone_and_the_other_is_not_forgotten() {
+    let b = Bench::new("reused", &[EMULATOR]);
+    let d = b.serve();
+    let names = b.dir.join("bin/adb-names");
+    std::fs::create_dir_all(&names).unwrap();
+    let becomes = |name: &str, proxy: &str| {
+        std::fs::write(names.join(EMULATOR), name).unwrap();
+        std::fs::write(b.dir.join("bin/adb-state").join(EMULATOR), proxy).unwrap();
+    };
+    becomes("Pixel_A", "");
+    b.attach(&d, "a", EMULATOR);
+    let a = b.proxy_of(EMULATOR);
+
+    // A is shut down; B starts on the same port, with a proxy of its own.
+    becomes("Pixel_B", "10.0.2.2:9");
+    for undo in [&["device", "detach", EMULATOR][..], &["restore"]] {
+        let out = b.run(&d.control, undo);
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!out.status.success() && said.contains("Pixel_A") && said.contains("Pixel_B") && said.contains("5554"), "{undo:?}: {said}");
+        assert_eq!(b.proxy_of(EMULATOR), "10.0.2.2:9", "{undo:?}: B's own setting");
+    }
+    let left = &b.checks(&d, "attached_device")[0];
+    assert!(left["status"] == "warn" && left["detail"].as_str().unwrap().contains("Pixel_A") && left["run"].is_null(), "{left}");
+    assert!(b.checks(&d, "android_proxy")[0]["run"].is_null(), "detaching doesn't undo what B has");
+
+    // B can be used all the same, and goes back to its own.
+    b.attach(&d, "b", EMULATOR);
+    assert!(!b.run(&d.control, &["device", "attach", EMULATOR]).status.success(), "B is attached already");
+    let listed = b.devices(&d.control);
+    assert_eq!((listed.len(), &listed[0]["names"], &listed[0]["session"]), (1, &json!(["Pixel_B"]), &json!("b")), "{listed:?}");
+    b.ok(&d, &["device", "detach", EMULATOR]);
+    assert_eq!(b.proxy_of(EMULATOR), "10.0.2.2:9");
+
+    // A comes back: still known, and still ours to undo.
+    becomes("Pixel_A", &a);
+    b.ok(&d, &["device", "detach", EMULATOR]);
+    assert_eq!(b.proxy_of(EMULATOR), ":0");
+    assert!(b.devices(&d.control).is_empty());
+}
+
+#[test]
+fn an_adb_that_never_answers_keeps_no_other_device_waiting_for_ever() {
+    let mut b = Bench::new("hangs", &[SERIAL, EMULATOR]);
+    b.waits = &[("FAULT_PROXY_TEST_SAVED_MS", "0"), ("FAULT_PROXY_TEST_ADB_MS", "2000")];
+    let d = b.serve();
+    b.attach(&d, "a", EMULATOR);
+    b.attach(&d, "b", SERIAL);
+    std::fs::write(b.dir.join("bin/adb-hangs"), EMULATOR).unwrap();
+    let start = std::time::Instant::now();
+    let out = b.run(&d.control, &["restore"]);
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(start.elapsed() < std::time::Duration::from_secs(20), "{said}");
+    assert!(!out.status.success() && said.contains("did not answer") && said.contains("still in the journal"), "{said}");
+    assert_eq!(b.proxy_of(SERIAL), ":0", "the other one is put back");
+}
+
+#[test]
+fn an_emulator_killed_right_after_detach_comes_back_without_our_proxy() {
+    let mut b = Bench::new("saved", &[EMULATOR]);
+    b.waits = &[]; // the real one
+    let d = b.serve();
+    b.attach(&d, "a", EMULATOR);
+    let saved = || std::fs::read_to_string(b.dir.join("bin/adb-saved").join(EMULATOR)).unwrap_or_default().trim().to_string();
+    std::fs::create_dir_all(b.dir.join("bin/adb-saved")).unwrap();
+    std::fs::write(b.dir.join("bin/adb-saved").join(EMULATOR), b.proxy_of(EMULATOR)).unwrap(); // long since
+    b.ok(&d, &["device", "detach", EMULATOR]);
+    assert_eq!(saved(), ":0", "what is on its disk when detach returns");
 }
 
 #[test]
@@ -725,21 +839,45 @@ fn without_a_daemon_the_attached_devices_are_still_listed_and_a_broken_journal_i
 }
 
 #[test]
+fn an_attached_device_is_called_what_it_calls_itself_or_nothing() {
+    let b = Bench::new("names", &["named", "model", "silent", "emulator-5554"]);
+    let say = |what: &str, serial: &str, text: &str| {
+        std::fs::create_dir_all(b.dir.join("bin").join(what)).unwrap();
+        std::fs::write(b.dir.join("bin").join(what).join(serial), text).unwrap();
+    };
+    say("adb-names", "named", "Jo’s phone\n");
+    say("adb-models", "named", "SM-1\n");
+    say("adb-models", "model", "SM-2\n");
+    say("adb-names", "emulator-5554", "Pixel_9");
+    let d = b.serve();
+    for (session, serial) in [("a", "named"), ("b", "model"), ("c", "silent"), ("d", "emulator-5554")] {
+        b.attach(&d, session, serial);
+    }
+    let names = |session: &str| b.devices(&d.control).into_iter().find(|x| x["session"] == session).unwrap().get("names").cloned();
+    assert_eq!([names("a"), names("b"), names("c"), names("d")], [Some(json!(["Jo’s phone"])), Some(json!(["SM-2"])), None, Some(json!(["Pixel_9"]))]);
+}
+
+#[test]
 fn a_devices_name_stays_out_of_the_log_the_har_and_the_saved_run() {
     let b = Bench::new("private", &[SERIAL]);
+    std::fs::create_dir(b.dir.join("bin/adb-names")).unwrap();
+    std::fs::write(b.dir.join("bin/adb-names").join(SERIAL), "PRIVATENAME").unwrap();
     b.command(&["wg", "peer", "add", "privatepeer", "--endpoint", "192.0.2.1"]).output().unwrap();
     let d = b.serve();
     let rules = b.dir.join("rules.yaml");
     let made = b.ok(&d, &["session", "new", "a", "--port", "0", "--save-run", "--rules", rules.to_str().unwrap()]);
     b.ok(&d, &["device", "attach", SERIAL, "--session", "a"]);
     let listed = b.devices(&d.control);
-    assert!(listed.iter().any(|x| x["id"] == "wireguard:privatepeer" && x["session"].is_null()), "{listed:?}");
+    assert!(listed.iter().any(|x| x["id"] == "wireguard:privatepeer" && x["session"].is_null() && x["names"] == json!(["privatepeer"])), "{listed:?}");
+    assert!(listed.iter().any(|x| x["names"] == json!(["PRIVATENAME"])), "{listed:?}");
     let peer = &b.checks(&d, "wireguard_peer")[0];
     assert!(peer["status"] == "warn" && peer["device"] == "wireguard:privatepeer", "{peer}");
     let port = listed.iter().find(|x| x["kind"] == "android").unwrap()["port"].clone();
     refuse(&port);
     assert!(b.curl(&port, "x"));
-    let har = b.ok(&d, &["--session", "a", "har"]) + &b.ok(&d, &["--session", "a", "flows"]);
+    let agent = b.agents_devices(&d);
+    assert!(agent.contains(SERIAL) && !agent.contains("PRIVATENAME") && !agent.contains("\"names\""), "what an agent reads leaves this machine: {agent}");
+    let har = b.ok(&d, &["--session", "a", "har"]) + &b.ok(&d, &["--session", "a", "flows"]) + &b.ok(&d, &["--session", "a", "har", "--share"]);
     assert!(har.contains("api.example.test"), "{har}");
     let log = std::fs::read_to_string(b.dir.join("log")).unwrap();
     assert!(log.contains("UnknownCA"), "the refusal is logged: {log}");
@@ -750,7 +888,7 @@ fn a_devices_name_stays_out_of_the_log_the_har_and_the_saved_run() {
     let saved = std::fs::read_to_string(String::from_utf8(file).unwrap().trim()).unwrap();
     assert!(serde_json::from_str::<Value>(&saved).unwrap()["flows"].as_array().unwrap().len() == 1, "{saved}");
     for text in [&har, &log, &saved] {
-        assert!(!text.contains(SERIAL) && !text.contains("privatepeer"), "{text}");
+        assert!(!text.contains(SERIAL) && !text.contains("privatepeer") && !text.contains("PRIVATENAME"), "{text}");
     }
 }
 

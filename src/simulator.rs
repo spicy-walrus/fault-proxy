@@ -96,6 +96,8 @@ pub struct Route {
     /// What the PAC address answers. A lock of its own, never held for long: macOS asks while it decides where
     /// traffic goes, also while a change is under way.
     script: std::sync::Mutex<Option<String>>,
+    /// The Simulators last seen running while attached.
+    names: std::sync::Mutex<Vec<String>>,
 }
 
 impl Route {
@@ -107,6 +109,18 @@ impl Route {
     /// The attached session's port, and since when. Waits while the Mac's settings change.
     pub async fn attached(&self) -> Option<(u16, Instant)> {
         self.attached.lock().await.as_ref().and_then(|a| Some((a.proxy.rsplit(':').next()?.parse().ok()?, a.since)))
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.names.lock().map(|n| n.clone()).unwrap_or_default()
+    }
+
+    /// Look which Simulators run now. When that can't be told, none is named: the last ones may have gone.
+    async fn look_for_names(&self) {
+        let running = blocking(|| Ok(booted()?.into_iter().filter_map(|d| d["name"].as_str().map(str::to_string)).collect())).await;
+        if let Ok(mut names) = self.names.lock() {
+            *names = running.unwrap_or_default();
+        }
     }
 
     fn serve(&self, script: Option<String>) {
@@ -179,18 +193,10 @@ fn run(program: &str, args: &[&str], held: Option<&File>) -> Result<String> {
         bail!("a unit test must not run {program}: it could change this Mac"); // tests/simulator.rs has a stand-in
     }
     let stdin = held.map_or(Ok(Stdio::null()), |f| f.try_clone().map(Stdio::from))?;
-    let mut child = Command::new(program).args(args).process_group(0).stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().with_context(|| format!("run {program} (macOS only)"))?;
+    let limit = crate::device::wait(LIMIT, "FAULT_PROXY_TEST_NETWORKSETUP_MS");
+    let out = crate::device::output_within(Command::new(program).args(args).process_group(0).stdin(stdin), limit).with_context(|| format!("run {program} (macOS only)"))?;
     let what = args.first().unwrap_or(&"");
-    let deadline = Instant::now() + LIMIT;
-    while child.try_wait()?.is_none() {
-        if Instant::now() >= deadline {
-            child.kill()?;
-            child.wait()?;
-            bail!("{program} {what} did not finish in {} seconds and was stopped", LIMIT.as_secs());
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let out = child.wait_with_output()?;
+    let out = out.with_context(|| format!("{program} {what} did not finish in {} seconds and was stopped", limit.as_secs()))?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     ensure!(out.status.success(), "{program} {what}: {}{}", text.trim(), String::from_utf8_lossy(&out.stderr).trim());
     Ok(text)
@@ -444,10 +450,35 @@ pub fn remembered(hosts: &[String]) -> Vec<String> {
     look(hosts).unwrap_or_else(|e| vec![format!("could not check the running Simulators for web pages that remember an HTTP/3 route, which may skip fault-proxy ({e:#})")])
 }
 
-fn look(hosts: &[String]) -> Result<Vec<String>> {
+/// The running Simulators, as simctl lists them.
+fn booted() -> Result<Vec<serde_json::Value>> {
     let list: serde_json::Value = serde_json::from_str(&run("xcrun", &["simctl", "list", "devices", "booted", "-j"], None)?)?;
+    Ok(list["devices"].as_object().into_iter().flat_map(|o| o.values()).filter_map(|v| v.as_array()).flatten().cloned().collect())
+}
+
+/// Trust the certificate in `pem` in each running Simulator: the names of those that took it, and why any other didn't. An error
+/// when none did. simctl can only empty a whole keychain, so nothing here takes it out again.
+pub fn trust(pem: &str) -> Result<(Vec<String>, Vec<String>)> {
+    let running = booted()?;
+    ensure!(!running.is_empty(), "No Simulator is running, so none can be given the certificate. Nothing was changed: start one first, or attach without --ca");
+    let file = std::env::temp_dir().join(format!("fault-proxy-ca-{}-{}.pem", std::process::id(), std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos())));
+    let (mut trusted, mut refused) = (Vec::new(), Vec::new());
+    std::fs::write(&file, crate::device::cert_only(pem)?).with_context(|| format!("write {}", file.display()))?;
+    for device in &running {
+        let (name, id) = (device["name"].as_str().unwrap_or("?"), device["udid"].as_str().unwrap_or_default());
+        match run("xcrun", &["simctl", "keychain", id, "add-root-cert", &file.to_string_lossy()], None) {
+            Ok(_) => trusted.push(name.to_string()),
+            Err(e) => refused.push(format!("{name} didn't take the certificate: {e:#}")),
+        }
+    }
+    let _ = std::fs::remove_file(&file);
+    ensure!(!trusted.is_empty(), "{}. Nothing was changed", refused.join("; "));
+    Ok((trusted, refused))
+}
+
+fn look(hosts: &[String]) -> Result<Vec<String>> {
     let mut out = std::collections::BTreeSet::new();
-    for device in list["devices"].as_object().into_iter().flat_map(|o| o.values()).filter_map(|v| v.as_array()).flatten() {
+    for device in booted()? {
         let (Some(name), Some(data)) = (device["name"].as_str(), device["dataPath"].as_str()) else { continue };
         for home in folders(&Path::new(data).join("Containers/Data/Application")) {
             for app in folders(&home.join("Library/Caches")) {
@@ -554,7 +585,8 @@ pub async fn attach(shared: &Shared, main: SocketAddr, control: SocketAddr, sess
             *slot = Some(Attached { session: session.clone(), instance, proxy: proxy.clone(), url, trouble: String::new(), since: Instant::now(), lock });
             drop(slot); // looking takes a few seconds, and changes nothing
             let targets = hosts.clone();
-            let warnings = blocking(move || Ok(remembered(&targets))).await?;
+            let (warnings, ()) = tokio::join!(blocking(move || Ok(remembered(&targets))), shared.simulator.look_for_names());
+            let warnings = warnings?;
             Ok(SimulatorReply { service, session, proxy, hosts, warnings })
         }
         Err(e) => {
@@ -629,6 +661,7 @@ pub async fn sync(shared: &Shared) {
 pub async fn tick(shared: &Shared) {
     sync(shared).await;
     if shared.simulator.attached.lock().await.is_some() {
+        shared.simulator.look_for_names().await; // another may have been started since
         return; // the journal is this daemon's own
     }
     let dir = shared.config.config_dir.clone();
@@ -643,6 +676,11 @@ pub async fn tick(shared: &Shared) {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_real_limit_is_ten_seconds() {
+        assert_eq!(LIMIT, Duration::from_secs(10), "tests/simulator.rs sets a shorter one");
+    }
 
     #[test]
     fn services_are_the_enabled_ones_with_their_devices() {

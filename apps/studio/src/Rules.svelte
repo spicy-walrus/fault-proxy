@@ -1,0 +1,101 @@
+<script lang="ts">
+  import type { Flow } from "../../../adapters/npm/src/contract.ts";
+  import Icon from "./Icon.svelte";
+  import { OLDER, used, who, type Rule } from "./rules.ts";
+
+  interface Props {
+    /** None: zesty hasn't said yet. */
+    rules: Rule[] | undefined;
+    /** Armed in this window. */
+    mine: Set<string>;
+    /** The newest request that each handled. */
+    by: Map<string, Flow>;
+    /** Undo it by `then`, asking first where there is something to say. */
+    onask: (rule: Rule, then: (said: boolean) => void) => void;
+    /** `said`: it was said that a write may get out. Whether it worked. */
+    onundo: (rule: Rule, said: boolean) => Promise<boolean>;
+    onshow: (flow: Flow) => void;
+  }
+  let { rules, mine, by, onask, onundo, onshow }: Props = $props();
+
+  let stuck = $state("");
+  const live = $derived(rules?.filter(r => !r.spent) ?? []);
+  const spent = $derived(rules?.filter(r => r.spent) ?? []);
+
+  async function undo(rule: Rule, said: boolean) {
+    stuck = (await onundo(rule, said)) ? "" : rule.id;
+  }
+</script>
+
+{#snippet item(rule: Rule)}
+  <li>
+    <p class={{ says: true, done: rule.spent }}>{rule.says ?? `The rule ${rule.id}.`}</p>
+    <p class="quiet">{who(rule, mine.has(rule.id))}, {used(rule)}. Its id: {rule.id}</p>
+    {#if stuck === rule.id}<p role="alert">zesty didn’t answer, so this may still be armed. Try again.</p>{/if}
+    <div class="acts">
+      {#if by.has(rule.id)}<button onclick={() => onshow(by.get(rule.id)!)}>{rule.spent ? "Used by" : "Last used by"} request {by.get(rule.id)!.id}</button>{/if}
+      {#if !rule.spent}<button onclick={() => onask(rule, said => void undo(rule, said))}><Icon name="undo" />Undo</button>{/if}
+    </div>
+  </li>
+{/snippet}
+
+{#if !rules}
+  <p>Asking zesty…</p>
+{:else if !live.length}
+  <p>Nothing is armed in this session: every request gets what it usually gets.</p>
+{/if}
+{#if live.length}
+  <p class="quiet">They are tried from the top. The first that fits a request handles it.{rules?.some(r => !r.says) ? ` ${OLDER}` : ""}</p>
+  <ol>{#each live as rule (rule.arm)}{@render item(rule)}{/each}</ol>
+{/if}
+{#if spent.length}
+  <h3>These do nothing any more</h3>
+  <ol>{#each spent as rule (rule.arm)}{@render item(rule)}{/each}</ol>
+{/if}
+
+<style>
+  ol {
+    display: grid;
+    gap: 14px;
+    margin: 12px 0 0;
+    padding: 0;
+    list-style: none;
+  }
+  li {
+    border-left: 3px solid var(--brand);
+    padding-left: 12px;
+    overflow-wrap: anywhere;
+  }
+  li:has(.done) {
+    border-color: var(--line);
+  }
+  li p {
+    margin: 0;
+  }
+  li .says {
+    font-weight: 600;
+  }
+  li .done {
+    font-weight: 400;
+  }
+  .quiet {
+    margin: 2px 0 0;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .acts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .acts button {
+    min-height: 30px;
+    padding: 0 10px;
+    font-size: 13px;
+  }
+  h3 {
+    margin: 20px 0 0;
+    font-size: 14px;
+  }
+</style>

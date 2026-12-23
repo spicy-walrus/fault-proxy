@@ -1,6 +1,7 @@
 <script lang="ts">
   import { ticket, type Story } from "./recover.ts";
   import type { Armed } from "./fault.ts";
+  import Icon from "./Icon.svelte";
   import Outcome from "./Outcome.svelte";
 
   interface Props {
@@ -27,7 +28,7 @@
     try {
       await navigator.clipboard.writeText(ticket(fault, Date.now())!);
       copied = true;
-      setTimeout(() => (copied = false), 2000);
+      setTimeout(() => (copied = false), 1400);
     } catch {
       trouble = "This couldn’t be copied.";
     }
@@ -49,8 +50,9 @@
 <p class="note">{story.note}</p>
 <div class="buttons">
   {#if trouble}<p class="problem" role="alert">{trouble}</p>{/if}
-  {#if onagain}<button class="main" onclick={again} disabled={busy}>Do it again</button>{/if}
-  <button onclick={copy}>{copied ? "Copied" : "Copy for a ticket"}</button>
+  {#if onagain}<button class="main" onclick={again} disabled={busy}><Icon name="again" />Do it again</button>{/if}
+  <!-- One word, and the same one when it is done, so that the three stay side by side. -->
+  <button class={{ copied }} onclick={copy} title="Copy for a ticket" aria-label={copied ? "Copied for a ticket" : "Copy for a ticket"}><Icon name={copied ? "check" : "ticket"} />Copy</button>
   <button onclick={ondone} {@attach (b: HTMLButtonElement) => { if (document.activeElement === document.body) b.focus(); }}>Done</button>
 </div>
 

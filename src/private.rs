@@ -1,11 +1,18 @@
 //! Files that only this user may read, such as keys. Each is in place whole or not at all: a full disk or a crash leaves no half of one.
 
 use std::fs::{File, OpenOptions};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
+
+/// From the system: for keys, secrets and ids that nobody may guess.
+pub fn random<const N: usize>() -> std::io::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
 
 /// Holds `dir`, made if it is missing, until the file returned is dropped: what two processes make at once is made once.
 pub fn hold(dir: &Path) -> Result<File> {

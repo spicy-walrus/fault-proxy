@@ -24,13 +24,17 @@ as `12.5` with a warning from `lint` and when it is armed, in case it is text, s
 or an answer pasted into it with its quoted keys. **One exception:** beside or below a key in double quotes, a number such as
 `1.10` or `1e3` is still changed, without a word. Quote such a number too.
 
+**In a mock file** (`body_file`), `serve --rules` sends every number as written. `arm` and `session new` send the file's JSON along, where `12.50` becomes
+`12.5` and an id of more than 19 digits may become another one: they warn, and so does `lint`.
+
 **List the hosts in `targets`.** In a session without any, a host counts as a target only while a rule that names it is armed: before and after that its
 requests go by unread, past the write block too. A rule that will never see a request is armed all the same, with a warning in the reply.
 
 ## Evaluation
 
 - Rules are evaluated **in file order; the first match wins**. Rules armed later through the API are
-  inserted **before** file rules unless `position` says otherwise, so a test step can override a scenario.
+  inserted **before** file rules unless `position` says otherwise, so a test step can override a scenario. One that would let a request go on
+  to its real backend goes behind a [`fail`](02-control-api.md#one-fault-from-a-few-words) for that request, unless `position` is `first`.
 - A rule with exhausted `limits` no longer matches; evaluation moves on to the next rule.
 - If nothing matches: safe methods are forwarded; non-safe methods hit the write block (see overview).
 - The write block comes before rules that would reach the real backend: a write to a target host skips any
@@ -48,11 +52,11 @@ All present fields must match (AND). A key that doesn't exist is refused, here a
 |---|---|
 | `host` | Exact host, `*.example.com` (its subdomains) or an IP address. A URL or a port is refused: no host would ever equal it |
 | `method` | One method or a list, in any case. Any word is allowed, but a slip such as `GETT` is refused. Default: any |
-| `path` | Exact path. `{name}` matches one segment, `**` matches the rest (only at the end) |
+| `path` | Exact path, as it is sent: `/a%20b`. `{name}` matches one whole segment, `**` matches the rest (only at the end). A path no request can have is refused: a space or `ü` as such, or `{id}.json`, for which there is `path_regex` |
 | `path_regex` | Alternative to `path`; anchored |
-| `query` | Map of name → exact value, or `{present: true}` / `{absent: true}` |
+| `query` | Map of name → exact value, as you read it (`hello world` matches `hello%20world` and `hello+world`) or as it is sent, or `{present: true}` / `{absent: true}` |
 | `headers` | Map of lowercase name → exact value or `{regex: ...}` |
-| `body` | List of JSON Pointer checks: `{pointer: /items/0/id, equals: ...}` (`null` is a value too), `{pointer: ..., exists: true}` or `{pointer: ..., fields: 3}` (an object with exactly three fields) |
+| `body` | List of JSON Pointer checks: `{pointer: /items/0/id, equals: ...}` (`null` is a value too, and 10 equals 10.0), `{pointer: ..., exists: true}` or `{pointer: ..., fields: 3}` (an object with exactly three fields) |
 
 In YAML, quote any path that contains `{name}` (`path: "/v1/accounts/{id}/bills"`); unquoted braces start a map.
 
@@ -73,8 +77,31 @@ respond:
     - { status: 200, body_file: fixtures/bills.json }
 ```
 
+A `body` that is a text goes out as JSON, in quotes. With a `content-type` of your own that isn't JSON, such as `text/html`, it goes out as it is.
+
 A missing `body_file` is an error when the rules are read: `serve --rules`, `arm`, `session new` and `lint` name it. If an answer
 can't be made later, because its file was moved, the app gets a 500 with the outcome `answer-failed`, and the flow's `reason` says why.
+
+**In a web page.** A browser hides an answer from a page of another address unless the answer allows that page; the page then sees only a
+network error. So fault-proxy's own answers (`respond`, `block`, `malformed`, the write block, a 413) allow the page that asked,
+cookies included, when the request has an `Origin`. A rule that sets `Access-Control-Allow-Origin` itself is left as it is, and real answers are
+never touched, also when a rule changed them. Nor is the 502 for a server that can't be reached: that is a network error to a page, so it stays one.
+
+**The real API may be stricter.** Many gateways send their own 429, 502 and 503 without these headers, so in production the page may see only a network
+error where it reads our answer here. To test that, let the rule allow nobody: `headers: { access-control-allow-origin: "https://nobody.invalid" }`.
+
+**The question before a request.** Before a JSON write, and others that need it, a browser first asks the server with an `OPTIONS` request whether the
+page may send it. That is no request of the app's, so it uses up no rule and no `times`, and counts for no expectation or `wait`, except those that name
+`OPTIONS`.
+
+- **If the request itself would be answered here** (by `respond`, `block`, a connection fault or the write block), fault-proxy answers the question too,
+  with a yes. No server is asked. The flow reads `served`, 204, without a rule and with a `reason`.
+- **If it would go to a server, that server is asked**, without the rule's delay or change. Also when fault-proxy can't know: the question doesn't show
+  the request's headers and body, so a rule that matches on them, or has a `probability`, leaves it open. So does one with `times` or `window_ms`, which
+  may have run out when the request comes. Nothing changes for a page whose API allows it. If the API says no, the page sees a network error: arm the
+  fault until undone, without `times`. For an API that doesn't exist yet, leave all of these out, or add a rule for `OPTIONS`.
+  With `forward.to`, the question goes to that server only if none of these is in the rule; otherwise the real API is asked.
+- **A rule that names `OPTIONS`** answers it as any other request.
 
 ### `forward` — send to the backend, optionally changing things
 
@@ -114,8 +141,10 @@ rules:
     forward: { to: "http://localhost:3000" }
 ```
 
-Sends matching requests to that server, such as one you are developing, instead of the real one. `to` is a scheme, a host
-and a port; the path and query stay as the app sent them. `delay_ms`, `response_delay_ms` and `rewrite` work as usual.
+Sends matching requests to that address, such as a server you are developing. `to` is a scheme, a host and a port; the path and
+query stay as the app sent them. `delay_ms`, `response_delay_ms` and `rewrite` work as usual.
+
+**Whose API is at that address, fault-proxy can't know.** With the API's own address there, or another name for it, an allowed write is real.
 
 - **`http` only goes to `localhost` or a loopback or private IP address.** Any other host needs `https`, and its certificate is
   checked. `localhost` is the machine fault-proxy runs on, not the phone. With `--upstream-proxy` these requests go through that
@@ -127,7 +156,7 @@ and a port; the path and query stay as the app sent them. `delay_ms`, `response_
   removed (also `Idempotency-Key`, whose name holds `key`) unless `to` is `localhost` or a loopback address, and any `--upstream-proxy` is too. A secret in a body, a query or another header still goes.
 - The server gets its own name as `Host`. Its answer goes back as it is, cookies included, so a cookie it sets can replace the
   app's real login: use a test account. A redirect to that server itself is changed to name the real host; others stay.
-- **If it can't be reached, the app gets a 502 (`upstream-error`), never the real API's answer.** A rule used up by its `limits`
+- **If it can't be reached, the app gets a 502 (`upstream-error`).** The request is not sent to the host that the app asked instead. A rule used up by its `limits`
   stops applying, as any rule does: the next request then goes to the real API.
 - A flow it answered reads `rerouted`, not `forwarded`, and carries `to`.
 
@@ -135,15 +164,15 @@ and a port; the path and query stay as the app sent them. `delay_ms`, `response_
 
 | `fail.kind` | Effect |
 |---|---|
-| `reset` | TCP RST right after the request arrives (or after `after_bytes` of response) |
+| `reset` | TCP RST right after the request arrives |
 | `close` | Clean close with no response |
 | `hang` | Accept and never answer; `for_ms` bounds it (default: until the client gives up, at most 10 minutes). The outcome is `abandoned` if the client gives up first, `failed:hang` if it was still waiting at the end |
-| `truncate` | Send headers and `after_bytes` (at most 8 MB) of the real or fixture body, then close. Reads only up to the cut, so a large or endless body is cut at once; promises the upstream's length, or one byte past the cut. The app has the headers and those bytes before the reply breaks off (over HTTP/2, a stream error). The backend is asked for an uncompressed reply, so `after_bytes` counts bytes of the text (not for a `Range`). A reply that ends before the cut, or to a HEAD, arrives whole: the outcome is `forwarded`, with a `reason` |
-| `slow_body` | Drip the body at `bytes_per_sec` |
+| `truncate` | Send headers and `after_bytes` (at most 8 MB) of the real or fixture body, then close. Reads only up to the cut, so a large or endless body is cut at once; promises the upstream's length, or one byte past the cut. The app has the headers and those bytes before the reply breaks off (over HTTP/2, a stream error). The backend is asked for an uncompressed reply, so `after_bytes` counts bytes of the text (not for a `Range`). A reply that ends before the cut, or to a HEAD, arrives whole: the outcome is `forwarded`, with a `reason`. If the real API breaks off before the cut, that is no fault of yours: a 502 and `upstream-error` |
+| `slow_body` | Drip the body at `bytes_per_sec`. Its flow reads `failed:slow_body-pending` until the body has ended, and `failed:slow_body-incomplete` if it was broken off |
 | `malformed` | Valid headers, body replaced with invalid JSON (or `body_text`) |
-| `tls_alert` | Close the connection (shortcut: no real TLS alert record is sent yet, so a client sees a closed connection) |
-| `h2_rst_stream` | Close the connection (shortcut: a real HTTP/2 `RST_STREAM` is not sent yet) |
-| `dns_fail` | Close the connection (shortcut: the planned WireGuard-mode `SERVFAIL`/`NXDOMAIN` answer is not built yet) |
+
+An option that its `kind` doesn't use is refused: `for_ms` is only for `hang`, `after_bytes` for `truncate`, `bytes_per_sec` for `slow_body`, `body_text` for
+`malformed`.
 
 ### `throttle`
 
@@ -173,9 +202,11 @@ Forward unchanged. Useful to carve an exception above a broader rule.
 limits:
   times: 2            # stop matching after 2 hits
   after: 1            # skip the first match, start on the second
-  probability: 0.3    # random faults; reproducible with the session seed
+  probability: 0.3    # random faults; reproducible with the session seed, again from the start after a reset
   window_ms: 60000    # only match within this long after arming
 ```
+
+A limit without a value (`times:`) is refused: it would mean no limit.
 
 A browser sends a request again by itself when a used connection breaks (seen in Chromium). So `fail: { kind: reset }` with `times: 1` is used up
 without the page noticing, and if `allow_writes` lets the write through, **the second one is real**. Leave out `times` and remove the rule afterwards.

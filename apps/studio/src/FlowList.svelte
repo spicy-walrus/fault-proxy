@@ -14,7 +14,7 @@
     mine: Set<string>;
     /** A wide sheet is open: only the columns that tell one request from another. */
     narrow: boolean;
-    /** Any sheet is open. */
+    /** Any sheet is open: it says how long the request took, and paths need the room. */
     tight: boolean;
     /** When the session began, in Unix ms. */
     started: number;
@@ -31,7 +31,7 @@
   // Room for a long outcome and its tag, once a row has both.
   const long = $derived(rows.some(f => fromStudio(f.rule) && outcome(f.outcome).word.length > 8));
   const PATH = $derived(only ? `Path on ${only}` : "Path");
-  const COLUMNS = $derived([...(when ? ["When"] : []), "Outcome", "Method", ...(hosts ? ["Host"] : []), PATH, "Status", ...(narrow ? [] : ["Time"])]);
+  const COLUMNS = $derived([...(when ? ["When"] : []), "Outcome", "Method", ...(hosts ? ["Host"] : []), PATH, "Status", ...(tight ? [] : ["Time"])]);
   // How many characters of a path fit: they are all as wide as each other, whichever of the fonts there is.
   const pen = document.createElement("canvas").getContext("2d")!;
   pen.font = '12px "JetBrains Mono", ui-monospace, monospace';
@@ -97,6 +97,14 @@
     follow = false;
   }
 
+  /** Bring a row to the middle, and stop following. */
+  export function bring(id: number) {
+    const y = Math.max(0, find(rows, id) * ROW - height / 2);
+    hang(y);
+    follow = false;
+    scrollTo(y);
+  }
+
   function select(flow: Flow, open: boolean) {
     hold();
     onselect(flow, open);
@@ -141,7 +149,7 @@
           {#if hosts}<span role="gridcell" title={host(flow)}>{host(flow)}</span>{/if}
           <span role="gridcell" title={flow.path}>{flow.path ? middle(flow.path, room) : "—"}</span>
           <span role="gridcell" class="number">{flow.status ?? "—"}</span>
-          {#if !narrow}<span role="gridcell" class="number">{took(flow.duration_ms)}</span>{/if}
+          {#if !tight}<span role="gridcell" class="number">{took(flow.duration_ms)}</span>{/if}
         </div>
       {/each}
     </div>
@@ -182,13 +190,17 @@
     padding: 0 14px;
     font-size: 12px;
   }
+  .tight .row {
+    grid-template-columns: 62px var(--outcome) 52px minmax(150px, 1fr) 40px;
+    min-width: calc(372px + var(--outcome));
+  }
   .hosts .row {
     grid-template-columns: 62px var(--outcome) 52px minmax(100px, 0.6fr) minmax(150px, 1fr) 40px 58px;
     min-width: calc(550px + var(--outcome));
   }
   .hosts.tight .row {
-    grid-template-columns: var(--outcome) 52px minmax(90px, 0.6fr) minmax(150px, 1fr) 40px 58px;
-    min-width: calc(468px + var(--outcome));
+    grid-template-columns: var(--outcome) 52px minmax(90px, 0.6fr) minmax(150px, 1fr) 40px;
+    min-width: calc(400px + var(--outcome));
   }
   .grid.narrow .row {
     grid-template-columns: var(--outcome) 52px minmax(100px, 1fr) 40px;
@@ -230,7 +242,12 @@
   .number {
     text-align: right;
   }
-  .row[aria-selected="true"] {
+  /* Its ground and nothing else: this list takes 200 requests a second. */
+  .row:not(.head):hover {
+    background: #19212b;
+  }
+  .row[aria-selected="true"],
+  .row[aria-selected="true"]:hover {
     background: var(--sel);
     box-shadow: inset 3px 0 var(--brand);
   }

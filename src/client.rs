@@ -21,13 +21,15 @@ pub fn config_dir() -> PathBuf {
 pub struct Client {
     pub addr: SocketAddr,
     secret: String,
+    /// Who is calling, to stand beside the rules it arms: at most `BY_MAX` characters are sent.
+    pub by: Option<String>,
     /// The most of a reply read: `MAX_REPLY` (a field so a test can check the limit with a small one).
     max_reply: usize,
 }
 
 impl Client {
     pub fn new(addr: SocketAddr, secret: String) -> Self {
-        Self { addr, secret, max_reply: MAX_REPLY }
+        Self { addr, secret, by: None, max_reply: MAX_REPLY }
     }
 
     /// Address from `$FAULT_PROXY_CONTROL` (default 127.0.0.1:8790); secret from `$FAULT_PROXY_SECRET` or the file.
@@ -41,6 +43,10 @@ impl Client {
                 .to_string(),
         };
         Ok(Self::new(addr, secret))
+    }
+
+    pub fn named(self, by: impl Into<String>) -> Self {
+        Self { by: Some(by.into()), ..self }
     }
 
     /// Call the API. Returns the status and the JSON body (or the raw text as a JSON string). A daemon that stops
@@ -58,8 +64,11 @@ impl Client {
     async fn exchange(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, Value)> {
         let mut sock = TcpStream::connect(self.addr).await.with_context(|| format!("fault-proxy is not listening on {}", self.addr))?;
         let body = body.unwrap_or("");
+        // Its name comes from elsewhere: nothing in it may start another header.
+        let by: String = self.by.iter().flat_map(|b| b.chars()).filter(|c| !c.is_control()).take(BY_MAX).collect();
+        let by = if by.trim().is_empty() { String::new() } else { format!("Armed-By: {by}\r\n") };
         let req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n{by}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             self.addr,
             self.secret,
             body.len()
@@ -110,6 +119,9 @@ pub struct Refused {
 
 /// The most of a control reply read (a HAR of 10,000 flows with captured bodies is well under this).
 const MAX_REPLY: usize = 256 * 1024 * 1024;
+
+/// The longest name a client may give itself.
+pub const BY_MAX: usize = 40;
 
 /// The most of a streamed reply's head read.
 const MAX_HEAD: u64 = 64 * 1024;
@@ -176,17 +188,18 @@ fn dechunk(mut data: &[u8]) -> Result<Vec<u8>> {
 
 /// A rules file as the daemon should see it: every `body_file` (relative to the file's own folder, and kept inside
 /// it) is inlined as `body` (JSON fixtures) or `body_text`. The daemon only reads fixtures under its own `--rules`
-/// folder, so documents sent over the API carry their fixtures with them.
-pub fn read_document(path: &Path) -> Result<String> {
+/// folder, so documents sent over the API carry their fixtures with them. Also the numbers that change on the way.
+pub fn read_document(path: &Path) -> Result<(String, Vec<String>)> {
     let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let mut doc: serde_json::Value = crate::yaml::read(&text).map_err(|e| anyhow!("{}: {e}", path.display()))?;
     let base = path.parent().unwrap_or(Path::new("."));
-    inline_body_files(&mut doc, base)?;
+    let mut warnings = crate::yaml::warnings(&text);
+    inline_body_files(&mut doc, base, &mut warnings)?;
     // Here, where a mistake still has its place in the file: what is sent is one line of JSON.
     if let Err(e @ crate::rules::RulesError::Parse(_)) = crate::rules::parse(&text) {
         bail!("{}: {e}", path.display());
     }
-    Ok(doc.to_string())
+    Ok((doc.to_string(), warnings))
 }
 
 /// The path of fixture `rel` under `base`, if it really is inside: no absolute path or `..`, and, followed
@@ -208,18 +221,18 @@ pub fn fixture_path(base: &Path, rel: &str) -> Result<PathBuf> {
 
 /// Inline `body_file` where the rules format has it, and nowhere else: a rule's `respond`, and each answer in its
 /// `sequence`. A `body_file` key inside a fixture body or a match is the app's data, left as it is.
-fn inline_body_files(doc: &mut serde_json::Value, base: &Path) -> Result<()> {
+fn inline_body_files(doc: &mut serde_json::Value, base: &Path, warnings: &mut Vec<String>) -> Result<()> {
     let Some(rules) = doc.get_mut("rules").and_then(serde_json::Value::as_array_mut) else { return Ok(()) };
     for respond in rules.iter_mut().filter_map(|r| r.get_mut("respond")) {
-        inline_answer(respond, base)?;
+        inline_answer(respond, base, warnings)?;
         if let Some(sequence) = respond.get_mut("sequence").and_then(serde_json::Value::as_array_mut) {
-            sequence.iter_mut().try_for_each(|a| inline_answer(a, base))?;
+            sequence.iter_mut().try_for_each(|a| inline_answer(a, base, warnings))?;
         }
     }
     Ok(())
 }
 
-fn inline_answer(answer: &mut serde_json::Value, base: &Path) -> Result<()> {
+fn inline_answer(answer: &mut serde_json::Value, base: &Path, warnings: &mut Vec<String>) -> Result<()> {
     let Some(map) = answer.as_object_mut() else { return Ok(()) };
     // Checked before anything is replaced, so the rules check still sees what the file said.
     let rel = match map.get("body_file") {
@@ -233,7 +246,10 @@ fn inline_answer(answer: &mut serde_json::Value, base: &Path) -> Result<()> {
     map.remove("body_file");
     let bytes = std::fs::read(fixture_path(base, &rel)?).with_context(|| format!("read fixture {rel}"))?;
     match serde_json::from_slice::<serde_json::Value>(&bytes) {
-        Ok(json) => map.insert("body".into(), json),
+        Ok(json) => {
+            warnings.extend(std::str::from_utf8(&bytes).ok().and_then(crate::yaml::json_numbers).map(|why| format!("{rel}, {why}")));
+            map.insert("body".into(), json)
+        }
         Err(_) => map.insert(
             "body_text".into(),
             serde_json::Value::String(String::from_utf8(bytes).map_err(|_| anyhow!("fixture {rel} is binary: serve it from the daemon's --rules folder"))?),
@@ -372,6 +388,17 @@ impl Staged {
     }
 }
 
+impl Staged {
+    /// Publish `har`, if it is one and as safe to share as was asked. How many entries it has, or why it was not written.
+    pub fn publish_har(self, har: Option<&Value>, share: bool) -> Result<usize, String> {
+        let har = har.ok_or("the daemon returned no HAR (is it older than this client?)")?;
+        har_problem(har, share).map_or(Ok(()), Err)?;
+        let text = serde_json::to_string_pretty(har).map_err(|e| e.to_string())? + "\n";
+        self.publish(&text).map_err(|e| e.to_string())?;
+        Ok(har["log"]["entries"].as_array().map_or(0, Vec::len))
+    }
+}
+
 impl Drop for Staged {
     fn drop(&mut self) {
         // The temporary name, if it still holds the file made at stage time (unpublished, or a second link to the
@@ -400,7 +427,7 @@ pub fn summary_fields(v: &Value) -> Value {
     let counts = |x: &Value| -> Value { Value::Object(x.as_object().map_or_else(Default::default, |o| o.iter().filter_map(|(k, n)| Some((k.clone(), number(n)?))).collect())) };
     let items = |x: Option<&Value>, f: &dyn Fn(&Value) -> Option<Value>| -> Value { Value::Array(x.and_then(Value::as_array).map_or_else(Vec::new, |a| a.iter().filter_map(f).collect())) };
     let flows = &v["flows"];
-    serde_json::json!({
+    let mut out = serde_json::json!({
         "ended": text(&v["ended"]),
         "passed": v["passed"].as_bool(),
         "requests": number(&v["requests"]),
@@ -409,7 +436,12 @@ pub fn summary_fields(v: &Value) -> Value {
         // A result whose pass/fail is known is always shown, a failed one above all: a malformed name becomes a
         // placeholder rather than hiding the row.
         "expectations": items(v.get("expectations"), &|e| Some(serde_json::json!({"name": text(&e["name"]).unwrap_or_else(|| Value::String("(unnamed)".into())), "count": number(&e["count"]), "wanted": wanted(&e["wanted"]), "passed": e["passed"].as_bool()?}))),
-    })
+    });
+    // The warning that a write may be real now: never dropped on the way to a person or an agent.
+    if let Some(note) = text(&v["note"]) {
+        out["note"] = note;
+    }
+    out
 }
 
 /// What to say when expectations were checked but the session saw no request: a `count: 0` passes then, whatever the app
@@ -460,13 +492,13 @@ mod tests {
         std::fs::write(dir.join("fixtures/note.txt"), "plain").unwrap();
         let rules = "version: 1\nrules:\n  - id: a\n    match: { path: /a }\n    respond: { status: 200, body_file: fixtures/bills.json }\n  - id: b\n    match: { path: /b }\n    respond:\n      sequence:\n        - { status: 200, body_file: fixtures/note.txt }\n";
         std::fs::write(dir.join("r.yaml"), rules).unwrap();
-        let doc: serde_json::Value = serde_json::from_str(&read_document(&dir.join("r.yaml")).unwrap()).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&read_document(&dir.join("r.yaml")).unwrap().0).unwrap();
         assert_eq!(doc["rules"][0]["respond"]["body"], serde_json::json!({"items": []}));
         assert_eq!(doc["rules"][1]["respond"]["sequence"][0]["body_text"], "plain");
         assert!(!doc.to_string().contains("body_file"));
         // A body_file key that is the app's own data (inside a fixture body, or a match) is left alone.
         std::fs::write(dir.join("data.yaml"), "version: 1\nrules:\n  - id: c\n    match: { path: /c }\n    respond: { status: 200, body: { body_file: not-a-fixture } }\n").unwrap();
-        let data: serde_json::Value = serde_json::from_str(&read_document(&dir.join("data.yaml")).unwrap()).unwrap();
+        let data: serde_json::Value = serde_json::from_str(&read_document(&dir.join("data.yaml")).unwrap().0).unwrap();
         assert_eq!(data["rules"][0]["respond"]["body"]["body_file"], "not-a-fixture");
         // The parsed document is still a valid rules document.
         crate::rules::parse(&doc.to_string()).unwrap();
@@ -690,11 +722,13 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let (_sock, _) = listener.accept().await.unwrap();
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await; // accepts, never replies
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.read_u8().await.unwrap();
+            tokio::time::pause(); // asked: from here on the clock jumps to the next deadline
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await; // never replies
         });
         let c = Client::new(addr, "x".into());
-        let t = std::time::Instant::now();
+        let t = tokio::time::Instant::now();
         let err = c.call("POST", "/v1/sessions/s/wait", Some(r#"{"timeout_ms":0}"#)).await.unwrap_err().to_string();
         let took = t.elapsed();
         assert!(err.contains("outcome is unknown") && took >= std::time::Duration::from_secs(9) && took < std::time::Duration::from_secs(12), "{err} after {took:?}: given up at the deadline, not before");
@@ -715,7 +749,7 @@ mod tests {
         assert!(har_problem(&json!({"log": {"entries": [{"request": {}, "response": {}}]}}), false).is_some(), "with a method, URL and status");
         assert!(har_problem(&json!({"log": {"entries": [{"request": {"method": "GET"}, "response": {"status": 200}}]}}), false).is_some(), "each of them: no URL");
         assert!(har_problem(&json!({"log": {"entries": [{"request": {"method": "GET", "url": "u"}, "response": {}}]}}), false).is_some(), "no status");
-        let shown = summary_fields(&json!({"ended": "s", "flows": {"total": 1, "raw": "secret"}, "expectations": [{"name": "e", "count": 1, "wanted": 1, "passed": true, "evidence": "x"}], "har": {}}));
+        let shown = summary_fields(&json!({"ended": "s", "flows": {"total": 1, "raw": "secret"}, "expectations": [{"name": "e", "count": 1, "wanted": 1, "passed": true, "evidence": "x"}], "har": {}, "note": {"raw": "evidence"}}));
         assert_eq!(shown, json!({"ended": "s", "passed": null, "requests": null, "flows": {"total": 1, "by_outcome": {}, "by_rule": {}}, "rules": [], "expectations": [{"name": "e", "count": 1, "wanted": 1, "passed": true}]}), "known fields only, at every level");
         let odd = summary_fields(&json!({"ended": "s", "flows": {"total": 1, "by_outcome": {"served": 1, "x": {"raw": "evidence"}}}, "expectations": [{"name": {"raw": "evidence"}, "passed": true}]}));
         assert!(!odd.to_string().contains("evidence"), "values of the wrong type are dropped: {odd}");

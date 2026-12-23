@@ -83,8 +83,8 @@
     },
     "path": {
       "type": "string",
-      "pattern": "^(?=/)[^*]*(/\\*\\*)?$",
-      "description": "Exact path; {name} matches one segment; ** only at the end"
+      "pattern": "^(?=/)(/(\\{[^{}/*?#]+\\}|([A-Za-z0-9._~!$&'()+,;=:@-]|%[0-9A-Fa-f]{2})*))*(/\\*\\*)?$",
+      "description": "Exact path, as it is sent (/a%20b); {name} matches one whole segment; ** only at the end"
     },
     "pointer": {
       "type": "string",
@@ -444,10 +444,7 @@
             "hang",
             "truncate",
             "slow_body",
-            "malformed",
-            "tls_alert",
-            "h2_rst_stream",
-            "dns_fail"
+            "malformed"
           ]
         },
         "after_bytes": {
@@ -466,31 +463,6 @@
         },
         "body_text": {
           "type": "string"
-        },
-        "alert": {
-          "enum": [
-            "handshake_failure",
-            "bad_certificate",
-            "unknown_ca",
-            "protocol_version",
-            "internal_error"
-          ]
-        },
-        "error_code": {
-          "enum": [
-            "NO_ERROR",
-            "PROTOCOL_ERROR",
-            "INTERNAL_ERROR",
-            "REFUSED_STREAM",
-            "CANCEL",
-            "ENHANCE_YOUR_CALM"
-          ]
-        },
-        "dns_answer": {
-          "enum": [
-            "SERVFAIL",
-            "NXDOMAIN"
-          ]
         }
       },
       "allOf": [
@@ -520,6 +492,62 @@
             "required": [
               "bytes_per_sec"
             ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "after_bytes"
+            ]
+          },
+          "then": {
+            "properties": {
+              "kind": {
+                "const": "truncate"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "for_ms"
+            ]
+          },
+          "then": {
+            "properties": {
+              "kind": {
+                "const": "hang"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "bytes_per_sec"
+            ]
+          },
+          "then": {
+            "properties": {
+              "kind": {
+                "const": "slow_body"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "body_text"
+            ]
+          },
+          "then": {
+            "properties": {
+              "kind": {
+                "const": "malformed"
+              }
+            }
           }
         }
       ]

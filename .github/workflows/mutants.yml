@@ -1,32 +1,54 @@
 name: Mutants
-# Mutation testing on the lines a pull request changes, scoped by .cargo/mutants.toml. A missed mutant fails the job.
+# Mutation testing on the lines a merge changed, scoped by .cargo/mutants.toml. It runs after the merge and blocks nothing; a missed
+# mutant fails the run, so that it shows. By hand: on the lines changed since the last release, or since what you name.
 on:
-  pull_request:
+  push: { branches: [main] }
+  workflow_dispatch:
+    inputs:
+      base: { description: "Compare with this tag, branch or commit (empty: the last release before this)", type: string }
 permissions: { contents: read }
+# One run at a time. A newer push cancels neither the run in progress nor, by queue: max, those that wait.
+concurrency: { group: mutants, cancel-in-progress: false, queue: max }
 jobs:
   in-diff:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
-    # A mutant takes ~47 s on a fast laptop (a rebuild and the whole suite), and a large branch has 500: sixteen shards side
-    # by side, about 32 mutants each. Dealt out in turn: a Simulator mutant takes far longer than an engine one, and in blocks
-    # the slowest shards took over 50 minutes, the middle one 31.
+    timeout-minutes: 120
+    # On GitHub a mutant takes about a minute: 32 to 40 seconds of rebuilding, then tests until one fails. A large branch has 830,
+    # so 52 a shard: about an hour, the slowest shard 70 minutes. At most 20 jobs run at once, so sixteen leaves other checks
+    # room. Dealt out in turn: a Simulator mutant takes far longer than an engine one, and in blocks the slowest shards took over
+    # 50 minutes, the middle one 31.
+    env: { CARGO_PROFILE_DEV_DEBUG: 0, CARGO_PROFILE_TEST_DEBUG: 0 } # less to write and link
     strategy:
       fail-fast: false
       matrix: { shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false, fetch-depth: 0 }
-      - name: Diff against the base branch
-        env: { BASE_REF: "${{ github.base_ref }}" }
-        run: git diff "origin/${BASE_REF}.." | tee git.diff
+      # A push: what main was before it, which for one merge is its first parent. That parent too if main was rewritten.
+      # By hand on a release: the one before it, not its own tag.
+      - name: Diff against what was there before
+        env: { BEFORE: "${{ github.event.before }}", BASE: "${{ inputs.base }}" }
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            base=$(git rev-parse --verify --quiet "$BEFORE^{commit}" || git rev-parse --verify "HEAD^1")
+          else
+            base=$(git rev-parse --verify --end-of-options "${BASE:-$(git describe --tags --abbrev=0 --match 'v*' HEAD^1)}^{commit}")
+          fi
+          echo "Compared with $(git log -1 --format='%h %s' "$base")"
+          git diff "$base" HEAD > git.diff
+          git diff --stat "$base" HEAD
       - run: rustup toolchain install # the version in rust-toolchain.toml
       - run: cargo install cargo-mutants --version 27.1.0 --locked
-      # Exit 3 is timeouts: a mutant that hangs the tests was detected (an endless loop), not missed. But it is also 3 when some
-      # were missed besides, so the list decides.
+      # A mutant that only runs out of time counts as detected (exit 3 passes): it hangs the tests, as an endless loop does. Exit 3 also
+      # comes when some were missed besides, so the list decides. A missed mutant is only known once the whole suite has passed, so a
+      # limit too tight would hide it as a timeout. The run without a mutant has the same limit and fails first, if the suite no longer
+      # fits; between the two is room: the suite takes about 70 seconds here. Keep the limit at twice that or more, by making slow
+      # tests quicker first (every mutant pays for them). The mutants that ran out of time are printed: look when there are many.
       - run: |
           code=0
-          cargo mutants --no-shuffle --in-diff git.diff --timeout 120 --sharding round-robin --shard ${{ matrix.shard }}/16 || code=$?
-          cat mutants.out/missed.txt || true
+          cargo mutants --no-shuffle --in-diff git.diff --timeout 180 --sharding round-robin --shard ${{ matrix.shard }}/16 || code=$?
+          echo "Missed:"; cat mutants.out/missed.txt || true
+          echo "Out of time, counted as detected:"; cat mutants.out/timeout.txt || true
           [ "$code" -eq 0 ] || { [ "$code" -eq 3 ] && [ ! -s mutants.out/missed.txt ]; }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

@@ -285,10 +285,18 @@ test("the fixture uses the lane's session when the runner set one, otherwise a p
   delete process.env.FAULT_PROXY_SESSION;
 
   await faultProxyFixtures.faultSession({}, async (s) => void (seen = s), { testId: "t/2" });
-  assert.equal(seen?.name, "test-t-2");
+  assert.match(seen!.name, /^test-t-2-[0-9a-f]{8}$/);
   assert.ok(seen?.port, "a per-test session gets its own port");
   const names = (await (await FaultProxy.connect()).health()).sessions;
-  assert.ok(!names.includes("test-t-2"), "ended after the test");
+  assert.ok(!names.includes(seen!.name), "ended after the test");
+
+  // The same test twice at once, as with `--repeat-each`, and once more after a run that was killed: a session each.
+  const long = { testId: "a-very-long-id-".repeat(9) };
+  const both = Promise.withResolvers<void>();
+  const got: string[] = [];
+  const one = () => faultProxyFixtures.faultSession({}, async (s) => { if (got.push(s.name) === 2) both.resolve(); await both.promise; }, long);
+  await Promise.all([one(), one()]);
+  assert.notEqual(got[0], got[1]);
 
   // A lane with its own port: the fixture hands it over with that port, and removes only the test's own rules.
   const fp = await FaultProxy.connect();
@@ -467,6 +475,27 @@ test("a flow's answer is changed for the app's next request, once", async () => 
   }
 });
 
+test("one word makes a payment or a login fail, until it is disarmed", async () => {
+  const fp = await FaultProxy.connect();
+  const s = await fp.createSession("failing", { port: 0, document: "version: 1\ntargets: [api.example.test]\nrules:\n  - { match: { path: /** }, respond: { status: 204 } }\n" });
+  const ask = (path: string) => getVia(s.port!, "api.example.test", path);
+  assert.equal(await ask("/v1/me"), "HTTP/1.1 204 No Content");
+  const made = await s.fail("login");
+  assert.ok(ajv.validate(replies.FailReply, made), ajv.errorsText());
+  assert.match(made.note, /^Every request to api\.example\.test gets a 401 from fault-proxy\./);
+  for (let i = 0; i < 2; i++) assert.equal(await ask("/v1/me"), "HTTP/1.1 401 Unauthorized");
+  assert.equal((await s.waitForFlow({ rule: made.id, outcome: made.outcome }, { count: 2, timeoutMs: 2000 })).length, 2);
+  await s.disarm(made.id!);
+  assert.equal(await ask("/v1/me"), "HTTP/1.1 204 No Content");
+  await s.fail("error", { method: "GET", path: "/v1/bills", status: 503 });
+  assert.deepEqual([await ask("/v1/bills"), await ask("/v1/bills")], ["HTTP/1.1 503 Service Unavailable", "HTTP/1.1 204 No Content"]);
+  const seen = await s.fail("payment", { path: "/v1/payments", arm: false });
+  assert.ok(ajv.validate(replies.FailReply, seen), ajv.errorsText());
+  assert.deepEqual([seen.id, seen.until_undone], [undefined, true]);
+  await assert.rejects(s.fail("payment"), (e: FaultProxyError) => e.status === 422 && e.message.includes("which path?"));
+  await s.end();
+});
+
 test("verify is no pass without an expectation, also from an older daemon", async () => {
   const fp = await FaultProxy.connect();
   const s = await fp.createSession("verdict");
@@ -479,6 +508,18 @@ test("verify is no pass without an expectation, also from an older daemon", asyn
   assert.deepEqual([ended.passed, ended.requests], [true, 0]);
   const old = new Session({ call: async () => ({ passed: true, expectations: [] }) } as unknown as FaultProxy, "old", undefined);
   assert.equal((await old.verify()).passed, null);
+});
+
+test("a rule that will never be served says so, on the session it was armed in", async () => {
+  const fp = await FaultProxy.connect();
+  const s = await fp.createSession("warned", { document: "version: 1\ntargets: [api.example.com]\n" });
+  assert.deepEqual(s.warnings, []);
+  await s.arm({ id: "fine", match: { path: "/x" }, respond: { status: 503 } });
+  assert.deepEqual(s.warnings, []);
+  await s.arm({ id: "never", match: { host: "other.example.com", path: "/x" }, respond: { status: 503 } });
+  assert.equal(s.warnings.length, 1);
+  assert.match(s.warnings[0], /never.*other\.example\.com/);
+  await s.end();
 });
 
 test("a number that loses its last zero is said, for a session and for a document armed later", async () => {

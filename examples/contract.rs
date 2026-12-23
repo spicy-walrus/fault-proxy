@@ -3,7 +3,9 @@ use fault_proxy::{
     runs::{DeletedRun, RunsReply, SavedRun},
     devices::DevicesReply,
     doctor::DoctorReply,
+    fail::{Ask, FailReply},
     rules::Rule,
+    show::{ShowEvent, ShowReply},
     simulator::{SimulatorReply, Undone},
 };
 use schemars::{JsonSchema, generate::SchemaSettings};
@@ -36,8 +38,10 @@ fn main() {
         serde_json::json!({
             "rule": schemars::schema_for!(Rule),
             "createSession": schemars::schema_for!(CreateSession),
+            "fail": schemars::schema_for!(Ask),
             "replies": {
                 "FlowsReply": output::<FlowsReply>(), "ChangeReply": output::<ChangeReply>(), "CaptureReply": output::<CaptureReply>(),
+                "FailReply": output::<FailReply>(),
                 "SessionsReply": output::<SessionsReply>(), "SessionReply": output::<SessionReply>(),
                 "RulesReply": output::<RulesReply>(), "MarkReply": output::<MarkReply>(),
                 "Problem": output::<Problem>(),
@@ -46,6 +50,7 @@ fn main() {
                 "SessionCreated": output::<SessionCreated>(), "SessionEnded": output::<SessionEnded>(), "VerifyReply": output::<VerifyReply>(),
                 "DeletedRun": output::<DeletedRun>(), "RunsReply": output::<RunsReply>(), "SavedRun": output::<SavedRun>(),
                 "DevicesReply": output::<DevicesReply>(),
+                "ShowEvent": output::<ShowEvent>(), "ShowReply": output::<ShowReply>(),
                 "DoctorReply": output::<DoctorReply>(),
                 "SimulatorReply": output::<SimulatorReply>(),
                 "SimulatorDetached": output::<Undone>(),

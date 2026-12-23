@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Flow, FlowExplained } from "../../../adapters/npm/src/contract.ts";
-import { EMPTY, changeable, newer, promise, refusal, sends, some, times, type Change } from "../src/answer.ts";
+import { EMPTY, begun, changeable, newer, promise, refusal, sends, some, times, type Change } from "../src/answer.ts";
 import { served, skipped, standing, worked, type Armed, type Fault } from "../src/fault.ts";
 
 const flow = (id: number, more: Partial<Flow> = {}) => ({ id, method: "GET", host: "api.example.com", path: "/v1/bills", outcome: "forwarded", status: 200, duration_ms: 5210, ...more }) as Flow;
@@ -57,7 +57,7 @@ test("a request that changes something is answered here, and says what the next 
 
 test("an answer from another server is called that, before and after", () => {
   const dev = change({ to: "http://localhost:3000" });
-  assert.equal(promise(dev, 1, [], forwarded).text, "The next GET /v1/bills on api.example.com gets the answer of http://localhost:3000 with 1 change. That server is called, not the real API.");
+  assert.equal(promise(dev, 1, [], forwarded).text, "The next GET /v1/bills on api.example.com gets the answer of http://localhost:3000 with 1 change. That server is called.");
   const to = "http://localhost:3000";
   assert.equal(served(flow(9, { outcome: "rewritten", to }), { kind: "answer", edits: 1, status: null, instead: false }), "Served: your app got the answer of http://localhost:3000 with your change.");
   assert.equal(served(flow(9, { outcome: "rewrite-skipped", to })), "Your app got the answer of http://localhost:3000, unchanged.");
@@ -106,4 +106,8 @@ test("a change that found no place says where, and never in the daemon's words i
   assert.match(why()!, /no reason given/);
   assert.equal(skipped(flow(9)), undefined);
   assert.match(standing(armed("rewrite-skipped", { reason: "the answer is not as the rule expects at /bills/2" })).but!, /bills › 3/);
+});
+
+test("a changed status alone is an edit that closing would drop, like a changed text", () => {
+  assert.deepEqual([begun(0, false, null), begun(1, false, null), begun(0, true, null), begun(0, false, 500)], [false, true, true, true]);
 });

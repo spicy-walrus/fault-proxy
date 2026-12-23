@@ -163,9 +163,7 @@ pub fn valid_id(id: &str) -> bool {
 }
 
 fn random_id() -> io::Result<String> {
-    let mut bytes = [0; 16];
-    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(hex::encode(bytes))
+    Ok(hex::encode(crate::private::random::<16>()?))
 }
 
 impl Recording {
@@ -322,17 +320,11 @@ impl Store {
 
     fn locate(home: &Path, create: bool) -> io::Result<File> {
         let flags = OFlags::from_iter([OFlags::CLOEXEC, OFlags::DIRECTORY, OFlags::NOFOLLOW]);
-        let mut parts = home.components();
-        if parts.next() != Some(Component::RootDir) {
+        if !home.is_absolute() || home.components().skip(1).any(|part| !matches!(part, Component::Normal(_))) {
             return Err(invalid());
         }
-        let mut dir = File::open("/")?;
-        for part in parts {
-            let Component::Normal(name) = part else {
-                return Err(invalid());
-            };
-            dir = fs::openat(&dir, name, flags, Mode::empty())?.into();
-        }
+        // The home folder itself may be behind a link, as the system made it. Below it, none is followed.
+        let mut dir = File::open(home)?;
         let uid = rustix::process::geteuid().as_raw();
         let base = if cfg!(target_os = "macos") { ["Library", "Application Support"] } else { [".local", "share"] };
         for name in base.into_iter().chain(["zesty", "runs"]) {
@@ -599,8 +591,13 @@ mod tests {
         assert_eq!(open(&home), None);
         assert_eq!(open(Path::new("relative")), Some(io::ErrorKind::InvalidData));
         assert_eq!(open(&home.join("../x")), Some(io::ErrorKind::InvalidData));
+        // A home behind a link is common; a link in its place below that is not the system's.
         symlink(&home, home.join("link")).unwrap();
-        assert_eq!(open(&home.join("link")), Some(io::ErrorKind::NotADirectory));
+        assert_eq!(open(&home.join("link")), None);
+        let runs = dir.with_file_name("moved");
+        disk::rename(&dir, &runs).unwrap();
+        symlink(&runs, &dir).unwrap();
+        assert_eq!(open(&home), Some(io::ErrorKind::NotADirectory));
     }
 
     #[test]

@@ -13,5 +13,5 @@ verifies the real server's certificate. Crypto backend: aws-lc (needs `cmake` to
 
 **Consequences.** Revisit when Rama's rustls backend gains a CA issuer, or if HTTP/3 interception needs the
 BoringSSL path. fault-proxy creates its own CA per machine; phones fetch the certificate inside the tunnel.
-A phone trusting another tool's CA (mitmproxy, Proxyman) doesn't trust ours — `doctor` checks trust with a
-canary request through the route.
+A phone trusting another tool's CA (mitmproxy, Proxyman) doesn't trust ours — no check
+finds that beforehand: `doctor` reports a refused certificate once an app has refused it.

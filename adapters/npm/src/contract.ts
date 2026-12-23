@@ -74,8 +74,7 @@ export type QueryMatch =
   | {
       absent: boolean;
     };
-export type FailKind =
-  "reset" | "close" | "hang" | "truncate" | "slow_body" | "malformed" | "tls_alert" | "h2_rst_stream" | "dns_fail";
+export type FailKind = "reset" | "close" | "hang" | "truncate" | "slow_body" | "malformed";
 
 export interface Limits {
   after?: number;
@@ -138,7 +137,7 @@ export interface Forward {
   response_delay_ms?: number;
   rewrite?: Rewrite | null;
   /**
-   * Send it to this server instead of the real one: `http://localhost:3000`. Scheme, host and port only.
+   * Send it to this address: `http://localhost:3000`. Scheme, host and port only.
    */
   to?: string | null;
 }
@@ -161,11 +160,8 @@ export interface PointerSet {
 }
 export interface Fail {
   after_bytes?: number | null;
-  alert?: string | null;
   body_text?: string | null;
   bytes_per_sec?: number | null;
-  dns_answer?: string | null;
-  error_code?: string | null;
   for_ms?: number | null;
   kind: FailKind;
 }
@@ -220,6 +216,51 @@ export interface ClientMatch {
   port?: number | null;
   source?: string | null;
   wireguard_peer?: string | null;
+}
+
+export type Fault = "error" | "slow" | "no-connection" | "payment" | "login" | "empty-list";
+
+export interface FailRequest {
+  /**
+   * `false`: say what would happen, and arm nothing.
+   */
+  arm?: boolean;
+  /**
+   * Fill in what is missing from the newest requests. Only to look at (`arm: false`).
+   */
+  guess?: boolean;
+  /**
+   * Needed when the session has more than one target.
+   */
+  host?: string | null;
+  id?: string | null;
+  /**
+   * Its name, or a JSON pointer (`""` when the answer itself is the list).
+   */
+  list?: string | null;
+  /**
+   * Absent: every method (`payment`: POST, `empty-list`: GET).
+   */
+  method?: string | null;
+  /**
+   * As in a rule. Absent: the whole host, for `slow`, `no-connection` and `login`.
+   */
+  path?: string | null;
+  seconds?: number | null;
+  /**
+   * For `error`: 400 to 599.
+   */
+  status?: number | null;
+  /**
+   * With `times`, for a write the session lets through: yes, the one after that may be real.
+   */
+  then_real?: boolean;
+  /**
+   * How often. Absent: once for a read that `path` names, else until undone.
+   */
+  times?: number | null;
+  until_undone?: boolean;
+  what: Fault;
 }
 
 export type DeviceKind = ("wireguard" | "android" | "simulator") | "address" | "port";
@@ -282,6 +323,7 @@ export interface ControlReplies {
   DeletedRun?: DeletedRun;
   DevicesReply?: DevicesReply;
   DoctorReply?: DoctorReply;
+  FailReply?: FailReply;
   FlowEvent?: FlowEvent;
   FlowExplained?: FlowExplained;
   FlowsReply?: FlowsReply;
@@ -295,6 +337,8 @@ export interface ControlReplies {
   SessionEnded?: SessionEnded;
   SessionReply?: SessionReply;
   SessionsReply?: SessionsReply;
+  ShowEvent?: ShowEvent;
+  ShowReply?: ShowReply;
   SimulatorDetached?: SimulatorDetached;
   SimulatorReply?: SimulatorReply;
   VerifyReply?: VerifyReply;
@@ -371,6 +415,12 @@ export interface Device {
    */
   id: string;
   kind: DeviceKind;
+  /**
+   * What people call it: the peer's name, an emulator's AVD, an Android phone's own name or else its model (as it was when
+   * attached), or the Simulators running now, which share one route. Absent: not known. Personal data: only here, never in flows,
+   * HAR files, saved runs or the log.
+   */
+  names?: string[];
   open_connections: number;
   /**
    * The proxy port it uses; absent over WireGuard.
@@ -446,8 +496,48 @@ export interface DoctorCheck {
    */
   undo?: string;
 }
+export interface FailReply {
+  arm?: number;
+  /**
+   * What was filled in from the newest requests.
+   */
+  guessed?: {
+    [k: string]: unknown;
+  };
+  /**
+   * To disarm it: `DELETE .../rules/{id}?arm=`. Absent when it was not armed.
+   */
+  id?: string;
+  matching: FailMatching;
+  /**
+   * What will happen, for the person.
+   */
+  note: string;
+  /**
+   * The outcome a request it was served to reads: what to wait for.
+   */
+  outcome: string;
+  rule: Rule;
+  /**
+   * It holds until it is undone, not for a number of requests.
+   */
+  until_undone: boolean;
+  warnings?: string[];
+}
+/**
+ * Of the newest requests (at most 40), how many it would have been for.
+ */
+export interface FailMatching {
+  count: number;
+  of: number;
+}
 export interface FlowsReply {
   flows: Flow[];
+  /**
+   * Requests that have no answer yet, whatever the filter: a rule holds them back, or the API does. Absent without any, and in
+   * the stream.
+   */
+  waiting?: Waiting[];
 }
 export interface Flow {
   /**
@@ -460,7 +550,7 @@ export interface Flow {
   method: string | null;
   /**
    * `served`, `forwarded` (to the real host), `rerouted` (to `to`), `rewritten`, `rewrite-skipped`, `failed:<kind>`,
-   * `blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.
+   * `blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A body still being sent slowly reads `throttled-pending` or `failed:slow_body-pending`.
    * A tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.
    * `abandoned`: the app left before it had an answer (its own time-out, or it cancelled), `duration_ms` after it asked.
    * `dropped`: a fault on another request closed the connection the two shared.
@@ -476,7 +566,7 @@ export interface Flow {
    */
   reached?: Reached | null;
   /**
-   * Why a rewrite was skipped or failed.
+   * Why it went as it did, where the outcome alone doesn't say: a rewrite skipped, an answer that can't be made, a connection refused.
    */
   reason?: string;
   /**
@@ -489,6 +579,22 @@ export interface Flow {
    * The server a rule sent this to instead of `host` (`forward.to`).
    */
   to?: string;
+}
+/**
+ * A request that has no answer yet, and so no row.
+ */
+export interface Waiting {
+  host: string;
+  method: string;
+  path: string;
+  /**
+   * The rule it met, which may be holding it back. Absent: the API has not answered yet.
+   */
+  rule?: string;
+  /**
+   * For how long it has been waiting.
+   */
+  waiting_ms: number;
 }
 /**
  * What the rules armed now would do with a flow's request (`flows/{flow}/explain`).
@@ -570,15 +676,35 @@ export interface RulesReply {
 }
 export interface ArmedRule {
   arm: number;
+  /**
+   * Who armed it, as they call themselves: only a label. Absent when unknown.
+   */
+  by?: string;
   hits: number;
   id: string;
+  /**
+   * With `real_after`: a sentence to ask with.
+   */
+  if_undone?: string;
   matches: number;
+  /**
+   * Once it is disarmed, a write may reach the real API: ask before.
+   */
+  real_after?: boolean;
   remaining: number | null;
   /**
    * The rule as it was armed, except the values `withheld` points at. `body_file` is the path, never its contents.
    * Absent when it is too large for this reply (`withheld` is then `[""]`, the whole rule).
    */
   rule?: Rule | null;
+  /**
+   * What it still does, in one sentence, for a person. It names headers and query keys, never values.
+   */
+  says: string;
+  /**
+   * It does nothing any more: its `times` are used up, or its `window_ms` is over.
+   */
+  spent?: boolean;
   /**
    * JSON Pointers into `rule`: values replaced by a note, because they may be private, are text, or are too large.
    * Arm the rule again only when this is empty.
@@ -677,6 +803,10 @@ export interface SessionEnded {
   flows: Summary;
   har?: unknown;
   /**
+   * What can reach the real API now: writes to hosts that nothing reads any more, and those that the app's next session lets through.
+   */
+  note?: string;
+  /**
    * As in a `VerifyReply`, and so is `requests`.
    */
   passed: boolean | null;
@@ -709,10 +839,30 @@ export interface Summary {
 }
 export interface RuleStatus {
   arm: number;
+  /**
+   * Who armed it, as they call themselves: only a label. Absent when unknown.
+   */
+  by?: string;
   hits: number;
   id: string;
+  /**
+   * With `real_after`: a sentence to ask with.
+   */
+  if_undone?: string;
   matches: number;
+  /**
+   * Once it is disarmed, a write may reach the real API: ask before.
+   */
+  real_after?: boolean;
   remaining: number | null;
+  /**
+   * What it still does, in one sentence, for a person. It names headers and query keys, never values.
+   */
+  says: string;
+  /**
+   * It does nothing any more: its `times` are used up, or its `window_ms` is over.
+   */
+  spent?: boolean;
 }
 export interface RunReceipt {
   id: string;
@@ -723,6 +873,10 @@ export interface SessionReply {
   capture_bodies: boolean;
   client: ClientMatch;
   expectations: ExpectationResult[];
+  /**
+   * Why not to disarm all of them unasked: a write may reach the real API then. Absent otherwise.
+   */
+  if_all_undone?: string;
   name: string;
   no_cache: boolean;
   rules: RuleStatus[];
@@ -731,6 +885,10 @@ export interface SessionReply {
    * When the session started, in milliseconds since the Unix epoch. A flow's or mark's `at_ms` counts from here.
    */
   started_ms: number;
+  /**
+   * The hosts it reads, as its document names them. Without any, a host counts while a rule that names it is armed.
+   */
+  targets: string[];
   write_block: boolean;
 }
 export interface SessionsReply {
@@ -747,11 +905,23 @@ export interface SessionInfo {
    */
   faults_served: number;
   flows: number;
+  /**
+   * Another number than before: a flow was recorded or finished, or the session reset. Not for a request without an answer yet.
+   */
+  flows_rev: number;
+  /**
+   * The hosts it reads, `*.example.com` for all below one: its targets, or without any those that its rules name.
+   */
+  hosts: string[];
   name: string;
   /**
    * Every rule in the session, used-up ones included.
    */
   rules: number;
+  /**
+   * Another number than before: its rules or their counts have changed. Not for one whose `window_ms` runs out.
+   */
+  rules_rev: number;
   /**
    * The run being recorded: ending the session needs it.
    */
@@ -761,6 +931,31 @@ export interface SessionInfo {
    */
   started_ms: number;
   ttl_secs?: number;
+}
+/**
+ * The `show` event of `/v1/show/stream`.
+ */
+export interface ShowEvent {
+  flow?: number;
+  /**
+   * Words to find in a path, method, status or outcome.
+   */
+  search?: string;
+  session: string;
+  /**
+   * When that session started, as its own `started_ms`: one made later under the same name counts its flows from 1 again.
+   */
+  started_ms: number;
+}
+export interface ShowReply {
+  /**
+   * How many listened to the stream and were sent it.
+   */
+  listening: number;
+  /**
+   * What that means, in words.
+   */
+  note: string;
 }
 /**
  * What undoing did: the service, and what a person should know (a setting left as it is, or an address that stays).

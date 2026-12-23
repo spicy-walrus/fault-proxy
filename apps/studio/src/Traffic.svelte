@@ -1,43 +1,54 @@
 <script lang="ts">
   import { Channel, invoke } from "@tauri-apps/api/core";
   import { tick } from "svelte";
-  import { SvelteSet } from "svelte/reactivity";
+  import { SvelteMap } from "svelte/reactivity";
   import type { Snippet } from "svelte";
-  import type { Flow, FlowEvent } from "../../../adapters/npm/src/contract.ts";
-  import { newer } from "./answer.ts";
+  import type { Flow, FlowEvent, ShowEvent } from "../../../adapters/npm/src/contract.ts";
+  import { free, says, turn, type Shown } from "./agent.ts";
+  import { newer, type NotChanged } from "./answer.ts";
   import ChangeAnswer from "./ChangeAnswer.svelte";
   import Detail from "./Detail.svelte";
+  import { called, type Count, type Place } from "./devices.ts";
   import FailNext from "./FailNext.svelte";
-  import { checked, join, standing, type Armed, type Check, type Problem } from "./fault.ts";
+  import { MAYBE, checked, join, plan, standing, type Armed, type Check, type Problem } from "./fault.ts";
+  import Icon from "./Icon.svelte";
   import FlowList from "./FlowList.svelte";
   import { KEEP, find, merge } from "./flows.ts";
   import { matches, unread, words, type Kind } from "./list.ts";
   import { story } from "./recover.ts";
   import type { About } from "./setup.ts";
+  import Rules from "./Rules.svelte";
+  import { handled, isOwn, known, listed, waits, type Earlier, type Held, type Rule } from "./rules.ts";
+  import Sessions from "./Sessions.svelte";
   import Setup from "./Setup.svelte";
   import Story from "./Story.svelte";
   import Panel from "./Panel.svelte";
   import Standing from "./Standing.svelte";
+  import StillArmed from "./StillArmed.svelte";
+  import UndoAsk from "./UndoAsk.svelte";
 
   /** `sessions` as last heard; `refresh` asks again. */
-  let { sessions, proxy, refresh, name }: { sessions: string[]; proxy: string; refresh: () => void; name: Snippet } = $props();
+  let { sessions, devices, counts, proxy, refresh, name, version, agents = $bindable() }: { sessions: string[]; devices: Place[]; counts: Count[]; proxy: string; refresh: () => void; name: Snippet; version: string; agents: boolean } = $props();
 
   // `Event` in src-tauri/src/main.rs.
   type Message = FlowEvent | { event: "open" | "lost" | "missing" };
 
   let session = $state("");
+  const device = $derived(called(session, devices));
   let link = $state<"opening" | "open" | "lost" | "end" | "missing">("opening");
   let note = $state<"" | "gap" | "reset">("");
   let rows = $state.raw<Flow[]>([]);
   let selected = $state.raw<Flow>();
-  let panel = $state<"" | "detail" | "fail" | "change">("");
+  let panel = $state<"" | "detail" | "fail" | "change" | "rules">("");
   const sheet = $derived(panel === "fail" || panel === "change");
   // The change sheet then waits for an answer after this one.
   let past = $state.raw<Flow>();
   // One is armed at a time, but more may be left from before. They outlive the sheet, and their session's place on screen.
   let faults = $state.raw<Armed[]>([]);
   // Every rule armed or found here, so that a row can say whose it was after the fault is done with.
-  const mine = new SvelteSet<string>();
+  const mine = new SvelteMap<string, Armed>();
+  // A request tells the rule's id only.
+  const mineHere = $derived(new Set([...mine.values()].filter(a => a.session === session).map(a => a.id)));
   // The one the sheet shows.
   const last = $derived(faults.at(-1));
   let follow = $state(true);
@@ -64,6 +75,100 @@
     const asked = session;
     const [ms, found] = await invoke<[number, About]>("about", { session }).catch(() => [0, undefined] as const);
     if (asked === session && ms) [started, about] = [ms, found];
+    reach();
+  }
+
+  // The first screen again, over the requests.
+  let connecting = $state(false);
+  let width = $state(innerWidth);
+
+  let agent = $state.raw<Shown>();
+  // What an agent shows and isn't there yet. `asked`: the person pressed Show me.
+  let aim = $state.raw<{ show: ShowEvent; asked: boolean }>();
+  let touched = 0;
+  // On screen until the person goes somewhere else.
+  const showing = $derived(agent && (!agent.on || (aim?.show === agent.show || (agent.show.session === session && query === (agent.show.search ?? "") && selected?.id === agent.show.flow))) ? agent : undefined);
+  const forget = () => ([agent, aim] = [undefined, undefined]);
+  // What an agent opened itself may give way to its next.
+  const mayMove = () => free(Date.now(), touched, sheet || dirty || connecting || panel === "rules" || (!showing?.on && (!!panel || !!query)));
+  $effect(() => {
+    void version; // another daemon may have come: the last one may have had no such stream
+    const to = new Channel<{ event: string; data: ShowEvent }>();
+    to.onmessage = ({ event, data }) => {
+      if (event !== "show" || !agents) return;
+      if (mayMove()) bring(data, false);
+      else [agent, aim] = [{ show: data, on: false }, undefined];
+    };
+    void invoke("agents", { on: agents, to });
+    if (!agents) forget();
+  });
+
+  function bring(show: ShowEvent, asked: boolean) {
+    if (show.session !== session || started !== show.started_ms || (link !== "open" && link !== "lost")) watch(show.session);
+    if (!sessions.includes(show.session)) refresh();
+    [query, kind, selected, panel, connecting] = ["", "all", undefined, "", false];
+    [agent, aim] = [{ show, on: true }, { show, asked }];
+    reach();
+  }
+
+  /** Go on with what an agent shows, if it is here by now and that still takes nothing from the person. */
+  function reach() {
+    if (!aim) return;
+    const { show, asked } = aim;
+    const flow = show.flow === undefined ? undefined : rows[find(rows, show.flow)];
+    const next = turn(show, started, !!flow && flow.id === show.flow, asked ? !sheet && !dirty : mayMove());
+    if (next === "wait") return;
+    aim = undefined;
+    if (next !== "move") return void (agent = { show, on: false, gone: next === "gone" });
+    query = show.search ?? ""; // not before: in another session it would only hide rows
+    if (!flow) return;
+    if (unread(flow)) all = true;
+    [selected, panel] = [flow, "detail"];
+    void tick().then(() => list.bring(flow.id));
+  }
+
+  // What waits in this session, whoever armed it, and the requests without an answer.
+  let rules = $state.raw<Rule[]>();
+  let held = $state.raw<Held[]>([]);
+  const waiting = $derived(counts.find(c => c.name === session)?.armed ?? 0);
+  async function review() {
+    const asked = session;
+    if (link !== "open") {
+      held = [];
+      if (link !== "lost") rules = undefined; // they went with the session
+      return;
+    }
+    const [now, all] = await Promise.all([
+      invoke<Held[] | null>("held", { session }).catch(() => null),
+      invoke<Rule[]>("armed", { session }).catch(() => undefined),
+    ]);
+    if (asked !== session) return;
+    held = now ?? [];
+    if (all) rules = all;
+  }
+  /** Undo one of them. An own one is on the strip as well. Whether it worked. */
+  async function takeBack(rule: Rule, said: boolean): Promise<boolean> {
+    const own = isOwn(faults, session, rule);
+    const done = own ? await undo(rule.id, said) : await disarm(session, rule, said);
+    await review();
+    refresh();
+    return done;
+  }
+
+  async function disarm(session: string, rule: Rule, said: boolean): Promise<boolean> {
+    try {
+      const why = await invoke<string | null>("disarm", { session, id: rule.id, arm: rule.arm, said });
+      if (why) askUndo.ask(rule.says ?? `The rule ${rule.id}.`, [why], () => void disarm(session, rule, true).then(review));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** The person did something: what an agent has under way moves nothing any more, and is only offered. */
+  function acted() {
+    touched = Date.now();
+    if (aim) [agent, aim] = [{ show: aim.show, on: false }, undefined];
   }
 
   // The clock that the story of a fault runs on.
@@ -77,6 +182,9 @@
     about = undefined;
     link = "opening";
     follow = true;
+    connecting = false;
+    aim = undefined;
+    [rules, held] = [undefined, []];
     clear("");
     const to = (current = new Channel<Message>());
     to.onmessage = message => {
@@ -101,10 +209,12 @@
         const now = rows[find(rows, selected.id)];
         if (now?.id === selected.id) selected = now;
       }
+      reach();
     } else if (message.event === "reset") {
       // Somebody else may have done it: an edit stays, though the answer it was made from is gone.
       const editing = panel === "change" && dirty ? selected : undefined;
       clear("reset");
+      forget();
       if (editing) [selected, panel, stale] = [editing, "change", true];
     } else if (message.event === "gap") note = "gap";
     else {
@@ -112,7 +222,10 @@
       if (link === "open") {
         void findLeft();
         void learn();
-      } else refresh();
+      } else {
+        if (link !== "lost") forget();
+        refresh();
+      }
     }
   }
 
@@ -141,7 +254,7 @@
   async function look() {
     now = Date.now();
     await Promise.all(faults.map(async asked => {
-      const change = await invoke<Check>("check", { session: asked.session, flow: asked.flow, id: asked.id }).then(
+      const change = await invoke<Check>("check", { session: asked.session, flow: asked.flow, rule: [asked.id, asked.arm] }).then(
         check => (a: Armed) => checked(a, check),
         (problem: Problem) => (a: Armed) => ({ ...a, problem }),
       );
@@ -149,35 +262,55 @@
     }));
   }
   $effect(() => {
-    const timers = [setInterval(look, 1000), setInterval(findLeft, 10_000)];
+    const timers = [setInterval(look, 1000), setInterval(findLeft, 10_000), setInterval(review, 1000)];
     return () => timers.forEach(clearInterval);
   });
 
   /** What is armed and not on screen: left by a crash or by a page that was loaded again, or armed after all, long after
    * it was sent. */
   async function findLeft() {
+    void invoke<Earlier[]>("earlier").then(found => still.ask(found)); // again while zesty gives no answer
     add(...(await invoke<Armed[]>("left")));
   }
 
   function add(...armed: Armed[]) {
     faults = join(faults, armed);
-    for (const a of armed) mine.add(a.id);
+    for (const a of armed) mine.set(a.id, a);
     void look();
   }
 
-  async function undo(id: string) {
+  let askUndo: ReturnType<typeof UndoAsk>;
+  let still: ReturnType<typeof StillArmed>;
+  /** Every Undo: looks at the rule once more first, as undoing it may let a write out by now. */
+  async function askFirst(session: string, rule: Pick<Armed, "id" | "arm">, own: boolean, what: string, then: (said: boolean) => void) {
+    askUndo.undo(await known(invoke<Rule[]>("armed", { session }), rule.id, rule.arm), own, what, then);
+  }
+
+  const inWords = (fault: Armed) => plan(fault).replace(/^./, first => first.toUpperCase()) + ".";
+
+  /** The strip's and the sheet's. */
+  function undoOwn(fault: Armed) {
+    void askFirst(fault.session, fault, true, inWords(fault), said => void undo(fault.id, said));
+  }
+
+  /** `said`: the person knows that a write may get out by it. If not, zesty may refuse, and then they are asked. Whether it was answered. */
+  async function undo(id: string, said: boolean): Promise<boolean> {
     change(id, { stuck: false });
     try {
-      await invoke("undo", { id });
-      change(id, { undone: true });
+      const why = await invoke<string | null>("undo", { id, said });
+      const fault = faults.find(a => a.id === id);
+      if (!why) change(id, { undone: true });
+      else if (fault) askUndo.ask(inWords(fault), [why], () => void undo(id, true));
+      return true;
     } catch {
       change(id, { stuck: true });
+      return false;
     }
   }
 
   function dismiss(id: string) {
     // A used-up rule stays in its session, and a reset would arm it again.
-    void invoke("undo", { id }).catch(() => {});
+    void invoke("tidy", { id }).catch(() => {});
     faults = faults.filter(a => a.id !== id);
   }
 
@@ -209,6 +342,7 @@
       armed(next, arm);
       return "";
     } catch (why) {
+      if (why === "unsure" || (why as NotChanged)?.why === "unsure") return MAYBE;
       return why === "ended" ? "This session has ended, so nothing can be armed in it." : "zesty didn’t arm it again. Pick the request and set it up anew.";
     }
   }
@@ -223,12 +357,17 @@
   watch("default");
 </script>
 
-<svelte:window onkeydown={e => {
+<!-- A press is told by its click: what changes before that could move a button away from under it. -->
+<svelte:window bind:innerWidth={width} onpointerdown={() => (touched = Date.now())} onclickcapture={acted} oninputcapture={acted} onwheel={acted} onkeydown={e => {
+  acted();
+  if (e.key === "Escape" && connecting && !document.querySelector("dialog[open]")) return void (connecting = false);
   if (e.key !== "Escape" || !panel || document.querySelector("dialog[open]")) return;
   e.preventDefault(); // or the same press would answer the question it opens
   leave(close);
 }} />
 
+<UndoAsk bind:this={askUndo} />
+<StillArmed bind:this={still} onundo={id => void undo(id, true)} />
 <dialog bind:this={ask} aria-labelledby="drop">
   <h2 id="drop">Drop your edit?</h2>
   <p>What you changed in this answer isn’t armed, and isn’t kept anywhere.</p>
@@ -240,21 +379,35 @@
 
 <div class="tools">
   {@render name()}
-  <label>
-    <span class="hidden">Session</span>
-    <select value={session} onchange={e => {
-      const name = e.currentTarget.value;
-      e.currentTarget.value = session;
-      leave(() => watch(name));
-    }}>
-      {#each sessions as name (name)}<option>{name}</option>{/each}
-      {#if !sessions.includes(session)}<option value={session}>{session} (ended)</option>{/if}
-    </select>
-  </label>
+  <p class="session"><b title={device || session}>{device || session}</b>{#if device}<small>{session}</small>{/if}</p>
   <input type="search" bind:value={query} placeholder="Find a path, status or outcome" aria-label="Find a request" spellcheck="false" autocomplete="off" autocapitalize="off" />
-  <button aria-pressed={!follow} onclick={() => (follow ? list.hold() : (follow = true))}>{follow ? "Pause" : "Follow the newest"}</button>
+  {#if listed(waiting, rules) || panel === "rules"}
+    <button aria-pressed={panel === "rules"} onclick={() => leave(() => { panel = panel === "rules" ? "" : "rules"; void review(); })}><Icon name="bolt" />{waiting} armed</button>
+  {/if}
+  <button aria-pressed={!follow} onclick={() => (follow ? list.hold() : (follow = true))}><Icon name={follow ? "pause" : "play"} />{follow ? "Pause" : "Follow"}</button>
   <span class="count">{searching ? `${shown.length.toLocaleString("en")} of ` : ""}{plural(read.length, "request")}</span>
 </div>
+<div role="status">
+  {#if showing}
+    <p class="agent">
+      <span>{says(showing)}</span>
+      {#if !showing.on && !showing.gone}<button onclick={() => { const { show } = showing; leave(() => bring(show, true)); }}>Show me</button>{/if}
+      <button onclick={forget}>{showing.on || showing.gone ? "Done" : "Not now"}</button>
+      <button onclick={() => (agents = false)}>Stop agents</button>
+    </p>
+  {/if}
+</div>
+<!-- Over the whole width: they may be of another session. -->
+{#each faults as fault (fault.id)}
+  {#if !sheet || fault !== last}
+    <div class="strip"><Standing {fault} more={story(fault, now)?.steps[1]?.title} onundo={() => undoOwn(fault)} ondone={() => { dismiss(fault.id); list.focus(); }} /></div>
+  {/if}
+{/each}
+<div class="body">
+<Sessions
+  {sessions} {devices} {counts} open={session} {connecting} small={width < 760 || (!!panel && width < 1120)}
+  onopen={name => { if (name !== session) leave(() => watch(name)); else connecting = false; }} onconnect={() => leave(() => { panel = ""; connecting = !connecting; })} />
+<div class="rest">
 {#if rows.length}
   <div class="kinds">
     {#each [["all", "All"], ["zesty", "zesty did it"], ["wrong", "Went wrong"]] as const as [id, label] (id)}
@@ -284,24 +437,30 @@
   <p class="again"><button onclick={() => watch(session)}>Show the new {session}</button></p>
 {/if}
 
-{#each faults as fault (fault.id)}
-  {#if !sheet || fault !== last}
-    <div class="strip"><Standing {fault} more={story(fault, now)?.steps[1]?.title} onundo={() => undo(fault.id)} ondone={() => { dismiss(fault.id); list.focus(); }} /></div>
-  {/if}
-{/each}
+{#if held.length}
+  <!-- Not read out: it changes each second. -->
+  <div class="held">
+    {#each held.slice(0, 3) as h, i (i)}<p><Icon name="wait" />{waits(h)}</p>{/each}
+    {#if held.length > 3}<p>and {plural(held.length - 3, "more request")}</p>{/if}
+  </div>
+{/if}
 
 <div class="split">
-  {#if !rows.length && link === "open" && note !== "reset" && about}<div class="cover"><Setup {session} {proxy} {about} /></div>{/if}
-  <FlowList bind:this={list} rows={shown} bind:follow {selected} {mine} narrow={panel === "change"} tight={!!panel} {started} onselect={(flow, show) => leave(() => { selected = flow; if (show || panel) panel = "detail"; })} />
+  {#if about && (connecting || (!rows.length && link === "open" && note !== "reset"))}<div class={{ cover: true, beside: panel === "rules" }}><Setup {session} {proxy} {about} onback={rows.length ? () => { connecting = false; } : undefined} /></div>{/if}
+  <FlowList bind:this={list} rows={shown} bind:follow {selected} mine={mineHere} narrow={panel === "change"} tight={!!panel} {started} onselect={(flow, show) => leave(() => { selected = flow; if (show || panel) panel = "detail"; })} />
   {#if sheet && last}
     <Panel title={told?.title ?? (last.wanted.fault.kind === "answer" ? "Change this answer" : "Fail this next time")} wide={panel === "change"} onclose={close}>
       {#if told}
         <Story fault={last} story={told} onagain={last.wanted.fault.kind !== "answer" || repeat.has(last.id) ? () => again(last) : undefined} ondone={() => { dismiss(last.id); void close(); }} />
       {:else}
-        <Standing fault={last} onundo={() => undo(last.id)} ondone={() => { dismiss(last.id); void close(); }} focus />
+        <Standing fault={last} onundo={() => undoOwn(last)} ondone={() => { dismiss(last.id); void close(); }} focus />
       {/if}
       {#if last.flow !== selected?.id && standing(last).live}<p class="one">One at a time: undo this one to arm another.</p>{/if}
-      {#if selected && last.check?.served?.outcome === "rewrite-skipped"}<p class="one"><button class="main" onclick={() => newerThan(last)}>Edit a newer answer…</button></p>{/if}
+      {#if selected && last.check?.served?.outcome === "rewrite-skipped"}<p class="one"><button class="main" onclick={() => newerThan(last)}><Icon name="pen" />Edit a newer answer</button></p>{/if}
+    </Panel>
+  {:else if panel === "rules"}
+    <Panel title="Armed in {session}" onclose={close}>
+      <Rules {rules} mine={new Set(rules?.filter(r => isOwn([...mine.values()], session, r)).map(r => r.id))} by={handled(rows)} onask={(rule, then) => askFirst(session, rule, isOwn([...mine.values()], session, rule), rule.says ?? `The rule ${rule.id}.`, then)} onundo={takeBack} onshow={flow => { selected = flow; panel = "detail"; void tick().then(() => list.bring(flow.id)); }} />
     </Panel>
   {:else if panel === "fail" && selected}
     <Panel title="Fail this next time" onclose={close}>
@@ -312,7 +471,7 @@
       <ChangeAnswer flow={selected} next={newer(rows, past ?? selected)} wait={!!past} {session} ended={link === "end" || link === "missing"} {stale} onarmed={armed} ondirty={d => (dirty = d)} onclose={close} />
     </Panel>
   {:else if panel && selected}
-    <Detail flow={selected} mine={!!selected.rule && mine.has(selected.rule)} onclose={close} onfail={() => open("fail")} onchange={() => open("change")} />
+    <Detail flow={selected} mine={!!selected.rule && mineHere.has(selected.rule)} onclose={close} onfail={() => open("fail")} onchange={() => open("change")} />
   {/if}
   {#if rows.length && !read.length}
     <p class="empty">zesty has read nothing yet: {plural(passed.length, "connection")} passed by unread. It reads only the hosts that this session’s targets or rules name.</p>
@@ -321,6 +480,8 @@
   {:else if !rows.length && link === "open" && note === "reset"}
     <p class="empty">No requests since then.</p>
   {/if}
+</div>
+</div>
 </div>
 
 <style>
@@ -331,21 +492,45 @@
     gap: 12px;
     padding: 12px 14px;
   }
+  .session {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  b {
+    overflow: hidden;
+    max-width: 200px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  small {
+    overflow: hidden;
+    max-width: 130px;
+    color: var(--muted);
+    font-size: 12px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .body {
+    display: flex;
+    flex: 1 1 0;
+    min-height: 0;
+  }
+  .rest {
+    display: flex;
+    flex: 1 1 0;
+    flex-direction: column;
+    min-width: 0;
+  }
   .kept {
     color: var(--muted);
     font-size: 12px;
   }
-  .hidden {
-    position: absolute;
-    overflow: hidden;
-    width: 1px;
-    height: 1px;
-    clip-path: inset(50%);
-  }
   input {
     flex: 1 1 200px;
     min-width: 0;
-    min-height: 30px;
+    min-height: 36px;
     border: 1px solid var(--line);
     border-radius: 8px;
     padding: 0 12px;
@@ -362,14 +547,17 @@
     padding: 7px 14px;
   }
   .kinds > button {
-    min-height: 24px;
-    border-radius: 12px;
+    min-height: 28px;
+    border-radius: 14px;
     padding: 0 12px;
-    color: var(--muted);
+    font-size: 13px;
   }
   .kinds > button[aria-pressed="true"] {
-    border-color: var(--text);
-    color: var(--text);
+    border-color: var(--accent);
+    background: var(--accent);
+  }
+  .kinds > button[aria-pressed="true"]:not(:hover) {
+    color: var(--on);
   }
   .unread {
     margin-left: auto;
@@ -380,14 +568,31 @@
     padding: 0;
     background: none;
     color: #7fe3d4;
+    font: inherit;
     text-decoration: underline;
   }
+  .link::before {
+    content: none;
+  }
+  .link:not(:disabled):hover {
+    color: var(--text);
+  }
   .cover {
+    container-type: inline-size;
     position: absolute;
     z-index: 2;
     inset: 0;
     display: flex;
     background: var(--win);
+  }
+  /* In the list's place, so that the sheet has its own. */
+  .beside {
+    position: relative;
+    flex: 1 1 0;
+    min-width: 0;
+  }
+  .beside + :global(.grid) {
+    display: none;
   }
   .count {
     margin-left: auto;
@@ -397,6 +602,31 @@
     margin-top: 14px;
     color: var(--muted);
   }
+  .held {
+    border-top: 1px solid var(--line);
+    padding: 6px 14px;
+    background: var(--panel);
+    font-size: 13px;
+  }
+  .held p {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+  .agent {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    border-left: 3px solid #7fe3d4;
+  }
+  .agent span {
+    flex: 1 1 240px;
+    overflow-wrap: anywhere;
+  }
+  .agent,
   .notes p,
   .again,
   .strip {

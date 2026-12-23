@@ -95,27 +95,6 @@ test("an armed fault waits, is served, and is then used up", () => {
   assert.equal(standing(armed({ rule: rule(1, 0) })).text, "Your app’s request is here.");
 });
 
-test("a lost reply is shown as it is: perhaps armed, then what the check finds", () => {
-  const lost = (check?: Partial<Check>, more: Partial<Armed> = {}) => standing(armed(check, { arm: null, ...more }));
-  assert.deepEqual(lost(), { live: true, text: "This may be armed: zesty didn’t answer." });
-  assert.equal(lost(undefined, { problem: "unsure" }).live, true);
-  assert.match(lost({ rule: rule(0, 1) }).text, /^Armed: the next/);
-  assert.deepEqual(lost({}), { live: false, text: "This was not armed: zesty never got it." });
-  assert.equal(lost({ served: flow("served") }).text, "Served: your app got a 503.");
-});
-
-test("a rule that was seen is never said not to have been armed", () => {
-  const nothing: Check = { explained: null, rule: null, served: null, next: null, started_ms: 0 };
-  const lost = armed(undefined, { arm: null });
-  const seen = checked(lost, { ...nothing, rule: rule(0, 1) });
-  assert.equal(seen.arm, 7);
-  assert.match(standing(checked(seen, nothing)).text, /isn’t armed any more/);
-  assert.match(standing(checked(lost, nothing)).text, /was not armed/);
-  // One that arrives after it was undone is armed after all.
-  assert.equal(standing(checked({ ...lost, undone: true }, { ...nothing, rule: rule(0, 1) })).live, true);
-  assert.equal(standing(checked({ ...seen, undone: true }, { ...nothing, rule: rule(0, 1) })).live, false);
-});
-
 test("a fault that is armed and not on screen comes back, once", () => {
   const known = armed({ rule: rule(0, 1) });
   const other = { ...armed(), id: "studio-2" };
@@ -128,6 +107,8 @@ test("each way of being served has its own words", () => {
   assert.equal(served(flow("throttled", { status: 200 })), "Served: your app waited 5.2 s for the real answer (200).");
   assert.equal(served(flow("abandoned", { status: null })), "Served: your app gave up after 5.2 s.");
   assert.match(served(flow("upstream-error", { status: 502 })), /real API could not be reached/);
+  // An answer of your own server being changed: nothing was slowed, and the real API had no part in it.
+  assert.equal(served({ ...flow("upstream-error", { status: 502 }), to: "http://localhost:3000" }), "Your app got a 502. http://localhost:3000, where a rule sends it, could not be reached.");
   assert.match(served(flow("something-new")), /something-new/);
   assert.deepEqual(["served", "failed:reset", "throttled", "abandoned", "upstream-error", "something-new"].map(o => worked(armed({ served: flow(o) }))), [true, true, true, true, false, false]);
   assert.equal(worked(armed()), false);

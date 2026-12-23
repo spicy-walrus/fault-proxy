@@ -10,13 +10,16 @@ src/, and adapters/npm/test. A case marked **planned** describes something not b
 
 ## Routing and TLS
 
-1. CONNECT to a target host is decrypted; the client sees a leaf certificate for that host signed by the CA.
+1. CONNECT to a target host is decrypted; the client sees a leaf certificate for that host signed by the CA. A target may be an
+   IPv4 or IPv6 address, for which a client names no server.
 2. CONNECT to a non-target host is tunnelled without decryption (the client sees the upstream certificate). After a crash
    inside fault-proxy that leaves it unable to say which hosts are targets, nothing is, and the Simulator's route stays.
 3. CONNECT to loopback, link-local or private addresses, or to this machine by its public one, is refused unless allowed; a hostname that resolves to
    one is refused too (DNS rebinding).
 4. A plain-HTTP request to the proxy port that is not CONNECT gets 400.
 5. HTTP/2 is negotiated with clients that offer it; HTTP/1.1 clients still work.
+115. A client that comes by a session's own port or WireGuard peer can't pick another session with `X-Fault-Session`: a 403, a `blocked`
+    flow with the reason in its own session, and nothing sent. By the main port the header picks.
 
 ## Rules
 
@@ -30,8 +33,8 @@ src/, and adapters/npm/test. A case marked **planned** describes something not b
 
 ## Faults
 
-12. `reset`, `close`, `hang` (bounded by `for_ms`), `truncate`, `slow_body`, `malformed`, `tls_alert`,
-    `h2_rst_stream` each produce the documented client-side error.
+12. `reset`, `close`, `hang` (bounded by `for_ms`), `truncate`, `slow_body`, `malformed`
+    each produce the documented client-side error.
 13. `delay_ms` delays without changing the response.
 
 ## Safety
@@ -90,6 +93,8 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
     undone too.
 46. Attaching names the apps in running Simulators whose web pages remember an HTTP/3 route to a target, and says when it can't look.
     `doctor` also warns until the session has seen a decrypted request since attaching.
+111. `simulator attach --ca` gives each running Simulator the certificate, never the key, before the Mac is changed. When none runs or none takes it, nothing is
+    changed.
 47. A forwarded reply never carries the backend's `Alt-Svc`, whatever a rule does with it; one a rule sets itself stays.
 
 ## Devices and doctor
@@ -103,6 +108,10 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
     that would change a setting something else made. No text from a device is put in a command to
     paste unless it is harmless to a shell.
 51. Serials and peer names are in no flow, HAR, saved run or log line.
+112. An emulator that got the serial of an attached one is not changed by detaching, and the attached one stays in the journal until it is back.
+113. A device that never answers keeps `restore` from no other device, and from nothing on the Mac.
+114. An emulator killed right after `device detach` starts again without our proxy. (The other device tests skip the 2.5 seconds
+     this takes. Only a debug build lets a test set a wait: a released one doesn't look.)
 97. The user CA folder is made as Android makes it, or repaired when it is one `adb push` made, and what others keep in it stays. One
     that attaching made goes when detaching, unless another CA is in it.
 98. A device whose proxy can't be read is never `ok`. A connection kept open unused for 5 seconds is no failed handshake,
@@ -153,7 +162,8 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 78. An unused connection leaves none. A cancelled upload leaves one too, without a rule, and counts for no expectation. A connection closed by a fault on another request is `dropped`, never `abandoned`.
 79. A changed answer the app gave up on is used up. Its row reads `abandoned` and names the change, and the next answer is unchanged.
 80. A write changed to an error stays changed when the app leaves, and none is sent.
-81. A `truncate` that cut nothing leaves one row when the app leaves meanwhile: `forwarded` with a `reason`, or `abandoned`.
+81. A `truncate` that cut nothing leaves one row when the app leaves meanwhile: `forwarded` with a `reason`, or `abandoned`. One whose API
+    breaks off before the cut is an `upstream-error`.
 82. A request made while a change is being compared came before it: a wait doesn't count it.
 93. A change with an id of its own is replaced only by one with that id. Any other for the same request is a 409 that names it,
     and changes nothing. A trailing dot or capitals in the host don't make it another request.
@@ -175,6 +185,16 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 87. A target, `match.host` or `allow_writes.host` that is no host name is refused, with the right form, in a document, a rule and an expectation.
     The daemon and the JSON Schema accept and refuse the same documents (`tests/rules-corpus/`).
 88. `verify` and `session end` give no pass without an expectation, and say how many requests they rest on.
+128. Undoing with `if_safe` is refused, and changes nothing, in a session that has `allow_writes` or no `targets`, for every rule: also one for a read, a used-up and an expired one.
+127. Ending a session, by hand or by its ttl, warns if a host of its own is read by no other session, in whatever spelling, or if any other session has `allow_writes`.
+126. A rule with `to` says only where it goes, not whose API is there.
+125. Undoing a rule warns by its session alone, and without a warning no undoing and no ending lets a write out, in sessions made at random (`tests/says.rs`).
+124. The list of sessions names the hosts that each one reads.
+123. An ended or expired session leaves a note when a write may be real from then on.
+122. In many sessions made at random, no sentence about a rule says something the engine doesn't do
+     (`tests/says.rs`).
+121. `rules_rev` and `flows_rev` move with every change to rules and rows, and with nothing else. Another session of the same name has others.
+120. A wait keeps its session from ending when idle for as long as it runs, but not once its caller has gone.
 89. A `wait` for 0 requests, with an unknown field or with a `since` that is no number is refused.
 90. A request over 8 MB gets a 413 and a flow, is not sent on, and counts for expectations.
 
@@ -191,6 +211,28 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
     with a warning. It is the same from the command line
     and through the API. JSON, whole or pasted into a file with its quoted keys, is read as JSON.
 
+## One fault from a few words
+
+104. A failed payment, an ended login and no connection hold until undone, for every method they name, and none of it reaches the API, ahead of any rule
+    that was there. A read fails once.
+105. For a write the session lets through, a number of times is refused unless the caller says that the next one is real.
+106. It still holds with a delay armed after or before it, or a rule by hand: whatever would let a request go on, read or write, goes behind the fault, and the
+    sentence names what stays ahead. Only `position=first` changes that, with a warning.
+107. What is missing is an error that names what it could be. A guess is shown and can't be armed.
+108. The sentence says what the app gets, whether the API is called, how long it holds, and what comes after, other rules included.
+
+## Web pages
+
+109. Our own answers name the page that asked (`Origin`) and allow its cookies, unless the rule names one itself. Real answers, changed ones included, the 502
+    for a server that can't be reached, and requests without an `Origin` get nothing added. The `OPTIONS` a browser sends before a request is answered here if that
+    request would be, and by the server if not. A rule that can run out
+    leaves it to the server. It uses up no rule and counts only where `OPTIONS` is named.
+
+## Phones that come and go
+
+110. A running daemon lets a peer in, and puts a removed one out, within a second. The removed one's open connections end, its keys open nothing, and no new phone gets
+     its address before the others have had their turn. The other phones keep their tunnels, also when a peer file or the folder can't be read.
+
 ## MCP
 
 23. Every tool in [03](03-mcp.md)'s tables (not its planned list) is listed with the documented annotations.
@@ -199,5 +241,12 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
     ends it with the run's id, and read back without its flows. A daemon that can't save runs is not asked to. An argument a tool doesn't have is refused, and so are two that exclude each other. A fault that can never fire comes
     back with a warning, from arming it or from the session made with it: its host is no target, or it needs the backend for a write that isn't allowed.
     A daemon of another version is named.
+116. An agent sees which requests have no answer yet and which rule they met, gets the rows it waited for, and on a time-out what came instead. A
+    reset or a cut connection leaves nothing waiting. No header value or body of a rule is in `rule_list`.
+119. Each armed rule says what it still does and who armed it, whether it is spent, and whether undoing it, or all of them, lets a write out. It promises nothing that another rule, the write block or an entry of
+    `allow_writes` can change, and stays on one line whatever is in the rule. The first sentence of `fail` is the
+    same one. No value of a header, query or body is in it, and the name of who armed it is in no flow or HAR.
+117. An expectation can be taken back by its name, but not in a session that records a saved run.
+118. The format that `rules_lint` shows is a document that works.
 100. Every command and argument has a help text. The skill and the page on the MCP server name no command, flag or tool that doesn't exist, and the page lists every tool.
 25. **Planned**: outputs over the size cap are truncated with `truncated: true`.

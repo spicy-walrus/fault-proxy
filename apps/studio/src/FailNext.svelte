@@ -1,7 +1,8 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import type { Flow, FlowExplained } from "../../../adapters/npm/src/contract.ts";
-  import { holds, promise, template, type Armed, type Check, type Fault, type Problem, type Wanted } from "./fault.ts";
+  import { MAYBE, holds, promise, template, type Armed, type Check, type Fault, type Problem, type Wanted } from "./fault.ts";
+  import Icon from "./Icon.svelte";
   import { STATUSES } from "./flows.ts";
 
   interface Props {
@@ -18,7 +19,7 @@
   const WHY: Record<Problem, string> = {
     ended: "This session has ended, so nothing can be armed in it.",
     refused: "zesty refused this, so nothing was armed. Check the path: it starts with /, {id} stands for one part, and ** at the end for the rest.",
-    unsure: "zesty didn’t answer. Try again.",
+    unsure: MAYBE,
   };
 
   // svelte-ignore state_referenced_locally (the sheet is made anew for each request)
@@ -41,7 +42,7 @@
   const will = $derived(now === undefined ? undefined : promise(wanted, now, edited));
 
   // svelte-ignore state_referenced_locally
-  invoke<Check>("check", { session, flow: id, id: null }).then(
+  invoke<Check>("check", { session, flow: id, rule: null }).then(
     check => (now = check.explained),
     (why: Problem) => ((now = null), why === "ended" && (problem = why)),
   );
@@ -114,7 +115,7 @@
   <div class="buttons">
     {#if will?.write && !over}<p class="write"><strong>{will.write}</strong></p>{/if}
     {#if problem && !over}<p class="problem" role="alert">{WHY[problem]}</p>{/if}
-    <button class="main" type="submit" disabled={!will?.possible || busy || over}>Arm it</button>
+    <button class="main" type="submit" disabled={!will?.possible || busy || over}><Icon name="bolt" />Arm it</button>
     <button type="button" onclick={onclose}>Cancel</button>
   </div>
 </form>

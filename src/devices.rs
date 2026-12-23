@@ -63,6 +63,11 @@ pub struct Device {
     /// `wireguard:NAME`, `android:SERIAL`, `simulator`, `address:IP:PORT` or `port:PORT`.
     pub id: String,
     pub kind: DeviceKind,
+    /// What people call it: the peer's name, an emulator's AVD, an Android phone's own name or else its model (as it was when
+    /// attached), or the Simulators running now, which share one route. Absent: not known. Personal data: only here, never in flows,
+    /// HAR files, saved runs or the log.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
     /// The session its next connection goes to. Absent: nothing receives it (its port is closed, or the running daemon
     /// doesn't serve this peer).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -209,13 +214,15 @@ pub fn alert(error: &(dyn Error + 'static)) -> Option<String> {
 #[derive(Debug)]
 pub struct Hello {
     pub ca: Arc<crate::ca::Ca>,
+    /// Where the connection goes, for a client that names no server: one that connects to an IP address doesn't.
+    pub host: String,
     pub came: Arc<AtomicBool>,
 }
 
 impl rustls::server::ResolvesServerCert for Hello {
     fn resolve(&self, hello: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
         self.came.store(true, Ordering::Relaxed);
-        self.ca.resolve(hello)
+        if hello.server_name().is_none() { self.ca.leaf(&self.host).ok() } else { self.ca.resolve(hello) }
     }
 }
 
@@ -261,7 +268,7 @@ impl Seen {
 
 impl Device {
     fn new(id: String, kind: DeviceKind, port: Option<u16>) -> Self {
-        Self { id, kind, session: None, port, shared: false, ca_placed: false, attached_earlier: false, open_connections: 0, handshake_ms_ago: None, connected_ms_ago: None, decrypted: None, handshake_failed: None }
+        Self { id, kind, names: vec![], session: None, port, shared: false, ca_placed: false, attached_earlier: false, open_connections: 0, handshake_ms_ago: None, connected_ms_ago: None, decrypted: None, handshake_failed: None }
     }
 
     /// Fill in what was seen on connections opened `since` this device got its way in: an earlier one is another's, however
@@ -288,12 +295,18 @@ fn ms(d: Duration) -> u64 {
 
 /// The devices `device attach` changed, without what only a daemon knows.
 pub fn attached(dir: &Path) -> Result<Vec<Device>> {
-    Ok(device::journal(dir)?.iter().map(android).collect())
+    Ok(newest(device::journal(dir)?).iter().map(android).collect())
+}
+
+/// One for each serial, the last: an earlier one is an emulator that is off, whose serial another has now.
+fn newest(journal: Vec<device::Entry>) -> Vec<device::Entry> {
+    let last = |i: usize, e: &device::Entry| !journal[i + 1..].iter().any(|later| later.serial == e.serial);
+    journal.iter().enumerate().filter(|(i, e)| last(*i, e)).map(|(_, e)| e.clone()).collect()
 }
 
 fn android(e: &device::Entry) -> Device {
     let port = e.proxy.rsplit(':').next().and_then(|p| p.parse().ok());
-    Device { ca_placed: e.ca_file.is_some() && e.ca_placed, ..Device::new(android_id(&e.serial), DeviceKind::Android, port) }
+    Device { ca_placed: e.ca_file.is_some() && e.ca_placed, names: e.name.iter().cloned().collect(), ..Device::new(android_id(&e.serial), DeviceKind::Android, port) }
 }
 
 pub fn android_id(serial: &str) -> String {
@@ -307,7 +320,7 @@ pub fn wireguard_id(name: &str) -> String {
 /// Every device known now. An unreadable journal or peer file is an error, never "no devices".
 pub async fn list(shared: &Shared, main: SocketAddr, now: Instant) -> Result<Vec<Device>> {
     let dir = &shared.config.config_dir;
-    let (peers, journal) = (wireguard::list_peers(dir)?, device::journal(dir)?);
+    let (peers, journal) = (wireguard::list_peers(dir)?, newest(device::journal(dir)?));
     let simulator = shared.simulator.attached().await;
     let rows = shared.devices.rows();
 
@@ -321,7 +334,7 @@ pub async fn list(shared: &Shared, main: SocketAddr, now: Instant) -> Result<Vec
             (android(e), age.and_then(|age| tick.checked_sub(age)), e.attached_unix_ms)
         })
         .collect();
-    owners.extend(simulator.map(|(port, since)| (Device::new("simulator".into(), DeviceKind::Simulator, Some(port)), Some(since), None)));
+    owners.extend(simulator.map(|(port, since)| (Device { names: shared.simulator.names(), ..Device::new("simulator".into(), DeviceKind::Simulator, Some(port)) }, Some(since), None)));
 
     let sessions = shared.sessions.lock().map_err(|_| anyhow::anyhow!("sessions lock poisoned"))?;
     // Once, not for every row: requests wait for this lock.
@@ -330,14 +343,14 @@ pub async fn list(shared: &Shared, main: SocketAddr, now: Instant) -> Result<Vec
 
     let mut out: Vec<Device> = Vec::new();
     for p in &peers {
-        let device = Device::new(wireguard_id(&p.name), DeviceKind::Wireguard, None);
-        let Some(handshake) = shared.devices.wireguard.get().and_then(|core| core.handshake(p)) else {
-            out.push(device); // added since the daemon started, or it runs without WireGuard
+        let device = Device { names: vec![p.name.clone()], ..Device::new(wireguard_id(&p.name), DeviceKind::Wireguard, None) };
+        let Some((since, handshake)) = shared.devices.wireguard.get().and_then(|core| core.handshake(p)) else {
+            out.push(device); // it runs without WireGuard, or hasn't read the file yet
             continue;
         };
         let session = sessions.pick(&Client { source: p.address.into(), wireguard_peer: Some(p.name.clone()), port: None }, None);
         let handshake_ms_ago = handshake.map(|t| ms(now.saturating_duration_since(t)));
-        out.push(Device { session: Some(session), handshake_ms_ago, ..device.saw(rows.get(&Way::Peer(p.name.clone())), None, now) });
+        out.push(Device { session: Some(session), handshake_ms_ago, ..device.saw(rows.get(&Way::Peer(p.name.clone())), Some(since), now) });
     }
     let ports: Vec<Option<u16>> = owners.iter().map(|(d, ..)| d.port).collect();
     for (device, since, attached) in owners {
@@ -467,7 +480,7 @@ mod tests {
 
     #[test]
     fn a_ca_counts_as_placed_only_once_confirmed() {
-        let entry = |ca_file: Option<&str>, ca_placed| device::Entry { serial: "s".into(), previous_proxy: String::new(), proxy: "10.0.2.2:8901".into(), reverse_port: None, ca_file: ca_file.map(str::to_string), ca_cert: None, ca_placed, ca_folder_made: false, attached_unix_ms: None };
+        let entry = |ca_file: Option<&str>, ca_placed| device::Entry { serial: "s".into(), previous_proxy: String::new(), proxy: "10.0.2.2:8901".into(), reverse_port: None, ca_file: ca_file.map(str::to_string), ca_cert: None, ca_placed, ca_folder_made: false, attached_unix_ms: None, name: None };
         for (file, placed, want) in [(Some("/x.0"), true, true), (Some("/x.0"), false, false), (None, true, false)] {
             let d = android(&entry(file, placed));
             assert_eq!((d.ca_placed, d.port, d.id.as_str()), (want, Some(8901), "android:s"));

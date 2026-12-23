@@ -3,7 +3,8 @@
 
 use std::path::{Path, PathBuf};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,9 @@ pub struct Entry {
     /// journals didn't record it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attached_unix_ms: Option<u64>,
+    /// What the device was called when it was attached, if it said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 fn confirmed() -> bool {
@@ -171,8 +175,35 @@ fn save(dir: &Path, entries: &[Entry]) -> Result<()> {
     write_atomically(&path, &serde_json::to_string_pretty(entries)?)
 }
 
+/// Runs a command for at most `limit`, then stops it: None. For little output: it is read once the command has ended.
+pub(crate) fn output_within(command: &mut Command, limit: Duration) -> std::io::Result<Option<Output>> {
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let deadline = Instant::now() + limit;
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    child.wait_with_output().map(Some)
+}
+
+/// `normal`, or the milliseconds in `variable`, for tests that run the real binary and can't sit out every wait. Only a debug
+/// build looks: in a released one nobody can shorten a wait, not even by accident.
+pub(crate) fn wait(normal: Duration, variable: &str) -> Duration {
+    let set = if cfg!(debug_assertions) { std::env::var(variable).ok() } else { None };
+    set.and_then(|ms| ms.parse().ok()).map_or(normal, Duration::from_millis)
+}
+
+/// The longest one `adb` may take: a frozen emulator never answers, and other devices wait for this one.
+const LIMIT: Duration = Duration::from_secs(15);
+
 fn adb(serial: &str, args: &[&str]) -> Result<String> {
-    let out = Command::new("adb").arg("-s").arg(serial).args(args).output().context("run adb (is it installed?)")?;
+    let limit = wait(LIMIT, "FAULT_PROXY_TEST_ADB_MS");
+    let out = output_within(Command::new("adb").arg("-s").arg(serial).args(args).stdin(Stdio::null()), limit).context("run adb (is it installed?)")?;
+    let out = out.with_context(|| format!("adb {}: {serial} did not answer in {} seconds", args.join(" "), limit.as_secs()))?;
     if !out.status.success() {
         bail!("adb {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -181,6 +212,30 @@ fn adb(serial: &str, args: &[&str]) -> Result<String> {
 
 pub fn is_emulator(serial: &str) -> bool {
     serial.starts_with("emulator-")
+}
+
+/// What a person calls the device: an emulator's AVD, or the name in a phone's settings, else its model. None if it doesn't
+/// say: attaching never fails for want of a name.
+fn name(serial: &str) -> Option<String> {
+    let ask = |args: &[&str]| adb(serial, args).ok().and_then(|said| said_name(&said));
+    if is_emulator(serial) {
+        return ask(&["emu", "avd", "name"]);
+    }
+    ask(&["shell", "settings", "get", "global", "device_name"]).or_else(|| ask(&["shell", "getprop", "ro.product.model"]))
+}
+
+/// Whether what is at this entry's serial now, called `now`, may be what was attached. An emulator's serial is only its port, and
+/// the next one gets it; a phone's serial is its own, and its name may change. No name says nothing.
+pub fn may_be(e: &Entry, now: Option<&str>) -> bool {
+    !is_emulator(&e.serial) || e.name.as_deref().zip(now).is_none_or(|(was, now)| was == now)
+}
+
+/// The name in an answer of adb: its first line (an emulator adds "OK"). A setting that isn't there reads as "null", and the
+/// emulator's console says "KO" to what it can't do.
+pub fn said_name(said: &str) -> Option<String> {
+    let name: String = said.lines().next()?.chars().filter(|c| !c.is_control()).take(64).collect();
+    let name = name.trim();
+    (!name.is_empty() && name != "null" && !name.starts_with("KO:")).then(|| name.to_string())
 }
 
 /// The proxy address a device should use for `port` on this machine.
@@ -199,7 +254,8 @@ pub fn attach(dir: &Path, serial: &str, port: u16, ca_pem: Option<&str>) -> Resu
 fn attach_locked(devices: &Path, dir: &Path, serial: &str, port: u16, ca_pem: Option<&str>) -> Result<Entry> {
     let _device = device_lock(devices, serial)?;
     let mut entries = journal(dir)?;
-    if entries.iter().any(|e| e.serial == serial) {
+    let called = name(serial);
+    if entries.iter().any(|e| e.serial == serial && may_be(e, called.as_deref())) {
         bail!("{serial} is already attached; detach it first");
     }
     if let Some(other) = other_owner(devices, dir, serial)? {
@@ -210,7 +266,7 @@ fn attach_locked(devices: &Path, dir: &Path, serial: &str, port: u16, ca_pem: Op
     }
     let previous = adb(serial, &["shell", "settings", "get", "global", "http_proxy"])?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_millis() as u64);
-    let mut entry = Entry { serial: serial.into(), previous_proxy: previous, proxy: proxy_for(serial, port), reverse_port: None, ca_file: None, ca_cert: None, ca_placed: true, ca_folder_made: false, attached_unix_ms: now };
+    let mut entry = Entry { serial: serial.into(), previous_proxy: previous, proxy: proxy_for(serial, port), reverse_port: None, ca_file: None, ca_cert: None, ca_placed: true, ca_folder_made: false, attached_unix_ms: now, name: called };
     if !is_emulator(serial) {
         entry.reverse_port = Some(port);
     }
@@ -243,7 +299,7 @@ fn attach_locked(devices: &Path, dir: &Path, serial: &str, port: u16, ca_pem: Op
     }
     if let (Some(pem), Some(target)) = (ca_pem, &entry.ca_file) {
         let (placed, result) = install_ca(serial, pem, target);
-        let mine = entries.iter_mut().find(|x| x.serial == serial).context("the journal entry just written")?;
+        let mine = entries.last_mut().context("the journal entry just written")?;
         if placed {
             mine.ca_placed = true; // our link went in: confirmed
         } // Else it stays claimed only: undo removes what we pushed beside the slot, and never what is in the slot.
@@ -267,7 +323,10 @@ pub fn detach(dir: &Path, serial: &str) -> Result<(Entry, Option<String>)> {
 fn detach_locked(devices: &Path, dir: &Path, serial: &str) -> Result<(Entry, Option<String>)> {
     let _device = device_lock(devices, serial)?;
     let mut entries = journal(dir)?;
-    let i = entries.iter().position(|e| e.serial == serial).ok_or_else(|| anyhow!("{serial} has no journaled changes"))?;
+    // The one attached now, else another emulator's, which `undo` refuses with the way out.
+    let called = name(serial);
+    let of = |now: Option<&str>| entries.iter().position(|e| e.serial == serial && may_be(e, now));
+    let i = of(called.as_deref()).or_else(|| of(None)).ok_or_else(|| anyhow!("{serial} has no journaled changes"))?;
     let entry = entries[i].clone();
     // Another home attached it since this entry was written: the entry is stale, and undoing it would undo theirs.
     if let Some(other) = other_owner(devices, dir, serial)? {
@@ -278,7 +337,7 @@ fn detach_locked(devices: &Path, dir: &Path, serial: &str) -> Result<(Entry, Opt
     let note = undo(&entry)?;
     entries.remove(i);
     save(dir, &entries)?; // a failure here keeps the owner record: the journal still holds the entry
-    if let Err(e) = set_owner(devices, dir, serial, false) {
+    if let Err(e) = set_owner(devices, dir, serial, entries.iter().any(|e| e.serial == serial)) {
         // The journal no longer holds it: a note about a CA left in place must not be lost with this error.
         return Err(match note {
             Some(n) => e.context(format!("undone, but {n}")),
@@ -290,6 +349,11 @@ fn detach_locked(devices: &Path, dir: &Path, serial: &str) -> Result<(Entry, Opt
 
 /// Put a device back. A CA file that may still be trusted but isn't provably ours stays, and comes back as a note.
 fn undo(e: &Entry) -> Result<Option<String>> {
+    if let (Some(was), Some(now)) = (&e.name, name(&e.serial))
+        && !may_be(e, Some(&now))
+    {
+        bail!("{s} is another emulator now, {now}. {was} was attached, and still has our changes: start it again on port {port} (emulator -port {port}), then detach {s}", s = e.serial, port = e.serial.trim_start_matches("emulator-"));
+    }
     adb(&e.serial, &["shell", "settings", "put", "global", "http_proxy", previous_setting(&e.previous_proxy)])?;
     if let Some(p) = e.reverse_port {
         let _ = adb(&e.serial, &["reverse", "--remove", &format!("tcp:{p}")]);
@@ -318,6 +382,11 @@ fn undo(e: &Entry) -> Result<Option<String>> {
     if e.ca_folder_made {
         // Not once another CA is in it.
         adb(&e.serial, &["shell", &format!("[ ! -d {CA_FOLDER} ] || [ -n \"$(ls -A {CA_FOLDER})\" ] || rmdir {CA_FOLDER}")])?;
+    }
+    if is_emulator(&e.serial) {
+        // Android writes a setting up to 2 seconds later. An emulator killed before that would start with our proxy again, and
+        // by then nothing here remembers it.
+        std::thread::sleep(wait(Duration::from_millis(2500), "FAULT_PROXY_TEST_SAVED_MS"));
     }
     flush(&e.serial);
     Ok(note)
@@ -374,7 +443,7 @@ fn restore_locked(devices: &Path, dir: &Path) -> Vec<(String, Result<Option<Stri
         return report;
     }
     for (serial, r) in &mut report {
-        if r.is_ok() && serial.as_str() != "journal" {
+        if r.is_ok() && serial.as_str() != "journal" && !left.iter().any(|e| e.serial == *serial) {
             // Under the device's lock again: another home may be attaching it right now.
             if let Err(e) = device_lock(devices, serial).and_then(|_held| set_owner(devices, dir, serial, false)) {
                 let note = r.as_ref().ok().cloned().flatten();
@@ -545,6 +614,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_wait_is_shorter_only_where_a_test_says_so() {
+        assert_eq!(LIMIT, Duration::from_secs(15), "the tests of the real binary set a shorter one");
+        assert_eq!(wait(LIMIT, "FAULT_PROXY_TEST_UNSET_MS"), LIMIT);
+    }
+
+    #[test]
     fn routes_and_cert_extraction() {
         assert_eq!(proxy_for("emulator-5554", 8901), "10.0.2.2:8901");
         assert_eq!(proxy_for("RFCT42N944B", 8901), "127.0.0.1:8901");
@@ -578,6 +653,14 @@ mod tests {
         assert!(!removable(&format!("{ABSENT}\n"), Some(&cert)), "already gone: nothing to remove");
         assert!(!removable(&format!("{ABSENT}\n"), None));
         assert!(!removable(&present(cert.as_bytes()), None), "an old journal entry can't prove ownership, so it never deletes");
+    }
+
+    #[test]
+    fn a_name_is_the_first_line_and_no_answer_is_no_name() {
+        for (said, name) in [("Jo’s phone", Some("Jo’s phone")), ("Pixel_9\r\nOK", Some("Pixel_9")), (" a\u{1b}b ", Some("ab")), ("null", None), ("", None), (" \r\nOK", None), ("KO: unknown command", None)] {
+            assert_eq!(said_name(said).as_deref(), name, "{said:?}");
+        }
+        assert_eq!(said_name(&"é".repeat(99)).unwrap().chars().count(), 64);
     }
 
     #[test]
@@ -680,7 +763,7 @@ mod tests {
         std::fs::create_dir_all(&real).unwrap();
         let alias = root.join("alias-home");
         std::os::unix::fs::symlink(&real, &alias).unwrap();
-        let entry = Entry { serial: "emulator-5554".into(), previous_proxy: String::new(), proxy: "10.0.2.2:1".into(), reverse_port: None, ca_file: None, ca_cert: None, ca_placed: true, ca_folder_made: false, attached_unix_ms: None };
+        let entry = Entry { serial: "emulator-5554".into(), previous_proxy: String::new(), proxy: "10.0.2.2:1".into(), reverse_port: None, ca_file: None, ca_cert: None, ca_placed: true, ca_folder_made: false, attached_unix_ms: None, name: None };
         // Attached through the alias (recorded canonically), detached through the real path, and the other way.
         let (via_alias, via_real) = (home(&alias).unwrap(), home(&real).unwrap());
         assert_eq!(via_alias, via_real, "one canonical home");
@@ -733,7 +816,7 @@ mod tests {
         std::fs::create_dir_all(&devices).unwrap();
         let spaced = home(&root.join("home ")).unwrap(); // a trailing space
         let plain = home(&root.join("home")).unwrap(); // its neighbour without one
-        let entry = Entry { serial: "emulator-5554".into(), previous_proxy: String::new(), proxy: "10.0.2.2:1".into(), reverse_port: None, ca_file: None, ca_cert: None, ca_placed: true, ca_folder_made: false, attached_unix_ms: None };
+        let entry = Entry { serial: "emulator-5554".into(), previous_proxy: String::new(), proxy: "10.0.2.2:1".into(), reverse_port: None, ca_file: None, ca_cert: None, ca_placed: true, ca_folder_made: false, attached_unix_ms: None, name: None };
         save(&spaced, std::slice::from_ref(&entry)).unwrap();
         set_owner(&devices, &spaced, "emulator-5554", true).unwrap();
         assert_eq!(other_owner(&devices, &plain, "emulator-5554").unwrap(), Some(spaced.clone()), "the neighbour sees the spaced home as the owner");
@@ -755,7 +838,7 @@ mod tests {
         std::fs::create_dir_all(&devices).unwrap();
         // Homes as attach/detach see them: canonical (on macOS the temp folder itself is behind a symlink).
         let (a, b) = (home(&root.join("home-a")).unwrap(), home(&root.join("home-b")).unwrap());
-        let entry = |serial: &str| Entry { serial: serial.into(), previous_proxy: String::new(), proxy: "10.0.2.2:1".into(), reverse_port: None, ca_file: None, ca_cert: None, ca_placed: true, ca_folder_made: false, attached_unix_ms: None };
+        let entry = |serial: &str| Entry { serial: serial.into(), previous_proxy: String::new(), proxy: "10.0.2.2:1".into(), reverse_port: None, ca_file: None, ca_cert: None, ca_placed: true, ca_folder_made: false, attached_unix_ms: None, name: None };
         assert_eq!(other_owner(&devices, &b, "emulator-5554").unwrap(), None, "nobody has it");
         save(&a, &[entry("emulator-5554")]).unwrap();
         set_owner(&devices, &a, "emulator-5554", true).unwrap();
@@ -800,7 +883,7 @@ mod tests {
 
     #[test]
     fn a_claimed_ca_stays_claimed_through_the_journal_and_old_entries_read_as_confirmed() {
-        let mut e = Entry { serial: "emulator-5554".into(), previous_proxy: String::new(), proxy: "10.0.2.2:1".into(), reverse_port: None, ca_file: Some("/x.0".into()), ca_cert: Some("c".into()), ca_placed: false, ca_folder_made: false, attached_unix_ms: None };
+        let mut e = Entry { serial: "emulator-5554".into(), previous_proxy: String::new(), proxy: "10.0.2.2:1".into(), reverse_port: None, ca_file: Some("/x.0".into()), ca_cert: Some("c".into()), ca_placed: false, ca_folder_made: false, attached_unix_ms: None, name: None };
         let back: Entry = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
         assert!(!back.ca_placed, "pending survives a save and load");
         e.ca_placed = true;
@@ -814,7 +897,7 @@ mod tests {
     fn journal_round_trips_and_disappears_when_empty() {
         let dir = std::env::temp_dir().join(format!("fp-journal-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let e = Entry { serial: "emulator-5554".into(), previous_proxy: ":0".into(), proxy: "10.0.2.2:8901".into(), reverse_port: None, ca_file: None, ca_cert: None, ca_placed: true, ca_folder_made: false, attached_unix_ms: None };
+        let e = Entry { serial: "emulator-5554".into(), previous_proxy: ":0".into(), proxy: "10.0.2.2:8901".into(), reverse_port: None, ca_file: None, ca_cert: None, ca_placed: true, ca_folder_made: false, attached_unix_ms: None, name: None };
         save(&dir, std::slice::from_ref(&e)).unwrap();
         assert_eq!(journal(&dir).unwrap(), vec![e]);
         assert!(journal(&dir).unwrap().len() == 1 && !dir.read_dir().unwrap().any(|f| f.unwrap().file_name().to_string_lossy().contains("tmp-")), "written whole, no temporary file left");
@@ -830,7 +913,7 @@ mod tests {
     fn attach_refuses_before_touching_the_device() {
         let dir = std::env::temp_dir().join(format!("fp-device-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let e = Entry { serial: "emulator-5554".into(), previous_proxy: ":0".into(), proxy: "10.0.2.2:1".into(), reverse_port: None, ca_file: None, ca_cert: None, ca_placed: true, ca_folder_made: false, attached_unix_ms: None };
+        let e = Entry { serial: "emulator-5554".into(), previous_proxy: ":0".into(), proxy: "10.0.2.2:1".into(), reverse_port: None, ca_file: None, ca_cert: None, ca_placed: true, ca_folder_made: false, attached_unix_ms: None, name: None };
         save(&dir, &[e]).unwrap();
         // Both refusals come before any adb call (this test has no device).
         let devices = scratch("refuse-devices");

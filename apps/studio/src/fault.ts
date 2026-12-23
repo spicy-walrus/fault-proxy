@@ -1,5 +1,5 @@
 import type { Flow, FlowExplained, RuleStatus } from "../../../adapters/npm/src/contract.ts";
-import { took } from "./flows.ts";
+import { took, unreachable } from "./flows.ts";
 
 // `Fault`, `Wanted`, `Check` and `Problem` in src-tauri/src/main.rs.
 export type Fault = { kind: "error"; status: number } | { kind: "slow"; ms: number } | { kind: "no_connection" } | { kind: "answer"; edits: number; status: number | null; instead: boolean };
@@ -21,11 +21,14 @@ export interface Check {
 }
 export type Problem = "ended" | "refused" | "unsure";
 
+/** Arming got no answer. The rule can't be told from another with its id, so it isn't this window's. */
+export const MAYBE = "zesty didn’t answer, so this may be armed or not. Look under “armed” at the top before you try again: it stands there as armed in zesty Studio, and you can undo it.";
+
 /** A fault this copy of the app armed (`Entry` in journal.rs), and what was last heard of it. */
 export interface Armed {
   id: string;
-  /** Null: the reply to arming was lost, so it may not be armed. */
-  arm: number | null;
+  /** Which arming of its id it is, by zesty's own reply. */
+  arm: number;
   session: string;
   /** The request it was made from. */
   flow: number;
@@ -133,7 +136,7 @@ export function served(flow: Flow, fault?: Fault): string {
   if (flow.outcome.startsWith("failed:")) return "Served: your app’s connection was cut.";
   if (flow.outcome === "throttled") return `Served: your app waited ${took(flow.duration_ms)} for the real answer (${flow.status}).`;
   if (flow.outcome === "abandoned") return `Served: your app gave up after ${took(flow.duration_ms)}.`;
-  if (flow.outcome === "upstream-error") return "It was slowed, but then the real API could not be reached.";
+  if (flow.outcome === "upstream-error") return `Your app got a ${flow.status}. ${unreachable(flow)}`;
   return `Your fault handled it. zesty’s word for it: ${flow.outcome}.`;
 }
 
@@ -152,8 +155,8 @@ export function settle(last: Check | undefined, next: Check): Check {
   return { ...next, served, next: next.next ?? (served && served.id === last?.served?.id ? last.next : null) };
 }
 
-/** `a` after a check. Once its rule was seen, a lost reply no longer matters. */
-export const checked = (a: Armed, check: Check): Armed => ({ ...a, arm: a.arm ?? check.rule?.arm ?? null, check: settle(a.check, check), problem: undefined, undone: a.undone && !(a.arm === null && check.rule) });
+/** `a` after a check. */
+export const checked = (a: Armed, check: Check): Armed => ({ ...a, check: settle(a.check, check), problem: undefined });
 
 export interface Standing {
   /** It can still handle a request. */
@@ -175,7 +178,6 @@ export function standing(a: Armed): Standing {
 
   if (a.undone) return { live, text: done ? `${done} Undone since.` : "Undone. It fails nothing more." };
   if (problem === "ended") return { live, text: done ? `${done} The session has ended since.` : "The session ended before this was served, so it is gone." };
-  if (a.arm === null && !done && !rule) return check ? { live, text: "This was not armed: zesty never got it." } : { live, text: "This may be armed: zesty didn’t answer." };
   if (check && !rule) return { live, text: done ? (w.once ? done : `${done} It isn’t armed any more.`) : "This isn’t armed any more: someone removed it, or the session was started afresh." };
   const text = done
     ? live

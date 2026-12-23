@@ -452,8 +452,7 @@ fn mutation_survivors_validation_and_counts() {
     assert_eq!(Count::Range { min: Some(1), max: None }.describe(), "1..");
 
     // Only a whole {name} segment is a placeholder.
-    assert!(!PathPattern::parse("/a/{}").unwrap().matches("/a/x"));
-    assert!(!PathPattern::parse("/a/{x").unwrap().matches("/a/y"));
+    assert!(PathPattern::parse("/a/{}").is_err() && PathPattern::parse("/a/{x").is_err() && PathPattern::parse("/a/x}").is_err());
     assert!(PathPattern::parse("/a/{x}").unwrap().matches("/a/y"));
     assert!(!PathPattern::parse("/a/b/**").unwrap().matches("/a"), "a shorter path never matches");
 }
@@ -643,12 +642,13 @@ fn a_fault_that_needs_the_backend_warns_when_its_write_may_never_go_there() {
         assert!(!warned(base, "method: POST, path: /pay", action), "answered here: {action}");
     }
     let slow = "forward: { delay_ms: 10 }";
+    assert!(warned(base, "method: [PUT, POST], path: /pay", slow), "a list of writes only");
     assert!(!warned(base, "path: /pay", slow) && !warned(base, "method: [GET, POST], path: /pay", slow), "it can still see a read");
     let allowed = format!("version: 1\ntargets: [api.example.com, other.example.com]\n{allow}");
     for (matcher, warns) in [
         ("method: POST, path: /v1/7/pay", false), ("method: [PUT, POST], path: \"/v1/**\"", false), ("method: POST, path_regex: \"/v1/.*\"", false), ("method: POST, path: \"/{a}/{b}/{c}\"", false),
         ("host: \"*.example.com\", method: POST, path: /v1/7/pay", false),
-        ("method: PUT, path: /v1/7/pay", true), ("method: POST, path: /v2/7/pay", true), ("method: POST, path: /v1/7", true), ("method: POST, path: /v1/7/pay/now", true), ("method: POST, path: \"/v2/**\"", true),
+        ("method: PUT, path: /v1/7/pay", true), ("method: [PUT, DELETE], path: /v1/7/pay", true), ("method: POST, path: /v2/7/pay", true), ("method: POST, path: /v1/7", true), ("method: POST, path: /v1/7/pay/now", true), ("method: POST, path: \"/v2/**\"", true),
         ("host: other.example.com, method: POST, path: /v1/7/pay", true),
     ] {
         assert_eq!(warned(&allowed, matcher, slow), warns, "{matcher}");
@@ -1106,6 +1106,14 @@ fn a_method_list_is_named_whole_and_an_armed_id_says_what_to_do() {
 }
 
 #[test]
+fn an_unknown_key_in_an_answer_is_named_with_those_there_are() {
+    let of = |answer: &str| rules::parse(&format!("version: 1\nrules: [{{ match: {{ path: /x }}, respond: {{ {answer} }} }}]\n")).unwrap_err().to_string();
+    let said = of("status: 200, text: hi");
+    assert!(said.contains("rules[0].respond: unknown key \"text\"") && said.contains("body_text"), "{said}");
+    assert!(of("status: 200, boddy: hi").contains("did you mean \"body\"?"));
+}
+
+#[test]
 fn only_a_reset_starts_a_new_run() {
     let (mut e, t0) = engine("version: 1\ntargets: [api.example.com]\nexpect:\n  - { name: seen, match: { path: /a }, count: 1 }\n");
     let at = |ms| t0 + Duration::from_millis(ms);
@@ -1119,4 +1127,327 @@ fn only_a_reset_starts_a_new_run() {
     assert_eq!((e.requests, e.verify()[0].count), (0, 0), "of the run before");
     e.note(&a, at(15));
     assert_eq!((e.requests, e.verify()[0].count), (1, 1));
+}
+
+/// A browser asks before a POST to `path` whether the page may send it.
+fn question<'a>(path: &'a str, headers: &'a [(String, String)]) -> Request<'a> {
+    Request { host: "api.example.com", method: "OPTIONS", path, headers, ..Default::default() }
+}
+
+fn asking(method: &str) -> Vec<(String, String)> {
+    [("origin", "https://app.test"), ("access-control-request-method", method), ("access-control-request-headers", "content-type")].map(|(k, v)| (k.into(), v.into())).to_vec()
+}
+
+#[test]
+fn a_browsers_question_is_answered_where_the_request_would_be_and_uses_nothing_up() {
+    let post = asking("POST");
+    let (here, api) = (Decision::Question { method: "POST".into() }, Decision::Forward);
+    let allowed = "allow_writes: [{ method: POST, path: /** }]\n";
+    for (rules, open, expected) in [
+        ("", "", &here), // the write block answers
+        ("", allowed, &api),
+        ("{ id: r, match: { path: /x }, respond: { status: 401 } }", allowed, &here),
+        ("{ id: r, match: { path: /x }, block: {} }", allowed, &here),
+        ("{ id: r, match: { path: /x }, fail: { kind: reset } }", allowed, &here),
+        ("{ id: r, match: { path: /x, method: GET }, respond: { status: 401 } }", allowed, &api),
+        ("{ id: r, match: { path: /y }, respond: { status: 401 } }", allowed, &api),
+        // These ask the server, so the question goes there too: at once, and unchanged.
+        ("{ id: r, match: { path: /x }, pass: true }", allowed, &api),
+        ("{ id: r, match: { path: /x }, throttle: { latency_ms: 500 } }", allowed, &api),
+        ("{ id: r, match: { path: /x }, forward: { rewrite: { status: 500 } } }", allowed, &api),
+        ("{ id: r, match: { path: /x }, fail: { kind: truncate, after_bytes: 1 } }", allowed, &api),
+        ("{ id: r, match: { path: /x }, throttle: { latency_ms: 500 } }", "", &here), // skipped for a blocked write
+        // What the question can't show leaves it open, unless every way ends here.
+        ("{ id: r, match: { path: /x, headers: { a: b } }, respond: { status: 401 } }", allowed, &api),
+        ("{ id: r, match: { path: /x, body: [{ pointer: /a, exists: true }] }, respond: { status: 401 } }", allowed, &api),
+        ("{ id: r, match: { path: /x }, respond: { status: 401 }, limits: { probability: 0.5 } }", allowed, &api),
+        ("{ id: r, match: { path: /x, headers: { a: b } }, respond: { status: 401 } }", "", &here),
+        ("{ id: r, match: { path: /x, headers: { a: b } }, respond: { status: 401 } }, { id: s, match: { path: /x }, block: {} }", allowed, &here),
+        ("{ id: r, match: { path: /x, headers: { a: b } }, pass: true }, { id: s, match: { path: /x }, block: {} }", allowed, &api),
+        ("{ id: r, match: { path: /x }, pass: true }, { id: s, match: { path: /x }, block: {} }", allowed, &api),
+        // Limits as they stand.
+        ("{ id: r, match: { path: /x }, respond: { status: 401 }, limits: { after: 1 } }", allowed, &api),
+        ("{ id: r, match: { path: /x }, respond: { status: 401 }, limits: { probability: 1 } }", allowed, &here),
+        // A rule that can run out may be gone when the request comes.
+        ("{ id: r, match: { path: /x }, respond: { status: 401 }, limits: { times: 9 } }", allowed, &api),
+        ("{ id: r, match: { path: /x }, respond: { status: 401 }, limits: { window_ms: 60000 } }", allowed, &api),
+        ("{ id: r, match: { path: /x }, respond: { status: 401 }, limits: { times: 9 } }", "", &here),
+        ("{ id: r, match: { path: /x }, respond: { status: 401 }, limits: { times: 9 } }, { id: s, match: { path: /x }, block: {} }", allowed, &here),
+        // No allow_writes entry names the other server, so the write stops here.
+        ("{ id: r, match: { path: /x }, forward: { to: 'http://localhost:3000' } }", "", &here),
+    ] {
+        let (mut e, now) = engine(&format!("{API}{open}rules: [{rules}]\n"));
+        for _ in 0..3 {
+            assert_eq!(e.decide(&question("/x", &post), now), *expected, "{rules} {open}");
+        }
+        assert!(e.rules().iter().all(|r| (r.matches, r.hits) == (0, 0)), "{rules}: {:?}", e.rules());
+    }
+}
+
+#[test]
+fn a_yes_never_outlives_the_fault_it_was_given_for() {
+    let post = asking("POST");
+    let send = Request { method: "POST", ..question("/x", &[]) };
+    let is_fault = |d: Decision| matches!(d, Decision::Rule { .. });
+    // Two writes at once: both questions come before either write. The fault has one answer, so the second write is real, and
+    // the server has the word on whether a page may send it.
+    let once = |open: &str| engine(&format!("{API}{open}rules: [{{ id: once, match: {{ path: /x }}, respond: {{ status: 402 }}, limits: {{ times: 1 }} }}]\n"));
+    let (mut e, now) = once("allow_writes: [{ method: POST, path: /x }]\n");
+    assert_eq!([e.decide(&question("/x", &post), now), e.decide(&question("/x", &post), now)], [Decision::Forward, Decision::Forward]);
+    assert!(is_fault(e.decide(&send, now)), "neither question used it up");
+    assert_eq!(e.decide(&send, now), Decision::Forward);
+    // A write that nothing allows ends here with the fault and without it.
+    let (mut e, now) = once("");
+    let yes = Decision::Question { method: "POST".into() };
+    assert_eq!([e.decide(&question("/x", &post), now), e.decide(&question("/x", &post), now)], [yes.clone(), yes]);
+    assert!(is_fault(e.decide(&send, now)));
+    assert_eq!(e.decide(&send, now), Decision::Blocked);
+}
+
+#[test]
+fn a_question_goes_to_the_server_its_request_would_go_to() {
+    let (mut e, now) = engine(&format!("{API}allow_writes: [{{ host: localhost, method: POST, path: /x }}]\nrules: [{{ id: dev, match: {{ path: /x }}, forward: {{ to: 'http://localhost:3000', delay_ms: 900 }} }}]\n"));
+    let Decision::Rule { rule_id, action: Action::Forward(fw), .. } = e.decide(&question("/x", &asking("POST")), now) else { panic!("it is sent on") };
+    assert_eq!((rule_id.as_str(), fw.to.as_deref(), fw.delay_ms), ("dev", Some("http://localhost:3000"), 0));
+    assert_eq!(e.rules()[0].hits, 0);
+}
+
+#[test]
+fn an_earlier_rule_that_may_answer_sends_the_question_to_the_real_server() {
+    let dev = "{ id: dev, match: { path: /x }, forward: { to: 'http://localhost:3000' } }";
+    let (mut e, now) = engine(&format!("{API}allow_writes: [{{ method: POST, path: /x }}, {{ host: localhost, method: POST, path: /x }}]\nrules: [{{ id: maybe, match: {{ path: /x, headers: {{ a: b }} }}, respond: {{ status: 401 }} }}, {dev}]\n"));
+    assert_eq!(e.decide(&question("/x", &asking("POST")), now), Decision::Forward);
+}
+
+#[test]
+fn a_question_about_a_host_another_session_targets_is_answered_only_for_what_this_one_stops() {
+    let (e, _) = engine("version: 1\ntargets: [other.example.com]\nallow_writes: [{ host: api.example.com, method: POST, path: /ok }]\n");
+    for (path, method, expected) in [("/x", "POST", Decision::Question { method: "POST".into() }), ("/ok", "POST", Decision::Forward), ("/x", "GET", Decision::Forward)] {
+        assert_eq!(e.unjudged(&question(path, &asking(method))), expected, "{method} {path}");
+    }
+    assert_eq!(e.unjudged(&question("/x", &[])), Decision::Forward, "no question");
+}
+
+#[test]
+fn a_question_counts_only_where_options_is_named() {
+    let (mut e, now) = engine(&format!("{API}rules: [{{ id: any, match: {{ path: /x }}, respond: {{ status: 401 }} }}, {{ id: own, match: {{ path: /x, method: [OPTIONS] }}, respond: {{ status: 204 }} }}]\nexpect:\n  - {{ name: once, match: {{ path: /x }}, count: 1 }}\n  - {{ name: asked, match: {{ path: /x, method: options }}, count: 1 }}\n"));
+    let post = asking("POST");
+    assert!(matches!(e.decide(&question("/x", &post), now), Decision::Rule { rule_id, .. } if rule_id == "own"), "a rule that names it wins");
+    assert!(matches!(e.decide(&Request { method: "POST", ..question("/x", &[]) }, now), Decision::Rule { rule_id, .. } if rule_id == "any"));
+    assert!(e.verify().iter().all(|r| r.passed && r.count == 1), "{:?}", e.verify());
+    let count = |m: serde_json::Value| e.count_matching(&serde_json::from_value(m).unwrap(), now).unwrap();
+    assert_eq!((count(json!({"path": "/x"})), count(json!({"path": "/x", "method": "OPTIONS"})), e.requests), (1, 1, 2), "a wait too; that the page was there is still known");
+    // An OPTIONS request that asks nothing is a request like any other.
+    for headers in [vec![], asking("POST")[..1].to_vec(), asking("POST")[1..].to_vec()] {
+        assert!(matches!(e.decide(&question("/x", &headers), now), Decision::Rule { rule_id, .. } if rule_id == "any"), "{headers:?}");
+    }
+    let get = e.decide(&Request { method: "GET", ..question("/x", &post) }, now);
+    assert!(matches!(get, Decision::Rule { rule_id, .. } if rule_id == "any"));
+}
+
+#[test]
+fn a_dry_run_of_a_question_says_who_answers_it() {
+    let (e, now) = engine(&format!("{API}rules: [{{ id: any, match: {{ path: /x }}, respond: {{ status: 401 }} }}]\n"));
+    let said = e.explain(&question("/x", &asking("POST")), now);
+    assert_eq!(said["result"], "a browser's question before a POST: answered here with a yes, as the POST itself would be answered here", "{said}");
+    assert_eq!(said["rules"][0]["verdict"], "not asked: a browser's question meets only rules that name OPTIONS");
+    let said = e.explain(&question("/y", &asking("GET")), now);
+    assert_eq!(said["result"], "a browser's question before a GET: it goes to the server the GET would go to", "{said}");
+}
+
+#[test]
+fn a_query_is_compared_as_the_app_meant_it() {
+    let matches = |query: &str, sent: &str| {
+        let (mut e, t) = engine(&format!("version: 1\ntargets: [api.example.com]\nrules:\n  - {{ id: r, match: {{ path: /a, query: {{ {query} }} }}, respond: {{ status: 500 }} }}\n"));
+        matches!(e.decide(&Request { query: Some(sent), ..get("/a") }, t), Decision::Rule { .. })
+    };
+    for (query, sent) in [
+        ("q: hello world", "q=hello%20world"),
+        ("q: hello world", "q=hello+world"),
+        ("\"filter[status]\": open", "filter%5Bstatus%5D=open"),
+        ("email: \"a+b@c.example\"", "email=a%2Bb%40c.example"),
+        ("q: é", "q=%C3%A9"),
+        ("\"a b\": { present: true }", "a%20b"),
+        // Written as it is sent, as before.
+        ("q: hello%20world", "q=hello%20world"),
+        ("q: a+b", "q=a+b"),
+        ("q: 100%", "q=100%"),
+        ("q: \"%zz\"", "q=%zz"),
+    ] {
+        assert!(matches(query, sent), "{query} is {sent}");
+    }
+    for (query, sent) in [("q: hello world", "q=hello"), ("q: \"1\"", "q=2&q=1"), ("q: { absent: true }", "%71=1"), ("q: a b", "q=a%252Bb")] {
+        assert!(!matches(query, sent), "{query} is not {sent}");
+    }
+}
+
+#[test]
+fn a_path_that_no_request_can_have_is_refused() {
+    let read = |path: &str| rules::parse(&format!("version: 1\nrules:\n  - {{ match: {{ path: \"{path}\" }}, pass: true }}\n")).map(|_| ()).map_err(|e| e.to_string());
+    for (path, says) in [
+        ("/items/{id}.json", "path_regex"), ("/items/{id}:cancel", "path_regex"), ("/v{n}/x", "path_regex"), ("/items/{}", "path_regex"), ("/a}", "path_regex"),
+        ("/a b", "write /a%20b"), ("/müller/{id}", "write /m%C3%BCller/{id}"),
+    ] {
+        assert!(read(path).as_ref().is_err_and(|e| e.contains(says)), "{path}: {:?}", read(path));
+    }
+    for path in ["/items/{id}", "/items/{item id}", "/a%20b", "/a-b_c.~!$&'()+,;=:@", "/", "/**"] {
+        assert_eq!(read(path), Ok(()), "{path}");
+    }
+}
+
+#[test]
+fn a_limit_left_empty_is_refused() {
+    for (key, rest) in [("times", ""), ("window_ms", ""), ("probability", ""), ("times", ", after: 1")] {
+        let e = rules::parse(&format!("version: 1\nrules:\n  - {{ id: r, match: {{ path: /a }}, limits: {{ {key}: {rest} }}, pass: true }}\n")).unwrap_err().to_string();
+        assert!(e.contains(&format!("r.limits: {key} is empty")), "{e}");
+    }
+    let e = rules::parse("version: 1\nexpect:\n  - { name: once, match: { path: /a }, count: 1, within_ms: }\n").unwrap_err().to_string();
+    assert!(e.contains("expect once: within_ms is empty"), "{e}");
+    assert!(rules::parse_rule(serde_json::json!({"match": {"path": "/a"}, "limits": {"times": null}, "pass": true})).is_err(), "as JSON too");
+}
+
+#[test]
+fn a_number_is_the_same_however_it_is_written() {
+    let holds = |want: &str, got: &str| rules::BodyCheck { equals: Some(serde_json::from_str(want).unwrap()), ..Default::default() }.holds(Some(&serde_json::from_str(got).unwrap()));
+    for (a, b) in [("10", "10.0"), ("-0.0", "0"), ("[1, {\"n\": 2.0}]", "[1.0, {\"n\": 2}]"), ("9007199254740993", "9007199254740993")] {
+        assert!(holds(a, b) && holds(b, a), "{a} is {b}");
+    }
+    for (a, b) in [("10", "10.5"), ("10", "\"10\""), ("9007199254740993", "9007199254740992"), ("[1]", "[1, 1]"), ("{\"a\": 1}", "{\"b\": 1}"), ("{\"a\": 1}", "{\"a\": 1, \"b\": 1}")] {
+        assert!(!holds(a, b) && !holds(b, a), "{a} is not {b}");
+    }
+}
+
+#[test]
+fn chance_repeats_after_a_reset() {
+    let (mut e, t) = engine("version: 1\ntargets: [api.example.com]\nrules:\n  - { id: r, match: { path: /a }, limits: { probability: 0.5 }, respond: { status: 500 } }\n");
+    let run = |e: &mut Engine| (0..40).map(|_| matches!(e.decide(&get("/a"), t), Decision::Rule { .. })).collect::<Vec<_>>();
+    let first = run(&mut e);
+    assert_ne!(run(&mut e), first, "it goes on");
+    e.reset(t);
+    assert_eq!(run(&mut e), first);
+}
+
+#[test]
+fn a_turn_is_given_back_once_and_not_to_the_next_run() {
+    let (mut e, t0) = engine("version: 1\ntargets: [api.example.com]\nrules:\n  - { id: other, match: { path: /b }, respond: { status: 500 } }\n  - { id: r, match: { path: /a }, limits: { times: 1 }, respond: { status: 500 } }\n");
+    let hits = |e: &Engine| e.rules().iter().map(|r| r.hits).collect::<Vec<_>>();
+    let arm = e.arm_of("r").unwrap();
+    e.decide(&get("/b"), t0);
+    e.decide(&get("/a"), t0);
+    assert_eq!(hits(&e), [1, 1]);
+    e.give_back(arm, t0);
+    assert_eq!(hits(&e), [1, 0], "its own, and nobody else's");
+    e.give_back(arm, t0);
+    assert_eq!(hits(&e), [1, 0], "never below none");
+    let t1 = t0 + Duration::from_millis(10);
+    e.reset(t1);
+    e.decide(&get("/a"), t1);
+    e.give_back(arm, t0);
+    assert_eq!(hits(&e), [0, 1], "a late answer from the run before");
+}
+
+/// What each rule of a session says, by its id, with what undoing it does.
+fn said(yaml: &str) -> std::collections::BTreeMap<String, (String, bool, Option<String>)> {
+    let (e, _) = engine(&format!("version: 1\n{yaml}"));
+    e.rules().into_iter().map(|r| (r.id, (r.says, r.real_after, r.if_undone))).collect()
+}
+
+#[test]
+fn a_sentence_promises_only_what_the_session_does() {
+    const ON: &str = "targets: [api.example.com]\n";
+    let grant = "allow_writes: [{ method: POST, path: /pay }]\n";
+    for (yaml, id, sentence) in [
+        // Blocked: the rule is passed over.
+        (format!("{ON}rules: [{{ id: a, match: {{ host: api.example.com, method: POST, path: /pay }}, pass: true }}]"), "a", "Does nothing: this session blocks every POST /pay on api.example.com."),
+        (format!("{ON}rules: [{{ id: a, match: {{ path: /pay }}, pass: true }}]"), "a", "Every read for /pay on api.example.com goes on to the real API."),
+        (format!("{ON}rules: [{{ id: a, match: {{ path: '/**' }}, throttle: {{ latency_ms: 500 }} }}]"), "a", "Every read on api.example.com gets its real answer 0.5 s late."),
+        (format!("{ON}rules: [{{ id: a, match: {{ method: GET, path: /pay }}, pass: true }}]"), "a", "Every GET /pay on api.example.com goes on to the real API."),
+        // Let through perhaps: an entry may name less than the rule does.
+        (format!("{ON}{grant}rules: [{{ id: a, match: {{ method: POST, path: /pay }}, pass: true }}]"), "a", "Every POST /pay on api.example.com goes on to the real API, if allow_writes lets it."),
+        (format!("{ON}{grant}rules: [{{ id: a, match: {{ path: /pay }}, pass: true }}]"), "a", "Every request for /pay on api.example.com goes on to the real API, a write only if allow_writes lets it."),
+        // The method that is left when the session blocks the writes.
+        (format!("{ON}rules: [{{ id: a, match: {{ method: [GET, DELETE], path: /pay }}, pass: true }}]"), "a", "Every GET /pay on api.example.com goes on to the real API."),
+        // Wider than what is read: it names what is.
+        (format!("{ON}rules: [{{ id: a, match: {{ host: '*.example.com', method: POST, path: /pay }}, respond: {{ status: 402 }} }}]"), "a", "Every POST /pay on api.example.com gets a 402 from fault-proxy."),
+        (format!("{ON}rules: [{{ id: a, match: {{ host: '*.example.com', method: POST, path: /pay }}, pass: true }}]"), "a", "Does nothing: this session blocks every POST /pay on api.example.com."),
+        ("targets: ['*.example.com', b.example, a.example]\nrules: [{ id: a, match: { path: '/**' }, block: {} }]".into(), "a", "Every request to *.example.com, a.example or b.example gets a 403 from fault-proxy."),
+        ("rules: [{ id: a, match: { method: POST, path: /pay }, block: {} }, { id: b, match: { host: api.example.com, path: /b }, block: {} }]".into(), "a", "Every POST /pay on api.example.com gets a 403 from fault-proxy."),
+        // To another server: without an entry for that one the write stops here.
+        (format!("{ON}rules: [{{ id: a, match: {{ method: POST, path: /pay }}, forward: {{ to: 'http://localhost:1' }} }}]"), "a", "Every POST /pay on api.example.com gets a 403: no allow_writes entry names http://localhost:1."),
+        (format!("{ON}rules: [{{ id: a, match: {{ path: /pay }}, forward: {{ to: 'http://localhost:1' }} }}]"), "a", "Every request for /pay on api.example.com goes to http://localhost:1, but a write gets a 403."),
+        // Another rule may come first.
+        (format!("{ON}rules: [{{ id: a, match: {{ method: GET, path: /seq }}, block: {{ status: 409 }} }}, {{ id: b, match: {{ method: GET, path: '/{{x}}' }}, block: {{ status: 418 }} }}]"), "b", "Unless a takes it first, every GET /{x} on api.example.com gets a 418 from fault-proxy."),
+        (format!("{ON}rules: [{{ id: a, match: {{ method: GET, path: /other }}, block: {{}} }}, {{ id: b, match: {{ method: GET, path: /seq }}, block: {{ status: 418 }} }}]"), "b", "Every GET /seq on api.example.com gets a 418 from fault-proxy."),
+        (format!("{ON}rules: [{{ id: a, match: {{ path: /s }}, block: {{}} }}, {{ id: b, match: {{ path: /s }}, block: {{}} }}, {{ id: c, match: {{ path: /s }}, block: {{}} }}, {{ id: d, match: {{ path: /s }}, block: {{}} }}]"), "d", "Unless a, b or c takes it first, every request for /s on api.example.com gets a 403 from fault-proxy."),
+        // It never sees a request.
+        (format!("{ON}rules: [{{ id: a, match: {{ host: other.example, path: /s }}, block: {{}} }}]"), "a", "Does nothing: other.example is no target of this session."),
+        ("rules: [{ id: a, match: { path: /s }, block: {} }]".into(), "a", "Does nothing: neither it nor its session names a host."),
+    ] {
+        assert_eq!(said(&yaml)[id].0, sentence, "{yaml}");
+    }
+}
+
+/// It depends on the session alone: whatever is computed from the rules has an exception that somebody finds.
+#[test]
+fn undoing_a_rule_warns_when_its_session_may_let_a_write_out() {
+    const MAY: Option<&str> = Some("Undone, a write may reach the real API.");
+    const ON: &str = "targets: [api.example.com]\n";
+    const GRANT: &str = "allow_writes: [{ host: other.example, method: POST, path: /else }]\n";
+    for (session, warns) in [(ON.to_string(), false), (format!("{ON}{GRANT}"), true), (String::new(), true), (GRANT.into(), true)] {
+        // For a write, for a read (it can use up a rule that a write needs), one that sends it on, and one whose time is over.
+        for rule in ["method: POST, path: /pay }, respond: { status: 402 }", "method: GET, path: /pay }, block: {}", "path: /pay }, forward: { to: 'http://localhost:1' }", "path: /pay }, block: {}, limits: { window_ms: 1 }"] {
+            let yaml = format!("version: 1\n{session}rules: [{{ id: a, match: {{ host: api.example.com, {rule} }}, {{ id: b, match: {{ host: api.example.com }}, block: {{}} }}]");
+            let e = Engine::new(&rules::parse(&yaml).unwrap(), 1, Instant::now() - Duration::from_secs(1)).unwrap();
+            for r in e.rules() {
+                assert_eq!((r.real_after, r.if_undone.as_deref()), (warns, MAY.filter(|_| warns)), "{yaml}");
+            }
+            assert_eq!(e.if_all_undone(), MAY.filter(|_| warns), "{yaml}");
+        }
+    }
+    assert_eq!(engine("version: 1\n").0.if_all_undone(), None, "nothing to undo");
+}
+
+#[test]
+fn words_in_a_rule_cannot_pass_as_ours() {
+    for name in ["a\\nb", "a\\u2028b", "a\\tb"] {
+        let e = rules::parse(&format!("version: 1\nrules: [{{ match: {{ path: \"/v1/{{{name}}}\" }}, block: {{}} }}]\n"));
+        assert!(e.is_err_and(|e| e.to_string().contains("line break")), "{name}");
+    }
+    let all = said("targets: [h.example]\nrules:\n  - { id: a, match: { path_regex: \"/a. Every GET\\n.*\", query: { \"q \\\"is\\\" real\\u202e\": x } }, block: {} }\n  - { id: b, match: { path: \"/b/{x is blocked. Every GET}\" }, forward: { rewrite: { set: [{ pointer: /n. All, value: 1 }] } } }\n");
+    assert_eq!(all["a"].0, r#"Every request for a path like "/a. Every GET\n.*" on h.example, if the query key "q \"is\" real\u{202e}" fits, gets a 403 from fault-proxy."#);
+    assert!(all["b"].0.contains(r#"for "/b/{x is blocked. Every GET}" on h.example"#) && all["b"].0.contains(r#"a changed "n. All""#), "{}", all["b"].0);
+    // Blank letters and marks nobody sees.
+    for c in ['\u{61c}', '\u{ad}', '\u{180e}', '\u{3164}', '\u{e0041}', '\u{2ba}', '\u{200b}', '\u{a0}'] {
+        assert!(!fault_proxy::says::plain(&format!("a{c}b")).contains(c), "{c:?}");
+    }
+    assert_eq!(fault_proxy::says::plain("Zahlung für 支払い, ok."), "Zahlung für 支払い, ok.");
+}
+
+#[test]
+fn a_rule_wider_than_its_session_is_warned_of() {
+    let on = |targets: &str, host: &str| {
+        let doc = rules::parse(&format!("version: 1\ntargets: {targets}\nrules: [{{ id: a, match: {{ {host}method: POST, path: /pay }}, block: {{}} }}]\n")).unwrap();
+        (Engine::file_warnings(&doc), Engine::new(&doc, 1, Instant::now()).unwrap().rule_warnings(&doc.rules))
+    };
+    for (targets, host, warned) in [("[api.localhost]", "host: '*.localhost', ", true), ("[api.localhost]", "host: api.localhost, ", false), ("['*.localhost']", "host: '*.api.localhost', ", false), ("[API.localhost]", "host: api.localhost, ", false), ("[api.localhost]", "", false)] {
+        let (lint, armed) = on(targets, host);
+        assert_eq!(lint, armed, "{targets} {host}");
+        assert_eq!(armed.iter().any(|w| w.contains("acts on api.localhost only")), warned, "{targets} {host}: {armed:?}");
+        assert_eq!(armed.is_empty(), !warned, "{armed:?}");
+    }
+    assert!(on("[]", "host: '*.localhost', ").0.is_empty(), "a session's own targets may fit");
+}
+
+#[test]
+fn what_is_still_to_skip_counts_down_and_a_used_up_change_that_comes_back_is_new() {
+    let (mut e, now) = engine("version: 1\ntargets: [localhost]\nrules: [{ id: a, match: { method: GET, path: /a }, block: {}, limits: { after: 2, times: 1 } }]\n");
+    let get = Request { host: "localhost", method: "GET", path: "/a", ..Default::default() };
+    for start in ["After 2 more, the next GET /a", "After one more, the next GET /a", "The next GET /a"] {
+        assert!(e.rules()[0].says.starts_with(start), "{}", e.rules()[0].says);
+        e.decide(&get, now);
+    }
+    let (rev, arm) = (e.rules_rev, e.rules()[0].arm);
+    assert!(e.rules()[0].spent);
+    e.give_back(arm, now);
+    assert!(!e.rules()[0].spent && e.rules_rev != rev);
 }

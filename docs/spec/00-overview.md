@@ -5,7 +5,7 @@
 1. Fault and mock the HTTPS traffic of **real, unmodified app builds** on Android emulators, real Android
    phones, real iPhones, the iOS Simulator and browsers.
 2. Let tests **arm and disarm faults per step** through a local API, and let AI agents do the same over MCP.
-3. Support **connection-level faults** (reset, hang, truncate, slow drip, TLS failure, HTTP/2 stream reset),
+3. Support **connection-level faults** (reset, close, hang, truncate, slow drip),
    not just status codes.
 4. One **declarative rule format** (YAML or JSON) shared by every client, validated by a JSON Schema.
 5. **Evidence**: a machine-readable summary per run (matches, serves, pass-throughs, blocked writes,
@@ -77,7 +77,8 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 
 - **Target hosts**: hosts the proxy decrypts. Everything else is tunnelled without decryption.
 - **Session**: a named scope for one test or device. Holds armed rules, counters and the flow log. Sessions are
-  isolated by client: its own proxy port, WireGuard peer, source address, or an explicit `X-Fault-Session` header for browsers.
+  isolated by client: its own proxy port, WireGuard peer, source address, or an explicit `X-Fault-Session` header for browsers
+  (a client with a port or peer of its own can't pick another).
 - **Rule**: match → action, with limits. See [01 Rules](01-rules.md).
 - **Scenario**: a named, versioned bundle of rules loaded from a file and armed together.
 - **Expectation**: an assertion about traffic ("POST /x happened once with keys a, b"), checked on demand or at
@@ -109,8 +110,11 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 2. **No blind decryption.** Only `targets` are decrypted. Tunnels to other hosts go to public addresses only
    (never loopback, link-local or private ranges, nor a public address of this machine itself), and resolved addresses are re-checked
    to stop DNS rebinding.
+   Any page open in a browser that goes through fault-proxy can read [fault-proxy's own answers](01-rules.md#respond--answer-locally-never-contact-the-backend), a rule's
+   fixture and the session's name in a 403 included. Use a browser of its own for tests.
 3. **Loopback-only control.** The control API binds to `127.0.0.1` and needs a bearer
    secret from a `0600` file. The proxy listener binds to loopback unless a LAN or WireGuard mode is chosen.
+   `serve --bind 0.0.0.0` has no password: anybody on the network can send traffic through this machine, under its address. For phones, use WireGuard.
 4. **Device changes are journaled.** Anything changed on a device (proxy setting, `adb reverse`, installed CA)
    is written to a journal before it happens. `fault-proxy restore` replays the journal after a crash.
 5. **Redaction.** Flow logs keep method, host, path (as sent), status and outcome: never the query, header values
@@ -144,7 +148,7 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
    device another home has attached since is stale: detach and restore drop it without touching the device. An
    unreadable journal stops attach, detach and restore instead of reading as "nothing to undo". A CA install is
    pending until its link into the slot is confirmed: a pending one, or a file that isn't provably ours, is left in
-   place on undo, and `detach`/`restore` say so and exit 1. shortcut: journals written before this (no
+   place on undo, and `detach`/`restore` say so and exit 1 (`restore` 3 if anything could not be put back). shortcut: journals written before this (no
    `ca_placed` field) count as confirmed, as they did then; an install that crashed before its link under such a
    version can be removed by undo.
 
@@ -159,4 +163,4 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 5. Adapters: npm package with a Mobilewright/Playwright fixture, Maestro snippets.
 6. iOS Simulator: a scoped PAC (built: `simulator attach`), or Proxyman chaining.
 7. **Agent skills** (built: `skills/fault-proxy/SKILL.md`): packaged instructions (Claude Code / Codex `SKILL.md`) that teach an agent the loop: start the
-   daemon, one session per device, arm with `times: 1`, drive the app, `wait_for_flow`, check the UI, `verify`, clean up.
+   daemon, one session per device, `fail`, drive the app, `wait_for_flow`, check the UI, `verify`, clean up.

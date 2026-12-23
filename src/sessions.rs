@@ -1,6 +1,6 @@
 //! Sessions: one per device or test, each with its own engine (rules, counters, expectations) and flow log.
-//! A connection is routed by WireGuard peer, then source address; an `X-Fault-Session` header (browsers) picks a
-//! session per request. Everything else lands in `default`, which always exists.
+//! A connection is routed by its own proxy port or WireGuard peer. Without a session for those, an `X-Fault-Session` header
+//! (browsers) picks one per request, then the source address. Everything else lands in `default`, which always exists.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -85,6 +85,12 @@ pub struct SessionInfo {
     pub flows: u64,
     /// Requests a rule answered, changed, slowed or failed since the session was created or last reset.
     pub faults_served: u64,
+    /// The hosts it reads, `*.example.com` for all below one: its targets, or without any those that its rules name.
+    pub hosts: Vec<String>,
+    /// Another number than before: its rules or their counts have changed. Not for one whose `window_ms` runs out.
+    pub rules_rev: u64,
+    /// Another number than before: a flow was recorded or finished, or the session reset. Not for a request without an answer yet.
+    pub flows_rev: u64,
     /// When the session started, in milliseconds since the Unix epoch. A flow's or mark's `at_ms` counts from here.
     pub started_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -138,6 +144,16 @@ impl Sessions {
         Ok(())
     }
 
+    /// What ending `name` can let out, as simple as `Engine::if_undone`: a host of its own that nobody else reads, or another
+    /// session that lets writes through. Which one its app comes to, by address, header or an open connection, isn't worked out.
+    pub fn if_ended(&self, name: &str) -> Option<String> {
+        let ending = self.map.get(name)?;
+        let others = || self.map.values().filter(|s| s.name != name);
+        let read = |host: &str| others().any(|s| s.engine.target_patterns().any(|r| crate::rules::host_matches(r, host)));
+        let warn = others().any(|s| s.engine.grants_writes()) || ending.engine.target_patterns().any(|h| !read(h));
+        warn.then(|| "Ended, a write may reach the real API.".into())
+    }
+
     /// End a session (not `default`), returning its final flow summary and expectation results.
     pub fn end(&mut self, name: &str) -> Result<Session, String> {
         if name == DEFAULT {
@@ -162,7 +178,7 @@ impl Sessions {
     pub fn list(&self, now: Instant) -> Vec<SessionInfo> {
         self.map
             .values()
-            .map(|s| SessionInfo { name: s.name.clone(), client: s.client.clone(), rules: s.engine.rules().len(), armed: s.engine.armed(now), flows: s.flows.summary().total, faults_served: s.flows.faults_served(), started_ms: s.flows.started_unix_ms(), ttl_secs: s.ttl.map(|t| t.as_secs()), run_id: s.engine.recording.as_ref().map(|r| r.id.clone()) })
+            .map(|s| SessionInfo { name: s.name.clone(), client: s.client.clone(), rules: s.engine.rules().len(), armed: s.engine.armed(now), flows: s.flows.summary().total, faults_served: s.flows.faults_served(), hosts: s.engine.hosts(), rules_rev: s.engine.rules_rev, flows_rev: s.flows.rev(), started_ms: s.flows.started_unix_ms(), ttl_secs: s.ttl.map(|t| t.as_secs()), run_id: s.engine.recording.as_ref().map(|r| r.id.clone()) })
             .collect()
     }
 
@@ -179,18 +195,26 @@ impl Sessions {
             .collect()
     }
 
-    /// The session for a connection: by its own proxy port, WireGuard peer, then source address, else `default`. A header naming an
-    /// existing session wins (for browsers sharing one proxy).
-    pub fn pick(&self, client: &Client, header: Option<&str>) -> String {
-        if let Some(h) = header
-            && self.map.contains_key(h)
-        {
-            return h.to_string();
-        }
+    /// The session made for the proxy port or the WireGuard peer a client comes by.
+    fn own(&self, client: &Client) -> Option<&Session> {
         let by_port = || client.port.and_then(|p| self.map.values().find(|s| s.client.port == Some(p)));
         let by_peer = || client.wireguard_peer.as_deref().and_then(|p| self.map.values().find(|s| s.client.wireguard_peer.as_deref() == Some(p)));
+        by_port().or_else(by_peer)
+    }
+
+    /// The session for a connection: by its own proxy port or WireGuard peer; else by a header naming an existing session (for
+    /// browsers sharing one proxy), then by its source address, else `default`.
+    pub fn pick(&self, client: &Client, header: Option<&str>) -> String {
+        let by_header = || header.and_then(|h| self.map.get(h));
         let by_source = || self.map.values().find(|s| s.client.source == Some(client.source));
-        by_port().or_else(by_peer).or_else(by_source).map_or_else(|| DEFAULT.to_string(), |s| s.name.clone())
+        self.own(client).or_else(by_header).or_else(by_source).map_or_else(|| DEFAULT.to_string(), |s| s.name.clone())
+    }
+
+    /// Why a request is refused whose header names another session than the client's own: that one may allow what its own does
+    /// not. Ignored, a slip in the name would let a test pass under the wrong rules.
+    pub fn barred(&self, client: &Client, header: Option<&str>) -> Option<String> {
+        let (own, other) = (self.own(client)?, self.map.get(header?)?);
+        (own.name != other.name).then(|| format!("the header X-Fault-Session names session {}, but this port or phone belongs to session {}, and can't use another: leave the header out, or go by the main proxy port. It was not sent on", other.name, own.name))
     }
 
     /// Decrypt this host? Yes if any session targets it.
@@ -242,9 +266,9 @@ impl Sessions {
         }
     }
 
-    /// End sessions idle past their ttl (a crashed runner's sessions and ports don't linger). Returns their names. A
+    /// End sessions idle past their ttl (a crashed runner's sessions and ports don't linger). Returns their names, each with what that lets out. A
     /// session someone is streaming is in use: its idle time starts when the last stream closes.
-    pub fn expire(&mut self, now: Instant) -> Vec<String> {
+    pub fn expire(&mut self, now: Instant) -> Vec<(String, Option<String>)> {
         for s in self.map.values_mut().filter(|s| s.flows.streams() > 0) {
             s.last_active = now.max(s.last_active);
         }
@@ -254,7 +278,7 @@ impl Sessions {
             .filter(|s| s.ttl.is_some_and(|ttl| now.saturating_duration_since(s.last_active) > ttl))
             .map(|s| s.name.clone())
             .collect();
-        idle.into_iter().filter(|n| self.end(n).is_ok()).collect()
+        idle.into_iter().filter_map(|n| { let note = self.if_ended(&n); self.end(&n).is_ok().then_some((n, note)) }).collect()
     }
 }
 
@@ -296,9 +320,11 @@ mod tests {
         assert_eq!(s.pick(&other, None), DEFAULT);
         assert_eq!(s.pick(&other, Some("web")), "web");
         assert_eq!(s.pick(&other, Some("missing")), DEFAULT, "an unknown header name falls through");
+        assert_eq!((s.pick(&wg, Some("web")), s.pick(&emu, Some("web"))), ("iphone".into(), "web".into()), "a phone stays in its own; an address may be shared by browsers");
         // Two emulators behind one address, each on its own port; the port beats the shared source address.
         s.create("emu-a", ClientMatch { port: Some(8901), ..Default::default() }, &doc(), None, now).unwrap();
         assert_eq!(s.pick(&Client { port: Some(8901), ..emu.clone() }, None), "emu-a");
+        assert_eq!(s.pick(&Client { port: Some(8901), ..emu.clone() }, Some("web")), "emu-a", "nor does the header take a port's away");
         assert_eq!(s.pick(&Client { port: Some(8899), ..emu }, None), "emu");
     }
 
@@ -334,10 +360,10 @@ mod tests {
         s.create("source", ClientMatch { source: Some("10.0.2.15".parse().unwrap()), ..Default::default() }, &doc(), None, t0).unwrap();
         let later = t0 + DEFAULT_TTL + Duration::from_secs(1);
         s.touch("busy", t0 + DEFAULT_TTL);
-        assert_eq!(s.expire(later), ["idle"]);
+        assert_eq!(s.expire(later), [("idle".to_string(), None)]);
         let names: Vec<String> = s.list(later).into_iter().map(|i| i.name).collect();
         assert_eq!(names, vec!["busy", "default", "forever", "header", "peer", "source"]);
-        assert!(s.expire(later + DEFAULT_TTL * 2).contains(&"busy".to_string()));
+        assert!(s.expire(later + DEFAULT_TTL * 2).contains(&("busy".to_string(), None)));
         assert!(s.get(DEFAULT).is_some(), "default never expires");
     }
 
@@ -369,7 +395,7 @@ mod tests {
         assert!(s.expire(later).is_empty(), "watched");
         drop(stream);
         assert!(s.expire(later + DEFAULT_TTL).is_empty(), "idle since the stream closed, not since the last request");
-        assert_eq!(s.expire(later + DEFAULT_TTL * 2), vec!["watched".to_string()]);
+        assert_eq!(s.expire(later + DEFAULT_TTL * 2), [("watched".to_string(), None)]);
     }
 
     #[test]
@@ -418,4 +444,30 @@ mod tests {
         assert_eq!(s.get("a").unwrap().flows.list()[0].outcome, "throttled-incomplete", "its own instance is updated");
     }
 
+
+    #[test]
+    fn an_ending_warns_when_a_host_is_unread_or_another_session_lets_writes_through() {
+        let now = Instant::now();
+        let of = |yaml: &str| crate::rules::parse(&format!("version: 1\n{yaml}\n")).unwrap();
+        const GRANT: &str = "allow_writes: [{ host: else.example, method: POST, path: /pay }]";
+        let source = |last| ClientMatch { source: Some([10, 0, 0, last].into()), ..Default::default() };
+        for (default, other, ending, warns) in [
+            ("", "", "targets: [localhost, localhost.]", true), // two spellings of one
+            ("", "targets: [localhost., localhost]", "targets: [localhost, LOCALHOST.]", false),
+            ("", "targets: [a.example.com]", "rules: [{ match: { host: '*.example.com' }, block: {} }]", true),
+            ("", "rules: [{ match: { host: '*.example.com' }, block: {} }]", "targets: [a.example.com]", false),
+            ("", "targets: [h.test]", "", false),
+            (GRANT, "targets: [h.test]", "targets: [h.test]", true),
+            ("targets: [h.test]", GRANT, "targets: [h.test]", true), // by the header, though each has a source
+            ("targets: [h.test]", "", &format!("targets: [h.test]\n{GRANT}"), false), // only its own
+        ] {
+            let mut s = Sessions::new(&of(default), 1, now).unwrap();
+            s.create("a", source(2), &of(ending), None, now).unwrap();
+            s.create("b", source(1), &of(other), None, now).unwrap();
+            s.get_mut("a").unwrap().ttl = Some(Duration::from_secs(1));
+            let note = warns.then(|| "Ended, a write may reach the real API.".to_string());
+            assert_eq!(s.if_ended("a"), note, "{default} | {other} | {ending}");
+            assert_eq!(s.expire(now + Duration::from_secs(2)), [("a".to_string(), note)]);
+        }
+    }
 }

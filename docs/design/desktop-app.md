@@ -53,7 +53,7 @@ stops being JSON.
   something on the server is answered by zesty and not sent, so there the sheet names the ones to fill in.
 - Such a request changed to an error stays so until it is undone, because an app may try again by itself. The sheet says so. An error alone is sent with
   an empty answer, so that nothing hidden has to be filled in.
-- A request that a rule sends to another server gets that server's answer changed, and the sheet says that the real API isn't called.
+- A request that a rule sends to another server gets that server's answer changed, and the sheet says which server is called. It doesn't say that the real API isn't: it may be the same one.
 - An edit is dropped only after a question, closing the window included; Cancel, beside Arm, doesn't ask. It stays when the session is reset or
   zesty is restarted, but can't be armed then: flow numbers begin again, so its number may be another request's. Before it arms an edit the app
   checks that the flow still has the edit's method, host and path.
@@ -61,9 +61,21 @@ stops being JSON.
 - It has an id of the app's own, so nobody else's change takes its place, and it takes nobody else's.
 
 **Closing undoes it.** Closing the window or choosing Quit takes back every fault this copy of the app armed, and asks first if one is still
-waiting. Closing again while it asks counts as a yes. Quit from the Dock and logging out can't be asked about: they undo it straight away.
+waiting. Closing again while it asks counts as a yes, for the faults it asked about and no other. Quit from the Dock and logging out can't be asked
+about: they undo it straight away, except a fault that keeps a write from the real API, or may. That one stays armed, and the next start asks.
+**What the app doesn't know, it doesn't undo unasked.** If zesty doesn't answer in time or gives an error or something that isn't zesty's, or is too old to say what undoing lets out
+(before `says`), the app asks with a general sentence, "Undone, a write may reach the real API.", and says why it can't tell more. If nothing listens
+there any more, no rule is left, and the window just closes.
+**An undo without that warning is zesty's decision.** Two rules may keep a write in only together, and two copies of the app may undo one each at the same
+moment. So wherever nobody was told that a write may get out, on quitting, tidying up or an Undo without a question, the app sends `if_safe=1`: refused
+if undoing it could let a write reach the real API, as far as the session shows, and looked at and undone in one step. A refused one stays armed and in the
+list; Undo in the window then asks with zesty's reason, otherwise closing or the next start does. The app first looks for `disarm_if_safe` in zesty's
+features and never sends it without. There the rule stays armed. (0.4.0 and 0.4.1 would refuse it with a 400; the app doesn't rely on that.) What is done with goes one after another.
+**A rule is this window's only by session, id and arm together.** The same id in another session, or armed again by somebody else, is not its own: it is
+shown and undone as somebody's, and closing leaves it. A request tells only the rule's id, so "yours" in the list goes by session and id.
 If that isn't possible, because the app crashed or zesty didn't answer in time, the next opening shows what was left, with Undo. A fault still
-on its way to zesty is waited for, and one that got no answer stays on the list for a minute, as it may yet be armed.
+on its way to zesty is waited for. **One whose arming got no answer isn't this window's:** without the arm from zesty's own reply it can't be told from another rule
+with its id. The sheet says that it may be armed, and it stands in the list of what is armed like anybody's, with an Undo that asks. No undo is ever sent without an arm.
 
 To know its own faults from anyone else's, each open copy keeps a private list of what it armed (session, rule id, host, method, path, never what was typed into an answer) in
 `~/Library/Application Support/dev.zesty.studio/armed`, and holds a lock on it. A list that is locked belongs to a copy that is still open, and
@@ -189,19 +201,25 @@ Done button.
 
 ```mermaid
 flowchart TD
-  Q{{What are you<br/>testing?}} -->|Android emulator| E[Set the proxy<br/>and CA]
+  Q{{What are you<br/>testing?}} -->|Android Emulator| E[Set the proxy<br/>and CA]
   Q -->|iOS Simulator| I[Scoped PAC on<br/>the Mac, CA in<br/>the Simulator]
   Q -->|Browser or tests| B[Its own profile<br/>or test fixture]
+  Q -->|BrowserStack| K[Its Local program,<br/>CA uploaded once]
   Q -->|Real phone| W[WireGuard, or<br/>the Wi-Fi proxy<br/>if you pick it]
   W --> C[Install and<br/>trust the CA]
   E --> R{{Decrypted<br/>request seen?}}
   I --> R
   B --> R
+  K --> R
   C --> R
   R -->|yes| Y[Ready: suggest<br/>a first fault]
   R -->|not yet| N[Show which step<br/>has no evidence]
   N --> R
 ```
+
+**Built:** the first screen of a session that has had no request yet. It has the six choices, the steps with their commands and what is good to know,
+with the session's own name, port, phone and address filled in. What this session can't do is faded, and says why and what to do instead. A phone's own session opens on
+its phone. The page only shows commands and runs none. A BrowserStack access key is never asked for: the command says `YOUR_ACCESS_KEY`.
 
 The Simulator's route changes a Mac setting, on the terms of [0006](../decisions/0006-scoped-pac-for-the-simulator.md). The guide must
 say that macOS sends requests straight to the real API if the daemon dies, with no faults and no write block.
@@ -277,14 +295,14 @@ text colour, so it stands out on any background. An outcome the app doesn't know
 | rewritten | `rewritten` | A real answer, changed on the way back | Two halves, slipped | `--srv` |
 | rewrite skipped | `rewrite-skipped` | The change could not be made, so the app got the real answer, untouched | Two halves, not slipped, outline | `--srv` |
 | rewrite failed | `rewrite-failed` | The change could not be made, and the rule says to fail then: the app got a 502 | One half left, the other crossed out | `--srv` |
-| rerouted | `rerouted` | A rule sent it to another server instead of the real API | Turning arrow | `--srv` |
+| rerouted | `rerouted` | A rule sent it to the server that it names | Turning arrow | `--srv` |
 | slowed | `throttled` | A real answer, sent slowly | Drop | `--thr` |
 | slowing | `throttled-pending` | A real answer, being sent slowly now | Drop, dripping | `--thr` |
-| slowed, cut short | `throttled-incomplete` | The slow answer ended early: the app left, or the real API broke off | Drop, sliced off above a dotted outline | `--thr` |
+| slowed, cut short | `throttled-incomplete` | The slow answer ended early: the app left, or the server broke off | Drop, sliced off above a dotted outline | `--thr` |
 | blocked | `blocked` | zesty refused to send it on | Stop sign with a bar | `--blk` |
 | refused | `refused` | zesty would not connect to that address | Shield with a cross | `--blk` |
 | failed | `failed:<kind>` | zesty broke this one on purpose | Diamond, cracked in two | `--fal` |
-| API error | `upstream-error` | The real API could not be reached | Warning triangle, outline | `--muted` |
+| API error | `upstream-error` | The real API could not be reached, or the server that a rule sends it to: then that one is named | Warning triangle, outline | `--muted` |
 | tunnelled | `tunnelled` | Not a host this session tests, so it passed by unread | Pipe, outline | `--muted` |
 | tunnel closed | `tunnelled-closed` | zesty cut an unread connection, so that it can read the next one | Capped pipe | `--muted` |
 | app gave up | `abandoned` | The app stopped waiting before it had an answer | Hourglass, outline | `--muted` |
@@ -299,6 +317,28 @@ Only what is still happening moves:
 | A response is being slowed | Drips, until the last byte is sent |
 | A request has no answer yet | The ring turns |
 | A row has just arrived | One pop and one ring, then still. In a burst, only the newest row |
+
+## Switching devices
+
+A list at the side, one row for each session: the kind of device, its own name, the session's name (commands need it), whether it is connected or when it last was, and how many
+rules still wait there. `default` comes last, and only if it is open or something uses it. Rows never change places: a new one joins at the end. A small square on the icon says
+that a session that isn't open has new requests. ⌘1 to ⌘9 and the arrow keys switch, and an edit that isn't armed is asked about first. "Connect a device" opens the
+first screen again, with a way back. Below 760 px, folded by hand, or beside an open sheet in a window under 1120 px, only the icons are left.
+All of it comes from three requests every two seconds, however many sessions there are, and none of them keeps a session from expiring.
+
+## What is armed
+
+"4 armed" at the top (it is there while the session has any rule, used-up ones too) opens a list of every rule in the session, whoever armed it: one plain sentence, the same that `fail`, the MCP server and `rules armed` say, who armed it, how
+often it was used, and which request used it last. Rules that do nothing any more, used up or out of time, stand below. **Undo** works at once for a rule of this window. It asks first, and says why, for one from a rules file or from somebody
+else, and for any rule that keeps a write from the real API, with the daemon's own reason (`if_undone`). The Undo that stands there right after arming asks the same way for such a rule, and for one that couldn't be looked at. Closing the app, which undoes its own, says it too. A used-up rule of the app's own is taken away by itself, but not one that still keeps writes in: that one stays until the app is closed. **When the app can't ask,** as it is quit from the Dock, by logging out or by a crash, such a rule, or one it couldn't look at, stays armed and the next start asks about it; until then `rules armed` shows it, armed by zesty Studio. The others are undone; after a crash the next start shows them, with Undo. It undoes only the arming that was on screen. Who armed a rule is what a program calls itself: a label, no proof.
+
+A request that has no answer yet stands above the list, with how long it has waited and the rule that holds it.
+
+## Buttons
+
+All have one style, in `App.svelte`. Under the pointer orange rises from below and the button's icon makes one small move; pressed, the button gives. A list to pick from fills the
+same way. With Reduce Motion only the colours change. The keyboard ring stands 2 px off the button, so it is seen on an orange one too. A button that can't be used is faded
+and doesn't move. Icons are hidden from screen readers: a button that is only an icon has a name. **In the list of requests nothing moves:** a row changes its ground, no more.
 
 ## The mark, and when it moves
 

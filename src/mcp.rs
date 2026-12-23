@@ -30,6 +30,15 @@ pub struct FlowId {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ShowPerson {
+    /// One request, by its flow id.
+    pub flow: Option<u64>,
+    /// Or a search: words in the path, method, status or outcome.
+    pub search: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct FlowGet {
     /// A flow id from flows_list.
     pub flow: u64,
@@ -132,7 +141,7 @@ pub struct NewSession {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct Document {
-    /// A rules document (YAML or JSON), as in docs/spec/01-rules.md.
+    /// A rules document, YAML or JSON. Its format: `rules_lint` with an empty one.
     pub document: String,
 }
 
@@ -140,7 +149,7 @@ pub struct Document {
 pub struct ArmRule {
     /// One rule: `{"id"?, "match": {...}, "respond"|"forward"|"fail"|"throttle"|"block"|"pass": ..., "limits"?: {...}}`.
     pub rule: Value,
-    /// `first` (default) overrides everything armed earlier; `last` adds a fallback.
+    /// Default: ahead of everything, but behind a `fail` if it lets the request go on. `first`: ahead of that too. `last`: a fallback.
     pub position: Option<Position>,
 }
 
@@ -153,13 +162,17 @@ pub enum Position {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct RuleId {
-    /// The id `rule_arm` or a shortcut returned.
-    pub id: String,
+pub struct Undo {
+    /// A rule's id, as arming it returned.
+    pub id: Option<String>,
+    /// Instead: the name of a check (`expect_add`). All of that name go.
+    pub check: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct FlowsQuery {
+    /// Also connections that passed by unread, such as the phone's own.
+    pub all: Option<bool>,
     /// Newest first; default 20, max 1000.
     pub limit: Option<u32>,
     pub host: Option<String>,
@@ -192,13 +205,11 @@ pub struct RulesExplain {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct WaitForFlow {
-    /// Only that requests arrived, also ones still held or unanswered; takes `count` and `timeout_ms` only. A match as in rules, with
-    /// headers, query and body: `{"path": "/v1/bills", "headers"?: {...}}`.
+    /// Only that they arrived: takes `count` and `timeout_ms` only. A match as in rules: `{"path": "/v1/bills", "headers"?: {...}}`.
     #[serde(rename = "match")]
     pub matcher: Option<Value>,
     /// The rule that should have handled it (its id).
     pub rule: Option<String>,
-    /// The API host (in a session with several targets, the same path on another host doesn't count).
     pub host: Option<String>,
     pub status: Option<u16>,
     /// e.g. `served`, `forwarded`, `failed:reset`, `throttled`.
@@ -206,10 +217,9 @@ pub struct WaitForFlow {
     /// Rules path syntax: `{name}` one segment, `**` the rest.
     pub path: Option<String>,
     pub method: Option<String>,
-    /// Only flows after this flow id (a log position).
+    /// Only flows after this flow id.
     pub since: Option<u64>,
-    /// Only requests that started after this mark (`flow_mark`, taken right before the action you're checking):
-    /// a background request already in flight can't stand in for it.
+    /// Only requests that started after this `flow_mark`, so that one already under way doesn't count.
     pub after: Option<u64>,
     /// How many to wait for (default 1).
     pub count: Option<u64>,
@@ -222,6 +232,25 @@ pub struct Expectations {
     /// A list of `{"name", "match", "count", "body_keys"?, "within_ms"?}`.
     pub expectations: Value,
 }
+
+/// All a rules document can hold, for an agent that has no other page to read. A test parses it.
+pub const FORMAT: &str = r#"version: 1
+targets: [api.example.com]            # hosts to read: names only
+allow_writes: [{ method: POST, path: /v1/drafts }]   # writes that may reach the API
+rules:                                # the first match wins; one action each
+  - id: bills-down
+    match: { host: api.example.com, method: GET, path: "/v1/accounts/{id}/bills" }   # {id}: one segment; /** at the end: the rest. Or path_regex
+    respond: { status: 503, body: { error: down } }   # or body_text; headers, delay_ms; or sequence: [{ status: 503 }, { status: 200 }]
+    limits: { times: 1 }              # or after, probability, window_ms
+  - match: { path: /v1/pay, query: { q: a }, headers: { x-key: { regex: ".+" } }, body: [{ pointer: /amount, equals: 5 }] }   # body: or exists, fields
+    fail: { kind: reset }             # close, malformed; hang with for_ms, truncate with after_bytes, slow_body with bytes_per_sec
+  - match: { path: /v1/user }
+    forward: { delay_ms: 500, rewrite: { status: 200, merge: { name: Ann }, set: [{ pointer: /tags, value: [] }] } }   # or to: "http://localhost:3000"
+  - match: { path: "/v1/**" }
+    throttle: { latency_ms: 300, down_kbps: 256 }   # or block: { status: 403 }, or pass: true
+expect:                               # checks, as for expect_add; `verify` looks at them
+  - { name: paid once, match: { method: POST, path: /v1/pay }, count: 1 }   # or count: { min: 1, max: 3 }; within_ms, body_keys
+"#;
 
 /// What an armed rule is, without the values it may carry: the match's host, method and path (header and query
 /// names only, body pointers only), the action's kind and status, and its limits. No header values, no bodies.
@@ -263,44 +292,6 @@ pub struct Target {
     pub host: Option<String>,
     /// Stop after this many hits (e.g. 1 to fail once, then recover).
     pub times: Option<u64>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct FaultStatus {
-    #[serde(flatten)]
-    pub target: Target,
-    /// HTTP status to answer with, e.g. 500, 503, 429.
-    pub status: u16,
-    /// Optional JSON body.
-    pub body: Option<Value>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct FaultDelay {
-    #[serde(flatten)]
-    pub target: Target,
-    pub ms: u64,
-    /// `request` (before forwarding, default) or `response` (after the upstream answers).
-    pub phase: Option<Phase>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-#[schemars(inline)]
-pub enum Phase {
-    Request,
-    Response,
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct FaultConnection {
-    #[serde(flatten)]
-    pub target: Target,
-    /// reset | close | hang | truncate | slow_body | malformed
-    pub kind: String,
-    pub after_bytes: Option<u64>,
-    pub bytes_per_sec: Option<u64>,
-    pub for_ms: Option<u64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -382,7 +373,13 @@ impl FaultProxyMcp {
     async fn api(&self, method: &str, path: &str, body: Option<String>) -> Result<CallToolResult, McpError> {
         match self.client.call(method, path, body.as_deref()).await {
             Ok((status, value)) if (200..300).contains(&status) => Ok(CallToolResult::structured(value)),
-            Ok((_, value)) => Ok(CallToolResult::structured_error(value)),
+            Ok((status, mut value)) => {
+                // It ended meanwhile, perhaps by somebody else's hand.
+                if status == 404 && value["detail"] == json!(format!("no session {}", self.current())) {
+                    value["detail"] = json!(format!("the session {} has ended: choose another with session_use (session_list names them)", self.current()));
+                }
+                Ok(CallToolResult::structured_error(value))
+            }
             Err(e) => Err(McpError::internal_error(format!("{e:#}"), None)),
         }
     }
@@ -403,7 +400,11 @@ impl FaultProxyMcp {
 
     async fn arm(&self, rule: Map<String, Value>, position: Option<Position>) -> Result<CallToolResult, McpError> {
         let rule = Value::Object(rule);
-        let q = if matches!(position, Some(Position::Last)) { "?position=last" } else { "" };
+        let q = match position {
+            Some(Position::First) => "?position=first",
+            Some(Position::Last) => "?position=last",
+            None => "",
+        };
         match self.client.call("POST", &format!("{}/rules{q}", self.s()), Some(&rule.to_string())).await {
             Ok((status, value)) if (200..300).contains(&status) => {
                 let mut out = json!({"id": value["id"], "session": self.current(), "armed": rule_summary(&rule)});
@@ -418,13 +419,17 @@ impl FaultProxyMcp {
         }
     }
 
-    #[tool(description = "Sessions: one per device or test, each with its own rules, counters and flows. Lists them and which one this connection uses.", annotations(read_only_hint = true, open_world_hint = false))]
+    #[tool(description = "The sessions, one per device or test, each with its own rules and requests, and which one you are on.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn session_list(&self) -> Result<CallToolResult, McpError> {
         let list = self.client.ok("GET", "/v1/sessions", None).await.map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
-        Ok(CallToolResult::structured(json!({"current": self.current(), "sessions": list["sessions"]})))
+        let current = self.current();
+        if list["sessions"].as_array().is_some_and(|all| all.iter().any(|s| s["name"] == current)) {
+            return Ok(CallToolResult::structured(json!({"current": current, "sessions": list["sessions"]})));
+        }
+        Ok(CallToolResult::structured(json!({"current": null, "note": format!("session {current} has ended: choose another with session_use"), "sessions": list["sessions"]})))
     }
 
-    #[tool(description = "Start a session that claims one device's traffic (a WireGuard peer, a source IP or a port of its own), so its faults and counts stay separate from other devices. Switches this connection to it unless `use` is false.", annotations(open_world_hint = false))]
+    #[tool(description = "Start a session that claims one device's traffic (a WireGuard peer, a source IP or a port of its own), and switch to it unless `use` is false.", annotations(open_world_hint = false))]
     async fn session_create(&self, Parameters(p): Parameters<NewSession>) -> Result<CallToolResult, McpError> {
         Self::named(&p.name)?;
         let health = self.client.ok("GET", "/v1/health", None).await.map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
@@ -447,7 +452,7 @@ impl FaultProxyMcp {
         Ok(result)
     }
 
-    #[tool(description = "Make every other tool act on this session (it must exist).", annotations(idempotent_hint = true, open_world_hint = false))]
+    #[tool(description = "Make every other tool act on this session. The reply names its hosts (`targets`), rules and checks.", annotations(idempotent_hint = true, open_world_hint = false))]
     async fn session_use(&self, Parameters(p): Parameters<SessionName>) -> Result<CallToolResult, McpError> {
         let result = self.api("GET", &format!("/v1/sessions/{}", Self::named(&p.name)?), None).await?;
         if result.is_error != Some(true)
@@ -458,7 +463,7 @@ impl FaultProxyMcp {
         Ok(result)
     }
 
-    #[tool(description = "End a session: returns its final summary and expectation results, and frees its device for `default`. This connection falls back to `default` if it was using it.", annotations(destructive_hint = true, open_world_hint = false))]
+    #[tool(description = "End a session: returns its final summary and expectation results, and frees its device for `default`. A `note`: a real write can follow. This connection falls back to `default` if it was using it.", annotations(destructive_hint = true, open_world_hint = false))]
     async fn session_end(&self, Parameters(p): Parameters<SessionEnd>) -> Result<CallToolResult, McpError> {
         let name = Self::named(&p.name)?;
         // Staged before ending, so a bad path fails while the session still exists; dropped (removed) on any failure.
@@ -494,17 +499,12 @@ impl FaultProxyMcp {
         if p.run_id.is_some() {
             out["run"] = v["run"].take();
         }
-        if let (Some(path), Some(staged)) = (&p.har_path, staged) {
-            let share = p.har_share == Some(true);
-            let written = match har.ok_or("the daemon returned no HAR (is it older than this client?)").and_then(|h| crate::client::har_problem(&h, share).map_or(Ok(h), Err)) {
-                Ok(h) => serde_json::to_string_pretty(&h).map_err(|e| e.to_string()).and_then(|t| staged.publish(&(t + "\n")).map_err(|e| e.to_string())),
-                Err(why) => Err(why.to_string()),
-            };
-            if let Err(e) = written {
-                // The summary is kept; only the file is missing.
-                out["detail"] = json!(format!("{path}: {e}"));
-                return Ok(CallToolResult::structured_error(out));
-            }
+        if let (Some(path), Some(staged)) = (&p.har_path, staged)
+            && let Err(e) = staged.publish_har(har.as_ref(), p.har_share == Some(true))
+        {
+            // The summary is kept; only the file is missing.
+            out["detail"] = json!(format!("{path}: {e}"));
+            return Ok(CallToolResult::structured_error(out));
         }
         Ok(CallToolResult::structured(out))
     }
@@ -523,16 +523,29 @@ impl FaultProxyMcp {
         self.cut(&format!("/v1/runs/{}", p.id), "flows", |flows| drop(flows.drain(..flows.len().saturating_sub(p.flows.unwrap_or(0)))), "flows_left_out").await
     }
 
-    #[tool(description = "The devices this daemon knows, and what their traffic has shown: whether requests from each were read, or its app refused the certificate. Changes nothing.", annotations(read_only_hint = true, open_world_hint = false))]
+    #[tool(description = "The devices this daemon knows, and what their traffic has shown: whether requests from each were read, or its app refused the certificate. Their own names stay out. Changes nothing.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn devices_list(&self) -> Result<CallToolResult, McpError> {
-        self.api("GET", "/v1/devices", None).await
+        let mut result = self.api("GET", "/v1/devices", None).await?;
+        // A phone is often named after its owner, and what an agent reads leaves this machine.
+        if let Some(v) = &mut result.structured_content
+            && let Some(devices) = v.get_mut("devices").and_then(Value::as_array_mut)
+        {
+            devices.iter_mut().filter_map(Value::as_object_mut).for_each(|d| drop(d.remove("names")));
+            return Ok(CallToolResult::structured(v.take()));
+        }
+        Ok(result)
     }
 
-    #[tool(description = "Pre-flight checks on this machine (daemon, CA, the Mac's proxy and firewall, Android devices' proxy settings, WireGuard peer endpoints), each ok/warn/fail with a one-line fix. Run it first when a device gets no traffic or every request fails.", annotations(read_only_hint = true, open_world_hint = false))]
+    #[tool(description = "Checks on this machine (daemon, CA, the Mac's proxy and firewall, devices' proxy settings, WireGuard), each with a fix. First thing to do when a device gets no traffic or every request fails.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn doctor(&self) -> Result<CallToolResult, McpError> {
         let binary = std::env::current_exe().unwrap_or_default();
         let checks = crate::doctor::run(&crate::client::config_dir(), Ok(&self.client), &binary).await;
         Ok(CallToolResult::structured(crate::doctor::as_json(checks)))
+    }
+
+    #[tool(description = "Show the person this session in zesty Studio, the app beside you: one flow, or a search. For what they should look at themselves, not for each step.", annotations(open_world_hint = false))]
+    async fn show(&self, Parameters(p): Parameters<ShowPerson>) -> Result<CallToolResult, McpError> {
+        self.api("POST", "/v1/show", Some(json!(crate::show::Show { session: self.current(), flow: p.flow, search: p.search }).to_string())).await
     }
 
     #[tool(description = "One flow by id, with a cURL command for its method and path (the query, headers and body are never kept, so add what the API needs).", annotations(read_only_hint = true, open_world_hint = false))]
@@ -557,7 +570,7 @@ impl FaultProxyMcp {
         self.api("POST", &format!("{}/capture", self.s()), Some(json!({"on": p.on, "turn": p.turn}).to_string())).await
     }
 
-    #[tool(description = "Change a flow's answer for the app's next request like it: another status, or an edited body. A read still goes to the API and gets its answer with your edits; a write is answered here and not sent. `note` says what happens next. Undo with rule_disarm.", annotations(open_world_hint = false))]
+    #[tool(description = "One real answer you have seen, edited by hand, for the next request like it: a read still goes to the API and gets your edits, a write is answered here and not sent. `note` says what happens. A browser may repeat a request by itself and use it up. Undo: rule_disarm.", annotations(open_world_hint = false))]
     async fn change_answer(&self, Parameters(p): Parameters<ChangeAnswer>) -> Result<CallToolResult, McpError> {
         let mut body = json!({"arm": p.arm != Some(false)});
         if let Some(b) = p.body {
@@ -582,20 +595,16 @@ impl FaultProxyMcp {
         Ok(result)
     }
 
-    #[tool(description = "Write this session's flows to a local HAR 1.2 file (method, URL, status, timing, outcome and rule per request; captured bodies only, already redacted; no header values). Returns the path and entry count, not the HAR.", annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false))]
+    #[tool(description = "Write this session's requests to a new local HAR 1.2 file: no header values, and only bodies that were kept, masked. Returns the path and the number of entries.", annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false))]
     async fn har_export(&self, Parameters(p): Parameters<HarExport>) -> Result<CallToolResult, McpError> {
         let staged = stage_new(&p.path)?;
         let share = if p.share == Some(true) { "?share=1" } else { "" };
         let har = self.client.ok("GET", &format!("{}/har{share}", self.s()), None).await.map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
-        if let Some(why) = crate::client::har_problem(&har, p.share == Some(true)) {
-            return Err(McpError::internal_error(format!("{why}; nothing was written"), None));
-        }
-        let text = serde_json::to_string_pretty(&har).map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        staged.publish(&(text + "\n")).map_err(|e| McpError::internal_error(format!("write {}: {e}", p.path), None))?;
-        Ok(CallToolResult::structured(json!({"path": p.path, "entries": har["log"]["entries"].as_array().map_or(0, Vec::len)})))
+        let entries = staged.publish_har(Some(&har), p.share == Some(true)).map_err(|why| McpError::internal_error(format!("{} was not written: {why}", p.path), None))?;
+        Ok(CallToolResult::structured(json!({"path": p.path, "entries": entries})))
     }
 
-    #[tool(description = "A kept answer (see capture_set) as a respond rule with the body inline (sensitive keys masked). Arm it with rule_arm to give the app that answer from here on.", annotations(read_only_hint = true, open_world_hint = false))]
+    #[tool(description = "A kept answer (see capture_set) as a rule that always gives it, for rule_arm: to freeze an answer, not to change one.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn fixture_from_flow(&self, Parameters(p): Parameters<FlowId>) -> Result<CallToolResult, McpError> {
         // A real path may hold `{x}` or `*`, which mean something in a rule's `path`.
         let matcher = |c: &Value| match c["path"].as_str().and_then(|p| crate::change::literal(p, |_| false)) {
@@ -612,7 +621,7 @@ impl FaultProxyMcp {
         }
     }
 
-    #[tool(description = "Daemon health (version, proxy address, CA fingerprint), and this session's `summary`: counts per outcome and rule, rule hits, and expectation results.", annotations(read_only_hint = true, open_world_hint = false))]
+    #[tool(description = "What this session has seen so far: counts by outcome and by rule, and its checks.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn status(&self) -> Result<CallToolResult, McpError> {
         let health = self.client.ok("GET", "/v1/health", None).await.map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
         let summary = self.api("GET", &format!("{}/summary", self.s()), None).await?;
@@ -620,17 +629,24 @@ impl FaultProxyMcp {
             return Ok(summary);
         }
         let other = other_version(&health);
-        let mut out = json!({"health": health, "summary": summary.structured_content});
+        let mut out = json!({"version": health["version"], "proxy": health["proxy"], "summary": summary.structured_content});
         other.into_iter().for_each(|o| warn(&mut out, o));
         Ok(CallToolResult::structured(out))
     }
 
-    #[tool(description = "Validate a rules document without arming it. Returns problems, each naming its rule.", annotations(read_only_hint = true, open_world_hint = false))]
+    #[tool(description = "Check a rules document without arming it. With mistakes, or an empty document, the reply shows the whole format.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn rules_lint(&self, Parameters(p): Parameters<Document>) -> Result<CallToolResult, McpError> {
-        self.api("POST", "/v1/lint", Some(p.document)).await
+        if p.document.trim().is_empty() {
+            return Ok(CallToolResult::structured(json!({"format": FORMAT})));
+        }
+        let mut result = self.api("POST", "/v1/lint", Some(p.document)).await?;
+        if let Some(v) = result.structured_content.as_mut().filter(|v| v["valid"] == false) {
+            v["format"] = json!(FORMAT);
+        }
+        Ok(result)
     }
 
-    #[tool(description = "Arm one rule. Returns its id (to disarm) and a summary of what was armed (match, action, status, limits; no header values or bodies).", annotations(open_world_hint = false))]
+    #[tool(description = "Arm one rule by hand (its format: `rules_lint` with an empty document). Returns its id and a summary without header values or bodies.", annotations(open_world_hint = false))]
     async fn rule_arm(&self, Parameters(p): Parameters<ArmRule>) -> Result<CallToolResult, McpError> {
         match p.rule {
             Value::Object(m) => self.arm(m, p.position).await,
@@ -638,30 +654,38 @@ impl FaultProxyMcp {
         }
     }
 
-    #[tool(description = "Armed rules with match counts, hits and remaining limits.", annotations(read_only_hint = true, open_world_hint = false))]
+    #[tool(description = "The armed rules in the order they are tried: what each still does in a sentence (`says`), who armed it (`by`), how often it matched and fired. `if_undone`: a write may be real then.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn rule_list(&self) -> Result<CallToolResult, McpError> {
         // From the session's own reply: `/rules` also holds each rule, whose fixtures don't belong in an agent's context.
-        match self.client.call("GET", &self.s(), None).await {
-            Ok((200, session)) => Ok(CallToolResult::structured(json!({"rules": session["rules"]}))),
-            Ok((_, value)) => Ok(CallToolResult::structured_error(value)),
-            Err(e) => Err(McpError::internal_error(format!("{e:#}"), None)),
+        let mut result = self.api("GET", &self.s(), None).await?;
+        if result.is_error != Some(true) && let Some(v) = &mut result.structured_content {
+            let all = v["if_all_undone"].take();
+            *v = json!({"rules": v["rules"]});
+            if !all.is_null() {
+                v["if_all_undone"] = all;
+            }
+            v["rules"].as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut).for_each(|r| r.retain(|k, v| !matches!(k.as_str(), "arm" | "real_after") && !v.is_null()));
         }
+        Ok(result)
     }
 
-    #[tool(description = "Disarm one rule by id.", annotations(idempotent_hint = true, open_world_hint = false))]
-    async fn rule_disarm(&self, Parameters(p): Parameters<RuleId>) -> Result<CallToolResult, McpError> {
-        if !crate::rules::valid_id(&p.id) {
-            return Err(McpError::invalid_params(format!("no armed rule has the id {:?}", p.id), None));
-        }
-        self.api("DELETE", &format!("{}/rules/{}", self.s(), p.id), None).await
+    #[tool(description = "Undo one rule by id, or take back the checks of a name. `rule_list` says with `if_undone` when a real write could follow: ask the person first.", annotations(idempotent_hint = true, open_world_hint = false))]
+    async fn rule_disarm(&self, Parameters(p): Parameters<Undo>) -> Result<CallToolResult, McpError> {
+        let path = match (p.id, p.check) {
+            (Some(id), None) if crate::rules::valid_id(&id) => format!("rules/{id}"),
+            (Some(id), None) => return Err(McpError::invalid_params(format!("no armed rule has the id {id:?}"), None)),
+            (None, Some(name)) => format!("expect?{}", crate::client::query(&[("name", Some(name))])),
+            _ => return Err(McpError::invalid_params("give either a rule's `id` or a `check`'s name", None)),
+        };
+        self.api("DELETE", &format!("{}/{path}", self.s()), None).await
     }
 
-    #[tool(description = "Disarm every rule in the session.", annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
+    #[tool(description = "Disarm every rule in the session. Checks stay. `note`: a real write can follow.", annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     async fn rule_disarm_all(&self) -> Result<CallToolResult, McpError> {
         self.api("DELETE", &format!("{}/rules", self.s()), None).await
     }
 
-    #[tool(description = "Arm every rule and expectation in a rules document (YAML or JSON).", annotations(open_world_hint = false))]
+    #[tool(description = "Arm every rule and check in a rules document.", annotations(open_world_hint = false))]
     async fn scenario_arm(&self, Parameters(p): Parameters<Document>) -> Result<CallToolResult, McpError> {
         let mut result = self.api("POST", &format!("{}/scenarios", self.s()), Some(p.document)).await?;
         if result.is_error != Some(true)
@@ -678,13 +702,15 @@ impl FaultProxyMcp {
         self.api("POST", &format!("{}/reset", self.s()), None).await
     }
 
-    #[tool(description = "Recent flows (newest first): host, method, path, status, outcome, rule. Never bodies or header values.", annotations(read_only_hint = true, open_world_hint = false))]
+    #[tool(description = "The session's requests, newest first: method, path, status, outcome, rule. `waiting`: those without an answer yet, and the rule that may hold them. Never bodies or header values.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn flows_list(&self, Parameters(p): Parameters<FlowsQuery>) -> Result<CallToolResult, McpError> {
+        // Only a request that was read has a path.
+        let read = p.all != Some(true) && p.path.is_none() && p.outcome.is_none();
         let q = crate::client::query(&[
             ("limit", Some(p.limit.unwrap_or(20).min(1000).to_string())),
             ("host", p.host),
             ("outcome", p.outcome),
-            ("path", p.path),
+            ("path", if read { Some("/**".into()) } else { p.path }),
             ("method", p.method),
             ("status", p.status.map(|s| s.to_string())),
             ("rule", p.rule),
@@ -694,10 +720,17 @@ impl FaultProxyMcp {
         for flow in result.structured_content.iter_mut().filter_map(|v| v["flows"].as_array_mut()).flatten().filter_map(Value::as_object_mut) {
             flow.retain(|_, v| !v.is_null());
         }
+        if read && let Some(v) = &mut result.structured_content && v["flows"].as_array().is_some_and(Vec::is_empty) {
+            let other = self.client.ok("GET", &format!("{}/flows?limit=1000", self.s()), None).await.ok();
+            let unread = other.iter().filter_map(|v| v["flows"].as_array()).flatten().filter(|f| f["path"].is_null()).count();
+            if unread > 0 {
+                v["unread"] = json!(format!("{unread} connections passed by unread or were refused: see them with `all`"));
+            }
+        }
         Ok(result)
     }
 
-    #[tool(description = "Block until flows with a final outcome match (rule, status, outcome, path, method): proof the fault you armed was served, or that the retry was forwarded. Counts from the last arm or reset. Do this before claiming the UI shows a fault. With `match`: until such requests have arrived, whatever they get.", annotations(read_only_hint = true, open_world_hint = false))]
+    #[tool(description = "Block until requests like this were answered: by the rule you armed (proof that your fault was served), or as the retry that got through. Gives their rows, or in the end what came instead. Counts from the last arm or reset. Do it before you say that the screen shows a fault, then look at the screen: it may lag. **With `match` it returns as soon as such a request arrives,** answered or not.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn wait_for_flow(&self, Parameters(p): Parameters<WaitForFlow>) -> Result<CallToolResult, McpError> {
         let (count, timeout_ms) = (p.count.unwrap_or(1), p.timeout_ms.unwrap_or(10_000).min(120_000));
         if let Some(matcher) = p.matcher {
@@ -719,15 +752,23 @@ impl FaultProxyMcp {
             ("count", Some(count.to_string())),
             ("timeout_ms", Some(timeout_ms.to_string())),
         ]);
-        self.api("POST", &format!("{}/flows/wait?{q}", self.s()), None).await
+        let mut result = self.api("POST", &format!("{}/flows/wait?{q}", self.s()), None).await?;
+        // The rows themselves, short: an id alone costs a second call.
+        if let Some(v) = &mut result.structured_content
+            && let Some(Value::Array(mut rows)) = v.as_object_mut().and_then(|o| o.remove("rows"))
+        {
+            rows.iter_mut().filter_map(Value::as_object_mut).for_each(|r| r.retain(|k, v| !v.is_null() && !matches!(k.as_str(), "host" | "at_ms")));
+            v["flows"] = Value::Array(rows);
+        }
+        Ok(result)
     }
 
-    #[tool(description = "A mark in the session's time: take it right before an action (a tap, a retry), then wait_for_flow with `after` set to it counts only requests that started after it.", annotations(read_only_hint = true, open_world_hint = false))]
+    #[tool(description = "The present moment: take it right before a tap or a retry, then wait_for_flow with `after` counts only what started later.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn flow_mark(&self) -> Result<CallToolResult, McpError> {
         self.api("POST", &format!("{}/mark", self.s()), None).await
     }
 
-    #[tool(description = "Which rule would handle a request, and why the others don't (which part of their match failed, the write policy, whether the host is decrypted). For a flow already seen, by the rules armed now; or for any request, by a document. Sends, arms and counts nothing.", annotations(read_only_hint = true, open_world_hint = false))]
+    #[tool(description = "Which rule would handle a request, and why the others don't. For a flow already seen, by the rules armed now; or for any request, by a document. Sends, arms and counts nothing.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn rules_explain(&self, Parameters(p): Parameters<RulesExplain>) -> Result<CallToolResult, McpError> {
         let (document, method, url) = match (p.flow, p.document, p.method, p.url) {
             (Some(flow), None, None, None) if p.headers.is_none() && p.body.is_none() => return self.api("GET", &format!("{}/flows/{flow}/explain", self.s()), None).await,
@@ -739,12 +780,18 @@ impl FaultProxyMcp {
         Ok(CallToolResult::structured(out))
     }
 
-    #[tool(description = "Add expectations (checked by `verify`). Results report counts and pass/fail only.", annotations(open_world_hint = false))]
+    #[tool(description = "Add checks (a document's `expect`), for `verify`. They count from now on.", annotations(open_world_hint = false))]
     async fn expect_add(&self, Parameters(p): Parameters<Expectations>) -> Result<CallToolResult, McpError> {
-        self.api("POST", &format!("{}/expect", self.s()), Some(p.expectations.to_string())).await
+        let mut result = self.api("POST", &format!("{}/expect", self.s()), Some(p.expectations.to_string())).await?;
+        // Before anything has happened, a check has neither passed nor failed: `verify` says.
+        if let Some(v) = result.structured_content.as_mut().filter(|v| v["expectations"].is_array()) {
+            v["expectations"].as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut).for_each(|e| drop(e.remove("passed")));
+            return Ok(CallToolResult::structured(v.take()));
+        }
+        Ok(result)
     }
 
-    #[tool(description = "Check every expectation now. `passed` is null when there are none: nothing was checked. `requests` 0 means the app never reached this session, so an expectation of none proves nothing.", annotations(read_only_hint = true, open_world_hint = false))]
+    #[tool(description = "Look at every check now. `passed` is null without any. With `requests` 0 the app never reached this session, so a check for none proves nothing.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn verify(&self) -> Result<CallToolResult, McpError> {
         let mut result = self.api("POST", &format!("{}/verify", self.s()), None).await?;
         if let Some(v) = &mut result.structured_content
@@ -762,39 +809,22 @@ impl FaultProxyMcp {
         Ok(result)
     }
 
-    #[tool(description = "Shortcut: answer matching requests with an HTTP status (and optional JSON body) without contacting the backend.", annotations(open_world_hint = false))]
-    async fn fault_status(&self, Parameters(p): Parameters<FaultStatus>) -> Result<CallToolResult, McpError> {
-        let mut rule = base_rule(&p.target);
-        let mut respond = json!({"status": p.status});
-        if let Some(b) = p.body {
-            respond["body"] = b;
-        }
-        rule.insert("respond".into(), respond);
-        self.arm(rule, None).await
-    }
-
-    #[tool(description = "Shortcut: forward matching requests, but hold them for `ms` before sending (`phase: request`) or before returning the response (`phase: response`).", annotations(open_world_hint = false))]
-    async fn fault_delay(&self, Parameters(p): Parameters<FaultDelay>) -> Result<CallToolResult, McpError> {
-        let mut rule = base_rule(&p.target);
-        let key = if matches!(p.phase, Some(Phase::Response)) { "response_delay_ms" } else { "delay_ms" };
-        rule.insert("forward".into(), json!({key: p.ms}));
-        self.arm(rule, None).await
-    }
-
-    #[tool(description = "Shortcut: a connection-level fault: reset, close, hang (for_ms), truncate (after_bytes), slow_body (bytes_per_sec), malformed.", annotations(open_world_hint = false))]
-    async fn fault_connection(&self, Parameters(p): Parameters<FaultConnection>) -> Result<CallToolResult, McpError> {
-        let mut rule = base_rule(&p.target);
-        let mut fail = json!({"kind": p.kind});
-        for (k, v) in [("after_bytes", p.after_bytes), ("bytes_per_sec", p.bytes_per_sec), ("for_ms", p.for_ms)] {
-            if let Some(v) = v {
-                fail[k] = json!(v);
+    #[tool(description = "Make one request fail or be slow: an error, slow, no-connection, payment (402), login (401 for everything), empty-list. `note` says what will happen and how long it holds: tell the person that. A read by its path fails once; a write, a cut connection or a whole host until rule_disarm. Then wait_for_flow with the `id` and `outcome`.", annotations(open_world_hint = false))]
+    async fn fail(&self, Parameters(ask): Parameters<crate::fail::Ask>) -> Result<CallToolResult, McpError> {
+        let mut result = self.api("POST", &format!("{}/fail", self.s()), Some(json!(ask).to_string())).await?;
+        if result.is_error != Some(true)
+            && let Some(v) = &mut result.structured_content
+        {
+            v["session"] = json!(self.current());
+            if ask.arm {
+                v["armed"] = rule_summary(&v["rule"].take());
+                v.as_object_mut().map(|o| o.remove("rule"));
             }
         }
-        rule.insert("fail".into(), fail);
-        self.arm(rule, None).await
+        Ok(result)
     }
 
-    #[tool(description = "Shortcut: fail a share of matching requests at random (reproducible with the daemon's seed): a status, or a connection fault.", annotations(open_world_hint = false))]
+    #[tool(description = "Fail a share of the requests at random, the same ones again with the same seed: a status, or a connection fault.", annotations(open_world_hint = false))]
     async fn fault_flaky(&self, Parameters(p): Parameters<FaultFlaky>) -> Result<CallToolResult, McpError> {
         let mut rule = base_rule(&p.target);
         if p.kind.is_some() && p.status.is_some() {
@@ -809,7 +839,7 @@ impl FaultProxyMcp {
         self.arm(rule, None).await
     }
 
-    #[tool(description = "Shortcut: answer matching requests locally with a status and JSON body, or a sequence of answers (the last repeats).", annotations(open_world_hint = false))]
+    #[tool(description = "A made-up answer: a status and body of yours, or a `sequence` of them. The API is not called.", annotations(open_world_hint = false))]
     async fn mock_response(&self, Parameters(p): Parameters<MockResponse>) -> Result<CallToolResult, McpError> {
         let mut rule = base_rule(&p.target);
         let mut respond = json!({});
@@ -828,7 +858,7 @@ impl FaultProxyMcp {
         self.arm(rule, None).await
     }
 
-    #[tool(description = "Shortcut: forward to the real backend, then change the JSON response: merge patch, pointer sets, status.", annotations(open_world_hint = false))]
+    #[tool(description = "The API's real answers, each changed the same way (one value, a merge, the status), until you undo it. No earlier answer is needed.", annotations(open_world_hint = false))]
     async fn rewrite_response(&self, Parameters(p): Parameters<RewriteResponse>) -> Result<CallToolResult, McpError> {
         let mut rule = base_rule(&p.target);
         let mut rewrite = json!({});
@@ -908,17 +938,23 @@ impl ServerHandler for FaultProxyMcp {
     async fn call_tool(&self, request: CallToolRequestParams, context: rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<CallToolResponse, McpError> {
         let router = Self::tool_router();
         let Some(tool) = router.get(&request.name) else {
-            // Tools of 0.3.0, which a prompt may still name.
+            // Tools of earlier versions, which a prompt may still name.
             let now = match &*request.name {
                 "wait_for" => ": use wait_for_flow with the same `match`, `count` and `timeout_ms`",
                 "session_summary" => ": use status, its `summary`",
+                "fault_status" => ": use fail with `what: error`, `path` and `status`, or mock_response for an answer of your own",
+                "fault_delay" => ": use fail with `what: slow` and `seconds`, or rule_arm with `forward: {response_delay_ms}` for a delay after the API has answered",
+                "fault_connection" => ": use fail with `what: no-connection`, or rule_arm with `fail: {kind}` for hang, close, truncate, slow_body or malformed",
                 _ => return Err(McpError::invalid_params(format!("no tool {}", request.name), None)),
             };
             return Ok(CallToolResponse::Complete(once(CallToolResult::structured_error(json!({"detail": format!("{} is gone{now}", request.name)})))));
         };
+        // Rules it arms stand beside its name.
+        let name = context.peer.peer_info().map(|i| i.client_info.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "an agent".into());
+        let named = Self { client: self.client.clone().named(name), session: self.session.clone() };
         let reply = match request.arguments.as_ref().and_then(|a| unknown_argument(tool, a)) {
             Some(why) => Err(McpError::invalid_params(why, None)),
-            None => router.call(rmcp::handler::server::tool::ToolCallContext::new(self, request, context)).await,
+            None => router.call(rmcp::handler::server::tool::ToolCallContext::new(&named, request, context)).await,
         };
         Ok(match reply {
             Ok(CallToolResponse::Complete(result)) => CallToolResponse::Complete(once(result)),
@@ -931,18 +967,16 @@ impl ServerHandler for FaultProxyMcp {
     fn get_info(&self) -> ServerConfig {
         let config = ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(Implementation::new("fault-proxy", env!("CARGO_PKG_VERSION")));
         config.with_instructions(
-            "fault-proxy makes chosen HTTPS requests fail, slow down or get another answer, for testing an app's error states. \
-             First `session_create` with a `document` that names the API's hosts: `{version: 1, targets: [api.example.com]}`. Without a target no \
-             fault is served: read the `warnings` when you arm one. \
-             Then: arm a fault (fault_status, fault_connection, mock_response…) with `times: 1`, drive the app, \
-             `wait_for_flow` with the rule's id and status (proof it was served), check the UI, then `rule_disarm` and \
-             `verify`. `flows_list` shows what happened; `rules_explain` says why a rule would or wouldn't match. \
-             To change one real answer: `capture_set` on, drive the app, `flow_get` with `include_body`, `change_answer`. \
-             Decrypted writes get 403 unless their session answers locally or grants allow_writes. \
-             Start the session before the app when you can. Targeting a host closes its unread tunnels. A request under way fails, \
-             but a write may already have reached the API and the app may send it again. \
-             With several devices, `session_create` one session per device so faults and counts stay apart; tools act on this \
-             connection's current session (`session_list`).",
+            "fault-proxy makes chosen HTTPS requests of an app fail, slow down or get another answer. Its other name is zesty. \
+             First: does the device have a session already (`devices_list`)? Then `session_use` it, which names its hosts. Else `session_create` with a \
+             `document` that names the API's: `{version: 1, targets: [api.example.com]}`. Without a target no fault is served: read the `warnings`. \
+             Then arm a fault (`fail`), drive the app, `wait_for_flow` with the rule's id (proof it was served), look at the screen, and undo it: \
+             `rule_disarm`. `flows_list` shows what happened, `rules_explain` why a rule did or didn't match. \
+             Another answer: `mock_response` makes one up, `rewrite_response` changes every real one, `change_answer` edits one you have seen \
+             (`capture_set` on first, then `flow_get` with `include_body`). \
+             Writes the app sends get 403 unless a rule answers them or the session's allow_writes lets them through. \
+             Start the session before the app when you can: naming a host closes its open connections, but a write may already have reached the \
+             API and the app may send it again.",
         )
     }
 }
@@ -950,10 +984,29 @@ impl ServerHandler for FaultProxyMcp {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    #[test]
+    fn the_format_an_agent_is_given_is_a_document_that_works() {
+        let doc = crate::rules::parse(super::FORMAT).unwrap();
+        assert_eq!((doc.rules.len(), doc.expect.len(), doc.allow_writes.len()), (4, 1, 1));
+    }
+
     use super::*;
+
+    #[tokio::test]
+    async fn listing_rules_never_asks_for_the_rules_themselves() {
+        let (addr, seen) = old_daemon().await;
+        let out = FaultProxyMcp::new(Client::new(addr, "x".into()), "lane").rule_list().await.unwrap();
+        assert_eq!(out.structured_content.unwrap().as_object().unwrap().keys().collect::<Vec<_>>(), ["rules"], "nothing else of the session");
+        assert_eq!(*seen.lock().unwrap(), ["GET /v1/sessions/lane HTTP/1.1"], "`/rules` holds each rule, fixtures included");
+    }
 
     /// A daemon that answers health without `har_share` (an older one) and records every request it gets.
     async fn old_daemon() -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
+        daemon(r#"{"version":"0.2.0","passed":true,"expectations":[]}"#).await
+    }
+
+    /// One that says the same to everything.
+    async fn daemon(body: &'static str) -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -965,7 +1018,6 @@ mod tests {
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let line = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string();
                 log.lock().unwrap().push(line);
-                let body = r#"{"version":"0.2.0","passed":true,"expectations":[]}"#;
                 let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
             }
         });
@@ -992,6 +1044,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_ended_session_warns_also_when_its_har_could_not_be_written() {
+        let (addr, _) = daemon(r#"{"ended":"lane","flows":{"total":0},"expectations":[],"note":"Ended, a write may reach the real API."}"#).await;
+        let dir = std::env::temp_dir().join(format!("fp-mcp-note-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("run.har").to_string_lossy().into_owned();
+        let out = FaultProxyMcp::new(Client::new(addr, "x".into()), "lane").session_end(Parameters(SessionEnd { name: "lane".into(), run_id: None, har_path: Some(path), har_share: None })).await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let said = out.structured_content.unwrap();
+        assert!(out.is_error == Some(true) && said["detail"].as_str().unwrap().contains("run.har"), "{said}");
+        assert_eq!(said["note"], "Ended, a write may reach the real API.");
+    }
+
+    #[tokio::test]
     async fn an_older_daemon_is_named_and_its_pass_of_nothing_is_none() {
         let (addr, _) = old_daemon().await;
         let mcp = FaultProxyMcp::new(Client::new(addr, "x".into()), "default");
@@ -1010,14 +1075,6 @@ mod tests {
         let out = FaultProxyMcp::new(Client::new(addr, "x".into()), "default").session_create(Parameters(new)).await.unwrap();
         assert_eq!(out.is_error, Some(true));
         assert_eq!(*seen.lock().unwrap(), ["GET /v1/health HTTP/1.1"], "asked first, and no session was made");
-    }
-
-    #[tokio::test]
-    async fn listing_rules_never_asks_for_the_rules_themselves() {
-        let (addr, seen) = old_daemon().await;
-        let out = FaultProxyMcp::new(Client::new(addr, "x".into()), "lane").rule_list().await.unwrap();
-        assert_eq!(out.structured_content.unwrap().as_object().unwrap().keys().collect::<Vec<_>>(), ["rules"], "nothing else of the session");
-        assert_eq!(*seen.lock().unwrap(), ["GET /v1/sessions/lane HTTP/1.1"], "`/rules` holds each rule, fixtures included");
     }
 
     #[test]

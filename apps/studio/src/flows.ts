@@ -55,11 +55,11 @@ const OUTCOMES: Record<string, Outcome> = {
   rewritten: { word: "rewritten", means: "A real answer, changed on the way back.", shape: "halves" },
   throttled: { word: "slowed", means: "A real answer, sent slowly.", shape: "drop" },
   "throttled-pending": { word: "slowing", means: "A real answer, being sent slowly now.", shape: "drop" },
-  "throttled-incomplete": { word: "slowed, cut short", means: "The slow answer ended early: the app left, or the real API broke off.", shape: "sliced" },
+  "throttled-incomplete": { word: "slowed, cut short", means: "The slow answer ended early: the app left, or the server broke off.", shape: "sliced" },
   blocked: { word: "blocked", means: "zesty refused to send it on.", shape: "stop" },
   "upstream-error": { word: "API error", means: "The real API could not be reached. zesty did not cause this.", shape: "warning" },
   tunnelled: { word: "tunnelled", means: "Not a host this session tests, so it passed by unread.", shape: "pipe" },
-  rerouted: { word: "rerouted", means: "A rule sent it to another server instead of the real API.", shape: "turn" },
+  rerouted: { word: "rerouted", means: "A rule sent it to the server that it names.", shape: "turn" },
   refused: { word: "refused", means: "zesty would not connect to that address.", shape: "shield" },
   "tunnelled-closed": { word: "tunnel closed", means: "zesty cut this unread connection, so that it can read the next one.", shape: "cap" },
   "rewrite-skipped": { word: "rewrite skipped", means: "The change could not be made, so the app got the real answer, untouched.", shape: "unslipped" },
@@ -71,7 +71,15 @@ const OUTCOMES: Record<string, Outcome> = {
 /** How to show an outcome. One with no shape yet keeps the daemon's own word. */
 export function outcome(name: string): Outcome {
   if (name.startsWith("failed:")) {
-    return { word: `failed · ${name.slice(7)}`, means: "zesty broke this one on purpose.", shape: "diamond" };
+    const slow = /^slow_body(-pending|-incomplete)?$/.exec(name.slice(7));
+    const means = slow?.[1] === "-pending" ? "zesty is sending its answer very slowly, on purpose." : slow?.[1] ? "zesty sent its answer very slowly, on purpose, and it ended early: the app left, or the server broke off." : "zesty broke this one on purpose.";
+    return { word: `failed · ${slow ? "slow body" : name.slice(7)}`, means, shape: "diamond" };
   }
   return Object.hasOwn(OUTCOMES, name) ? OUTCOMES[name]! : { word: name };
 }
+
+/** Which server an `upstream-error` was about. `names`: with the address in a rule that somebody wrote. */
+export const unreachable = (f: Flow, names = true) => `${f.to ? `${names ? f.to : "Another server"}, where a rule sends it,` : "The real API"} could not be reached.`;
+
+/** What happened to `f`, for someone new to its word. */
+export const means = (f: Flow) => (f.outcome === "upstream-error" && f.to ? unreachable(f) : outcome(f.outcome).means);

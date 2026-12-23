@@ -1,5 +1,5 @@
 import type { Flow, FlowExplained } from "../../../adapters/npm/src/contract.ts";
-import { after, isWrite, short } from "./fault.ts";
+import { MAYBE, after, isWrite, short } from "./fault.ts";
 
 // `Answer`, `Compared`, `NotJson`, `Change` and `NotChanged` in src-tauri/src/answer.rs.
 export type Answer = { state: "kept"; text: string } | { state: "none" } | { state: "off" };
@@ -22,7 +22,10 @@ export interface Change {
   /** A rule sent the request to this server instead of the real one. The next one goes there too. */
   to: string | null;
 }
-export type NotChanged = { why: "ended" | "gone" | "rows" | "refused" } | { why: "held"; by: string } | { why: "hidden"; places: string[] };
+export type NotChanged = { why: "ended" | "gone" | "rows" | "refused" | "unsure" } | { why: "held"; by: string } | { why: "hidden"; places: string[] };
+
+/** Whether closing the sheet would lose something the person did there. */
+export const begun = (edits: number, notJson: boolean, status: number | null) => edits > 0 || notJson || status !== null;
 
 /** Whether the daemon can change the next answer to a request like this one: a read needs one that the API gave. */
 export const changeable = (f: Flow) => !!f.method && !!f.path && f.status !== null && (isWrite(f.method) || ["forwarded", "rerouted", "throttled"].includes(f.outcome));
@@ -51,7 +54,7 @@ export function promise(c: Change, edits: number, hidden: string[], now: FlowExp
   if (!isWrite(c.method)) {
     const what = [edits && times(edits, "change"), status && `status ${status}`].filter(Boolean).join(" and ");
     if (!what) return { text: "Nothing is changed yet.", after: "", possible: false };
-    const text = c.to ? `The next ${which} gets the answer of ${c.to} with ${what}. That server is called, not the real API.` : `The next ${which} gets the real answer with ${what}. The real API is called.`;
+    const text = c.to ? `The next ${which} gets the answer of ${c.to} with ${what}. That server is called.` : `The next ${which} gets the real answer with ${what}. The real API is called.`;
     return { text, after: after(c.method, now), possible: true };
   }
   const error = (status ?? c.was) >= 400;
@@ -73,5 +76,6 @@ export function refusal(n: NotChanged): string {
     case "hidden": return `zesty would have to send hidden values as if they were real. Type a value for ${some(n.places)}, or leave that part as it was.`;
     case "rows": return "Rows with hidden values can’t be moved or copied: each would show another one’s. Change one row at a time.";
     case "refused": return "zesty refused this, so nothing was armed.";
+    case "unsure": return MAYBE;
   }
 }

@@ -2,7 +2,6 @@
 //! Every route but health, CA, lint, saved runs and the Simulator's acts on one session: `/v1/sessions/{name}/…`.
 
 use std::convert::Infallible;
-use std::io::Read as _;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,7 +20,7 @@ use tokio::net::TcpListener;
 
 use crate::proxy::{PrefixedIo, Shared};
 use crate::rules::{self, Expectation, Match, Rule};
-use crate::sessions::ClientMatch;
+use crate::sessions::{ClientMatch, Session};
 use crate::runs::{Recording, RunReceipt, Store};
 use crate::simulator;
 
@@ -29,11 +28,7 @@ pub use crate::sessions::DEFAULT as SESSION;
 
 /// Read the control secret, creating it (32 random bytes, hex, mode 0600) on first use.
 pub fn load_or_create_secret(path: &Path) -> Result<String> {
-    let secret = crate::private::read_or_make(path, || {
-        let mut bytes = [0u8; 32];
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-        Ok(hex::encode(bytes))
-    })?;
+    let secret = crate::private::read_or_make(path, || Ok(hex::encode(crate::private::random::<32>()?)))?;
     Ok(secret.trim().to_string())
 }
 
@@ -129,6 +124,9 @@ pub struct SessionEnded {
     flows: crate::flows::Summary,
     rules: Vec<crate::engine::RuleStatus>,
     expectations: Vec<crate::engine::ExpectationResult>,
+    /// What can reach the real API now: writes to hosts that nothing reads any more, and those that the app's next session lets through.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     har: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -155,7 +153,12 @@ pub struct SessionReply {
     client: crate::sessions::ClientMatch,
     /// When the session started, in milliseconds since the Unix epoch. A flow's or mark's `at_ms` counts from here.
     started_ms: u64,
+    /// The hosts it reads, as its document names them. Without any, a host counts while a rule that names it is armed.
+    targets: Vec<String>,
     rules: Vec<crate::engine::RuleStatus>,
+    /// Why not to disarm all of them unasked: a write may reach the real API then. Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    if_all_undone: Option<String>,
     expectations: Vec<crate::engine::ExpectationResult>,
     write_block: bool,
     no_cache: bool,
@@ -234,6 +237,10 @@ pub struct CaptureReply {
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct FlowsReply {
     flows: Vec<crate::flows::Flow>,
+    /// Requests that have no answer yet, whatever the filter: a rule holds them back, or the API does. Absent without any, and in
+    /// the stream.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    waiting: Vec<crate::flows::Waiting>,
 }
 
 /// One event of `flows/stream`: `event` is the SSE event name and `data` its JSON.
@@ -361,6 +368,8 @@ async fn route(req: Request, c: &Control) -> Response {
     let method = req.method().clone();
     let path = req.uri().path_or_root().into_owned();
     let query = req.uri().request_target().split_once('?').map(|(_, q)| q.to_string()).unwrap_or_default();
+    // Who arms, for showing only: nothing is allowed or refused by it.
+    let by = req.headers().get("armed-by").and_then(|v| std::str::from_utf8(v.as_bytes()).ok()).map(str::trim).filter(|b| (1..=crate::client::BY_MAX).contains(&b.chars().count()) && !b.chars().any(char::is_control)).map(str::to_string);
     let last_event_id = req.headers().get("last-event-id").map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).filter(|v| !v.is_empty());
     let body = match req.into_body().collect().await {
         Ok(b) => b.to_bytes(),
@@ -436,11 +445,38 @@ async fn route(req: Request, c: &Control) -> Response {
                 ca_sha256: fingerprint(shared.ca.cert_der()),
                 sessions,
                 orphaned_flows,
-                features: vec!["har_share".into(), "flow_stream".into(), "saved_runs_v1".into(), "devices".into(), "change_answer".into()],
+                features: vec!["har_share".into(), "flow_stream".into(), "saved_runs_v1".into(), "devices".into(), "change_answer".into(), "fail".into(), "show".into(), "disarm_if_safe".into()],
                 started_by: shared.config.started_by.clone(),
                 open_connections,
                 active_sessions,
             }))
+        }
+        (&Method::POST, ["v1", "show"]) => {
+            let show: crate::show::Show = match serde_json::from_slice(&body) {
+                Ok(s) => s,
+                Err(e) => return problem(StatusCode::BAD_REQUEST, format!("expected {{session, flow? or search?}}: {e}")),
+            };
+            if let Err(e) = show.check() {
+                return problem(StatusCode::BAD_REQUEST, e);
+            }
+            let started_ms = {
+                let mut g = sessions!();
+                let s = session!(g, &show.session);
+                if let Some(id) = show.flow.filter(|id| s.flows.get(*id).is_none()) {
+                    return problem(StatusCode::NOT_FOUND, format!("no flow {id} in session {} (the newest 10000 are kept)", show.session));
+                }
+                s.flows.started_unix_ms()
+            };
+            match shared.show.send(crate::show::ShowEvent { show, started_ms }, now) {
+                Some(sent) => reply(StatusCode::OK, json!(sent)),
+                None => problem(StatusCode::TOO_MANY_REQUESTS, "something was shown less than 3 seconds ago: a person can't follow faster. Show only what matters"),
+            }
+        }
+        (&Method::GET, ["v1", "show", "stream"]) => {
+            let mut resp = Response::new(shared.show.events());
+            resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+            resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp
         }
         (&Method::GET, ["v1", "devices"]) => match crate::devices::list(shared, c.proxy_addr, now).await {
             Ok(devices) => reply(StatusCode::OK, json!(crate::devices::DevicesReply { devices })),
@@ -469,7 +505,7 @@ async fn route(req: Request, c: &Control) -> Response {
         }
         (&Method::GET, ["v1", "ca"]) => reply(StatusCode::OK, json!({"sha256": fingerprint(shared.ca.cert_der()), "der_base64": base64::engine::general_purpose::STANDARD.encode(shared.ca.cert_der())})),
         (&Method::POST, ["v1", "lint"]) => match parse_doc(&body) {
-            Ok(doc) => reply(StatusCode::OK, json!({"valid": true, "rules": doc.rules.len(), "expectations": doc.expect.len()})),
+            Ok(doc) => reply(StatusCode::OK, json!({"valid": true, "rules": doc.rules.len(), "expectations": doc.expect.len(), "warnings": crate::engine::Engine::file_warnings(&doc)})),
             Err(e) => reply(StatusCode::OK, json!({"valid": false, "problems": e.lines().collect::<Vec<_>>()})),
         },
         (&Method::GET, ["v1", "sessions"]) => reply(StatusCode::OK, json!(SessionsReply { sessions: sessions!().list(now) })),
@@ -528,6 +564,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 // By the ids they got.
                 let armed: Vec<Rule> = s.engine.armed_rules().into_iter().map(|(at, rule)| Rule { id: Some(at.id), ..rule }).collect();
                 warnings = s.engine.rule_warnings(&armed);
+                s.engine.armed_by(&armed.iter().filter_map(|r| r.id.clone()).collect::<Vec<_>>(), by.as_deref());
                 s.engine.recording = recording;
                 capture_turn = (req.capture_bodies == Some(true)).then(|| s.capture_on());
                 crate::capture::add_keys(&mut s.redact, req.redact.unwrap_or_default());
@@ -543,7 +580,7 @@ async fn route(req: Request, c: &Control) -> Response {
             reply(StatusCode::CREATED, json!(SessionCreated { name: req.name, port, run_id, capture_turn, warnings }))
         }
         (&Method::DELETE, ["v1", "sessions", name]) => {
-            let ended = {
+            let (ended, note) = {
                 let mut g = sessions!();
                 let requested = query_param(&query, "run_id");
                 let recording = session!(g, name).engine.recording.as_ref().map(|r| &r.id);
@@ -553,7 +590,8 @@ async fn route(req: Request, c: &Control) -> Response {
                         None => format!("session {name} is not recording a run: end it without a run_id"),
                     });
                 }
-                g.end(name)
+                let note = g.if_ended(name);
+                (g.end(name), note)
             };
             match ended {
             Ok(mut s) => {
@@ -561,7 +599,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 let mut out = SessionEnded {
                     ended: name.to_string(), passed: crate::engine::passed(&expectations), requests: s.engine.requests,
                     flows: s.flows.summary(), rules: s.engine.rules(), expectations,
-                    har: None, run: None,
+                    note, har: None, run: None,
                 };
                 if query_param(&query, "har").as_deref() == Some("1") {
                     let share = query_param(&query, "share").as_deref() == Some("1");
@@ -585,7 +623,9 @@ async fn route(req: Request, c: &Control) -> Response {
                 name: s.name.clone(),
                 client: s.client.clone(),
                 started_ms: s.flows.started_unix_ms(),
+                targets: s.engine.targets().to_vec(),
                 rules: s.engine.rules(),
+                if_all_undone: s.engine.if_all_undone().map(str::to_string),
                 expectations: s.engine.verify(),
                 write_block: s.engine.write_block,
                 no_cache: s.no_cache,
@@ -612,13 +652,30 @@ async fn route(req: Request, c: &Control) -> Response {
                 Err(e @ rules::RulesError::Parse(_)) => return problem(StatusCode::BAD_REQUEST, e.to_string()),
                 Err(rules::RulesError::Invalid(problems)) => return problem(StatusCode::UNPROCESSABLE_ENTITY, problems.join("; ")),
             };
-            let first = !query.contains("position=last");
+            let position = query_param(&query, "position");
             let mut g = sessions!();
             let engine = &mut session!(g, name).engine;
-            match engine.arm(rule.clone(), first, now) {
+            // Unasked, a rule that would let a request go on doesn't go ahead of a `fail` that said what will happen to it.
+            let behind = if crate::engine::lets_go_on(&rule.action) { engine.behind_answers(&rule.matcher, false, now) } else { 0 };
+            let place = match position.as_deref() {
+                Some("last") => usize::MAX,
+                Some("first") => 0,
+                None => behind,
+                Some(_) => return problem(StatusCode::BAD_REQUEST, "position is first or last"),
+            };
+            let ahead = if position.as_deref() == Some("last") { Vec::new() } else { engine.ahead(&rule.matcher, behind, now).0 };
+            match engine.arm_at(rule.clone(), place, false, now) {
                 Ok(id) => {
+                    engine.armed_by(std::slice::from_ref(&id), by.as_deref());
                     shared.retarget();
-                    let warnings = engine.rule_warnings(&[Rule { id: Some(id.clone()), ..rule }]);
+                    let mut warnings = engine.rule_warnings(&[Rule { id: Some(id.clone()), ..rule }]);
+                    if !ahead.is_empty() {
+                        warnings.push(if place == 0 {
+                            format!("armed first, as asked, so a request gets past a fault: {}", ahead.join(" ").replace(" still ", " otherwise "))
+                        } else {
+                            format!("armed behind a fault that is still on: {}", ahead.join(" "))
+                        });
+                    }
                     let arm = engine.arm_of(&id);
                     reply(StatusCode::CREATED, json!({"id": id, "arm": arm, "warnings": warnings}))
                 }
@@ -627,8 +684,12 @@ async fn route(req: Request, c: &Control) -> Response {
         }
         (&Method::DELETE, ["v1", "sessions", name, "rules"]) => {
             let mut g = sessions!();
-            session!(g, name).engine.disarm_all();
-            reply(StatusCode::OK, json!({"disarmed": "all"}))
+            let engine = &mut session!(g, name).engine;
+            let count = engine.rules().len();
+            let note = engine.if_undone();
+            engine.disarm_all();
+            let all = json!({"disarmed": "all", "count": count, "checks": engine.verify().len()});
+            reply(StatusCode::OK, if count > 0 { noted(all, note) } else { all })
         }
         (&Method::DELETE, ["v1", "sessions", name, "rules", id]) => {
             let mut g = sessions!();
@@ -639,12 +700,17 @@ async fn route(req: Request, c: &Control) -> Response {
                 None => None,
             };
             let engine = &mut session!(g, name).engine;
+            let note = engine.if_undone();
+            // Looked at and removed under one lock: two that each saw the other's rule can't both undo theirs.
+            if query_param(&query, "if_safe").is_some() && engine.arm_of(id).is_some_and(|a| arm.is_none_or(|n| n == a)) && let Some(why) = note {
+                return problem(StatusCode::CONFLICT, why);
+            }
             let gone = match arm {
                 Some(a) => engine.disarm_arm(id, a),
                 None => engine.disarm(id),
             };
             if gone {
-                reply(StatusCode::OK, json!({"disarmed": id}))
+                reply(StatusCode::OK, noted(json!({"disarmed": id}), note))
             } else {
                 problem(StatusCode::NOT_FOUND, if arm.is_some() { format!("no armed rule {id} from that arming (removed, or re-armed since)") } else { format!("no armed rule {id}") })
             }
@@ -657,6 +723,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 warnings.extend(std::str::from_utf8(&body).map(crate::yaml::warnings).unwrap_or_default());
                 match s.engine.arm_all(doc.rules, doc.expect, now) {
                     Ok(ids) => {
+                        s.engine.armed_by(&ids, by.as_deref());
                         shared.retarget();
                         crate::capture::add_keys(&mut s.redact, doc.redact);
                         let arms: Vec<Option<u64>> = ids.iter().map(|id| s.engine.arm_of(id)).collect();
@@ -683,6 +750,24 @@ async fn route(req: Request, c: &Control) -> Response {
                 Err(err) => problem(StatusCode::UNPROCESSABLE_ENTITY, err),
             }
         }
+        (&Method::DELETE, ["v1", "sessions", name, "expect"]) => {
+            let wanted = match query_param(&query, "name").map(|n| crate::flows::percent_decode(&n)) {
+                Some(Ok(n)) => n,
+                Some(Err(e)) => return problem(StatusCode::BAD_REQUEST, e),
+                None => return problem(StatusCode::BAD_REQUEST, "which one? ?name=NAME"),
+            };
+            let mut g = sessions!();
+            let engine = &mut session!(g, name).engine;
+            if engine.recording.is_some() {
+                return problem(StatusCode::CONFLICT, "a saved run keeps its expectations: its verdict rests on them");
+            }
+            let count = engine.drop_expectations(&wanted);
+            if count == 0 {
+                let there: Vec<String> = engine.verify().iter().map(|e| format!("{:?}", e.name)).collect();
+                return problem(StatusCode::NOT_FOUND, format!("no expectation {wanted:?}: there {}", if there.is_empty() { "is none".into() } else { format!("are {}", there.join(", ")) }));
+            }
+            reply(StatusCode::OK, json!({"dropped": wanted, "count": count, "expectations": engine.verify()}))
+        }
         (&Method::POST, ["v1", "sessions", name, "verify"]) => {
             let mut g = sessions!();
             let engine = &session!(g, name).engine;
@@ -706,9 +791,10 @@ async fn route(req: Request, c: &Control) -> Response {
                 Ok(filter) => {
                     let page = {
                         let mut g = sessions!();
-                        filter.pick(session!(g, name).flows.iter())
+                        let log = &session!(g, name).flows;
+                        FlowsReply { flows: filter.pick(log.iter()), waiting: log.waiting() }
                     };
-                    reply(StatusCode::OK, json!(FlowsReply { flows: page }))
+                    reply(StatusCode::OK, json!(page))
                 }
                 Err(e) => problem(StatusCode::BAD_REQUEST, e),
             }
@@ -789,6 +875,7 @@ async fn route(req: Request, c: &Control) -> Response {
             }
             // Off the async threads: a long list takes a while to compare.
             let (edited, status, arm) = (change.body, change.status, change.arm);
+            let json_edited = arm && edited.as_ref().is_some_and(|b| b.is_object() || b.is_array());
             let made = tokio::task::spawn_blocking(move || crate::change::rule(&flow, kept.map(|k| k.redacted_again(&keys)).as_ref(), edited, status, arm)).await;
             let rule = match made {
                 Ok(Ok(r)) => Rule { id: change.id.or(r.id), ..r },
@@ -799,11 +886,11 @@ async fn route(req: Request, c: &Control) -> Response {
             let until_undone = change.arm && rule.limits.times.is_none();
             let note = match (change.arm, instead, until_undone) {
                 (false, ..) => "not armed: a rule to keep",
-                (_, false, _) => "the app's next request like it gets the API's answer with this change",
+                (_, false, _) => "the app's next request like it, whatever its query, gets the API's answer with this change. An answer with another status passes as it came, and the change waits for the next",
                 (_, _, true) => "every request like it is answered with this and not sent, until you undo it: an app may retry after an error",
                 (_, _, false) => "the next request like it is answered with this and not sent; the one after that goes to the API, if allow_writes allows it",
             };
-            let mut out = ChangeReply { how: if instead { "instead" } else { "next_answer" }, until_undone, note: note.into(), rule: rule.clone(), id: None, arm: None, replaced: None };
+            let mut out = ChangeReply { how: if instead { "instead" } else { "next_answer" }, until_undone, note: format!("{note}{}", if json_edited { ". The JSON arrives on one line, its keys may come in another order." } else { "" }), rule: rule.clone(), id: None, arm: None, replaced: None };
             if !change.arm {
                 return reply(StatusCode::OK, json!(out));
             }
@@ -815,8 +902,40 @@ async fn route(req: Request, c: &Control) -> Response {
             match s.engine.arm_from_flow(rule, Instant::now()) {
                 Ok(replaced) => {
                     out.id = out.rule.id.clone();
+                    s.engine.armed_by(out.id.as_slice(), by.as_deref());
                     out.arm = out.id.as_deref().and_then(|id| s.engine.arm_of(id));
                     out.replaced = replaced;
+                    shared.retarget();
+                    reply(StatusCode::CREATED, json!(out))
+                }
+                Err(e) => problem(StatusCode::CONFLICT, e),
+            }
+        }
+        (&Method::POST, ["v1", "sessions", name, "fail"]) => {
+            let ask: crate::fail::Ask = match serde_json::from_slice(&body) {
+                Ok(a) => a,
+                Err(e) => return problem(StatusCode::BAD_REQUEST, format!("expected {{what, method?, path?, host?, status?, seconds?, list?, times?, until_undone?, then_real?, id?, guess?, arm?}}: {e}")),
+            };
+            let mut g = sessions!();
+            let s = session!(g, name);
+            let mut out = match crate::fail::plan(&ask, s) {
+                Ok(p) => p,
+                Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e),
+            };
+            // As strict as for a rule that somebody wrote.
+            if let Err(e) = rules::parse_rule(json!(out.rule)) {
+                return problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string());
+            }
+            if !ask.arm {
+                return reply(StatusCode::OK, json!(out));
+            }
+            let id = ask.id.unwrap_or_else(|| s.engine.fail_id());
+            out.rule.id = Some(id.clone());
+            match s.engine.arm_at(out.rule.clone(), out.place, true, now) {
+                Ok(id) => {
+                    s.engine.armed_by(std::slice::from_ref(&id), by.as_deref());
+                    out.arm = s.engine.arm_of(&id);
+                    out.id = Some(id);
                     shared.retarget();
                     reply(StatusCode::CREATED, json!(out))
                 }
@@ -886,36 +1005,22 @@ async fn route(req: Request, c: &Control) -> Response {
                 (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return problem(StatusCode::BAD_REQUEST, e),
             };
             let deadline = now + Duration::from_millis(timeout_ms.min(120_000));
-            // This run: this session instance, since its last arm or reset (exact request start times), and with
-            // `since` given, after that flow too. A reset while waiting ends the wait: the next run isn't this one's.
+            // Since its last arm or reset (exact request start times), and with `since` given, after that flow too.
             let (instance, resets, armed) = {
                 let mut g = sessions!();
                 let s = session!(g, name);
                 (s.instance, s.engine.resets, s.engine.last_armed)
             };
-            loop {
-                let ids: Vec<u64> = {
-                    let mut g = sessions!();
-                    let Some(s) = g.by_instance_mut(instance) else {
-                        return problem(StatusCode::CONFLICT, format!("session {name} ended (or was replaced) while waiting"));
-                    };
-                    if s.engine.resets != resets {
-                        return problem(StatusCode::CONFLICT, format!("session {name} was reset while waiting"));
-                    }
-                    s.flows
-                        .iter()
-                        .filter(|f| filter.matches(f) && f.outcome != "throttled-pending" && f.started.is_some_and(|t| t >= armed) && s.flows.started_after(f, after))
-                        .map(|f| f.id)
-                        .collect()
-                };
-                if ids.len() as u64 >= count {
-                    return reply(StatusCode::OK, json!({"matched": ids.len(), "flows": ids}));
+            let look = |s: &mut Session| {
+                let done = |f: &&crate::flows::Flow| filter.matches(f) && !f.outcome.ends_with("-pending") && f.started.is_some_and(|t| t >= armed) && s.flows.started_after(f, after);
+                let found: Vec<&crate::flows::Flow> = s.flows.iter().filter(done).collect();
+                if found.len() as u64 >= count {
+                    let ids: Vec<u64> = found.iter().map(|f| f.id).collect();
+                    return Ok(json!({"matched": ids.len(), "flows": ids, "rows": &found[found.len().saturating_sub(20)..]}));
                 }
-                if Instant::now() >= deadline {
-                    return problem(StatusCode::REQUEST_TIMEOUT, format!("saw {} of {count} matching flows", ids.len()));
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+                Err(format!("saw {} of {count} matching flows. {}", found.len(), instead(s, |t| t >= armed && s.flows.is_after(t, after), |f| !found.iter().any(|x| x.id == f.id))))
+            };
+            wait_until(shared, name, (instance, resets), deadline, look).await
         }
         (&Method::POST, ["v1", "sessions", name, "wait"]) => {
             let w: WaitBody = match serde_json::from_slice(&body) {
@@ -937,8 +1042,6 @@ async fn route(req: Request, c: &Control) -> Response {
                 Some(Ok(ms)) => now.checked_sub(Duration::from_millis(ms)),
                 None => None,
             };
-            // The wait belongs to this session instance: if it ends (or another of the same name replaces it) while
-            // waiting, the wait ends too, and never counts the replacement's requests.
             let (instance, resets, since) = {
                 let mut g = sessions!();
                 let s = session!(g, name);
@@ -948,28 +1051,60 @@ async fn route(req: Request, c: &Control) -> Response {
                 Ok(c) => c,
                 Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e),
             };
-            loop {
-                {
-                    let mut g = sessions!();
-                    let Some(s) = g.by_instance_mut(instance) else {
-                        return problem(StatusCode::CONFLICT, format!("session {name} ended (or was replaced) while waiting"));
-                    };
-                    if s.engine.resets != resets {
-                        return problem(StatusCode::CONFLICT, format!("session {name} was reset while waiting"));
-                    }
-                    counter.look(&s.engine);
-                }
+            let look = |s: &mut Session| {
+                counter.look(&s.engine);
                 let seen = counter.matched();
-                if seen >= w.count {
-                    return reply(StatusCode::OK, json!({"matched": seen}));
-                }
-                if Instant::now() >= deadline {
-                    return problem(StatusCode::REQUEST_TIMEOUT, format!("saw {seen} of {} matching requests", w.count));
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+                if seen >= w.count { Ok(json!({"matched": seen})) } else { Err(format!("saw {seen} of {} matching requests. {}", w.count, instead(s, |t| t >= since, |_| true))) }
+            };
+            wait_until(shared, name, (instance, resets), deadline, look).await
         }
         _ => problem(StatusCode::NOT_FOUND, format!("no route {method} {path}")),
+    }
+}
+
+/// `v` with what follows from undoing: a `note` is a warning, `now` says what holds when there is none.
+fn noted(mut v: Value, note: Option<&str>) -> Value {
+    match note {
+        Some(note) => v["note"] = json!(note),
+        None => v["now"] = json!("Undone, this session still lets no write to its targets through."),
+    }
+    v
+}
+
+/// For a wait that ran out: the newest requests that started within its time (`meant`), without an answer yet or `other` than the
+/// ones it counted.
+fn instead(s: &Session, meant: impl Fn(Instant) -> bool, other: impl Fn(&crate::flows::Flow) -> bool) -> String {
+    const SHOWN: usize = 5;
+    let read = |f: &&crate::flows::Flow| f.path.is_some() && f.started.is_some_and(&meant) && other(f);
+    let came = s.flows.iter().rev().filter(read).take(SHOWN).map(|f| {
+        let status = f.status.map_or("no answer".into(), |s| s.to_string());
+        format!("{} {} got {status} ({}, flow {})", f.method.as_deref().unwrap_or("?"), f.path.as_deref().unwrap_or("?"), f.outcome, f.id)
+    });
+    let waiting = s.flows.waiting_since(&meant).into_iter().rev().take(SHOWN).map(|w| format!("{} {} has no answer yet{}", w.method, w.path, w.rule.map_or(String::new(), |r| format!(" (rule {r})"))));
+    let all: Vec<String> = waiting.chain(came).collect();
+    if all.is_empty() { "No request was read since the last arm or reset, or the mark given".into() } else { format!("What came instead, newest first: {}", all.join("; ")) }
+}
+
+/// Ask `look` every 50 ms until it has an answer; past `deadline`, what it saw instead is a 408. Both only of `run`: this
+/// session instance (never another of the same name) and the resets it had, as the next run isn't this one's.
+async fn wait_until(shared: &Shared, name: &str, run: (u64, u64), deadline: Instant, mut look: impl FnMut(&mut Session) -> Result<Value, String>) -> Response {
+    loop {
+        let seen = match shared.sessions.lock() {
+            Ok(mut g) => match g.by_instance_mut(run.0) {
+                None => return problem(StatusCode::CONFLICT, format!("session {name} ended (or was replaced) while waiting")),
+                Some(s) if s.engine.resets != run.1 => return problem(StatusCode::CONFLICT, format!("session {name} was reset while waiting")),
+                Some(s) => {
+                    s.last_active = Instant::now(); // in use for as long as somebody waits: a caller that has gone drops this
+                    look(s)
+                }
+            },
+            Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "sessions lock poisoned"),
+        };
+        match seen {
+            Ok(answer) => return reply(StatusCode::OK, answer),
+            Err(saw) if Instant::now() >= deadline => return problem(StatusCode::REQUEST_TIMEOUT, saw),
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
     }
 }
 
@@ -1028,7 +1163,7 @@ fn flow_events(shared: Arc<Shared>, instance: u64, cursor: Option<u64>, batch: D
                     if !read.flows.is_empty() || !out.is_empty() {
                         // Always the last event of the read, and the only one with an id: a client cut off before it
                         // resumes from its old cursor and is told of the reset or the gap again.
-                        out += &FlowEvent::Flows(FlowsReply { flows: read.flows }).text(Some(read.cursor));
+                        out += &FlowEvent::Flows(FlowsReply { flows: read.flows, waiting: Vec::new() }).text(Some(read.cursor));
                     }
                     r.cursor = Some(read.cursor);
                 }
@@ -1096,7 +1231,8 @@ fn check_query(method: &Method, segments: &[&str], query: &str) -> Result<(), St
         (&Method::POST, ["v1", "sessions", _, "flows", "wait"]) => &["host", "outcome", "path", "method", "status", "rule", "since", "after", "count", "timeout_ms"],
         (&Method::POST, ["v1", "sessions", _, "wait"]) => &["since"],
         (&Method::POST, ["v1", "sessions", _, "rules"]) => &["position"],
-        (&Method::DELETE, ["v1", "sessions", _, "rules", _]) => &["arm"],
+        (&Method::DELETE, ["v1", "sessions", _, "rules", _]) => &["arm", "if_safe"],
+        (&Method::DELETE, ["v1", "sessions", _, "expect"]) => &["name"],
         _ => &[],
     };
     let mut seen = Vec::new();
@@ -1104,7 +1240,7 @@ fn check_query(method: &Method, segments: &[&str], query: &str) -> Result<(), St
         let Some((key, value)) = pair.split_once('=') else { return Err(format!("query key {pair:?} needs a value")) };
         // Switches take 1 only: `share=true` read as "not 1" would hand over a full HAR, `har=true` end a session
         // without its export.
-        if matches!(key, "har" | "share") && value != "1" {
+        if matches!(key, "har" | "share" | "if_safe") && value != "1" {
             return Err(format!("{key} is a switch: {key}=1 (got {value:?})"));
         }
         if key == "position" && !matches!(value, "first" | "last") {

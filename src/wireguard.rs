@@ -5,7 +5,8 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 use std::task::{Context as TaskCx, Poll};
 use std::time::{Duration, Instant};
 
@@ -14,11 +15,11 @@ use base64::Engine as _;
 use boringtun::noise::handshake::parse_handshake_anon;
 use boringtun::noise::{Packet, Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
-use ipstack::{IpStack, IpStackConfig, IpStackStream};
+use ipstack::{IpStack, IpStackConfig, IpStackStream, TcpConfig};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
 use crate::proxy::{self, Linger, Shared, Tunnel, parse_connect};
@@ -28,6 +29,9 @@ use crate::sniff::{PlainHttp, dns_own_answer, dns_truncated, plain_http, read_he
 /// The server's own address inside the tunnel: the phones' DNS server, and where they download the CA.
 pub const SERVER_IP: Ipv4Addr = Ipv4Addr::new(10, 66, 0, 1);
 const MTU: u16 = 1420;
+/// How long nothing may move on a phone's connection before it is reset. The library's own 60 seconds cut off every slower
+/// answer. A `forward` may wait twice as long as a rule can ask for, and the real API needs its time too.
+const QUIET: Duration = Duration::from_millis(2 * crate::rules::MAX_WAIT_MS + 60_000);
 
 thread_local! {
     /// Decrypt/encrypt scratch space, reused for every datagram on this thread.
@@ -53,10 +57,7 @@ fn unb64_key(s: &str) -> Result<[u8; 32]> {
 }
 
 fn random_key() -> Result<StaticSecret> {
-    use std::io::Read as _;
-    let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(StaticSecret::from(bytes))
+    Ok(StaticSecret::from(crate::private::random()?))
 }
 
 /// One device's tunnel: its keys and address. Stored as `<config>/wireguard/peers/<name>.json` (0600).
@@ -82,24 +83,38 @@ pub fn server_secret(config: &Path) -> Result<StaticSecret> {
 pub fn list_peers(config: &Path) -> Result<Vec<PeerFile>> {
     let dir = wg_dir(config).join("peers");
     let mut peers = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for e in entries {
-            let path = e?.path();
-            if path.extension().is_some_and(|x| x == "json") {
-                peers.push(serde_json::from_str(&std::fs::read_to_string(&path)?).with_context(|| format!("read {}", path.display()))?);
-            }
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(peers),
+        Err(e) => return Err(e).with_context(|| format!("read {}", dir.display())), // not "no peers": a running daemon would put every phone out
+    };
+    for e in entries {
+        let path = e?.path();
+        if path.extension().is_some_and(|x| x == "json") {
+            peers.push(serde_json::from_str(&std::fs::read_to_string(&path)?).with_context(|| format!("read {}", path.display()))?);
         }
     }
     peers.sort_by_key(|p: &PeerFile| p.address);
     Ok(peers)
 }
 
-/// Add a peer with a fresh key and the next free tunnel address (10.66.0.2 onwards).
 pub fn check_name(name: &str) -> Result<(), String> {
     let ok = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     ok.then_some(()).ok_or_else(|| "peer names use letters, digits, - and _".into())
 }
 
+fn peer_file(config: &Path, name: &str) -> PathBuf {
+    wg_dir(config).join("peers").join(format!("{name}.json"))
+}
+
+/// The last tunnel address given out. They go round: a removed phone's is not the next one's, which could get an answer
+/// that was still on its way to the other.
+fn last_address(config: &Path, peers: &[PeerFile]) -> u8 {
+    let kept = std::fs::read_to_string(wg_dir(config).join("last-address")).ok().and_then(|s| s.trim().parse().ok());
+    kept.unwrap_or_else(|| peers.iter().map(|p| p.address.octets()[3]).max().unwrap_or(1))
+}
+
+/// Add a peer with a fresh key and the next free tunnel address (10.66.0.2 onwards).
 pub fn add_peer(config: &Path, name: &str) -> Result<PeerFile> {
     check_name(name).map_err(anyhow::Error::msg)?;
     let dir = wg_dir(config).join("peers");
@@ -109,7 +124,8 @@ pub fn add_peer(config: &Path, name: &str) -> Result<PeerFile> {
     if let Some(there) = peers.iter().find(|p| p.name.eq_ignore_ascii_case(name)) {
         bail!("a peer named {} already exists{}", there.name, if there.name == name { "" } else { ": use a name that differs in more than capitals" });
     }
-    let host = (2..=254u8).find(|h| !peers.iter().any(|p| p.address.octets()[3] == *h)).context("no free tunnel addresses")?;
+    let last = last_address(config, &peers);
+    let host = (last.saturating_add(1).max(2)..=254).chain(2..=last.min(254)).find(|h| !peers.iter().any(|p| p.address.octets()[3] == *h)).context("no free tunnel addresses")?;
     let key = random_key()?;
     let peer = PeerFile {
         name: name.to_string(),
@@ -117,14 +133,23 @@ pub fn add_peer(config: &Path, name: &str) -> Result<PeerFile> {
         private_key: b64(key.to_bytes().as_ref()),
         public_key: b64(PublicKey::from(&key).as_bytes()),
     };
-    crate::private::write(&dir.join(format!("{name}.json")), &serde_json::to_string_pretty(&peer)?)?;
+    crate::private::write(&wg_dir(config).join("last-address"), &host.to_string())?;
+    // Whole at once: a running daemon reads it.
+    crate::private::write(&peer_file(config, name), &serde_json::to_string_pretty(&peer)?)?;
     Ok(peer)
 }
 
 pub fn remove_peer(config: &Path, name: &str) -> Result<bool> {
-    let path = wg_dir(config).join("peers").join(format!("{name}.json"));
-    if path.exists() {
+    let path = peer_file(config, name);
+    // By the names in the folder: on a Mac's usual file system, `phone` finds the file of `Phone` too.
+    if std::fs::read_dir(wg_dir(config).join("peers")).is_ok_and(|all| all.flatten().any(|e| Some(e.file_name().as_os_str()) == path.file_name())) {
+        let _held = crate::private::hold(&wg_dir(config).join("peers")); // or a phone added meanwhile is not in that note
+        let last = list_peers(config).map(|peers| last_address(config, &peers));
         std::fs::remove_file(path)?;
+        // Only a note: nothing about it may keep the phone in.
+        if let Ok(last) = last {
+            let _ = crate::private::write(&wg_dir(config).join("last-address"), &last.to_string());
+        }
         Ok(true)
     } else {
         Ok(false)
@@ -144,6 +169,8 @@ pub fn client_config(peer: &PeerFile, server_public: &PublicKey, endpoint: Socke
 }
 
 struct PeerState {
+    /// In the top 24 bits of our session indexes, so data packets name their peer. Never given out twice.
+    index: u32,
     name: String,
     address: Ipv4Addr,
     public: PublicKey,
@@ -151,13 +178,23 @@ struct PeerState {
     endpoint: Mutex<Option<SocketAddr>>,
     /// The last handshake. Kept here because the tunnel forgets it once the session has expired.
     handshake: Mutex<Option<Instant>>,
+    since: Instant,
+    /// Dropped with the peer, which ends its connections (`until_removed`).
+    here: watch::Sender<()>,
+}
+
+impl PeerState {
+    fn is(&self, file: &PeerFile) -> bool {
+        self.name == file.name && self.address == file.address && b64(self.public.as_bytes()) == file.public_key
+    }
 }
 
 /// The WireGuard side without sockets: route datagrams to peers, decrypt, and encrypt replies by tunnel address.
 pub struct WgCore {
     secret: StaticSecret,
     public: PublicKey,
-    peers: Vec<PeerState>,
+    peers: RwLock<Vec<PeerState>>,
+    last_index: AtomicU32,
 }
 
 /// What a datagram produced: datagrams to send back, and decrypted IP packets for the stack.
@@ -170,32 +207,75 @@ pub struct Received {
 
 impl WgCore {
     pub fn new(secret: StaticSecret, peers: &[PeerFile]) -> Result<Self> {
-        let public = PublicKey::from(&secret);
-        let mut states = Vec::new();
-        for (i, p) in peers.iter().enumerate() {
-            let peer_public = PublicKey::from(unb64_key(&p.public_key)?);
-            // Index i+1: boringtun puts it in the top 24 bits of our session indexes, so data packets name their peer.
-            let tunn = Tunn::new(secret.clone(), peer_public, None, None, (i + 1) as u32, None);
-            states.push(PeerState { name: p.name.clone(), address: p.address, public: peer_public, tunn: Mutex::new(tunn), endpoint: Mutex::new(None), handshake: Mutex::new(None) });
-        }
-        Ok(Self { secret, public, peers: states })
+        let core = Self { public: PublicKey::from(&secret), secret, peers: RwLock::default(), last_index: AtomicU32::new(0) };
+        core.set_peers(peers)?;
+        Ok(core)
     }
 
-    fn peer_for(&self, datagram: &[u8]) -> Option<&PeerState> {
+    /// Serve exactly these from now on, and say whether that changed anything. One that stays keeps its tunnel. One whose key
+    /// can't be read is an error, after all the others.
+    pub fn set_peers(&self, files: &[PeerFile]) -> Result<bool> {
+        let mut changed = self.keep_peers(|p| files.iter().any(|f| p.is(f)));
+        let mut peers = self.peers.write().unwrap_or_else(PoisonError::into_inner);
+        let mut trouble = Ok(());
+        for f in files {
+            if peers.iter().any(|p| p.is(f)) {
+                continue;
+            }
+            match unb64_key(&f.public_key) {
+                Ok(key) => {
+                    let (public, index) = (PublicKey::from(key), self.last_index.fetch_add(1, Ordering::Relaxed) + 1);
+                    let tunn = Mutex::new(Tunn::new(self.secret.clone(), public, None, None, index, None));
+                    peers.push(PeerState { index, name: f.name.clone(), address: f.address, public, tunn, endpoint: Mutex::default(), handshake: Mutex::default(), since: Instant::now(), here: watch::Sender::default() });
+                    changed = true;
+                }
+                Err(e) => trouble = Err(e),
+            }
+        }
+        trouble.map(|()| changed)
+    }
+
+    /// Put out every peer that `keep` doesn't want, and say whether there was one.
+    fn keep_peers(&self, keep: impl Fn(&PeerState) -> bool) -> bool {
+        let mut peers = self.peers.write().unwrap_or_else(PoisonError::into_inner);
+        let before = peers.len();
+        peers.retain(keep);
+        peers.len() != before
+    }
+
+    /// Serve the peers in the files as they are now.
+    fn follow_files(&self, config: &Path) -> Result<bool> {
+        match list_peers(config) {
+            Ok(files) => self.set_peers(&files),
+            Err(e) => {
+                // One that can't be read keeps nobody in whose own file is gone.
+                self.keep_peers(|p| !matches!(peer_file(config, &p.name).try_exists(), Ok(false)));
+                Err(e)
+            }
+        }
+    }
+
+    fn peers(&self) -> RwLockReadGuard<'_, Vec<PeerState>> {
+        self.peers.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn peer_for<'a>(&self, peers: &'a [PeerState], datagram: &[u8]) -> Option<&'a PeerState> {
+        let by_index = |receiver: u32| peers.iter().find(|p| p.index == receiver >> 8);
         match Tunn::parse_incoming_packet(datagram).ok()? {
             Packet::HandshakeInit(init) => {
                 let half = parse_handshake_anon(&self.secret, &self.public, &init).ok()?;
-                self.peers.iter().find(|p| p.public.as_bytes() == &half.peer_static_public)
+                peers.iter().find(|p| p.public.as_bytes() == &half.peer_static_public)
             }
-            Packet::HandshakeResponse(p) => self.peers.get(((p.receiver_idx >> 8) as usize).checked_sub(1)?),
-            Packet::PacketCookieReply(p) => self.peers.get(((p.receiver_idx >> 8) as usize).checked_sub(1)?),
-            Packet::PacketData(p) => self.peers.get(((p.receiver_idx >> 8) as usize).checked_sub(1)?),
+            Packet::HandshakeResponse(p) => by_index(p.receiver_idx),
+            Packet::PacketCookieReply(p) => by_index(p.receiver_idx),
+            Packet::PacketData(p) => by_index(p.receiver_idx),
         }
     }
 
     pub fn receive(&self, from: SocketAddr, datagram: &[u8]) -> Received {
         let mut out = Received::default();
-        let Some(peer) = self.peer_for(datagram) else { return out };
+        let peers = self.peers();
+        let Some(peer) = self.peer_for(&peers, datagram) else { return out };
         out.peer = Some(peer.name.clone());
         let Ok(mut tunn) = peer.tunn.lock() else { return out };
         let mut authentic = false;
@@ -240,7 +320,8 @@ impl WgCore {
     /// Encrypt an IP packet for the peer whose tunnel address is its destination.
     pub fn send(&self, packet: &[u8]) -> Option<(SocketAddr, Vec<u8>)> {
         let dst = Ipv4Addr::new(*packet.get(16)?, packet[17], packet[18], packet[19]);
-        let peer = self.peers.iter().find(|p| p.address == dst)?;
+        let peers = self.peers();
+        let peer = peers.iter().find(|p| p.address == dst)?;
         let endpoint = (*peer.endpoint.lock().ok()?)?;
         let mut buf = vec![0u8; packet.len() + 148];
         match peer.tunn.lock().ok()?.encapsulate(packet, &mut buf) {
@@ -249,22 +330,24 @@ impl WgCore {
         }
     }
 
-    /// The peer that owns a tunnel address.
-    pub fn peer_name(&self, address: std::net::IpAddr) -> Option<String> {
-        self.peers.iter().find(|p| std::net::IpAddr::V4(p.address) == address).map(|p| p.name.clone())
+    /// The peer that owns a tunnel address, and what tells when it is removed.
+    fn owner(&self, address: std::net::IpAddr) -> Option<(String, watch::Receiver<()>)> {
+        self.peers().iter().find(|p| std::net::IpAddr::V4(p.address) == address).map(|p| (p.name.clone(), p.here.subscribe()))
     }
 
-    /// A peer's last handshake (Some(None): none yet). None: this daemon doesn't serve it, under that name and key.
-    pub fn handshake(&self, peer: &PeerFile) -> Option<Option<Instant>> {
-        let served = self.peers.iter().find(|p| p.name == peer.name && b64(p.public.as_bytes()) == peer.public_key)?;
-        Some(served.handshake.lock().map_or(None, |at| *at))
+    /// Since when a peer has been served, and its last handshake, if there was one. None: this daemon doesn't serve it, under
+    /// that name and key.
+    pub fn handshake(&self, peer: &PeerFile) -> Option<(Instant, Option<Instant>)> {
+        let peers = self.peers();
+        let served = peers.iter().find(|p| p.is(peer))?;
+        Some((served.since, served.handshake.lock().map_or(None, |at| *at)))
     }
 
     /// Keepalives and handshake retries, for every peer.
     pub fn tick(&self) -> Vec<(SocketAddr, Vec<u8>)> {
         let mut out = Vec::new();
         SCRATCH.with_borrow_mut(|buf| {
-            for p in &self.peers {
+            for p in self.peers().iter() {
                 let Some(endpoint) = p.endpoint.lock().ok().and_then(|e| *e) else { continue };
                 if let Ok(mut t) = p.tunn.lock()
                     && let TunnResult::WriteToNetwork(d) = t.update_timers(buf)
@@ -319,6 +402,15 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let mut config = IpStackConfig::default();
     config.mtu(MTU).map_err(|e| anyhow!("{e}"))?;
+    // The library as published waits after 16 KB each way. Twice as much on its way to a phone halves most downloads. More would
+    // be quicker over a good line, but the library doesn't adapt to a narrow one: with 64 KB and more, connections that share it
+    // crowd each other out. Up, 1 MB took a phone 3 seconds over busy Wi-Fi (20 ms each way), and now 1.1. From 64 KB up, one
+    // burst can overflow this socket's buffer on Linux.
+    let mut tcp = TcpConfig::default();
+    tcp.read_buffer_size = 48 * 1024;
+    tcp.max_unacked_bytes = 32 * 1024;
+    tcp.timeout = QUIET;
+    config.with_tcp_config(tcp);
     let mut stack = IpStack::new(config, TunnelDevice { inbound: in_rx, outbound: out_tx });
     crate::log::out(format!("  wireguard dns -> {}", resolver()));
 
@@ -352,10 +444,20 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
         });
     }
     {
-        let (core, socket) = (core.clone(), socket.clone());
+        let (core, socket, config) = (core.clone(), socket.clone(), shared.config.config_dir.clone());
         tokio::spawn(async move {
+            let mut readable = true;
             loop {
                 tokio::time::sleep(Duration::from_millis(250)).await;
+                // `wg peer add` and `rm` only write files. No names in the log.
+                let followed = core.follow_files(&config);
+                if matches!(followed, Ok(true)) {
+                    crate::log::out(format!("  wireguard now serves {} peer(s)", core.peers().len()));
+                }
+                if followed.is_err() && readable {
+                    crate::log::err("wireguard: a peer file can't be read, so a new phone may not get in: fault-proxy wg peer list".to_string());
+                }
+                readable = followed.is_ok();
                 for (to, d) in core.tick() {
                     let _ = socket.send_to(&d, to).await;
                 }
@@ -366,23 +468,34 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
     loop {
         match stack.accept().await.map_err(|e| anyhow!("{e}"))? {
             IpStackStream::Tcp(tcp) => {
-                let shared = shared.clone();
+                let Some((peer, removed)) = core.owner(tcp.local_addr().ip()) else { continue };
                 if tcp.peer_addr().port() == 53 {
-                    tokio::spawn(dns_tcp(tcp, resolver()));
+                    tokio::spawn(until_removed(removed, dns_tcp(tcp, resolver())));
                     continue;
                 }
-                let client = Client { source: tcp.local_addr().ip(), wireguard_peer: core.peer_name(tcp.local_addr().ip()), port: None };
+                let client = Client { source: tcp.local_addr().ip(), wireguard_peer: Some(peer), port: None };
+                let work = tcp_stream(tcp, shared.clone(), client);
                 tokio::spawn(async move {
-                    if let Err(e) = tcp_stream(tcp, shared, client).await {
+                    if let Some(Err(e)) = until_removed(removed, work).await {
                         crate::log::err(format!("wireguard tcp: {e:#}"));
                     }
                 });
             }
             IpStackStream::Udp(udp) if udp.peer_addr().port() == 53 => {
-                tokio::spawn(dns(udp, resolver));
+                let Some((_, removed)) = core.owner(udp.local_addr().ip()) else { continue };
+                tokio::spawn(until_removed(removed, dns(udp, resolver)));
             }
             _ => {} // other UDP (QUIC) and ICMP are dropped: apps fall back to TCP
         }
+    }
+}
+
+/// `work`, unless its phone is removed first: then it is dropped, and its connections with it.
+async fn until_removed<T>(mut removed: watch::Receiver<()>, work: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = removed.changed() => None,
+        done = work => Some(done),
     }
 }
 
@@ -410,7 +523,8 @@ async fn dns(mut udp: impl AsyncRead + AsyncWrite + Unpin, resolver: impl Fn() -
 
 async fn ask(query: &[u8], resolver: SocketAddr) -> Option<Vec<u8>> {
     let upstream = UdpSocket::bind(if resolver.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await.ok()?;
-    upstream.send_to(query, resolver).await.ok()?;
+    upstream.connect(resolver).await.ok()?; // only its answers are heard
+    upstream.send(query).await.ok()?;
     let mut answer = vec![0u8; 4096];
     let n = timeout(Duration::from_secs(3), upstream.recv(&mut answer)).await.ok()?.ok()?;
     answer.truncate(n);
@@ -525,6 +639,12 @@ impl Tunnel {
 mod tests {
     use super::*;
     use crate::sniff::tests::tls_hello;
+
+    #[test]
+    fn the_slowest_answer_a_rule_can_ask_for_is_not_cut_off() {
+        // Ten minutes before the request, ten after it, and one for the real API.
+        assert_eq!(QUIET, Duration::from_secs(21 * 60));
+    }
 
     #[tokio::test]
     async fn a_connect_to_a_target_is_never_passed_on_unread() {
@@ -946,6 +1066,8 @@ mod tests {
             let mut got = [0; 512];
             let (n, from) = timeout(Duration::from_secs(5), server.recv_from(&mut got)).await.expect("the resolver of now is asked").unwrap();
             assert_eq!(got[..n], query);
+            // Somebody else is quicker: only the one that was asked is heard.
+            UdpSocket::bind("127.0.0.1:0").await.unwrap().send_to(&[66; 40], from).await.unwrap();
             server.send_to(&[answer; 40], from).await.unwrap();
             let n = timeout(Duration::from_secs(5), phone.read(&mut got)).await.expect("answered").unwrap();
             assert_eq!(got[..n], [answer; 40]);

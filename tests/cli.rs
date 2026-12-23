@@ -190,6 +190,11 @@ fn lint_finds_fixtures_next_to_a_rules_file_named_without_a_folder() {
 
 /// Runs `f` against the real daemon started with `args`, handing it a way to run the CLI, then stops the daemon.
 fn with_daemon<T>(home: &std::path::Path, args: &[&str], f: impl FnOnce(&dyn Fn(&[&str]) -> std::process::Output) -> T) -> T {
+    with_daemon_at(home, args, |run, _| f(run))
+}
+
+/// The same, with the address of its control API.
+fn with_daemon_at<T>(home: &std::path::Path, args: &[&str], f: impl FnOnce(&dyn Fn(&[&str]) -> std::process::Output, &str) -> T) -> T {
     use std::io::BufRead as _;
     let command = || {
         let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"));
@@ -199,7 +204,7 @@ fn with_daemon<T>(home: &std::path::Path, args: &[&str], f: impl FnOnce(&dyn Fn(
     let mut daemon = command().args(["serve", "--port", "0", "--control-port", "0"]).args(args).stdout(std::process::Stdio::piped()).spawn().expect("start the daemon");
     let mut lines = std::io::BufReader::new(daemon.stdout.take().expect("stdout")).lines().map_while(Result::ok);
     let addr = lines.find_map(|l| l.trim().strip_prefix("control ").and_then(|r| r.split_whitespace().next().map(str::to_string))).unwrap_or_default();
-    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&|args| command().args(args).env("FAULT_PROXY_CONTROL", &addr).output().expect("run fault-proxy"))));
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&|args| command().args(args).env("FAULT_PROXY_CONTROL", &addr).output().expect("run fault-proxy"), &addr)));
     let _ = daemon.kill();
     let _ = daemon.wait();
     out.unwrap_or_else(|e| std::panic::resume_unwind(e))
@@ -502,6 +507,7 @@ fn a_fixture_of_an_odd_path_matches_that_path_only() {
     let (addr, _) = stub_daemon(|_, _| CAPTURED.replace("/bills", "/v1/a*b/{x}/c.json"));
     let dir = tempfile::tempdir().expect("dir");
     let made = against(&addr, dir.path(), &["fixture", "from-flow", "1", "--out", "odd.json"]);
+    assert!(String::from_utf8_lossy(&made.stdout).contains("put [^/]+ in place of an id"), "in a pattern `{{id}}` means itself: {made:?}");
     std::fs::write(dir.path().join("odd.yaml"), &made.stdout).expect("write");
     for (path, result) in [("/v1/a*b/{x}/c.json", "handled by fixture-1"), ("/v1/a*b/{x}/cxjson", "forwarded unchanged"), ("/v1/aab/1/c.json", "forwarded unchanged")] {
         let says = printed(&against(&addr, dir.path(), &["rules", "explain", "odd.yaml", "GET", &format!("https://api.example.com{path}")]));
@@ -671,6 +677,111 @@ fn a_wait_takes_a_mark_as_it_was_printed() {
 }
 
 #[test]
+fn a_program_can_name_a_method_that_is_also_a_fault() {
+    let home = tempfile::tempdir().expect("home");
+    let rules = home.path().join("r.yaml");
+    std::fs::write(&rules, "version: 1\ntargets: [api.example.com]\n").expect("write");
+    with_daemon(home.path(), &["--rules", rules.to_str().expect("utf-8")], |run| {
+        let armed = |args: &[&str]| serde_json::from_slice::<serde_json::Value>(&run(&[&["fail", "--json"], args].concat()).stdout).expect("json")["rule"].clone();
+        let one = armed(&["--method", "login", "/first", "503"]);
+        assert_eq!((&one["match"]["method"], &one["match"]["path"], &one["respond"]["status"]), (&"LOGIN".into(), &"/first".into(), &503.into()), "{one}");
+        assert!(armed(&["login", "/first", "503"])["match"]["method"].is_null(), "among the words it is the fault");
+        assert_eq!(run(&["fail", "--method", "GET", "POST", "/first", "503"]).status.code(), Some(2));
+    });
+}
+
+#[test]
+fn a_check_is_taken_back_and_a_request_without_an_answer_is_told() {
+    const WAITS: &str = r#"{"flows":[],"waiting":[{"method":"GET","host":"api.example.com","path":"/v1/b\\u001b[2J","rule":"late","waiting_ms":2100}]}"#;
+    let (addr, seen) = stub_daemon(|method, _| if method == "GET" { WAITS } else { "{}" }.into());
+    let dir = tempfile::tempdir().expect("dir");
+    assert!(against(&addr, dir.path(), &["disarm", "--check", "paid & once"]).status.success());
+    assert_eq!(seen.lock().expect("log").as_slice(), ["DELETE /v1/sessions/default/expect?name=paid%20%26%20once"]);
+    assert_eq!(against(&addr, dir.path(), &["disarm", "a", "--check", "b"]).status.code(), Some(2));
+    let said = stderr(&against(&addr, dir.path(), &["flows"]));
+    assert!(said.contains("no answer yet for 2.1 s, rule late: GET api.example.com/v1/b") && !said.contains('\u{1b}'), "{said:?}");
+}
+
+#[test]
+fn a_session_can_be_reset_from_the_command_line() {
+    let (addr, seen) = stub_daemon(|_, _| r#"{"reset":true}"#.into());
+    let dir = tempfile::tempdir().expect("dir");
+    assert!(against(&addr, dir.path(), &["--session", "lane", "reset"]).status.success());
+    assert_eq!(seen.lock().expect("log").as_slice(), ["POST /v1/sessions/lane/reset"]);
+    with_daemon(&dir.path().canonicalize().expect("path"), &[], |run| {
+        let out = run(&["reset"]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(run(&["--session", "nobody", "reset"]).status.code(), Some(3));
+        assert!(run(&["session", "new", "kept", "--save-run"]).status.success());
+        let out = run(&["--session", "kept", "reset"]);
+        assert!(out.status.code() == Some(3) && stderr(&out).contains("end the saved run"), "{out:?}");
+    });
+}
+
+#[test]
+fn what_is_armed_is_listed_with_who_did_it_and_one_arming_is_undone_not_the_next_of_that_name() {
+    let tmp = tempfile::tempdir().expect("home");
+    std::fs::write(tmp.path().join("app.yaml"), "version: 1\ntargets: [api.example.test]\nallow_writes: [{ host: api.example.test, method: POST, path: /pay }]\nrules:\n  - { id: pay, match: { method: POST, path: /pay }, respond: { status: 402, body: { a: hush } } }\n").expect("write");
+    let file = tmp.path().join("app.yaml").to_str().expect("utf-8").to_string();
+    with_daemon(tmp.path(), &[], |run| {
+        let app = |args: &[&str]| run(&[&["--session", "app"], args].concat());
+        let out = |o: &std::process::Output| String::from_utf8(o.stdout.clone()).expect("utf-8");
+        let empty = run(&["rules", "armed"]);
+        assert!(empty.status.success() && empty.stdout.is_empty() && stderr(&empty).contains("nothing is armed in session default"), "{empty:?}");
+        assert!(run(&["session", "new", "app", "--port", "0", "--rules", &file]).status.success());
+        assert!(app(&["fail", "GET", "/bills", "503", "--id", "mine"]).status.success());
+        let list = || serde_json::from_str::<serde_json::Value>(&out(&app(&["rules", "armed", "--json"]))).expect("JSON");
+        // The daemon's own sentences, whatever they are, and nothing of ours before them.
+        let guards = list()["rules"][1]["if_undone"].as_str().expect("a write that the session lets through").to_string();
+        let said = out(&app(&["rules", "armed"]));
+        assert_eq!(said.lines().collect::<Vec<_>>(), [
+            format!("The next GET /bills on api.example.test gets a 503 from fault-proxy.  (mine, by command line, not used yet)  {guards}"),
+            format!("{}  (pay, by rules file, not used yet)  {guards}", list()["rules"][1]["says"].as_str().expect("says")),
+        ]);
+        let json = out(&app(&["rules", "armed", "--json"]));
+        assert!(!json.contains("hush"), "{json}");
+        let first = serde_json::from_str::<serde_json::Value>(&json).expect("JSON")["rules"][0].clone();
+        let arm = first["arm"].as_u64().expect("arm").to_string();
+        assert_eq!((first["id"].as_str(), first["by"].as_str(), first["hits"].as_u64(), first["remaining"].as_u64()), (Some("mine"), Some("command line"), Some(0), Some(1)));
+
+        // A program that calls this one gives its own name.
+        assert!(app(&["fail", "GET", "/bills", "503", "--id", "theirs", "--by", "A panel"]).status.success());
+        let more = tmp.path().join("more.yaml");
+        std::fs::write(&more, "version: 1\nrules: [{ id: filed, match: { method: GET, path: /filed }, block: {} }]\n").expect("written");
+        let filed = app(&["arm", more.to_str().expect("utf-8"), "--by", "A panel"]);
+        assert!(filed.status.success(), "{filed:?}");
+        let by = |id: &str| list()["rules"].as_array().expect("rules").iter().find(|r| r["id"] == id).expect("armed")["by"].clone();
+        assert_eq!((by("theirs"), by("filed"), by("pay"), by("mine")), ("A panel".into(), "A panel".into(), "rules file".into(), "command line".into()));
+        assert!(app(&["disarm", "theirs"]).status.success() && app(&["disarm", "filed"]).status.success());
+
+        // Somebody undoes it and arms another under the same id: an Undo of the first leaves that alone.
+        assert!(app(&["disarm", "mine"]).status.success());
+        assert!(app(&["fail", "GET", "/usage", "500", "--id", "mine"]).status.success());
+        let late = app(&["disarm", "mine", "--arm", &arm]);
+        assert!(late.status.code() == Some(3) && stderr(&late).contains("no armed rule mine from that arming"), "{late:?}");
+        assert!(out(&app(&["rules", "armed"])).contains("/usage"));
+        let now = serde_json::from_str::<serde_json::Value>(&out(&app(&["rules", "armed", "--json"]))).expect("JSON")["rules"][0]["arm"].to_string();
+        assert!(app(&["disarm", "mine", "--arm", &now]).status.success());
+        assert!(!out(&app(&["rules", "armed"])).contains("mine"));
+        // A session that lets some writes through warns of every undo, one or all. One with targets that lets none through never does.
+        assert_eq!(list()["if_all_undone"], guards.as_str());
+        assert_eq!(stderr(&app(&["disarm", "--all"])).trim_end(), format!("WARNING: {guards}"));
+        assert!(list().get("if_all_undone").is_none());
+        assert!(app(&["arm", &file]).status.success());
+        assert_eq!(stderr(&app(&["disarm", "pay"])).trim_end(), format!("WARNING: {guards}"));
+        std::fs::write(tmp.path().join("sure.yaml"), "version: 1\ntargets: [h.example.test]\nrules:\n  - { id: a, match: { method: POST, path: /a }, block: {} }\n  - { id: b, match: { path: /b }, block: {} }\n").expect("write");
+        assert!(run(&["session", "new", "sure", "--port", "0", "--rules", tmp.path().join("sure.yaml").to_str().expect("utf-8")]).status.success());
+        for undo in [&["--session", "sure", "disarm", "a"][..], &["--session", "sure", "disarm", "--all"]] {
+            let quiet = run(undo);
+            assert!(quiet.status.success() && quiet.stderr.is_empty() && out(&quiet).contains("still lets no write"), "{quiet:?}");
+        }
+        for args in [&["disarm", "--arm", "5"][..], &["disarm", "--all", "--arm", "5"], &["disarm", "mine", "--arm", "x"]] {
+            assert_eq!(run(args).status.code(), Some(2), "asked wrongly: {args:?}");
+        }
+    });
+}
+
+#[test]
 fn a_script_can_tell_a_failed_check_from_one_that_could_not_be_made() {
     let tmp = tempfile::tempdir().expect("home");
     let home = tmp.path();
@@ -789,6 +900,15 @@ fn a_word_in_a_rules_file_reaches_the_app_as_it_was_written() {
             assert!(out.status.success(), "{args:?}: {out:?}");
             assert_eq!(String::from_utf8_lossy(&out.stderr), format!("WARNING: {zero}: line 5: 1.10 is sent as 1.1; for text, put it in quotes\n"), "{args:?}");
         }
+        // The same for a mock in a file of its own, where a very long id becomes another one.
+        file("bill.json", "{\n  \"text\": \"1.10 \\\" 2.20\",\n  \"amount\": 12.50, \"plain\": [0, -1, 12.5, 1.5e-7],\n  \"id\": 12345678901234567890123, \"cents\": 3.00\n}");
+        file("fine.json", r#"{"amount": 12.5, "text": "12.50"}"#);
+        let mock = file("mock.yaml", "version: 1\nrules:\n  - id: m\n    match: { path: /x }\n    respond: { status: 200, sequence: [{ body_file: fine.json }, { body_file: bill.json }] }\n");
+        for args in [["lint", mock.as_str()].as_slice(), &["arm", &mock], &["session", "new", "m", "--rules", &mock]] {
+            let out = run(args);
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            assert_eq!(String::from_utf8_lossy(&out.stderr), format!("WARNING: {mock}: bill.json, line 3: 12.50 is sent as 12.5, and 2 more numbers in it change too: only `serve --rules` sends them as written\n"), "{args:?}");
+        }
         for args in [["lint", bad.as_str()].as_slice(), &["session", "new", "t", "--rules", &bad]] {
             let out = run(args);
             let all = [out.stdout, out.stderr].concat();
@@ -796,4 +916,130 @@ fn a_word_in_a_rules_file_reaches_the_app_as_it_was_written() {
             assert!(!out.status.success() && all.contains("bad.yaml") && all.contains("line 4: 0x10 would become 16: write 16, or \"0x10\" in quotes"), "{args:?}: {all}");
         }
     });
+}
+
+#[test]
+fn one_line_makes_one_request_fail_and_says_how_to_undo_it() {
+    let tmp = tempfile::tempdir().expect("home");
+    let home = tmp.path().canonicalize().expect("path");
+    let rules = home.join("app.yaml");
+    std::fs::write(&rules, "version: 1\ntargets: [api.example.com]\n").expect("rules");
+    with_daemon(&home, &[], |run| {
+        printed(&run(&["session", "new", "app", "--rules", rules.to_str().expect("path")]));
+        let app = |args: &[&str]| {
+            let out = run(&if args.first() == Some(&"--session") { args.to_vec() } else { [&["--session", "app"], args].concat() });
+            (out.status.code(), String::from_utf8(out.stdout).expect("text"), String::from_utf8(out.stderr).expect("text"))
+        };
+        let armed = || printed(&run(&["session", "list"]))["sessions"].as_array().expect("sessions").iter().find(|s| s["name"] == "app").expect("app")["armed"].clone();
+
+        let (code, said, warned) = app(&["fail", "GET", "/v1/bills", "503"]);
+        assert_eq!((code, said.as_str(), warned.as_str()), (Some(0), "The next GET /v1/bills on api.example.com gets a 503 from fault-proxy. The real API is not called. The one after that gets the real answer.\nUndo: fault-proxy --session app disarm fail-1\n", ""));
+        assert_eq!(armed(), 1);
+        // The line it printed, as it stands.
+        let undo: Vec<&str> = said.lines().last().expect("undo").split(' ').skip(2).collect();
+        assert!(run(&undo).status.success());
+        assert_eq!(armed(), 0);
+
+        // A document to keep, which arm takes. Nothing is armed by looking.
+        let (code, document, _) = app(&["fail", "payment", "/v1/payments", "--print"]);
+        std::fs::write(home.join("pay.yaml"), &document).expect("document");
+        assert_eq!((code, armed()), (Some(0), 0.into()));
+        let kept: serde_json::Value = serde_json::from_str(&document).expect("JSON");
+        assert_eq!(kept["targets"], serde_json::json!(["api.example.com"]), "a session made with it reads that host");
+        assert_eq!(app(&["arm", home.join("pay.yaml").to_str().expect("path")]).0, Some(0), "{document}");
+        assert_eq!(armed(), 1);
+        printed(&run(&["--session", "app", "disarm", "--all"]));
+
+        let (_, json, _) = app(&["fail", "login", "--times", "2", "--id", "out", "--json"]);
+        let reply: serde_json::Value = serde_json::from_str(&json).expect("JSON");
+        assert_eq!((&reply["id"], &reply["until_undone"], &reply["rule"]["limits"]["times"]), (&"out".into(), &false.into(), &2.into()));
+        let (_, _, warned) = app(&["fail", "GET", "/v1/bills", "no-connection", "--times", "1"]);
+        assert!(warned.starts_with("WARNING: a browser sends a request again"), "{warned}");
+        let before = armed();
+
+        // Without a person at the keyboard a missing value is an error, and nothing is armed.
+        for (args, exit, says) in [
+            (&["fail", "payment"][..], 2, "which path?"), (&["fail", "empty-list", "/v1/bills"], 2, "which list?"), (&["fail", "GET", "/v1/bills"], 2, "what should go wrong?"),
+            (&["fail", "login", "--host", "other.example"], 2, "is no target of session app"), (&["fail", "GET", "/v1/bills", "503", "--then-real"], 2, "--times"),
+            (&["fail", "GET", "/v1/bills", "200"], 2, "is no error"), (&["--session", "gone", "fail", "login"], 3, "gone"),
+        ] {
+            let (code, said, why) = app(args);
+            assert!(code == Some(exit) && said.is_empty() && why.contains(says), "{args:?}: {code:?} {said}{why}");
+        }
+        let out = run(&["fail", "login"]);
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("session default has no targets"), "the session it forgot to name");
+        assert_eq!(armed(), before);
+    });
+}
+
+#[test]
+fn an_older_daemon_is_not_asked_to_fail_anything() {
+    let (addr, seen) = stub_daemon(|_, _| r#"{"version": "0.4.0", "features": ["change_answer"]}"#.into());
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy")).args(["fail", "login"]).env("FAULT_PROXY_CONTROL", &addr).env("FAULT_PROXY_SECRET", "x").output().expect("run");
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("restart fault-proxy serve"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(seen.lock().expect("seen").iter().all(|l| !l.contains("/fail")), "never sent");
+}
+
+#[test]
+fn at_a_terminal_a_guess_is_armed_only_after_a_yes() {
+    use std::io::{Read as _, Write as _};
+    let tmp = tempfile::tempdir().expect("home");
+    let home = tmp.path().canonicalize().expect("path");
+    let rules = home.join("app.yaml");
+    std::fs::write(&rules, "version: 1\ntargets: [api.example.com]\nrules:\n  - { match: { path: /** }, respond: { status: 201 } }\n").expect("rules");
+    with_daemon_at(&home, &[], |run, control| {
+        let port = printed(&run(&["session", "new", "app", "--port", "0", "--rules", rules.to_str().expect("path")]))["port"].clone();
+        let ca = home.join("z.pem");
+        assert!(run(&["ca", "export", "--pem", ca.to_str().expect("path")]).status.success());
+        // The payment it can guess from.
+        let paid = std::process::Command::new("curl").args(["-sS", "-m", "10", "-o", "/dev/null", "--noproxy", "", "--proxy", &format!("http://127.0.0.1:{port}"), "--cacert"]).arg(&ca).args(["-X", "POST", "https://api.example.com/v1/orders/1234567/pay"]).output().expect("curl");
+        assert!(paid.status.success(), "{}", String::from_utf8_lossy(&paid.stderr));
+        let rules = || printed(&run(&["--session", "app", "summary"]))["rules"].as_array().expect("rules").len();
+
+        for (answer, arms) in [("n\n", false), ("\n", false), ("y\n", true)] {
+            // In a terminal of its own; `script` is spelt differently on Linux.
+            let command = [env!("CARGO_BIN_EXE_fault-proxy"), "--session", "app", "fail", "payment"];
+            let mut terminal = std::process::Command::new("script");
+            if cfg!(target_os = "macos") { terminal.args(["-q", "/dev/null"]).args(command) } else { terminal.args(["-qec", &command.join(" "), "/dev/null"]) };
+            terminal.env("FAULT_PROXY_HOME", &home).env("HOME", &home).env("FAULT_PROXY_CONTROL", control).env_remove("FAULT_PROXY_SECRET");
+            let mut child = terminal.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().expect("script");
+            let (mut keys, mut screen) = (child.stdin.take().expect("stdin"), child.stdout.take().expect("stdout"));
+            let (mut shown, mut byte) = (Vec::new(), [0]);
+            while !shown.ends_with(b"[y/N] ") && screen.read(&mut byte).expect("read") == 1 {
+                shown.push(byte[0]);
+            }
+            let asked = String::from_utf8_lossy(&shown).into_owned();
+            assert!(asked.contains("Every POST /v1/orders/{id}/pay on api.example.com gets a 402") && asked.contains("1 of the newest 1 requests was like this"), "what it would do, before the question: {asked}");
+            assert_eq!(rules(), 1, "nothing armed yet");
+            keys.write_all(answer.as_bytes()).expect("answer");
+            let mut after = String::new();
+            screen.read_to_string(&mut after).expect("the rest");
+            drop(keys);
+            assert_eq!((child.wait().expect("ended").success(), rules()), (arms, if arms { 2 } else { 1 }), "{answer:?}: {after}");
+            assert_eq!((after.contains("Undo: fault-proxy --session app disarm fail-1"), after.contains("nothing was armed")), (arms, !arms), "{after}");
+        }
+    });
+}
+
+#[test]
+fn removing_a_phone_names_the_session_that_stays_for_the_next_one_of_that_name() {
+    let tmp = tempfile::tempdir().expect("home");
+    let home = tmp.path().canonicalize().expect("path");
+    with_daemon(&home, &[], |run| {
+        let rm = |name: &str| {
+            assert!(run(&["wg", "peer", "add", name, "--endpoint", "192.0.2.1"]).status.success());
+            let out = run(&["wg", "peer", "rm", name]);
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert!(run(&["session", "new", "checkout", "--peer", "pixel"]).status.success());
+        let said = rm("pixel");
+        assert!(said.contains("Session checkout stays, and so do its allow_writes: a new phone called pixel gets them. End it with: fault-proxy session end checkout"), "{said}");
+        assert!(!rm("other").contains("stays"));
+        assert!(!String::from_utf8_lossy(&run(&["wg", "peer", "rm", "pixel"]).stdout).contains("stays"), "nothing was removed");
+    });
+    // Without a daemon it is removed all the same.
+    assert!(run(&home, &["wg", "peer", "add", "pixel", "--endpoint", "192.0.2.1"]).status.success());
+    let out = run(&home, &["wg", "peer", "rm", "pixel"]);
+    assert!(out.status.success() && out.stderr.is_empty() && String::from_utf8_lossy(&out.stdout).starts_with("removed"), "{}", String::from_utf8_lossy(&out.stderr));
 }

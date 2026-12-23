@@ -20,6 +20,7 @@ use rama::extensions::{Egress, Extension, Extensions, ExtensionsRef};
 use rama::graceful::WeakScope;
 use rama::http::client::{EasyHttpWebClient, HttpConnectorLayer, HttpPooledConnectorConfig};
 use rama::http::layer::remove_header::{RemoveRequestHeaderLayer, RemoveResponseHeaderLayer};
+use rama::http::core::server::conn::{HeaderReadTimeout, IdleTimeout};
 use rama::http::server::HttpServer;
 use rama::http::{Body, HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Version, header};
 use rama::layer::{HijackLayer, MapInputLayer};
@@ -57,6 +58,10 @@ pub struct ProxyConfig {
     pub rules_dir: PathBuf,
     /// Let tunnels reach loopback and private addresses. Off by default (DNS rebinding guard); tests turn it on.
     pub allow_private_tunnels: bool,
+    /// How long a client may take over a whole request head, and how long a connection may stay open before its first one.
+    pub head_wait: Duration,
+    /// How long nothing may come of a request's body.
+    pub upload_wait: Duration,
     /// Verify upstream certificates. Only tests with a self-signed upstream turn this off.
     pub verify_upstream: bool,
     /// Address session listeners (`client.port`) bind to: the same as the main proxy.
@@ -78,6 +83,9 @@ impl Default for ProxyConfig {
         Self {
             rules_dir: PathBuf::from("."),
             allow_private_tunnels: false,
+            head_wait: Duration::from_secs(60),
+            // A phone whose line stopped for a minute may wait another before it sends again.
+            upload_wait: Duration::from_secs(180),
             verify_upstream: true,
             bind: std::net::Ipv4Addr::LOCALHOST.into(),
             upstream_proxy: None,
@@ -106,11 +114,13 @@ pub struct Shared {
     pub simulator: crate::simulator::Route,
     /// What each device's traffic has shown.
     pub devices: crate::devices::Seen,
+    /// What agents show in zesty Studio.
+    pub show: crate::show::Shown,
 }
 
 impl Shared {
     pub fn new(sessions: Sessions, ca: Arc<Ca>, config: ProxyConfig, scope: WeakScope) -> Self {
-        Self { sessions: Mutex::new(sessions), ca, config, scope, open: Arc::default(), upstream: Mutex::default(), retargeted: Default::default(), simulator: Default::default(), devices: Default::default() }
+        Self { sessions: Mutex::new(sessions), ca, config, scope, open: Arc::default(), upstream: Mutex::default(), retargeted: Default::default(), simulator: Default::default(), devices: Default::default(), show: Default::default() }
     }
 
     /// Record a flow in the session instance it arrived under (None if that instance has gone).
@@ -486,19 +496,27 @@ where
     let abort = io.abort.clone();
     let visit = Arc::new(visit);
     let (hello, sent) = (Arc::new(AtomicBool::new(false)), Arc::new(OnceLock::new()));
-    let resolver = Arc::new(Hello { ca: shared.ca.clone(), came: hello.clone() });
+    let asked = Arc::new(AtomicBool::new(false));
+    let resolver = Arc::new(Hello { ca: shared.ca.clone(), host: host.clone(), came: hello.clone() });
     let tls = TlsServerConfig::new().with_alpn_http_auto().with_modify_rustls_config(move |mut config| {
         config.cert_resolver = resolver.clone();
         Ok(config)
     });
     let handler = {
-        let (shared, visit, host) = (shared.clone(), visit.clone(), host.clone());
+        let (shared, visit, host, asked) = (shared.clone(), visit.clone(), host.clone(), asked.clone());
         service_fn(move |req: Request| {
             visit.decrypted(&host);
+            asked.store(true, Ordering::Relaxed);
             let (host, shared, abort, client) = (host.clone(), shared.clone(), abort.clone(), client.clone());
+            let page = req.headers().get(header::ORIGIN).cloned();
             async move {
                 match handle(req, host, port, shared, client, abort.clone()).await {
-                    Ok(resp) => Ok::<_, Infallible>(resp),
+                    Ok(mut resp) => {
+                        if let Some(page) = page.filter(|_| resp.extensions().contains::<Ours>()) {
+                            readable_by(page, resp.headers_mut());
+                        }
+                        Ok::<_, Infallible>(resp)
+                    }
                     Err(e) => {
                         // Drop the connection: the wrapper refuses the response bytes, so the client gets nothing.
                         let reset = e.downcast_ref::<DropConnection>().is_some_and(|d| d.reset);
@@ -512,12 +530,32 @@ where
             }
         })
     };
-    let http = HttpServer::auto(shared.scope.clone())
+    // Rama's own 10 seconds cost a phone its upload when the line stopped for a while just then. After a request a
+    // connection may rest for 90 seconds, as Rama has it.
+    let wait = shared.config.head_wait;
+    let head = HeaderReadTimeout { grace: wait, min_rate: 0, ceiling: wait };
+    let idle = IdleTimeout { first_request: wait, ..IdleTimeout::DEFAULT };
+    let mut http = HttpServer::auto(shared.scope.clone());
+    http.http1_mut().set_header_read_timeout(head).set_idle_timeout(idle);
+    http.h2_mut().set_header_read_timeout(head).set_idle_timeout(idle);
+    let http = http
         .service((RemoveRequestHeaderLayer::hop_by_hop(), RemoveResponseHeaderLayer::hop_by_hop()).into_layer(handler));
     let http = Shaken { http, sent: sent.clone() };
-    let served = TlsAcceptorLayer::new(tls).into_layer(http).serve(io).await;
+    let acceptor = TlsAcceptorLayer::new(tls).into_layer(http);
+    let mut served = std::pin::pin!(acceptor.serve(io));
+    let served = match tokio::time::timeout(wait, &mut served).await {
+        Ok(served) => served,
+        Err(_) if sent.get().is_none() => {
+            crate::log::err(format!("connection to {host}: closed, as its TLS handshake wasn't done in {} seconds", wait.as_secs()));
+            return Ok(());
+        }
+        Err(_) => served.await,
+    };
     // A client can also refuse the certificate once the handshake is over (OkHttp's pins, newer curl): it leaves unheard.
     // No error, so no line in the log: a browser's spare connections end like this too.
+    if served.is_ok() && let Some(line) = sent.get().and_then(|(_, since)| let_go(&host, asked.load(Ordering::Relaxed), since.elapsed(), wait)) {
+        crate::log::err(line);
+    }
     let alert = served.as_ref().err().and_then(|e| crate::devices::alert(&**e));
     if hello.load(Ordering::Relaxed) && sent.get().is_none_or(|(sent, since)| sent.read() == 0 && (alert.is_some() || since.elapsed() < UNUSED)) {
         visit.handshake_failed(&host, alert);
@@ -525,22 +563,52 @@ where
     served.map_err(|e| anyhow!("{e}"))
 }
 
+/// What to say of a connection that ended: nothing, unless we closed it because no request came (`asked`). Rama reports only a head cut
+/// in the middle, and what came of a request may be half a TLS record, which nobody could read.
+fn let_go(host: &str, asked: bool, open_for: Duration, wait: Duration) -> Option<String> {
+    (!asked && open_for >= wait).then(|| format!("connection to {host}: closed, as no whole request came in {} seconds", wait.as_secs()))
+}
+
+/// Marks an answer made here on purpose. Not the 502 for a server that can't be reached: a page sees a network error then.
+#[derive(Debug)]
+struct Ours;
+impl Extension for Ours {}
+
+fn our_response(body: impl Into<Body>) -> Response {
+    let resp = Response::new(body.into());
+    resp.extensions().insert(Ours);
+    resp
+}
+
+/// Lets a web page of another address read our answer, as it could read the server's. The browser would report a network
+/// error instead. With cookies it takes no `*`. A rule that names an origin itself is left alone.
+fn readable_by(page: HeaderValue, headers: &mut HeaderMap) {
+    if !headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN) {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, page);
+        headers.entry(header::ACCESS_CONTROL_ALLOW_CREDENTIALS).or_insert(HeaderValue::from_static("true"));
+        headers.append(header::VARY, HeaderValue::from_static("Origin"));
+    }
+}
+
 fn json_response(status: StatusCode, body: &str) -> Response {
-    let mut resp = Response::new(Body::from(body.to_string()));
+    as_json(status, our_response(body.to_string()))
+}
+
+fn as_json(status: StatusCode, mut resp: Response) -> Response {
     *resp.status_mut() = status;
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
     resp
 }
 
-/// Answers a request whose body is over MAX_BODY. No rule can judge it, but it counts: the app did send it.
-fn too_big(shared: &Shared, session: u64, req: engine::Request<'_>, port: u16, started: Instant) -> Response {
-    const WHY: &str = "the request's body is over 8 MB, the most fault-proxy reads: it was not sent on";
+const TOO_BIG: &str = "the request's body is over 8 MB, the most fault-proxy reads: it was not sent on";
+
+/// Refuses a request that no rule gets to judge. It counts all the same: the app did send it.
+fn turn_away(shared: &Shared, session: u64, req: engine::Request<'_>, port: u16, started: Instant, status: StatusCode, why: &str) -> Response {
     if let Ok(mut sessions) = shared.sessions.lock()
         && let Some(s) = sessions.by_instance_mut(session).filter(|s| s.engine.is_target(req.host))
     {
         s.engine.note(&req, started);
     }
-    let status = StatusCode::PAYLOAD_TOO_LARGE;
     shared.record(session, NewFlow {
         host: req.host.into(),
         port: (port != 443).then_some(port),
@@ -548,10 +616,10 @@ fn too_big(shared: &Shared, session: u64, req: engine::Request<'_>, port: u16, s
         path: Some(req.path.into()),
         status: Some(status.as_u16()),
         outcome: "blocked".into(),
-        reason: Some(WHY.into()),
+        reason: Some(why.into()),
         ..Default::default()
     }, started);
-    json_response(status, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": WHY}).to_string())
+    json_response(status, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": why}).to_string())
 }
 
 /// The HTTP handler for decrypted requests. An `Err` closes the connection without a response (`close`, `reset`).
@@ -571,23 +639,31 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     let (mut parts, body) = req.into_parts();
     let header = parts.headers.remove(HEADER).and_then(|v| v.to_str().ok().map(str::to_string)); // ours: never forwarded
     let session = shared.pick(&client, header.as_deref());
+    let barred = shared.sessions.lock().ok().and_then(|s| s.barred(&client, header.as_deref()));
     // An app that leaves before all of it is here ends this, over HTTP/2 without a word.
     let mut uploading = Unanswered {
         flow: Some(NewFlow { host: host.clone(), port: (port != 443).then_some(port), method: Some(method.clone()), path: Some(path.clone()), outcome: "abandoned".into(), ..Default::default() }),
         before: false, after: false, progress: Arc::default(), abort: abort.clone(), shared: shared.clone(), session, started,
     };
-    let read = read_up_to(body, MAX_BODY, UPLOAD_LIMIT).await;
+    let quiet = shared.config.upload_wait;
+    let read = read_up_to(body, MAX_BODY, UPLOAD_LIMIT, quiet).await;
+    if read.rest.is_some() && read.data.len() <= MAX_BODY {
+        return Err(anyhow!("nothing came of an upload to {host} for {} seconds", quiet.as_secs()).into());
+    }
     if read.rest.is_some() || read.whole {
         uploading.flow = None;
     }
     if read.rest.is_some() {
-        return Ok(too_big(&shared, session, engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: None, body_len: read.data.len() }, port, started));
+        return Ok(turn_away(&shared, session, engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: None, body_len: read.data.len() }, port, started, StatusCode::PAYLOAD_TOO_LARGE, TOO_BIG));
     }
     if !read.whole {
         return Err(anyhow!("the app broke off its upload").into());
     }
     let bytes = read.data;
     let json: Option<Value> = serde_json::from_slice(&bytes).ok();
+    if let Some(why) = barred {
+        return Ok(turn_away(&shared, session, engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: json.as_ref(), body_len: bytes.len() }, port, started, StatusCode::FORBIDDEN, &why));
+    }
     let write = engine::is_write(&method);
     // A refused write has no flow to record once its session, or its run, is over.
     let over_reply = |what: &str| json_response(StatusCode::FORBIDDEN, &format!(r#"{{"error":"blocked-by-fault-proxy","reason":"the session {what} before this write was sent"}}"#));
@@ -596,7 +672,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     let (decision, no_cache, capture) = {
         let mut sessions = shared.sessions.lock().map_err(|_| anyhow!("sessions lock poisoned"))?;
         let req = engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: json.as_ref(), body_len: bytes.len() };
-        match sessions.by_instance_mut(session) {
+        let judged = match sessions.by_instance_mut(session) {
             // Reset while this request was arriving: it must not use up a fault of the new run, nor pass without one.
             Some(s) if s.engine.before_reset(started) => {
                 if write {
@@ -607,13 +683,21 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             Some(s) if s.engine.is_target(&host) => (s.engine.decide(&req, started), s.no_cache, s.capturing()),
             // Decrypted because another session targets this host: this one's rules don't apply, but the write block
             // does. A device whose own session has ended lands here while other tests still run.
-            Some(s) if s.engine.may_send(&req) => (Decision::Forward, false, s.capturing()),
+            Some(s) if s.engine.may_send(&req) => (s.engine.unjudged(&req), false, s.capturing()),
             Some(_) => (Decision::Blocked, false, false),
             // The session ended (or was replaced) while this request was arriving: never send a write on without the
             // policy it came in under, and never judge it by another session's rules.
             None if write => (Decision::Blocked, false, false),
             None => (Decision::Forward, false, false),
+        };
+        if let Some(s) = sessions.by_instance_mut(session).filter(|s| !s.engine.before_reset(started)) {
+            let rule = match &judged.0 {
+                Decision::Rule { rule_id, .. } => Some(rule_id.clone()),
+                _ => None,
+            };
+            s.flows.begin(crate::flows::Waiting { method: method.clone(), host: host.clone(), path: path.clone(), rule, waiting_ms: 0 }, started);
         }
+        judged
     };
     if no_cache {
         crate::nocache::request(&method, &mut parts.headers);
@@ -639,7 +723,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         Decision::Rule { action: Action::Forward(Forward { to: Some(to), .. }), .. } => Some(destination(to).map_err(anyhow::Error::msg)?),
         _ => None,
     };
-    let real = format!("https://{host}{}", if port == 443 { String::new() } else { format!(":{port}") });
+    let real = Destination { https: true, host: host.clone(), port }.to_string();
     let flow = |status: Option<u16>, outcome: &str, rule: Option<&str>| NewFlow {
         arm,
         host: host.clone(),
@@ -675,7 +759,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         }
         shared.record(session, flow(Some(502), "upstream-error", rule), started);
         crate::log::err(format!("upstream {method} {host}{}: {e}", to.as_ref().map(|to| format!(" (sent to {to})")).unwrap_or_default())); // never the path: it can carry account ids
-        Ok(json_response(StatusCode::BAD_GATEWAY, UPSTREAM_ERROR))
+        Ok(as_json(StatusCode::BAD_GATEWAY, Response::new(Body::from(UPSTREAM_ERROR))))
     };
     let reusable = (!upgrade && matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS")).then_some(session);
     let forward = async |reuse: Option<u64>| -> Result<Response, BoxError> {
@@ -719,7 +803,8 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     let result: Result<Response, BoxError> = async {
     match decision {
         Decision::Blocked => {
-            shared.record(session, flow(Some(403), "blocked", None), started);
+            let never = engine::Engine::never_granted(&engine::Request { host: &host, method: &method, path: &path, headers: &headers, ..Default::default() }).map_or(String::new(), |why| format!(" {why}"));
+            shared.record(session, NewFlow { reason: Some(format!("a write that this session doesn't allow: no allow_writes entry covers it.{never}")), ..flow(Some(403), "blocked", None) }, started);
             let Some((name, targets)) = shared.sessions.lock().ok().and_then(|mut s| s.by_instance_mut(session).map(|s| (s.name.clone(), s.engine.is_target(&host)))) else {
                 return Ok(ended_reply());
             };
@@ -728,13 +813,26 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             } else {
                 "the session doesn't target this host, though this connection is decrypted because another one did: send the write through a session that lists it under allow_writes"
             };
-            let reason = format!("session {name:?} doesn't allow this write: {fix}. No entry covers a path with a . or .. segment or encoded several times, or a Host header that names another host.");
+            let reason = format!("session {name:?} doesn't allow this write: {fix}.{never}");
             Ok(json_response(StatusCode::FORBIDDEN, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": reason}).to_string()))
         }
         Decision::NotAllowedThere { rule_id, host: there, .. } => {
-            shared.record(session, NewFlow { write_refused: true, ..flow(Some(403), "blocked", Some(&rule_id)) }, started);
+            shared.record(session, NewFlow { write_refused: true, reason: Some(format!("a write, and no allow_writes entry names {there}, where the rule sends it")), ..flow(Some(403), "blocked", Some(&rule_id)) }, started);
             let reason = format!("rule {rule_id} sends this to {there}, and no allow_writes entry names that host for this write. Add one with host: {there}, this method and this path to the document the session is created with. It was not sent anywhere.");
             Ok(json_response(StatusCode::FORBIDDEN, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": reason}).to_string()))
+        }
+        Decision::Question { method: asked } => {
+            let reason = format!("a browser asks this before a {asked}, which would be answered here: so is this, and no server was asked");
+            shared.record(session, NewFlow { reason: Some(reason), ..flow(Some(204), "served", None) }, started);
+            let mut resp = our_response(Body::empty());
+            *resp.status_mut() = StatusCode::NO_CONTENT;
+            let given = resp.headers_mut();
+            given.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_str(&asked)?);
+            if let Some(names) = parts.headers.get(header::ACCESS_CONTROL_REQUEST_HEADERS) {
+                given.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, names.clone());
+            }
+            given.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("0")); // the rule may be gone the next time
+            Ok(resp)
         }
         Decision::Forward | Decision::Rule { action: Action::Pass(_), .. } => {
             let rule = if let Decision::Rule { rule_id, .. } = &decision { Some(rule_id.clone()) } else { None };
@@ -774,7 +872,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 Err(e) => upstream_error(e, rule.as_deref()),
             }
         }
-        Decision::Rule { rule_id, action, answer, .. } => match action {
+        Decision::Rule { arm, rule_id, action, answer, from_flow } => match action {
             Action::Respond(_) => {
                 let answer = answer.unwrap_or_default();
                 if let Some(ms) = answer.delay_ms {
@@ -810,25 +908,14 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                     Err(e) => return upstream_error(e, Some(&rule_id)),
                 };
                 let bodyless = method == "HEAD" || matches!(resp.status().as_u16(), 100..=199 | 204 | 304);
-                let instance = session;
-                let paced = t.down_kbps.is_some() && !bodyless;
-                // A paced body is `throttled-pending` until it ends: `throttled` when complete, else `throttled-incomplete`.
-                let outcome = if paced { "throttled-pending" } else { "throttled" };
+                let paced = t.down_kbps.filter(|_| !bodyless);
+                // A transfer that did not complete says so.
+                let outcome = if paced.is_some() { "throttled-pending" } else { "throttled" };
                 let recorded = shared.record(session, flow(Some(resp.status().as_u16()), outcome, Some(&rule_id)), started);
-                match (t.down_kbps, recorded) {
-                    (Some(kbps), Some(id)) if paced => {
-                        // Paced as it streams (a never-ending stream still flows); the flow's time ends with the body,
-                        // and a transfer that did not complete says so.
-                        let (parts, body) = resp.into_parts();
-                        let expected = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse().ok());
-                        let shared = shared.clone();
-                        let done = move |complete: bool| {
-                            if let Ok(mut s) = shared.sessions.lock() {
-                                s.finish(instance, id, started, "throttled-pending", if complete { "throttled" } else { "throttled-incomplete" });
-                            }
-                        };
+                match (paced, recorded) {
+                    (Some(kbps), Some(id)) => {
                         let rate = crate::rules::kbps_to_bytes_per_sec(kbps);
-                        Ok(Response::from_parts(parts, pace(body, rate, Duration::ZERO, expected, done)))
+                        Ok(sent_slowly(resp, rate, Duration::ZERO, &shared, (session, id, started), ["throttled-pending", "throttled", "throttled-incomplete"]))
                     }
                     _ => Ok(resp),
                 }
@@ -848,17 +935,38 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 }
                 let refused = plain && resp.status() == StatusCode::NOT_ACCEPTABLE;
                 let (resp, outcome, reason) = rewrite_response(resp, &fw, head).await?;
-                let reason = reason.or_else(|| refused.then(|| REFUSED_PLAIN.into()));
+                // Another status than the changed answer had, such as a 401 before a retry.
+                if from_flow
+                    && outcome == "forwarded"
+                    && let Some(s) = shared.sessions.lock().ok().as_mut().and_then(|s| s.by_instance_mut(session))
+                {
+                    s.engine.give_back(arm, started);
+                }
+                let reason = refused.then(|| REFUSED_PLAIN.into()).or(reason);
                 let outcome = if to.is_some() && outcome == "forwarded" { "rerouted" } else { outcome };
                 let delayed = fw.delay_ms > 0 || fw.response_delay_ms > 0;
                 let flow = flow(Some(resp.status().as_u16()), outcome, Some(&rule_id));
                 shared.record(session, NewFlow { delayed, reason: reason.or(flow.reason), ..flow }, started);
                 Ok(resp)
             }
+            Action::Fail(f) if f.kind == FailKind::SlowBody => {
+                let resp = match forward(None).await {
+                    Ok(r) => r,
+                    Err(e) => return upstream_error(e, Some(&rule_id)),
+                };
+                let bodyless = method == "HEAD" || matches!(resp.status().as_u16(), 100..=199 | 204 | 304);
+                let outcome = if bodyless { "failed:slow_body" } else { "failed:slow_body-pending" };
+                let recorded = shared.record(session, flow(Some(resp.status().as_u16()), outcome, Some(&rule_id)), started);
+                match recorded {
+                    // A drip, streamed: 100 ms before the first slice, then the rate (even below 10 bytes a second).
+                    Some(id) if !bodyless => Ok(sent_slowly(resp, f.bytes_per_sec.unwrap_or(1), Duration::from_millis(100), &shared, (session, id, started), ["failed:slow_body-pending", "failed:slow_body", "failed:slow_body-incomplete"])),
+                    _ => Ok(resp),
+                }
+            }
             Action::Fail(f) => {
                 let outcome = format!("failed:{}", fail_name(f.kind));
-                // truncate and slow_body spoil a real response: fetch it first.
-                let real = if matches!(f.kind, FailKind::Truncate | FailKind::SlowBody) {
+                // truncate spoils a real response: fetch it first.
+                let real = if f.kind == FailKind::Truncate {
                     match forward(None).await {
                         Ok(r) => Some(r),
                         Err(e) => return upstream_error(e, Some(&rule_id)),
@@ -869,7 +977,8 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 let refused = plain && real.as_ref().is_some_and(|r| r.status() == StatusCode::NOT_ACCEPTABLE);
                 let (result, uncut) = match fail(&f, real, head).await {
                     Ok((resp, uncut)) => (Ok(resp), uncut),
-                    Err(e) => (Err(e), None),
+                    Err(e) if e.is::<DropConnection>() => (Err(e), None),
+                    Err(e) => return upstream_error(e, Some(&rule_id)), // the server broke off by itself, before the cut
                 };
                 let status = result.as_ref().ok().map(|r| r.status().as_u16());
                 // Nothing was cut: the app has the real reply, and no fault was served.
@@ -884,6 +993,9 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     }
     .await;
     unanswered.flow = None;
+    if result.is_err() && let Some(s) = shared.sessions.lock().ok().as_mut().and_then(|s| s.by_instance_mut(session)) {
+        s.flows.forget(started); // recorded or not, nothing more comes
+    }
     // Rule answers too: a cached fault would hide the next request from the rules.
     result.map(|mut resp| {
         if no_cache {
@@ -891,6 +1003,20 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         }
         resp
     })
+}
+
+/// `resp`, its body paced as it streams (a never-ending one still flows). Its row (session instance, id, start) reads `pending`
+/// until the body ends, then `whole` or `cut`, and its time ends with it.
+fn sent_slowly(resp: Response, rate: u64, lead: Duration, shared: &Arc<Shared>, (session, id, started): (u64, u64, Instant), [pending, whole, cut]: [&'static str; 3]) -> Response {
+    let (parts, body) = resp.into_parts();
+    let expected = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse().ok());
+    let shared = shared.clone();
+    let done = move |complete: bool| {
+        if let Ok(mut s) = shared.sessions.lock() {
+            s.finish(session, id, started, pending, if complete { whole } else { cut });
+        }
+    };
+    Response::from_parts(parts, pace(body, rate, lead, expected, done))
 }
 
 fn fail_name(kind: FailKind) -> &'static str {
@@ -901,15 +1027,19 @@ fn fail_name(kind: FailKind) -> &'static str {
         FailKind::Truncate => "truncate",
         FailKind::SlowBody => "slow_body",
         FailKind::Malformed => "malformed",
-        FailKind::TlsAlert => "tls_alert",
-        FailKind::H2RstStream => "h2_rst_stream",
-        FailKind::DnsFail => "dns_fail",
     }
 }
 
 /// Build a local answer. `body_file` is read from the rules folder and may not leave it.
 pub fn respond(answer: &Answer, rules_dir: &Path) -> Result<Response> {
-    let (body, default_type) = if let Some(v) = &answer.body {
+    // Text for a page or a script, not a JSON string in quotes.
+    let own_type = answer.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).is_some_and(|(_, v)| {
+        let kind = v.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+        !(kind.ends_with("/json") || kind.ends_with("+json"))
+    });
+    let (body, default_type) = if let Some(Value::String(t)) = answer.body.as_ref().filter(|_| own_type) {
+        (Bytes::from(t.clone()), "text/plain; charset=utf-8")
+    } else if let Some(v) = &answer.body {
         (Bytes::from(serde_json::to_vec(v)?), "application/json")
     } else if let Some(t) = &answer.body_text {
         (Bytes::from(t.clone()), "text/plain; charset=utf-8")
@@ -919,7 +1049,7 @@ pub fn respond(answer: &Answer, rules_dir: &Path) -> Result<Response> {
     } else {
         (Bytes::new(), "application/json")
     };
-    let mut resp = Response::new(Body::from(body));
+    let mut resp = our_response(body);
     *resp.status_mut() = StatusCode::from_u16(answer.status.unwrap_or(200))?;
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(default_type));
     for (k, v) in &answer.headers {
@@ -1124,7 +1254,9 @@ const ENCODINGS: [&str; 6] = ["gzip", "x-gzip", "deflate", "br", "zstd", "compre
 async fn rewrite_response(resp: Response, fw: &Forward, head: bool) -> Result<(Response, &'static str, Option<String>), BoxError> {
     let Some(rw) = &fw.rewrite else { return Ok((resp, "forwarded", None)) };
     if !rw.only_status.contains(&resp.status().as_u16()) {
-        return Ok((resp, "forwarded", None));
+        let only = rw.only_status.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
+        let why = format!("the answer's status is {}, and the rule changes only {only}: passed on as it came", resp.status().as_u16());
+        return Ok((resp, "forwarded", Some(why)));
     }
     let (mut parts, body) = resp.into_parts();
     let apply_head = |parts: &mut rama::http::response::Parts| -> Result<(), BoxError> {
@@ -1150,7 +1282,7 @@ async fn rewrite_response(resp: Response, fw: &Forward, head: bool) -> Result<(R
     // read), too slow, or an error: a rewrite that can't be done, handled like any other (`on_error`), with the body
     // passed on unchanged: what was read first, then the rest, then its trailers.
     let declared = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
-    let read = if declared.is_some_and(|n| n > MAX_BODY) { Read { data: Bytes::new(), trailers: None, rest: Some(body), whole: false } } else { read_up_to(body, MAX_BODY, REWRITE_READ_LIMIT).await };
+    let read = if declared.is_some_and(|n| n > MAX_BODY) { Read { data: Bytes::new(), trailers: None, rest: Some(body), whole: false } } else { read_up_to(body, MAX_BODY, REWRITE_READ_LIMIT, REWRITE_READ_LIMIT).await };
     let rewritten = if read.whole { rewrite_body(&read.data, rw) } else { Err(anyhow!("the reply is over 8 MB, broke off, or took over 30 seconds")) };
     match rewritten {
         Ok(new_body) => {
@@ -1229,24 +1361,18 @@ fn until_gone(data: Vec<u8>) -> (Bytes, tokio::sync::oneshot::Receiver<()>) {
 async fn fail(f: &Fail, real: Option<Response>, head: bool) -> Result<(Response, Option<String>), BoxError> {
     match f.kind {
         // No response at all: the server drops the connection.
-        // Explicit mode can't send a TLS alert, an HTTP/2 stream reset or a DNS failure yet: those drop the connection.
         FailKind::Reset => Err(Box::new(DropConnection { reset: true })),
-        FailKind::Close | FailKind::TlsAlert | FailKind::H2RstStream | FailKind::DnsFail => Err(Box::new(DropConnection { reset: false })),
+        FailKind::Close => Err(Box::new(DropConnection { reset: false })),
         FailKind::Hang => {
             tokio::time::sleep(Duration::from_millis(f.for_ms.unwrap_or(10 * 60 * 1000))).await;
             Err(Box::new(DropConnection { reset: false }))
         }
         FailKind::Malformed => {
-            let mut resp = Response::new(Body::from(f.body_text.clone().unwrap_or_else(|| r#"{"data": [1, 2, "#.into())));
+            let mut resp = our_response(f.body_text.clone().unwrap_or_else(|| r#"{"data": [1, 2, "#.into()));
             resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
             Ok((resp, None))
         }
-        FailKind::SlowBody => {
-            // A drip, streamed: 100 ms before the first slice, then the rate (even below 10 bytes a second).
-            let resp = real.ok_or_else(|| anyhow!("slow_body needs the real response"))?;
-            let (parts, body) = resp.into_parts();
-            Ok((Response::from_parts(parts, pace(body, f.bytes_per_sec.unwrap_or(1), Duration::from_millis(100), None, |_| {})), None))
-        }
+        FailKind::SlowBody => unreachable!("paced by the caller"),
         FailKind::Truncate => {
             let resp = real.ok_or_else(|| anyhow!("truncate needs the real response"))?;
             if head {
@@ -1429,4 +1555,18 @@ fn reuse_requires_the_same_origin_and_protocol() {
     assert_ne!(warm, key("a.example:443", Version::HTTP_2));
     assert_ne!(warm, key("b.example:443", Version::HTTP_11));
     assert_ne!(warm, key("a.example:8443", Version::HTTP_11));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_connection_closed_for_want_of_a_request_is_said_and_one_the_client_left_is_not() {
+        let wait = ProxyConfig::default().head_wait;
+        assert_eq!(wait, Duration::from_secs(60), "docs/spec/02-control-api.md says so");
+        assert_eq!(let_go("h.test", false, wait - Duration::from_millis(1), wait), None);
+        assert_eq!(let_go("h.test", true, wait, wait), None, "it had its answer");
+        assert_eq!(let_go("h.test", false, wait, wait).as_deref(), Some("connection to h.test: closed, as no whole request came in 60 seconds"));
+    }
 }

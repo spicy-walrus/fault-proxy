@@ -68,7 +68,7 @@ struct Cli {
 enum Command {
     /// Run the proxy and the control API in the foreground.
     Serve {
-        /// Address the proxy listens on. `0.0.0.0` lets other machines on the network use it; the control API stays local.
+        /// Address the proxy listens on. With `0.0.0.0` anybody on the network can use it, without a password; the control API stays local.
         #[arg(long, default_value = "127.0.0.1")]
         bind: String,
         /// The main proxy port, for traffic no session claims (0 = any free port).
@@ -140,15 +140,59 @@ enum Command {
     Arm {
         /// Rules document (YAML or JSON).
         file: PathBuf,
+        /// Who arms it, for a program that calls this one: shown beside the rule, 40 characters at most.
+        #[arg(long, value_name = "NAME")]
+        by: Option<String>,
+    },
+    /// Make one request fail, or be slow, without a file. It says what will happen and how to undo it.
+    /// `fail GET /v1/bills 503`, `fail GET /v1/bills slow 3`, `fail GET /v1/bills no-connection`, `fail payment /v1/payments`,
+    /// `fail login`, `fail empty-list /v1/bills bills`. A read fails once. A write, or a whole host, until you undo it.
+    Fail {
+        /// Method, path and fault, in any order. Without a path, `slow`, `no-connection` and `login` are for the whole host.
+        #[arg(required = true)]
+        words: Vec<String>,
+        /// The method, for a program: among the words, a method called `login` or `slow` would be the fault of that name.
+        #[arg(long, value_name = "METHOD")]
+        method: Option<String>,
+        /// Which target, when the session has more than one.
+        #[arg(long)]
+        host: Option<String>,
+        /// How often, instead of once or until undone.
+        #[arg(long, conflicts_with = "until_undone")]
+        times: Option<u64>,
+        /// A read, too, until you undo it.
+        #[arg(long)]
+        until_undone: bool,
+        /// With `--times`, for a write the session lets through: the one after that may be real.
+        #[arg(long, requires = "times")]
+        then_real: bool,
+        /// A name of your own for the rule.
+        #[arg(long)]
+        id: Option<String>,
+        /// Who arms it, for a program that calls this one: shown beside the rule, 40 characters at most.
+        #[arg(long, value_name = "NAME")]
+        by: Option<String>,
+        /// Print the rules document instead of arming it.
+        #[arg(long)]
+        print: bool,
+        /// The daemon's reply as JSON, for a program.
+        #[arg(long, conflicts_with = "print")]
+        json: bool,
     },
     /// Disarm one rule, or all of them.
     Disarm {
         /// The rule's id.
-        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        #[arg(required_unless_present_any = ["all", "check"], conflicts_with = "all")]
         id: Option<String>,
-        /// Every rule in the session.
+        /// Only if it is still this arming, the `arm` that `rules armed --json` gives: an id can be given out again.
+        #[arg(long, value_name = "N", requires = "id", conflicts_with_all = ["all", "check"])]
+        arm: Option<u64>,
+        /// Every rule in the session. Expectations stay.
         #[arg(long)]
         all: bool,
+        /// Take back an expectation instead, by its name.
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["id", "all"])]
+        check: Option<String>,
     },
     /// Validate a rules document locally (no daemon needed).
     Lint {
@@ -293,6 +337,9 @@ enum Command {
         #[arg(long, default_value_t = 30_000)]
         timeout_ms: u64,
     },
+    /// Start a new run in the session: forget its requests and counts, keep its rules. A request still on its way counts for
+    /// nothing afterwards, and a write that is still arriving or held back is not sent. A session with a saved run can't: end it.
+    Reset,
     /// A mark in the session's time, to take right before an action; then `wait-flow --after MARK` counts only
     /// requests that started after it.
     Mark,
@@ -432,6 +479,10 @@ enum SimulatorAction {
         /// Switch off a proxy or PAC that something else turned on; it is put back afterwards.
         #[arg(long)]
         replace: bool,
+        /// Also trust the CA's certificate in each running Simulator. `detach` leaves it there: macOS can only empty a
+        /// Simulator's whole keychain.
+        #[arg(long)]
+        ca: bool,
     },
     /// Put the Mac's settings back as they were.
     Detach,
@@ -448,7 +499,7 @@ enum WgAction {
 
 #[derive(Subcommand)]
 enum PeerAction {
-    /// Add a peer and print its config and QR code. `endpoint` is this Mac's LAN address (port defaults to 51820).
+    /// Add a peer and print its config and QR code. A running `serve --wireguard` lets it in within a second. `endpoint` is this Mac's LAN address (port defaults to 51820).
     Add {
         /// Letters, digits, - and _: one peer per phone.
         name: String,
@@ -466,7 +517,7 @@ enum PeerAction {
     },
     /// The peers and their tunnel addresses.
     List,
-    /// Remove a peer. Its phone can't connect once the daemon is restarted.
+    /// Remove a peer. A running daemon puts its phone out within a second, open connections too.
     Rm {
         /// The peer's name.
         name: String,
@@ -514,6 +565,13 @@ The QR code and file hold this phone's private key; don't share them.", peer.nam
 
 #[derive(Subcommand)]
 enum RulesAction {
+    /// What is armed in the session, in the order it is tried: what each rule still does, who armed it and how often it was used.
+    /// Undo one with `fault-proxy disarm ID`.
+    Armed {
+        /// As JSON: `{rules: [{id, says, by?, hits, spent?, if_undone?, ...}], if_all_undone?}`, as `GET /v1/sessions/S` has them.
+        #[arg(long)]
+        json: bool,
+    },
     /// Which rule would handle a request, and why the others don't: target, write policy, each rule's verdict.
     /// e.g. `fault-proxy rules explain app.yaml GET https://api.example.com/v2/bills/42`
     /// With a daemon: `rules explain --flow 42` asks what the rules armed now would do with a request already seen.
@@ -551,6 +609,26 @@ enum CaAction {
         #[arg(long)]
         pem: bool,
     },
+}
+
+/// The reply of a disarm. What it lets out is said beside it, where a person looks.
+fn disarmed(r: &Value) {
+    print(r);
+    if let Some(note) = r["note"].as_str() {
+        eprintln!("WARNING: {note}");
+    }
+}
+
+/// A rule as `rules armed` shows it. What others wrote (an id, a path, a name) can't move the cursor.
+fn armed_line(r: &Value) -> String {
+    let by = r["by"].as_str().map(|b| format!(", by {b}")).unwrap_or_default();
+    let used = match r["hits"].as_u64().unwrap_or_default() {
+        0 => "not used yet".into(),
+        1 => "used once".into(),
+        n => format!("used {n} times"),
+    };
+    let real = r["if_undone"].as_str().map(|why| format!("  {why}")).unwrap_or_default();
+    format!("{}  ({}{by}, {used}){real}", r["says"].as_str().unwrap_or("this daemon doesn't say what it does"), text(&r["id"])).chars().map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect()
 }
 
 /// Undo the Simulator's route: through the daemon that holds it, or here when none does (it crashed).
@@ -611,18 +689,15 @@ async fn end_session(c: &Client, name: &str, har: Option<&std::path::Path>, shar
         }
     }
     print(&summary);
+    if let Some(note) = v["note"].as_str() {
+        eprintln!("{}", fault_proxy::says::plain(note));
+    }
     client::nothing_seen(&summary).iter().for_each(|w| eprintln!("{w}"));
     if let (Some(path), Some(staged)) = (har, staged) {
-        match doc.ok_or("the daemon returned no HAR (is it older than this CLI?)").and_then(|d| client::har_problem(&d, share).map_or(Ok(d), Err)) {
-            Ok(doc) => match staged.publish(&(serde_json::to_string_pretty(&doc)? + "\n")) {
-                Ok(()) => eprintln!("{} entries -> {}", doc["log"]["entries"].as_array().map_or(0, Vec::len), path.display()),
-                Err(e) => {
-                    eprintln!("could not write {}: {e}", path.display());
-                    code = worse(code, COULD_NOT);
-                }
-            },
+        match staged.publish_har(doc.as_ref(), share) {
+            Ok(entries) => eprintln!("{entries} entries -> {}", path.display()),
             Err(why) => {
-                eprintln!("{why}; {} was not written", path.display());
+                eprintln!("{} was not written: {why}", path.display());
                 code = worse(code, COULD_NOT);
             }
         }
@@ -636,11 +711,35 @@ fn text(v: &Value) -> &str {
 
 /// A rules file for the daemon. It gets JSON, so what only the file shows is said here.
 fn read_rules(file: &std::path::Path) -> Result<String> {
-    let document = client::read_document(file)?;
-    for w in fault_proxy::yaml::warnings(&std::fs::read_to_string(file)?) {
+    let (document, warnings) = client::read_document(file)?;
+    for w in warnings {
         eprintln!("WARNING: {}: {w}", file.display());
     }
     Ok(document)
+}
+
+/// What a fault does, in the daemon's words, and what to know about it.
+fn tell(v: &Value) {
+    println!("{}", v["note"].as_str().unwrap_or_default());
+    if let (Some(count), Some(of @ 1..)) = (v["matching"]["count"].as_u64(), v["matching"]["of"].as_u64()) {
+        println!("{count} of the newest {of} requests {} like this.", if count == 1 { "was" } else { "were" });
+    }
+    for w in v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        eprintln!("WARNING: {w}");
+    }
+}
+
+/// Where the proxy listens, and who that lets in.
+fn listens(proxy: SocketAddr) -> String {
+    let open = if proxy.ip().is_loopback() { "" } else { "\n           Open to the network: anybody on it can send traffic through this machine. There is no password." };
+    format!("{proxy} (HTTP CONNECT){open}")
+}
+
+fn yes(question: &str) -> Result<bool> {
+    eprint!("{question} [y/N] ");
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(matches!(line.trim(), "y" | "Y" | "yes"))
 }
 
 fn print(v: &Value) {
@@ -777,8 +876,16 @@ async fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Command::Simulator { action: SimulatorAction::Attach { replace } } => {
+        Command::Simulator { action: SimulatorAction::Attach { replace, ca } } => {
             let c = Client::from_env(&dir)?;
+            // First: when no Simulator takes it, the Mac's settings are left alone.
+            if ca {
+                let (trusted, refused) = simulator::trust(&std::fs::read_to_string(dir.join("ca.pem")).context("read the CA")?)?;
+                println!("Certificate trusted in {}. detach leaves it there: macOS can only empty a Simulator's whole keychain (xcrun simctl keychain UDID reset).", trusted.join(", "));
+                for w in refused {
+                    eprintln!("WARNING: {w}");
+                }
+            }
             let r = c.ok("POST", "/v1/simulator", Some(&json!({"session": cli.session, "replace": replace}).to_string())).await?;
             let hosts: Vec<&str> = r["hosts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             println!("{}: PAC on, {} → {} (session {})  — undo: fault-proxy simulator detach", text(&r["service"]), hosts.join(", "), text(&r["proxy"]), cli.session);
@@ -808,12 +915,13 @@ async fn run(cli: Cli) -> Result<()> {
             let (folder, fixture) = if below { ("this folder".into(), out.clone()) } else {
                 (out.parent().unwrap_or(&out).display().to_string(), out.file_name().map(PathBuf::from).unwrap_or_default())
             };
-            let path = match cap["path"].as_str().and_then(|p| fault_proxy::change::literal(p, |_| false)) {
-                Some(pattern) => format!("path_regex: {}", Value::String(pattern)),
-                None => format!("path: {}", cap["path"]),
+            // In a pattern, `{id}` would mean itself.
+            let (path, any) = match cap["path"].as_str().and_then(|p| fault_proxy::change::literal(p, |_| false)) {
+                Some(pattern) => (format!("path_regex: {}", Value::String(pattern)), "[^/]+"),
+                None => (format!("path: {}", cap["path"]), "{id}"),
             };
             println!(
-                "# {} written{}\n# Save these rules in {folder}: body_file is looked up from there.\n# The match holds the real host and path: put {{id}} in place of an id before arming this in a session you save.\nversion: 1\ntargets: [{}]\nrules:\n  - id: fixture-{id}\n    match: {{ host: {}, method: {}, {path} }}\n    respond: {{ status: {}, body_file: {} }}",
+                "# {} written{}\n# Save these rules in {folder}: body_file is looked up from there.\n# The match holds the real host and path: put {any} in place of an id before arming this in a session you save.\nversion: 1\ntargets: [{}]\nrules:\n  - id: fixture-{id}\n    match: {{ host: {}, method: {}, {path} }}\n    respond: {{ status: {}, body_file: {} }}",
                 out.display(),
                 if redacted.is_empty() { String::new() } else { format!("; redacted: {}", redacted.join(", ")) },
                 // JSON strings are valid YAML, quoted and escaped whatever the path holds.
@@ -826,23 +934,25 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Restore => {
-            let report = fault_proxy::device::restore(&dir);
-            let mut failed = false;
-            for (serial, r) in &report {
-                match r {
-                    Ok(None) => println!("{serial}: restored"),
-                    Ok(Some(note)) => { failed = true; println!("{serial}: restored, but {note}") }
-                    Err(e) => { failed = true; println!("{serial}: NOT restored ({e:#})") }
-                }
-            }
+            // The Mac first: a device may take long to answer.
             let simulator = undo_simulator(&dir).await;
-            if report.is_empty() && matches!(simulator, Ok(None)) { println!("nothing to restore"); }
+            let none = matches!(simulator, Ok(None));
+            let mut code = 0;
             match simulator {
                 Ok(None) => {}
                 Ok(Some(u)) => println!("{}", undone(&u)),
-                Err(e) => { failed = true; println!("Simulator route: NOT restored ({e:#})") }
+                Err(e) => { code = COULD_NOT; println!("Simulator route: NOT restored ({e:#})") }
             }
-            if failed { std::process::exit(1); }
+            let report = fault_proxy::device::restore(&dir);
+            for (serial, r) in &report {
+                match r {
+                    Ok(None) => println!("{serial}: restored"),
+                    Ok(Some(note)) => { code = code.max(SAID_NO); println!("{serial}: restored, but {note}") }
+                    Err(e) => { code = COULD_NOT; println!("{serial}: NOT restored ({e:#})") }
+                }
+            }
+            if report.is_empty() && none { println!("nothing to restore"); }
+            if code != 0 { std::process::exit(code); }
             Ok(())
         }
         Command::Runs { action } => {
@@ -856,7 +966,7 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Session { action } => {
-            let c = Client::from_env(&dir)?;
+            let c = Client::from_env(&dir)?.named("rules file");
             match action {
                 SessionAction::New { name, peer, source, port, rules: file, seed, ttl, capture_bodies, no_cache, save_run, label } => {
                     anyhow::ensure!(!save_run || client::supports(&c, "saved_runs_v1").await?, "daemon does not support saved runs");
@@ -903,7 +1013,37 @@ async fn run(cli: Cli) -> Result<()> {
                         println!("{:<20} {}", p.name, p.address);
                     }
                 }
-                PeerAction::Rm { name } => println!("{}", if wireguard::remove_peer(&dir, &name)? { "removed (restart serve to apply)" } else { "no such peer" }),
+                PeerAction::Rm { name } if wireguard::remove_peer(&dir, &name)? => {
+                    println!("removed: a running daemon puts it out within a second");
+                    // Without a daemon there is no session.
+                    let sessions = match Client::from_env(&dir) {
+                        Ok(c) => c.ok("GET", "/v1/sessions", None).await.unwrap_or_default(),
+                        Err(_) => Value::Null,
+                    };
+                    for s in sessions["sessions"].as_array().into_iter().flatten().filter(|s| s["client"]["wireguard_peer"] == name.as_str()) {
+                        let s = text(&s["name"]);
+                        println!("Session {s} stays, and so do its allow_writes: a new phone called {name} gets them. End it with: fault-proxy session end {s}");
+                    }
+                }
+                PeerAction::Rm { .. } => println!("no such peer"),
+            }
+            Ok(())
+        }
+        Command::Rules { action: RulesAction::Armed { json } } => {
+            let mut s = Client::from_env(&dir)?.ok("GET", &session, None).await?;
+            let rules = s["rules"].take();
+            if json {
+                let mut all = json!({"rules": rules});
+                if let Some(why) = s.get("if_all_undone") {
+                    all["if_all_undone"] = why.clone();
+                }
+                print(&all);
+                return Ok(());
+            }
+            let rules = rules.as_array().map(Vec::as_slice).unwrap_or_default();
+            rules.iter().for_each(|r| println!("{}", armed_line(r)));
+            if rules.is_empty() {
+                eprintln!("nothing is armed in session {}", cli.session);
             }
             Ok(())
         }
@@ -927,6 +1067,7 @@ async fn run(cli: Cli) -> Result<()> {
             match rules::parse(&text) {
                 Ok(doc) => {
                     println!("{}: valid, {} rules, {} expectations", file.display(), doc.rules.len(), doc.expect.len());
+                    fault_proxy::engine::Engine::file_warnings(&doc).iter().for_each(|w| eprintln!("warning: {w}"));
                     Ok(())
                 }
                 Err(e) => {
@@ -961,22 +1102,76 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         command => {
-            let c = Client::from_env(&dir)?;
+            let by = match &command {
+                Command::Arm { by: Some(name), .. } | Command::Fail { by: Some(name), .. } => name.clone(),
+                Command::Arm { .. } => "rules file".into(),
+                _ => "command line".into(),
+            };
+            let c = Client::from_env(&dir)?.named(by);
             match command {
                 Command::Status => {
                     let health = c.ok("GET", "/v1/health", None).await?;
                     let summary = c.ok("GET", &format!("{session}/summary"), None).await?;
                     print(&json!({"health": health, "summary": summary}));
                 }
-                Command::Arm { file } => {
+                Command::Arm { file, .. } => {
                     let text = read_rules(&file)?;
                     print(&c.ok("POST", &format!("{session}/scenarios"), Some(&text)).await?);
                 }
-                Command::Disarm { id: Some(id), .. } => {
-                    anyhow::ensure!(rules::valid_id(&id), Usage(format!("{id:?} is not a rule id")));
-                    print(&c.ok("DELETE", &format!("{session}/rules/{id}"), None).await?)
+                Command::Fail { words, method, host, times, until_undone, then_real, id, print: only_print, json: as_json, .. } => {
+                    let mut ask = fault_proxy::fail::words(&words).map_err(Usage)?;
+                    if let Some(m) = method {
+                        anyhow::ensure!(ask.insert("method".into(), json!(m)).is_none(), Usage(format!("{m}: a second method")));
+                    }
+                    anyhow::ensure!(client::supports(&c, "fail").await?, "the running daemon doesn't know fail (it is older than this command): restart fault-proxy serve");
+                    for (key, value) in [("host", json!(host)), ("times", json!(times)), ("until_undone", json!(until_undone)), ("then_real", json!(then_real)), ("id", json!(id)), ("arm", json!(!only_print))] {
+                        ask.insert(key.into(), value);
+                    }
+                    let path = format!("{session}/fail");
+                    let send = async |ask: &serde_json::Map<String, Value>| c.call("POST", &path, Some(&json!(ask).to_string())).await;
+                    let (mut status, mut v) = send(&ask).await?;
+                    // What is missing may be guessed, but only a person can say yes to that.
+                    let mut told = false;
+                    let asked = std::io::IsTerminal::is_terminal(&std::io::stdin()) && std::io::IsTerminal::is_terminal(&std::io::stderr());
+                    if status == 422 && asked && !as_json {
+                        let mut look = ask.clone();
+                        look.insert("guess".into(), json!(true));
+                        look.insert("arm".into(), json!(false));
+                        if let (200, seen) = send(&look).await? {
+                            tell(&seen);
+                            told = true;
+                            if !yes("Is that right?")? {
+                                anyhow::bail!("nothing was armed");
+                            }
+                            ask.extend(seen["guessed"].as_object().cloned().unwrap_or_default());
+                            (status, v) = send(&ask).await?;
+                        }
+                    }
+                    if !(200..300).contains(&status) {
+                        // Its fields by the names they have here.
+                        let why = v["detail"].as_str().unwrap_or("the daemon refused it").replace("then_real", "--then-real").replace("until_undone", "--until-undone");
+                        anyhow::ensure!(status != 422, Usage(why));
+                        anyhow::bail!(why);
+                    }
+                    if only_print {
+                        print(&json!({"version": 1, "targets": [v["rule"]["match"]["host"]], "rules": [v["rule"]]}));
+                    } else if as_json {
+                        print(&v);
+                    } else {
+                        if !told {
+                            tell(&v);
+                        }
+                        let own = if cli.session == SESSION { String::new() } else { format!("--session {} ", cli.session) };
+                        println!("Undo: fault-proxy {own}disarm {}", v["id"].as_str().unwrap_or_default());
+                    }
                 }
-                Command::Disarm { .. } => print(&c.ok("DELETE", &format!("{session}/rules"), None).await?),
+                Command::Disarm { id: Some(id), arm, .. } => {
+                    anyhow::ensure!(rules::valid_id(&id), Usage(format!("{id:?} is not a rule id")));
+                    let only = arm.map(|n| format!("?arm={n}")).unwrap_or_default();
+                    disarmed(&c.ok("DELETE", &format!("{session}/rules/{id}{only}"), None).await?);
+                }
+                Command::Disarm { check: Some(name), .. } => print(&c.ok("DELETE", &format!("{session}/expect?{}", client::query(&[("name", Some(name))])), None).await?),
+                Command::Disarm { .. } => disarmed(&c.ok("DELETE", &format!("{session}/rules"), None).await?),
                 Command::Flows { limit, host, outcome, path, method, status, rule, since, follow, json } => {
                     let q = fault_proxy::client::query(&[
                         ("limit", Some(limit.to_string())),
@@ -1007,6 +1202,10 @@ async fn run(cli: Cli) -> Result<()> {
                         print(&v);
                     } else {
                         flows.iter().for_each(|f| println!("{}", fault_proxy::follow::line(f)));
+                    }
+                    for w in v["waiting"].as_array().into_iter().flatten() {
+                        let by = w["rule"].as_str().map(|r| format!(", rule {r}")).unwrap_or_default();
+                        eprintln!("no answer yet for {:.1} s{by}: {} {}{}", w["waiting_ms"].as_f64().unwrap_or_default() / 1000.0, text(&w["method"]), text(&w["host"]), text(&w["path"]).escape_debug());
                     }
                     if flows.is_empty() {
                         eprintln!("session {} has no such request", cli.session);
@@ -1042,15 +1241,15 @@ async fn run(cli: Cli) -> Result<()> {
                 Command::Har { out, share } => {
                     let staged = out.as_ref().map(|p| client::Staged::stage(p, true).with_context(|| format!("{}", p.display()))).transpose()?;
                     let har = c.ok("GET", &format!("{session}/har{}", if share { "?share=1" } else { "" }), None).await?;
-                    if let Some(why) = client::har_problem(&har, share) {
-                        anyhow::bail!("{why}; nothing was written");
-                    }
                     match (out, staged) {
                         (Some(path), Some(staged)) => {
-                            staged.publish(&(serde_json::to_string_pretty(&har)? + "\n")).with_context(|| format!("write {}", path.display()))?;
-                            println!("{} entries -> {}", har["log"]["entries"].as_array().map_or(0, Vec::len), path.display());
+                            let entries = staged.publish_har(Some(&har), share).map_err(|why| anyhow::anyhow!("{} was not written: {why}", path.display()))?;
+                            println!("{entries} entries -> {}", path.display());
                         }
-                        _ => print(&har),
+                        _ => {
+                            client::har_problem(&har, share).map_or(Ok(()), |why| Err(anyhow::anyhow!(why)))?;
+                            print(&har);
+                        }
                     }
                 }
                 Command::Summary => print(&c.ok("GET", &format!("{session}/summary"), None).await?),
@@ -1077,6 +1276,7 @@ async fn run(cli: Cli) -> Result<()> {
                     let body = json!({"match": matcher, "count": count, "timeout_ms": timeout_ms}).to_string();
                     print(&c.ok("POST", &format!("{session}/wait"), Some(&body)).await?);
                 }
+                Command::Reset => print(&c.ok("POST", &format!("{session}/reset"), None).await?),
                 Command::Mark => print(&c.ok("POST", &format!("{session}/mark"), None).await?),
                 Command::WaitFlow { rule, host, status, outcome, path, method, since, after, count, timeout_ms } => {
                     let q = client::query(&[
@@ -1135,8 +1335,10 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port
         None => (rules::Document { version: 1, ..Default::default() }, PathBuf::from(".")),
     };
     let scope = rama::graceful::Scope::new();
-    let sessions = Sessions::new(&doc, seed, Instant::now()).map_err(anyhow::Error::msg)?;
-    if let (Some(f), Some(s)) = (&rules_file, sessions.get("default")) {
+    let mut sessions = Sessions::new(&doc, seed, Instant::now()).map_err(anyhow::Error::msg)?;
+    if let (Some(f), Some(s)) = (&rules_file, sessions.get_mut("default")) {
+        let ids: Vec<String> = s.engine.rules().into_iter().map(|r| r.id).collect();
+        s.engine.armed_by(&ids, Some("rules file"));
         for w in s.engine.rule_warnings(&doc.rules) {
             log::err(format!("WARNING: {}: {w}", f.display()));
         }
@@ -1157,8 +1359,8 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port
             loop {
                 tick.tick().await;
                 let ended = shared.sessions.lock().map(|mut s| s.expire(Instant::now())).unwrap_or_default();
-                for name in ended {
-                    log::err(format!("session {name} ended: idle past its ttl"));
+                for (name, note) in ended {
+                    log::err(format!("session {name} ended: idle past its ttl{}", note.map_or(String::new(), |n| format!(". {n}"))));
                 }
                 simulator::tick(&shared).await;
             }
@@ -1170,8 +1372,9 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port
     let control_listener = TcpListener::bind(("127.0.0.1", control_port)).await.with_context(|| format!("bind control 127.0.0.1:{control_port}"))?;
     let control = Arc::new(Control { shared: shared.clone(), secret, proxy_addr, control_addr: control_listener.local_addr()? });
     log::out(format!(
-        "fault-proxy {}\n  proxy    {proxy_addr} (HTTP CONNECT)\n  control  {} (bearer secret in {})\n  CA       {} (sha256 {})\n  rules    {}",
+        "fault-proxy {}\n  proxy    {}\n  control  {} (bearer secret in {})\n  CA       {} (sha256 {})\n  rules    {}",
         env!("CARGO_PKG_VERSION"),
+        listens(proxy_addr),
         control_listener.local_addr()?,
         dir.join("control-secret").display(),
         dir.join("ca.pem").display(),
@@ -1211,6 +1414,28 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port
 mod tests {
     use super::*;
     use clap::CommandFactory as _;
+
+    #[test]
+    fn an_armed_rule_is_one_line_that_says_what_who_and_how_often() {
+        let line = |more: Value| {
+            let mut r = json!({"id": "r1", "arm": 7, "hits": 0, "says": "The next GET /p gets a 503."});
+            r.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            armed_line(&r)
+        };
+        assert_eq!(line(json!({})), "The next GET /p gets a 503.  (r1, not used yet)");
+        assert_eq!(line(json!({"by": "claude-code", "hits": 1, "spent": true})), "The next GET /p gets a 503.  (r1, by claude-code, used once)");
+        assert_eq!(line(json!({"hits": 3, "real_after": true, "if_undone": "Undone, x is real."})), "The next GET /p gets a 503.  (r1, used 3 times)  Undone, x is real.");
+        assert!(!line(json!({"by": "a\u{1b}[2J\nb", "says": "x\ry"})).contains(char::is_control));
+        assert!(armed_line(&json!({"id": "old", "hits": 0})).starts_with("this daemon doesn't say"), "an older daemon");
+    }
+
+    #[test]
+    fn a_proxy_that_is_open_to_the_network_says_so() {
+        for (address, open) in [("127.0.0.1:8899", false), ("[::1]:8899", false), ("0.0.0.0:8899", true), ("[::]:8899", true), ("192.0.2.4:8899", true)] {
+            let said = listens(address.parse().unwrap());
+            assert!(said.starts_with(&format!("{address} (HTTP CONNECT)")) && said.contains("There is no password") == open, "{said}");
+        }
+    }
 
     #[test]
     fn every_command_and_argument_says_what_it_is_for() {
@@ -1276,6 +1501,14 @@ mod tests {
         assert!(unknown.is_empty(), "the skill names a tool or a field that doesn't exist: {unknown:?}");
         let broken: Vec<_> = [skill, page, readme, install].iter().flat_map(|text| code(text)).filter_map(|l| wrong(&l)).collect();
         assert!(broken.is_empty(), "{broken:#?}");
+        // `fail` reads its words itself: every line that shows it, here and elsewhere.
+        let shown = [skill, include_str!("../README.md"), include_str!("../docs/spec/04-cli.md"), &Cli::command().find_subcommand("fail").unwrap().get_about().unwrap().to_string()].map(code).concat();
+        let lines: Vec<Vec<String>> = shown.iter().filter_map(|l| l.split_once("fail ").filter(|(before, _)| before.is_empty() || before.contains("fault-proxy") && before.ends_with(' '))).map(|(_, l)| {
+            l.split_whitespace().take_while(|w| !w.starts_with("--") && !w.starts_with('#')).map(str::to_string).collect()
+        }).filter(|w: &Vec<String>| !w.iter().any(|w| w.contains('['))).collect();
+        assert!(lines.len() > 20, "{lines:?}");
+        let refused: Vec<_> = lines.iter().filter_map(|w| fault_proxy::fail::words(w).err()).collect();
+        assert!(refused.is_empty(), "{refused:#?}");
         // A command without `fault-proxy` in front wouldn't be checked.
         let bare: Vec<_> = code(skill).into_iter().filter(|l| l.split_once(' ').is_some_and(|(first, rest)| Cli::command().get_subcommands().any(|c| c.get_name() == first) && (rest.contains("--") || rest.split(' ').next().is_some_and(|w| w.chars().all(char::is_alphabetic))))).collect();
         assert!(bare.is_empty(), "write the whole command: {bare:?}");

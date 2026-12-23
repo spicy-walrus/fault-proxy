@@ -3,7 +3,8 @@
 > **Outcome (20 Dec 2026): done — option B.** boringtun + ipstack carried real iPhone and Android traffic;
 > connection resets and HTTP rules (via Rama, see [0005](../decisions/0005-tls-interception-rustls-resolver.md))
 > were served to a real app. Decision: [0004](../decisions/0004-wireguard-boringtun-ipstack.md). Code and
-> results: [`spikes/wg-hello`](../../spikes/wg-hello/), [`spikes/wg-relay`](../../spikes/wg-relay/).
+> results: [`spikes/wg-hello`](https://github.com/spicy-walrus/zesty-fault-proxy/tree/435a442/spikes/wg-hello), [`spikes/wg-relay`](https://github.com/spicy-walrus/zesty-fault-proxy/tree/435a442/spikes/wg-relay), no longer
+> kept in the repository.
 
 **Question:** can fault-proxy terminate WireGuard itself, so real phones send all their traffic through it
 with no proxy settings — including apps that ignore the system proxy?

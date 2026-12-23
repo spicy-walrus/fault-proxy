@@ -25,12 +25,12 @@ pub struct Flow {
     pub path: Option<String>,
     pub status: Option<u16>,
     /// `served`, `forwarded` (to the real host), `rerouted` (to `to`), `rewritten`, `rewrite-skipped`, `failed:<kind>`,
-    /// `blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.
+    /// `blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A body still being sent slowly reads `throttled-pending` or `failed:slow_body-pending`.
     /// A tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.
     /// `abandoned`: the app left before it had an answer (its own time-out, or it cancelled), `duration_ms` after it asked.
     /// `dropped`: a fault on another request closed the connection the two shared.
     pub outcome: String,
-    /// Why a rewrite was skipped or failed.
+    /// Why it went as it did, where the outcome alone doesn't say: a rewrite skipped, an answer that can't be made, a connection refused.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     pub rule: Option<String>,
@@ -83,6 +83,8 @@ pub struct FlowLog {
     kept: Kept,
     summary: Summary,
     faults_served: u64,
+    /// Requests of this run without an answer, by when they started, until they are recorded.
+    waiting: Vec<(Instant, Waiting)>,
     /// Wakes the streams reading this log. Holds nothing until the session ends, then the rows as they were, so a
     /// stream can still send what was recorded just before the end.
     changed: tokio::sync::watch::Sender<Option<Arc<Kept>>>,
@@ -137,10 +139,10 @@ impl Kept {
     }
 }
 
-/// Numbers every change in the daemon, whatever its session, so a log made later (after a reset, or for a new session of
+/// Numbers every change in the daemon, to flows or to rules, whatever its session, so a log made later (after a reset, or for a new session of
 /// the same name) starts above every cursor handed out before it. It starts from the clock (microseconds, well under
 /// 2^53), so a restarted daemon does too. Two sessions live at once share the range: a cursor says nothing of whose it is.
-fn next_change() -> u64 {
+pub(crate) fn next_change() -> u64 {
     static LAST: std::sync::LazyLock<AtomicU64> = std::sync::LazyLock::new(|| {
         AtomicU64::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64))
     });
@@ -152,8 +154,21 @@ impl Default for FlowLog {
         epoch();
         let started_unix_ms =
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-        Self { started: Instant::now(), started_unix_ms, next_id: 1, cleared_below: 1, kept: Kept::new(), summary: Summary::default(), faults_served: 0, changed: tokio::sync::watch::Sender::new(None) }
+        Self { started: Instant::now(), started_unix_ms, next_id: 1, cleared_below: 1, kept: Kept::new(), summary: Summary::default(), faults_served: 0, waiting: Vec::new(), changed: tokio::sync::watch::Sender::new(None) }
     }
+}
+
+/// A request that has no answer yet, and so no row.
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, PartialEq)]
+pub struct Waiting {
+    pub method: String,
+    pub host: String,
+    pub path: String,
+    /// The rule it met, which may be holding it back. Absent: the API has not answered yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    /// For how long it has been waiting.
+    pub waiting_ms: u64,
 }
 
 /// A flow being built: fill in what's known, then `record` it.
@@ -185,7 +200,31 @@ fn epoch() -> &'static Instant {
 }
 
 impl FlowLog {
+    /// A request was read, and its answer is still to come: `record` or `forget` ends that.
+    pub fn begin(&mut self, w: Waiting, started: Instant) {
+        self.waiting.push((started, w));
+    }
+
+    pub fn forget(&mut self, started: Instant) {
+        if let Some(i) = self.waiting.iter().position(|(t, _)| *t == started) {
+            self.waiting.remove(i);
+        }
+    }
+
+    /// The requests without an answer, oldest first, 100 at most.
+    pub fn waiting(&self) -> Vec<Waiting> {
+        let mut all = self.waiting_since(|_| true);
+        all.truncate(100);
+        all
+    }
+
+    /// Those of them that started when `meant` says.
+    pub fn waiting_since(&self, meant: impl Fn(Instant) -> bool) -> Vec<Waiting> {
+        self.waiting.iter().filter(|(t, _)| meant(*t)).map(|(t, w)| Waiting { waiting_ms: t.elapsed().as_millis() as u64, ..w.clone() }).collect()
+    }
+
     pub fn record(&mut self, f: NewFlow, started: Instant) -> u64 {
+        self.forget(started);
         let id = self.next_id;
         self.next_id += 1;
         self.summary.total += 1;
@@ -244,6 +283,11 @@ impl FlowLog {
         t.duration_since(self.started).as_millis() as u64
     }
 
+    /// The number of the last change: a row recorded or finished, or a reset.
+    pub fn rev(&self) -> u64 {
+        self.kept.last
+    }
+
     pub fn started_unix_ms(&self) -> u64 {
         self.started_unix_ms
     }
@@ -252,6 +296,7 @@ impl FlowLog {
         self.kept = Kept { losses: self.kept.losses, ..Kept::new() };
         self.summary = Summary::default();
         self.faults_served = 0;
+        self.waiting.clear();
         self.cleared_below = self.next_id;
         self.changed.send_replace(None);
     }
@@ -319,7 +364,12 @@ impl FlowLog {
 
     /// Whether `f`'s request started at or after `mark` (see `mark`).
     pub fn started_after(&self, f: &Flow, mark: u64) -> bool {
-        mark == 0 || f.started.is_some_and(|t| t >= *epoch() + std::time::Duration::from_nanos(mark))
+        mark == 0 || f.started.is_some_and(|t| self.is_after(t, mark))
+    }
+
+    /// The same for a request without a row.
+    pub fn is_after(&self, started: Instant, mark: u64) -> bool {
+        mark == 0 || started >= *epoch() + std::time::Duration::from_nanos(mark)
     }
 
     /// The flows, oldest first, without copying them.
@@ -346,10 +396,8 @@ impl Flow {
     /// keep; None for a connection-only flow.
     pub fn url(&self) -> Option<String> {
         let path = self.path.as_deref()?;
-        Some(match self.port {
-            Some(port) => format!("https://{}:{port}{path}", self.host),
-            None => format!("https://{}{path}", self.host),
-        })
+        let server = crate::rules::Destination { https: true, host: self.host.clone(), port: self.port.unwrap_or(443) };
+        Some(format!("{server}{path}"))
     }
 }
 
@@ -419,7 +467,7 @@ impl FlowFilter {
     }
 
     pub fn matches(&self, flow: &Flow) -> bool {
-        self.host.as_deref().is_none_or(|h| flow.host == h)
+        self.host.as_deref().is_none_or(|h| crate::rules::host_matches(h, &flow.host))
             && self.outcome.as_deref().is_none_or(|o| flow.outcome == o)
             && self.path.as_ref().is_none_or(|p| flow.path.as_deref().is_some_and(|fp| p.matches(fp)))
             && self.method.as_deref().is_none_or(|m| flow.method.as_deref().is_some_and(|fm| fm.eq_ignore_ascii_case(m)))
@@ -430,7 +478,7 @@ impl FlowFilter {
 }
 
 /// Decode `%XX` escapes and `+` as a space (form encoding, as URLSearchParams sends); a literal plus is `%2B`.
-fn percent_decode(s: &str) -> Result<String, String> {
+pub(crate) fn percent_decode(s: &str) -> Result<String, String> {
     let bad = || format!("bad escape in {s}");
     let mut out = Vec::with_capacity(s.len());
     let mut rest = s.as_bytes();
@@ -455,6 +503,26 @@ fn percent_decode(s: &str) -> Result<String, String> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_newest_of_many_waiting_are_not_cut_off() {
+        let (mut log, t0) = (FlowLog::default(), Instant::now());
+        for n in 0..130 {
+            log.begin(Waiting { method: "GET".into(), host: "h".into(), path: format!("/n{n}"), rule: None, waiting_ms: 0 }, t0 + std::time::Duration::from_millis(n));
+        }
+        assert_eq!(log.waiting_since(|_| true).last().unwrap().path, "/n129");
+        assert_eq!((log.waiting().len(), log.waiting()[0].path.as_str()), (100, "/n0"), "a listing stays short");
+    }
+
+    #[test]
+    fn a_request_without_an_answer_says_how_long_it_has_waited() {
+        let (mut log, now) = (FlowLog::default(), Instant::now());
+        let started = now.checked_sub(std::time::Duration::from_millis(1500)).unwrap();
+        log.begin(Waiting { method: "GET".into(), host: "h".into(), path: "/a".into(), rule: None, waiting_ms: 0 }, started);
+        assert!((1500..60_000).contains(&log.waiting()[0].waiting_ms), "{:?}", log.waiting());
+        log.forget(started);
+        assert!(log.waiting().is_empty());
+    }
 
     #[test]
     fn a_fault_is_a_request_a_rule_changed_not_one_it_let_through() {
@@ -502,6 +570,7 @@ mod tests {
         assert_eq!(Flow { method: None, ..sample() }.curl(), None);
         assert_eq!(Flow { path: None, ..sample() }.curl(), None);
         assert_eq!(Flow { port: Some(8443), ..sample() }.url().unwrap(), "https://api.example.com:8443/v1/bills/42");
+        assert_eq!(Flow { host: "2001:db8::1".into(), ..sample() }.url().unwrap(), "https://[2001:db8::1]/v1/bills/42");
     }
 
     #[test]
@@ -681,6 +750,7 @@ mod tests {
         assert!(f(""), "no filter matches everything");
         assert!(f("host=api.example.com&outcome=served&method=post&status=503&rule=bills-down&since=6"));
         assert!(f("path=%2Fv1%2Fbills%2F%7Bid%7D") && f("path=/v1/**"));
+        assert!(f("host=API.Example.com") && f("host=*.example.com"), "a host is written as in rules");
         for miss in ["host=other", "outcome=forwarded", "path=/v1/accounts/{id}", "method=GET", "status=200", "rule=other", "since=7"] {
             assert!(!f(miss), "{miss} should not match");
         }

@@ -1,33 +1,70 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ways } from "../src/setup.ts";
+import { ICONS } from "../src/icons.ts";
+import { first, possible, start, ways, type About } from "../src/setup.ts";
 
-const none = { port: null, peer: null, address: "192.168.7.9" };
-const commands = (...args: Parameters<typeof ways>) => ways(...args).map(w => w.command);
+const none: About = { port: null, peer: null, address: "192.168.7.9" };
+const at = (session: string, about: About, proxy = "127.0.0.1:8899") => ways(session, proxy, about);
+const can = (session: string, about: About) => at(session, about).filter(possible).map(w => w.id);
+/** The commands of one choice, and of one way to do it. */
+const commands = (session: string, about: About, id: string, how = 0, proxy?: string) => at(session, about, proxy).find(w => w.id === id)!.guides[how]!.steps.flatMap(s => s.command ?? []);
 
-test("the default session uses zesty's main port", () => {
-  assert.deepEqual(commands("default", "127.0.0.1:8899", none), ["fault-proxy device attach emulator-5554 --ca", "fault-proxy wg peer add my-phone --endpoint 192.168.7.9", "http://127.0.0.1:8899"]);
+test("there are six choices, each with a picture", () => {
+  assert.deepEqual(at("default", none).map(w => w.name), ["iOS Simulator", "Android Emulator", "Native iOS", "Native Android", "Browser", "BrowserStack"]);
+  assert.ok(at("default", none).every(w => ICONS[w.id]));
+});
+
+test("the default session can be reached in every way, by zesty's main port", () => {
+  assert.equal(can("default", none).length, 6);
+  assert.equal(commands("default", none, "sim")[0], "fault-proxy simulator attach --ca");
+  assert.deepEqual(commands("default", none, "emu"), ["fault-proxy device attach emulator-5554 --ca", "fault-proxy device detach emulator-5554"]);
+  assert.equal(commands("default", none, "apple")[0], "fault-proxy wg peer add my-iphone --endpoint 192.168.7.9");
+  assert.equal(commands("default", none, "droid")[0], "fault-proxy device attach SERIAL");
   // Bound to every address, it is still reached here.
-  assert.equal(commands("default", "0.0.0.0:7000", none)[2], "http://127.0.0.1:7000");
-  assert.equal(commands("default", "[::]:7000", none)[2], "http://127.0.0.1:7000");
+  for (const proxy of ["0.0.0.0:7000", "[::]:7000"]) assert.equal(commands("default", none, "web", 0, proxy)[0], "http://127.0.0.1:7000");
 });
 
-test("another session uses its own port, or can't be reached that way", () => {
-  assert.deepEqual(commands("app", "127.0.0.1:8899", { ...none, port: 4000 }), ["fault-proxy device attach emulator-5554 --session app --ca", undefined, "http://127.0.0.1:4000"]);
-  assert.deepEqual(commands("app", "127.0.0.1:8899", none), [undefined, undefined, undefined]);
-  assert.ok(ways("app", "127.0.0.1:8899", none).every(w => /port of its own|bound to a phone/.test(w.does)));
+test("a session with a port has its own name and port in every command", () => {
+  const about = { ...none, port: 4000 };
+  assert.deepEqual(can("app", about), ["sim", "emu", "droid", "web", "cloud"]);
+  assert.equal(commands("app", about, "sim")[0], "fault-proxy --session app simulator attach --ca");
+  assert.equal(commands("app", about, "emu")[0], "fault-proxy device attach emulator-5554 --session app --ca");
+  assert.equal(commands("app", about, "droid")[0], "fault-proxy device attach SERIAL --session app");
+  assert.equal(commands("app", about, "web")[0], "http://127.0.0.1:4000");
+  assert.match(commands("app", about, "cloud")[0]!, /--local-identifier app .*--local-proxy-port 4000$/);
+  assert.match(commands("app", about, "cloud")[2]!, /"localIdentifier": "app"/);
 });
 
-test("a session bound to a phone shows that phone's code again", () => {
-  assert.equal(commands("pixel", "127.0.0.1:8899", { ...none, peer: "pixel-9" })[1], "fault-proxy wg peer config pixel-9 --endpoint 192.168.7.9");
+test("what can't be done says why and what to do, and has no steps", () => {
+  const phone = at("app", { ...none, port: 4000 }).find(w => w.id === "apple")!.guides[0]!;
+  assert.match(phone.no!, /isn’t bound to a phone.*session new NAME --peer PHONE/);
+  assert.deepEqual([phone.steps, phone.know], [[], []]);
+  const sim = at("pixel", { ...none, peer: "pixel" }).find(w => w.id === "sim")!.guides[0]!;
+  assert.match(sim.no!, /no proxy port of its own.*session new NAME --port 0/);
+  // Playwright makes sessions of its own, so it never depends on this one.
+  assert.deepEqual(can("bare", none), ["web"]);
+  assert.equal(first(at("bare", none).find(w => w.id === "web")!), 1);
 });
 
-test("the address may be a VPN's, and the card says so", () => {
-  for (const peer of [null, "pixel-9"]) assert.match(ways("default", "127.0.0.1:8899", { ...none, peer })[1]!.then!, /192\.168\.7\.9 is the address this Mac uses now\. With a VPN on, put its Wi-Fi address there instead\./);
+test("a phone's own session opens on its phone, with its code", () => {
+  const open = (peer: string) => { const about = { ...none, peer }; const all = at("s", about); const id = start(all, about); const way = all.find(w => w.id === id)!; return [id, way.guides[first(way)]!.steps[0]!.command]; };
+  assert.deepEqual(open("jos-iPhone"), ["apple", "fault-proxy wg peer config jos-iPhone --endpoint 192.168.7.9"]);
+  assert.deepEqual(open("samsung"), ["droid", "fault-proxy wg peer config samsung --endpoint 192.168.7.9"], "over Wi-Fi, not ADB");
+  assert.equal(start(at("app", { ...none, port: 1 }), { ...none, port: 1 }), "sim");
+  assert.equal(start(at("bare", none), none), "web", "the first that works");
 });
 
-test("an address nobody knows is not made up", () => {
-  const phone = ways("default", "127.0.0.1:8899", { ...none, address: null })[1]!;
-  assert.match(phone.command!, /--endpoint ADDRESS$/);
-  assert.match(phone.then!, /ADDRESS is this Mac/);
+test("the address may be a VPN's or unknown, and the port another", () => {
+  const know = (about: About) => at("default", about).find(w => w.id === "apple")!.guides[0]!.know.join("\n");
+  assert.match(know(none), /--wg-port.*192\.168\.7\.9:51821/);
+  assert.match(know(none), /192\.168\.7\.9 is the address this Mac uses now\. With a VPN on, put its Wi-Fi address there instead\./);
+  assert.match(know({ ...none, address: null }), /ADDRESS is this Mac/);
+  assert.match(commands("default", { ...none, address: null }, "apple")[0]!, /--endpoint ADDRESS$/);
+});
+
+test("what can cost a real write is said, and no key is asked for", () => {
+  assert.match(at("default", none)[0]!.guides[0]!.know[0]!, /If zesty stops.*writes are real/);
+  const cloud = commands("default", none, "cloud").join("\n");
+  assert.match(cloud, /--key YOUR_ACCESS_KEY/);
+  assert.match(cloud, /"USERNAME:YOUR_ACCESS_KEY"/);
 });

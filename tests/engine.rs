@@ -1420,7 +1420,7 @@ fn words_in_a_rule_cannot_pass_as_ours() {
     assert_eq!(all["a"].0, r#"Every request for a path like "/a. Every GET\n.*" on h.example, if the query key "q \"is\" real\u{202e}" fits, gets a 403 from fault-proxy."#);
     assert!(all["b"].0.contains(r#"for "/b/{x is blocked. Every GET}" on h.example"#) && all["b"].0.contains(r#"a changed "n. All""#), "{}", all["b"].0);
     // Blank letters and marks nobody sees.
-    for c in ['\u{61c}', '\u{ad}', '\u{180e}', '\u{3164}', '\u{e0041}', '\u{200b}', '\u{a0}'] {
+    for c in ['\u{61c}', '\u{ad}', '\u{180e}', '\u{3164}', '\u{e0041}', '\u{2ba}', '\u{200b}', '\u{a0}'] {
         assert!(!fault_proxy::says::plain(&format!("a{c}b")).contains(c), "{c:?}");
     }
     assert_eq!(fault_proxy::says::plain("Zahlung für 支払い, ok."), "Zahlung für 支払い, ok.");
@@ -1445,8 +1445,8 @@ fn a_rule_wider_than_its_session_is_warned_of() {
 fn what_is_still_to_skip_counts_down_and_a_used_up_change_that_comes_back_is_new() {
     let (mut e, now) = engine("version: 1\ntargets: [localhost]\nrules: [{ id: a, match: { method: GET, path: /a }, block: {}, limits: { after: 2, times: 1 } }]\n");
     let get = Request { host: "localhost", method: "GET", path: "/a", ..Default::default() };
-    for rest in [", but not the next 2.", ", but not the next one.", " from fault-proxy."] {
-        assert!(e.rules()[0].says.ends_with(rest), "{}", e.rules()[0].says);
+    for start in ["After 2 more, the next GET /a", "After one more, the next GET /a", "The next GET /a"] {
+        assert!(e.rules()[0].says.starts_with(start), "{}", e.rules()[0].says);
         e.decide(&get, now);
     }
     let (rev, arm) = (e.rules_rev, e.rules()[0].arm);

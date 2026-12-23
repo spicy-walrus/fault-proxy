@@ -800,7 +800,7 @@ export interface SessionEnded {
   flows: Summary;
   har?: unknown;
   /**
-   * The hosts that nothing reads any more, so that their writes can reach the real API.
+   * What can reach the real API now: writes to hosts that nothing reads any more, and those that the app's next session lets through.
    */
   note?: string;
   /**

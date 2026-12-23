@@ -73,16 +73,14 @@ pub fn says(rule: &Rule, now: Now) -> String {
         (Writes::Perhaps, false, _) => (m, "request", format!("{does}, a write only if allow_writes lets it")),
     };
     let still = rule.limits.after.saturating_sub(now.matches);
-    let skips = match still {
-        0 => String::new(),
-        1 => ", but not the next one".into(),
-        n => format!(", but not the next {n}"),
+    let later = match still {
+        0 => None,
+        1 => Some("After one more".into()),
+        n => Some(format!("After {n} more")),
     };
-    let what = format!("{} {does}{skips}{}.", subject(m, noun, now.left, &now.hosts), when(rule));
-    plain(&match now.before.as_slice() {
-        [] => what,
-        ids => format!("Unless {} takes it first, {}{}", or(ids), what[..1].to_lowercase(), &what[1..]),
-    })
+    let unless = (!now.before.is_empty()).then(|| format!("Unless {} takes it first", or(&now.before)));
+    let what = format!("{} {does}{}.", subject(m, noun, now.left, &now.hosts), when(rule));
+    plain(&[unless, later].into_iter().flatten().fold(what, |what, first| format!("{first}, {}{}", what[..1].to_lowercase(), &what[1..])))
 }
 
 /// `a, b or c`.
@@ -93,9 +91,9 @@ fn or(names: &[&str]) -> String {
     }
 }
 
-/// A letter or digit that shows as one: some letters are blank.
+/// A letter or digit that shows as one: some letters are blank, or look like a quote.
 fn wordy(c: char) -> bool {
-    c.is_alphanumeric() && !matches!(c, '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{3164}' | '\u{ffa0}')
+    c.is_alphanumeric() && !matches!(c, '\u{2b0}'..='\u{2ff}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{3164}' | '\u{ffa0}')
 }
 
 /// What a person or an app wrote, in quotes: words in it can't pass as ours.
@@ -256,7 +254,7 @@ mod tests {
             ("match: { path: /a }, block: {}, limits: { probability: 0.99999 }", None, "Every request for /a gets a 403 from fault-proxy, in 99.999 % of cases, by chance."),
             ("match: { path: /a }, block: {}, limits: { probability: 0.333 }", None, "Every request for /a gets a 403 from fault-proxy, in 33.3 % of cases, by chance."),
             ("match: { path: /a, query: { q: hush }, headers: { x-key: hush }, body: [{ pointer: /p, equals: hush }] }, block: { status: 429 }", None, "Every request for /a, if the query key \"q\" and the header \"x-key\" and its body fit, gets a 429 from fault-proxy."),
-            ("match: { path: /a, headers: { x-key: hush } }, block: {}, limits: { probability: 0.1, after: 2, window_ms: 5000 }", None, "Every request for /a, if the header \"x-key\" fits, gets a 403 from fault-proxy, but not the next 2, in 10 % of cases, by chance, until 5 s after it was armed."),
+            ("match: { path: /a, headers: { x-key: hush } }, block: {}, limits: { probability: 0.1, after: 2, window_ms: 5000 }", None, "After 2 more, every request for /a, if the header \"x-key\" fits, gets a 403 from fault-proxy, in 10 % of cases, by chance, until 5 s after it was armed."),
         ] {
             let doc = crate::rules::parse(&format!("version: 1\nrules: [{{ {rule} }}]\n")).unwrap_or_else(|e| panic!("{rule}: {e}"));
             assert_eq!(says(&doc.rules[0], Now { left, ..Default::default() }), sentence);

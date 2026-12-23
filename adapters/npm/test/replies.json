@@ -3619,7 +3619,7 @@
       },
       "har": true,
       "note": {
-        "description": "The hosts that nothing reads any more, so that their writes can reach the real API.",
+        "description": "What can reach the real API now: writes to hosts that nothing reads any more, and those that the app's next session lets through.",
         "type": [
           "string"
         ]

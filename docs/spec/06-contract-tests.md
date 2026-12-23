@@ -184,7 +184,7 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 87. A target, `match.host` or `allow_writes.host` that is no host name is refused, with the right form, in a document, a rule and an expectation.
     The daemon and the JSON Schema accept and refuse the same documents (`tests/rules-corpus/`).
 88. `verify` and `session end` give no pass without an expectation, and say how many requests they rest on.
-123. An ended or expired session names the hosts that nothing reads any more.
+123. An ended or expired session names the hosts that nothing reads any more, and those to which the app's next session lets writes through.
 122. In many sessions made at random, no sentence about a rule says something the engine doesn't do, and no undoing lets a write out without a warning
      (`tests/says.rs`).
 121. `rules_rev` and `flows_rev` move with every change to rules and rows, and with nothing else. Another session of the same name has others.

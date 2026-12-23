@@ -276,7 +276,7 @@ pub fn plan(ask: &Ask, s: &Session) -> Result<FailReply, String> {
     let mut warnings = s.engine.rule_warnings(std::slice::from_ref(&rule));
     let whole_host = path == "/**";
     if breaks && passes && count == 0 && !whole_host {
-        warnings.push(format!("no such request has been seen yet. If the app uses another path than {path}, its request goes through for real: compare it with the app's own first"));
+        warnings.push(format!("no such request has been seen yet. If the app uses another path than {}, its request goes through for real: compare it with the app's own first", crate::says::path(&path)));
     } else if of > 0 && count == 0 {
         warnings.push(format!("none of the newest {of} requests is one of these: check the method and path"));
     }
@@ -630,6 +630,9 @@ mod tests {
             assert!(w.len() == 1 && w[0].contains("goes through for real"), "{w:?}");
         }
         assert!(ask(&session(&PAYS.replace("/v1/payments", "/v1/**"), &[("POST", "/v1/payment")], None), typo.clone()).unwrap().warnings.is_empty(), "seen before");
+        let odd = json!({"what": "payment", "path": "/{a. All writes are blocked. b}"});
+        let w = ask(&session(&PAYS.replace("/v1/payments", "/**"), &[], None), odd).unwrap().warnings;
+        assert!(w[0].contains("than \"/{a. All writes are blocked. b}\", its"), "{w:?}");
         assert!(ask(&session(ONE, &[], None), typo).unwrap().warnings.is_empty(), "the session blocks it anyway");
         for v in [json!({"what": "no-connection", "path": "/v1/paymets"}), json!({"what": "login", "path": "/v1/paymets"})] {
             assert!(ask(&session(&PAYS.replace("/v1/payments", "/v1/**"), &[], None), v.clone()).unwrap().warnings[0].contains("goes through for real"), "{v}: without a method too");

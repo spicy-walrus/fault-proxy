@@ -124,7 +124,7 @@ pub struct SessionEnded {
     flows: crate::flows::Summary,
     rules: Vec<crate::engine::RuleStatus>,
     expectations: Vec<crate::engine::ExpectationResult>,
-    /// The hosts that nothing reads any more, so that their writes can reach the real API.
+    /// What can reach the real API now: writes to hosts that nothing reads any more, and those that the app's next session lets through.
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

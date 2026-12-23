@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use fault_proxy::engine::{Decision, Engine, Request, is_write};
 use fault_proxy::rules::{self, Action, Document, FailKind, Forward, host_matches};
+use fault_proxy::sessions::{Client, ClientMatch, Sessions};
 
 const HOSTS: [&str; 4] = ["api.localhost", "other.localhost", "deep.api.localhost", "example.net"];
 const METHODS: [&str; 3] = ["GET", "POST", "DELETE"];
@@ -60,6 +61,10 @@ fn fate(doc: &Document, gone: &[&str], req: &Request<'_>) -> (Fate, Option<Strin
     if !e.is_target(req.host) {
         return (Fate::Real, None);
     }
+    judged(&mut e, req, now)
+}
+
+fn judged(e: &mut Engine, req: &Request<'_>, now: Instant) -> (Fate, Option<String>) {
     match e.decide(req, now + Duration::from_millis(1)) {
         Decision::Forward => (Fate::Real, None),
         Decision::Blocked => (Fate::Refused, None),
@@ -113,7 +118,7 @@ fn no_sentence_says_something_that_does_not_happen() {
                 // What is left open can't be false: another rule first, a chance, one still to skip.
                 // After "Unless a or b takes it first" the rest holds when neither did.
                 let (first, says) = r.says.strip_prefix("Unless ").and_then(|s| s.split_once(" takes it first, ")).unwrap_or(("", &r.says));
-                if by.as_ref().is_some_and(|by| first.replace(" or ", ", ").split(", ").any(|id| id == by)) || r.says.contains("by chance") || r.says.contains("but not the next") || nothing && !r.says.contains("blocks") {
+                if by.as_ref().is_some_and(|by| first.replace(" or ", ", ").split(", ").any(|id| id == by)) || r.says.contains("by chance") || r.says.contains("After ") || nothing && !r.says.contains("blocks") {
                     continue;
                 }
                 let said = words.captures(says).unwrap_or_else(|| panic!("no sentence I can read: {}", r.says));
@@ -145,4 +150,55 @@ fn no_sentence_says_something_that_does_not_happen() {
         }
     }
     assert!(claims > 2000 && warned > 500, "too few to mean anything: {claims} claims, {warned} warnings needed");
+}
+
+/// What becomes of a request of this client, with all the sessions there are: read when any of them reads the host, and judged by
+/// the client's own.
+fn fate_among(s: &mut Sessions, client: &Client, q: &Request<'_>) -> Fate {
+    if !s.any_targets(q.host) {
+        return Fate::Real;
+    }
+    let own = s.pick_instance(client, None);
+    let e = &mut s.by_instance_mut(own).unwrap().engine;
+    match e.is_target(q.host) {
+        true => judged(e, q, Instant::now()).0,
+        false if e.may_send(q) => Fate::Real,
+        false => Fate::Refused,
+    }
+}
+
+#[test]
+fn no_session_ends_and_lets_a_write_out_unsaid() {
+    let mut dice = Dice(2);
+    let (mut let_out, mut quiet) = (0, 0);
+    for n in 0..400 {
+        // `default`, the phone's own session that ends, and another one beside them.
+        let texts = [session(&mut dice), session(&mut dice), session(&mut dice)].map(|t| t.replace(", limits: { probability: 0.5 }", "").replace(", limits: { after: 1 }", ""));
+        let docs = [0, 1, 2].map(|i| rules::parse(&texts[i]).unwrap());
+        let phone = std::net::IpAddr::from([10, 0, 0, 2]);
+        let make = || {
+            let now = Instant::now();
+            let mut s = Sessions::new(&docs[0], 1, now).unwrap();
+            s.create("phone", ClientMatch { source: Some(phone), ..Default::default() }, &docs[1], None, now).unwrap();
+            s.create("other", ClientMatch { source: Some([10, 0, 0, 3].into()), ..Default::default() }, &docs[2], None, now).unwrap();
+            s.get_mut("phone").unwrap().ttl = Some(Duration::from_secs(60));
+            s
+        };
+        let client = Client { source: phone, port: None, wireguard_peer: None };
+        let note = make().if_ended("phone").unwrap_or_default();
+        let by_itself = make().expire(Instant::now() + Duration::from_secs(1_000_000));
+        assert_eq!(by_itself, [("phone".to_string(), Some(note.clone()).filter(|n| !n.is_empty()))], "session {n}");
+        let named = |host: &str| note.split([' ', ',']).any(|w| w.contains('.') && host_matches(w, host));
+        quiet += usize::from(note.is_empty());
+        for q in every_request().filter(|q| is_write(q.method)) {
+            let before = fate_among(&mut make(), &client, &q);
+            let mut after = make();
+            after.end("phone").unwrap();
+            if before != Fate::Real && fate_among(&mut after, &client, &q) == Fate::Real {
+                let_out += 1;
+                assert!(named(q.host), "session {n}: {} {}{} is real once it has ended, and it says: {note:?}\ndefault: {}\nphone: {}\nother: {}", q.method, q.host, q.path, texts[0], texts[1], texts[2]);
+            }
+        }
+    }
+    assert!(let_out > 300 && quiet > 20, "too few to mean anything: {let_out} let out, {quiet} without a note");
 }

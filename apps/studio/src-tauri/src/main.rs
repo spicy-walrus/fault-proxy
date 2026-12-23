@@ -170,9 +170,12 @@ enum Problem {
     Unsure,
 }
 
-/// Ask the daemon one thing. No answer within 5 seconds is no answer.
+/// Ask the daemon one thing. No answer within 5 seconds is no answer, and neither is a 200 that is no JSON object: something else listens there.
 async fn ask(client: &Client, method: &str, path: &str, body: Option<&str>) -> Result<(u16, Value), Problem> {
-    tokio::time::timeout(Duration::from_secs(5), client.call(method, path, body)).await.map_err(|_| Problem::Unsure)?.map_err(|_| Problem::Unsure)
+    match tokio::time::timeout(Duration::from_secs(5), client.call(method, path, body)).await {
+        Ok(Ok((status, reply))) if status != 200 || reply.is_object() => Ok((status, reply)),
+        _ => Err(Problem::Unsure),
+    }
 }
 
 /// The faults this copy of the app armed, or took over from one that is gone.
@@ -297,7 +300,10 @@ enum Look {
 
 async fn look_at(client: &Client, entry: &Entry) -> Look {
     match ask(client, "GET", &format!("/v1/sessions/{}", entry.session), None).await {
-        Ok((200, mut s)) => s["rules"].as_array_mut().and_then(|rules| rules.iter_mut().find(|r| r["id"] == *entry.id)).map_or(Look::Gone, |r| Look::Rule(r.take())),
+        Ok((200, mut s)) => match s["rules"].as_array_mut() {
+            Some(rules) => rules.iter_mut().find(|r| r["id"] == *entry.id).map_or(Look::Gone, |r| Look::Rule(r.take())),
+            None => Look::Unknown,
+        },
         Ok((404, _)) => Look::Gone,
         Err(_) if tokio::net::TcpStream::connect(client.addr).await.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) => Look::Nobody,
         _ => Look::Unknown,
@@ -326,7 +332,7 @@ async fn armed_in(client: &Client, session: &str) -> Result<Vec<Value>, Problem>
     fault_proxy::sessions::check_name(session).map_err(|_| Problem::Refused)?;
     match ask(client, "GET", &format!("/v1/sessions/{session}"), None).await? {
         // Not from `/rules`, which has each rule whole, with its answers and header values.
-        (200, mut s) => Ok(s["rules"].as_array_mut().map(std::mem::take).unwrap_or_default()),
+        (200, mut s) => s["rules"].as_array_mut().map(std::mem::take).ok_or(Problem::Unsure),
         (404, _) => Err(Problem::Ended),
         _ => Err(Problem::Unsure),
     }
@@ -1317,6 +1323,16 @@ pub(crate) mod tests {
     #[test]
     fn closing_asks_about_a_fault_although_the_one_look_at_it_failed() {
         assert_eq!(closed_unasked(0, |n, _| if n == 0 { (500, json!({})) } else { (200, keeps_in(1)) }), (vec![MAY.to_string()], vec![]));
+    }
+
+    #[test]
+    fn an_answer_that_is_none_of_the_daemons_is_no_answer() {
+        // Another program on its port, or a daemon that is broken: closing asks, and Undo in the window doesn't take the rule for gone.
+        for body in [json!("hello"), json!([1]), json!(7), json!(null), json!({"ok": true})] {
+            let other = body.clone();
+            assert_eq!(closed_unasked(0, move |_, _| (200, other.clone())), (vec![MAY.to_string()], vec![]), "{body}");
+            assert_eq!(answered(vec![(200, body.clone())], async |c| armed_in(&c, "phone").await).0, Err(Problem::Unsure), "{body}");
+        }
     }
 
     #[test]

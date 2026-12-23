@@ -79,6 +79,8 @@ pub(crate) struct Tcb {
     inflight_fin: Option<InflightFin>,
     persist_probe: Option<PersistProbe>,
     recovery: Option<Recovery>,
+    /// The shortest round trip seen, from the SYN|ACK and segments sent once.
+    min_rtt: Option<Duration>,
     time_wait_deadline: Option<tokio::time::Instant>,
     unordered_packets: BTreeMap<SeqNum, Vec<u8>>,
     unordered_fin_seq: Option<SeqNum>,
@@ -152,6 +154,7 @@ impl Tcb {
             inflight_fin: None,
             persist_probe: None,
             recovery: None,
+            min_rtt: None,
             time_wait_deadline: None,
             unordered_packets: BTreeMap::new(),
             unordered_fin_seq: None,
@@ -557,6 +560,24 @@ impl Tcb {
         // RFC 6298 §3: a sample from a retransmitted segment is ambiguous, so only a segment sent
         // once is the measurement §5's note collapses the backed-off timeout on.
         let mut measured = false;
+        // An ACK for a resent segment that comes sooner than any round trip answers its first copy: what is in flight was only
+        // late, and is arriving. Resending more would bring duplicate ACKs, which ask for more again. The first ACK after a
+        // timer is measured, not judged: a peer that was slow to wake up may be quicker now than ever before.
+        for packet in self.inflight_packets.values().take_while(|p| p.seq < ack) {
+            if packet.retransmit_count == 0 {
+                self.min_rtt = Some(self.min_rtt.map_or(packet.sent_at.elapsed(), |m| m.min(packet.sent_at.elapsed())));
+            } else if self.recovery.is_some_and(|r| r.after_timer) {
+                self.min_rtt = Some(
+                    self.min_rtt
+                        .map_or(packet.send_time.elapsed(), |m| m.min(packet.send_time.elapsed())),
+                );
+            } else if self.min_rtt.is_some_and(|m| packet.sent_at.elapsed() < m / 2) {
+                self.recovery = None;
+            }
+            if let Some(recovery) = self.recovery.as_mut() {
+                recovery.after_timer = false;
+            }
+        }
         if let Some(seq) = self
             .inflight_packets
             .iter()
@@ -604,7 +625,11 @@ impl Tcb {
     }
 
     pub(crate) fn clear_inflight_syn(&mut self) {
-        self.inflight_syn = None;
+        if let Some(syn) = self.inflight_syn.take()
+            && syn.retransmit_count == 0
+        {
+            self.min_rtt = Some(syn.send_time.elapsed());
+        }
     }
 
     pub(crate) fn arm_inflight_fin(&mut self, seq: SeqNum) {
@@ -808,6 +833,9 @@ impl Tcb {
             packet.probed_zero_window = true;
         }
         packet.send_time = tokio::time::Instant::now(); // restart the timer, per RFC 6298 §5.6
+        if packet.retransmit_count == 1 {
+            packet.sent_at = packet.send_time;
+        }
         let packet = packet.clone();
         if self.send_window > 0 {
             // Everything in flight may be lost. Two segments for each ACK double the rate every round
@@ -816,6 +844,7 @@ impl Tcb {
                 until: self.seq,
                 next: packet.seq + packet.payload.len() as u32,
                 per_ack: 2,
+                after_timer: true,
             });
         }
         self.backoff_rto(); // back off the timer, per RFC 6298 §5.5
@@ -825,13 +854,14 @@ impl Tcb {
     /// The segment to fast-retransmit. What was in flight behind it is resent as partial ACKs ask for it.
     pub(crate) fn start_fast_retransmit(&mut self, seq: SeqNum) -> Option<InflightPacket> {
         let packet = self.inflight_packets.get_mut(&seq)?;
-        packet.retransmit_count += 1;
+        packet.count_resend();
         let packet = packet.clone();
         if self.recovery.is_none() {
             self.recovery = Some(Recovery {
                 until: self.seq,
                 next: seq + packet.payload.len() as u32,
                 per_ack: 1,
+                after_timer: false,
             });
         }
         Some(packet)
@@ -860,7 +890,7 @@ impl Tcb {
                 break;
             }
             if packet.seq >= recovery.next {
-                packet.retransmit_count += 1;
+                packet.count_resend();
                 packet.send_time = tokio::time::Instant::now();
                 recovery.next = packet.seq + packet.payload.len() as u32;
                 lost.push(packet.clone());
@@ -947,6 +977,8 @@ struct Recovery {
     next: SeqNum,
     /// Segments to resend for each partial ACK.
     per_ack: usize,
+    /// It began with a timer, and nothing was acknowledged since.
+    after_timer: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -954,6 +986,8 @@ pub struct InflightPacket {
     pub seq: SeqNum,
     pub payload: Vec<u8>,
     pub send_time: tokio::time::Instant,
+    /// When it was sent, and once it was resent, when that was done first. `send_time` moves with the timer.
+    sent_at: tokio::time::Instant,
     pub retransmit_count: usize,
     unanswered_probes: usize,
     window_opened: bool,
@@ -966,11 +1000,18 @@ impl InflightPacket {
             seq,
             payload,
             send_time: tokio::time::Instant::now(),
+            sent_at: tokio::time::Instant::now(),
             retransmit_count: 0,
             unanswered_probes: 0,
             window_opened: false,
             probed_zero_window: false,
         }
+    }
+    fn count_resend(&mut self) {
+        if self.retransmit_count == 0 {
+            self.sent_at = tokio::time::Instant::now();
+        }
+        self.retransmit_count += 1;
     }
     pub(crate) fn contains_seq_num(&self, seq: SeqNum) -> bool {
         self.seq <= seq && seq < self.seq + self.payload.len() as u32

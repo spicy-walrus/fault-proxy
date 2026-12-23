@@ -51,15 +51,13 @@ pub fn says(rule: &Rule, now: Now) -> String {
     if let Some(why) = &now.unseen {
         return plain(&format!("Does nothing: {why}."));
     }
-    let methods = m.method.as_ref().map(crate::engine::methods);
-    let only_writes = methods.is_some_and(|ms| ms.iter().all(|m| crate::engine::is_write(m)));
+    let only_writes = only_writes(m);
     let to = match &rule.action {
         Action::Forward(Forward { to: Some(to), .. }) => Some(to),
         _ => None,
     };
     let does = does(&rule.action, now.left, now.hits);
-    // Of a rule for GET and DELETE whose writes are blocked, only the GET is left.
-    let reads = Match { method: methods.map(|ms| Methods::Many(ms.iter().filter(|m| !crate::engine::is_write(m)).cloned().collect())), ..m.clone() };
+    let reads = only_reads(m);
     let (m, noun, does) = match (now.writes, only_writes, to) {
         (Writes::Fine, ..) => (m, "request", does),
         (Writes::Blocked, true, None) => {
@@ -81,6 +79,33 @@ pub fn says(rule: &Rule, now: Now) -> String {
     let unless = (!now.before.is_empty()).then(|| format!("Unless {} takes it first", or(&now.before)));
     let what = format!("{} {does}{}.", subject(m, noun, now.left, &now.hosts), when(rule));
     plain(&[unless, later].into_iter().flatten().fold(what, |what, first| format!("{first}, {}{}", what[..1].to_lowercase(), &what[1..])))
+}
+
+/// What holds for the requests `m` is for once its rule is gone, when no write gets out by that. `done`: "Undone". `others`: another
+/// rule may take them.
+pub fn undone(done: &str, m: &Match, hosts: &[&str], writes: Writes, others: bool) -> String {
+    let only_writes = only_writes(m);
+    let reads = only_reads(m);
+    let (m, noun, does) = match (others, writes) {
+        (true, _) => (m, "request", "is up to the other rules now"),
+        (_, Writes::Fine) => (m, "request", "gets the real answer again"),
+        (_, Writes::Blocked) if only_writes => (m, "request", "gets a 403 again: this session blocks it"),
+        (_, Writes::Blocked) => (&reads, "read", "gets the real answer again, and a write a 403: this session blocks it"),
+        (_, Writes::Perhaps) if only_writes => (m, "request", "goes on to the real API if allow_writes lets it, and gets a 403 if not"),
+        (_, Writes::Perhaps) => (m, "request", "gets the real answer again, a write only if allow_writes lets it"),
+    };
+    let every = subject(m, noun, None, hosts);
+    plain(&format!("{done}, {}{} {does}.", every[..1].to_lowercase(), &every[1..]))
+}
+
+fn only_writes(m: &Match) -> bool {
+    m.method.as_ref().is_some_and(|ms| crate::engine::methods(ms).iter().all(|m| crate::engine::is_write(m)))
+}
+
+/// `m` without its writes: of GET and DELETE, the GET.
+fn only_reads(m: &Match) -> Match {
+    let method = m.method.as_ref().map(|ms| Methods::Many(crate::engine::methods(ms).iter().filter(|m| !crate::engine::is_write(m)).cloned().collect()));
+    Match { method, ..m.clone() }
 }
 
 /// `a, b or c`.
@@ -212,9 +237,9 @@ fn when(rule: &Rule) -> String {
     let seconds = |ms: u64| ms as f64 / 1000.0;
     let all: Vec<String> = [
         l.probability.filter(|p| *p < 1.0).map(|p| {
-            // Three figures, however small, and as many as it takes to tell it from 0 and from 100.
+            // Three figures of what it is away from 0 or from 100, whichever is nearer.
             let near = p.min(1.0 - p) * 100.0;
-            let digits = (2.0 - (if p > 0.99 { near } else { p * 100.0 }).log10().floor()).clamp(0.0, 17.0) as usize;
+            let digits = (2.0 - near.log10().floor()).clamp(0.0, 17.0) as usize;
             let percent = format!("{:.digits$}", p * 100.0);
             format!("in {} % of cases, by chance", if percent.contains('.') { percent.trim_end_matches('0').trim_end_matches('.') } else { &percent })
         }),
@@ -244,6 +269,8 @@ mod tests {
             ("match: { path: /a }, block: {}", None, "Every request for /a gets a 403 from fault-proxy."),
             ("match: { path: /a }, pass: true", None, "Every request for /a goes on to the real API."),
             ("match: { path: /a }, block: {}, limits: { probability: 1 }", None, "Every request for /a gets a 403 from fault-proxy."), // no chance in it
+            ("match: { path: /a }, block: {}, limits: { probability: 0.33333 }", None, "Every request for /a gets a 403 from fault-proxy, in 33.3 % of cases, by chance."),
+            ("match: { path: /a }, block: {}, limits: { probability: 0.9933333 }", None, "Every request for /a gets a 403 from fault-proxy, in 99.333 % of cases, by chance."),
             ("match: { path: /a }, forward: { delay_ms: 1000, response_delay_ms: 500 }", None, "Every request for /a gets the real answer 1.5 s late."),
             ("match: { path: /a }, forward: { to: 'http://localhost:3000' }", None, "Every request for /a goes to http://localhost:3000, not to the real API."),
             ("match: { path: /a }, forward: { rewrite: { set: [{ pointer: /data/bills, value: [] }] } }", None, "Every request for /a gets the real answer with nothing in \"data/bills\", if that is a 200."),

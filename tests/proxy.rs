@@ -539,6 +539,42 @@ async fn a_phone_left_alone_keeps_its_session_and_its_write_block() {
     assert_eq!(h.shared.sessions.lock().unwrap().expire(days)[0].0, "phone", "an idle limit that was asked for is kept");
 }
 
+/// Whoever begins and then falls silent, in the TLS handshake or in an upload, is let go. An upload that moves may take its time.
+#[tokio::test]
+async fn half_a_handshake_and_half_an_upload_are_not_held_for_ever() {
+    const WAIT: Duration = Duration::from_millis(1500);
+    let yaml = "version: 1\ntargets: [localhost]\nrules:\n  - match: { path: /x }\n    respond: { status: 200 }\n";
+    let h = harness_with(yaml, ProxyConfig { head_wait: WAIT, upload_wait: WAIT, ..Default::default() }, Verify::Off).await;
+    let ends = async |sock: &mut (dyn tokio::io::AsyncRead + Unpin + Send)| {
+        let start = Instant::now();
+        let closed = tokio::time::timeout(WAIT * 3, sock.read(&mut [0; 100])).await;
+        assert!(matches!(closed, Ok(Ok(0) | Err(_))), "still open after {:?}", start.elapsed());
+        assert!(start.elapsed() > WAIT / 2, "closed too soon, after {:?}", start.elapsed());
+    };
+    let mut sock = TcpStream::connect(h.proxy).await.unwrap();
+    sock.write_all(format!("CONNECT localhost:{0} HTTP/1.1\r\nHost: localhost:{0}\r\n\r\n", h.upstream_port).as_bytes()).await.unwrap();
+    sock.read_exact(&mut [0; 39]).await.unwrap();
+    sock.write_all(&[22, 3, 1, 0, 200, 1]).await.unwrap(); // the start of a hello
+    ends(&mut sock).await;
+
+    let head = "POST /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\n";
+    let mut tls = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap();
+    tls.write_all(format!("{head}ab").as_bytes()).await.unwrap();
+    ends(&mut tls).await;
+    let flow = h.control.ok("GET", "/v1/sessions/default/flows?limit=1", None).await.unwrap()["flows"][0].clone();
+    assert!(flow["outcome"] == "abandoned" && flow["reached"] == "not_sent" && flow["method"] == "POST", "{flow}");
+
+    let mut tls = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap();
+    tls.write_all(head.as_bytes()).await.unwrap();
+    for byte in b"abcde" {
+        tokio::time::sleep(WAIT / 2).await;
+        tls.write_all(&[*byte]).await.unwrap();
+    }
+    let mut reply = [0; 12];
+    tls.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"HTTP/1.1 200", "slow, but it moved");
+}
+
 /// A line that stops for a few seconds must not cost a request, wherever it stops; and a client that is gone is let go.
 #[tokio::test]
 async fn a_request_may_pause_anywhere_but_not_for_ever() {
@@ -2435,13 +2471,12 @@ async fn a_capture_whose_session_is_reset_mid_body_is_not_stored() {
             tls.write_all(get("/json-stream").as_bytes()).await.unwrap();
             let mut buf = vec![0u8; 4096];
             let mut got = String::new();
-            let t = Instant::now();
             while !got.contains("{\"part\": ") {
                 let n = tls.read(&mut buf).await.unwrap();
                 assert!(n > 0);
                 got.push_str(&String::from_utf8_lossy(&buf[..n]));
             }
-            assert!(t.elapsed() < Duration::from_millis(500), "the first frame streams through before the body ends");
+            assert!(!got.contains("two"), "the first frame streams through before the body ends");
             let id = control.ok("GET", "/v1/sessions/cap-reset/flows?limit=1", None).await.unwrap()["flows"][0]["id"].as_u64().unwrap();
             if reset {
                 control.ok("POST", "/v1/sessions/cap-reset/reset", None).await.unwrap();
@@ -2879,7 +2914,7 @@ async fn what_an_agent_shows_reaches_the_windows_that_listen_and_the_agent_hears
     https(&h, &h.proxy_ca, &get("/v1/json")).await.unwrap();
     let id = agent.call("flows_list", json!({"path": "/v1/json"})).await.unwrap()["flows"][0]["id"].clone();
     let nobody = agent.call("show", json!({"flow": id})).await.unwrap();
-    assert!(nobody["listening"] == 0 && nobody["note"].as_str().unwrap().starts_with("nothing was shown"), "{nobody}");
+    assert!(nobody["listening"] == 0 && nobody["note"].as_str().unwrap().starts_with("nothing was shown") && nobody["note"].as_str().unwrap().contains("tick \"Agents may show things here\""), "{nobody}");
 
     // A window that opens later hears nothing of it, and nobody's show doesn't make the next one wait.
     let mut first = window(&h).await;
@@ -5823,8 +5858,9 @@ async fn an_agent_sees_what_waits_what_came_and_what_is_armed() {
     assert!(list.contains("if the header \\\"x-key\\\" fits, gets a 200") && !list.contains("hush"), "{list}");
     agent.call("rule_disarm", json!({"id": "private"})).await.unwrap();
     // Checks go by name, rules by id, and one of them must be given.
-    agent.call("expect_add", json!({"expectations": [{"name": "twice, please", "match": {"path": "/x"}, "count": 2}]})).await.unwrap();
-    assert_eq!(agent.call("rule_disarm_all", json!({})).await.unwrap(), json!({"disarmed": "all", "count": 1, "checks": 1}));
+    let added = agent.call("expect_add", json!({"expectations": [{"name": "twice, please", "match": {"path": "/x"}, "count": 2}]})).await.unwrap();
+    assert_eq!(added, json!({"expectations": [{"name": "twice, please", "count": 0, "wanted": 2}]}), "neither passed nor failed yet");
+    assert_eq!(agent.call("rule_disarm_all", json!({})).await.unwrap(), json!({"disarmed": "all", "count": 1, "checks": 1, "now": "All undone, every read on localhost gets the real answer again, and a write a 403: this session blocks it."}));
     assert_eq!(agent.call("rule_disarm", json!({"check": "twice, please"})).await.unwrap()["expectations"], json!([]));
     for wrong in [json!({}), json!({"id": "a", "check": "b"})] {
         assert!(agent.call("rule_disarm", wrong).await.unwrap_err().contains("either a rule's"));
@@ -5913,7 +5949,7 @@ async fn undoing_a_rule_says_when_its_host_is_no_longer_read() {
     // Each alone leaves the other to hold the host; both together don't.
     assert!(before["rules"].as_array().unwrap().iter().all(|r| r.get("real_after").is_none()) && before["if_all_undone"] == GONE, "{before}");
     let first = h.control.ok("DELETE", "/v1/sessions/default/rules/a", None).await.unwrap();
-    assert_eq!(first, json!({"disarmed": "a"}), "still read: a POST gets a 403 now");
+    assert_eq!(first, json!({"disarmed": "a", "now": "Undone, every POST /pay on localhost gets a 403 again: this session blocks it."}), "still read");
     assert!(https(&h, &h.proxy_ca, post).await.unwrap().starts_with("HTTP/1.1 403"));
     assert_eq!(state().await["rules"][0]["if_undone"], ONE);
     let mut agent = Agent::new(&h).await;
@@ -6086,4 +6122,48 @@ async fn the_list_of_sessions_names_the_hosts_each_one_reads() {
         h.control.ok("POST", "/v1/sessions/default/rules", Some(&format!(r#"{{"match": {{"host": "{host}"}}, "block": {{}}}}"#))).await.unwrap();
     }
     assert_eq!(hosts().await, serde_json::json!(["*.example.com", "b.example"]), "each once");
+}
+
+#[tokio::test]
+async fn a_blocked_write_says_why_and_only_what_applies() {
+    let h = harness(TARGET, false).await;
+    let post = |path: &str| format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    for (request, odd) in [(post("/pay"), None), (post("/a/../pay"), Some("a . or .. segment")), (post("/pay").replace("Host: localhost", "Host: other.example"), Some("Host header"))] {
+        let out = https(&h, &h.proxy_ca, &request).await.unwrap();
+        assert!(out.starts_with("HTTP/1.1 403") && out.contains("doesn't allow this write"), "{out}");
+        let row = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap()["flows"][0].clone();
+        let why = row["reason"].as_str().unwrap();
+        assert!(why.contains("no allow_writes entry"), "{row}");
+        for part in ["a . or .. segment", "Host header"] {
+            assert_eq!((out.contains(part), why.contains(part)), (odd == Some(part), odd == Some(part)), "{part}: {out} {why}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_list_of_sessions_names_none_that_has_ended_as_the_current_one() {
+    use serde_json::json;
+    let h = harness(TARGET, false).await;
+    let mut agent = Agent::new(&h).await;
+    agent.call("session_create", json!({"name": "lane"})).await.unwrap();
+    assert_eq!(agent.call("session_list", json!({})).await.unwrap()["current"], "lane");
+    h.control.ok("DELETE", "/v1/sessions/lane", None).await.unwrap();
+    let list = agent.call("session_list", json!({})).await.unwrap();
+    assert!(list["current"].is_null() && list["note"].as_str().unwrap().contains("lane has ended"), "{list}");
+}
+
+#[tokio::test]
+async fn an_edited_answer_says_that_its_text_looks_different() {
+    use serde_json::json;
+    let h = harness(TARGET, false).await;
+    let mut agent = Agent::new(&h).await;
+    agent.call("capture_set", json!({"on": true})).await.unwrap();
+    https(&h, &h.proxy_ca, &get("/v1/json")).await.unwrap();
+    let id = agent.call("flows_list", json!({"path": "/v1/json"})).await.unwrap()["flows"][0]["id"].clone();
+    let mut body = agent.call("flow_get", json!({"flow": id, "include_body": true})).await.unwrap()["answer"]["body"].clone();
+    body["added"] = json!(1);
+    let made = agent.call("change_answer", json!({"flow": id, "body": body})).await.unwrap();
+    assert!(made["note"].as_str().unwrap().ends_with("The JSON arrives on one line, its keys in another order."), "{made}");
+    let status = agent.call("change_answer", json!({"flow": id, "status": 500})).await.unwrap();
+    assert!(!status["note"].as_str().unwrap().contains("one line"), "{status}");
 }

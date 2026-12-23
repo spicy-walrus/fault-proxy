@@ -61,7 +61,11 @@ stops being JSON.
 - It has an id of the app's own, so nobody else's change takes its place, and it takes nobody else's.
 
 **Closing undoes it.** Closing the window or choosing Quit takes back every fault this copy of the app armed, and asks first if one is still
-waiting. Closing again while it asks counts as a yes. Quit from the Dock and logging out can't be asked about: they undo it straight away.
+waiting. Closing again while it asks counts as a yes, for the faults it asked about and no other. Quit from the Dock and logging out can't be asked
+about: they undo it straight away, except a fault that keeps a write from the real API, or may. That one stays armed, and the next start asks.
+**What the app doesn't know, it doesn't undo unasked.** If zesty doesn't answer in time or gives an error, or is too old to say what undoing lets out
+(before `says`), the app asks with a general sentence, "Undone, a write may reach the real API.", and says why it can't tell more. If nothing listens
+there any more, no rule is left, and the window just closes.
 If that isn't possible, because the app crashed or zesty didn't answer in time, the next opening shows what was left, with Undo. A fault still
 on its way to zesty is waited for, and one that got no answer stays on the list for a minute, as it may yet be armed.
 
@@ -318,7 +322,7 @@ All of it comes from three requests every two seconds, however many sessions the
 
 "4 armed" at the top opens a list of every rule in the session, whoever armed it: one plain sentence, the same that `fail`, the MCP server and `rules armed` say, who armed it, how
 often it was used, and which request used it last. Rules that do nothing any more, used up or out of time, stand below. **Undo** works at once for a rule of this window. It asks first, and says why, for one from a rules file or from somebody
-else, and for any rule that keeps a write from the real API, with the daemon's own reason (`if_undone`). The Undo that stands there right after arming asks the same way for such a rule. Closing the app, which undoes its own, says it too. A used-up rule of the app's own is taken away by itself, but not one that still keeps writes in: that one stays until the app is closed. **When the app can't ask,** as it is quit from the Dock, by logging out or by a crash, such a rule stays armed and the next start asks about it; until then `rules armed` shows it, armed by zesty Studio. The others are undone; after a crash the next start shows them, with Undo. It undoes only the arming that was on screen. Who armed a rule is what a program calls itself: a label, no proof.
+else, and for any rule that keeps a write from the real API, with the daemon's own reason (`if_undone`). The Undo that stands there right after arming asks the same way for such a rule, and for one that couldn't be looked at. Closing the app, which undoes its own, says it too. A used-up rule of the app's own is taken away by itself, but not one that still keeps writes in: that one stays until the app is closed. **When the app can't ask,** as it is quit from the Dock, by logging out or by a crash, such a rule, or one it couldn't look at, stays armed and the next start asks about it; until then `rules armed` shows it, armed by zesty Studio. The others are undone; after a crash the next start shows them, with Undo. It undoes only the arming that was on screen. Who armed a rule is what a program calls itself: a label, no proof.
 
 A request that has no answer yet stands above the list, with how long it has waited and the rule that holds it.
 

@@ -172,8 +172,8 @@ saved to. Skipped files stay on disk outside these limits. Nothing can be pinned
 |---|---|---|
 | POST | `/v1/sessions/{id}/rules` | Arm one rule (body = a rule from [01](01-rules.md)); `?position=first\|last` (absent: first, but behind a [`fail`](#one-fault-from-a-few-words) for such a request, if it would let that go on) → `{id, arm, warnings}` (`arm`: this arming's token, for `DELETE ...?arm=`; `warnings`: why it will never be served in this session, when it won't: its host is no target, or it needs the backend for a write that `allow_writes` doesn't cover) |
 | GET | `/v1/sessions/{id}/rules` | List with hit counts, remaining limits and [the rule itself](#reading-a-rule-back) |
-| DELETE | `/v1/sessions/{id}/rules/{rule}` | Disarm one. `?arm=N` (the token arming returned): only that arming, so a rule someone re-armed since under the same id is left alone (404) |
-| DELETE | `/v1/sessions/{id}/rules` | Disarm all → `{disarmed: "all", count, checks}`: how many there were, and how many expectations stay |
+| DELETE | `/v1/sessions/{id}/rules/{rule}` | Disarm one. `?arm=N` (the token arming returned): only that arming, so a rule someone re-armed since under the same id is left alone (404). → `{disarmed, note}` or `{disarmed, now}`: `note` is a warning, a write can reach the real API now; without one, `now` says what holds: "Undone, every POST /pay on api.example.com gets a 403 again: this session blocks it." |
+| DELETE | `/v1/sessions/{id}/rules` | Disarm all → `{disarmed: "all", count, checks}`: how many there were, and how many expectations stay; `note` or `now` as for one, unless nothing was armed |
 | POST | `/v1/sessions/{id}/fail` | Arm one fault from a few words, and say what will happen: see [One fault from a few words](#one-fault-from-a-few-words) |
 | POST | `/v1/sessions/{id}/scenarios` | Arm a rules document (its rules, expectations and redact keys) → `{armed: [ids], arms: [tokens], warnings: [...]}` (`arms[i]` is `armed[i]`'s token, for `DELETE ...?arm=`): what it won't do in a running session (its targets and allow_writes stay as the session was created; a rule that will never see a request) |
 | POST | `/v1/lint` | Validate a rules document without arming it. `warnings`: rules that never see a request, or act on fewer hosts than they name (only for a document with `targets`) |
@@ -255,7 +255,8 @@ has a request line, so both are omitted from HAR. If no data has passed, the pro
 A connection to a proxy port that hasn't sent its whole `CONNECT` within 30 seconds is closed. After that a
 whole request head must come within 60 seconds: a browser may keep a spare connection open unused, which [isn't a failed handshake](#devices) once it has lasted 5 seconds,
 and a phone may lose its Wi-Fi in the middle. A connection closed for that is a line in the daemon's log, not a flow. Between two requests one may rest for
-90 seconds. The body of a request has no limit here. Over WireGuard, a connection on which nothing moves for 21 minutes is reset.
+90 seconds. The TLS handshake must be done in 60 seconds too. The body of a request may take its time, but when nothing comes of it for
+3 minutes, the connection is closed: a line in the log, and an `abandoned` flow. Over WireGuard, a connection on which nothing moves for 21 minutes is reset.
 
 Ordinary GET, HEAD and OPTIONS requests, including pass-through matches and `forward: {}`, can reuse an
 upstream HTTP/1.1 or HTTP/2 connection within the same session instance, origin, route and HTTP version.

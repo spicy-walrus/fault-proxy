@@ -61,7 +61,7 @@ impl Shown {
     pub fn send(&self, show: ShowEvent, now: Instant) -> Option<ShowReply> {
         let listening = self.0.receiver_count();
         if listening == 0 {
-            return Some(ShowReply { listening, note: "nothing was shown: no zesty Studio window listens. None is open, its person doesn't want agents to show things, or it is an older one. Say it in your own words".into() });
+            return Some(ShowReply { listening, note: "nothing was shown: no zesty Studio window listens. Ask the person to open zesty Studio, or to tick \"Agents may show things here\" at its foot, or say it in your own words".into() });
         }
         let sent = self.0.send_if_modified(|last| {
             let soon = last.as_ref().is_some_and(|(at, _)| now.saturating_duration_since(*at) < APART);

@@ -686,9 +686,9 @@ async fn route(req: Request, c: &Control) -> Response {
             let mut g = sessions!();
             let engine = &mut session!(g, name).engine;
             let count = engine.rules().len();
-            let note = engine.if_all_undone();
+            let (note, holds) = (engine.if_all_undone(), engine.now_all_undone());
             engine.disarm_all();
-            reply(StatusCode::OK, noted(json!({"disarmed": "all", "count": count, "checks": engine.verify().len()}), note))
+            reply(StatusCode::OK, noted(json!({"disarmed": "all", "count": count, "checks": engine.verify().len()}), note, holds))
         }
         (&Method::DELETE, ["v1", "sessions", name, "rules", id]) => {
             let mut g = sessions!();
@@ -699,13 +699,13 @@ async fn route(req: Request, c: &Control) -> Response {
                 None => None,
             };
             let engine = &mut session!(g, name).engine;
-            let note = engine.if_disarmed(id);
+            let (note, holds) = (engine.if_disarmed(id), engine.now_undone(id));
             let gone = match arm {
                 Some(a) => engine.disarm_arm(id, a),
                 None => engine.disarm(id),
             };
             if gone {
-                reply(StatusCode::OK, noted(json!({"disarmed": id}), note))
+                reply(StatusCode::OK, noted(json!({"disarmed": id}), note, holds))
             } else {
                 problem(StatusCode::NOT_FOUND, if arm.is_some() { format!("no armed rule {id} from that arming (removed, or re-armed since)") } else { format!("no armed rule {id}") })
             }
@@ -870,6 +870,7 @@ async fn route(req: Request, c: &Control) -> Response {
             }
             // Off the async threads: a long list takes a while to compare.
             let (edited, status, arm) = (change.body, change.status, change.arm);
+            let json_edited = arm && edited.as_ref().is_some_and(|b| b.is_object() || b.is_array());
             let made = tokio::task::spawn_blocking(move || crate::change::rule(&flow, kept.map(|k| k.redacted_again(&keys)).as_ref(), edited, status, arm)).await;
             let rule = match made {
                 Ok(Ok(r)) => Rule { id: change.id.or(r.id), ..r },
@@ -884,7 +885,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 (_, _, true) => "every request like it is answered with this and not sent, until you undo it: an app may retry after an error",
                 (_, _, false) => "the next request like it is answered with this and not sent; the one after that goes to the API, if allow_writes allows it",
             };
-            let mut out = ChangeReply { how: if instead { "instead" } else { "next_answer" }, until_undone, note: note.into(), rule: rule.clone(), id: None, arm: None, replaced: None };
+            let mut out = ChangeReply { how: if instead { "instead" } else { "next_answer" }, until_undone, note: format!("{note}{}", if json_edited { ". The JSON arrives on one line, its keys in another order." } else { "" }), rule: rule.clone(), id: None, arm: None, replaced: None };
             if !change.arm {
                 return reply(StatusCode::OK, json!(out));
             }
@@ -1056,10 +1057,12 @@ async fn route(req: Request, c: &Control) -> Response {
     }
 }
 
-/// `v` with the warning of what was undone, if there is one.
-fn noted(mut v: Value, note: Option<String>) -> Value {
-    if let Some(note) = note {
-        v["note"] = json!(note);
+/// `v` with what follows from undoing: a `note` is a warning, `now` says what holds when there is none.
+fn noted(mut v: Value, note: Option<String>, now: Option<String>) -> Value {
+    for (key, said) in [("note", note), ("now", now)] {
+        if let Some(said) = said {
+            v[key] = json!(said);
+        }
     }
     v
 }

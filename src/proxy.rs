@@ -60,6 +60,8 @@ pub struct ProxyConfig {
     pub allow_private_tunnels: bool,
     /// How long a client may take over a whole request head, and how long a connection may stay open before its first one.
     pub head_wait: Duration,
+    /// How long nothing may come of a request's body.
+    pub upload_wait: Duration,
     /// Verify upstream certificates. Only tests with a self-signed upstream turn this off.
     pub verify_upstream: bool,
     /// Address session listeners (`client.port`) bind to: the same as the main proxy.
@@ -82,6 +84,8 @@ impl Default for ProxyConfig {
             rules_dir: PathBuf::from("."),
             allow_private_tunnels: false,
             head_wait: Duration::from_secs(60),
+            // A phone whose line stopped for a minute may wait another before it sends again.
+            upload_wait: Duration::from_secs(180),
             verify_upstream: true,
             bind: std::net::Ipv4Addr::LOCALHOST.into(),
             upstream_proxy: None,
@@ -537,10 +541,19 @@ where
     let http = http
         .service((RemoveRequestHeaderLayer::hop_by_hop(), RemoveResponseHeaderLayer::hop_by_hop()).into_layer(handler));
     let http = Shaken { http, sent: sent.clone() };
-    let served = TlsAcceptorLayer::new(tls).into_layer(http).serve(io).await;
+    let acceptor = TlsAcceptorLayer::new(tls).into_layer(http);
+    let mut served = std::pin::pin!(acceptor.serve(io));
+    let served = match tokio::time::timeout(wait, &mut served).await {
+        Ok(served) => served,
+        Err(_) if sent.get().is_none() => {
+            crate::log::err(format!("connection to {host}: closed, as its TLS handshake wasn't done in {} seconds", wait.as_secs()));
+            return Ok(());
+        }
+        Err(_) => served.await,
+    };
     // A client can also refuse the certificate once the handshake is over (OkHttp's pins, newer curl): it leaves unheard.
     // No error, so no line in the log: a browser's spare connections end like this too.
-    if served.is_ok() && !asked.load(Ordering::Relaxed) && let Some(line) = sent.get().and_then(|(_, since)| let_go(&host, since.elapsed(), wait)) {
+    if served.is_ok() && let Some(line) = sent.get().and_then(|(_, since)| let_go(&host, asked.load(Ordering::Relaxed), since.elapsed(), wait)) {
         crate::log::err(line);
     }
     let alert = served.as_ref().err().and_then(|e| crate::devices::alert(&**e));
@@ -550,10 +563,10 @@ where
     served.map_err(|e| anyhow!("{e}"))
 }
 
-/// What to say of a connection that ended without a request: nothing, unless we closed it for that. Rama reports only a head cut
+/// What to say of a connection that ended: nothing, unless we closed it because no request came (`asked`). Rama reports only a head cut
 /// in the middle, and what came of a request may be half a TLS record, which nobody could read.
-fn let_go(host: &str, open_for: Duration, wait: Duration) -> Option<String> {
-    (open_for >= wait).then(|| format!("connection to {host}: closed, as no whole request came in {} seconds", wait.as_secs()))
+fn let_go(host: &str, asked: bool, open_for: Duration, wait: Duration) -> Option<String> {
+    (!asked && open_for >= wait).then(|| format!("connection to {host}: closed, as no whole request came in {} seconds", wait.as_secs()))
 }
 
 /// Marks an answer made here on purpose. Not the 502 for a server that can't be reached: a page sees a network error then.
@@ -632,7 +645,11 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         flow: Some(NewFlow { host: host.clone(), port: (port != 443).then_some(port), method: Some(method.clone()), path: Some(path.clone()), outcome: "abandoned".into(), ..Default::default() }),
         before: false, after: false, progress: Arc::default(), abort: abort.clone(), shared: shared.clone(), session, started,
     };
-    let read = read_up_to(body, MAX_BODY, UPLOAD_LIMIT).await;
+    let quiet = shared.config.upload_wait;
+    let read = read_up_to(body, MAX_BODY, UPLOAD_LIMIT, quiet).await;
+    if read.rest.is_some() && read.data.len() <= MAX_BODY {
+        return Err(anyhow!("nothing came of an upload to {host} for {} seconds", quiet.as_secs()).into());
+    }
     if read.rest.is_some() || read.whole {
         uploading.flow = None;
     }
@@ -786,7 +803,8 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     let result: Result<Response, BoxError> = async {
     match decision {
         Decision::Blocked => {
-            shared.record(session, flow(Some(403), "blocked", None), started);
+            let never = engine::Engine::never_granted(&engine::Request { host: &host, method: &method, path: &path, headers: &headers, ..Default::default() }).map_or(String::new(), |why| format!(" {why}"));
+            shared.record(session, NewFlow { reason: Some(format!("a write that this session doesn't allow: no allow_writes entry covers it.{never}")), ..flow(Some(403), "blocked", None) }, started);
             let Some((name, targets)) = shared.sessions.lock().ok().and_then(|mut s| s.by_instance_mut(session).map(|s| (s.name.clone(), s.engine.is_target(&host)))) else {
                 return Ok(ended_reply());
             };
@@ -795,11 +813,11 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             } else {
                 "the session doesn't target this host, though this connection is decrypted because another one did: send the write through a session that lists it under allow_writes"
             };
-            let reason = format!("session {name:?} doesn't allow this write: {fix}. No entry covers a path with a . or .. segment or encoded several times, or a Host header that names another host.");
+            let reason = format!("session {name:?} doesn't allow this write: {fix}.{never}");
             Ok(json_response(StatusCode::FORBIDDEN, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": reason}).to_string()))
         }
         Decision::NotAllowedThere { rule_id, host: there, .. } => {
-            shared.record(session, NewFlow { write_refused: true, ..flow(Some(403), "blocked", Some(&rule_id)) }, started);
+            shared.record(session, NewFlow { write_refused: true, reason: Some(format!("a write, and no allow_writes entry names {there}, where the rule sends it")), ..flow(Some(403), "blocked", Some(&rule_id)) }, started);
             let reason = format!("rule {rule_id} sends this to {there}, and no allow_writes entry names that host for this write. Add one with host: {there}, this method and this path to the document the session is created with. It was not sent anywhere.");
             Ok(json_response(StatusCode::FORBIDDEN, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": reason}).to_string()))
         }
@@ -1264,7 +1282,7 @@ async fn rewrite_response(resp: Response, fw: &Forward, head: bool) -> Result<(R
     // read), too slow, or an error: a rewrite that can't be done, handled like any other (`on_error`), with the body
     // passed on unchanged: what was read first, then the rest, then its trailers.
     let declared = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
-    let read = if declared.is_some_and(|n| n > MAX_BODY) { Read { data: Bytes::new(), trailers: None, rest: Some(body), whole: false } } else { read_up_to(body, MAX_BODY, REWRITE_READ_LIMIT).await };
+    let read = if declared.is_some_and(|n| n > MAX_BODY) { Read { data: Bytes::new(), trailers: None, rest: Some(body), whole: false } } else { read_up_to(body, MAX_BODY, REWRITE_READ_LIMIT, REWRITE_READ_LIMIT).await };
     let rewritten = if read.whole { rewrite_body(&read.data, rw) } else { Err(anyhow!("the reply is over 8 MB, broke off, or took over 30 seconds")) };
     match rewritten {
         Ok(new_body) => {
@@ -1547,7 +1565,8 @@ mod tests {
     fn a_connection_closed_for_want_of_a_request_is_said_and_one_the_client_left_is_not() {
         let wait = ProxyConfig::default().head_wait;
         assert_eq!(wait, Duration::from_secs(60), "docs/spec/02-control-api.md says so");
-        assert_eq!(let_go("h.test", wait - Duration::from_millis(1), wait), None);
-        assert_eq!(let_go("h.test", wait, wait).as_deref(), Some("connection to h.test: closed, as no whole request came in 60 seconds"));
+        assert_eq!(let_go("h.test", false, wait - Duration::from_millis(1), wait), None);
+        assert_eq!(let_go("h.test", true, wait, wait), None, "it had its answer");
+        assert_eq!(let_go("h.test", false, wait, wait).as_deref(), Some("connection to h.test: closed, as no whole request came in 60 seconds"));
     }
 }

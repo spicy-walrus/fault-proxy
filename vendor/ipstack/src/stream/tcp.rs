@@ -2782,6 +2782,187 @@ mod tests {
         assert!(stream.tcb.lock().unwrap().is_inflight_queue_empty());
     }
 
+    /// A line to a simulated peer: each way takes `delay`, and each packet `width` more than the one before.
+    #[derive(Clone, Copy)]
+    struct Line {
+        delay: Duration,
+        /// How long the peer takes over the handshake: longer than a round trip when it has to wake up.
+        wakes: Duration,
+        width: Duration,
+        /// How many packets may wait for the line; more are lost.
+        queue: usize,
+        /// One packet in so many is lost on its way down, by a fixed pattern.
+        lose: Option<u64>,
+        /// From when, for how long, and whether what was sent meanwhile is lost or only late.
+        stop: Option<(Duration, Duration, bool)>,
+        /// The peer answers every so many segments, and at once when one is out of order.
+        answers: usize,
+    }
+
+    /// Sends `total` bytes over `line`: how many were sent again, how long it took, and in how many packets.
+    async fn download(total: usize, line: Line) -> (usize, Duration, usize) {
+        type Queue<T> = std::collections::VecDeque<(tokio::time::Instant, T)>;
+        let config = TcpConfig {
+            max_unacked_bytes: 32 * 1024,
+            ..TcpConfig::default()
+        };
+        let mut syn = TcpHeader::new(12345, 80, 1000, u16::MAX);
+        syn.syn = true;
+        syn.set_options(&[TcpOptionElement::WindowScale(7)]).unwrap();
+        let (up_tx, mut up_rx) = tokio::sync::mpsc::unbounded_channel::<NetworkPacket>();
+        let (peer, local) = (PEER.parse().unwrap(), LOCAL.parse().unwrap());
+        let mut stream = IpStackTcpStream::new(peer, local, syn, 7, up_tx, 1500, None, Arc::new(config)).unwrap();
+        let first = tcp_header_of(&up_rx.recv().await.unwrap()).sequence_number + 1;
+        let answer = |have: usize| peer_segment(1001, first.wrapping_add(have as u32), TcpFlags::ACK, 8192, &[]);
+        let to_stack = stream.stream_sender();
+        tokio::time::sleep(line.wakes).await;
+        to_stack.send(answer(0)).unwrap();
+        wait_for_handshake(&stream).await.unwrap();
+        let writer = tokio::spawn(async move {
+            // In pieces of odd sizes, as an application's records are, so that they don't fill the window evenly.
+            let mut left = total;
+            while left > 0 {
+                let piece = left.min([22, 1402, 44, 1380, 4096][left % 5]);
+                stream.write_all(&vec![7; piece]).await.unwrap();
+                left -= piece;
+            }
+            stream
+        });
+
+        let start = tokio::time::Instant::now();
+        let (mut down, mut up): (Queue<(usize, usize)>, Queue<usize>) = Default::default();
+        let (mut sent, mut packets, mut have, mut unanswered, mut seed) = (0, 0, 0, 0, 88172645463325252u64);
+        let mut ahead = std::collections::BTreeMap::new();
+        let arrives = |last: Option<tokio::time::Instant>| {
+            let now = tokio::time::Instant::now();
+            let mut at = now + line.delay;
+            if let Some((from, length, lost)) = line.stop
+                && now >= start + from
+                && now < start + from + length
+            {
+                if lost {
+                    return None;
+                }
+                at = start + from + length + line.delay;
+            }
+            Some(at.max(last.unwrap_or(at) + line.width))
+        };
+        while have < total {
+            assert!(start.elapsed() < Duration::from_secs(600), "stuck at {have} of {total}");
+            let next = [down.front().map(|d| d.0), up.front().map(|u| u.0)].into_iter().flatten().min();
+            tokio::select! {
+                biased;
+                packet = up_rx.recv() => {
+                    let packet = packet.unwrap();
+                    let length = packet.payload.as_ref().map_or(0, |p| p.len());
+                    if length == 0 {
+                        continue;
+                    }
+                    sent += length;
+                    packets += 1;
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let at = tcp_header_of(&packet).sequence_number.wrapping_sub(first) as usize;
+                    if let Some(due) = arrives(down.back().map(|d| d.0))
+                        && line.lose.is_none_or(|n| seed % n != 0)
+                        && due - tokio::time::Instant::now() <= line.delay + line.queue as u32 * line.width
+                    {
+                        down.push_back((due, (at, length)));
+                    }
+                }
+                _ = tokio::time::sleep_until(next.unwrap_or(start + Duration::from_secs(601))) => {
+                    let now = tokio::time::Instant::now();
+                    if let Some((_, have)) = up.pop_front_if(|u| u.0 <= now) {
+                        to_stack.send(answer(have)).unwrap();
+                    } else if let Some((_, (at, length))) = down.pop_front_if(|d| d.0 <= now) {
+                        let before = have;
+                        ahead.insert(at, length);
+                        while let Some((&at, &length)) = ahead.first_key_value()
+                            && at <= have
+                        {
+                            have = have.max(at + length);
+                            ahead.pop_first();
+                        }
+                        unanswered += 1;
+                        let in_order = at == before && ahead.is_empty();
+                        if (!in_order || unanswered >= line.answers || down.is_empty() || have >= total)
+                            && let Some(due) = arrives(up.back().map(|u| u.0))
+                        {
+                            up.push_back((due, have));
+                            unanswered = 0;
+                        }
+                    }
+                }
+            }
+        }
+        drop(writer.await.unwrap());
+        (sent - total, start.elapsed(), packets)
+    }
+
+    const LINE: Line = Line {
+        delay: Duration::from_millis(20),
+        wakes: Duration::from_millis(40),
+        width: Duration::from_micros(100),
+        queue: 1_000_000,
+        lose: None,
+        stop: None,
+        answers: 1,
+    };
+
+    /// 20 Mbit/s with room for 50 packets, so that packets wait for each other.
+    const NARROW: Line = Line {
+        width: Duration::from_micros(560),
+        queue: 50,
+        ..LINE
+    };
+
+    /// The timer fires while everything is only late. What is sent again then is answered by duplicate ACKs, which must not
+    /// make the stack send more again: it could go on so until the end, at half the speed of the line.
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn a_stall_that_lost_nothing_sends_next_to_nothing_again(
+        #[values(1, 2, 8)] answers: usize,
+        #[values(0, 100)] from: u64,
+        #[values(1400, 5000)] length: u64,
+        #[values(40, 300)] wakes: u64,
+    ) {
+        let ms = Duration::from_millis;
+        let stop = Some((ms(from), ms(length), false));
+        let (again, took, packets) = download(
+            12_000_000,
+            Line {
+                stop,
+                answers,
+                wakes: ms(wakes),
+                ..LINE
+            },
+        )
+        .await;
+        assert!(again < 20_000, "{again} bytes were sent again");
+        assert!(packets < 30_000, "{packets} packets: they must not shrink to crumbs");
+        assert!(took < ms(length + 19_000), "{took:?}"); // 15.4 s without a stall
+    }
+
+    /// Whatever a line loses is sent again, and little else, also on a narrow line.
+    /// The bounds are what was measured, and a quarter more.
+    #[rstest]
+    #[case::nothing(LINE, 0, 19.2)]
+    #[case::gone_for_a_while(Line { stop: Some((Duration::from_millis(100), Duration::from_secs(5), true)), ..LINE }, 6_000, 28.0)]
+    #[case::gone_at_once(Line { stop: Some((Duration::ZERO, Duration::from_secs(5), true)), ..LINE }, 45_000, 28.2)]
+    #[case::gone_at_once_after_a_slow_start(Line { stop: Some((Duration::ZERO, Duration::from_secs(5), true)), wakes: Duration::from_millis(300), ..LINE }, 45_000, 28.2)]
+    #[case::one_in_a_hundred(Line { lose: Some(100), ..LINE }, 123_000, 21.7)]
+    #[case::one_in_twenty(Line { lose: Some(20), answers: 2, ..LINE }, 980_000, 54.6)]
+    #[case::one_in_twenty_after_a_slow_start(Line { lose: Some(20), wakes: Duration::from_millis(300), ..LINE }, 980_000, 54.6)]
+    #[case::narrow(NARROW, 0, 19.1)]
+    #[case::narrow_and_far(Line { delay: Duration::from_millis(100), ..NARROW }, 0, 92.6)]
+    #[tokio::test(start_paused = true)]
+    async fn a_line_that_loses_packets_gets_them_again_and_little_else(#[case] line: Line, #[case] most: usize, #[case] seconds: f64) {
+        let (again, took, packets) = download(12_000_000, line).await;
+        assert!(packets < 30_000, "{packets} packets: they must not shrink to crumbs");
+        assert!(again <= most && took.as_secs_f64() < seconds, "{again} bytes sent again, {took:?}");
+    }
+
     // --- Reset (RST) handling tests ---
 
     /// A reset wakes blocked operations and ends the session task without waiting for a timer

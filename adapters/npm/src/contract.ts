@@ -247,6 +247,9 @@ export interface FailRequest {
    */
   path?: string | null;
   seconds?: number | null;
+  /**
+   * For `error`: 400 to 599.
+   */
   status?: number | null;
   /**
    * With `times`, for a write the session lets through: yes, the one after that may be real.

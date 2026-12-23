@@ -39,3 +39,6 @@ jobs:
       - run: rustup toolchain install # the version in rust-toolchain.toml
       - run: cargo install cargo-deny --version 0.22.3 --locked
       - run: cargo deny --locked check
+      # It says nothing about a crate from a folder, such as vendor/ipstack. The app's lock file still names the original.
+      - run: cargo deny --locked check advisories
+        working-directory: apps/studio/src-tauri

@@ -58,7 +58,7 @@
     try {
       const [answer, check] = await Promise.all([
         invoke<Answer>("answer", { session, flow: f.id }),
-        invoke<Check>("check", { session, flow: f.id, id: null }),
+        invoke<Check>("check", { session, flow: f.id, rule: null }),
       ]);
       if (target.id !== f.id) return;
       now = check.explained;

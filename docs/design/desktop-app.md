@@ -74,7 +74,8 @@ features and never sends it without. There the rule stays armed. (0.4.0 and 0.4.
 **A rule is this window's only by session, id and arm together.** The same id in another session, or armed again by somebody else, is not its own: it is
 shown and undone as somebody's, and closing leaves it. A request tells only the rule's id, so "yours" in the list goes by session and id.
 If that isn't possible, because the app crashed or zesty didn't answer in time, the next opening shows what was left, with Undo. A fault still
-on its way to zesty is waited for, and one that got no answer stays on the list for a minute, as it may yet be armed.
+on its way to zesty is waited for. **One whose arming got no answer isn't this window's:** without the arm from zesty's own reply it can't be told from another rule
+with its id. The sheet says that it may be armed, and it stands in the list of what is armed like anybody's, with an Undo that asks. No undo is ever sent without an arm.
 
 To know its own faults from anyone else's, each open copy keeps a private list of what it armed (session, rule id, host, method, path, never what was typed into an answer) in
 `~/Library/Application Support/dev.zesty.studio/armed`, and holds a lock on it. A list that is locked belongs to a copy that is still open, and

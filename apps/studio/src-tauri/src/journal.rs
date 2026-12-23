@@ -18,8 +18,8 @@ pub struct Entry {
     pub control: SocketAddr,
     pub session: String,
     pub id: String,
-    /// None until the daemon has answered.
-    pub arm: Option<u64>,
+    /// From the daemon's own reply. A line without one, by an earlier version, is passed over: the rule can't be told from another with its id.
+    pub arm: u64,
     /// The request it was made from.
     pub flow: u64,
     pub wanted: Wanted,
@@ -116,7 +116,7 @@ impl Journal {
         self.keep(line);
     }
 
-    /// It is armed, or about to be. One already there is replaced.
+    /// It is armed. One already there is replaced.
     pub fn armed(&mut self, entry: Entry) {
         self.add(Line::Armed(entry));
     }
@@ -149,7 +149,7 @@ mod tests {
     use super::*;
     use crate::Fault;
 
-    fn entry(id: &str, arm: Option<u64>) -> Entry {
+    fn entry(id: &str, arm: u64) -> Entry {
         let wanted = Wanted { host: "api.example.com".into(), method: "GET".into(), path: "/v1/bills".into(), fault: Fault::Error { status: 503 }, once: true };
         Entry { control: "127.0.0.1:8790".parse().unwrap(), session: "phone".into(), id: id.into(), arm, flow: 3, wanted }
     }
@@ -176,15 +176,14 @@ mod tests {
     fn the_next_opening_finds_what_was_left_and_only_that() {
         let dir = Dir::new("left");
         let mut first = Journal::open(&dir.0).unwrap();
-        first.armed(entry("studio-1", None));
-        first.armed(entry("studio-1", Some(7)));
-        first.armed(entry("studio-2", Some(8)));
+        first.armed(entry("studio-1", 7));
+        first.armed(entry("studio-2", 8));
         first.gone("studio-2");
         drop(first);
-        assert_eq!(Journal::open(&dir.0).unwrap().entries, [entry("studio-1", Some(7))]);
+        assert_eq!(Journal::open(&dir.0).unwrap().entries, [entry("studio-1", 7)]);
         // It was taken over, not copied, and is still there for the opening after that.
         assert_eq!(dir.files().len(), 1);
-        assert_eq!(Journal::open(&dir.0).unwrap().entries, [entry("studio-1", Some(7))]);
+        assert_eq!(Journal::open(&dir.0).unwrap().entries, [entry("studio-1", 7)]);
     }
 
     #[test]
@@ -208,7 +207,7 @@ mod tests {
     fn a_copy_that_is_still_open_keeps_its_own() {
         let dir = Dir::new("open");
         let mut first = Journal::open(&dir.0).unwrap();
-        first.armed(entry("studio-1", Some(7)));
+        first.armed(entry("studio-1", 7));
         let second = Journal::open(&dir.0).unwrap();
         assert_eq!(second.entries, []);
         assert_eq!(dir.files().len(), 2);
@@ -221,11 +220,13 @@ mod tests {
     fn a_line_cut_short_by_a_crash_spoils_nothing_else() {
         let dir = Dir::new("cut");
         let mut first = Journal::open(&dir.0).unwrap();
-        first.armed(entry("studio-1", Some(7)));
+        first.armed(entry("studio-1", 7));
         let (file, _) = first.file.as_mut().unwrap();
-        file.write_all(b"{\"armed\":{\"control\":\"127.0").unwrap();
+        // And one without an arm, as an earlier version wrote it.
+        let unknown = serde_json::to_string(&Line::Armed(entry("studio-2", 8))).unwrap().replace("\"arm\":8", "\"arm\":null");
+        file.write_all(format!("{unknown}\n{{\"armed\":{{\"control\":\"127.0").as_bytes()).unwrap();
         drop(first);
-        assert_eq!(Journal::open(&dir.0).unwrap().entries, [entry("studio-1", Some(7))]);
+        assert_eq!(Journal::open(&dir.0).unwrap().entries, [entry("studio-1", 7)]);
     }
 
     #[test]
@@ -233,7 +234,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = Dir::new("private");
         let mut journal = Journal::open(&dir.0).unwrap();
-        journal.armed(entry("studio-1", Some(7)));
+        journal.armed(entry("studio-1", 7));
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!((mode(&dir.0), mode(&dir.files()[0])), (0o700, 0o600));
         journal.gone("studio-1");
@@ -244,7 +245,7 @@ mod tests {
     #[test]
     fn without_a_folder_it_still_knows_its_own() {
         let mut journal = Journal::default();
-        journal.armed(entry("studio-1", Some(7)));
+        journal.armed(entry("studio-1", 7));
         assert_eq!(journal.entries.len(), 1);
     }
 }

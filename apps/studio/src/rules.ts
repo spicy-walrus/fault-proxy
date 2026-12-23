@@ -20,14 +20,13 @@ const MAY = "Undone, a write may reach the real API.";
 export const SILENT = "zesty didn’t answer in time, so this app can’t tell more.";
 export const OLDER = "This zesty is older than the app and can’t say more.";
 
-/** Whether this window armed `rule` of `session`. Another session can have the same id, and so can another arming. Without the reply that had its arm
- * (null), the id is all there is. */
+/** Whether this window armed `rule` of `session`. Another session can have the same id, and so can another arming. */
 export const isOwn = (own: Pick<Armed, "session" | "id" | "arm">[], session: string, rule: Pick<Rule, "id" | "arm">) =>
-  own.some(a => a.session === session && a.id === rule.id && (a.arm === null || a.arm === rule.arm));
+  own.some(a => a.session === session && a.id === rule.id && a.arm === rule.arm);
 
-/** The rule `id` as `armed` tells it now, if it is still that `arm` (null: any). null: it isn't there any more. undefined: nobody knows, as no answer came within `limit` ms. */
-export function known(armed: Promise<Rule[]>, id: string, arm: number | null, limit = 1500): Promise<Rule | null | undefined> {
-  const answer = armed.then(rules => rules.find(r => r.id === id && (arm === null || r.arm === arm)) ?? null, problem => (problem === "ended" ? null : undefined));
+/** The rule `id` as `armed` tells it now, if it is still that `arm`. null: it isn't there any more. undefined: nobody knows, as no answer came within `limit` ms. */
+export function known(armed: Promise<Rule[]>, id: string, arm: number, limit = 1500): Promise<Rule | null | undefined> {
+  const answer = armed.then(rules => rules.find(r => r.id === id && r.arm === arm) ?? null, problem => (problem === "ended" ? null : undefined));
   return Promise.race([answer, new Promise<undefined>(done => setTimeout(done, limit))]);
 }
 

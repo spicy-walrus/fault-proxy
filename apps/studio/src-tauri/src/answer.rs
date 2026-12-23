@@ -165,6 +165,8 @@ pub enum NotChanged {
     /// Rows with hidden values were moved or copied.
     Rows,
     Refused,
+    /// No clear answer: it may be armed.
+    Unsure,
 }
 
 /// The daemon's words, for what the page can say about them in its own. None of them goes to the page as it is.
@@ -215,8 +217,8 @@ async fn change_in(client: &Client, faults: &Faults, session: &str, flow: u64, c
     let fault = Fault::Answer { edits, status: change.status, instead };
     // The list on disk gets the path with `{id}` in place of what looks like one: it only has to be recognised.
     let wanted = Wanted { host: change.host, method: change.method, path: fault_proxy::har::share_path(&change.path), fault, once };
-    let entry = Entry { control: client.addr, session: session.into(), id, arm: None, flow, wanted };
-    send(client, faults, entry, &format!("/v1/sessions/{session}/flows/{flow}/change"), &body.to_string()).await.map(|e| Entry { wanted: Wanted { path: change.path, ..e.wanted }, ..e }).map_err(|(status, detail)| why(status, &detail))
+    let armed = |arm| Entry { control: client.addr, session: session.into(), id, arm, flow, wanted };
+    send(client, faults, armed, &format!("/v1/sessions/{session}/flows/{flow}/change"), &body.to_string()).await.map(|e| Entry { wanted: Wanted { path: change.path, ..e.wanted }, ..e }).map_err(|refused| refused.map_or(NotChanged::Unsure, |(status, detail)| why(status, &detail)))
 }
 
 /// Give the app this answer to its next request like `flow`.
@@ -350,7 +352,7 @@ mod tests {
             async |c| change_in(&c, &faults, "phone", 3, wanted(json!({"text": r#"{"n": 10.0, "long": 9007199254740993}"#, "status": 201, "path": "/v1/accounts/1234567/bills"}))).await,
         );
         let made = made.unwrap();
-        assert_eq!((made.arm, made.flow, made.wanted.once, &made.wanted.fault), (Some(7), 3, true, &Fault::Answer { edits: 2, status: Some(201), instead: false }));
+        assert_eq!((made.arm, made.flow, made.wanted.once, &made.wanted.fault), (7, 3, true, &Fault::Answer { edits: 2, status: Some(201), instead: false }));
         assert_eq!(asked(&requests), ["GET /v1/sessions/phone/flows/3", "GET /v1/sessions/phone/flows/3/body", "POST /v1/sessions/phone/flows/3/change"]);
         let sent: Value = serde_json::from_str(requests[2].split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(sent, json!({"id": made.id, "status": 201, "body": {"n": 10.0, "long": 9_007_199_254_740_993_u64}}));
@@ -398,12 +400,11 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_reply_gives_the_change_back_and_a_refusal_forgets_it() {
+    fn neither_a_lost_reply_nor_a_refusal_makes_it_this_copys() {
         let faults = Faults::default();
         let kept = || (200, json!({"body": {}}));
         let (made, _) = answered(vec![flow("GET", "/v1/bills"), kept(), (500, json!({}))], async |c| change_in(&c, &faults, "phone", 3, wanted(json!({"status": 500}))).await);
-        assert_eq!(faults.journal().entries, [made.unwrap()]);
-        let faults = Faults::default();
+        assert_eq!((made, faults.journal().entries.len()), (Err(NotChanged::Unsure), 0));
         let (made, requests) = answered(vec![flow("GET", "/v1/bills"), kept(), (422, json!({"detail": SECRET}))], async |c| change_in(&c, &faults, "phone", 3, wanted(json!({"status": 500}))).await);
         assert!(requests[2].contains(SECRET), "the stand-in never saw it, so this proves nothing");
         assert_eq!((made, faults.journal().entries.len()), (Err(NotChanged::Refused), 0));

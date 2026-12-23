@@ -2248,7 +2248,7 @@
             "type": "string"
           },
           "if_undone": {
-            "description": "With `real_after`: why, in a sentence to ask with.",
+            "description": "With `real_after`: a sentence to ask with.",
             "type": [
               "string"
             ]
@@ -3489,7 +3489,7 @@
             "type": "string"
           },
           "if_undone": {
-            "description": "With `real_after`: why, in a sentence to ask with.",
+            "description": "With `real_after`: a sentence to ask with.",
             "type": [
               "string"
             ]
@@ -3771,7 +3771,7 @@
             "type": "string"
           },
           "if_undone": {
-            "description": "With `real_after`: why, in a sentence to ask with.",
+            "description": "With `real_after`: a sentence to ask with.",
             "type": [
               "string"
             ]

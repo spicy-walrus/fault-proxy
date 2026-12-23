@@ -654,7 +654,7 @@ impl FaultProxyMcp {
         }
     }
 
-    #[tool(description = "The armed rules in the order they are tried: what each still does in a sentence (`says`), who armed it (`by`), how often it matched and fired. `if_undone`: what undoing it lets out.", annotations(read_only_hint = true, open_world_hint = false))]
+    #[tool(description = "The armed rules in the order they are tried: what each still does in a sentence (`says`), who armed it (`by`), how often it matched and fired. `if_undone`: a write may be real then.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn rule_list(&self) -> Result<CallToolResult, McpError> {
         // From the session's own reply: `/rules` also holds each rule, whose fixtures don't belong in an agent's context.
         let mut result = self.api("GET", &self.s(), None).await?;

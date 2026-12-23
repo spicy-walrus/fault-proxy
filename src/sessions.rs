@@ -144,24 +144,14 @@ impl Sessions {
         Ok(())
     }
 
-    /// What ending `name` can let out: writes to its hosts that no other session reads, and writes that its app's next session
-    /// lets through, to any host that is still read: while it was there, it kept in those too.
+    /// What ending `name` can let out, as simple as `Engine::if_undone`: a host of its own that nobody else reads, or another
+    /// session that lets writes through. Which one its app comes to, by address, header or an open connection, isn't worked out.
     pub fn if_ended(&self, name: &str) -> Option<String> {
         let ending = self.map.get(name)?;
         let others = || self.map.values().filter(|s| s.name != name);
-        let read = crate::engine::widest(others().flat_map(|s| s.engine.target_patterns()).collect());
-        let gone: Vec<&str> = crate::engine::widest(ending.engine.target_patterns().collect()).into_iter().filter(|h| !read.iter().any(|r| crate::engine::covers(r, h))).collect();
-        // As `pick` has it: by source address, if another session has it, or in `default`. A port of its own closes, but a
-        // connection still open goes on, and so does an app that named the session in the header.
-        let c = &ending.client;
-        let only_a_port = c.port.is_some() && c.wireguard_peer.is_none() && c.source.is_none();
-        let goes = if only_a_port { "may go on" } else { "goes on" };
-        let next = others().filter(|s| s.name == DEFAULT || c.source.is_none() && s.client.source.is_some());
-        let goes_on = next.filter_map(|s| {
-            let open: Vec<&str> = read.iter().copied().filter(|h| s.engine.lets_writes_to(h)).collect();
-            (!open.is_empty()).then(|| format!("its app {goes} in session {}, which can let writes to {} through", s.name, open.join(" and ")))
-        });
-        goes_on.fold(crate::engine::unread("Ended", &gone), |said, more| Some(said.map_or_else(|| format!("Ended, {more}."), |s| format!("{s} And {more}."))))
+        let read = |host: &str| others().any(|s| s.engine.target_patterns().any(|r| crate::rules::host_matches(r, host)));
+        let warn = others().any(|s| s.engine.grants_writes()) || ending.engine.target_patterns().any(|h| !read(h));
+        warn.then(|| "Ended, a write may reach the real API.".into())
     }
 
     /// End a session (not `default`), returning its final flow summary and expectation results.
@@ -456,53 +446,28 @@ mod tests {
 
 
     #[test]
-    fn two_spellings_of_a_host_are_one() {
+    fn an_ending_warns_when_a_host_is_unread_or_another_session_lets_writes_through() {
         let now = Instant::now();
         let of = |yaml: &str| crate::rules::parse(&format!("version: 1\n{yaml}\n")).unwrap();
-        const GONE: &str = "Ended, localhost is no longer read, so its writes can reach the real API.";
-        for both in ["localhost, localhost.", "localhost., localhost", "LOCALHOST., localhost, localhost."] {
-            let mut s = Sessions::new(&doc(), 1, now).unwrap();
-            s.create("a", ClientMatch::default(), &of(&format!("targets: [{both}]")), None, now).unwrap();
-            assert_eq!(s.if_ended("a").map(|n| n.to_ascii_lowercase().replace("localhost.", "localhost")), Some(GONE.to_ascii_lowercase()), "{both}");
-            // Another session has both: it is still read, and that one's app goes on in it.
-            s.create("b", ClientMatch::default(), &of(&format!("targets: [{both}]")), None, now).unwrap();
-            assert_eq!(s.if_ended("a"), None, "{both}");
-            *s.get_mut(DEFAULT).unwrap() = Sessions::new(&of(&format!("targets: [{both}]\nallow_writes: [{{ method: POST, path: /pay }}]")), 1, now).unwrap().map.remove(DEFAULT).unwrap();
-            let note = s.if_ended("a").unwrap_or_default();
-            assert!(note.to_ascii_lowercase().starts_with("ended, its app goes on in session default, which can let writes to localhost") && !note.contains(" and "), "{both}: {note}");
+        const GRANT: &str = "allow_writes: [{ host: else.example, method: POST, path: /pay }]";
+        let source = |last| ClientMatch { source: Some([10, 0, 0, last].into()), ..Default::default() };
+        for (default, other, ending, warns) in [
+            ("", "", "targets: [localhost, localhost.]", true), // two spellings of one
+            ("", "targets: [localhost., localhost]", "targets: [localhost, LOCALHOST.]", false),
+            ("", "targets: [a.example.com]", "rules: [{ match: { host: '*.example.com' }, block: {} }]", true),
+            ("", "rules: [{ match: { host: '*.example.com' }, block: {} }]", "targets: [a.example.com]", false),
+            ("", "targets: [h.test]", "", false),
+            (GRANT, "targets: [h.test]", "targets: [h.test]", true),
+            ("targets: [h.test]", GRANT, "targets: [h.test]", true), // by the header, though each has a source
+            ("targets: [h.test]", "", &format!("targets: [h.test]\n{GRANT}"), false), // only its own
+        ] {
+            let mut s = Sessions::new(&of(default), 1, now).unwrap();
+            s.create("a", source(2), &of(ending), None, now).unwrap();
+            s.create("b", source(1), &of(other), None, now).unwrap();
+            s.get_mut("a").unwrap().ttl = Some(Duration::from_secs(1));
+            let note = warns.then(|| "Ended, a write may reach the real API.".to_string());
+            assert_eq!(s.if_ended("a"), note, "{default} | {other} | {ending}");
+            assert_eq!(s.expire(now + Duration::from_secs(2)), [("a".to_string(), note)]);
         }
-        let wild = crate::engine::widest(vec!["*.example.com.", "*.EXAMPLE.com", "*.a.example.com", "a.example.com", "example.com"]);
-        assert_eq!(wild.len(), 2, "{wild:?}");
-        assert_eq!(crate::engine::widest(vec!["*.example.com", "*.a.example.com"]), ["*.example.com"], "the narrower one comes first in the alphabet");
-    }
-
-    #[test]
-    fn an_ending_names_the_hosts_that_nothing_reads_any_more() {
-        let now = Instant::now();
-        let of = |yaml: &str| crate::rules::parse(&format!("version: 1\n{yaml}\n")).unwrap();
-        let mut s = Sessions::new(&doc(), 1, now).unwrap();
-        s.create("a", ClientMatch::default(), &of("targets: [api.example.com, b.example]"), None, now).unwrap();
-        s.get_mut("a").unwrap().ttl = Some(Duration::from_secs(1));
-        s.create("b", ClientMatch::default(), &of("rules: [{ match: { host: '*.example.com' }, block: {} }]"), None, now).unwrap();
-        s.create("c", ClientMatch::default(), &of("targets: [API.example.com]"), None, now).unwrap();
-        for name in ["b", "c"] {
-            s.get_mut(name).unwrap().ttl = None;
-        }
-        assert_eq!(s.if_ended("c"), None, "two others read it");
-        assert_eq!(s.if_ended("b").as_deref(), Some("Ended, *.example.com is no longer read, so its writes can reach the real API."), "the others read only one of them");
-        assert_eq!(s.if_ended(DEFAULT), None);
-        // The app goes on in `default`: what that lets through is told. With only a port of its own it may, on a connection still
-        // open or by the header.
-        *s.get_mut(DEFAULT).unwrap() = {
-            let mut one = Sessions::new(&of("targets: [b.example]\nallow_writes: [{ method: POST, path: /pay }]"), 1, now).unwrap();
-            one.map.remove(DEFAULT).unwrap()
-        };
-        const ON: &str = "its app goes on in session default, which can let writes to *.example.com and b.example through.";
-        assert_eq!(s.if_ended("a"), Some(format!("Ended, {ON}")));
-        s.get_mut("a").unwrap().client.port = Some(1);
-        assert_eq!(s.if_ended("a"), Some(format!("Ended, {}", ON.replace("goes on", "may go on"))));
-        *s.get_mut(DEFAULT).unwrap() = Sessions::new(&doc(), 1, now).unwrap().map.remove(DEFAULT).unwrap();
-        assert_eq!(s.expire(now + Duration::from_secs(2)), [("a".to_string(), Some("Ended, b.example is no longer read, so its writes can reach the real API.".to_string()))]);
-        assert_eq!(s.if_ended("c"), None, "one that reads all its subdomains still does");
     }
 }

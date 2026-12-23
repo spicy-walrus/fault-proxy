@@ -625,7 +625,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 started_ms: s.flows.started_unix_ms(),
                 targets: s.engine.targets().to_vec(),
                 rules: s.engine.rules(),
-                if_all_undone: s.engine.if_all_undone(),
+                if_all_undone: s.engine.if_all_undone().map(str::to_string),
                 expectations: s.engine.verify(),
                 write_block: s.engine.write_block,
                 no_cache: s.no_cache,
@@ -686,9 +686,10 @@ async fn route(req: Request, c: &Control) -> Response {
             let mut g = sessions!();
             let engine = &mut session!(g, name).engine;
             let count = engine.rules().len();
-            let (note, holds) = (engine.if_all_undone(), engine.now_all_undone());
+            let note = engine.if_undone();
             engine.disarm_all();
-            reply(StatusCode::OK, noted(json!({"disarmed": "all", "count": count, "checks": engine.verify().len()}), note, holds))
+            let all = json!({"disarmed": "all", "count": count, "checks": engine.verify().len()});
+            reply(StatusCode::OK, if count > 0 { noted(all, note) } else { all })
         }
         (&Method::DELETE, ["v1", "sessions", name, "rules", id]) => {
             let mut g = sessions!();
@@ -699,7 +700,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 None => None,
             };
             let engine = &mut session!(g, name).engine;
-            let (note, holds) = (engine.if_disarmed(id), engine.now_undone(id));
+            let note = engine.if_undone();
             // Looked at and removed under one lock: two that each saw the other's rule can't both undo theirs.
             if query_param(&query, "if_safe").is_some() && engine.arm_of(id).is_some_and(|a| arm.is_none_or(|n| n == a)) && let Some(why) = note {
                 return problem(StatusCode::CONFLICT, why);
@@ -709,7 +710,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 None => engine.disarm(id),
             };
             if gone {
-                reply(StatusCode::OK, noted(json!({"disarmed": id}), note, holds))
+                reply(StatusCode::OK, noted(json!({"disarmed": id}), note))
             } else {
                 problem(StatusCode::NOT_FOUND, if arm.is_some() { format!("no armed rule {id} from that arming (removed, or re-armed since)") } else { format!("no armed rule {id}") })
             }
@@ -1062,11 +1063,10 @@ async fn route(req: Request, c: &Control) -> Response {
 }
 
 /// `v` with what follows from undoing: a `note` is a warning, `now` says what holds when there is none.
-fn noted(mut v: Value, note: Option<String>, now: Option<String>) -> Value {
-    for (key, said) in [("note", note), ("now", now)] {
-        if let Some(said) = said {
-            v[key] = json!(said);
-        }
+fn noted(mut v: Value, note: Option<&str>) -> Value {
+    match note {
+        Some(note) => v["note"] = json!(note),
+        None => v["now"] = json!("Undone, this session still lets no write to its targets through."),
     }
     v
 }

@@ -1387,37 +1387,24 @@ fn a_sentence_promises_only_what_the_session_does() {
     }
 }
 
+/// It depends on the session alone: whatever is computed from the rules has an exception that somebody finds.
 #[test]
-fn undoing_a_rule_warns_when_a_write_can_then_reach_the_real_api() {
-    const GONE: &str = "Undone, this session no longer reads api.example.com: unless another one does, writes to it can reach the real API.";
-    // Without targets, a rule makes its host one: also a rule for a read.
-    for rule in ["match: { host: api.example.com, method: POST, path: /pay }, respond: { status: 402 }", "match: { host: api.example.com, method: GET, path: /a }, block: {}"] {
-        let one = said(&format!("rules: [{{ id: a, {rule} }}]"));
-        assert_eq!((one["a"].1, one["a"].2.as_deref()), (true, Some(GONE)), "{rule}");
+fn undoing_a_rule_warns_when_its_session_may_let_a_write_out() {
+    const MAY: Option<&str> = Some("Undone, a write may reach the real API.");
+    const ON: &str = "targets: [api.example.com]\n";
+    const GRANT: &str = "allow_writes: [{ host: other.example, method: POST, path: /else }]\n";
+    for (session, warns) in [(ON.to_string(), false), (format!("{ON}{GRANT}"), true), (String::new(), true), (GRANT.into(), true)] {
+        // For a write, for a read (it can use up a rule that a write needs), one that sends it on, and one whose time is over.
+        for rule in ["method: POST, path: /pay }, respond: { status: 402 }", "method: GET, path: /pay }, block: {}", "path: /pay }, forward: { to: 'http://localhost:1' }", "path: /pay }, block: {}, limits: { window_ms: 1 }"] {
+            let yaml = format!("version: 1\n{session}rules: [{{ id: a, match: {{ host: api.example.com, {rule} }}, {{ id: b, match: {{ host: api.example.com }}, block: {{}} }}]");
+            let e = Engine::new(&rules::parse(&yaml).unwrap(), 1, Instant::now() - Duration::from_secs(1)).unwrap();
+            for r in e.rules() {
+                assert_eq!((r.real_after, r.if_undone.as_deref()), (warns, MAY.filter(|_| warns)), "{yaml}");
+            }
+            assert_eq!(e.if_all_undone(), MAY.filter(|_| warns), "{yaml}");
+        }
     }
-    let two = said("rules: [{ id: a, match: { host: api.example.com, path: /a }, block: {} }, { id: b, match: { host: '*.example.com', path: /b }, block: {} }]");
-    assert_eq!((two["a"].1, two["b"].1, two["b"].2.as_deref()), (false, true, Some("Undone, this session no longer reads *.example.com: unless another one does, writes to it can reach the real API.")));
-    let (e, _) = engine("version: 1\nrules: [{ id: a, match: { host: a.example }, block: {} }, { id: b, match: { host: b.example }, block: {} }]\n");
-    assert_eq!(e.if_all_undone().as_deref(), Some("All undone, this session no longer reads a.example and b.example: unless another one does, writes to them can reach the real API."));
-    // With them, only what the session lets through.
-    let on = "targets: [api.example.com]\n";
-    let rule = "rules: [{ id: a, match: { method: POST, path: /pay }, respond: { status: 402 } }]";
-    assert!(!said(&format!("{on}{rule}"))["a"].1);
-    let let_through = said(&format!("{on}allow_writes: [{{ method: POST, path: /pay }}]\n{rule}"));
-    assert_eq!((let_through["a"].1, let_through["a"].2.as_deref()), (true, Some("Undone, a write like it can reach the real API.")));
-    // A rule behind it that sends such a write to an address: whose API is there, nobody here knows.
-    let sends = |grant: &str, first: &str, to: &str| said(&format!("{on}allow_writes: [{{ host: {grant}, method: POST, path: '/**' }}]\nrules: [{first}, {{ id: b, match: {{ host: api.example.com, path: '/**' }}, forward: {{ to: '{to}' }} }}]"));
-    const PAY: &str = "{ id: a, match: { host: api.example.com, method: POST, path: /pay }, respond: { status: 402 } }";
-    let then = sends("localhost", PAY, "https://localhost:9");
-    assert_eq!((then["a"].1, then["a"].2.as_deref(), then["b"].1), (true, Some("Undone, rule b can send a write like it to https://localhost:9."), false));
-    assert!(!sends("localhost", "{ id: a, match: { host: api.example.com, path: /pay }, pass: true }", "https://localhost:9")["a"].1, "it kept nothing in");
-    assert!(!sends("dev.example", PAY, "https://localhost:9")["a"].1, "no entry names that address");
-    assert!(!sends("localhost", "{ id: a, match: { method: GET, path: /pay }, block: {} }", "https://localhost:9")["a"].1, "only a read");
-    // One that is used up still holds its host.
-    let (mut e, now) = engine("version: 1\nrules: [{ id: a, match: { host: api.example.com, path: /a }, block: {}, limits: { times: 1 } }]\n");
-    e.decide(&Request { host: "api.example.com", method: "GET", path: "/a", ..Default::default() }, now);
-    let r = &e.rules()[0];
-    assert!(r.spent && r.real_after && r.if_undone.as_deref() == Some(GONE) && r.says.starts_with("Used up: The next"), "{r:?}");
+    assert_eq!(engine("version: 1\n").0.if_all_undone(), None, "nothing to undo");
 }
 
 #[test]

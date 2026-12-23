@@ -81,23 +81,6 @@ pub fn says(rule: &Rule, now: Now) -> String {
     plain(&[unless, later].into_iter().flatten().fold(what, |what, first| format!("{first}, {}{}", what[..1].to_lowercase(), &what[1..])))
 }
 
-/// What holds for the requests `m` is for once its rule is gone, when no write gets out by that. `done`: "Undone". `others`: another
-/// rule may take them.
-pub fn undone(done: &str, m: &Match, hosts: &[&str], writes: Writes, others: bool) -> String {
-    let only_writes = only_writes(m);
-    let reads = only_reads(m);
-    let (m, noun, does) = match (others, writes) {
-        (true, _) => (m, "request", "is up to the other rules now"),
-        (_, Writes::Fine) => (m, "request", "gets the real answer again"),
-        (_, Writes::Blocked) if only_writes => (m, "request", "gets a 403 again: this session blocks it"),
-        (_, Writes::Blocked) => (&reads, "read", "gets the real answer again, and a write a 403: this session blocks it"),
-        (_, Writes::Perhaps) if only_writes => (m, "request", "goes on to the real API if allow_writes lets it, and gets a 403 if not"),
-        (_, Writes::Perhaps) => (m, "request", "gets the real answer again, a write only if allow_writes lets it"),
-    };
-    let every = subject(m, noun, None, hosts);
-    plain(&format!("{done}, {}{} {does}.", every[..1].to_lowercase(), &every[1..]))
-}
-
 fn only_writes(m: &Match) -> bool {
     m.method.as_ref().is_some_and(|ms| crate::engine::methods(ms).iter().all(|m| crate::engine::is_write(m)))
 }
@@ -205,10 +188,12 @@ fn does(action: &Action, left: Option<u64>, hits: u64) -> String {
 
 fn forwards(fw: &Forward, late: impl Fn(u64) -> String) -> String {
     // Only where it goes: whose API is at that address, nobody here can know.
-    let answer = fw.to.as_ref().map_or("gets the real answer".into(), |to| format!("goes to {to}"));
-    let answer = format!("{answer}{}", late(fw.delay_ms.saturating_add(fw.response_delay_ms)));
+    let answer = match &fw.to {
+        None => format!("gets the real answer{}", late(fw.delay_ms.saturating_add(fw.response_delay_ms))),
+        Some(to) if fw.rewrite.is_none() && fw.response_delay_ms == 0 => format!("goes to {to}{}", late(fw.delay_ms)),
+        Some(to) => format!("goes to {to}{}, and its answer comes back{}", late(fw.delay_ms), late(fw.response_delay_ms)),
+    };
     let Some(rw) = &fw.rewrite else { return answer };
-    let answer = if fw.to.is_some() { format!("{answer}, and its answer comes back") } else { answer };
     let place = |pointer: &str| if pointer.is_empty() { "the list".to_string() } else { quoted(pointer.trim_start_matches('/')) };
     let mut with = Vec::new();
     if let ([only], None, None, true) = (rw.set.as_slice(), &rw.merge, rw.status, rw.headers.is_empty())
@@ -276,6 +261,7 @@ mod tests {
             ("match: { path: /a }, forward: { delay_ms: 1000, response_delay_ms: 500 }", None, "Every request for /a gets the real answer 1.5 s late."),
             ("match: { path: /a }, forward: { to: 'http://localhost:3000' }", None, "Every request for /a goes to http://localhost:3000."),
             ("match: { path: /a }, forward: { to: 'http://localhost:3000', delay_ms: 1000, rewrite: { status: 500 } }", None, "Every request for /a goes to http://localhost:3000 1 s late, and its answer comes back with the status 500, if that is a 200."),
+            ("match: { path: /a }, forward: { to: 'http://localhost:3000', response_delay_ms: 5000 }", None, "Every request for /a goes to http://localhost:3000, and its answer comes back 5 s late."),
             ("match: { path: /a }, forward: { rewrite: { set: [{ pointer: /data/bills, value: [] }] } }", None, "Every request for /a gets the real answer with nothing in \"data/bills\", if that is a 200."),
             ("match: { path: /a }, forward: { rewrite: { status: 500, set: [{ pointer: /n, value: hush }], merge: { name: hush }, headers: { x-a: hush } } }", None, "Every request for /a gets the real answer with the status 500 and a changed \"n\", \"name\", header \"x-a\", if that is a 200."),
             ("match: { path: /a }, forward: { rewrite: { status: 502, only_status: [404, 410], only_if: [{ pointer: /x, exists: true }] } }", None, "Every request for /a gets the real answer with the status 502, if that is a 404 or 410 and holds what the rule asks for."),

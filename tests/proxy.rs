@@ -6083,6 +6083,19 @@ async fn ending_a_session_says_when_a_write_may_be_real() {
         assert_eq!(h.control.ok("DELETE", "/v1/sessions/a", None).await.unwrap()["note"], ENDED, "{case}");
         assert!(https(&h, if unread { &h.upstream_ca } else { &h.proxy_ca }, &by_header).await.unwrap().starts_with("HTTP/1.1 200"), "{case}");
     }
+    // An agent is told the same, with a HAR too.
+    let h = harness("version: 1\ntargets: [localhost]\nallow_writes: [{ method: POST, path: /pay }]\n", false).await;
+    let mut agent = Agent::new(&h).await;
+    let dir = tempfile::tempdir().unwrap();
+    for more in [serde_json::json!({}), serde_json::json!({"har_path": dir.path().join("a.har")})] {
+        agent.call("session_create", serde_json::json!({"name": "a", "source": "127.0.0.1", "document": "version: 1\ntargets: [localhost]\n"})).await.unwrap();
+        assert!(https(&h, &h.proxy_ca, PAY).await.unwrap().starts_with("HTTP/1.1 403"));
+        let mut end = serde_json::json!({"name": "a"});
+        end.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let ended = agent.call("session_end", end).await.unwrap();
+        assert_eq!((&ended["note"], &ended["ended"]), (&ENDED.into(), &"a".into()), "{ended}");
+        assert!(https(&h, &h.proxy_ca, PAY).await.unwrap().starts_with("HTTP/1.1 200"), "as it said");
+    }
     let h = harness("version: 1\ntargets: [localhost]\n", false).await;
     h.control.ok("POST", "/v1/sessions", Some(&format!(r#"{{"name": "a", "document": "version: 1\n{ON}"}}"#))).await.unwrap();
     assert!(h.control.ok("DELETE", "/v1/sessions/a", None).await.unwrap().get("note").is_none(), "still read, and no session lets a write through");

@@ -463,7 +463,7 @@ impl FaultProxyMcp {
         Ok(result)
     }
 
-    #[tool(description = "End a session: returns its final summary and expectation results, and frees its device for `default`. A `note` says which writes can be real now. This connection falls back to `default` if it was using it.", annotations(destructive_hint = true, open_world_hint = false))]
+    #[tool(description = "End a session: returns its final summary and expectation results, and frees its device for `default`. A `note`: a real write can follow. This connection falls back to `default` if it was using it.", annotations(destructive_hint = true, open_world_hint = false))]
     async fn session_end(&self, Parameters(p): Parameters<SessionEnd>) -> Result<CallToolResult, McpError> {
         let name = Self::named(&p.name)?;
         // Staged before ending, so a bad path fails while the session still exists; dropped (removed) on any failure.
@@ -1002,6 +1002,11 @@ mod tests {
 
     /// A daemon that answers health without `har_share` (an older one) and records every request it gets.
     async fn old_daemon() -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
+        daemon(r#"{"version":"0.2.0","passed":true,"expectations":[]}"#).await
+    }
+
+    /// One that says the same to everything.
+    async fn daemon(body: &'static str) -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1013,7 +1018,6 @@ mod tests {
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let line = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string();
                 log.lock().unwrap().push(line);
-                let body = r#"{"version":"0.2.0","passed":true,"expectations":[]}"#;
                 let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
             }
         });
@@ -1037,6 +1041,19 @@ mod tests {
         assert_eq!(leftovers, 0, "no file left behind");
         let no_path = mcp.session_end(Parameters(SessionEnd { name: "lane".into(), run_id: None, har_path: None, har_share: Some(true) })).await;
         assert!(no_path.is_err(), "har_share without har_path is refused before anything is asked");
+    }
+
+    #[tokio::test]
+    async fn an_ended_session_warns_also_when_its_har_could_not_be_written() {
+        let (addr, _) = daemon(r#"{"ended":"lane","flows":{"total":0},"expectations":[],"note":"Ended, a write may reach the real API."}"#).await;
+        let dir = std::env::temp_dir().join(format!("fp-mcp-note-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("run.har").to_string_lossy().into_owned();
+        let out = FaultProxyMcp::new(Client::new(addr, "x".into()), "lane").session_end(Parameters(SessionEnd { name: "lane".into(), run_id: None, har_path: Some(path), har_share: None })).await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let said = out.structured_content.unwrap();
+        assert!(out.is_error == Some(true) && said["detail"].as_str().unwrap().contains("run.har"), "{said}");
+        assert_eq!(said["note"], "Ended, a write may reach the real API.");
     }
 
     #[tokio::test]

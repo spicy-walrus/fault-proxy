@@ -628,11 +628,14 @@ enum CaAction {
     },
 }
 
-/// The reply of a disarm. What it lets out is said beside it, where a person looks.
+/// The reply of a disarm, or of a host added or taken away. What it lets out, and what else to know, is said beside it, where a person looks.
 fn disarmed(r: &Value) {
     print(r);
     if let Some(note) = r["note"].as_str() {
         eprintln!("WARNING: {note}");
+    }
+    for w in r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        eprintln!("WARNING: {w}");
     }
 }
 
@@ -877,7 +880,9 @@ async fn run(cli: Cli) -> Result<()> {
                     };
                     let pem = if ca { Some(std::fs::read_to_string(dir.join("ca.pem")).context("read the CA")?) } else { None };
                     let e = device::attach(&dir, &serial, port, pem.as_deref())?;
-                    println!("{serial}: proxy {} (was {:?}){}{}  — undo: fault-proxy device detach {serial}", e.proxy, e.previous_proxy,
+                    let named = if fault_proxy::doctor::pasteable(&serial) { serial.clone() } else { fault_proxy::flows::for_shell(&serial) };
+                    let dashes = if serial.starts_with('-') { "-- " } else { "" };
+                    println!("{serial}: proxy {} (was {:?}){}{}  — undo: fault-proxy device detach {dashes}{named}", e.proxy, e.previous_proxy,
                         e.reverse_port.map_or(String::new(), |p| format!(", adb reverse tcp:{p}")),
                         if e.ca_file.is_some() { ", CA in the user store" } else { "" });
                 }

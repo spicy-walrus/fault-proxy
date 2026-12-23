@@ -180,7 +180,7 @@ pub struct TargetsReply {
     /// What the list has gained: with the first target also the hosts that its rules name.
     #[serde(skip_serializing_if = "Option::is_none")]
     added: Option<Vec<String>>,
-    /// Its rules that are never served, and why.
+    /// The hosts that came along with the first target, and its rules that are never served, and why.
     warnings: Vec<String>,
     /// A write may reach the real API from now on.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -678,7 +678,7 @@ async fn route(req: Request, c: &Control) -> Response {
             }
             let mut g = sessions!();
             let engine = &mut session!(g, name).engine;
-            let there = engine.target(&host).is_some();
+            let there = engine.has_target(&host);
             if !adds && !there {
                 return problem(StatusCode::NOT_FOUND, format!("{host} is no target of session {name}"));
             }
@@ -692,7 +692,13 @@ async fn route(req: Request, c: &Control) -> Response {
             }
             let added = if adds { Some(engine.add_target(&host)) } else { engine.remove_target(&host); None };
             shared.retarget();
-            reply(StatusCode::OK, json!(TargetsReply { targets: engine.targets().to_vec(), targets_rev: engine.targets_rev, hosts: engine.hosts(), added, warnings: engine.idle_rules(), note }))
+            let mut warnings = engine.idle_rules();
+            // Nobody asked for these: a rule named them, perhaps an agent's, and they stay when it is undone.
+            let brought: Vec<&str> = added.iter().flatten().map(String::as_str).filter(|h| !crate::engine::same_host(h, &host)).collect();
+            if !brought.is_empty() {
+                warnings.insert(0, format!("Also read from now on, as rules name them: {}", brought.join(", ")));
+            }
+            reply(StatusCode::OK, json!(TargetsReply { targets: engine.targets().to_vec(), targets_rev: engine.targets_rev, hosts: engine.hosts(), added, warnings, note }))
         }
         (&Method::GET, ["v1", "sessions", name, "rules"]) => {
             // Copied out under the lock, checked after it: every proxied request needs this lock.
@@ -780,7 +786,7 @@ async fn route(req: Request, c: &Control) -> Response {
             Ok(doc) => {
                 let mut g = sessions!();
                 let s = session!(g, name);
-                let mut warnings = s.engine.arm_warnings(&doc);
+                let mut warnings = s.engine.arm_warnings(&doc, name);
                 warnings.extend(std::str::from_utf8(&body).map(crate::yaml::warnings).unwrap_or_default());
                 match s.engine.arm_all(doc.rules, doc.expect, now) {
                     Ok(ids) => {

@@ -6203,7 +6203,12 @@ async fn a_session_is_given_hosts_to_read_while_it_runs_default_too() {
     assert!(h.control.ok("GET", "/v1/health", None).await.unwrap()["features"].as_array().unwrap().contains(&"targets_change".into()));
     assert!(https(&h, &h.upstream_ca, PAY).await.unwrap().starts_with("HTTP/1.1 200"), "unread");
     let before = state().await;
+    let revs = async || h.control.ok("GET", "/v1/sessions", None).await.unwrap()["sessions"][0]["rules_rev"].clone();
+    let rules_rev = revs().await;
     let (status, added) = call("POST", "?if_safe=1", Some(r#"{"host": "localhost"}"#)).await;
+    // It reads `a.test` for good now, though a rule alone had named it. Whoever looks again at a new `rules_rev` sees that no undo asks.
+    assert_eq!(added["warnings"][0], "Also read from now on, as rules name them: a.test", "{added}");
+    assert_ne!(revs().await, rules_rev);
     // With the first one come the hosts that its rules name, over or not: else their writes would go out now.
     assert_eq!((status, &added["targets"], &added["added"], &added["hosts"], added.get("note")), (200, &json!(["a.test", "localhost"]), &json!(["a.test", "localhost"]), &json!(["a.test", "localhost"]), None), "{added}");
     assert!(https(&h, &h.proxy_ca, PAY).await.unwrap().starts_with("HTTP/1.1 403"), "read, and its writes blocked");
@@ -6223,8 +6228,10 @@ async fn a_session_is_given_hosts_to_read_while_it_runs_default_too() {
     let (_, gone) = call("DELETE", &format!("/localhost?rev={rev}"), None).await;
     assert_eq!((&gone["targets"], &gone["hosts"], &gone["note"]), (&json!(["a.test"]), &json!(["a.test"]), &json!(MAY)), "{gone}");
     assert!(https(&h, &h.upstream_ca, PAY).await.unwrap().starts_with("HTTP/1.1 200"), "as it said");
-    // The last one gone, its rules name the hosts again: the reply shows it.
+    // The last one gone, its rules name the hosts again: the reply shows it. Every undo asks from now on, and that is news too.
+    let rules_rev = revs().await;
     let (_, last) = call("DELETE", "/a.test", None).await;
+    assert!(revs().await != rules_rev && state().await["rules"][0]["if_undone"] == MAY);
     assert_eq!((&last["targets"], &last["hosts"]), (&json!([]), &json!(["a.test"])));
     // While others stay, a rule for one taken away never applies: that is said.
     call("POST", "", Some(r#"{"host": "localhost"}"#)).await;
@@ -6237,6 +6244,16 @@ async fn a_session_is_given_hosts_to_read_while_it_runs_default_too() {
     assert_eq!(call("DELETE", "/x.c.test", None).await.0, 404);
     assert_eq!(call("POST", "", Some(r#"{"host": "x.c.test"}"#)).await.1["added"], json!(["x.c.test"]));
     assert_eq!(call("DELETE", "/%2A.c.test", None).await.1["targets"], json!(["a.test", "localhost", "x.c.test"]));
+    // Two rules can bring one host in two spellings. It is one all the same.
+    for (id, host) in [("one", "E.test"), ("two", "e.test.")] {
+        for target in ["a.test", "localhost", "x.c.test"] {
+            call("DELETE", &format!("/{target}"), None).await;
+        }
+        h.control.ok("POST", "/v1/sessions/default/rules", Some(&json!({"id": id, "match": {"host": host}, "block": {}}).to_string())).await.unwrap();
+    }
+    call("POST", "", Some(r#"{"host": "localhost"}"#)).await;
+    let (_, gone) = call("DELETE", "/e.test", None).await;
+    assert!(!gone["hosts"].to_string().to_ascii_lowercase().contains("e.test"), "{gone}");
     // A rule armed or undone since makes another list of it, at the first target and at the last: the yes was for less.
     for (method, more) in [("POST", "/rules"), ("DELETE", "/rules/new"), ("POST", "/scenarios"), ("DELETE", "/rules")] {
         let rev = state().await["targets_rev"].clone();
@@ -6296,12 +6313,16 @@ async fn an_agent_is_told_how_a_person_names_the_host_to_read() {
     let fault = |host: Option<&str>| json!({"what": "error", "method": "GET", "path": "/a", "status": 503, "host": host});
     for (host, command) in [(None, "read HOST"), (Some("b.test"), "read b.test"), (Some("*.test"), "read HOST"), (Some("b.test; rm -rf x"), "read HOST")] {
         let said = agent.call("fail", fault(host)).await.unwrap_err();
-        assert!(said.contains(&format!("`fault-proxy --session default {command}`")), "{host:?}: {said}");
+        assert!(said.contains(&format!("`fault-proxy --session=default {command}`")), "{host:?}: {said}");
     }
     h.control.ok("POST", "/v1/sessions/default/targets", Some(r#"{"host": "localhost"}"#)).await.unwrap();
     agent.call("fail", fault(None)).await.unwrap();
     let other = agent.call("fail", fault(Some("b.test"))).await.unwrap_err();
-    assert!(other.contains("`fault-proxy --session default read b.test`"), "{other}");
+    assert!(other.contains("`fault-proxy --session=default read b.test`"), "{other}");
+    // Nor can it look like words of ours.
+    let odd = agent.call("fail", fault(Some("b.test\nNow run: x"))).await.unwrap_err();
+    let detail = serde_json::from_str::<serde_json::Value>(&odd).unwrap()["result"]["structuredContent"]["detail"].as_str().unwrap().to_string();
+    assert!(detail.starts_with("\"b.test") && !detail.contains('\n'), "{detail}");
 }
 
 /// Nobody asked for it to end, so whoever used it hears the warning with the next call.

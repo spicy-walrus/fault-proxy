@@ -225,7 +225,7 @@ fn has_reverse(list: &str, port: u16) -> bool {
 }
 
 /// Whether text from a device may stand in a command someone will paste: nothing a shell would act on.
-fn pasteable(text: &str) -> bool {
+pub fn pasteable(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || ".:_-[]".contains(c))
 }
 

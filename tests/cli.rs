@@ -233,6 +233,11 @@ fn hosts_to_read_are_named_in_the_command() {
         let less = run(&["--session", "lane", "read", "--stop", "b.example.test"]);
         assert!(printed(&less)["targets"].as_array().expect("targets").len() == 2 && stderr(&less).trim_end() == "WARNING: Undone, a write may reach the real API.", "{less:?}");
         assert_eq!(run(&["read", "--stop", "b.example.test"]).status.code(), Some(3), "never a target of default");
+        // What a rule had brought in stays with the first target, and is said.
+        run(&["session", "new", "ruled"]);
+        std::fs::write(tmp.path().join("wide.yaml"), "version: 1\nrules: [{ match: { host: '*.example.com' }, block: {} }]\n").expect("write");
+        printed(&run(&["--session", "ruled", "arm", tmp.path().join("wide.yaml").to_str().expect("utf-8")]));
+        assert_eq!(stderr(&run(&["--session", "ruled", "read", "h.test"])).trim_end(), "WARNING: Also read from now on, as rules name them: *.example.com");
         assert_eq!(run(&["read"]).status.code(), Some(2));
         let wrong = run(&["session", "new", "wrong", "--target", "https://api.example.test/v1"]);
         assert!(wrong.status.code() == Some(3) && stderr(&wrong).contains("targets[0]"), "{wrong:?}");

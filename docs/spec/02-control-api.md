@@ -109,8 +109,9 @@ forwards the request unchanged, unless it is a write: those need that session's 
   New connections to that host go by unread. On one that is open, and for an upload under way, the session's rules no longer count, and a write gets a 403 or, if `allow_writes` covers it, is real.
 - `?if_safe=1`: refused where there would be a `note`, a 409 with that sentence as its `detail`, and nothing changes. `?rev=N`: only if `targets_rev` is still N, else a
   409. It moves when a target is added or taken away and when a rule is armed or undone. So a yes that somebody gave is for what they saw, and never for another session of that name.
-- **Agents can't do this through MCP:** it changes what is read for everybody who uses the session. They name the hosts of a session of their own when they make it.
-- `warnings`: the session's rules that are never served as things are, and why. The list isn't saved: after a restart it is what `serve` was given.
+- **No MCP tool adds a target:** it would stay for everybody who uses the session. An agent names the hosts of a session of its own when it makes it. In a session without `targets` a rule still makes
+  its host read while it is armed, an agent's too, and the first target takes that host in for good: `warnings` names each such host.
+- `warnings`: the hosts that came along with the first target, and the session's rules that are never served as things are, and why. The list isn't saved: after a restart it is what `serve` was given.
 
 ### Counts and clocks
 
@@ -120,7 +121,7 @@ forwards the request unchanged, unless it is a write: those need that session's 
   failure does not count. A delayed reroute counts because the rule slowed it down, and so
   does a request the app abandoned (or that was dropped) once a rule had held it back.
 - **`rules_rev` and `flows_rev`** say whether there is something new, so that a program can watch many sessions with this one list. Compare them for
-  different, not greater. `rules_rev` changes when a rule is armed, disarmed or matched, and at a reset; not when a `window_ms` runs out by itself. `flows_rev`
+  different, not greater. `rules_rev` changes when a rule is armed, disarmed or matched, when a target is added or taken away (whether an undo asks can depend on it), and at a reset; not when a `window_ms` runs out by itself. `flows_rev`
   changes when a flow is recorded or finished, and at a reset; not for a request that has no answer yet.
 - **`started_ms`** is when the session started, in milliseconds since the Unix epoch. `at_ms` in a flow and in a mark
   counts from it, so `started_ms + at_ms` is the clock time. A reset doesn't move it. shortcut: `at_ms` follows the

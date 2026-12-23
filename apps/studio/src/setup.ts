@@ -1,6 +1,7 @@
 import { apple, type Place } from "./devices.ts";
 import { android } from "./help.ts";
 import type { IconName } from "./icons.ts";
+import { typed } from "./start.ts";
 
 /** What is known about a session's way in. `About` in src-tauri/src/main.rs. */
 export interface About {
@@ -69,8 +70,8 @@ export function ways(session: string, proxy: string, about: About): Way[] {
           steps: [
             {
               title: "Start zesty so that phones can connect",
-              does: `Not needed if it was started like this already. Otherwise stop it first: press Control and C in the Terminal window where it runs. It then forgets ${main ? "its rules" : "this session, its rules"} and the address you gave it: ${main ? "give it again" : "make them again"} afterwards.`,
-              terminal: true, command: "fault-proxy serve --wireguard",
+              does: `Not needed if it was started like this already. Otherwise end it first: with “fault-proxy stop”, or with Control and C in the Terminal window where it runs. It then forgets ${main ? "its rules: arm them" : "this session and its rules: make them"} again afterwards.`,
+              terminal: true, command: typed("fault-proxy start --wireguard", about.targets),
             },
             { title: "Install the WireGuard app on the phone", does: store },
             {

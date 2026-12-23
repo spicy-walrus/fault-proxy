@@ -363,7 +363,7 @@ host that was read is no problem. It says when it was, stands first on the first
 **A phone that never came** may be looking for this computer at an address it no longer has. If the settings saved here name such an address, the first screen says so, with the one to put there. It says "if its WireGuard
 app says that too": the phone may have been mended since, and nobody here can see it.
 
-**The steps are for somebody who has never done it:** commands go into the Terminal app, and the guide says so. WireGuard begins with `serve --wireguard` and the app for the phone. The browser guide
+**The steps are for somebody who has never done it:** commands go into the Terminal app, and the guide says so. WireGuard begins with `start --wireguard`, with the hosts that are read now, and the app for the phone. The browser guide
 starts a Chrome of its own that has the proxy and takes the certificate.
 
 ## What is armed

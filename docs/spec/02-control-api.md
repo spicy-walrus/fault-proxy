@@ -176,7 +176,7 @@ saved to. Skipped files stay on disk outside these limits. Nothing can be pinned
 | DELETE | `/v1/sessions/{id}/rules` | Disarm all → `{disarmed: "all", count, checks}`: how many there were, and how many expectations stay |
 | POST | `/v1/sessions/{id}/fail` | Arm one fault from a few words, and say what will happen: see [One fault from a few words](#one-fault-from-a-few-words) |
 | POST | `/v1/sessions/{id}/scenarios` | Arm a rules document (its rules, expectations and redact keys) → `{armed: [ids], arms: [tokens], warnings: [...]}` (`arms[i]` is `armed[i]`'s token, for `DELETE ...?arm=`): what it won't do in a running session (its targets and allow_writes stay as the session was created; a rule that will never see a request) |
-| POST | `/v1/lint` | Validate a rules document without arming it |
+| POST | `/v1/lint` | Validate a rules document without arming it. `warnings`: rules that never see a request, or act on fewer hosts than they name (only for a document with `targets`) |
 
 ### What each rule does, and whose it is
 
@@ -184,11 +184,11 @@ Every rule in a reply (`GET /v1/sessions/{id}`, `.../rules`, the summary) has it
 
 | Field | Meaning |
 |---|---|
-| `says` | What it still does, in one sentence for a person: "The next GET /v1/bills on api.example.com gets a 503 from fault-proxy." It names headers and query keys, never their values, and nothing of a body. It promises no more than is certain: "Unless pay takes it first, ..." when another rule comes before it, "if allow_writes lets it" when an entry might, and "Does nothing: ..." when the session blocks all it is for |
+| `says` | What it still does, in one sentence for a person: "The next GET /v1/bills on api.example.com gets a 503 from fault-proxy." It names headers and query keys, never their values, and nothing of a body. What the rule's author wrote is in quotes, unless it is plainly a path. It promises no more than is certain: "Unless pay takes it first, ..." when another rule comes before it, the hosts that are really read when the rule means more, "if allow_writes lets it" when an entry might, and "Does nothing: ..." when the session blocks all it is for |
 | `by` | Who armed it: `command line`, `rules file`, `npm`, or what the program of an agent calls itself. A client says so in the header `Armed-By` (40 printable characters at most). **It is a label, not proof,** and may be a person's name: it is in no flow, HAR or saved run. Absent when unknown |
 | `spent` | `true` when it does nothing any more: its `times` are used up, or its `window_ms` is over |
-| `real_after` | `true` when a write may reach the real API once this rule is undone. **Ask before you undo it.** Either it answers a write that the session would let through, or it is the last that names its host in a session without `targets`: that host is then no longer read. That holds for a rule for reads and for a `spent` one too |
-| `if_undone` | With `real_after`: why, in a sentence to ask with: "api.example.com is no longer read, so its writes can reach the real API." |
+| `real_after` | `true` when undoing this rule can let out a write that is kept in now. Absent for one that is real already, as with `pass`. **Ask before you undo it.** Either it answers a write that the session would let through, or it is the last that names its host in a session without `targets`: that host is then no longer read. That holds for a rule for reads and for a `spent` one too |
+| `if_undone` | With `real_after`: a whole sentence to ask with: "Undone, api.example.com is no longer read, so its writes can reach the real API." |
 
 The session's reply also has `if_all_undone`, the same for disarming all of them at once: each alone may leave a host read that all together do not. Disarming
 one or all gives the sentence as `note`.

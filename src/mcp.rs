@@ -459,7 +459,7 @@ impl FaultProxyMcp {
         Ok(result)
     }
 
-    #[tool(description = "End a session: returns its final summary and expectation results, and frees its device for `default`. This connection falls back to `default` if it was using it.", annotations(destructive_hint = true, open_world_hint = false))]
+    #[tool(description = "End a session: returns its final summary and expectation results, and frees its device for `default`. A `note` names the hosts nothing reads any more. This connection falls back to `default` if it was using it.", annotations(destructive_hint = true, open_world_hint = false))]
     async fn session_end(&self, Parameters(p): Parameters<SessionEnd>) -> Result<CallToolResult, McpError> {
         let name = Self::named(&p.name)?;
         // Staged before ending, so a bad path fails while the session still exists; dropped (removed) on any failure.

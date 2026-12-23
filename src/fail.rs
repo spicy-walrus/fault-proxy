@@ -478,7 +478,7 @@ mod tests {
             (&reads, json!({"what": "slow", "seconds": 0.5}), format!("Every request to api.example.com gets its real answer 0.5 s late. A write gets a 403 at once: this session blocks it. {HELD}"), None),
             (&pays, json!({"what": "slow", "method": "POST", "path": "/v1/payments", "seconds": 3}), "The next POST /v1/payments on api.example.com gets its real answer 3 s late. A write really happens there. The one after that gets the real answer.".into(), Some(1)),
             (&reads, json!({"what": "payment", "method": "put", "path": "/v1/payments"}), format!("Every PUT /v1/payments on api.example.com gets a 402 from fault-proxy. {REAL} {HELD} After that, this session blocks writes with a 403."), None),
-            (&reads, json!({"what": "empty-list", "method": "get", "path": "/v1/bills", "list": "bills"}), "The next GET /v1/bills on api.example.com gets the real answer with nothing in bills, if that is a 200. A total beside it stays as it is. The one after that gets the real answer.".into(), Some(1)),
+            (&reads, json!({"what": "empty-list", "method": "get", "path": "/v1/bills", "list": "bills"}), "The next GET /v1/bills on api.example.com gets the real answer with nothing in \"bills\", if that is a 200. A total beside it stays as it is. The one after that gets the real answer.".into(), Some(1)),
         ] {
             let p = ask(all, v.clone()).unwrap_or_else(|e| panic!("{v}: {e}"));
             assert_eq!((p.note.as_str(), p.rule.limits.times, p.until_undone), (note.as_str(), times, times.is_none()), "{v}");

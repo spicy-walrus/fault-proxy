@@ -686,6 +686,9 @@ async fn end_session(c: &Client, name: &str, har: Option<&std::path::Path>, shar
         }
     }
     print(&summary);
+    if let Some(note) = v["note"].as_str() {
+        eprintln!("{}", fault_proxy::says::plain(note));
+    }
     client::nothing_seen(&summary).iter().for_each(|w| eprintln!("{w}"));
     if let (Some(path), Some(staged)) = (har, staged) {
         match staged.publish_har(doc.as_ref(), share) {
@@ -1056,6 +1059,7 @@ async fn run(cli: Cli) -> Result<()> {
             match rules::parse(&text) {
                 Ok(doc) => {
                     println!("{}: valid, {} rules, {} expectations", file.display(), doc.rules.len(), doc.expect.len());
+                    fault_proxy::engine::Engine::file_warnings(&doc).iter().for_each(|w| eprintln!("warning: {w}"));
                     Ok(())
                 }
                 Err(e) => {
@@ -1343,8 +1347,8 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port
             loop {
                 tick.tick().await;
                 let ended = shared.sessions.lock().map(|mut s| s.expire(Instant::now())).unwrap_or_default();
-                for name in ended {
-                    log::err(format!("session {name} ended: idle past its ttl"));
+                for (name, note) in ended {
+                    log::err(format!("session {name} ended: idle past its ttl{}", note.map_or(String::new(), |n| format!(". {n}"))));
                 }
                 simulator::tick(&shared).await;
             }

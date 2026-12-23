@@ -142,6 +142,16 @@ impl Sessions {
         Ok(())
     }
 
+    /// What ending `name` can let out: its hosts that no other session reads.
+    pub fn if_ended(&self, name: &str) -> Option<String> {
+        let covers = |wide: &str, narrow: &str| wide.eq_ignore_ascii_case(narrow) || crate::rules::host_matches(wide, narrow);
+        let others = |h: &str| self.map.values().filter(|s| s.name != name).any(|s| s.engine.target_patterns().any(|t| covers(t, h)));
+        let mut hosts: Vec<&str> = self.map.get(name)?.engine.target_patterns().filter(|h| !others(h)).collect();
+        hosts.sort_unstable();
+        hosts.dedup();
+        crate::engine::unread("Ended", &hosts)
+    }
+
     /// End a session (not `default`), returning its final flow summary and expectation results.
     pub fn end(&mut self, name: &str) -> Result<Session, String> {
         if name == DEFAULT {
@@ -254,9 +264,9 @@ impl Sessions {
         }
     }
 
-    /// End sessions idle past their ttl (a crashed runner's sessions and ports don't linger). Returns their names. A
+    /// End sessions idle past their ttl (a crashed runner's sessions and ports don't linger). Returns their names, each with what that lets out. A
     /// session someone is streaming is in use: its idle time starts when the last stream closes.
-    pub fn expire(&mut self, now: Instant) -> Vec<String> {
+    pub fn expire(&mut self, now: Instant) -> Vec<(String, Option<String>)> {
         for s in self.map.values_mut().filter(|s| s.flows.streams() > 0) {
             s.last_active = now.max(s.last_active);
         }
@@ -266,7 +276,7 @@ impl Sessions {
             .filter(|s| s.ttl.is_some_and(|ttl| now.saturating_duration_since(s.last_active) > ttl))
             .map(|s| s.name.clone())
             .collect();
-        idle.into_iter().filter(|n| self.end(n).is_ok()).collect()
+        idle.into_iter().filter_map(|n| { let note = self.if_ended(&n); self.end(&n).is_ok().then_some((n, note)) }).collect()
     }
 }
 
@@ -348,10 +358,10 @@ mod tests {
         s.create("source", ClientMatch { source: Some("10.0.2.15".parse().unwrap()), ..Default::default() }, &doc(), None, t0).unwrap();
         let later = t0 + DEFAULT_TTL + Duration::from_secs(1);
         s.touch("busy", t0 + DEFAULT_TTL);
-        assert_eq!(s.expire(later), ["idle"]);
+        assert_eq!(s.expire(later), [("idle".to_string(), None)]);
         let names: Vec<String> = s.list(later).into_iter().map(|i| i.name).collect();
         assert_eq!(names, vec!["busy", "default", "forever", "header", "peer", "source"]);
-        assert!(s.expire(later + DEFAULT_TTL * 2).contains(&"busy".to_string()));
+        assert!(s.expire(later + DEFAULT_TTL * 2).contains(&("busy".to_string(), None)));
         assert!(s.get(DEFAULT).is_some(), "default never expires");
     }
 
@@ -383,7 +393,7 @@ mod tests {
         assert!(s.expire(later).is_empty(), "watched");
         drop(stream);
         assert!(s.expire(later + DEFAULT_TTL).is_empty(), "idle since the stream closed, not since the last request");
-        assert_eq!(s.expire(later + DEFAULT_TTL * 2), vec!["watched".to_string()]);
+        assert_eq!(s.expire(later + DEFAULT_TTL * 2), [("watched".to_string(), None)]);
     }
 
     #[test]
@@ -432,4 +442,22 @@ mod tests {
         assert_eq!(s.get("a").unwrap().flows.list()[0].outcome, "throttled-incomplete", "its own instance is updated");
     }
 
+
+    #[test]
+    fn an_ending_names_the_hosts_that_nothing_reads_any_more() {
+        let now = Instant::now();
+        let of = |yaml: &str| crate::rules::parse(&format!("version: 1\n{yaml}\n")).unwrap();
+        let mut s = Sessions::new(&doc(), 1, now).unwrap();
+        s.create("a", ClientMatch::default(), &of("targets: [api.example.com, b.example]"), None, now).unwrap();
+        s.get_mut("a").unwrap().ttl = Some(Duration::from_secs(1));
+        s.create("b", ClientMatch::default(), &of("rules: [{ match: { host: '*.example.com' }, block: {} }]"), None, now).unwrap();
+        s.create("c", ClientMatch::default(), &of("targets: [API.example.com]"), None, now).unwrap();
+        for name in ["b", "c"] {
+            s.get_mut(name).unwrap().ttl = None;
+        }
+        assert_eq!(s.if_ended("c"), None, "two others read it");
+        assert_eq!(s.if_ended("b").as_deref(), Some("Ended, *.example.com is no longer read, so its writes can reach the real API."), "the others read only one of them");
+        assert_eq!(s.if_ended(DEFAULT), None);
+        assert_eq!(s.expire(now + Duration::from_secs(2)), [("a".to_string(), Some("Ended, b.example is no longer read, so its writes can reach the real API.".to_string()))]);
+    }
 }

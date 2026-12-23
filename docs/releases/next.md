@@ -42,7 +42,9 @@ that uses `fault-proxy mcp`: [three of its tools have a new name](#what-changed)
   `status` is shorter, `flows_list` leaves out what passed by unread unless asked with `all`, and `rules_lint` can show the whole format of a rules document. A script that reads `flows` as
   numbers from `wait_for_flow` must read `flows[].id` now. The API keeps the numbers, with `rows` beside them.
 - **`fail` with an error or `slow`, a path and no method** used to hold for every method until undone. It is for the next GET now; where the session lets some writes through, it asks for the method.
-- **Every armed rule says what it still does,** in one sentence, who armed it, and whether a write can reach the real API once it is undone, in the API and in `rule_list`.
+- **Every armed rule says what it still does,** in one sentence, who armed it, and whether a write can reach the real API once it is undone, in the API and in `rule_list`. It names the hosts that are really read.
+- **A rule for more hosts than the session reads** (`*.example.com`, with only `api.example.com` in `targets`) gets a warning, when it is armed and from `lint`: a write to any other host goes to the real API.
+- **`session end`** says which hosts are no longer read then: `note` in the reply, a line on the command line, and in the daemon's log when a session ran out by itself.
 - **`rules_rev` and `flows_rev`** in the list of sessions tell a program when there is something new, without keeping a session alive.
 - **A path with a line break or another control character** is refused, also between `{` and `}`.
 - **A request without an answer yet** shows: `waiting` in the API and in `flows_list`, a line from `flows` on the command line.

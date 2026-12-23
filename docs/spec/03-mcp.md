@@ -68,7 +68,7 @@ Client config example (Claude Code / Codex):
 | `rule_disarm` | idempotent | A rule by its `id`, or the checks of a name: `{check}` → `count`. A `note` in the reply says when a write can reach the real API now. A session that records a saved run keeps its checks |
 | `rule_disarm_all` | destructive, idempotent | Every rule in the session → `count`, and how many `checks` stay |
 | `scenario_arm` | — | Arm a rules document given as text `{document}` → the armed ids and `warnings` (what it won't do in this running session) |
-| `rules_lint` | read-only | Validate a rules document given as text: its problems, or valid with rule and expectation counts. With problems, or for an empty document, also `format`: a document that shows all there is |
+| `rules_lint` | read-only | Validate a rules document given as text: its problems, or valid with rule and expectation counts, and `warnings`. With problems, or for an empty document, also `format`: a document that shows all there is |
 | `rules_explain` | read-only | Which rule would handle a request, and why the others don't (the failing part of each match, the write policy, whether the host is decrypted). For `{flow}`: a [flow already seen](02-control-api.md#dry-run-of-a-flow), by the rules armed now. For `{document, method, url, headers?, body?}`: offline, by that document |
 
 ### Fault shortcuts

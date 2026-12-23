@@ -733,7 +733,7 @@ fn what_is_armed_is_listed_with_who_did_it_and_one_arming_is_undone_not_the_next
         let said = out(&app(&["rules", "armed"]));
         assert_eq!(said.lines().collect::<Vec<_>>(), [
             "The next GET /bills on api.example.test gets a 503 from fault-proxy.  (mine, by command line, not used yet)",
-            "Every POST /pay gets a 402 from fault-proxy.  (pay, by rules file, not used yet; undone, a write may reach the real API)",
+            "Every POST /pay on api.example.test gets a 402 from fault-proxy.  (pay, by rules file, not used yet; undone, a write may reach the real API)",
         ]);
         let json = out(&app(&["rules", "armed", "--json"]));
         assert!(!json.contains("hush"), "{json}");

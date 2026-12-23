@@ -124,6 +124,9 @@ pub struct SessionEnded {
     flows: crate::flows::Summary,
     rules: Vec<crate::engine::RuleStatus>,
     expectations: Vec<crate::engine::ExpectationResult>,
+    /// The hosts that nothing reads any more, so that their writes can reach the real API.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     har: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -502,7 +505,7 @@ async fn route(req: Request, c: &Control) -> Response {
         }
         (&Method::GET, ["v1", "ca"]) => reply(StatusCode::OK, json!({"sha256": fingerprint(shared.ca.cert_der()), "der_base64": base64::engine::general_purpose::STANDARD.encode(shared.ca.cert_der())})),
         (&Method::POST, ["v1", "lint"]) => match parse_doc(&body) {
-            Ok(doc) => reply(StatusCode::OK, json!({"valid": true, "rules": doc.rules.len(), "expectations": doc.expect.len()})),
+            Ok(doc) => reply(StatusCode::OK, json!({"valid": true, "rules": doc.rules.len(), "expectations": doc.expect.len(), "warnings": crate::engine::Engine::file_warnings(&doc)})),
             Err(e) => reply(StatusCode::OK, json!({"valid": false, "problems": e.lines().collect::<Vec<_>>()})),
         },
         (&Method::GET, ["v1", "sessions"]) => reply(StatusCode::OK, json!(SessionsReply { sessions: sessions!().list(now) })),
@@ -577,7 +580,7 @@ async fn route(req: Request, c: &Control) -> Response {
             reply(StatusCode::CREATED, json!(SessionCreated { name: req.name, port, run_id, capture_turn, warnings }))
         }
         (&Method::DELETE, ["v1", "sessions", name]) => {
-            let ended = {
+            let (ended, note) = {
                 let mut g = sessions!();
                 let requested = query_param(&query, "run_id");
                 let recording = session!(g, name).engine.recording.as_ref().map(|r| &r.id);
@@ -587,7 +590,8 @@ async fn route(req: Request, c: &Control) -> Response {
                         None => format!("session {name} is not recording a run: end it without a run_id"),
                     });
                 }
-                g.end(name)
+                let note = g.if_ended(name);
+                (g.end(name), note)
             };
             match ended {
             Ok(mut s) => {
@@ -595,7 +599,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 let mut out = SessionEnded {
                     ended: name.to_string(), passed: crate::engine::passed(&expectations), requests: s.engine.requests,
                     flows: s.flows.summary(), rules: s.engine.rules(), expectations,
-                    har: None, run: None,
+                    note, har: None, run: None,
                 };
                 if query_param(&query, "har").as_deref() == Some("1") {
                     let share = query_param(&query, "share").as_deref() == Some("1");

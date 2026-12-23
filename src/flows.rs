@@ -213,12 +213,14 @@ impl FlowLog {
 
     /// The requests without an answer, oldest first, 100 at most.
     pub fn waiting(&self) -> Vec<Waiting> {
-        self.waiting_since(|_| true)
+        let mut all = self.waiting_since(|_| true);
+        all.truncate(100);
+        all
     }
 
     /// Those of them that started when `meant` says.
     pub fn waiting_since(&self, meant: impl Fn(Instant) -> bool) -> Vec<Waiting> {
-        self.waiting.iter().filter(|(t, _)| meant(*t)).take(100).map(|(t, w)| Waiting { waiting_ms: t.elapsed().as_millis() as u64, ..w.clone() }).collect()
+        self.waiting.iter().filter(|(t, _)| meant(*t)).map(|(t, w)| Waiting { waiting_ms: t.elapsed().as_millis() as u64, ..w.clone() }).collect()
     }
 
     pub fn record(&mut self, f: NewFlow, started: Instant) -> u64 {
@@ -501,6 +503,16 @@ pub(crate) fn percent_decode(s: &str) -> Result<String, String> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_newest_of_many_waiting_are_not_cut_off() {
+        let (mut log, t0) = (FlowLog::default(), Instant::now());
+        for n in 0..130 {
+            log.begin(Waiting { method: "GET".into(), host: "h".into(), path: format!("/n{n}"), rule: None, waiting_ms: 0 }, t0 + std::time::Duration::from_millis(n));
+        }
+        assert_eq!(log.waiting_since(|_| true).last().unwrap().path, "/n129");
+        assert_eq!((log.waiting().len(), log.waiting()[0].path.as_str()), (100, "/n0"), "a listing stays short");
+    }
 
     #[test]
     fn a_fault_is_a_request_a_rule_changed_not_one_it_let_through() {

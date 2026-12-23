@@ -46,12 +46,13 @@ export interface Outcome {
   word: string;
   /** What happened, for someone new to the word. */
   means?: string;
-  shape?: "arrow" | "wedge" | "halves" | "drop" | "stop" | "diamond" | "warning" | "pipe" | "turn" | "shield" | "cap" | "unslipped" | "hourglass" | "cross" | "sliced" | "halved";
+  shape?: "arrow" | "wedge" | "halves" | "drop" | "stop" | "diamond" | "warning" | "pipe" | "turn" | "shield" | "cap" | "unslipped" | "hourglass" | "cross" | "sliced" | "halved" | "page";
 }
 
 const OUTCOMES: Record<string, Outcome> = {
   forwarded: { word: "forwarded", means: "It went to the real API and back, untouched.", shape: "arrow" },
   served: { word: "served", means: "zesty answered. The real API was never called.", shape: "wedge" },
+  "answer-failed": { word: "answer failed", means: "zesty couldn’t make the answer that its rule describes, so the app got a 500. The real API was not called.", shape: "page" },
   rewritten: { word: "rewritten", means: "A real answer, changed on the way back.", shape: "halves" },
   throttled: { word: "slowed", means: "A real answer, sent slowly.", shape: "drop" },
   "throttled-pending": { word: "slowing", means: "A real answer, being sent slowly now.", shape: "drop" },

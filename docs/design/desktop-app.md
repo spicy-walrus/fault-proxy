@@ -286,12 +286,13 @@ hosts and ask first, run only scripts the user picked, and not offer active scan
 
 Each outcome has a shape that can be named without its colour, and the word is always beside it. **Solid: zesty did it.
 Outline: it didn't.** The shapes and words are the same in every mood and edition. Every solid shape also has a thin edge in the mood's
-text colour, so it stands out on any background. An outcome the app doesn't know keeps the API's word and gets no shape, never the nearest one.
+text colour, so it stands out on any background. An outcome the app doesn't know keeps the API's word and gets no shape, never the nearest one. The details of a request also give zesty's own reason, where it has one.
 
 | Shown as | API outcome | Meaning | Shape | Colour |
 |---|---|---|---|---|
 | forwarded | `forwarded` | It went to the real API and back, untouched | Plain arrow, outline | `--fwd` |
 | served | `served` | zesty answered. The real API was never called | Citrus wedge | `--srv` |
+| answer failed | `answer-failed` | zesty couldn't make the answer that its rule describes, so the app got a 500. The real API was not called | Page, crossed out | `--srv` |
 | rewritten | `rewritten` | A real answer, changed on the way back | Two halves, slipped | `--srv` |
 | rewrite skipped | `rewrite-skipped` | The change could not be made, so the app got the real answer, untouched | Two halves, not slipped, outline | `--srv` |
 | rewrite failed | `rewrite-failed` | The change could not be made, and the rule says to fail then: the app got a 502 | One half left, the other crossed out | `--srv` |

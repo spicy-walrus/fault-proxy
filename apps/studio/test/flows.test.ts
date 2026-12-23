@@ -42,10 +42,10 @@ test("an outcome without a shape keeps the daemon's word", () => {
 });
 
 test("every outcome the owner approved a shape for has it, with its own word and meaning", () => {
-  const approved = ["rerouted", "refused", "tunnelled-closed", "rewrite-skipped", "abandoned", "dropped", "throttled-incomplete", "rewrite-failed"].map(outcome);
+  const approved = ["rerouted", "refused", "tunnelled-closed", "rewrite-skipped", "abandoned", "dropped", "throttled-incomplete", "rewrite-failed", "answer-failed"].map(outcome);
   assert.deepEqual(approved.map(o => [o.word, o.shape]), [
     ["rerouted", "turn"], ["refused", "shield"], ["tunnel closed", "cap"], ["rewrite skipped", "unslipped"], ["app gave up", "hourglass"], ["connection dropped", "cross"],
-    ["slowed, cut short", "sliced"], ["rewrite failed", "halved"],
+    ["slowed, cut short", "sliced"], ["rewrite failed", "halved"], ["answer failed", "page"],
   ]);
   assert.ok(approved.every(o => o.means));
 });

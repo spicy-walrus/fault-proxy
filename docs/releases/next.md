@@ -47,6 +47,9 @@ that uses `fault-proxy mcp`: [three of its tools have a new name](#what-changed)
   numbers from `wait_for_flow` must read `flows[].id` now. The API keeps the numbers, with `rows` beside them.
 - **`fail` with an error or `slow`, a path and no method** used to hold for every method until undone. It is for the next GET now; where the session lets some writes through, it asks for the method.
 - **Every armed rule says what it still does,** in one sentence, who armed it, and whether a write can reach the real API once it is undone, in the API and in `rule_list`. It names the hosts that are really read.
+- **Undoing says what holds from now on:** `now`, such as "every POST /pay on api.example.com gets a 403 again: this session blocks it", or the warning in `note`.
+- **A blocked write's row has a `reason`,** and the 403 speaks of odd paths and `Host` headers only where that is why.
+- **`fail no-connection`** says that a browser tries again by itself, and what reads get once it is undone.
 - **A rule for more hosts than the session reads** (`*.example.com`, with only `api.example.com` in `targets`) gets a warning, when it is armed and from `lint`: a write to any other host goes to the real API.
 - **`session end`** says which writes can reach the real API then, because nothing reads their host any more or because the app goes on in a session that lets them through: `note` in the reply, a line on the command line, and in the daemon's log when a session ran out by itself.
 - **`rules_rev` and `flows_rev`** in the list of sessions tell a program when there is something new, without keeping a session alive. `hosts` there names what each session reads.

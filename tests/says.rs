@@ -90,17 +90,29 @@ fn every_request() -> impl Iterator<Item = Request<'static>> {
 fn no_sentence_says_something_that_does_not_happen() {
     let words = regex::Regex::new(r"(?x)^(?:Does\ nothing:\ this\ session\ blocks\ )?(?i:every|the\ next|each\ of\ the\ next\ \d+:)\ (?P<method>[A-Z]+(?:\ or\ [A-Z]+)*|request|read)(?:\ for)?(?:\ (?P<path>/\S*))?(?:\ (?:on|to)\ (?P<hosts>\S+(?:,\ \S+)*(?:\ or\ \S+)?))?(?:\ (?P<does>(?:gets|goes|is)\ .*))?\.$").unwrap();
     let mut dice = Dice(1);
-    let (mut claims, mut warned) = (0, 0);
+    let (mut claims, mut warned, mut told) = (0, 0, 0);
     for n in 0..600 {
         let text = session(&mut dice);
         let doc = rules::parse(&text).unwrap_or_else(|e| panic!("{text}{e}"));
         let e = Engine::new(&doc, 1, Instant::now()).unwrap();
         let ids: Vec<String> = doc.rules.iter().map(|r| r.id.clone().unwrap()).collect();
         let all: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let all_undone = e.now_all_undone();
         for r in e.rules() {
+            let undone = e.now_undone(&r.id);
             let wrong = |what: &str, q: &Request<'_>| format!("session {n}, {what}: {} {}{}\n  {}: {}\n  {:?}\n{text}", q.method, q.host, q.path, r.id, r.says, r.if_undone);
             for q in every_request() {
                 let (before, by) = fate(&doc, &[], &q);
+                // What it says once undone, against a session without it.
+                if let Some(said) = &undone {
+                    assert!(r.if_undone.is_none(), "{}", wrong("a warning, and all is well", &q));
+                    told += usize::from(holds_after(said, &q, &fate(&doc, &[&r.id], &q).0).unwrap_or_else(|| panic!("{}\n  undone: {said}", wrong("untrue once undone", &q))));
+                } else {
+                    assert!(r.if_undone.is_some(), "{}", wrong("undoing it says nothing", &q));
+                }
+                if let Some(said) = &all_undone {
+                    told += usize::from(holds_after(said, &q, &fate(&doc, &all, &q).0).unwrap_or_else(|| panic!("{}\n  all undone: {said}", wrong("untrue once all are undone", &q))));
+                }
                 // Undoing it, or all: a write that is real then and wasn't before was warned of.
                 if is_write(q.method) && before != Fate::Real {
                     if fate(&doc, &[&r.id], &q).0 == Fate::Real {
@@ -149,7 +161,35 @@ fn no_sentence_says_something_that_does_not_happen() {
             }
         }
     }
-    assert!(claims > 2000 && warned > 500, "too few to mean anything: {claims} claims, {warned} warnings needed");
+    assert!(claims > 2000 && warned > 500 && told > 5000, "too few to mean anything: {claims} claims, {warned} warnings needed, {told} told once undone");
+}
+
+/// Whether what is said once a rule is undone speaks of this request; None: it does, and it isn't so.
+fn holds_after(said: &str, q: &Request<'_>, fate: &Fate) -> Option<bool> {
+    static WORDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^(?:Undone|All undone), every (?P<method>[A-Z]+(?: or [A-Z]+)*|request|read)(?: for)?(?: (?P<path>/\S*))?(?: (?:on|to) (?P<hosts>\S+(?:, \S+)*(?: or \S+)?))? (?P<does>(?:gets|goes|is) .*)\.$").unwrap());
+    if said.contains("did nothing here") || said.contains("reads no host") {
+        return Some(false);
+    }
+    let is = WORDS.captures(said).unwrap_or_else(|| panic!("no sentence I can read: {said}"));
+    let write = is_write(q.method);
+    let does = &is["does"];
+    let both = does.contains("a write");
+    let method = match &is["method"] {
+        "request" => true,
+        "read" => !write || both,
+        named => named.split(" or ").any(|m| m == q.method),
+    };
+    let path = is.name("path").is_none_or(|p| rules::PathPattern::parse(p.as_str()).unwrap().matches(q.path));
+    let host = is.name("hosts").is_none_or(|h| h.as_str().replace(" or ", ", ").split(", ").any(|h| host_matches(h, q.host)));
+    if !(method && path && host) || does.contains("other rules") {
+        return Some(false);
+    }
+    let so = match (write, does) {
+        (true, d) if d.contains("if allow_writes lets it") => *fate != Fate::Kept,
+        (true, d) if d.contains("a 403") => *fate == Fate::Refused,
+        _ => *fate == Fate::Real,
+    };
+    so.then_some(true)
 }
 
 /// What becomes of a request of this client, with all the sessions there are: read when any of them reads the host, and judged by

@@ -15,7 +15,7 @@ export interface Place {
 }
 
 /** What zesty counts for a session, whoever looks. */
-export type Count = Pick<SessionInfo, "name" | "armed" | "flows">;
+export type Count = Pick<SessionInfo, "name" | "armed" | "flows" | "hosts">;
 
 /** Whether a phone in WireGuard is an iPhone. Only the name it was given there can say. */
 export const apple = (peer: string) => /iphone|ipad|ios/i.test(peer);

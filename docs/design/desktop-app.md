@@ -327,6 +327,20 @@ that a session that isn't open has new requests. ⌘1 to ⌘9 and the arrow keys
 first screen again, with a way back. Below 760 px, folded by hand, or beside an open sheet in a window under 1120 px, only the icons are left.
 All of it comes from three requests every two seconds, however many sessions there are, and none of them keeps a session from expiring.
 
+## Which API is tested
+
+Without a host to read, zesty lets everything pass by, and there is nothing to fail or change. So the first screen asks "Which address does your app talk to?" above
+the six choices. A pasted link will do; the last answer is filled in at the next start, but never sent by itself. It can be skipped, as many testers don't know the
+address: once the app is connected, the empty list shows the hosts that passed by, each with **Read it**, and the details of an unread request have "Read this host".
+Both say that what an app changed there really happened. In all three places the host goes to the session that is open, `default` too, and the app says what follows:
+"zesty reads api.example.com from now on, and blocks its writes."
+
+- **Nothing is asked if no write can get out by it.** If the session allows some writes, a further host can let one out (it may use up a one-time fault), and zesty
+  refuses until the person has said yes. "Stop reading", under "Connect a device", always asks. A yes is for the hosts as they were on screen (`targets_rev`).
+- **It ends the question at Undo.** In a session without hosts of its own, that question offers "Undo, and go on reading": zesty takes in the hosts that the rules name,
+  and then undoes without a warning, as their writes stay blocked.
+- A zesty that can't change its hosts while it runs (no `targets_rev`) gets none of this.
+
 ## What is armed
 
 "4 armed" at the top (it is there while the session has any rule, used-up ones too) opens a list of every rule in the session, whoever armed it: one plain sentence, the same that `fail`, the MCP server and `rules armed` say, who armed it, how

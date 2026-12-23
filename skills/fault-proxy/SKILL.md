@@ -30,6 +30,8 @@ The MCP tool first, then the command. Commands act on `--session S`, MCP tools o
 | Was my fault served? | `wait_for_flow` with the `id` and `outcome` that `fail` gave | `fault-proxy wait-flow --rule ID --status 503` |
 | Why did a rule (not) match? | `rules_explain` with `flow` | `fault-proxy rules explain --flow ID` |
 | Undo one, or all (a check: `rule_disarm` with `check`, `fault-proxy disarm --check NAME`) | `rule_disarm`, `rule_disarm_all` | `fault-proxy disarm ID`, `fault-proxy disarm --all` |
+| What is armed, by whom, and may a write be real once it is undone (`if_undone`)? | `rule_list` | `fault-proxy rules armed` |
+| Show the person something in the desktop app | `show` with a `flow` or a `search` | |
 | Is a device getting through? | `devices_list` | `fault-proxy device list` |
 | Finish | `verify`, `session_end` | `fault-proxy verify`, `fault-proxy session end S` |
 | Keep a record of the run | `session_create` with `save_run`, `session_end` with its `run_id`; `runs_list`, `run_get` | `fault-proxy session new S --save-run`, `fault-proxy session end S --run-id ID`; `fault-proxy runs list` |
@@ -97,6 +99,8 @@ doesn't exist, `times: 0`, a rewrite that changes nothing, a pointer without its
 
 - **Writes to a target get a 403** unless a rule answers them or the session's `allow_writes` lets them through. For a write that is
   allowed, a rule of your own with `times: 1` is not enough: the app's second try is real. `fail` and `change_answer` hold until you undo them.
+- **Before you undo a rule or end a session, look at `rule_list`.** `if_undone` says that a write could reach the real API then: ask the person first, also before `rule_disarm_all`. Without
+  `targets`, a host is read only while a rule names it.
 - **A browser sends a request again by itself when a used connection breaks** (seen in Chromium). So `fail: { kind: reset }` with `times: 1` is used up without the page
   noticing, and if `allow_writes` lets the write through, the second one is real. Leave out `times`, as `fail` does, and undo it afterwards.
 - **Start the session before the app.** A request already under way fails, but a write may have reached the API, and the app may send it again.

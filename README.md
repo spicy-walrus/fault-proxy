@@ -80,6 +80,7 @@ The first request failed, the retry worked, and the write was blocked. Newest fi
 
 **See what happened**
 - Watch requests as they happen: `fault-proxy flows --follow`. Ask why a rule did or didn't fire: `fault-proxy rules explain --flow 1`.
+- See what is armed, who armed it, and whether a write could be real once it is undone: `fault-proxy rules armed`.
 - Keep [a private record of a run](docs/spec/02-control-api.md#saved-runs), or export a HAR file with ids and bodies left out.
 
 **Prove it in a test**
@@ -89,12 +90,12 @@ The first request failed, the retry worked, and the write was blocked. Newest fi
 - `fault-proxy mcp` gives it [the tools](docs/spec/03-mcp.md), and [the skill](skills/fault-proxy/SKILL.md) tells it how to go about a test.
 
 **Click instead of type**
-- [A desktop app for macOS](docs/design/desktop-app.md) lists requests, makes the next one fail and changes a real answer. It is not released: for now you build it from source.
+- [A desktop app for macOS](docs/design/desktop-app.md) lists requests, makes the next one fail, changes a real answer, and lets an agent show you something. It is not released: for now you build it from source.
 
 ## What's to come
 
 - WebSockets on the hosts you name. Today they open and carry nothing.
-- Phones on WireGuard: faster on slow networks first, then a bad connection on purpose.
+- A bad connection on purpose, for phones on WireGuard.
 - Record a session once and replay it without the API, with hidden values masked, and only if you switch it on.
 
 Not planned: raw recording, which would keep logins and personal details in a file that is easily shared, and load testing, as `fault-proxy` is

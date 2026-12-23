@@ -214,9 +214,9 @@ fn when(rule: &Rule) -> String {
     let seconds = |ms: u64| ms as f64 / 1000.0;
     let all: Vec<String> = [
         l.probability.filter(|p| *p < 1.0).map(|p| {
-            // Three figures, however small, and as many as it takes to tell it from 0 and from 100.
+            // Three figures of what it is away from 0 or from 100, whichever is nearer.
             let near = p.min(1.0 - p) * 100.0;
-            let digits = (2.0 - (if p > 0.99 { near } else { p * 100.0 }).log10().floor()).clamp(0.0, 17.0) as usize;
+            let digits = (2.0 - near.log10().floor()).clamp(0.0, 17.0) as usize;
             let percent = format!("{:.digits$}", p * 100.0);
             format!("in {} % of cases, by chance", if percent.contains('.') { percent.trim_end_matches('0').trim_end_matches('.') } else { &percent })
         }),

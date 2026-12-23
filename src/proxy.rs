@@ -540,7 +540,7 @@ where
     let served = TlsAcceptorLayer::new(tls).into_layer(http).serve(io).await;
     // A client can also refuse the certificate once the handshake is over (OkHttp's pins, newer curl): it leaves unheard.
     // No error, so no line in the log: a browser's spare connections end like this too.
-    if served.is_ok() && !asked.load(Ordering::Relaxed) && let Some(line) = sent.get().and_then(|(_, since)| let_go(&host, since.elapsed(), wait)) {
+    if served.is_ok() && let Some(line) = sent.get().and_then(|(_, since)| let_go(&host, asked.load(Ordering::Relaxed), since.elapsed(), wait)) {
         crate::log::err(line);
     }
     let alert = served.as_ref().err().and_then(|e| crate::devices::alert(&**e));
@@ -550,10 +550,10 @@ where
     served.map_err(|e| anyhow!("{e}"))
 }
 
-/// What to say of a connection that ended without a request: nothing, unless we closed it for that. Rama reports only a head cut
+/// What to say of a connection that ended: nothing, unless we closed it because no request came (`asked`). Rama reports only a head cut
 /// in the middle, and what came of a request may be half a TLS record, which nobody could read.
-fn let_go(host: &str, open_for: Duration, wait: Duration) -> Option<String> {
-    (open_for >= wait).then(|| format!("connection to {host}: closed, as no whole request came in {} seconds", wait.as_secs()))
+fn let_go(host: &str, asked: bool, open_for: Duration, wait: Duration) -> Option<String> {
+    (!asked && open_for >= wait).then(|| format!("connection to {host}: closed, as no whole request came in {} seconds", wait.as_secs()))
 }
 
 /// Marks an answer made here on purpose. Not the 502 for a server that can't be reached: a page sees a network error then.
@@ -1547,7 +1547,8 @@ mod tests {
     fn a_connection_closed_for_want_of_a_request_is_said_and_one_the_client_left_is_not() {
         let wait = ProxyConfig::default().head_wait;
         assert_eq!(wait, Duration::from_secs(60), "docs/spec/02-control-api.md says so");
-        assert_eq!(let_go("h.test", wait - Duration::from_millis(1), wait), None);
-        assert_eq!(let_go("h.test", wait, wait).as_deref(), Some("connection to h.test: closed, as no whole request came in 60 seconds"));
+        assert_eq!(let_go("h.test", false, wait - Duration::from_millis(1), wait), None);
+        assert_eq!(let_go("h.test", true, wait, wait), None, "it had its answer");
+        assert_eq!(let_go("h.test", false, wait, wait).as_deref(), Some("connection to h.test: closed, as no whole request came in 60 seconds"));
     }
 }

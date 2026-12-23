@@ -608,9 +608,12 @@ enum CaAction {
 /// Said of an Undo that the daemon marks `real_after`: the app says the same.
 const REAL: &str = "WARNING: undone, a write may reach the real API.";
 
-/// Whether undoing one of the rules that `which` picks may let a write out. Asked before: afterwards they are gone.
-async fn real_after(c: &Client, session: &str, which: impl Fn(&Value) -> bool) -> bool {
-    c.ok("GET", session, None).await.is_ok_and(|s| s["rules"].as_array().is_some_and(|rules| rules.iter().any(|r| which(r) && r["real_after"] == true)))
+/// What the daemon says of rules it has disarmed: a `note` when a write may get out now.
+fn undone_rules(v: &Value) {
+    print(v);
+    if v["note"].is_string() {
+        eprintln!("{REAL}");
+    }
 }
 
 /// A rule as `rules armed` shows it. What others wrote (an id, a path, a name) can't move the cursor.
@@ -1148,17 +1151,11 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 Command::Disarm { id: Some(id), arm, .. } => {
                     anyhow::ensure!(rules::valid_id(&id), Usage(format!("{id:?} is not a rule id")));
-                    let real = real_after(&c, &session, |r| r["id"] == *id && arm.is_none_or(|n| r["arm"] == n)).await;
                     let only = arm.map(|n| format!("?arm={n}")).unwrap_or_default();
-                    print(&c.ok("DELETE", &format!("{session}/rules/{id}{only}"), None).await?);
-                    if real { eprintln!("{REAL}"); }
+                    undone_rules(&c.ok("DELETE", &format!("{session}/rules/{id}{only}"), None).await?);
                 }
                 Command::Disarm { check: Some(name), .. } => print(&c.ok("DELETE", &format!("{session}/expect?{}", client::query(&[("name", Some(name))])), None).await?),
-                Command::Disarm { .. } => {
-                    let real = real_after(&c, &session, |_| true).await;
-                    print(&c.ok("DELETE", &format!("{session}/rules"), None).await?);
-                    if real { eprintln!("{REAL}"); }
-                }
+                Command::Disarm { .. } => undone_rules(&c.ok("DELETE", &format!("{session}/rules"), None).await?),
                 Command::Flows { limit, host, outcome, path, method, status, rule, since, follow, json } => {
                     let q = fault_proxy::client::query(&[
                         ("limit", Some(limit.to_string())),

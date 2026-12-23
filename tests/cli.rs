@@ -758,6 +758,11 @@ fn what_is_armed_is_listed_with_who_did_it_and_one_arming_is_undone_not_the_next
         assert!(stderr(&app(&["disarm", "--all"])).contains(REAL));
         assert!(app(&["arm", &file]).status.success());
         assert!(stderr(&app(&["disarm", "pay"])).contains(REAL));
+        // Without targets a rule makes its host read. Each of these two alone may go, not both at once.
+        std::fs::write(tmp.path().join("two.yaml"), "version: 1\nrules:\n  - { id: a, match: { host: h.example.test, method: GET, path: /a }, block: {} }\n  - { id: b, match: { host: h.example.test, method: GET, path: /b }, block: {} }\n").expect("write");
+        assert!(run(&["session", "new", "two", "--port", "0", "--rules", tmp.path().join("two.yaml").to_str().expect("utf-8")]).status.success());
+        assert!(!out(&run(&["--session", "two", "rules", "armed"])).contains(REAL));
+        assert!(stderr(&run(&["--session", "two", "disarm", "--all"])).contains(REAL));
         for args in [&["disarm", "--arm", "5"][..], &["disarm", "--all", "--arm", "5"], &["disarm", "mine", "--arm", "x"]] {
             assert_eq!(run(args).status.code(), Some(2), "asked wrongly: {args:?}");
         }

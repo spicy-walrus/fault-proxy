@@ -1,3 +1,4 @@
+// Modified for fault-proxy: see vendor/README.md.
 use super::seqnum::SeqNum;
 use etherparse::TcpHeader;
 use std::{
@@ -77,6 +78,7 @@ pub(crate) struct Tcb {
     inflight_syn: Option<InflightSyn>,
     inflight_fin: Option<InflightFin>,
     persist_probe: Option<PersistProbe>,
+    recovery: Option<Recovery>,
     time_wait_deadline: Option<tokio::time::Instant>,
     unordered_packets: BTreeMap<SeqNum, Vec<u8>>,
     unordered_fin_seq: Option<SeqNum>,
@@ -149,6 +151,7 @@ impl Tcb {
             inflight_syn: None,
             inflight_fin: None,
             persist_probe: None,
+            recovery: None,
             time_wait_deadline: None,
             unordered_packets: BTreeMap::new(),
             unordered_fin_seq: None,
@@ -293,11 +296,13 @@ impl Tcb {
             false
         }
     }
+    /// The receive window. Bytes that arrived out of order lie inside it and don't shrink it: that would
+    /// refuse segments the peer was allowed to send, and an ACK with another window is no duplicate
+    /// ACK (RFC 5681 §2), so the peer would wait for its timer instead of retransmitting at once.
     pub(super) fn get_available_read_buffer_size(&self) -> usize {
-        self.read_buffer_size
-            .saturating_sub(self.get_unordered_packets_total_len() + self.received.len())
+        self.read_buffer_size.saturating_sub(self.received.len())
     }
-    #[inline]
+    #[cfg(test)]
     pub(crate) fn get_unordered_packets_total_len(&self) -> usize {
         self.unordered_packets.values().map(|p| p.len()).sum()
     }
@@ -586,10 +591,6 @@ impl Tcb {
         }
     }
 
-    pub(crate) fn find_inflight_packet_mut(&mut self, seq: SeqNum) -> Option<&mut InflightPacket> {
-        self.inflight_packets.get_mut(&seq)
-    }
-
     pub(crate) fn arm_inflight_syn(&mut self, seq: SeqNum) {
         self.inflight_syn = Some(InflightSyn {
             seq,
@@ -808,8 +809,64 @@ impl Tcb {
         }
         packet.send_time = tokio::time::Instant::now(); // restart the timer, per RFC 6298 §5.6
         let packet = packet.clone();
+        if self.send_window > 0 {
+            // Everything in flight may be lost. Two segments for each ACK double the rate every round
+            // trip, as slow start does after an RTO (RFC 5681 §3.1).
+            self.recovery = Some(Recovery {
+                until: self.seq,
+                next: packet.seq + packet.payload.len() as u32,
+                per_ack: 2,
+            });
+        }
         self.backoff_rto(); // back off the timer, per RFC 6298 §5.5
         (Some(packet), false)
+    }
+
+    /// The segment to fast-retransmit. What was in flight behind it is resent as partial ACKs ask for it.
+    pub(crate) fn start_fast_retransmit(&mut self, seq: SeqNum) -> Option<InflightPacket> {
+        let packet = self.inflight_packets.get_mut(&seq)?;
+        packet.retransmit_count += 1;
+        let packet = packet.clone();
+        if self.recovery.is_none() {
+            self.recovery = Some(Recovery {
+                until: self.seq,
+                next: seq + packet.payload.len() as u32,
+                per_ack: 1,
+            });
+        }
+        Some(packet)
+    }
+
+    /// The segments to resend now that `ack` has acknowledged new data. While it covers only part of
+    /// what was in flight at the loss, the next segment is presumed lost too and goes out at once,
+    /// instead of waiting for a timer of its own (RFC 6582 §3.2, step 3).
+    pub(crate) fn collect_lost_after_partial_ack(&mut self, ack: SeqNum) -> Vec<InflightPacket> {
+        let Some(recovery) = self.recovery.as_mut() else {
+            return Vec::new();
+        };
+        if ack >= recovery.until {
+            self.recovery = None;
+            return Vec::new();
+        }
+        if self.send_window == 0 {
+            return Vec::new();
+        }
+        if recovery.next < ack {
+            recovery.next = ack;
+        }
+        let mut lost = Vec::new();
+        for packet in self.inflight_packets.values_mut() {
+            if lost.len() == recovery.per_ack || packet.seq >= recovery.until {
+                break;
+            }
+            if packet.seq >= recovery.next {
+                packet.retransmit_count += 1;
+                packet.send_time = tokio::time::Instant::now();
+                recovery.next = packet.seq + packet.payload.len() as u32;
+                lost.push(packet.clone());
+            }
+        }
+        lost
     }
 
     pub(crate) fn get_inflight_packets_total_len(&self) -> usize {
@@ -879,6 +936,17 @@ struct InflightFin {
 struct PersistProbe {
     send_time: tokio::time::Instant,
     unanswered_probes: usize,
+}
+
+/// A loss being repaired, from the first retransmission until all that was in flight then is acknowledged.
+#[derive(Debug, Clone, Copy)]
+struct Recovery {
+    /// SND.NXT when the loss was noticed.
+    until: SeqNum,
+    /// Everything before this has been resent, or acknowledged.
+    next: SeqNum,
+    /// Segments to resend for each partial ACK.
+    per_ack: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -1330,6 +1398,7 @@ mod tests {
 
         // the advertised window shrinks as the buffer fills
         tcb.add_unordered_packet(SeqNum(1000), vec![0; buffer - 1000]);
+        tcb.acknowledge_unordered_packets();
         assert_eq!(usize::from(tcb.get_scaled_recv_window()), 1000 >> 5);
     }
 
@@ -1429,16 +1498,16 @@ mod tests {
         assert!(tcb.add_unordered_packet(SeqNum(1100), long_seg.clone()));
         assert!(tcb.add_unordered_packet(SeqNum(1100), vec![0xAA; 100]));
         assert_eq!(tcb.get_unordered_packets_total_len(), 400);
-        assert_eq!(tcb.get_available_read_buffer_size(), 600);
+        assert_eq!(tcb.get_available_read_buffer_size(), 1000);
 
-        // Overlapping segments at distinct keys never double-count in the receive window.
+        // Overlapping segments at distinct keys never double-count.
         assert!(tcb.add_unordered_packet(SeqNum(1200), vec![0xBB; 200])); // strictly inside [1100, 1500)
         assert_eq!(tcb.get_unordered_packets_total_len(), 400);
         assert!(tcb.add_unordered_packet(SeqNum(1300), vec![0xCC; 300])); // extends to 1600
         assert_eq!(tcb.get_unordered_packets_total_len(), 500);
         assert!(tcb.add_unordered_packet(SeqNum(1050), vec![0xDD; 650])); // spans [1050, 1700)
         assert_eq!(tcb.get_unordered_packets_total_len(), 650);
-        assert_eq!(tcb.get_available_read_buffer_size(), 350);
+        assert_eq!(tcb.get_available_read_buffer_size(), 1000);
 
         // Gap filler [1000, 1050) fits and delivers contiguous data with preserved [1100, 1500).
         assert!(tcb.add_unordered_packet(SeqNum(1000), vec![0xEE; 50]));

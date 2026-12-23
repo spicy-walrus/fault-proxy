@@ -1,3 +1,4 @@
+// Modified for fault-proxy: see vendor/README.md.
 use super::seqnum::SeqNum;
 use crate::{
     PacketReceiver, PacketSender, TTL,
@@ -983,6 +984,21 @@ async fn tcp_main_logic_loop(
             tcb.update_duplicate_ack_count(tcp_header, &payload);
             if incoming_ack > tcb.get_last_received_ack() {
                 tcb.update_inflight_packet_queue(incoming_ack);
+                for packet in tcb.collect_lost_after_partial_ack(incoming_ack) {
+                    log::debug!(
+                        "{network_tuple} {state:?}: resending {:?} after partial ACK {incoming_ack}",
+                        packet.seq
+                    );
+                    write_packet_to_device(
+                        &up_packet_sender,
+                        network_tuple,
+                        &tcb,
+                        None,
+                        TcpFlags::ACK | TcpFlags::PSH,
+                        Some(packet.seq),
+                        Some(packet.payload),
+                    )?;
+                }
             }
         }
 
@@ -1241,9 +1257,8 @@ fn handle_ack_packet(
             write_packet_to_device(up_packet_sender, network_tuple, tcb, None, TcpFlags::ACK, None, None)?;
         }
         PacketType::RetransmissionRequest => {
-            if let Some(packet) = tcb.find_inflight_packet_mut(incoming_ack) {
-                packet.retransmit_count += 1;
-                let (s, p) = (packet.seq, packet.payload.clone());
+            if let Some(packet) = tcb.start_fast_retransmit(incoming_ack) {
+                let (s, p) = (packet.seq, packet.payload);
                 let state = tcb.get_state();
                 let l_info = LocalInfo(tcb.get_seq(), tcb.get_ack());
                 log::debug!(
@@ -2624,9 +2639,12 @@ mod tests {
         assert_eq!(tcp_header_of(&sent[0]).sequence_number, local_seq);
         assert_eq!(sent[0].payload.as_deref(), Some(&b"first"[..]));
 
-        // ACKing "first" leaves "second" with a restarted 4s timer (Karn's algorithm keeps RTO=4s).
+        // ACKing "first" alone says that "second" is lost too: it goes out at once, with a 4s timer
+        // (Karn's algorithm keeps RTO=4s).
         stream.stream_sender().send(peer_ack(1001, local_seq + 5)).unwrap();
-        assert!(written(&mut up_rx).await.is_empty());
+        let sent = written(&mut up_rx).await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].payload.as_deref(), Some(&b"second"[..]));
         assert!(
             advance(Duration::from_secs(4) - Duration::from_millis(1), &mut up_rx)
                 .await
@@ -2714,12 +2732,15 @@ mod tests {
             assert!(written(&mut up_rx).await.is_empty());
         }
 
-        // ACKing only the fast-retransmitted segment must NOT collapse current_rto (still 2s).
+        // ACKing only the fast-retransmitted segment resends the next one, and must NOT collapse
+        // current_rto (still 2s).
         stream
             .stream_sender()
             .send(peer_segment(peer_seq, local_seq + 4, TcpFlags::ACK, current_win, &[]))
             .unwrap();
-        assert!(written(&mut up_rx).await.is_empty());
+        let partial = written(&mut up_rx).await;
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].payload.as_deref(), Some(&b"tail"[..]));
         assert!(
             advance(RTO, &mut up_rx).await.is_none(),
             "Karn's algorithm violated: RTO collapsed after Fast Retransmit"
@@ -2727,6 +2748,38 @@ mod tests {
         let tail_retry = advance(RTO, &mut up_rx).await.expect("expected RTO retry for tail at 2s");
         assert_eq!(tcp_header_of(&tail_retry).sequence_number, local_seq + 4);
         assert_eq!(tail_retry.payload.as_deref(), Some(&b"tail"[..]));
+    }
+
+    /// RFC 5681 §3.1, RFC 6582 §3.2: when the link was gone for a while, everything in flight is lost. One
+    /// timer is waited for, and the ACKs then bring back the rest, two segments for each.
+    #[tokio::test(start_paused = true)]
+    async fn segments_lost_together_are_resent_without_a_timer_for_each() {
+        let (mut stream, mut up_rx, local_seq) = established().await;
+        for i in 0..7u8 {
+            stream.write_all(&[i; 10]).await.unwrap();
+            up_rx.recv().await.unwrap();
+        }
+        let first = advance(RTO, &mut up_rx).await.expect("no retransmission");
+        assert_eq!(first.payload.as_deref(), Some(&[0; 10][..]));
+        // Sent after the loss was noticed: not presumed lost.
+        stream.write_all(&[7; 10]).await.unwrap();
+        up_rx.recv().await.unwrap();
+
+        let lost_until = tokio::time::Instant::now();
+        for (acked, resent) in [
+            (1, vec![1, 2]),
+            (2, vec![3, 4]),
+            (3, vec![5, 6]),
+            (4, vec![]),
+            (7, vec![]),
+            (8, vec![]),
+        ] {
+            stream.stream_sender().send(peer_ack(1001, local_seq + 10 * acked)).unwrap();
+            let sent: Vec<u8> = written(&mut up_rx).await.iter().map(|p| p.payload.as_ref().unwrap()[0]).collect();
+            assert_eq!(sent, resent, "after {acked} were acknowledged");
+        }
+        assert_eq!(tokio::time::Instant::now(), lost_until);
+        assert!(stream.tcb.lock().unwrap().is_inflight_queue_empty());
     }
 
     // --- Reset (RST) handling tests ---
@@ -4511,15 +4564,15 @@ mod tests {
             .unwrap();
         let ack1 = up_rx.recv().await.unwrap();
         assert_eq!(tcp_header_of(&ack1).acknowledgment_number, 1001);
-        assert_eq!(tcp_header_of(&ack1).window_size, 3400);
+        assert_eq!(tcp_header_of(&ack1).window_size, 4000);
 
         // Shorter retransmission at same seq [1200, 1300) and overlapping segments at distinct keys
-        // must not overwrite [1200, 1800) or shrink the advertised window below 3400.
+        // must not overwrite [1200, 1800) or change the advertised window: each is a duplicate ACK.
         sender
             .send(peer_segment(1200, local_seq, TcpFlags::ACK | TcpFlags::PSH, u16::MAX, &[0xAA; 100]))
             .unwrap();
         let ack2 = up_rx.recv().await.unwrap();
-        assert_eq!(tcp_header_of(&ack2).window_size, 3400);
+        assert_eq!(tcp_header_of(&ack2).window_size, 4000);
 
         for start in [1200u32, 1250, 1300, 1350, 1400, 1450, 1500] {
             sender
@@ -4532,7 +4585,7 @@ mod tests {
                 ))
                 .unwrap();
             let ack = up_rx.recv().await.unwrap();
-            assert_eq!(tcp_header_of(&ack).window_size, 3400);
+            assert_eq!(tcp_header_of(&ack).window_size, 4000);
         }
 
         // Fill the gap [1001, 1200) -> full 799 bytes arrive intact.
@@ -4545,6 +4598,29 @@ mod tests {
         tokio::io::AsyncReadExt::read_exact(&mut stream, &mut received).await.unwrap();
         assert_eq!(&received[..199], &[0x11; 199]);
         assert_eq!(&received[199..], &expected_600[..]);
+    }
+
+    /// A gap in the middle of a full window: everything behind it is kept, and each ACK for it is a duplicate ACK
+    /// to the peer (the same number and window), so that it retransmits without waiting for its timer.
+    #[tokio::test(start_paused = true)]
+    async fn segments_behind_a_gap_are_kept_up_to_the_edge_of_the_window() {
+        let config = TcpConfig {
+            read_buffer_size: 4000,
+            ..TcpConfig::default()
+        };
+        let (stream, mut up_rx, local_seq) = established_with(None, config).await;
+        let send = |seq| {
+            let segment = peer_segment(seq, local_seq, TcpFlags::ACK | TcpFlags::PSH, u16::MAX, &[1; 1000]);
+            stream.stream_sender().send(segment).unwrap();
+        };
+        for seq in [2001, 3001, 4001] {
+            send(seq);
+            let ack = up_rx.recv().await.unwrap();
+            let ack = tcp_header_of(&ack);
+            assert_eq!((ack.acknowledgment_number, ack.window_size), (1001, 4000));
+        }
+        send(1001);
+        assert_eq!(acks(&mut up_rx).await, [5001], "nothing behind the gap has to be sent again");
     }
 
     #[rstest]

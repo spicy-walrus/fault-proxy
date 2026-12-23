@@ -561,13 +561,21 @@ impl Tcb {
         // once is the measurement §5's note collapses the backed-off timeout on.
         let mut measured = false;
         // An ACK for a resent segment that comes sooner than any round trip answers its first copy: what is in flight was only
-        // late, and is arriving. Resending more would bring duplicate ACKs, which ask for more again.
+        // late, and is arriving. Resending more would bring duplicate ACKs, which ask for more again. The first ACK after a
+        // timer is measured, not judged: a peer that was slow to wake up may be quicker now than ever before.
         for packet in self.inflight_packets.values().take_while(|p| p.seq < ack) {
-            let took = packet.sent_at.elapsed();
             if packet.retransmit_count == 0 {
-                self.min_rtt = Some(self.min_rtt.map_or(took, |m| m.min(took)));
-            } else if self.min_rtt.is_some_and(|m| took < m / 2) {
+                self.min_rtt = Some(self.min_rtt.map_or(packet.sent_at.elapsed(), |m| m.min(packet.sent_at.elapsed())));
+            } else if self.recovery.is_some_and(|r| r.after_timer) {
+                self.min_rtt = Some(
+                    self.min_rtt
+                        .map_or(packet.send_time.elapsed(), |m| m.min(packet.send_time.elapsed())),
+                );
+            } else if self.min_rtt.is_some_and(|m| packet.sent_at.elapsed() < m / 2) {
                 self.recovery = None;
+            }
+            if let Some(recovery) = self.recovery.as_mut() {
+                recovery.after_timer = false;
             }
         }
         if let Some(seq) = self
@@ -836,6 +844,7 @@ impl Tcb {
                 until: self.seq,
                 next: packet.seq + packet.payload.len() as u32,
                 per_ack: 2,
+                after_timer: true,
             });
         }
         self.backoff_rto(); // back off the timer, per RFC 6298 §5.5
@@ -852,6 +861,7 @@ impl Tcb {
                 until: self.seq,
                 next: seq + packet.payload.len() as u32,
                 per_ack: 1,
+                after_timer: false,
             });
         }
         Some(packet)
@@ -967,6 +977,8 @@ struct Recovery {
     next: SeqNum,
     /// Segments to resend for each partial ACK.
     per_ack: usize,
+    /// It began with a timer, and nothing was acknowledged since.
+    after_timer: bool,
 }
 
 #[derive(Debug, Clone)]

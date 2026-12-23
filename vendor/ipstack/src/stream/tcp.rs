@@ -2782,10 +2782,15 @@ mod tests {
         assert!(stream.tcb.lock().unwrap().is_inflight_queue_empty());
     }
 
-    /// A line to a simulated peer: each way takes `delay`, and a packet a tenth of a millisecond more than the one before.
+    /// A line to a simulated peer: each way takes `delay`, and each packet `width` more than the one before.
     #[derive(Clone, Copy)]
     struct Line {
         delay: Duration,
+        /// How long the peer takes over the handshake: longer than a round trip when it has to wake up.
+        wakes: Duration,
+        width: Duration,
+        /// How many packets may wait for the line; more are lost.
+        queue: usize,
         /// One packet in so many is lost on its way down, by a fixed pattern.
         lose: Option<u64>,
         /// From when, for how long, and whether what was sent meanwhile is lost or only late.
@@ -2794,11 +2799,11 @@ mod tests {
         answers: usize,
     }
 
-    /// Sends `total` bytes over `line`: how many were sent again, and how long it took.
-    async fn download(total: usize, line: Line) -> (usize, Duration) {
+    /// Sends `total` bytes over `line`: how many were sent again, how long it took, and in how many packets.
+    async fn download(total: usize, line: Line) -> (usize, Duration, usize) {
         type Queue<T> = std::collections::VecDeque<(tokio::time::Instant, T)>;
         let config = TcpConfig {
-            max_unacked_bytes: 256 * 1024,
+            max_unacked_bytes: 32 * 1024,
             ..TcpConfig::default()
         };
         let mut syn = TcpHeader::new(12345, 80, 1000, u16::MAX);
@@ -2810,17 +2815,23 @@ mod tests {
         let first = tcp_header_of(&up_rx.recv().await.unwrap()).sequence_number + 1;
         let answer = |have: usize| peer_segment(1001, first.wrapping_add(have as u32), TcpFlags::ACK, 8192, &[]);
         let to_stack = stream.stream_sender();
-        tokio::time::sleep(2 * line.delay).await;
+        tokio::time::sleep(line.wakes).await;
         to_stack.send(answer(0)).unwrap();
         wait_for_handshake(&stream).await.unwrap();
         let writer = tokio::spawn(async move {
-            stream.write_all(&vec![7; total]).await.unwrap();
+            // In pieces of odd sizes, as an application's records are, so that they don't fill the window evenly.
+            let mut left = total;
+            while left > 0 {
+                let piece = left.min([22, 1402, 44, 1380, 4096][left % 5]);
+                stream.write_all(&vec![7; piece]).await.unwrap();
+                left -= piece;
+            }
             stream
         });
 
         let start = tokio::time::Instant::now();
         let (mut down, mut up): (Queue<(usize, usize)>, Queue<usize>) = Default::default();
-        let (mut sent, mut have, mut unanswered, mut seed) = (0, 0, 0, 88172645463325252u64);
+        let (mut sent, mut packets, mut have, mut unanswered, mut seed) = (0, 0, 0, 0, 88172645463325252u64);
         let mut ahead = std::collections::BTreeMap::new();
         let arrives = |last: Option<tokio::time::Instant>| {
             let now = tokio::time::Instant::now();
@@ -2834,7 +2845,7 @@ mod tests {
                 }
                 at = start + from + length + line.delay;
             }
-            Some(at.max(last.unwrap_or(at) + Duration::from_micros(100)))
+            Some(at.max(last.unwrap_or(at) + line.width))
         };
         while have < total {
             assert!(start.elapsed() < Duration::from_secs(600), "stuck at {have} of {total}");
@@ -2848,12 +2859,14 @@ mod tests {
                         continue;
                     }
                     sent += length;
+                    packets += 1;
                     seed ^= seed << 13;
                     seed ^= seed >> 7;
                     seed ^= seed << 17;
                     let at = tcp_header_of(&packet).sequence_number.wrapping_sub(first) as usize;
                     if let Some(due) = arrives(down.back().map(|d| d.0))
                         && line.lose.is_none_or(|n| seed % n != 0)
+                        && due - tokio::time::Instant::now() <= line.delay + line.queue as u32 * line.width
                     {
                         down.push_back((due, (at, length)));
                     }
@@ -2884,14 +2897,24 @@ mod tests {
             }
         }
         drop(writer.await.unwrap());
-        (sent - total, start.elapsed())
+        (sent - total, start.elapsed(), packets)
     }
 
     const LINE: Line = Line {
         delay: Duration::from_millis(20),
+        wakes: Duration::from_millis(40),
+        width: Duration::from_micros(100),
+        queue: 1_000_000,
         lose: None,
         stop: None,
         answers: 1,
+    };
+
+    /// 20 Mbit/s with room for 50 packets, so that packets wait for each other.
+    const NARROW: Line = Line {
+        width: Duration::from_micros(560),
+        queue: 50,
+        ..LINE
     };
 
     /// The timer fires while everything is only late. What is sent again then is answered by duplicate ACKs, which must not
@@ -2902,24 +2925,39 @@ mod tests {
         #[values(1, 2, 8)] answers: usize,
         #[values(0, 100)] from: u64,
         #[values(1400, 5000)] length: u64,
+        #[values(40, 300)] wakes: u64,
     ) {
         let ms = Duration::from_millis;
         let stop = Some((ms(from), ms(length), false));
-        let (again, took) = download(12_000_000, Line { stop, answers, ..LINE }).await;
+        let (again, took, packets) = download(
+            12_000_000,
+            Line {
+                stop,
+                answers,
+                wakes: ms(wakes),
+                ..LINE
+            },
+        )
+        .await;
         assert!(again < 20_000, "{again} bytes were sent again");
-        assert!(took < ms(length + 2500), "{took:?}");
+        assert!(took < ms(length + 19_000), "{took:?}"); // 15.4 s without a stall
     }
 
-    /// Whatever a line loses is sent again, and little else. The bounds are what was measured, and a quarter more.
+    /// Whatever a line loses is sent again, and little else, also on a narrow line.
+    /// The bounds are what was measured, and a quarter more.
     #[rstest]
-    #[case::nothing(LINE, 0, 2.4)]
-    #[case::gone_for_a_while(Line { stop: Some((Duration::from_millis(100), Duration::from_secs(5), true)), ..LINE }, 46_000, 11.4)]
-    #[case::gone_at_once(Line { stop: Some((Duration::ZERO, Duration::from_secs(5), true)), ..LINE }, 350_000, 11.6)]
-    #[case::one_in_a_hundred(Line { lose: Some(100), ..LINE }, 165_000, 5.9)]
-    #[case::one_in_twenty(Line { lose: Some(20), answers: 2, ..LINE }, 1_265_000, 20.7)]
+    #[case::nothing(LINE, 0, 19.2)]
+    #[case::gone_for_a_while(Line { stop: Some((Duration::from_millis(100), Duration::from_secs(5), true)), ..LINE }, 6_000, 28.0)]
+    #[case::gone_at_once(Line { stop: Some((Duration::ZERO, Duration::from_secs(5), true)), ..LINE }, 45_000, 28.2)]
+    #[case::gone_at_once_after_a_slow_start(Line { stop: Some((Duration::ZERO, Duration::from_secs(5), true)), wakes: Duration::from_millis(300), ..LINE }, 45_000, 28.2)]
+    #[case::one_in_a_hundred(Line { lose: Some(100), ..LINE }, 123_000, 21.7)]
+    #[case::one_in_twenty(Line { lose: Some(20), answers: 2, ..LINE }, 980_000, 54.6)]
+    #[case::one_in_twenty_after_a_slow_start(Line { lose: Some(20), wakes: Duration::from_millis(300), ..LINE }, 980_000, 54.6)]
+    #[case::narrow(NARROW, 0, 19.1)]
+    #[case::narrow_and_far(Line { delay: Duration::from_millis(100), ..NARROW }, 0, 92.6)]
     #[tokio::test(start_paused = true)]
     async fn a_line_that_loses_packets_gets_them_again_and_little_else(#[case] line: Line, #[case] most: usize, #[case] seconds: f64) {
-        let (again, took) = download(12_000_000, line).await;
+        let (again, took, packets) = download(12_000_000, line).await;
         assert!(again <= most && took.as_secs_f64() < seconds, "{again} bytes sent again, {took:?}");
     }
 

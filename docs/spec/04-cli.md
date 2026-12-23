@@ -103,12 +103,12 @@ same id, when they end. The filters are those of `flows`; `--limit` is refused.
 
 ## `start` and `stop`
 
-`start` returns once the daemon answers, for 10 s at most. Its last line is what the session `default` reads **now**, asked from the daemon:
+`start` returns once the daemon answers, for 10 s at most. Its last line is what is read **now**, asked from the daemon:
 go by that, not by the exit code. stdout has what went well, stderr what a person has to know.
 
 | It finds | It does | Exit |
 |---|---|---|
-| Nothing at the address | Starts it: a process group of its own, with its output in `start.log` in the config folder (the one before is `start.log.old`) | 0 |
+| Nothing at the address | Starts it: a process group of its own, with its output in `start.log` in the config folder (that of the last one that ran is `start.log.old`) | 0 |
 | This daemon | Starts nothing. Options that were given are named as not applied | 0, with options 3 |
 | A daemon with another config folder, or another program | Starts nothing, and says so | 3 |
 | It ends at once, such as when a port is taken | Shows its last words | 3 |
@@ -118,7 +118,7 @@ go by that, not by the exit code. stdout has what went well, stderr what a perso
 - A daemon that died with the iOS Simulator attached left the Mac's route behind. The next start undoes it, also when it fails afterwards, and says so. It
   doesn't set it again: the Simulator goes straight to the real API until `simulator attach`.
 - Without a rules file, a `body_file` is looked up in `files` in the config folder.
-- `stop` counts as in use: a session besides `default`, an armed rule, and the Simulator's route.
+- `stop` counts as in use: a session besides `default` (a run being recorded in it is not saved), an armed rule, and the Simulator's route.
 
 ## `doctor` checks
 

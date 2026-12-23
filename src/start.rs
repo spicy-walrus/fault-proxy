@@ -65,14 +65,18 @@ pub async fn start(dir: &Path, control: SocketAddr, options: &[OsString]) -> Res
     match look(&Client::of_folder(control, dir)).await {
         There::Ours(health) => return running(dir, control, &health, options).await,
         There::Another => bail!("another fault-proxy runs at {control}, with a settings folder of its own: this one is {}. Nothing was started", dir.display()),
-        There::Other => bail!("another program answers at {control}. Nothing was started. Choose another address with FAULT_PROXY_CONTROL=127.0.0.1:PORT"),
+        There::Other => bail!("what answers at {control} isn't fault-proxy, or it hangs. Nothing was started. Choose another address with FAULT_PROXY_CONTROL=127.0.0.1:PORT"),
         There::Nobody => {}
     }
 
     // A route that nobody holds is a dead daemon's. The new one undoes it before anything else, also if it then fails.
     let left = left(dir);
     let log = dir.join("start.log");
-    let _ = std::fs::rename(&log, dir.join("start.log.old")); // it may say why the last one died
+    // It may say why the last one died. One that never came up has told its reason already.
+    if std::fs::read_to_string(&log).is_ok_and(|t| t.contains("\n  control  ")) {
+        let _ = std::fs::rename(&log, dir.join("start.log.old"));
+    }
+    let _ = std::fs::remove_file(&log);
     let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&log).with_context(|| format!("create {}", log.display()))?;
     let mut child = Command::new(std::env::current_exe()?)
         .args(["serve", "--background", "--control-port", &control.port().to_string()])
@@ -92,7 +96,7 @@ pub async fn start(dir: &Path, control: SocketAddr, options: &[OsString]) -> Res
             let text = |key: &str| health[key].as_str().unwrap_or_default().to_string();
             let out = format!(
                 "fault-proxy {} started: proxy {}, control {control}, process {}\nIt goes on in the background. To end it: fault-proxy stop\nIts log: {}\n{}",
-                text("version"), text("proxy"), child.id(), log.display(), reads(&targets(dir, control).await?)
+                text("version"), text("proxy"), child.id(), log.display(), reads(dir, control).await?
             );
             Ok(Said { out, warn, done: true })
         }
@@ -143,7 +147,7 @@ async fn came_up(dir: &Path, control: SocketAddr, child: &mut Child) -> Came {
 
 async fn running(dir: &Path, control: SocketAddr, health: &Value, options: &[OsString]) -> Result<Said> {
     let targets = targets(dir, control).await?;
-    let out = format!("fault-proxy {} runs already: proxy {}, control {control}\n{}", health["version"].as_str().unwrap_or_default(), health["proxy"].as_str().unwrap_or_default(), reads(&targets));
+    let out = format!("fault-proxy {} runs already: proxy {}, control {control}\n{}", health["version"].as_str().unwrap_or_default(), health["proxy"].as_str().unwrap_or_default(), reads(dir, control).await?);
     // A host that it reads already is as it was asked for: two windows may start it together.
     let mut asked = Vec::new();
     let mut options = options.iter().map(|o| o.to_string_lossy());
@@ -158,18 +162,28 @@ async fn running(dir: &Path, control: SocketAddr, health: &Value, options: &[OsS
     Ok(Said { out, done: warn.is_empty(), warn })
 }
 
-/// What the session `default` reads now.
+/// The hosts that `default` was told to read, not those that only a rule of it names.
 async fn targets(dir: &Path, control: SocketAddr) -> Result<Vec<String>> {
     let default = Client::of_folder(control, dir).ok("GET", &format!("/v1/sessions/{}", sessions::DEFAULT), None).await?;
     Ok(default["targets"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect())
 }
 
-fn reads(targets: &[String]) -> String {
-    if targets.is_empty() {
-        "It reads: nothing yet. What your apps send through it is real, until you name your API: fault-proxy read HOST".into()
-    } else {
-        format!("It reads: {}. Everything else passes unread", targets.join(", "))
+/// What it reads now: a host that any session reads is opened, and its writes blocked, on every port.
+async fn reads(dir: &Path, control: SocketAddr) -> Result<String> {
+    let all = Client::of_folder(control, dir).ok("GET", "/v1/sessions", None).await?;
+    let (mut own, mut others) = (Vec::new(), Vec::new());
+    for s in all["sessions"].as_array().into_iter().flatten() {
+        let hosts = s["hosts"].as_array().into_iter().flatten().filter_map(Value::as_str);
+        if s["name"] == sessions::DEFAULT { own.extend(hosts) } else { others.extend(hosts) }
     }
+    others.retain(|h| !own.contains(h));
+    others.sort_unstable();
+    others.dedup();
+    Ok(match (own.is_empty(), others.is_empty()) {
+        (true, true) => "It reads: nothing yet. What your apps send through it is real, until you name your API: fault-proxy read HOST".into(),
+        (false, true) => format!("It reads: {}. Everything else passes unread", own.join(", ")),
+        (none, false) => format!("It reads: {} in the session default, and {} in others. Everything else passes unread", if none { "nothing".into() } else { own.join(", ") }, others.join(", ")),
+    })
 }
 
 /// Whether a daemon that is gone left a Simulator route behind. One that can't be read counts.
@@ -220,7 +234,8 @@ async fn in_use(dir: &Path, client: &Client) -> Vec<String> {
             for s in all["sessions"].as_array().into_iter().flatten() {
                 let (name, armed) = (s["name"].as_str().unwrap_or("?"), s["armed"].as_u64().unwrap_or(0));
                 if name != sessions::DEFAULT || armed > 0 {
-                    lost.push(format!("session {name} ends, with {armed} {} armed", if armed == 1 { "rule" } else { "rules" }));
+                    let run = if s["run_id"].is_string() { ", and its run is NOT saved" } else { "" };
+                    lost.push(format!("session {name} ends, with {armed} {} armed{run}", if armed == 1 { "rule" } else { "rules" }));
                 }
             }
         }

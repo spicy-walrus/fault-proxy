@@ -156,7 +156,12 @@ fn start_says_why_it_did_not() {
         assert!(code == Some(3) && out.is_empty() && err.contains("didn't start") && err.contains(why), "{args:?}: {out}{err}");
         assert!(h.health().is_none(), "{args:?}: nothing is left running");
     }
-    assert!(h.folder().join("start.log.old").exists(), "the log of the one before");
+    // None of these came up. The words of one that did, and died, outlive any number of them.
+    std::fs::write(h.folder().join("start.log"), "fault-proxy 0\n  proxy    x\n  control  x\nwhy it died\n").unwrap();
+    for _ in 0..2 {
+        assert_eq!(h.run(&["start", "--port", &port]).0, Some(3));
+        assert!(std::fs::read_to_string(h.folder().join("start.log.old")).unwrap().contains("why it died"));
+    }
 
     // The control address: another program, another machine, and one more word of `serve`.
     let elsewhere = |control: &str, args: &[&str]| said(h.command(args).env("FAULT_PROXY_CONTROL", control).output().unwrap());
@@ -170,7 +175,7 @@ fn start_says_why_it_did_not() {
     });
     for args in [["start"], ["stop"]] {
         let (code, _, err) = elsewhere(&address, &args);
-        assert!(code == Some(3) && err.contains("Nothing was st"), "{args:?}: {err}");
+        assert!(code == Some(3) && err.contains("isn't fault-proxy, or it hangs. Nothing was st"), "{args:?}: {err}");
     }
     for control in ["192.0.2.1:8790", "127.0.0.1:0", "[::1]:8790"] {
         let (code, _, err) = elsewhere(control, &["start"]);
@@ -204,8 +209,15 @@ fn stop_ends_only_what_start_started_and_nothing_that_is_in_use_unasked() {
     assert_eq!(h.run(&["start", "--port", "0"]).0, Some(0));
     let pid = h.health().unwrap()["pid"].clone();
     assert_eq!(h.run(&["session", "new", "lane", "--port", "0", "--target", "api.example.test"]).0, Some(0));
+    // What any session reads is read, whoever asks.
+    let (code, out, _) = h.run(&["start"]);
+    assert!(code == Some(0) && out.contains("It reads: nothing in the session default, and api.example.test in others. Everything else passes unread"), "{out}");
     let (code, out, err) = h.run(&["stop"]);
-    assert!(code == Some(3) && out.is_empty() && err.contains("session lane ends, with 0 rules armed") && err.contains("--anyway"), "{out}{err}");
+    assert!(code == Some(3) && out.is_empty() && err.contains("session lane ends, with 0 rules armed\n") && err.contains("--anyway"), "{out}{err}");
+    assert_eq!(h.run(&["session", "new", "rec", "--port", "0", "--save-run"]).0, Some(0));
+    assert!(h.run(&["stop"]).2.contains("session rec ends, with 0 rules armed, and its run is NOT saved"));
+    let run = serde_json::from_str::<Value>(&h.run(&["session", "list"]).1).unwrap()["sessions"].as_array().unwrap().iter().find_map(|s| s["run_id"].as_str().map(str::to_string)).unwrap();
+    assert_eq!(h.run(&["session", "end", "rec", "--run-id", &run]).0, Some(0));
     assert_eq!(h.health().unwrap()["pid"], pid);
     assert_eq!(h.run(&["session", "end", "lane"]).0, Some(0));
     let rules = h.dir.path().join("rules.yaml");

@@ -10,10 +10,10 @@ export type Read =
   /** The session's hosts aren't those that the person saw. */
   | { state: "changed" };
 
-/** The host in what somebody typed or pasted: an address, a link, with or without a port. null: there is none. */
+/** The host in what somebody typed or pasted: an address, a link, with or without a port. null: there is none, and zesty takes no wildcard. */
 export function hostOf(text: string): string | null {
   const host = text.trim().toLowerCase().replace(/^[a-z][a-z0-9+.-]*:\/\//, "").replace(/[/?#].*$/, "").replace(/^.*@/, "").replace(/:\d*$/, "");
-  return /^(\*\.)?[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*$/.test(host) ? host : null;
+  return /^[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*$/.test(host) ? host : null;
 }
 
 /** A connection that zesty didn't read, and would if it was told to. One to a private address, or to a name it can't find, it refuses unread. */

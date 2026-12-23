@@ -6,7 +6,7 @@ import { and, hostOf, keep, passedBy, reading, remember, remembered } from "../s
 test("the address can be typed or pasted in any shape people have it in", () => {
   for (const text of ["api.example.com", " API.example.com ", "https://api.example.com", "https://api.example.com/v1/bills?x=1", "http://user:pw@api.example.com:8443/", "api.example.com:443", "api.example.com/v1"])
     assert.equal(hostOf(text), "api.example.com", text);
-  assert.equal(hostOf("*.example.com"), "*.example.com");
+  assert.equal(hostOf("*.example.com"), null);
   assert.equal(hostOf("localhost:3000"), "localhost");
   for (const text of ["", "   ", "my api", "https://", "a b.com", "../x", "x?y"]) assert.equal(hostOf(text), text === "x?y" ? "x" : null, text);
 });

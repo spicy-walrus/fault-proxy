@@ -1591,6 +1591,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_hosts_never_change_without_the_state_that_a_yes_was_for_or_the_daemons_own_refusal() {
+        for stop in [false, true] {
+            for rev in [None, Some(3)] {
+                let (got, requests) = answered(vec![(409, json!({"detail": GONE}))], async |c| read_in(&c, "phone", "api.example.com", stop, rev).await);
+                match (stop, rev) {
+                    (true, None) => assert_eq!((got, requests.len()), (Err(Problem::Refused), 0), "taking one away always needs a yes"),
+                    (false, None) => assert_eq!((got, asked(&requests)[0].ends_with("?if_safe=1")), (Ok(Read::Ask { why: GONE.into() }), true)),
+                    (_, Some(_)) => assert_eq!((got, asked(&requests)[0].ends_with("?rev=3")), (Ok(Read::Changed), true)),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_rule_is_listed_whoever_armed_it_and_only_that_arming_is_undone() {
         let rules = json!([{"id": "by-agent", "arm": 5, "hits": 0, "says": "The next GET /p gets a 503.", "by": "claude-code"}]);
         let (got, requests) = answered(vec![(200, json!({"rules": rules, "name": "phone"}))], async |c| armed_in(&c, "phone").await);

@@ -29,6 +29,9 @@ use crate::sniff::{PlainHttp, dns_own_answer, dns_truncated, plain_http, read_he
 /// The server's own address inside the tunnel: the phones' DNS server, and where they download the CA.
 pub const SERVER_IP: Ipv4Addr = Ipv4Addr::new(10, 66, 0, 1);
 const MTU: u16 = 1420;
+/// How long nothing may move on a phone's connection before it is reset. The library's own 60 seconds cut off every slower
+/// answer. A `forward` may wait twice as long as a rule can ask for, and the real API needs its time too.
+const QUIET: Duration = Duration::from_millis(2 * crate::rules::MAX_WAIT_MS + 60_000);
 
 thread_local! {
     /// Decrypt/encrypt scratch space, reused for every datagram on this thread.
@@ -405,6 +408,7 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
     let mut tcp = TcpConfig::default();
     tcp.read_buffer_size = 48 * 1024;
     tcp.max_unacked_bytes = 256 * 1024;
+    tcp.timeout = QUIET;
     config.with_tcp_config(tcp);
     let mut stack = IpStack::new(config, TunnelDevice { inbound: in_rx, outbound: out_tx });
     crate::log::out(format!("  wireguard dns -> {}", resolver()));

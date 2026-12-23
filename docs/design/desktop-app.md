@@ -53,7 +53,7 @@ stops being JSON.
   something on the server is answered by zesty and not sent, so there the sheet names the ones to fill in.
 - Such a request changed to an error stays so until it is undone, because an app may try again by itself. The sheet says so. An error alone is sent with
   an empty answer, so that nothing hidden has to be filled in.
-- A request that a rule sends to another server gets that server's answer changed, and the sheet says that the real API isn't called.
+- A request that a rule sends to another server gets that server's answer changed, and the sheet says which server is called. It doesn't say that the real API isn't: it may be the same one.
 - An edit is dropped only after a question, closing the window included; Cancel, beside Arm, doesn't ask. It stays when the session is reset or
   zesty is restarted, but can't be armed then: flow numbers begin again, so its number may be another request's. Before it arms an edit the app
   checks that the flow still has the edit's method, host and path.
@@ -287,7 +287,7 @@ text colour, so it stands out on any background. An outcome the app doesn't know
 | rewritten | `rewritten` | A real answer, changed on the way back | Two halves, slipped | `--srv` |
 | rewrite skipped | `rewrite-skipped` | The change could not be made, so the app got the real answer, untouched | Two halves, not slipped, outline | `--srv` |
 | rewrite failed | `rewrite-failed` | The change could not be made, and the rule says to fail then: the app got a 502 | One half left, the other crossed out | `--srv` |
-| rerouted | `rerouted` | A rule sent it to another server instead of the real API | Turning arrow | `--srv` |
+| rerouted | `rerouted` | A rule sent it to the server that it names | Turning arrow | `--srv` |
 | slowed | `throttled` | A real answer, sent slowly | Drop | `--thr` |
 | slowing | `throttled-pending` | A real answer, being sent slowly now | Drop, dripping | `--thr` |
 | slowed, cut short | `throttled-incomplete` | The slow answer ended early: the app left, or the server broke off | Drop, sliced off above a dotted outline | `--thr` |

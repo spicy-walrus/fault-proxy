@@ -59,7 +59,7 @@ const OUTCOMES: Record<string, Outcome> = {
   blocked: { word: "blocked", means: "zesty refused to send it on.", shape: "stop" },
   "upstream-error": { word: "API error", means: "The real API could not be reached. zesty did not cause this.", shape: "warning" },
   tunnelled: { word: "tunnelled", means: "Not a host this session tests, so it passed by unread.", shape: "pipe" },
-  rerouted: { word: "rerouted", means: "A rule sent it to another server instead of the real API.", shape: "turn" },
+  rerouted: { word: "rerouted", means: "A rule sent it to the server that it names.", shape: "turn" },
   refused: { word: "refused", means: "zesty would not connect to that address.", shape: "shield" },
   "tunnelled-closed": { word: "tunnel closed", means: "zesty cut this unread connection, so that it can read the next one.", shape: "cap" },
   "rewrite-skipped": { word: "rewrite skipped", means: "The change could not be made, so the app got the real answer, untouched.", shape: "unslipped" },

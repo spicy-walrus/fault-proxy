@@ -57,7 +57,7 @@ test("a request that changes something is answered here, and says what the next 
 
 test("an answer from another server is called that, before and after", () => {
   const dev = change({ to: "http://localhost:3000" });
-  assert.equal(promise(dev, 1, [], forwarded).text, "The next GET /v1/bills on api.example.com gets the answer of http://localhost:3000 with 1 change. That server is called, not the real API.");
+  assert.equal(promise(dev, 1, [], forwarded).text, "The next GET /v1/bills on api.example.com gets the answer of http://localhost:3000 with 1 change. That server is called.");
   const to = "http://localhost:3000";
   assert.equal(served(flow(9, { outcome: "rewritten", to }), { kind: "answer", edits: 1, status: null, instead: false }), "Served: your app got the answer of http://localhost:3000 with your change.");
   assert.equal(served(flow(9, { outcome: "rewrite-skipped", to })), "Your app got the answer of http://localhost:3000, unchanged.");

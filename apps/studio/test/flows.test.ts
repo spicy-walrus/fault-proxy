@@ -55,6 +55,7 @@ test("a server a rule names is said to be down, not the real API", () => {
   assert.equal(means({ ...down, to: "http://localhost:3000" }), "http://localhost:3000, where a rule sends it, could not be reached.");
   assert.match(means(down)!, /^The real API could not be reached/);
   assert.equal(means({ ...flow(1, "rerouted"), to: "http://localhost:3000" }), outcome("rerouted").means);
+  assert.doesNotMatch(outcome("rerouted").means, /real API/, "a rule may send it to that very one");
   assert.ok(!outcome("throttled-incomplete").means!.includes("real API"), "either server may have broken off");
 });
 

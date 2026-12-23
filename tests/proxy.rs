@@ -4881,7 +4881,6 @@ async fn a_write_changed_to_an_error_is_not_sent_by_the_apps_own_retry() {
     let hits = || h.upstream_hits.load(Ordering::SeqCst);
     let before = hits();
     let change = async |status: u16| h.control.call("POST", "/v1/sessions/lane/flows/2/change", Some(&serde_json::json!({"status": status}).to_string())).await.unwrap().1;
-    // The kept copy holds a hidden value, so its body is given.
     let body = serde_json::json!({"ok": false});
     let made = h.control.ok("POST", "/v1/sessions/lane/flows/2/change", Some(&serde_json::json!({"body": body, "status": 400}).to_string())).await.unwrap();
     assert_eq!((&made["how"], &made["until_undone"]), (&"instead".into(), &true.into()));
@@ -4896,7 +4895,10 @@ async fn a_write_changed_to_an_error_is_not_sent_by_the_apps_own_retry() {
     assert_eq!(made["until_undone"], false);
     assert!(made["note"].as_str().unwrap().contains("goes to the API"), "{made}");
     assert_eq!((post().await.as_str(), post().await.as_str(), hits()), ("399", "200", before + 2));
-    assert!(change(500).await["detail"].as_str().unwrap().contains("fill in"));
+    // The kept copy holds a hidden value: an error goes without it, a success can't.
+    assert!(change(399).await["detail"].as_str().unwrap().contains("fill in"));
+    assert_eq!(change(500).await["rule"]["respond"], serde_json::json!({"status": 500, "body": {}}));
+    assert_eq!((post().await.as_str(), hits()), ("500", before + 2));
 }
 
 #[tokio::test]

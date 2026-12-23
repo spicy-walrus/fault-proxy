@@ -115,7 +115,7 @@ Its requests must be in `fault-proxy --session demo flows`. In a test, wait for 
 - `fault-proxy mcp` gives it [the tools](docs/spec/03-mcp.md), and [the skill](skills/fault-proxy/SKILL.md) tells it how to go about a test.
 
 **Click instead of type**
-- [A desktop app for macOS](docs/design/desktop-app.md) lists requests, makes the next one fail, changes a real answer, and lets an agent show you something. It is not released: for now you build it from source.
+- [A desktop app for macOS](docs/design/desktop-app.md) lists requests, makes the next one fail, changes a real answer, shows saved runs, and lets an agent show you something. It is not released: for now you build it from source.
 
 ## What's to come
 

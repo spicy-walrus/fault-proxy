@@ -29,8 +29,8 @@
 <dialog bind:this={dialog} aria-labelledby="closing" onclose={() => closing || invoke("stay")}>
   <h2 id="closing">{!count ? (editing ? "Drop your edit?" : "Close zesty Studio?") : `${count === 1 ? "A fault is" : `${count} faults are`} still waiting`}</h2>
   {#if count}<p>Closing undoes {count === 1 ? "it" : "them"}, so the app you are testing gets its usual answers again.</p>{/if}
-  {#each why as line (line)}<p><strong>{line}</strong></p>{/each}
   {#if !count && why.length}<p>A fault that is used up is still there, and closing takes it away.</p>{/if}
+  {#each why as line (line)}<p><strong>{line}</strong></p>{/each}
   {#if editing}<p>What you changed in an answer isn’t armed, and closing drops it.</p>{/if}
   <form method="dialog">
     <button class="main" type="button" onclick={undo} disabled={closing}>{closing ? "Closing…" : count ? `Undo ${them} and close` : editing ? "Drop it and close" : "Close it"}</button>

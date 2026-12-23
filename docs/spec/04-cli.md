@@ -9,7 +9,7 @@ One binary, `fault-proxy`. Every command that talks to a running daemon uses the
 | `fault-proxy status` | Health, CA fingerprint and the session summary |
 | `fault-proxy session new NAME [--save-run [--label LABEL]] [--port 0] [--peer P] [--source IP] [--rules file] [--seed N] [--ttl SECS] [--capture-bodies] [--no-cache] / list / end NAME... [--run-id ID] [--har file [--share]]` | Sessions: one per device or test. `--ttl` ends an idle session: no traffic, and no command that names it, also one that only looks (`session list` doesn't count; a wait counts for as long as it runs) (default 1800 s with only `--port`, which closes, else never): a device or browser still connected then carries on without its rules and write block. `end` saves the HAR from the same step, staged so an existing file is never left half-written; exits 1 if an expectation failed, 3 if a session could not be ended or the HAR not written |
 | `fault-proxy runs list` / `runs show ID` / `runs delete ID` | Manage [private runs](02-control-api.md#saved-runs). Use the ID from `session new --save-run` with `session end NAME --run-id ID`. An unconfirmed save exits 3 after printing the summary. |
-| `fault-proxy fail [METHOD] [PATH] FAULT [--host H] [--times N \| --until-undone] [--then-real] [--id NAME] [--print \| --json]` | Make a request [fail or be slow](#fail) without a file |
+| `fault-proxy fail [METHOD] [PATH] FAULT [--method M] [--host H] [--times N \| --until-undone] [--then-real] [--id NAME] [--print \| --json]` | Make a request [fail or be slow](#fail) without a file |
 | `fault-proxy arm FILE` / `disarm ID \| --all \| --check NAME` | Arm a rules document into the session (warnings say what it won't do in a running session); disarm. `--check` takes back an expectation |
 | `fault-proxy lint FILE` | Validate a rules document, fixtures included (no daemon). A mistake in its form is shown with its place in the file (inside a rule often the rule's first line), here and in `arm`, `session new` and `rules explain` |
 | `fault-proxy rules explain FILE METHOD URL [--header 'Name: value']... [--body JSON]` | Which rule would handle that request, and why the others don't (no daemon, no counters) |
@@ -78,6 +78,7 @@ Undo: fault-proxy --session app disarm fail-1
 - **A read with a path fails once,** and a path alone means a GET. If the session lets some writes through, it asks which method, as the app's own request could be a real one. A write, no connection and a whole host hold until you undo it: the next try would be real. `--times` and `--until-undone` change that. For a write the
   session lets through, `--times` needs `--then-real`.
 - **A path or list that is missing** is guessed from the newest requests only when you are at a terminal, and armed only when you say yes. In a script it is an error.
+- **A program names the method with `--method`,** and starts the path with `/`. Among the words, a method called `login`, `payment`, `error` or `slow` would be the fault of that name.
 - `--print` prints a rules document to keep, for `arm`. `--json` prints [the daemon's reply](02-control-api.md#one-fault-from-a-few-words).
 
 ## `flows --follow`

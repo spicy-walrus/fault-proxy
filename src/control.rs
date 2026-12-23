@@ -20,7 +20,7 @@ use tokio::net::TcpListener;
 
 use crate::proxy::{PrefixedIo, Shared};
 use crate::rules::{self, Expectation, Match, Rule};
-use crate::sessions::ClientMatch;
+use crate::sessions::{ClientMatch, Session};
 use crate::runs::{Recording, RunReceipt, Store};
 use crate::simulator;
 
@@ -927,36 +927,18 @@ async fn route(req: Request, c: &Control) -> Response {
                 (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return problem(StatusCode::BAD_REQUEST, e),
             };
             let deadline = now + Duration::from_millis(timeout_ms.min(120_000));
-            // This run: this session instance, since its last arm or reset (exact request start times), and with
-            // `since` given, after that flow too. A reset while waiting ends the wait: the next run isn't this one's.
+            // Since its last arm or reset (exact request start times), and with `since` given, after that flow too.
             let (instance, resets, armed) = {
                 let mut g = sessions!();
                 let s = session!(g, name);
                 (s.instance, s.engine.resets, s.engine.last_armed)
             };
-            loop {
-                let ids: Vec<u64> = {
-                    let mut g = sessions!();
-                    let Some(s) = g.by_instance_mut(instance) else {
-                        return problem(StatusCode::CONFLICT, format!("session {name} ended (or was replaced) while waiting"));
-                    };
-                    if s.engine.resets != resets {
-                        return problem(StatusCode::CONFLICT, format!("session {name} was reset while waiting"));
-                    }
-                    s.flows
-                        .iter()
-                        .filter(|f| filter.matches(f) && f.outcome != "throttled-pending" && f.started.is_some_and(|t| t >= armed) && s.flows.started_after(f, after))
-                        .map(|f| f.id)
-                        .collect()
-                };
-                if ids.len() as u64 >= count {
-                    return reply(StatusCode::OK, json!({"matched": ids.len(), "flows": ids}));
-                }
-                if Instant::now() >= deadline {
-                    return problem(StatusCode::REQUEST_TIMEOUT, format!("saw {} of {count} matching flows", ids.len()));
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+            let look = |s: &mut Session| {
+                let done = |f: &&crate::flows::Flow| filter.matches(f) && f.outcome != "throttled-pending" && f.started.is_some_and(|t| t >= armed) && s.flows.started_after(f, after);
+                let ids: Vec<u64> = s.flows.iter().filter(done).map(|f| f.id).collect();
+                if ids.len() as u64 >= count { Ok(json!({"matched": ids.len(), "flows": ids})) } else { Err(format!("saw {} of {count} matching flows", ids.len())) }
+            };
+            wait_until(shared, name, (instance, resets), deadline, look).await
         }
         (&Method::POST, ["v1", "sessions", name, "wait"]) => {
             let w: WaitBody = match serde_json::from_slice(&body) {
@@ -978,8 +960,6 @@ async fn route(req: Request, c: &Control) -> Response {
                 Some(Ok(ms)) => now.checked_sub(Duration::from_millis(ms)),
                 None => None,
             };
-            // The wait belongs to this session instance: if it ends (or another of the same name replaces it) while
-            // waiting, the wait ends too, and never counts the replacement's requests.
             let (instance, resets, since) = {
                 let mut g = sessions!();
                 let s = session!(g, name);
@@ -989,28 +969,34 @@ async fn route(req: Request, c: &Control) -> Response {
                 Ok(c) => c,
                 Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e),
             };
-            loop {
-                {
-                    let mut g = sessions!();
-                    let Some(s) = g.by_instance_mut(instance) else {
-                        return problem(StatusCode::CONFLICT, format!("session {name} ended (or was replaced) while waiting"));
-                    };
-                    if s.engine.resets != resets {
-                        return problem(StatusCode::CONFLICT, format!("session {name} was reset while waiting"));
-                    }
-                    counter.look(&s.engine);
-                }
+            let look = |s: &mut Session| {
+                counter.look(&s.engine);
                 let seen = counter.matched();
-                if seen >= w.count {
-                    return reply(StatusCode::OK, json!({"matched": seen}));
-                }
-                if Instant::now() >= deadline {
-                    return problem(StatusCode::REQUEST_TIMEOUT, format!("saw {seen} of {} matching requests", w.count));
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+                if seen >= w.count { Ok(json!({"matched": seen})) } else { Err(format!("saw {seen} of {} matching requests", w.count)) }
+            };
+            wait_until(shared, name, (instance, resets), deadline, look).await
         }
         _ => problem(StatusCode::NOT_FOUND, format!("no route {method} {path}")),
+    }
+}
+
+/// Ask `look` every 50 ms until it has an answer; past `deadline`, what it saw instead is a 408. Both only of `run`: this
+/// session instance (never another of the same name) and the resets it had, as the next run isn't this one's.
+async fn wait_until(shared: &Shared, name: &str, run: (u64, u64), deadline: Instant, mut look: impl FnMut(&mut Session) -> Result<Value, String>) -> Response {
+    loop {
+        let seen = match shared.sessions.lock() {
+            Ok(mut g) => match g.by_instance_mut(run.0) {
+                None => return problem(StatusCode::CONFLICT, format!("session {name} ended (or was replaced) while waiting")),
+                Some(s) if s.engine.resets != run.1 => return problem(StatusCode::CONFLICT, format!("session {name} was reset while waiting")),
+                Some(s) => look(s),
+            },
+            Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "sessions lock poisoned"),
+        };
+        match seen {
+            Ok(answer) => return reply(StatusCode::OK, answer),
+            Err(saw) if Instant::now() >= deadline => return problem(StatusCode::REQUEST_TIMEOUT, saw),
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
     }
 }
 

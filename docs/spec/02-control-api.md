@@ -352,8 +352,8 @@ request with that method, host and path. `body` is an edited copy of what `.../b
 - Numbers count as edited only when their value changed: an editor in JavaScript may write 10.0 as 10, and rounds integers past 2^53.
 - Without a kept copy only `status` can be changed: the session keeps no answers (409: turn `capture` on and make the app ask again), or
   the answer was not JSON, over 256 KB, compressed anyway, sent at a set speed (`down_kbps`), or came from another server or a rule.
-- With only `status`, a read keeps the API's body. A write gets the kept one, or an empty body when there is none. With a masked value in
-  the kept one it is a 422: send a `body` with that filled in too.
+- With only `status`, a read keeps the API's body. A write gets `{}` for a status of 400 or more, else the kept body, or an empty one when
+  there is none. With a masked value in the kept one that is a 422: send a `body` with that filled in too.
 - The query is not kept and the rule can't name a port, so a change meant for page 1 can reach page 2, or the same path on another port.
 - A session that lists other `targets` gets a 422: none of its rules would see this host.
 

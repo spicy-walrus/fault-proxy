@@ -27,7 +27,8 @@ pub fn rule(flow: &Flow, kept: Option<&Captured>, body: Option<Value>, status: O
     });
     let mut times = armed.then_some(1);
     let action = if crate::engine::is_write(method) {
-        let body = body.or_else(|| kept.map(|k| k.body.clone()));
+        // Asked for an error alone: the answer of a success is none, and it may hide values.
+        let body = body.or_else(|| if status.is_some_and(|s| s >= 400) { Some(json!({})) } else { kept.map(|k| k.body.clone()) });
         no_mask(body.iter().map(|b| (String::new(), b)))?;
         let status = status.unwrap_or(was);
         if status >= 400 {
@@ -483,10 +484,14 @@ mod tests {
         };
         let plain = kept(json!({"ok": true}));
         assert_eq!(answer(rule(&f, Some(&plain), Some(json!({"ok": false})), None, true).unwrap()), (Some(200), Some(json!({"ok": false}))));
-        assert_eq!(answer(rule(&f, Some(&plain), None, Some(500), true).unwrap()), (Some(500), Some(json!({"ok": true}))));
-        assert_eq!(answer(rule(&f, None, None, Some(500), true).unwrap()), (Some(500), None), "without a copy, the status alone");
         let hidden = kept(json!({"card": REDACTED}));
-        assert!(rule(&f, Some(&hidden), None, Some(500), true).unwrap_err().contains("fill in /card"));
+        for copy in [Some(&plain), Some(&hidden), None] {
+            assert_eq!(answer(rule(&f, copy, None, Some(400), true).unwrap()), (Some(400), Some(json!({}))), "the answer of a success is no error's");
+        }
+        assert_eq!(answer(rule(&f, Some(&plain), None, Some(399), true).unwrap()), (Some(399), Some(json!({"ok": true}))));
+        assert_eq!(answer(rule(&f, None, None, Some(201), true).unwrap()), (Some(201), None), "without a copy, the status alone");
+        assert!(rule(&f, Some(&hidden), None, Some(399), true).unwrap_err().contains("fill in /card"));
+        assert!(rule(&f, Some(&hidden), Some(json!({"card": REDACTED})), Some(500), true).unwrap_err().contains("fill in /card"), "a body that was sent is served");
         assert!(rule(&f, Some(&hidden), Some(json!(REDACTED)), None, true).unwrap_err().ends_with("fill in /"));
         assert!(rule(&f, Some(&hidden), Some(json!({"card": "typed"})), None, true).is_ok());
         let large = kept(json!({"id": 9007199254740993u64, "n": 1}));

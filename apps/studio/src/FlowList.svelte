@@ -97,6 +97,14 @@
     follow = false;
   }
 
+  /** Bring a row to the middle, and stop following. */
+  export function bring(id: number) {
+    const y = Math.max(0, find(rows, id) * ROW - height / 2);
+    hang(y);
+    follow = false;
+    scrollTo(y);
+  }
+
   function select(flow: Flow, open: boolean) {
     hold();
     onselect(flow, open);

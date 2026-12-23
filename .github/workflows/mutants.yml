@@ -37,6 +37,7 @@ jobs:
           echo "Compared with $(git log -1 --format='%h %s' "$base")"
           git diff "$base" HEAD > git.diff
           git diff --stat "$base" HEAD
+          [ -s git.diff ] || { echo "::error::Nothing differs, so nothing would be tested"; exit 1; }
       - run: rustup toolchain install # the version in rust-toolchain.toml
       - run: cargo install cargo-mutants --version 27.1.0 --locked
       # A mutant that only runs out of time counts as detected (exit 3 passes): it hangs the tests, as an endless loop does. Exit 3 also

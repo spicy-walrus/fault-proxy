@@ -754,7 +754,8 @@ fn text_from_a_device_never_ends_up_in_a_command_to_paste() {
     assert_eq!(proxies.len(), 2);
     b.ok(&d, &["session", "new", "a", "--port", "0"]);
     std::fs::write(state.join(hostile), "").unwrap();
-    b.ok(&d, &["device", "attach", hostile, "--session", "a"]);
+    let said = b.ok(&d, &["device", "attach", hostile, "--session", "a"]);
+    assert!(said.trim_end().ends_with("undo: fault-proxy device detach 'a$(touch P1)'"), "{said}");
     b.ok(&d, &["session", "end", "a"]);
     let left = b.checks(&d, "attached_device");
     assert_eq!(left[0]["run"][4], hostile, "a program can still run it, without a shell");
@@ -768,7 +769,8 @@ fn the_fix_works_for_a_serial_that_looks_like_an_option() {
     let b = Bench::new("option", &["-h"]);
     let d = b.serve();
     b.ok(&d, &["session", "new", "a", "--port", "0"]);
-    b.ok(&d, &["device", "attach", "--session", "a", "--", "-h"]);
+    let said = b.ok(&d, &["device", "attach", "--session", "a", "--", "-h"]);
+    assert!(said.trim_end().ends_with("undo: fault-proxy device detach -- -h"), "{said}");
     b.ok(&d, &["session", "end", "a"]);
     let run: Vec<String> = serde_json::from_value(b.checks(&d, "attached_device")[0]["run"].clone()).unwrap();
     b.ok(&d, &run[1..].iter().map(String::as_str).collect::<Vec<_>>());

@@ -366,7 +366,7 @@ fn undo(e: &Entry) -> Result<Option<String>> {
         // What an attach cut off before its link left. Android's own files have no such name.
         adb(&e.serial, &["shell", &format!("rm -f {f}{STAGED}*")])?;
         let read = read_slot(&e.serial, f)?;
-        let check = |why: &str| format!("{f} left in place ({why}); the device may still trust it. To see whose it is: adb -s {s} shell cat {f} | openssl x509 -noout -subject -fingerprint -sha256", s = e.serial);
+        let check = |why: &str| format!("{f} left in place ({why}); the device may still trust it. To see whose it is: adb -s {s} shell cat {f} | openssl x509 -noout -subject -fingerprint -sha256", s = crate::flows::for_shell(&e.serial));
         note = if !e.ca_placed && ca_slot(&read, "") != Slot::Free {
             Some(check("fault-proxy's install was never confirmed"))
         } else if removable(&read, e.ca_cert.as_deref()) {

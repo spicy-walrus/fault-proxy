@@ -4171,7 +4171,7 @@
         "type": "integer"
       },
       "warnings": {
-        "description": "Its rules that are never served, and why.",
+        "description": "The hosts that came along with the first target, and its rules that are never served, and why.",
         "items": {
           "type": "string"
         },

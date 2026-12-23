@@ -1010,7 +1010,7 @@ export interface TargetsReply {
   targets: string[];
   targets_rev: number;
   /**
-   * Its rules that are never served, and why.
+   * The hosts that came along with the first target, and its rules that are never served, and why.
    */
   warnings: string[];
 }

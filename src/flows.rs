@@ -383,13 +383,17 @@ impl FlowLog {
     }
 }
 
+/// One argument of a command that somebody will paste, whatever is in it.
+pub fn for_shell(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
 impl Flow {
     /// A cURL command that repeats this request's method and URL. Headers and bodies are not kept (safety
     /// model §5), so add any the API needs; None for a connection-only flow.
     pub fn curl(&self) -> Option<String> {
-        let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
         // -g: brackets and braces in a path are literal, not curl ranges.
-        Some(format!("curl -g -X {} {}", quote(self.method.as_deref()?), quote(&self.url()?)))
+        Some(format!("curl -g -X {} {}", for_shell(self.method.as_deref()?), for_shell(&self.url()?)))
     }
 
     /// The request's URL (HTTPS, with the port when it isn't 443), without the query string, which flows never

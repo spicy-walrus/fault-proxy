@@ -390,6 +390,11 @@ fn kept_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Whether two patterns are for the very same hosts, in whatever spelling.
+pub(crate) fn same_host(a: &str, b: &str) -> bool {
+    host_matches(a, b) && host_matches(b, a)
+}
+
 /// These host patterns, each once, without those that another covers.
 fn widest(mut hosts: Vec<&str>) -> Vec<&str> {
     hosts.sort_unstable();
@@ -716,11 +721,12 @@ impl Engine {
 
     /// What arming `doc` into this running session would not do, in words: the session keeps its own targets and
     /// write allowances (they are set when it is created), and a rule this session will never see is no fault.
-    pub fn arm_warnings(&self, doc: &crate::rules::Document) -> Vec<String> {
+    /// `name`: the session's.
+    pub fn arm_warnings(&self, doc: &crate::rules::Document, name: &str) -> Vec<String> {
         let mut out = Vec::new();
         let new_targets: Vec<&String> = doc.targets.iter().filter(|t| !self.targets.iter().any(|x| x.eq_ignore_ascii_case(t))).collect();
         if !new_targets.is_empty() {
-            out.push(format!("targets not applied: {new_targets:?} (a running session keeps its own: add one with `fault-proxy read HOST`)"));
+            out.push(format!("targets not applied: {new_targets:?} (a running session keeps its own: add one with `fault-proxy --session={name} read HOST`)"));
         }
         if !doc.allow_writes.is_empty() {
             out.push("allow_writes not applied (a running session keeps its write allowances; create the session with this document to use them)".into());
@@ -814,34 +820,32 @@ impl Engine {
         &self.targets
     }
 
-    /// The target that is `host`, in whatever spelling.
-    pub fn target(&self, host: &str) -> Option<usize> {
-        self.targets.iter().position(|t| host_matches(t, host) && host_matches(host, t))
+    /// Whether `host` itself is a target, in whatever spelling.
+    pub fn has_target(&self, host: &str) -> bool {
+        self.targets.iter().any(|t| same_host(t, host))
     }
 
     /// Read `host` from now on. Gives what the list has gained. With the first target it takes in every host that a rule names, over or
     /// not: they were read for that alone, and with a list of its own a session reads no other.
     pub fn add_target(&mut self, host: &str) -> Vec<String> {
-        if self.target(host).is_some() {
+        if self.has_target(host) {
             return Vec::new();
         }
         let had = self.targets.len();
         if had == 0 {
             self.targets = self.hosts();
         }
-        if self.target(host).is_none() {
+        if !self.has_target(host) {
             self.targets.push(host.to_string());
         }
         self.list_changed();
         self.targets[had..].to_vec()
     }
 
-    /// Take the target `host` away. Without any left, the hosts that its rules name are read again.
-    pub fn remove_target(&mut self, host: &str) -> bool {
-        let Some(i) = self.target(host) else { return false };
-        self.targets.remove(i);
+    /// Take the target `host` away, in every spelling. Without any left, the hosts that its rules name are read again.
+    pub fn remove_target(&mut self, host: &str) {
+        self.targets.retain(|t| !same_host(t, host));
         self.list_changed();
-        true
     }
 
     /// Its targets, or which rules are armed: what adding or taking away a target does depends on both.

@@ -85,6 +85,10 @@ pub struct SessionInfo {
     pub flows: u64,
     /// Requests a rule answered, changed, slowed or failed since the session was created or last reset.
     pub faults_served: u64,
+    /// Another number than before: its rules or their counts have changed. Not for one whose `window_ms` runs out.
+    pub rules_rev: u64,
+    /// Another number than before: a flow was recorded or finished, or the session reset. Not for a request without an answer yet.
+    pub flows_rev: u64,
     /// When the session started, in milliseconds since the Unix epoch. A flow's or mark's `at_ms` counts from here.
     pub started_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -162,7 +166,7 @@ impl Sessions {
     pub fn list(&self, now: Instant) -> Vec<SessionInfo> {
         self.map
             .values()
-            .map(|s| SessionInfo { name: s.name.clone(), client: s.client.clone(), rules: s.engine.rules().len(), armed: s.engine.armed(now), flows: s.flows.summary().total, faults_served: s.flows.faults_served(), started_ms: s.flows.started_unix_ms(), ttl_secs: s.ttl.map(|t| t.as_secs()), run_id: s.engine.recording.as_ref().map(|r| r.id.clone()) })
+            .map(|s| SessionInfo { name: s.name.clone(), client: s.client.clone(), rules: s.engine.rules().len(), armed: s.engine.armed(now), flows: s.flows.summary().total, faults_served: s.flows.faults_served(), rules_rev: s.engine.rules_rev, flows_rev: s.flows.rev(), started_ms: s.flows.started_unix_ms(), ttl_secs: s.ttl.map(|t| t.as_secs()), run_id: s.engine.recording.as_ref().map(|r| r.id.clone()) })
             .collect()
     }
 

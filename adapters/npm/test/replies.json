@@ -3926,12 +3926,24 @@
             "minimum": 0,
             "type": "integer"
           },
+          "flows_rev": {
+            "description": "Another number than before: a flow was recorded or finished, or the session reset. Not for a request without an answer yet.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "name": {
             "type": "string"
           },
           "rules": {
             "description": "Every rule in the session, used-up ones included.",
             "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rules_rev": {
+            "description": "Another number than before: its rules or their counts have changed. Not for one whose `window_ms` runs out.",
+            "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
@@ -3962,6 +3974,8 @@
           "armed",
           "flows",
           "faults_served",
+          "rules_rev",
+          "flows_rev",
           "started_ms"
         ],
         "type": "object"

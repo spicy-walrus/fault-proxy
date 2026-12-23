@@ -86,7 +86,7 @@ this lists `show` in `/v1/health`'s `features`.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/sessions` | List: `name`, `client`, `rules` (all of them, used-up ones too), `armed` (those that can still handle a request), `flows`, [`faults_served`](#counts-and-clocks), [`started_ms`](#counts-and-clocks), `ttl_secs`, `run_id` when recording. Reading it keeps no session alive |
+| GET | `/v1/sessions` | List: `name`, `client`, `rules` (all of them, used-up ones too), `armed` (those that can still handle a request), `flows`, [`faults_served`](#counts-and-clocks), [`rules_rev`, `flows_rev`](#counts-and-clocks), [`started_ms`](#counts-and-clocks), `ttl_secs`, `run_id` when recording. Reading it keeps no session alive |
 | POST | `/v1/sessions` | Create `{name, client?: {wireguard_peer?, source?, port?}, seed?, document?, ttl_secs?, save_run?, label?, capture_bodies?, no_cache?, redact?}`; `port` opens a proxy listener for the session (0 = any free port, returned), closed when it ends; `seed` is at most 2^53 - 1, so every JSON client sends it exactly; `ttl_secs` ends it after that long idle: no traffic, and no call to `/v1/sessions/{id}` or below, a GET included; a wait and an open [stream](#following-flows) count for as long as they run (0 = never; default 1800 for a session with only a `port`, which closes, else never), and a device or browser still connected then goes on in `default`, without its rules and write block; `capture_bodies` keeps masked JSON answers, `no_cache` stops the app from caching a target's answers, `redact` lists more names to mask; 409 if the name, client or port is taken. → `{name, port, run_id?, capture_turn?, warnings?}` (`warnings`: about the document, as in `scenarios`) |
 | GET | `/v1/sessions/{id}` | Its `targets`, rule counts, expectation status, `started_ms`, `run_id` when recording, `write_block`, `no_cache`, `capture_bodies` |
 | DELETE | `/v1/sessions/{id}` | End: returns the session summary, with `passed` and `requests` as in [`verify`](#waiting-and-asserting), and disarms its rules. `?har=1` adds `har`, built in the same step from the same flow log: the summary counts every flow since the session was created or last reset, the HAR holds the request flows still kept (the newest 10,000; connection-only ones have no request line). `&share=1` makes it share-safe as for `/har`. A paced flow still streaming at the end shows as `throttled-pending` |
@@ -104,6 +104,9 @@ forwards the request unchanged, unless it is a write: those need that session's 
   last reset. A block rule counts. A missing write grant, a plain pass-through, a reroute on its own or a backend
   failure does not count. A delayed reroute counts because the rule slowed it down, and so
   does a request the app abandoned (or that was dropped) once a rule had held it back.
+- **`rules_rev` and `flows_rev`** say whether there is something new, so that a program can watch many sessions with this one list. Compare them for
+  different, not greater. `rules_rev` changes when a rule is armed, disarmed or matched, and at a reset; not when a `window_ms` runs out by itself. `flows_rev`
+  changes when a flow is recorded or finished, and at a reset; not for a request that has no answer yet.
 - **`started_ms`** is when the session started, in milliseconds since the Unix epoch. `at_ms` in a flow and in a mark
   counts from it, so `started_ms + at_ms` is the clock time. A reset doesn't move it. shortcut: `at_ms` follows the
   machine's steady clock, so after a sleep or a clock change the sum can be off by that much; compare `at_ms` values.

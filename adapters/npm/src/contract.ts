@@ -898,11 +898,19 @@ export interface SessionInfo {
    */
   faults_served: number;
   flows: number;
+  /**
+   * Another number than before: a flow was recorded or finished, or the session reset. Not for a request without an answer yet.
+   */
+  flows_rev: number;
   name: string;
   /**
    * Every rule in the session, used-up ones included.
    */
   rules: number;
+  /**
+   * Another number than before: its rules or their counts have changed. Not for one whose `window_ms` runs out.
+   */
+  rules_rev: number;
   /**
    * The run being recorded: ending the session needs it.
    */

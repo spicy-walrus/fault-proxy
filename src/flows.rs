@@ -139,10 +139,10 @@ impl Kept {
     }
 }
 
-/// Numbers every change in the daemon, whatever its session, so a log made later (after a reset, or for a new session of
+/// Numbers every change in the daemon, to flows or to rules, whatever its session, so a log made later (after a reset, or for a new session of
 /// the same name) starts above every cursor handed out before it. It starts from the clock (microseconds, well under
 /// 2^53), so a restarted daemon does too. Two sessions live at once share the range: a cursor says nothing of whose it is.
-fn next_change() -> u64 {
+pub(crate) fn next_change() -> u64 {
     static LAST: std::sync::LazyLock<AtomicU64> = std::sync::LazyLock::new(|| {
         AtomicU64::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64))
     });
@@ -279,6 +279,11 @@ impl FlowLog {
     /// `t` on the clock of a flow's `at_ms`: milliseconds since the session started.
     pub fn at_ms(&self, t: Instant) -> u64 {
         t.duration_since(self.started).as_millis() as u64
+    }
+
+    /// The number of the last change: a row recorded or finished, or a reset.
+    pub fn rev(&self) -> u64 {
+        self.kept.last
     }
 
     pub fn started_unix_ms(&self) -> u64 {

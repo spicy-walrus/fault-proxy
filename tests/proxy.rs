@@ -5907,3 +5907,41 @@ async fn what_came_before_the_mark_is_not_named_as_come_instead() {
     assert!(none.contains("No request was read since"), "{none}");
     assert!(some.contains("GET /slow/new has no answer yet") && !some.contains("old"), "{some}");
 }
+
+#[tokio::test]
+async fn the_list_of_sessions_tells_when_there_is_something_new() {
+    let h = harness("version: 1\ntargets: [localhost]\n", false).await;
+    let of = async |name: &str| {
+        let all = h.control.ok("GET", "/v1/sessions", None).await.unwrap();
+        let s = all["sessions"].as_array().unwrap().iter().find(|s| s["name"] == name).unwrap().clone();
+        (s["rules_rev"].as_u64().unwrap(), s["flows_rev"].as_u64().unwrap())
+    };
+    const RULE: &str = r#"{"id": "a", "match": {"path": "/a"}, "respond": {"status": 503}, "limits": {"after": 1}}"#;
+    let on = "/v1/sessions/default";
+    let mut last = of("default").await;
+    assert_eq!(of("default").await, last, "looking changes nothing");
+    // What was done, and whether rules and rows are new after it.
+    for (what, rules, flows) in [("arm", true, false), ("skipped", true, true), ("used", true, true), ("none for it", false, true), ("disarm", true, false), ("the same again", true, false), ("look", false, false), ("nothing to disarm", false, false), ("reset", true, true), ("disarm all", true, false)] {
+        match what {
+            "arm" | "the same again" => drop(h.control.ok("POST", &format!("{on}/rules"), Some(RULE)).await.unwrap()),
+            "skipped" | "used" => drop(https(&h, &h.proxy_ca, &get("/a")).await.unwrap()),
+            "none for it" => drop(https(&h, &h.proxy_ca, &get("/other")).await.unwrap()),
+            "disarm" => drop(h.control.ok("DELETE", &format!("{on}/rules/a"), None).await.unwrap()),
+            "look" => drop(h.control.ok("GET", on, None).await.unwrap()),
+            "nothing to disarm" => assert_eq!(h.control.call("DELETE", &format!("{on}/rules/b"), None).await.unwrap().0, 404),
+            "reset" => drop(h.control.ok("POST", &format!("{on}/reset"), None).await.unwrap()),
+            _ => drop(h.control.ok("DELETE", &format!("{on}/rules"), None).await.unwrap()),
+        }
+        let now = of("default").await;
+        assert_eq!((now.0 != last.0, now.1 != last.1), (rules, flows), "{what}");
+        last = now;
+    }
+    // Another session of the same name is told apart, though it did the same.
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        h.control.ok("POST", "/v1/sessions", Some(r#"{"name": "lane"}"#)).await.unwrap();
+        seen.push(of("lane").await);
+        h.control.ok("DELETE", "/v1/sessions/lane", None).await.unwrap();
+    }
+    assert!(seen[0].0 != seen[1].0 && seen[0].1 != seen[1].1, "{seen:?}");
+}

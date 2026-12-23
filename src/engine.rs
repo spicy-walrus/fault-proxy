@@ -356,6 +356,8 @@ pub struct Engine {
     pub last_armed: Instant,
     /// How many times the session was reset: a wait that started before a reset belongs to the run before it.
     pub resets: u64,
+    /// The number of the last change to its rules: armed, disarmed, matched, or their counts reset.
+    pub rules_rev: u64,
     /// The last reset: a request that began before it is none of this run's.
     reset_at: Option<Instant>,
     /// Requests of this session's targets since it began or was last reset: what a verdict rests on.
@@ -462,6 +464,7 @@ impl Engine {
             recorded: 0,
             seen_bytes: 0,
             resets: 0,
+            rules_rev: crate::flows::next_change(),
             reset_at: None,
             requests: 0,
             seed,
@@ -545,6 +548,9 @@ impl Engine {
         // Everything checked: now change the engine.
         let new_ids = armed.iter().map(|a| a.id.clone()).collect();
         self.next_id = next;
+        if !armed.is_empty() {
+            self.rules_rev = crate::flows::next_change();
+        }
         self.rules.extend(armed);
         self.expectations.extend(expect);
         self.last_armed = now;
@@ -567,7 +573,11 @@ impl Engine {
         self.snapshot_rules(true, Some(id));
         let before = self.rules.len();
         self.rules.retain(|r| r.id != id);
-        self.rules.len() != before
+        let gone = self.rules.len() != before;
+        if gone {
+            self.rules_rev = crate::flows::next_change();
+        }
+        gone
     }
 
     /// Disarm rule `id` only if it is still the arming `arm` (see `arm_of`): a rule re-armed since is left alone.
@@ -589,6 +599,9 @@ impl Engine {
 
     pub fn disarm_all(&mut self) {
         self.snapshot_rules(true, None);
+        if !self.rules.is_empty() {
+            self.rules_rev = crate::flows::next_change();
+        }
         self.rules.clear();
     }
 
@@ -903,11 +916,13 @@ impl Engine {
             let probability = r.rule.limits.probability;
             match r.skip(now) {
                 Some(Skip::Expired | Skip::UsedUp) => continue, // evaluation moves on
-                Some(Skip::After) => {
+                after => {
                     self.rules[i].matches += 1;
-                    continue;
+                    self.rules_rev = crate::flows::next_change();
+                    if after.is_some() {
+                        continue;
+                    }
                 }
-                None => self.rules[i].matches += 1,
             }
             if let Some(p) = probability
                 && self.rng.next_f64() >= p
@@ -1117,6 +1132,7 @@ impl Engine {
     pub fn reset(&mut self, now: Instant) {
         self.resets += 1;
         self.reset_at = Some(now);
+        self.rules_rev = crate::flows::next_change();
         self.requests = 0;
         self.rng = SplitMix64(self.seed);
         self.seen.clear();

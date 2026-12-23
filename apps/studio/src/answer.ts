@@ -54,7 +54,7 @@ export function promise(c: Change, edits: number, hidden: string[], now: FlowExp
   if (!isWrite(c.method)) {
     const what = [edits && times(edits, "change"), status && `status ${status}`].filter(Boolean).join(" and ");
     if (!what) return { text: "Nothing is changed yet.", after: "", possible: false };
-    const text = c.to ? `The next ${which} gets the answer of ${c.to} with ${what}. That server is called, not the real API.` : `The next ${which} gets the real answer with ${what}. The real API is called.`;
+    const text = c.to ? `The next ${which} gets the answer of ${c.to} with ${what}. That server is called.` : `The next ${which} gets the real answer with ${what}. The real API is called.`;
     return { text, after: after(c.method, now), possible: true };
   }
   const error = (status ?? c.was) >= 400;

@@ -53,7 +53,7 @@ stops being JSON.
   something on the server is answered by zesty and not sent, so there the sheet names the ones to fill in.
 - Such a request changed to an error stays so until it is undone, because an app may try again by itself. The sheet says so. An error alone is sent with
   an empty answer, so that nothing hidden has to be filled in.
-- A request that a rule sends to another server gets that server's answer changed, and the sheet says that the real API isn't called.
+- A request that a rule sends to another server gets that server's answer changed, and the sheet says which server is called. It doesn't say that the real API isn't: it may be the same one.
 - An edit is dropped only after a question, closing the window included; Cancel, beside Arm, doesn't ask. It stays when the session is reset or
   zesty is restarted, but can't be armed then: flow numbers begin again, so its number may be another request's. Before it arms an edit the app
   checks that the flow still has the edit's method, host and path.
@@ -63,9 +63,16 @@ stops being JSON.
 **Closing undoes it.** Closing the window or choosing Quit takes back every fault this copy of the app armed, and asks first if one is still
 waiting. Closing again while it asks counts as a yes, for the faults it asked about and no other. Quit from the Dock and logging out can't be asked
 about: they undo it straight away, except a fault that keeps a write from the real API, or may. That one stays armed, and the next start asks.
-**What the app doesn't know, it doesn't undo unasked.** If zesty doesn't answer in time or gives an error, or is too old to say what undoing lets out
+**What the app doesn't know, it doesn't undo unasked.** If zesty doesn't answer in time or gives an error or something that isn't zesty's, or is too old to say what undoing lets out
 (before `says`), the app asks with a general sentence, "Undone, a write may reach the real API.", and says why it can't tell more. If nothing listens
 there any more, no rule is left, and the window just closes.
+**An undo without that warning is zesty's decision.** Two rules may keep a write in only together, and two copies of the app may undo one each at the same
+moment. So wherever nobody was told that a write may get out, on quitting, tidying up or an Undo without a question, the app sends `if_safe=1`: refused
+if undoing it could let a write reach the real API, as far as the session shows, and looked at and undone in one step. A refused one stays armed and in the
+list; Undo in the window then asks with zesty's reason, otherwise closing or the next start does. The app first looks for `disarm_if_safe` in zesty's
+features, as one that doesn't know the question would pass over it; there the rule stays armed. What is done with goes one after another.
+**A rule is this window's only by session, id and arm together.** The same id in another session, or armed again by somebody else, is not its own: it is
+shown and undone as somebody's, and closing leaves it. A request tells only the rule's id, so "yours" in the list goes by session and id.
 If that isn't possible, because the app crashed or zesty didn't answer in time, the next opening shows what was left, with Undo. A fault still
 on its way to zesty is waited for, and one that got no answer stays on the list for a minute, as it may yet be armed.
 
@@ -287,7 +294,7 @@ text colour, so it stands out on any background. An outcome the app doesn't know
 | rewritten | `rewritten` | A real answer, changed on the way back | Two halves, slipped | `--srv` |
 | rewrite skipped | `rewrite-skipped` | The change could not be made, so the app got the real answer, untouched | Two halves, not slipped, outline | `--srv` |
 | rewrite failed | `rewrite-failed` | The change could not be made, and the rule says to fail then: the app got a 502 | One half left, the other crossed out | `--srv` |
-| rerouted | `rerouted` | A rule sent it to another server instead of the real API | Turning arrow | `--srv` |
+| rerouted | `rerouted` | A rule sent it to the server that it names | Turning arrow | `--srv` |
 | slowed | `throttled` | A real answer, sent slowly | Drop | `--thr` |
 | slowing | `throttled-pending` | A real answer, being sent slowly now | Drop, dripping | `--thr` |
 | slowed, cut short | `throttled-incomplete` | The slow answer ended early: the app left, or the server broke off | Drop, sliced off above a dotted outline | `--thr` |

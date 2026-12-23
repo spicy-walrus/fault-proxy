@@ -5880,7 +5880,13 @@ async fn undoing_a_rule_says_when_its_host_is_no_longer_read() {
 #[tokio::test]
 async fn a_drip_the_app_broke_off_is_told_from_a_whole_one() {
     let h = harness(&format!("{TARGET}rules:\n  - {{ id: drip, match: {{ path: /v1/items }}, fail: {{ kind: slow_body, bytes_per_sec: 20 }} }}\n"), false).await;
-    let _ = tokio::time::timeout(Duration::from_millis(400), https(&h, &h.proxy_ca, &get("/v1/items"))).await.unwrap_err();
+    // The app leaves once the drip has begun, however long it took to connect.
+    let begun = async { while h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap()["flows"][0]["outcome"] != "failed:slow_body-pending" { tokio::time::sleep(Duration::from_millis(5)).await } };
+    let request = get("/v1/items");
+    tokio::select! {
+        whole = https(&h, &h.proxy_ca, &request) => panic!("it was to take longer: {whole:?}"),
+        () = begun => {}
+    }
     let seen = h.control.ok("POST", "/v1/sessions/default/flows/wait?rule=drip", None).await.unwrap();
     assert_eq!(seen["rows"][0]["outcome"], "failed:slow_body-incomplete", "{seen}");
     assert_eq!(h.control.call("POST", "/v1/sessions/default/flows/wait?outcome=failed:slow_body&timeout_ms=20", None).await.unwrap().0, 408);

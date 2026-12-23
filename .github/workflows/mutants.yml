@@ -6,10 +6,12 @@ permissions: { contents: read }
 jobs:
   in-diff:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
-    # A mutant takes ~47 s on a fast laptop (a rebuild and the whole suite), and a large branch has 500: sixteen shards side
-    # by side, about 32 mutants each. Dealt out in turn: a Simulator mutant takes far longer than an engine one, and in blocks
-    # the slowest shards took over 50 minutes, the middle one 31.
+    timeout-minutes: 120
+    # On GitHub a mutant takes about a minute: 32 to 40 seconds of rebuilding, then tests until one fails. A large branch has 830,
+    # so 52 a shard: about an hour, the slowest shard 70 minutes. At most 20 jobs run at once, so sixteen leaves the other checks
+    # room. Dealt out in turn: a Simulator mutant takes far longer than an engine one, and in blocks the slowest shards took over
+    # 50 minutes, the middle one 31.
+    env: { CARGO_PROFILE_DEV_DEBUG: 0, CARGO_PROFILE_TEST_DEBUG: 0 } # less to write and link
     strategy:
       fail-fast: false
       matrix: { shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] }
@@ -21,11 +23,13 @@ jobs:
         run: git diff "origin/${BASE_REF}.." | tee git.diff
       - run: rustup toolchain install # the version in rust-toolchain.toml
       - run: cargo install cargo-mutants --version 27.1.0 --locked
+      # The whole suite takes about 70 seconds here, and it has to fit in the limit without a mutant too. If it no longer does, make the
+      # slow tests quicker first: every mutant pays for them.
       # Exit 3 is timeouts: a mutant that hangs the tests was detected (an endless loop), not missed. But it is also 3 when some
       # were missed besides, so the list decides.
       - run: |
           code=0
-          cargo mutants --no-shuffle --in-diff git.diff --timeout 120 --sharding round-robin --shard ${{ matrix.shard }}/16 || code=$?
+          cargo mutants --no-shuffle --in-diff git.diff --timeout 180 --sharding round-robin --shard ${{ matrix.shard }}/16 || code=$?
           cat mutants.out/missed.txt || true
           [ "$code" -eq 0 ] || { [ "$code" -eq 3 ] && [ ! -s mutants.out/missed.txt ]; }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

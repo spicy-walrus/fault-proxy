@@ -706,9 +706,15 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     let head = method == "HEAD";
     let whole = !head && !parts.headers.contains_key(header::RANGE);
     let plain = whole && matches!(&decision, Decision::Rule { action, .. } if works_on_text(action));
-    // Only JSON it can read is kept.
-    let kept = whole && capture && matches!(&decision, Decision::Forward | Decision::Rule { action: Action::Pass(_), .. });
-    if plain || kept {
+    // Capture keeps the API's own answers, late ones too. Not at a set speed: a copy needs an answer that isn't compressed, and
+    // that is a longer one.
+    let copied = capture && match &decision {
+        Decision::Forward | Decision::Rule { action: Action::Pass(_), .. } => true,
+        Decision::Rule { action: Action::Throttle(t), .. } => t.down_kbps.is_none(),
+        Decision::Rule { action: Action::Forward(fw), .. } => fw.rewrite.is_none(),
+        _ => false,
+    };
+    if plain || whole && copied {
         parts.headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
     }
     if let Decision::Rule { from_flow: true, .. } = &decision {
@@ -753,6 +759,38 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         _ => (None, false, false),
     };
     let mut unanswered = Unanswered { flow: Some(flow(None, "abandoned", rule)), before, after, progress: progress.clone(), abort, shared: shared.clone(), session, started };
+    // Records the API's answer, and keeps a copy of it where it is one to keep.
+    let record = |resp: Response, flow: NewFlow| -> Response {
+        if !copied || !crate::capture::worth_buffering(resp.headers()) {
+            shared.record(session, flow, started);
+            return resp;
+        }
+        let status = resp.status().as_u16();
+        // Capture on: the body streams on unchanged while a copy of at most MAX_BODY_BYTES is kept; a
+        // complete JSON copy is redacted (with the keys current then) and stored in this flow's instance.
+        let (parts, body) = resp.into_parts();
+        let Some(id) = shared.record(session, flow, started) else {
+            return Response::from_parts(parts, body);
+        };
+        let (shared, host, method, path) = (shared.clone(), host.clone(), method.clone(), path.clone());
+        let store = move |bytes: Bytes| {
+            // Keys read under the lock, redaction done outside it (every proxied request needs that lock).
+            let keys = shared.sessions.lock().ok().and_then(|mut s| Some(s.by_instance_mut(session)?.redact.clone()));
+            let Some(keys) = keys else { return };
+            let Some(first) = crate::capture::redact_json(&bytes, &keys) else { return };
+            if let Ok(mut s) = shared.sessions.lock()
+                && let Some(s) = s.by_instance_mut(session)
+                && s.capturing() // turned off meanwhile: nothing more is kept
+                && s.flows.get(id).is_some()
+            {
+                // Keys added while this ran (a scenario armed): redact again with them, rarely, under the lock.
+                let (json, redacted) = if s.redact == keys { Some(first) } else { crate::capture::redact_json(&bytes, &s.redact) }.unwrap_or_default();
+                s.captures.push(crate::capture::Captured { flow: id, host, method, path, status, body: json, redacted });
+            }
+        };
+        let expected = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse().ok());
+        Response::from_parts(parts, tee(body, crate::capture::MAX_BODY_BYTES, expected, store))
+    };
     let upstream_error = |e: BoxError, rule: Option<&str>| -> Result<Response, BoxError> {
         if write && e.has_cause::<EndedWrite>() {
             return Ok(ended_reply());
@@ -839,35 +877,8 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             let resp = forward(reusable).await;
             match resp {
                 Ok(resp) => {
-                    let status = resp.status().as_u16();
-                    if !capture || !crate::capture::worth_buffering(resp.headers()) {
-                        shared.record(session, flow(Some(status), "forwarded", rule.as_deref()), started);
-                        return Ok(resp);
-                    }
-                    // Capture on: the body streams on unchanged while a copy of at most MAX_BODY_BYTES is kept; a
-                    // complete JSON copy is redacted (with the keys current then) and stored in this flow's instance.
-                    let (parts, body) = resp.into_parts();
-                    let Some(id) = shared.record(session, flow(Some(status), "forwarded", rule.as_deref()), started) else {
-                        return Ok(Response::from_parts(parts, body));
-                    };
-                    let (shared, host, method, path) = (shared.clone(), host.clone(), method.clone(), path.clone());
-                    let store = move |bytes: Bytes| {
-                        // Keys read under the lock, redaction done outside it (every proxied request needs that lock).
-                        let keys = shared.sessions.lock().ok().and_then(|mut s| Some(s.by_instance_mut(session)?.redact.clone()));
-                        let Some(keys) = keys else { return };
-                        let Some(first) = crate::capture::redact_json(&bytes, &keys) else { return };
-                        if let Ok(mut s) = shared.sessions.lock()
-                            && let Some(s) = s.by_instance_mut(session)
-                            && s.capturing() // turned off meanwhile: nothing more is kept
-                            && s.flows.get(id).is_some()
-                        {
-                            // Keys added while this ran (a scenario armed): redact again with them, rarely, under the lock.
-                            let (json, redacted) = if s.redact == keys { Some(first) } else { crate::capture::redact_json(&bytes, &s.redact) }.unwrap_or_default();
-                            s.captures.push(crate::capture::Captured { flow: id, host, method, path, status, body: json, redacted });
-                        }
-                    };
-                    let expected = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse().ok());
-                    Ok(Response::from_parts(parts, tee(body, crate::capture::MAX_BODY_BYTES, expected, store)))
+                    let flow = flow(Some(resp.status().as_u16()), "forwarded", rule.as_deref());
+                    Ok(record(resp, flow))
                 }
                 Err(e) => upstream_error(e, rule.as_deref()),
             }
@@ -909,16 +920,15 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 };
                 let bodyless = method == "HEAD" || matches!(resp.status().as_u16(), 100..=199 | 204 | 304);
                 let paced = t.down_kbps.filter(|_| !bodyless);
+                let Some(kbps) = paced else {
+                    let flow = flow(Some(resp.status().as_u16()), "throttled", Some(&rule_id));
+                    return Ok(record(resp, flow));
+                };
                 // A transfer that did not complete says so.
-                let outcome = if paced.is_some() { "throttled-pending" } else { "throttled" };
-                let recorded = shared.record(session, flow(Some(resp.status().as_u16()), outcome, Some(&rule_id)), started);
-                match (paced, recorded) {
-                    (Some(kbps), Some(id)) => {
-                        let rate = crate::rules::kbps_to_bytes_per_sec(kbps);
-                        Ok(sent_slowly(resp, rate, Duration::ZERO, &shared, (session, id, started), ["throttled-pending", "throttled", "throttled-incomplete"]))
-                    }
-                    _ => Ok(resp),
-                }
+                let recorded = shared.record(session, flow(Some(resp.status().as_u16()), "throttled-pending", Some(&rule_id)), started);
+                let Some(id) = recorded else { return Ok(resp) };
+                let rate = crate::rules::kbps_to_bytes_per_sec(kbps);
+                Ok(sent_slowly(resp, rate, Duration::ZERO, &shared, (session, id, started), ["throttled-pending", "throttled", "throttled-incomplete"]))
             }
             Action::Forward(fw) => {
                 tokio::time::sleep(Duration::from_millis(fw.delay_ms)).await;
@@ -946,8 +956,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 let outcome = if to.is_some() && outcome == "forwarded" { "rerouted" } else { outcome };
                 let delayed = fw.delay_ms > 0 || fw.response_delay_ms > 0;
                 let flow = flow(Some(resp.status().as_u16()), outcome, Some(&rule_id));
-                shared.record(session, NewFlow { delayed, reason: reason.or(flow.reason), ..flow }, started);
-                Ok(resp)
+                Ok(record(resp, NewFlow { delayed, reason: reason.or(flow.reason), ..flow }))
             }
             Action::Fail(f) if f.kind == FailKind::SlowBody => {
                 let resp = match forward(None).await {
@@ -1321,7 +1330,8 @@ pub fn rewrite_body(body: &[u8], rw: &Rewrite) -> Result<Vec<u8>> {
     for s in &rw.set {
         *doc.pointer_mut(&s.pointer).with_context(|| format!("pointer {} not found", s.pointer))? = s.value.clone();
     }
-    Ok(serde_json::to_vec(&doc)?)
+    // On several lines if it came so, for whoever reads it in a browser.
+    Ok(if body.trim_ascii().contains(&b'\n') { serde_json::to_vec_pretty(&doc)? } else { serde_json::to_vec(&doc)? })
 }
 
 fn merge_patch(target: &mut Value, patch: &Value) {
@@ -1331,12 +1341,9 @@ fn merge_patch(target: &mut Value, patch: &Value) {
                 *target = Value::Object(Default::default());
             }
             if let Value::Object(t) = target {
-                for (k, v) in p {
-                    if v.is_null() {
-                        t.remove(k);
-                    } else {
-                        merge_patch(t.entry(k.clone()).or_insert(Value::Null), v);
-                    }
+                t.retain(|k, _| !p.get(k).is_some_and(Value::is_null));
+                for (k, v) in p.iter().filter(|(_, v)| !v.is_null()) {
+                    merge_patch(t.entry(k.clone()).or_insert(Value::Null), v);
                 }
             }
         }

@@ -125,7 +125,7 @@ impl Edit {
     fn compare(&mut self, at: &mut Vec<String>, old: &Value, new: &Value, in_list: bool) -> Result<(), String> {
         match (old, new) {
             _ if alike(old, new) => {}
-            (Value::Object(o), Value::Object(n)) if !in_list || o.keys().eq(n.keys()) => {
+            (Value::Object(o), Value::Object(n)) if !in_list || o.len() == n.len() && o.keys().all(|k| n.contains_key(k)) => {
                 for key in o.keys().filter(|k| !n.contains_key(*k)) {
                     self.exists(at, key, true);
                     self.patch(at, key, Value::Null);
@@ -405,10 +405,19 @@ mod tests {
         };
         assert_eq!(checks(json!({"a": 1}), json!({"a": 2})), Vec::<String>::new(), "no list, nothing to mistake");
         assert_eq!(checks(json!([1, 2]), json!([1, 3])), ["/1 is there", "/2 is not", "/1 = 2"]);
+        let sets = |old: Value, new: Value| {
+            let mut e = Edit::default();
+            e.compare(&mut Vec::new(), &old, &new, false).unwrap();
+            e.set.into_iter().map(|s| s.pointer).collect::<Vec<_>>()
+        };
+        let row = json!([{"a": 1, "b": 2, "c": 3}]);
+        assert_eq!(sets(row.clone(), json!([{"c": 3, "b": 5, "a": 1}])), ["/0/b"], "an editor may write its keys in another order");
+        assert_eq!(sets(row.clone(), json!([{"a": 1, "b": 5}])), ["/0"]);
+        assert_eq!(sets(row, json!([{"a": 1, "b": 5, "d": 3}])), ["/0"]);
         assert_eq!(checks(json!([{"x": 1.0}, [1.0], 1]), json!([{"x": 1}, [1], 2])), ["/2 is there", "/3 is not", "/2 = 1"], "only the edited one, however the others are written");
         assert_eq!(
             checks(json!([{"id": 7, "card": REDACTED, "none": null, "due": 1, "tags": ["a", REDACTED, "c"]}]), json!([{"id": 7, "card": REDACTED, "none": null, "due": 2, "tags": ["a", REDACTED, "x"]}])),
-            ["/0 is there", "/1 is not", "/0 has 5 fields", "/0/card is there", "/0/due = 1", "/0/id = 7", "/0/none = null", "/0/tags/2 is there", "/0/tags/3 is not", "/0/tags/0 = \"a\"", "/0/tags/1 is there", "/0/tags/2 = \"c\""]
+            ["/0 is there", "/1 is not", "/0 has 5 fields", "/0/id = 7", "/0/card is there", "/0/none = null", "/0/due = 1", "/0/tags/2 is there", "/0/tags/3 is not", "/0/tags/0 = \"a\"", "/0/tags/1 is there", "/0/tags/2 = \"c\""]
         );
     }
 

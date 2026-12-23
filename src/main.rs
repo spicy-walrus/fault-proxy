@@ -675,7 +675,7 @@ async fn end_session(c: &Client, name: &str, har: Option<&std::path::Path>, shar
         ("run_id", run_id.map(str::to_string)),
     ]);
     let mut v = c.ok("DELETE", &format!("/v1/sessions/{name}?{query}"), None).await?;
-    let doc = v.as_object_mut().and_then(|o| o.remove("har"));
+    let doc = v.as_object_mut().and_then(|o| o.shift_remove("har"));
     if !client::is_end_summary(&v, name) {
         // Not echoed: a malformed reply can hold evidence (a partial HAR).
         anyhow::bail!("the daemon's reply is not the summary of session {name}, so the outcome is unknown (the session may have ended)");

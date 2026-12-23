@@ -55,6 +55,9 @@ export function before(rule: Rule | undefined, mine: boolean): string[] {
   return [...whose, ...letsOut(rule)];
 }
 
+/** Whether there is a rule to show, used-up ones included. `armed`: how many zesty counts that still do something. */
+export const listed = (armed: number, rules: Rule[] | undefined) => armed > 0 || !!rules?.length;
+
 /** The newest request that each rule handled. */
 export function handled(rows: Flow[]): Map<string, Flow> {
   return new Map(rows.flatMap(f => (f.rule ? [[f.rule, f] as const] : [])));

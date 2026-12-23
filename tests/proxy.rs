@@ -2435,13 +2435,12 @@ async fn a_capture_whose_session_is_reset_mid_body_is_not_stored() {
             tls.write_all(get("/json-stream").as_bytes()).await.unwrap();
             let mut buf = vec![0u8; 4096];
             let mut got = String::new();
-            let t = Instant::now();
             while !got.contains("{\"part\": ") {
                 let n = tls.read(&mut buf).await.unwrap();
                 assert!(n > 0);
                 got.push_str(&String::from_utf8_lossy(&buf[..n]));
             }
-            assert!(t.elapsed() < Duration::from_millis(500), "the first frame streams through before the body ends");
+            assert!(!got.contains("two"), "the first frame streams through before the body ends");
             let id = control.ok("GET", "/v1/sessions/cap-reset/flows?limit=1", None).await.unwrap()["flows"][0]["id"].as_u64().unwrap();
             if reset {
                 control.ok("POST", "/v1/sessions/cap-reset/reset", None).await.unwrap();

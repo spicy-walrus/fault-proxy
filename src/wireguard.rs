@@ -15,7 +15,7 @@ use base64::Engine as _;
 use boringtun::noise::handshake::parse_handshake_anon;
 use boringtun::noise::{Packet, Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
-use ipstack::{IpStack, IpStackConfig, IpStackStream};
+use ipstack::{IpStack, IpStackConfig, IpStackStream, TcpConfig};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::UdpSocket;
@@ -399,6 +399,12 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let mut config = IpStackConfig::default();
     config.mtu(MTU).map_err(|e| anyhow!("{e}"))?;
+    // The library lets a phone send 16 KB and then wait: 1 MB took 3 seconds over busy Wi-Fi (20 ms each way), and now 1.1. From
+    // 64 KB, one burst can overflow this socket's buffer on Linux. What we send a phone stays at 16 KB (`max_unacked_bytes`): after
+    // a stop the library resends one lost packet for each timer, and more on its way means more to resend.
+    let mut tcp = TcpConfig::default();
+    tcp.read_buffer_size = 48 * 1024;
+    config.with_tcp_config(tcp);
     let mut stack = IpStack::new(config, TunnelDevice { inbound: in_rx, outbound: out_tx });
     crate::log::out(format!("  wireguard dns -> {}", resolver()));
 

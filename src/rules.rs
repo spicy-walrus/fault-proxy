@@ -188,7 +188,7 @@ pub struct Respond {
 #[derive(schemars::JsonSchema, Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Forward {
-    /// Send it to this server instead of the real one: `http://localhost:3000`. Scheme, host and port only.
+    /// Send it to this address: `http://localhost:3000`. Scheme, host and port only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
     #[serde(default)]

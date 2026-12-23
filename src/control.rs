@@ -445,7 +445,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 ca_sha256: fingerprint(shared.ca.cert_der()),
                 sessions,
                 orphaned_flows,
-                features: vec!["har_share".into(), "flow_stream".into(), "saved_runs_v1".into(), "devices".into(), "change_answer".into(), "fail".into(), "show".into()],
+                features: vec!["har_share".into(), "flow_stream".into(), "saved_runs_v1".into(), "devices".into(), "change_answer".into(), "fail".into(), "show".into(), "disarm_if_safe".into()],
                 started_by: shared.config.started_by.clone(),
                 open_connections,
                 active_sessions,
@@ -700,6 +700,10 @@ async fn route(req: Request, c: &Control) -> Response {
             };
             let engine = &mut session!(g, name).engine;
             let (note, holds) = (engine.if_disarmed(id), engine.now_undone(id));
+            // Looked at and removed under one lock: two that each saw the other's rule can't both undo theirs.
+            if query_param(&query, "if_safe").is_some() && engine.arm_of(id).is_some_and(|a| arm.is_none_or(|n| n == a)) && let Some(why) = note {
+                return problem(StatusCode::CONFLICT, why);
+            }
             let gone = match arm {
                 Some(a) => engine.disarm_arm(id, a),
                 None => engine.disarm(id),
@@ -885,7 +889,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 (_, _, true) => "every request like it is answered with this and not sent, until you undo it: an app may retry after an error",
                 (_, _, false) => "the next request like it is answered with this and not sent; the one after that goes to the API, if allow_writes allows it",
             };
-            let mut out = ChangeReply { how: if instead { "instead" } else { "next_answer" }, until_undone, note: format!("{note}{}", if json_edited { ". The JSON arrives on one line, its keys in another order." } else { "" }), rule: rule.clone(), id: None, arm: None, replaced: None };
+            let mut out = ChangeReply { how: if instead { "instead" } else { "next_answer" }, until_undone, note: format!("{note}{}", if json_edited { ". The JSON arrives on one line, its keys may come in another order." } else { "" }), rule: rule.clone(), id: None, arm: None, replaced: None };
             if !change.arm {
                 return reply(StatusCode::OK, json!(out));
             }
@@ -1227,7 +1231,7 @@ fn check_query(method: &Method, segments: &[&str], query: &str) -> Result<(), St
         (&Method::POST, ["v1", "sessions", _, "flows", "wait"]) => &["host", "outcome", "path", "method", "status", "rule", "since", "after", "count", "timeout_ms"],
         (&Method::POST, ["v1", "sessions", _, "wait"]) => &["since"],
         (&Method::POST, ["v1", "sessions", _, "rules"]) => &["position"],
-        (&Method::DELETE, ["v1", "sessions", _, "rules", _]) => &["arm"],
+        (&Method::DELETE, ["v1", "sessions", _, "rules", _]) => &["arm", "if_safe"],
         (&Method::DELETE, ["v1", "sessions", _, "expect"]) => &["name"],
         _ => &[],
     };
@@ -1236,7 +1240,7 @@ fn check_query(method: &Method, segments: &[&str], query: &str) -> Result<(), St
         let Some((key, value)) = pair.split_once('=') else { return Err(format!("query key {pair:?} needs a value")) };
         // Switches take 1 only: `share=true` read as "not 1" would hand over a full HAR, `har=true` end a session
         // without its export.
-        if matches!(key, "har" | "share") && value != "1" {
+        if matches!(key, "har" | "share" | "if_safe") && value != "1" {
             return Err(format!("{key} is a switch: {key}=1 (got {value:?})"));
         }
         if key == "position" && !matches!(value, "first" | "last") {

@@ -184,6 +184,10 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 87. A target, `match.host` or `allow_writes.host` that is no host name is refused, with the right form, in a document, a rule and an expectation.
     The daemon and the JSON Schema accept and refuse the same documents (`tests/rules-corpus/`).
 88. `verify` and `session end` give no pass without an expectation, and say how many requests they rest on.
+129. A session with only a port says too, when it ends, to which hosts the session after it lets writes through.
+128. Of two that undo with `if_safe` at once, each having seen the other's rule, the last is refused, and writes stay in.
+127. Two spellings of a host (`localhost`, `localhost.`, capitals) are one, when a session ends too.
+126. A rule with `to` says only where it goes. One behind another rule is named when undoing that one lets it send a write on.
 125. What the reply to undoing one or all rules says holds for every request, in sessions made at random (`tests/says.rs`).
 124. The list of sessions names the hosts that each one reads.
 123. An ended or expired session names the hosts that nothing reads any more, and those to which the app's next session lets writes through.

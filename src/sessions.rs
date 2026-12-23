@@ -151,13 +151,15 @@ impl Sessions {
         let others = || self.map.values().filter(|s| s.name != name);
         let read = crate::engine::widest(others().flat_map(|s| s.engine.target_patterns()).collect());
         let gone: Vec<&str> = crate::engine::widest(ending.engine.target_patterns().collect()).into_iter().filter(|h| !read.iter().any(|r| crate::engine::covers(r, h))).collect();
-        // As `pick` has it: a port of its own closes; else by source address, if another session has it, or in `default`.
+        // As `pick` has it: by source address, if another session has it, or in `default`. A port of its own closes, but a
+        // connection still open goes on, and so does an app that named the session in the header.
         let c = &ending.client;
         let only_a_port = c.port.is_some() && c.wireguard_peer.is_none() && c.source.is_none();
-        let next = others().filter(|s| !only_a_port && (s.name == DEFAULT || c.source.is_none() && s.client.source.is_some()));
+        let goes = if only_a_port { "may go on" } else { "goes on" };
+        let next = others().filter(|s| s.name == DEFAULT || c.source.is_none() && s.client.source.is_some());
         let goes_on = next.filter_map(|s| {
             let open: Vec<&str> = read.iter().copied().filter(|h| s.engine.lets_writes_to(h)).collect();
-            (!open.is_empty()).then(|| format!("its app goes on in session {}, which can let writes to {} through", s.name, open.join(" and ")))
+            (!open.is_empty()).then(|| format!("its app {goes} in session {}, which can let writes to {} through", s.name, open.join(" and ")))
         });
         goes_on.fold(crate::engine::unread("Ended", &gone), |said, more| Some(said.map_or_else(|| format!("Ended, {more}."), |s| format!("{s} And {more}."))))
     }
@@ -454,6 +456,27 @@ mod tests {
 
 
     #[test]
+    fn two_spellings_of_a_host_are_one() {
+        let now = Instant::now();
+        let of = |yaml: &str| crate::rules::parse(&format!("version: 1\n{yaml}\n")).unwrap();
+        const GONE: &str = "Ended, localhost is no longer read, so its writes can reach the real API.";
+        for both in ["localhost, localhost.", "localhost., localhost", "LOCALHOST., localhost, localhost."] {
+            let mut s = Sessions::new(&doc(), 1, now).unwrap();
+            s.create("a", ClientMatch::default(), &of(&format!("targets: [{both}]")), None, now).unwrap();
+            assert_eq!(s.if_ended("a").map(|n| n.to_ascii_lowercase().replace("localhost.", "localhost")), Some(GONE.to_ascii_lowercase()), "{both}");
+            // Another session has both: it is still read, and that one's app goes on in it.
+            s.create("b", ClientMatch::default(), &of(&format!("targets: [{both}]")), None, now).unwrap();
+            assert_eq!(s.if_ended("a"), None, "{both}");
+            *s.get_mut(DEFAULT).unwrap() = Sessions::new(&of(&format!("targets: [{both}]\nallow_writes: [{{ method: POST, path: /pay }}]")), 1, now).unwrap().map.remove(DEFAULT).unwrap();
+            let note = s.if_ended("a").unwrap_or_default();
+            assert!(note.to_ascii_lowercase().starts_with("ended, its app goes on in session default, which can let writes to localhost") && !note.contains(" and "), "{both}: {note}");
+        }
+        let wild = crate::engine::widest(vec!["*.example.com.", "*.EXAMPLE.com", "*.a.example.com", "a.example.com", "example.com"]);
+        assert_eq!(wild.len(), 2, "{wild:?}");
+        assert_eq!(crate::engine::widest(vec!["*.example.com", "*.a.example.com"]), ["*.example.com"], "the narrower one comes first in the alphabet");
+    }
+
+    #[test]
     fn an_ending_names_the_hosts_that_nothing_reads_any_more() {
         let now = Instant::now();
         let of = |yaml: &str| crate::rules::parse(&format!("version: 1\n{yaml}\n")).unwrap();
@@ -468,7 +491,8 @@ mod tests {
         assert_eq!(s.if_ended("c"), None, "two others read it");
         assert_eq!(s.if_ended("b").as_deref(), Some("Ended, *.example.com is no longer read, so its writes can reach the real API."), "the others read only one of them");
         assert_eq!(s.if_ended(DEFAULT), None);
-        // The app goes on in `default`: what that lets through is told, unless only a port of its own closes.
+        // The app goes on in `default`: what that lets through is told. With only a port of its own it may, on a connection still
+        // open or by the header.
         *s.get_mut(DEFAULT).unwrap() = {
             let mut one = Sessions::new(&of("targets: [b.example]\nallow_writes: [{ method: POST, path: /pay }]"), 1, now).unwrap();
             one.map.remove(DEFAULT).unwrap()
@@ -476,7 +500,7 @@ mod tests {
         const ON: &str = "its app goes on in session default, which can let writes to *.example.com and b.example through.";
         assert_eq!(s.if_ended("a"), Some(format!("Ended, {ON}")));
         s.get_mut("a").unwrap().client.port = Some(1);
-        assert_eq!(s.if_ended("a"), None);
+        assert_eq!(s.if_ended("a"), Some(format!("Ended, {}", ON.replace("goes on", "may go on"))));
         *s.get_mut(DEFAULT).unwrap() = Sessions::new(&doc(), 1, now).unwrap().map.remove(DEFAULT).unwrap();
         assert_eq!(s.expire(now + Duration::from_secs(2)), [("a".to_string(), Some("Ended, b.example is no longer read, so its writes can reach the real API.".to_string()))]);
         assert_eq!(s.if_ended("c"), None, "one that reads all its subdomains still does");

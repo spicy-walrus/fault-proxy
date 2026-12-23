@@ -388,18 +388,22 @@ fn kept_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Whether every host that `narrow` means, a name or a pattern, is one of `wide`.
+/// Whether every host that `narrow` means, a name or a pattern, is one of `wide`. Both ways: they are one, spelled differently.
 pub(crate) fn covers(wide: &str, narrow: &str) -> bool {
-    wide.eq_ignore_ascii_case(narrow) || host_matches(wide, narrow)
+    host_matches(wide, narrow)
 }
 
 /// These host patterns, each once, without those that another covers.
 pub(crate) fn widest(mut hosts: Vec<&str>) -> Vec<&str> {
     hosts.sort_unstable();
-    hosts.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-    let all = hosts.clone();
-    hosts.retain(|h| !all.iter().any(|o| !o.eq_ignore_ascii_case(h) && covers(o, h)));
-    hosts
+    let mut kept: Vec<&str> = Vec::new();
+    for h in hosts {
+        if !kept.iter().any(|k| covers(k, h)) {
+            kept.retain(|k| !covers(h, k));
+            kept.push(h);
+        }
+    }
+    kept
 }
 
 /// That these hosts are no longer read once it is `done`, if there are any. A whole sentence, to stand wherever it is shown.
@@ -410,6 +414,12 @@ pub(crate) fn unread(done: &str, hosts: &[&str]) -> Option<String> {
         [first @ .., last] => (first.join(", "), last),
     };
     Some(format!("{done}, {first} and {last} are no longer read, so their writes can reach the real API."))
+}
+
+/// The same for one session, which doesn't know whether another still reads them.
+fn unread_here(done: &str, hosts: &[&str]) -> Option<String> {
+    let them = if hosts.len() == 1 { "it" } else { "them" };
+    (!hosts.is_empty()).then(|| format!("{done}, this session no longer reads {}: unless another one does, writes to {them} can reach the real API.", hosts.join(" and ")))
 }
 
 /// Whether two rules made from flows are for the same request. A trailing dot or capitals name the same host.
@@ -458,6 +468,11 @@ pub(crate) fn methods(m: &crate::rules::Methods) -> &[String] {
 /// Whether an `allow_writes` host is that other server, written out.
 fn names_server(host: Option<&str>, to: &Destination) -> bool {
     host.is_some_and(|h| !h.starts_with("*.") && host_matches(h, &to.host))
+}
+
+/// The same as its author wrote it.
+fn address(action: &Action) -> Option<&str> {
+    if let Action::Forward(fw) = action { fw.to.as_deref() } else { None }
 }
 
 /// The other server a rule sends to, if it does.
@@ -630,7 +645,7 @@ impl Engine {
                 Some(Skip::Expired) => Some(Spent::Expired),
                 _ => None,
             };
-            let if_undone = self.if_undone(i, spent.is_some());
+            let if_undone = self.if_undone(i, spent.is_some()).or_else(|| spent.is_none().then(|| self.sent_on(i, now)).flatten());
             let before = if spent.is_some() { Vec::new() } else { self.rules[..i].iter().filter(|o| o.may_share(&r.rule.matcher, now)).map(|o| o.id.as_str()).collect() };
             RuleStatus {
                 id: r.id.clone(),
@@ -695,10 +710,7 @@ impl Engine {
         let gone = &gone;
         let named = |keep: bool| self.rules.iter().enumerate().filter(move |(i, _)| gone(*i) != keep).filter_map(|(_, r)| r.rule.matcher.host.as_deref());
         let stay: Vec<&str> = named(true).collect();
-        let mut hosts: Vec<&str> = named(false).filter(|h| !stay.iter().any(|s| s.eq_ignore_ascii_case(h) || host_matches(s, h))).collect();
-        hosts.sort_unstable();
-        hosts.dedup();
-        hosts
+        widest(named(false).filter(|h| !stay.iter().any(|s| covers(s, h))).collect())
     }
 
     /// What disarming the `i`th rule can let out. More rather than less: another rule may still answer such a write.
@@ -706,14 +718,21 @@ impl Engine {
         let r = &self.rules[i].rule;
         let keeps = !contacts_backend(&r.action) || reroute(&r.action).is_some();
         let writes = r.matcher.method.as_ref().is_none_or(|ms| methods(ms).iter().any(|m| is_write(m)));
-        unread("Undone", &self.held_by(|j| j == i)).or_else(|| (!spent && keeps && writes && self.write_may_pass(&r.matcher)).then(|| "Undone, a write like it can reach the real API.".into()))
+        unread_here("Undone", &self.held_by(|j| j == i)).or_else(|| (!spent && keeps && writes && self.write_may_pass(&r.matcher)).then(|| "Undone, a write like it can reach the real API.".into()))
+    }
+
+    /// The first rule behind the `i`th that can then send a write it keeps in to an address of its own. That may be the real API too.
+    fn sent_on(&self, i: usize, now: Instant) -> Option<String> {
+        let m = &self.rules[i].rule.matcher;
+        let r = self.rules[i + 1..].iter().find(|r| self.rules[i].keeps_a_write(m) && self.sends_a_write(r, m, now))?;
+        Some(crate::says::plain(&format!("Undone, rule {} can send a write like it to {}.", r.id, address(&r.rule.action)?)))
     }
 
     /// The same for all rules at once: each alone may leave a host read that all together do not.
     pub fn if_all_undone(&self) -> Option<String> {
         let now = Instant::now();
         let any = || (0..self.rules.len()).any(|i| self.if_undone(i, matches!(self.rules[i].skip(now), Some(Skip::UsedUp | Skip::Expired))).is_some());
-        unread("All undone", &self.held_by(|_| true)).or_else(|| any().then(|| "All undone, writes that they answer can reach the real API.".into()))
+        unread_here("All undone", &self.held_by(|_| true)).or_else(|| any().then(|| "All undone, writes that they answer can reach the real API.".into()))
     }
 
     /// The same for the rule `id`.
@@ -825,9 +844,15 @@ impl Engine {
         self.write_may_go(m, None)
     }
 
-    /// The same for any write to `host`, a name or a pattern.
+    /// The same for any write to `host`, a name or a pattern, also if a rule sends it to an address of its own.
     pub fn lets_writes_to(&self, host: &str) -> bool {
-        self.write_may_pass(&Match { host: Some(host.into()), ..Default::default() })
+        let (m, now) = (Match { host: Some(host.into()), ..Default::default() }, Instant::now());
+        self.write_may_pass(&m) || self.rules.iter().any(|r| self.sends_a_write(r, &m, now))
+    }
+
+    /// Whether `r` can send a write that `m` matches too to an address of its own.
+    fn sends_a_write(&self, r: &Armed, m: &Match, now: Instant) -> bool {
+        r.keeps_a_write(m) && r.may_share(m, now) && reroute(&r.rule.action).is_some_and(|to| self.write_may_go(m, Some(&to)) && self.write_may_go(&r.rule.matcher, Some(&to)))
     }
 
     fn write_may_go(&self, m: &Match, to: Option<&Destination>) -> bool {

@@ -267,7 +267,7 @@ pub fn query(pairs: &[(&str, Option<String>)]) -> String {
         .join("&")
 }
 
-fn encode(value: &str) -> String {
+pub fn encode(value: &str) -> String {
     value
         .bytes()
         .map(|b| match b {

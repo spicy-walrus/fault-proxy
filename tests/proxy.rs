@@ -6194,6 +6194,83 @@ async fn a_list_of_sessions_names_none_that_has_ended_as_the_current_one() {
     assert!(list["current"].is_null() && list["note"].as_str().unwrap().contains("lane has ended"), "{list}");
 }
 
+#[tokio::test]
+async fn a_session_is_given_hosts_to_read_while_it_runs_default_too() {
+    use serde_json::json;
+    let h = harness("version: 1\nrules:\n  - { id: over, match: { host: a.test, path: /a }, block: {}, limits: { window_ms: 1 } }\n", true).await;
+    let call = async |method: &str, more: &str, body: Option<&str>| h.control.call(method, &format!("/v1/sessions/default/targets{more}"), body).await.unwrap();
+    let state = async || h.control.ok("GET", "/v1/sessions/default", None).await.unwrap();
+    assert!(h.control.ok("GET", "/v1/health", None).await.unwrap()["features"].as_array().unwrap().contains(&"targets_change".into()));
+    assert!(https(&h, &h.upstream_ca, PAY).await.unwrap().starts_with("HTTP/1.1 200"), "unread");
+    let before = state().await;
+    let (status, added) = call("POST", "?if_safe=1", Some(r#"{"host": "localhost"}"#)).await;
+    // With the first one come the hosts that its rules name, over or not: else their writes would go out now.
+    assert_eq!((status, &added["targets"], &added["added"], &added["hosts"], added.get("note")), (200, &json!(["a.test", "localhost"]), &json!(["a.test", "localhost"]), &json!(["a.test", "localhost"]), None), "{added}");
+    assert!(https(&h, &h.proxy_ca, PAY).await.unwrap().starts_with("HTTP/1.1 403"), "read, and its writes blocked");
+    let now = state().await;
+    assert!(now["targets_rev"] != before["targets_rev"] && now["targets_rev"] == added["targets_rev"] && now["targets"] == added["targets"] && now["rules"][0].get("if_undone").is_none(), "no undo asks any more: {now}");
+    // One that is there, in another spelling too.
+    let (_, again) = call("POST", "", Some(r#"{"host": "LOCALHOST."}"#)).await;
+    assert_eq!((&again["added"], &again["targets_rev"], &again["targets"]), (&json!([]), &added["targets_rev"], &added["targets"]));
+    for (body, status) in [(r#"{"host": "https://b.test/x"}"#, 422), (r#"{"host": "*"}"#, 422), (r#"{"hosts": ["b.test"]}"#, 400), ("{", 400)] {
+        assert_eq!(call("POST", "", Some(body)).await.0, status, "{body}");
+    }
+    // Taking one away always warns, and a yes is only for the targets as they were.
+    let rev = added["targets_rev"].as_u64().unwrap();
+    assert_eq!(call("DELETE", "/localhost?if_safe=1", None).await, (409, json!({"title": "Conflict", "status": 409, "detail": MAY})));
+    assert_eq!((call("DELETE", "/b.test?if_safe=1", None).await.0, call("DELETE", &format!("/localhost?rev={}", rev + 1), None).await.0, call("POST", &format!("?rev={}", rev + 1), Some(r#"{"host": "b.test"}"#)).await.0), (404, 409, 409));
+    assert_eq!(state().await["targets_rev"], rev, "refused, so nothing changed");
+    let (_, gone) = call("DELETE", &format!("/localhost?rev={rev}"), None).await;
+    assert_eq!((&gone["targets"], &gone["hosts"], &gone["note"]), (&json!(["a.test"]), &json!(["a.test"]), &json!(MAY)), "{gone}");
+    assert!(https(&h, &h.upstream_ca, PAY).await.unwrap().starts_with("HTTP/1.1 200"), "as it said");
+    // The last one gone, its rules name the hosts again: the reply shows it.
+    let (_, last) = call("DELETE", "/a.test", None).await;
+    assert_eq!((&last["targets"], &last["hosts"]), (&json!([]), &json!(["a.test"])));
+    // While others stay, a rule for one taken away never applies: that is said.
+    call("POST", "", Some(r#"{"host": "localhost"}"#)).await;
+    let (_, idle) = call("DELETE", "/a.test", None).await;
+    assert!(idle["warnings"][0].as_str().unwrap().contains("over: host a.test isn't one of this session's targets"), "{idle}");
+    // A wildcard isn't the hosts it covers: one of them is no target, and can be added beside it.
+    call("POST", "", Some(r#"{"host": "*.c.test"}"#)).await;
+    assert_eq!(call("DELETE", "/x.c.test", None).await.0, 404);
+    assert_eq!(call("POST", "", Some(r#"{"host": "x.c.test"}"#)).await.1["added"], json!(["x.c.test"]));
+    assert_eq!(call("DELETE", "/%2A.c.test", None).await.1["targets"], json!(["localhost", "x.c.test"]));
+}
+
+/// Two ways found by Codex.
+#[tokio::test]
+async fn adding_a_host_warns_in_a_session_that_lets_some_writes_through() {
+    let grant = "version: 1\ntargets: [a.test]\nallow_writes: [{ method: POST, path: /pay }]\nrules: [{ id: once, match: { path: /pay }, respond: { status: 503 }, limits: { times: 1 } }]\n";
+    let h = harness(grant, false).await;
+    let add = async |more: &str| h.control.call("POST", &format!("/v1/sessions/default/targets{more}"), Some(r#"{"host": "localhost"}"#)).await.unwrap();
+    let (status, said) = add("?if_safe=1").await;
+    assert_eq!((status, said["detail"].as_str().unwrap()), (409, "Added, a write may reach the real API."));
+    assert_eq!(h.control.ok("GET", "/v1/sessions/default", None).await.unwrap()["targets"], serde_json::json!(["a.test"]));
+    assert_eq!(add("").await.1["note"], said["detail"]);
+    assert_eq!(add("?if_safe=1").await.0, 200, "it is there: nothing changes");
+    assert!(https(&h, &h.proxy_ca, &get("/pay")).await.unwrap().starts_with("HTTP/1.1 503"));
+    assert!(https(&h, &h.proxy_ca, PAY).await.unwrap().starts_with("HTTP/1.1 200"), "a read of the new host used the rule up");
+}
+
+#[tokio::test]
+async fn an_agent_names_the_host_to_read_with_the_session_it_uses() {
+    use serde_json::json;
+    let h = harness("version: 1\n", false).await;
+    let mut agent = Agent::new(&h).await;
+    let none = agent.call("fail", json!({"what": "error", "method": "GET", "path": "/a", "status": 503})).await.unwrap_err();
+    assert!(none.contains("fault-proxy --session default read HOST") && none.contains("session_use"), "{none}");
+    let used = agent.call("session_use", json!({"name": "default", "read": "localhost"})).await.unwrap();
+    assert_eq!(used["targets"], json!(["localhost"]), "{used}");
+    agent.call("fail", json!({"what": "error", "method": "GET", "path": "/a", "status": 503})).await.unwrap();
+    let other = agent.call("fail", json!({"what": "error", "host": "b.test", "path": "/a", "status": 503})).await.unwrap_err();
+    assert!(other.contains("fault-proxy --session default read b.test"), "{other}");
+    // Where a write could get out by it, a person decides.
+    h.control.ok("POST", "/v1/sessions", Some(&json!({"name": "pays", "document": "version: 1\ntargets: [a.test]\nallow_writes: [{ method: POST, path: /pay }]\n"}).to_string())).await.unwrap();
+    let ask = agent.call("session_use", json!({"name": "pays", "read": "b.test"})).await.unwrap_err();
+    assert!(ask.contains("Added, a write may reach the real API.") && ask.contains("fault-proxy --session pays read b.test"), "{ask}");
+    assert_eq!(h.control.ok("GET", "/v1/sessions/pays", None).await.unwrap()["targets"], json!(["a.test"]));
+}
+
 /// Nobody asked for it to end, so whoever used it hears the warning with the next call.
 #[tokio::test]
 async fn a_session_that_ran_out_warns_whoever_asks_for_it_next() {

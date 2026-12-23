@@ -226,6 +226,13 @@ fn hosts_to_read_are_named_in_the_command() {
         assert_eq!(targets("default"), both);
         printed(&run(&["session", "new", "lane", "--port", "0", "--target", "api.example.test", "--target", "*.example.org"]));
         assert_eq!(targets("lane"), both);
+        // And while it runs. Taking one away warns.
+        let more = run(&["--session", "lane", "read", "b.example.test", "c.example.test"]);
+        assert!(printed(&more)["targets"].as_array().expect("targets").len() == 4 && more.stderr.is_empty(), "{more:?}");
+        let less = run(&["--session", "lane", "read", "--stop", "b.example.test"]);
+        assert!(printed(&less)["targets"].as_array().expect("targets").len() == 3 && stderr(&less).trim_end() == "WARNING: Undone, a write may reach the real API.", "{less:?}");
+        assert_eq!(run(&["read", "--stop", "b.example.test"]).status.code(), Some(3), "never a target of default");
+        assert_eq!(run(&["read"]).status.code(), Some(2));
         let wrong = run(&["session", "new", "wrong", "--target", "https://api.example.test/v1"]);
         assert!(wrong.status.code() == Some(3) && stderr(&wrong).contains("targets[0]"), "{wrong:?}");
         let twice = run(&["session", "new", "wrong", "--target", "h.test", "--rules", "app.yaml"]);

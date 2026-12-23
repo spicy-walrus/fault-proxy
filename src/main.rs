@@ -341,6 +341,15 @@ enum Command {
         #[arg(long, default_value_t = 30_000)]
         timeout_ms: u64,
     },
+    /// Read these hosts too, from now on: their requests can fail, and their writes are blocked. For the session `default` as well.
+    Read {
+        /// Such as `api.example.com` or `*.example.com`.
+        #[arg(required = true)]
+        hosts: Vec<String>,
+        /// Stop reading them instead: a write to them may reach the real API then.
+        #[arg(long)]
+        stop: bool,
+    },
     /// Start a new run in the session: forget its requests and counts, keep its rules. A request still on its way counts for
     /// nothing afterwards, and a write that is still arriving or held back is not sent. A session with a saved run can't: end it.
     Reset,
@@ -1185,6 +1194,21 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 Command::Disarm { check: Some(name), .. } => print(&c.ok("DELETE", &format!("{session}/expect?{}", client::query(&[("name", Some(name))])), None).await?),
                 Command::Disarm { .. } => disarmed(&c.ok("DELETE", &format!("{session}/rules"), None).await?),
+                Command::Read { hosts, stop } => {
+                    let (mut last, mut note) = (json!(null), json!(null));
+                    for host in &hosts {
+                        last = if stop {
+                            c.ok("DELETE", &format!("{session}/targets/{}", client::encode(host)), None).await?
+                        } else {
+                            c.ok("POST", &format!("{session}/targets"), Some(&json!({"host": host}).to_string())).await?
+                        };
+                        note = if note.is_null() { last["note"].clone() } else { note };
+                    }
+                    if !note.is_null() {
+                        last["note"] = note;
+                    }
+                    disarmed(&last);
+                }
                 Command::Flows { limit, host, outcome, path, method, status, rule, since, follow, json } => {
                     let q = fault_proxy::client::query(&[
                         ("limit", Some(limit.to_string())),

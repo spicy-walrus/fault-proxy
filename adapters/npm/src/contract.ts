@@ -341,6 +341,7 @@ export interface ControlReplies {
   ShowReply?: ShowReply;
   SimulatorDetached?: SimulatorDetached;
   SimulatorReply?: SimulatorReply;
+  TargetsReply?: TargetsReply;
   VerifyReply?: VerifyReply;
 }
 export interface CaptureReply {
@@ -889,6 +890,10 @@ export interface SessionReply {
    * The hosts it reads, as its document names them. Without any, a host counts while a rule that names it is armed.
    */
   targets: string[];
+  /**
+   * Another number than before: its targets have changed, or it is another session of that name.
+   */
+  targets_rev: number;
   write_block: boolean;
 }
 export interface SessionsReply {
@@ -980,6 +985,32 @@ export interface SimulatorReply {
   session: string;
   /**
    * Apps whose web pages may go straight to a target, past the faults and the write block.
+   */
+  warnings: string[];
+}
+/**
+ * What a session reads, once a target was added or taken away.
+ */
+export interface TargetsReply {
+  /**
+   * What the list has gained: with the first target also the hosts that its rules name.
+   */
+  added?: string[];
+  /**
+   * Every host it reads: the same, or without a list those that its rules name.
+   */
+  hosts: string[];
+  /**
+   * A write may reach the real API from now on.
+   */
+  note?: string;
+  /**
+   * The session's own list.
+   */
+  targets: string[];
+  targets_rev: number;
+  /**
+   * Its rules that are never served, and why.
    */
   warnings: string[];
 }

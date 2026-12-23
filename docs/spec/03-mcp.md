@@ -52,7 +52,7 @@ Client config example (Claude Code / Codex):
 | Tool | Hints | Purpose |
 |---|---|---|
 | `session_create` | — | `{name, wireguard_peer?, source?, port?, document?, ttl_secs?, capture_bodies?, no_cache?, save_run?, label?, use?: true}`; switches to it unless `use: false`. With `save_run`, keep the `run_id` it returns; with `capture_bodies`, the `capture_turn` |
-| `session_use` | idempotent | Make every other tool act on this session. The reply names its `targets`, rules and checks |
+| `session_use` | idempotent | Make every other tool act on this session. The reply names its `targets`, rules and checks. `read` adds [a host to read](02-control-api.md#changing-the-targets); refused where a write could get out by it, with the command for a person |
 | `session_list` | read-only | Sessions with rule and flow counts, and which one this connection uses (`current`, null with a `note` once that one has ended) |
 | `session_reset` | idempotent | Clear counters and flows, keep rules. Requests that began before it count for nothing afterwards |
 | `session_end` | destructive | Disarm everything in it and return the final summary; `har_path` (+ `har_share`) also writes its HAR to a new file, and a failed write keeps the summary with `detail` saying why. `note`: a write may reach the real API from now on. A session that records a [saved run](02-control-api.md#saved-runs) needs its `run_id`; `run` then says whether it was saved |

@@ -197,8 +197,8 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 120. A wait keeps its session from ending when idle for as long as it runs, but not once its caller has gone.
 89. A `wait` for 0 requests, with an unknown field or with a `since` that is no number is refused.
 90. A request over 8 MB gets a 413 and a flow, is not sent on, and counts for expectations.
-129. A connection passed on unread ends when nothing has moved on it for 30 minutes in either direction, also when the app has closed its side. A late answer before that arrives, and starts the time again.
-130. While 256 requests of one address are still sending their body, one more with a body gets a 503 and a `blocked` flow. A request without a body, another address and this machine's own are served.
+135. A connection passed on unread ends when nothing has moved on it for 30 minutes in either direction, also when the app has closed its side. A late answer before that arrives, and starts the time again.
+136. While 256 requests of one address are still sending their body, one more with a body gets a 503 and a `blocked` flow. A request without a body, another address and this machine's own are served.
 
 ## Late first bytes over WireGuard
 

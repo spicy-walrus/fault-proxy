@@ -84,6 +84,8 @@ that uses `fault-proxy mcp`: [three of its tools have a new name](#what-changed)
 - **Over WireGuard, an answer that took longer than 60 seconds never arrived,** whether a rule delayed it or the real API was slow. Rules may ask for up to 10 minutes.
 - **A request could get lost when the line stopped for more than 10 seconds just as it began,** most likely an upload: fault-proxy closed the connection, without a flow or a word in the log. It
   waits 60 seconds now, and says so in the log.
+- **Whoever begins and then falls silent is let go:** a TLS handshake after 60 seconds, an upload of which nothing comes after 3 minutes. Both used to stay for ever and held memory.
+- **Over WireGuard, a connection may be quiet for 21 minutes** before it is reset, not 1.
 - **A `wait` or `wait-flow` keeps its session** for as long as it runs. One that was longer than the session's `--ttl` used to lose it half-way.
 - **The app names your own server** when a rule sent the request there and it was down. It used to blame the real API.
 - **A mock file's numbers:** `lint`, `arm` and `session new` say when one changes on the way, such as `12.50` to `12.5` or a very long id. `serve --rules` sends them as written.

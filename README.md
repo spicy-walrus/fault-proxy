@@ -64,7 +64,8 @@ The first request failed, the retry worked, and the write was blocked. Newest fi
 
 ## Send your program through it
 
-Put your API's host in `targets`. Then your program has to use the session's port and trust the certificate:
+Put your API's host in `targets`. Then your program has to use the session's port and trust the certificate.
+A host that any session reads is opened for every program on every port: one without the certificate gets "self signed certificate" there, also in a session that doesn't read it.
 
 ```sh
 P=http://127.0.0.1:8901

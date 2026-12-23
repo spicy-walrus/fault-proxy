@@ -649,16 +649,10 @@ async fn end_session(c: &Client, name: &str, har: Option<&std::path::Path>, shar
     print(&summary);
     client::nothing_seen(&summary).iter().for_each(|w| eprintln!("{w}"));
     if let (Some(path), Some(staged)) = (har, staged) {
-        match doc.ok_or("the daemon returned no HAR (is it older than this CLI?)").and_then(|d| client::har_problem(&d, share).map_or(Ok(d), Err)) {
-            Ok(doc) => match staged.publish(&(serde_json::to_string_pretty(&doc)? + "\n")) {
-                Ok(()) => eprintln!("{} entries -> {}", doc["log"]["entries"].as_array().map_or(0, Vec::len), path.display()),
-                Err(e) => {
-                    eprintln!("could not write {}: {e}", path.display());
-                    code = worse(code, COULD_NOT);
-                }
-            },
+        match staged.publish_har(doc.as_ref(), share) {
+            Ok(entries) => eprintln!("{entries} entries -> {}", path.display()),
             Err(why) => {
-                eprintln!("{why}; {} was not written", path.display());
+                eprintln!("{} was not written: {why}", path.display());
                 code = worse(code, COULD_NOT);
             }
         }
@@ -1167,15 +1161,15 @@ async fn run(cli: Cli) -> Result<()> {
                 Command::Har { out, share } => {
                     let staged = out.as_ref().map(|p| client::Staged::stage(p, true).with_context(|| format!("{}", p.display()))).transpose()?;
                     let har = c.ok("GET", &format!("{session}/har{}", if share { "?share=1" } else { "" }), None).await?;
-                    if let Some(why) = client::har_problem(&har, share) {
-                        anyhow::bail!("{why}; nothing was written");
-                    }
                     match (out, staged) {
                         (Some(path), Some(staged)) => {
-                            staged.publish(&(serde_json::to_string_pretty(&har)? + "\n")).with_context(|| format!("write {}", path.display()))?;
-                            println!("{} entries -> {}", har["log"]["entries"].as_array().map_or(0, Vec::len), path.display());
+                            let entries = staged.publish_har(Some(&har), share).map_err(|why| anyhow::anyhow!("{} was not written: {why}", path.display()))?;
+                            println!("{entries} entries -> {}", path.display());
                         }
-                        _ => print(&har),
+                        _ => {
+                            client::har_problem(&har, share).map_or(Ok(()), |why| Err(anyhow::anyhow!(why)))?;
+                            print(&har);
+                        }
                     }
                 }
                 Command::Summary => print(&c.ok("GET", &format!("{session}/summary"), None).await?),

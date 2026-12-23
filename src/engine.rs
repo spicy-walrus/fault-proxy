@@ -357,7 +357,7 @@ pub struct Engine {
     pub last_armed: Instant,
     /// How many times the session was reset: a wait that started before a reset belongs to the run before it.
     pub resets: u64,
-    /// The number of the last change to its targets, or of its start: no other session has the same.
+    /// The number of the last change to its targets or to which rules are armed, or of its start: no other session has the same.
     pub targets_rev: u64,
     /// The number of the last change to its rules: armed, disarmed, matched, or their counts reset.
     pub rules_rev: u64,
@@ -559,7 +559,7 @@ impl Engine {
         let new_ids = armed.iter().map(|a| a.id.clone()).collect();
         self.next_id = next;
         if !armed.is_empty() {
-            self.rules_rev = crate::flows::next_change();
+            self.list_changed();
         }
         self.rules.extend(armed);
         self.expectations.extend(expect);
@@ -585,7 +585,7 @@ impl Engine {
         self.rules.retain(|r| r.id != id);
         let gone = self.rules.len() != before;
         if gone {
-            self.rules_rev = crate::flows::next_change();
+            self.list_changed();
         }
         gone
     }
@@ -611,7 +611,7 @@ impl Engine {
     pub fn disarm_all(&mut self) {
         self.snapshot_rules(true, None);
         if !self.rules.is_empty() {
-            self.rules_rev = crate::flows::next_change();
+            self.list_changed();
         }
         self.rules.clear();
     }
@@ -832,7 +832,7 @@ impl Engine {
         if self.target(host).is_none() {
             self.targets.push(host.to_string());
         }
-        self.targets_changed();
+        self.list_changed();
         self.targets[had..].to_vec()
     }
 
@@ -840,12 +840,12 @@ impl Engine {
     pub fn remove_target(&mut self, host: &str) -> bool {
         let Some(i) = self.target(host) else { return false };
         self.targets.remove(i);
-        self.targets_changed();
+        self.list_changed();
         true
     }
 
-    /// What its rules do has changed too, in words at least.
-    fn targets_changed(&mut self) {
+    /// Its targets, or which rules are armed: what adding or taking away a target does depends on both.
+    fn list_changed(&mut self) {
         self.targets_rev = crate::flows::next_change();
         self.rules_rev = self.targets_rev;
     }

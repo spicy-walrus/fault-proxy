@@ -341,12 +341,12 @@ enum Command {
         #[arg(long, default_value_t = 30_000)]
         timeout_ms: u64,
     },
-    /// Read these hosts too, from now on: their requests can fail, and their writes are blocked. For the session `default` as well.
+    /// Read this host too, from now on: its requests can fail, and its writes are blocked unless the session allows them. For the
+    /// session `default` as well.
     Read {
-        /// Such as `api.example.com` or `*.example.com`.
-        #[arg(required = true)]
-        hosts: Vec<String>,
-        /// Stop reading them instead: a write to them may reach the real API then.
+        /// Such as `api.example.com`.
+        host: String,
+        /// Stop reading it instead: a write may reach the real API then.
         #[arg(long)]
         stop: bool,
     },
@@ -744,7 +744,7 @@ fn reading(targets: &[String]) -> String {
 fn tell(v: &Value) {
     println!("{}", v["note"].as_str().unwrap_or_default());
     if let (Some(count), Some(of @ 1..)) = (v["matching"]["count"].as_u64(), v["matching"]["of"].as_u64()) {
-        println!("{count} of the newest {of} requests {} like this.", if count == 1 { "was" } else { "were" });
+        println!("{count} of the newest {of} requests would have matched.");
     }
     for w in v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         eprintln!("WARNING: {w}");
@@ -1194,21 +1194,8 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 Command::Disarm { check: Some(name), .. } => print(&c.ok("DELETE", &format!("{session}/expect?{}", client::query(&[("name", Some(name))])), None).await?),
                 Command::Disarm { .. } => disarmed(&c.ok("DELETE", &format!("{session}/rules"), None).await?),
-                Command::Read { hosts, stop } => {
-                    let (mut last, mut note) = (json!(null), json!(null));
-                    for host in &hosts {
-                        last = if stop {
-                            c.ok("DELETE", &format!("{session}/targets/{}", client::encode(host)), None).await?
-                        } else {
-                            c.ok("POST", &format!("{session}/targets"), Some(&json!({"host": host}).to_string())).await?
-                        };
-                        note = if note.is_null() { last["note"].clone() } else { note };
-                    }
-                    if !note.is_null() {
-                        last["note"] = note;
-                    }
-                    disarmed(&last);
-                }
+                Command::Read { host, stop: true } => disarmed(&c.ok("DELETE", &format!("{session}/targets/{}", client::encode(&host)), None).await?),
+                Command::Read { host, .. } => disarmed(&c.ok("POST", &format!("{session}/targets"), Some(&json!({"host": host}).to_string())).await?),
                 Command::Flows { limit, host, outcome, path, method, status, rule, since, follow, json } => {
                     let q = fault_proxy::client::query(&[
                         ("limit", Some(limit.to_string())),

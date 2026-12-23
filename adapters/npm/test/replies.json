@@ -3864,7 +3864,7 @@
         "type": "array"
       },
       "targets_rev": {
-        "description": "Another number than before: its targets have changed, or it is another session of that name.",
+        "description": "Another number than before: its targets or which rules are armed have changed, or it is another session of that name.",
         "format": "uint64",
         "minimum": 0,
         "type": "integer"

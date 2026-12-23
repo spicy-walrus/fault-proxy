@@ -104,11 +104,9 @@ pub struct HarExport {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct SessionUse {
+pub struct SessionName {
     /// Session name: letters, digits, - and _.
     pub name: String,
-    /// A host to read too: `api.example.com`.
-    pub read: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -119,15 +117,16 @@ pub struct NewSession {
     pub wireguard_peer: Option<String>,
     /// Claim traffic from this source IP (an emulator or a second machine).
     pub source: Option<String>,
-    /// Give it a proxy port of its own (0 = any free port) for devices that share an address, like emulators.
-    /// Point the device's proxy at the returned port.
+    /// Give it a proxy port of its own (0 = any free port) for devices that share an address: emulators on one
+    /// machine, cloud-farm tunnels. Point the device's proxy at the returned port.
     pub port: Option<u16>,
     /// Rules document (YAML or JSON) to start with.
     pub document: Option<String>,
     /// Switch this connection to the new session (default true).
     pub r#use: Option<bool>,
     /// End it after this many idle seconds (no traffic, no API calls); 0 = never. Default: 1800 with only a port, which
-    /// closes, else never. A device still connected then goes on without its rules and write block: its writes are real.
+    /// closes, else never. A device or browser still connected then carries on without this session's rules and write block: its writes
+    /// reach the real API.
     pub ttl_secs: Option<u64>,
     /// Keep the JSON answers of forwarded requests, masked, from the start (later: capture_set).
     pub capture_bodies: Option<bool>,
@@ -456,22 +455,9 @@ impl FaultProxyMcp {
         Ok(result)
     }
 
-    #[tool(description = "Make every other tool act on this session. Gives its hosts (`targets`), rules and checks.", annotations(idempotent_hint = true, open_world_hint = false))]
-    async fn session_use(&self, Parameters(p): Parameters<SessionUse>) -> Result<CallToolResult, McpError> {
-        let path = format!("/v1/sessions/{}", Self::named(&p.name)?);
-        if let Some(host) = &p.read {
-            let mut added = self.api("POST", &format!("{path}/targets?if_safe=1"), Some(json!({"host": host}).to_string())).await?;
-            if added.is_error == Some(true) {
-                if let Some(v) = &mut added.structured_content
-                    && v["status"] == 409
-                {
-                    v["detail"] = json!(format!("{} Ask the person, who can run: fault-proxy --session {} read {host}", v["detail"].as_str().unwrap_or_default(), p.name));
-                    return Ok(CallToolResult::structured_error(v.take()));
-                }
-                return Ok(added);
-            }
-        }
-        let result = self.api("GET", &path, None).await?;
+    #[tool(description = "Make every other tool act on this session. The reply names its hosts (`targets`), rules and checks.", annotations(idempotent_hint = true, open_world_hint = false))]
+    async fn session_use(&self, Parameters(p): Parameters<SessionName>) -> Result<CallToolResult, McpError> {
+        let result = self.api("GET", &format!("/v1/sessions/{}", Self::named(&p.name)?), None).await?;
         if result.is_error != Some(true)
             && let Ok(mut s) = self.session.lock()
         {
@@ -480,7 +466,7 @@ impl FaultProxyMcp {
         Ok(result)
     }
 
-    #[tool(description = "End a session: gives its final summary and check results, and frees its device for `default`. A `note`: a real write can follow. This connection goes back to `default` if it used it.", annotations(destructive_hint = true, open_world_hint = false))]
+    #[tool(description = "End a session: returns its final summary and expectation results, and frees its device for `default`. A `note`: a real write can follow. This connection falls back to `default` if it was using it.", annotations(destructive_hint = true, open_world_hint = false))]
     async fn session_end(&self, Parameters(p): Parameters<SessionEnd>) -> Result<CallToolResult, McpError> {
         let name = Self::named(&p.name)?;
         // Staged before ending, so a bad path fails while the session still exists; dropped (removed) on any failure.

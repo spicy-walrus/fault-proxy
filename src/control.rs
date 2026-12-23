@@ -155,7 +155,7 @@ pub struct SessionReply {
     started_ms: u64,
     /// The hosts it reads, as its document names them. Without any, a host counts while a rule that names it is armed.
     targets: Vec<String>,
-    /// Another number than before: its targets have changed, or it is another session of that name.
+    /// Another number than before: its targets or which rules are armed have changed, or it is another session of that name.
     targets_rev: u64,
     rules: Vec<crate::engine::RuleStatus>,
     /// Why not to disarm all of them unasked: a write may reach the real API then. Absent otherwise.
@@ -670,6 +670,9 @@ async fn route(req: Request, c: &Control) -> Response {
                 },
             };
             let adds = which.is_empty();
+            if adds && host.starts_with('*') {
+                return problem(StatusCode::UNPROCESSABLE_ENTITY, format!("{host:?}: one host at a time while a session runs. A wildcard goes into the targets it starts with"));
+            }
             if adds && let Some(why) = rules::host_problem(&host) {
                 return problem(StatusCode::UNPROCESSABLE_ENTITY, format!("{host:?}: {why}"));
             }
@@ -680,7 +683,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 return problem(StatusCode::NOT_FOUND, format!("{host} is no target of session {name}"));
             }
             if query_param(&query, "rev").is_some_and(|rev| rev != engine.targets_rev.to_string()) {
-                return problem(StatusCode::CONFLICT, format!("the targets of session {name} are not what they were: look again"));
+                return problem(StatusCode::CONFLICT, format!("the targets or rules of session {name} are not what they were: look again"));
             }
             // More hosts can also let a write out, where some are allowed: a rule for any host sends it on, or is used up by a request to the new one.
             let note = if adds { (!there && engine.grants_writes()).then_some("Added, a write may reach the real API.") } else { Some(crate::engine::UNDONE) };

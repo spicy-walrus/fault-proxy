@@ -891,7 +891,7 @@ export interface SessionReply {
    */
   targets: string[];
   /**
-   * Another number than before: its targets have changed, or it is another session of that name.
+   * Another number than before: its targets or which rules are armed have changed, or it is another session of that name.
    */
   targets_rev: number;
   write_block: boolean;

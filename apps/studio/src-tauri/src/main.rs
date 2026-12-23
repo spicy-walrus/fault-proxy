@@ -113,7 +113,14 @@ fn place(d: &Value) -> Value {
     // A phone's tunnel says hello every two minutes while it is used.
     let on = d["open_connections"].as_u64().is_some_and(|n| n > 0) || d["handshake_ms_ago"].as_u64().is_some_and(|ms| ms < 180_000);
     let seen = [&d["connected_ms_ago"], &d["handshake_ms_ago"]].into_iter().filter_map(Value::as_u64).min();
-    json!({"session": d["session"], "names": d.get("names").cloned().unwrap_or_else(|| json!([])), "kind": if emulator { json!("emulator") } else { d["kind"].clone() }, "on": on, "seen_ms": seen})
+    let read = &d["decrypted"];
+    let failed = &d["handshake_failed"];
+    let alert = failed["alert"].is_string();
+    // As `fault-proxy doctor` has it: an app that works leaves unused connections behind too.
+    let fine = !read.is_null() && !(failed["ms_ago"].as_u64() < read["ms_ago"].as_u64() && (alert || failed["host"] != read["host"]));
+    let refused = failed["alert"].as_str().is_some_and(|a| ["UnknownCA", "BadCertificate", "CertificateUnknown", "CertificateExpired", "CertificateRevoked", "UnsupportedCertificate", "AccessDenied"].contains(&a));
+    let hung = if failed.is_null() || fine { Value::Null } else { json!({"host": failed["host"], "ms": failed["ms_ago"], "refused": refused}) };
+    json!({"read_ms": read["ms_ago"], "hung": hung, "attached_earlier": d["attached_earlier"] == true, "session": d["session"], "names": d.get("names").cloned().unwrap_or_else(|| json!([])), "kind": if emulator { json!("emulator") } else { d["kind"].clone() }, "on": on, "seen_ms": seen})
 }
 
 /// The faults the page can ask for. It can't send a rule of its own. A changed answer is armed by `change` only.
@@ -915,16 +922,32 @@ pub(crate) mod tests {
         let (daemon, requests) = answered(vec![(200, health(&["flow_stream"])), (200, devices), (200, sessions)], async |c| find(&c, Duration::from_secs(5)).await);
         let Daemon::Connected { devices, counts, .. } = daemon else { panic!("{daemon:?}") };
         assert_eq!(devices, [
-            json!({"session": "phone", "names": ["Jo’s phone"], "kind": "android", "on": false, "seen_ms": 70}),
-            json!({"session": "emu", "names": [], "kind": "emulator", "on": true, "seen_ms": null}),
-            json!({"session": "p", "names": ["p"], "kind": "wireguard", "on": true, "seen_ms": 179_999}),
-            json!({"session": null, "names": ["q"], "kind": "wireguard", "on": false, "seen_ms": 180_000}),
+            json!({"session": "phone", "names": ["Jo’s phone"], "kind": "android", "on": false, "seen_ms": 70, "read_ms": null, "hung": null, "attached_earlier": false}),
+            json!({"session": "emu", "names": [], "kind": "emulator", "on": true, "seen_ms": null, "read_ms": null, "hung": null, "attached_earlier": false}),
+            json!({"session": "p", "names": ["p"], "kind": "wireguard", "on": true, "seen_ms": 179_999, "read_ms": null, "hung": null, "attached_earlier": false}),
+            json!({"session": null, "names": ["q"], "kind": "wireguard", "on": false, "seen_ms": 180_000, "read_ms": null, "hung": null, "attached_earlier": false}),
         ]);
         assert_eq!(counts, [json!({"name": "phone", "armed": 2, "flows": 9, "hosts": ["h.test"]})]);
         assert_eq!(asked(&requests), ["GET /v1/health", "GET /v1/devices", "GET /v1/sessions"], "however many sessions there are");
         // An error there is no reason to lose the daemon.
         let (daemon, _) = answered(vec![(200, health(&["flow_stream"])), (500, json!({"error": "x"})), (500, json!({}))], async |c| find(&c, Duration::from_secs(5)).await);
         assert!(matches!(daemon, Daemon::Connected { devices, counts, .. } if devices.is_empty() && counts.is_empty()));
+    }
+
+    #[test]
+    fn a_hang_up_is_passed_on_until_that_host_was_read_and_only_an_alert_makes_it_certain() {
+        let hung = |read: Value, failed: Value| place(&json!({"id": "port:1", "kind": "port", "decrypted": read, "handshake_failed": failed}))["hung"].clone();
+        let failed = json!({"host": "h", "ms_ago": 600});
+        assert_eq!(hung(Value::Null, failed.clone()), json!({"host": "h", "ms": 600, "refused": false}));
+        assert_eq!(hung(json!({"host": "h", "ms_ago": 100}), failed.clone()), Value::Null, "read since");
+        assert_eq!(hung(json!({"host": "h", "ms_ago": 900}), failed.clone()), Value::Null, "read before: a spare connection");
+        assert_eq!(hung(json!({"host": "h", "ms_ago": 900}), json!({"host": "h", "ms_ago": 600, "alert": "UnknownCA"}))["refused"], true, "read before, but now it says no");
+        assert_eq!(hung(json!({"host": "other", "ms_ago": 900}), failed.clone())["host"], "h", "another host says nothing about this one");
+        assert_eq!(hung(json!({"host": "other", "ms_ago": 100}), failed), Value::Null, "it goes on working");
+        assert_eq!(hung(Value::Null, Value::Null), Value::Null);
+        for (alert, refused) in [("UnknownCA", true), ("HandshakeFailure", false)] {
+            assert_eq!(hung(Value::Null, json!({"host": "h", "ms_ago": 1, "alert": alert}))["refused"], refused);
+        }
     }
 
     #[test]

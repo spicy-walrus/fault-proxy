@@ -345,6 +345,23 @@ Both say that what an app changed at a host that passed by really happened. In a
 - **It ends the question at Undo.** In a session without hosts of its own, that question offers "Undo, and go on reading": zesty takes in the hosts that the rules name,
   and then undoes without a warning, as their writes stay blocked.
 - A zesty that can't change its hosts while it runs (no `targets_rev`) gets none of this.
+- **A host is opened for everything that goes through zesty,** not for this session's app alone. So the app adds: "Every program that goes through zesty has to trust zesty's
+  certificate for that."
+
+### What a guide says of the device
+
+A guide says at its connecting step what zesty has seen: "Seen: jos-iphone", "Seen: something on port 8899", "Attached: Pixel 9. Nothing has come from it yet." **It ticks the step
+only for a phone's own tunnel over WireGuard,** and only if its name says that it is an iPhone, or runs Android. An attached emulator, phone or Simulator is its port for zesty, and any program of this
+computer can use a port: there it says "Seen: something over Pixel 9's connection". A device that only an earlier run attached isn't mentioned until something comes from it.
+
+**A hang-up is told, with its usual causes.** An app that connects and ends before zesty could read anything makes no row, and the window used to go on waiting. Tried with
+a real iOS: without the certificate, with an app that takes only its own, and with one that gave up, zesty sees exactly the same, and no reason. So the app names them all and
+says for certain only what an app said itself in a TLS alert. What was read before says little more: on Android a browser may accept what an app doesn't, Simulators share one
+route, and programs of a computer one port. Only an iPhone's own tunnel shows that the phone trusts the certificate. The condition is the one of `fault-proxy doctor`: a spare connection to a
+host that was read is no problem. It says when it was, stands first on the first screen and as one line with "Why?" in the list, and goes after ten minutes.
+
+**The steps are for somebody who has never done it:** commands go into the Terminal app, and the guide says so. WireGuard begins with `serve --wireguard` and the app for the phone. The browser guide
+starts a Chrome of its own that has the proxy and takes the certificate.
 
 ## What is armed
 

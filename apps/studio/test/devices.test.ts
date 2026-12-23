@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { called, met, order, row, type Place } from "../src/devices.ts";
 
-const at = (session: string | null, ...names: string[]): Place => ({ session, names, kind: "android", on: true, seen_ms: 5000 });
+const at = (session: string | null, ...names: string[]): Place => ({ session, names, kind: "android", on: true, seen_ms: 5000, read_ms: null, hung: null, attached_earlier: false });
 
 test("a session is called after its one device", () => {
   assert.equal(called("samsung", [at("default", "Pixel_9"), at("samsung", "Jo’s phone"), at(null, "old")]), "Jo’s phone");

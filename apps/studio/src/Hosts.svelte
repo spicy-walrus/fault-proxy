@@ -1,6 +1,6 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
-  import { and, hostOf, plain, readsNow, remembered } from "./reads.ts";
+  import { FOR_ALL, and, hostOf, plain, readsNow, remembered } from "./reads.ts";
 
   interface Props {
     /** What the session was told to read. */
@@ -49,7 +49,7 @@
   {#if wrong || told}
     <p role="alert">{wrong || told}</p>
   {:else}
-    <p role="status">{#if targets.length}<Icon name="check" />{readsNow(targets)}{:else if named.length}zesty reads {and(named)} only while a rule names {named.length > 1 ? "them" : "it"}.{:else}You can skip this. If you don’t know the address, connect your app first: zesty then shows which ones it uses.{/if}</p>
+    <p role="status">{#if targets.length}<Icon name="check" />{readsNow(targets)} {FOR_ALL}{:else if named.length}zesty reads {and(named)} only while a rule names {named.length > 1 ? "them" : "it"}.{:else}You can skip this. If you don’t know the address, connect your app first: zesty then shows which ones it uses.{/if}</p>
   {/if}
 </form>
 

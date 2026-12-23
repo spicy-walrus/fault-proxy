@@ -5826,3 +5826,28 @@ async fn each_rule_says_what_it_does_who_armed_it_and_what_undoing_it_lets_out()
     let kept = [h.control.ok("GET", "/v1/sessions/lane/har", None).await.unwrap(), h.control.ok("GET", "/v1/sessions/lane/flows", None).await.unwrap()].map(|v| v.to_string()).concat();
     assert!(!kept.contains("xxxx") && !kept.contains("\"by\""), "{kept}");
 }
+
+#[tokio::test]
+async fn a_wait_keeps_its_session_while_it_runs_and_no_longer() {
+    let h = harness("version: 1\n", false).await;
+    let make = async |name: &str| h.control.ok("POST", "/v1/sessions", Some(&serde_json::json!({"name": name, "ttl_secs": 1}).to_string())).await.unwrap();
+    let ended = || h.shared.sessions.lock().unwrap().expire(Instant::now());
+    // Both kinds of wait, each longer than the session may be idle.
+    for (name, path, body) in [("rows", "flows/wait?timeout_ms=1500", None), ("arrivals", "wait", Some(r#"{"match": {"path": "/x"}, "timeout_ms": 1500}"#))] {
+        make(name).await;
+        let route = format!("/v1/sessions/{name}/{path}");
+        let (reply, during) = tokio::join!(h.control.call("POST", &route, body), async {
+            tokio::time::sleep(Duration::from_millis(1300)).await;
+            ended()
+        });
+        assert_eq!((reply.unwrap().0, during), (408, vec![]), "{name}: it ran out, and its session was there to the end");
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_eq!(ended(), [name], "idle again");
+    }
+    // A caller that goes away holds nothing.
+    make("left").await;
+    let gone = tokio::time::timeout(Duration::from_millis(200), h.control.call("POST", "/v1/sessions/left/flows/wait?timeout_ms=60000", None)).await;
+    assert!(gone.is_err(), "it was still waiting");
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert_eq!(ended(), ["left"]);
+}

@@ -12,6 +12,12 @@ export interface Place {
   on: boolean;
   /** How long ago it last connected. None: not since zesty started. */
   seen_ms: number | null;
+  /** How long ago zesty last read a request from it. None: not one. */
+  read_ms: number | null;
+  /** Attached by an earlier run, so perhaps it isn't there any more. */
+  attached_earlier: boolean;
+  /** Its newest connection that ended before anything could be read, if that may be a problem. `refused`: it said that it was the certificate. */
+  hung: { host: string; ms: number; refused: boolean } | null;
 }
 
 /** What zesty counts for a session, whoever looks. */

@@ -11,6 +11,7 @@
   import { called, type Count, type Place } from "./devices.ts";
   import FailNext from "./FailNext.svelte";
   import { MAYBE, checked, join, plan, standing, type Armed, type Check, type Problem } from "./fault.ts";
+  import { hangUp } from "./help.ts";
   import Icon from "./Icon.svelte";
   import FlowList from "./FlowList.svelte";
   import { KEEP, find, merge } from "./flows.ts";
@@ -101,6 +102,8 @@
   // Hosts that the first one brought along, as rules name them.
   let came = $state.raw<string[]>([]);
   const along = $derived(came.filter(h => targets.includes(h)));
+  // It makes no row, so the list has to say it.
+  const hung = $derived(hangUp(devices.filter(d => d.session === session)));
   const missed = $derived(passedBy(rows, targets));
   // What went wrong with the last host. Never what is read.
   let news = $state("");
@@ -554,6 +557,7 @@
       <button aria-pressed={kind === id} onclick={() => (kind = id)}>{label}</button>
     {/each}
     {#if session !== "default" && (link === "open" || link === "opening")}<span class="kept">Watching it keeps this session open.</span>{/if}
+    {#if hung}<span class="kept">An app hung up on {hung.host} · <button class="link" onclick={() => leave(() => { panel = ""; connecting = true; })}>Why?</button></span>{/if}
     {#if passed.length}
       <span class="kept unread">{plural(passed.length, "unread connection")} to {plural(elsewhere, "host")} {all ? "shown" : "hidden"} · <button class="link" onclick={() => (all = !all)}>{all ? "Hide" : "Show"}</button></span>
     {/if}
@@ -600,7 +604,7 @@
 {/if}
 
 <div class="split">
-  {#if about && (connecting || (!rows.length && link === "open" && (note !== "reset" || (canRead && !targets.length))))}<div class={{ cover: true, beside: panel === "rules" }}><Setup {session} {proxy} about={{ ...about, targets, rev: canRead ? about.rev : null }} {named} told={news} onread={host => void readHost(host, false, null)} onstop={stopHost} onback={rows.length ? () => { connecting = false; } : undefined} /></div>{/if}
+  {#if about && (connecting || (!rows.length && link === "open" && (note !== "reset" || (canRead && !targets.length))))}<div class={{ cover: true, beside: panel === "rules" }}><Setup {session} {proxy} about={{ ...about, targets, rev: canRead ? about.rev : null }} devices={devices.filter(d => d.session === session)} {named} told={news} onread={host => void readHost(host, false, null)} onstop={stopHost} onback={rows.length ? () => { connecting = false; } : undefined} /></div>{/if}
   <FlowList bind:this={list} rows={shown} bind:follow {selected} mine={mineHere} narrow={panel === "change"} tight={!!panel} {started} onselect={(flow, show) => leave(() => { selected = flow; news = ""; if (show || panel) panel = "detail"; })} />
   {#if sheet && last}
     <Panel title={told?.title ?? (last.wanted.fault.kind === "answer" ? "Change this answer" : "Fail this next time")} wide={panel === "change"} onclose={close}>

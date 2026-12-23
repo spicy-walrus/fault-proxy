@@ -79,3 +79,6 @@ export function afterReading(flow: Flow, targets: string[], trouble: string): st
 
 /** What the end of a session lets out: in zesty's words, or, when it was started again and can't know, by what this window had seen it read. */
 export const over = (ending: string, hosts: string[]) => ending || (hosts.length ? `zesty read ${and(hosts)} for it. Now a write there may reach the real API.` : "");
+
+/** It is opened for everything that goes through zesty, not for this session's app alone. */
+export const FOR_ALL = "Every program that goes through zesty has to trust zesty’s certificate for that.";

@@ -6013,6 +6013,17 @@ async fn ending_a_session_says_which_hosts_are_no_longer_read() {
 }
 
 #[tokio::test]
+async fn ending_a_session_says_what_the_next_one_lets_through() {
+    let h = harness("version: 1\ntargets: [localhost]\nallow_writes: [{ method: POST, path: /pay }]\n", false).await;
+    let post = "POST /pay HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    h.control.ok("POST", "/v1/sessions", Some(r#"{"name": "phone", "client": {"source": "127.0.0.1"}, "document": "version: 1\ntargets: [localhost]\n"}"#)).await.unwrap();
+    assert!(https(&h, &h.proxy_ca, post).await.unwrap().starts_with("HTTP/1.1 403"));
+    let ended = h.control.ok("DELETE", "/v1/sessions/phone", None).await.unwrap();
+    assert_eq!(ended["note"], "Ended, its app goes on in session default, which can let writes to localhost through.");
+    assert!(https(&h, &h.proxy_ca, post).await.unwrap().starts_with("HTTP/1.1 200"), "as it said");
+}
+
+#[tokio::test]
 async fn a_check_of_a_file_warns_of_a_rule_wider_than_its_targets() {
     let h = harness("version: 1\n", false).await;
     let doc = r#"{"version": 1, "targets": ["api.localhost"], "rules": [{"id": "a", "match": {"host": "*.localhost"}, "block": {}}]}"#;
@@ -6064,4 +6075,15 @@ async fn an_answer_without_a_body_is_not_sent_slowly() {
             assert_eq!(default_summary(&h).by_outcome, [(outcome.to_string(), 1)].into(), "{action}, {request}: counted once");
         }
     }
+}
+
+#[tokio::test]
+async fn the_list_of_sessions_names_the_hosts_each_one_reads() {
+    let h = harness("version: 1\n", false).await;
+    let hosts = async || h.control.ok("GET", "/v1/sessions", None).await.unwrap()["sessions"][0]["hosts"].clone();
+    assert_eq!(hosts().await, serde_json::json!([]), "nothing yet");
+    for host in ["b.example", "*.example.com", "b.example"] {
+        h.control.ok("POST", "/v1/sessions/default/rules", Some(&format!(r#"{{"match": {{"host": "{host}"}}, "block": {{}}}}"#))).await.unwrap();
+    }
+    assert_eq!(hosts().await, serde_json::json!(["*.example.com", "b.example"]), "each once");
 }

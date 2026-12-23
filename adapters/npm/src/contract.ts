@@ -800,7 +800,7 @@ export interface SessionEnded {
   flows: Summary;
   har?: unknown;
   /**
-   * The hosts that nothing reads any more, so that their writes can reach the real API.
+   * What can reach the real API now: writes to hosts that nothing reads any more, and those that the app's next session lets through.
    */
   note?: string;
   /**
@@ -906,6 +906,10 @@ export interface SessionInfo {
    * Another number than before: a flow was recorded or finished, or the session reset. Not for a request without an answer yet.
    */
   flows_rev: number;
+  /**
+   * The hosts it reads, `*.example.com` for all below one: its targets, or without any those that its rules name.
+   */
+  hosts: string[];
   name: string;
   /**
    * Every rule in the session, used-up ones included.

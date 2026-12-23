@@ -85,6 +85,8 @@ pub struct SessionInfo {
     pub flows: u64,
     /// Requests a rule answered, changed, slowed or failed since the session was created or last reset.
     pub faults_served: u64,
+    /// The hosts it reads, `*.example.com` for all below one: its targets, or without any those that its rules name.
+    pub hosts: Vec<String>,
     /// Another number than before: its rules or their counts have changed. Not for one whose `window_ms` runs out.
     pub rules_rev: u64,
     /// Another number than before: a flow was recorded or finished, or the session reset. Not for a request without an answer yet.
@@ -142,14 +144,22 @@ impl Sessions {
         Ok(())
     }
 
-    /// What ending `name` can let out: its hosts that no other session reads.
+    /// What ending `name` can let out: writes to its hosts that no other session reads, and writes that its app's next session
+    /// lets through, to any host that is still read: while it was there, it kept in those too.
     pub fn if_ended(&self, name: &str) -> Option<String> {
-        let covers = |wide: &str, narrow: &str| wide.eq_ignore_ascii_case(narrow) || crate::rules::host_matches(wide, narrow);
-        let others = |h: &str| self.map.values().filter(|s| s.name != name).any(|s| s.engine.target_patterns().any(|t| covers(t, h)));
-        let mut hosts: Vec<&str> = self.map.get(name)?.engine.target_patterns().filter(|h| !others(h)).collect();
-        hosts.sort_unstable();
-        hosts.dedup();
-        crate::engine::unread("Ended", &hosts)
+        let ending = self.map.get(name)?;
+        let others = || self.map.values().filter(|s| s.name != name);
+        let read = crate::engine::widest(others().flat_map(|s| s.engine.target_patterns()).collect());
+        let gone: Vec<&str> = crate::engine::widest(ending.engine.target_patterns().collect()).into_iter().filter(|h| !read.iter().any(|r| crate::engine::covers(r, h))).collect();
+        // As `pick` has it: a port of its own closes; else by source address, if another session has it, or in `default`.
+        let c = &ending.client;
+        let only_a_port = c.port.is_some() && c.wireguard_peer.is_none() && c.source.is_none();
+        let next = others().filter(|s| !only_a_port && (s.name == DEFAULT || c.source.is_none() && s.client.source.is_some()));
+        let goes_on = next.filter_map(|s| {
+            let open: Vec<&str> = read.iter().copied().filter(|h| s.engine.lets_writes_to(h)).collect();
+            (!open.is_empty()).then(|| format!("its app goes on in session {}, which can let writes to {} through", s.name, open.join(" and ")))
+        });
+        goes_on.fold(crate::engine::unread("Ended", &gone), |said, more| Some(said.map_or_else(|| format!("Ended, {more}."), |s| format!("{s} And {more}."))))
     }
 
     /// End a session (not `default`), returning its final flow summary and expectation results.
@@ -176,7 +186,7 @@ impl Sessions {
     pub fn list(&self, now: Instant) -> Vec<SessionInfo> {
         self.map
             .values()
-            .map(|s| SessionInfo { name: s.name.clone(), client: s.client.clone(), rules: s.engine.rules().len(), armed: s.engine.armed(now), flows: s.flows.summary().total, faults_served: s.flows.faults_served(), rules_rev: s.engine.rules_rev, flows_rev: s.flows.rev(), started_ms: s.flows.started_unix_ms(), ttl_secs: s.ttl.map(|t| t.as_secs()), run_id: s.engine.recording.as_ref().map(|r| r.id.clone()) })
+            .map(|s| SessionInfo { name: s.name.clone(), client: s.client.clone(), rules: s.engine.rules().len(), armed: s.engine.armed(now), flows: s.flows.summary().total, faults_served: s.flows.faults_served(), hosts: s.engine.hosts(), rules_rev: s.engine.rules_rev, flows_rev: s.flows.rev(), started_ms: s.flows.started_unix_ms(), ttl_secs: s.ttl.map(|t| t.as_secs()), run_id: s.engine.recording.as_ref().map(|r| r.id.clone()) })
             .collect()
     }
 
@@ -458,6 +468,16 @@ mod tests {
         assert_eq!(s.if_ended("c"), None, "two others read it");
         assert_eq!(s.if_ended("b").as_deref(), Some("Ended, *.example.com is no longer read, so its writes can reach the real API."), "the others read only one of them");
         assert_eq!(s.if_ended(DEFAULT), None);
+        // The app goes on in `default`: what that lets through is told, unless only a port of its own closes.
+        *s.get_mut(DEFAULT).unwrap() = {
+            let mut one = Sessions::new(&of("targets: [b.example]\nallow_writes: [{ method: POST, path: /pay }]"), 1, now).unwrap();
+            one.map.remove(DEFAULT).unwrap()
+        };
+        const ON: &str = "its app goes on in session default, which can let writes to *.example.com and b.example through.";
+        assert_eq!(s.if_ended("a"), Some(format!("Ended, {ON}")));
+        s.get_mut("a").unwrap().client.port = Some(1);
+        assert_eq!(s.if_ended("a"), None);
+        *s.get_mut(DEFAULT).unwrap() = Sessions::new(&doc(), 1, now).unwrap().map.remove(DEFAULT).unwrap();
         assert_eq!(s.expire(now + Duration::from_secs(2)), [("a".to_string(), Some("Ended, b.example is no longer read, so its writes can reach the real API.".to_string()))]);
     }
 }

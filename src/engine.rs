@@ -388,6 +388,20 @@ fn kept_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Whether every host that `narrow` means, a name or a pattern, is one of `wide`.
+pub(crate) fn covers(wide: &str, narrow: &str) -> bool {
+    wide.eq_ignore_ascii_case(narrow) || host_matches(wide, narrow)
+}
+
+/// These host patterns, each once, without those that another covers.
+pub(crate) fn widest(mut hosts: Vec<&str>) -> Vec<&str> {
+    hosts.sort_unstable();
+    hosts.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    let all = hosts.clone();
+    hosts.retain(|h| !all.iter().any(|o| !o.eq_ignore_ascii_case(h) && covers(o, h)));
+    hosts
+}
+
 /// That these hosts are no longer read once it is `done`, if there are any. A whole sentence, to stand wherever it is shown.
 pub(crate) fn unread(done: &str, hosts: &[&str]) -> Option<String> {
     let (first, last) = match hosts {
@@ -648,18 +662,12 @@ impl Engine {
 
     /// The hosts on which a rule for `m` can act: those it names, as far as this session reads them. Each as a pattern, once.
     fn acts_on<'a>(&'a self, m: &'a Match) -> Vec<&'a str> {
-        let covers = |wide: &str, narrow: &str| wide.eq_ignore_ascii_case(narrow) || host_matches(wide, narrow);
         let read: Vec<&str> = self.target_patterns().collect();
-        let mut both: Vec<&str> = match m.host.as_deref() {
+        widest(match m.host.as_deref() {
             Some(h) if read.iter().any(|t| covers(t, h)) => vec![h],
             Some(h) => read.into_iter().filter(|t| covers(h, t)).collect(),
             None => read,
-        };
-        both.sort_unstable();
-        both.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-        let all = both.clone();
-        both.retain(|h| !all.iter().any(|o| !o.eq_ignore_ascii_case(h) && covers(o, h)));
-        both
+        })
     }
 
     /// What a rules file on its own would warn of, for `lint`: with targets in it, or a session's own may fit.
@@ -780,6 +788,11 @@ impl Engine {
     /// Whether the session might let a write that `m` matches through to its real backend. Sure only when it says no.
     pub fn write_may_pass(&self, m: &Match) -> bool {
         self.write_may_go(m, None)
+    }
+
+    /// The same for any write to `host`, a name or a pattern.
+    pub fn lets_writes_to(&self, host: &str) -> bool {
+        self.write_may_pass(&Match { host: Some(host.into()), ..Default::default() })
     }
 
     fn write_may_go(&self, m: &Match, to: Option<&Destination>) -> bool {

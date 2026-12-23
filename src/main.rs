@@ -140,6 +140,9 @@ enum Command {
     Arm {
         /// Rules document (YAML or JSON).
         file: PathBuf,
+        /// Who arms it, for a program that calls this one: shown beside the rule, 40 characters at most.
+        #[arg(long, value_name = "NAME")]
+        by: Option<String>,
     },
     /// Make one request fail, or be slow, without a file. It says what will happen and how to undo it.
     /// `fail GET /v1/bills 503`, `fail GET /v1/bills slow 3`, `fail GET /v1/bills no-connection`, `fail payment /v1/payments`,
@@ -166,6 +169,9 @@ enum Command {
         /// A name of your own for the rule.
         #[arg(long)]
         id: Option<String>,
+        /// Who arms it, for a program that calls this one: shown beside the rule, 40 characters at most.
+        #[arg(long, value_name = "NAME")]
+        by: Option<String>,
         /// Print the rules document instead of arming it.
         #[arg(long)]
         print: bool,
@@ -1096,7 +1102,11 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         command => {
-            let by = if matches!(command, Command::Arm { .. }) { "rules file" } else { "command line" };
+            let by = match &command {
+                Command::Arm { by: Some(name), .. } | Command::Fail { by: Some(name), .. } => name.clone(),
+                Command::Arm { .. } => "rules file".into(),
+                _ => "command line".into(),
+            };
             let c = Client::from_env(&dir)?.named(by);
             match command {
                 Command::Status => {
@@ -1104,11 +1114,11 @@ async fn run(cli: Cli) -> Result<()> {
                     let summary = c.ok("GET", &format!("{session}/summary"), None).await?;
                     print(&json!({"health": health, "summary": summary}));
                 }
-                Command::Arm { file } => {
+                Command::Arm { file, .. } => {
                     let text = read_rules(&file)?;
                     print(&c.ok("POST", &format!("{session}/scenarios"), Some(&text)).await?);
                 }
-                Command::Fail { words, method, host, times, until_undone, then_real, id, print: only_print, json: as_json } => {
+                Command::Fail { words, method, host, times, until_undone, then_real, id, print: only_print, json: as_json, .. } => {
                     let mut ask = fault_proxy::fail::words(&words).map_err(Usage)?;
                     if let Some(m) = method {
                         anyhow::ensure!(ask.insert("method".into(), json!(m)).is_none(), Usage(format!("{m}: a second method")));

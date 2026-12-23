@@ -3619,7 +3619,7 @@
       },
       "har": true,
       "note": {
-        "description": "The hosts that nothing reads any more, so that their writes can reach the real API.",
+        "description": "What can reach the real API now: writes to hosts that nothing reads any more, and those that the app's next session lets through.",
         "type": [
           "string"
         ]
@@ -3938,6 +3938,13 @@
             "minimum": 0,
             "type": "integer"
           },
+          "hosts": {
+            "description": "The hosts it reads, `*.example.com` for all below one: its targets, or without any those that its rules name.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "name": {
             "type": "string"
           },
@@ -3980,6 +3987,7 @@
           "armed",
           "flows",
           "faults_served",
+          "hosts",
           "rules_rev",
           "flows_rev",
           "started_ms"

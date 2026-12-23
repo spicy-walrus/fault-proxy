@@ -46,7 +46,7 @@ that uses `fault-proxy mcp`: [three of its tools have a new name](#what-changed)
 - **Every armed rule says what it still does,** in one sentence, who armed it, and whether a write can reach the real API once it is undone, in the API and in `rule_list`. It names the hosts that are really read.
 - **A rule for more hosts than the session reads** (`*.example.com`, with only `api.example.com` in `targets`) gets a warning, when it is armed and from `lint`: a write to any other host goes to the real API.
 - **`session end`** says which writes can reach the real API then, because nothing reads their host any more or because the app goes on in a session that lets them through: `note` in the reply, a line on the command line, and in the daemon's log when a session ran out by itself.
-- **`rules_rev` and `flows_rev`** in the list of sessions tell a program when there is something new, without keeping a session alive.
+- **`rules_rev` and `flows_rev`** in the list of sessions tell a program when there is something new, without keeping a session alive. `hosts` there names what each session reads.
 - **A path with a line break or another control character** is refused, also between `{` and `}`.
 - **A request without an answer yet** shows: `waiting` in the API and in `flows_list`, a line from `flows` on the command line.
 - **`fail --method M`,** for programs that build the command: among the words, a method called `login` is the fault of that name.

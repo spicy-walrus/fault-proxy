@@ -3938,6 +3938,13 @@
             "minimum": 0,
             "type": "integer"
           },
+          "hosts": {
+            "description": "The hosts it reads, `*.example.com` for all below one: its targets, or without any those that its rules name.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "name": {
             "type": "string"
           },
@@ -3980,6 +3987,7 @@
           "armed",
           "flows",
           "faults_served",
+          "hosts",
           "rules_rev",
           "flows_rev",
           "started_ms"

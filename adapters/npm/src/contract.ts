@@ -906,6 +906,10 @@ export interface SessionInfo {
    * Another number than before: a flow was recorded or finished, or the session reset. Not for a request without an answer yet.
    */
   flows_rev: number;
+  /**
+   * The hosts it reads, `*.example.com` for all below one: its targets, or without any those that its rules name.
+   */
+  hosts: string[];
   name: string;
   /**
    * Every rule in the session, used-up ones included.

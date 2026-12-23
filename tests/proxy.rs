@@ -6076,3 +6076,14 @@ async fn an_answer_without_a_body_is_not_sent_slowly() {
         }
     }
 }
+
+#[tokio::test]
+async fn the_list_of_sessions_names_the_hosts_each_one_reads() {
+    let h = harness("version: 1\n", false).await;
+    let hosts = async || h.control.ok("GET", "/v1/sessions", None).await.unwrap()["sessions"][0]["hosts"].clone();
+    assert_eq!(hosts().await, serde_json::json!([]), "nothing yet");
+    for host in ["b.example", "*.example.com", "b.example"] {
+        h.control.ok("POST", "/v1/sessions/default/rules", Some(&format!(r#"{{"match": {{"host": "{host}"}}, "block": {{}}}}"#))).await.unwrap();
+    }
+    assert_eq!(hosts().await, serde_json::json!(["*.example.com", "b.example"]), "each once");
+}

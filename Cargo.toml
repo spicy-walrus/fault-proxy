@@ -8,7 +8,7 @@ description = "Programmable HTTPS fault proxy for mobile and web tests, with a c
 repository = "https://github.com/spicy-walrus/zesty-fault-proxy"
 
 [workspace]
-exclude = ["apps"]
+exclude = ["apps", "vendor"]
 
 [dependencies]
 anyhow = "1.0.105"
@@ -34,6 +34,10 @@ sha2 = "0.11.3"
 thiserror = "2.0.21"
 time = "0.3.55"
 tokio = { version = "1.54.2", features = ["full"] }
+
+# Our own copy, with two faults mended: vendor/README.md.
+[patch.crates-io]
+ipstack = { path = "vendor/ipstack" }
 
 [lints.clippy]
 unwrap_used = "warn"

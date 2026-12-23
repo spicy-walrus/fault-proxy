@@ -1563,8 +1563,6 @@ dependencies = [
 [[package]]
 name = "ipstack"
 version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64dc784ef0ac5921e64e7e405070d773e288154f8e9de6fe2c3aff680e571684"
 dependencies = [
  "ahash",
  "atomic-waker",

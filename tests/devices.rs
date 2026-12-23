@@ -864,6 +864,34 @@ fn an_attached_device_is_called_what_it_calls_itself_or_nothing() {
 }
 
 #[test]
+fn a_server_that_hangs_up_gets_a_short_line_in_the_log() {
+    let b = Bench::new("hangs-up", &[]);
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let to = server.local_addr().unwrap();
+    std::thread::spawn(move || {
+        // The first gets no answer, the next ones half of one.
+        for (n, mut c) in server.incoming().map_while(Result::ok).enumerate() {
+            let _ = c.read(&mut [0; 4096]);
+            if n > 0 {
+                let _ = c.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\nhalf");
+            }
+        }
+    });
+    let rules = b.dir.join("there.yaml");
+    std::fs::write(&rules, format!("version: 1\ntargets: [api.example.test]\nrules:\n  - match: {{ path: /** }}\n    forward: {{ to: \"http://{to}\" }}\n")).unwrap();
+    let d = b.serve();
+    let made: Value = serde_json::from_str(&b.ok(&d, &["session", "new", "a", "--port", "0", "--rules", rules.to_str().unwrap()])).unwrap();
+    assert!(b.curl(&made["port"], "PRIVATEPATH?token=PRIVATETOKEN"), "answered with a 502");
+    assert!(!b.curl(&made["port"], "PRIVATEPATH?token=PRIVATETOKEN"), "cut off");
+    let flows = b.ok(&d, &["--session", "a", "flows"]) + &b.ok(&d, &["--session", "a", "har"]) + &b.ok(&d, &["--session", "a", "status"]);
+    assert!(flows.contains("upstream-error") && !flows.contains("PRIVATETOKEN"), "{flows}");
+    let log = std::fs::read_to_string(b.dir.join("log")).unwrap();
+    let line = log.lines().find_map(|l| l.strip_prefix(&format!("upstream GET api.example.test (sent to http://{to}): "))).unwrap_or_default();
+    assert!(!line.is_empty(), "it still says what went wrong: {log}");
+    assert!(!log.contains("PRIVATE"), "{log}");
+}
+
+#[test]
 fn a_devices_name_stays_out_of_the_log_the_har_and_the_saved_run() {
     let b = Bench::new("private", &[SERIAL]);
     std::fs::create_dir(b.dir.join("bin/adb-names")).unwrap();

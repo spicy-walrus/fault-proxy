@@ -581,7 +581,7 @@ where
                         let reset = e.downcast_ref::<DropConnection>().is_some_and(|d| d.reset);
                         abort.store(if reset { ABORT_RESET } else { ABORT_CLOSE }, Ordering::SeqCst);
                         if !e.is::<DropConnection>() {
-                            crate::log::err(format!("request failed, dropping connection: {e}"));
+                            crate::log::err(format!("request failed, dropping connection: {}", cause_only(&e)));
                         }
                         Ok(Response::new(Body::empty()))
                     }
@@ -619,7 +619,13 @@ where
     if hello.load(Ordering::Relaxed) && sent.get().is_none_or(|(sent, since)| sent.read() == 0 && (alert.is_some() || since.elapsed() < UNUSED)) {
         visit.handshake_failed(&host, alert);
     }
-    served.map_err(|e| anyhow!("{e}"))
+    served.map_err(|e| anyhow!("{}", cause_only(&e)))
+}
+
+/// What went wrong, for the log. Rama puts what it adds to an error behind a ` | `, a request's whole address among it.
+fn cause_only(e: &BoxError) -> String {
+    let said = e.to_string();
+    said.split_once(" | ").map_or(said.as_str(), |(what, _)| what).to_string()
 }
 
 /// What to say of a connection that ended: nothing, unless we closed it because no request came (`asked`). Rama reports only a head cut
@@ -904,7 +910,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             return Ok(ended_reply());
         }
         shared.record(session, flow(Some(502), "upstream-error", rule), started);
-        crate::log::err(format!("upstream {method} {host}{}: {e}", to.as_ref().map(|to| format!(" (sent to {to})")).unwrap_or_default())); // never the path: it can carry account ids
+        crate::log::err(format!("upstream {method} {host}{}: {}", to.as_ref().map(|to| format!(" (sent to {to})")).unwrap_or_default(), cause_only(&e))); // never the path: it can carry account ids
         Ok(as_json(StatusCode::BAD_GATEWAY, Response::new(Body::from(UPSTREAM_ERROR))))
     };
     let reusable = (!upgrade && matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS")).then_some(session);

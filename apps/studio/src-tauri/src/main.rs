@@ -437,28 +437,27 @@ struct Closing {
 
 /// Look at what closing would undo, for at most `limit`, and remember it: a yes is for these only.
 async fn closing_undoes(client: &Client, faults: &Faults, limit: Duration) -> Closing {
-    let left = waiting(client, faults, limit).await;
+    let end = tokio::time::Instant::now() + limit;
+    let left = waiting(client, faults, end).await;
     let mut closing = Closing { count: left.iter().filter(|w| w.live).count(), why: left.iter().filter_map(|w| w.why.clone()).collect(), silent: left.iter().any(|w| w.silent), older: left.iter().any(|w| w.older) };
-    if closing.why.is_empty() {
-        // Each alone may leave a host read that all together do not.
-        let sessions: std::collections::BTreeSet<&str> = left.iter().map(|w| w.entry.session.as_str()).collect();
-        for session in sessions {
-            let own: Vec<&str> = left.iter().filter(|w| w.entry.session == session).map(|w| w.entry.id.as_str()).collect();
-            if own.len() < 2 {
-                continue;
+    // Together they may let out more than each alone. Where one is unknown, that is said already.
+    let sessions: std::collections::BTreeSet<&str> = left.iter().map(|w| w.entry.session.as_str()).collect();
+    for session in sessions {
+        let own: Vec<&Waiting> = left.iter().filter(|w| w.entry.session == session).collect();
+        if own.len() < 2 || own.iter().any(|w| w.silent) {
+            continue;
+        }
+        match tokio::time::timeout_at(end, ask(client, "GET", &format!("/v1/sessions/{session}"), None)).await {
+            Ok(Ok((200, s))) => {
+                if let Some(all) = s["if_all_undone"].as_str() {
+                    let only_ours = s["rules"].as_array().is_some_and(|rules| rules.iter().all(|r| own.iter().any(|w| r["id"] == *w.entry.id)));
+                    closing.why.push(if only_ours { all.into() } else { MAY.into() });
+                }
             }
-            match ask(client, "GET", &format!("/v1/sessions/{session}"), None).await {
-                Ok((200, s)) => {
-                    if let Some(all) = s["if_all_undone"].as_str() {
-                        let only_ours = s["rules"].as_array().is_some_and(|rules| rules.iter().all(|r| own.iter().any(|id| r["id"] == *id)));
-                        closing.why.push(if only_ours { all.into() } else { MAY.into() });
-                    }
-                }
-                Ok((404, _)) => {}
-                _ => {
-                    closing.why.push(MAY.into());
-                    closing.silent = true;
-                }
+            Ok(Ok((404, _))) => {}
+            _ => {
+                closing.why.push(MAY.into());
+                closing.silent = true;
             }
         }
     }
@@ -469,9 +468,8 @@ async fn closing_undoes(client: &Client, faults: &Faults, limit: Duration) -> Cl
 }
 
 /// This copy's faults that can still fail a request, those that keep a write in although they are used up, and those that nothing is known
-/// about. Any other that is used up, or gone with its session, is tidied away, but not while the request that used it up is still held.
-async fn waiting(client: &Client, faults: &Faults, limit: Duration) -> Vec<Waiting> {
-    let end = tokio::time::Instant::now() + limit;
+/// about by `end`. Any other that is used up, or gone with its session, is tidied away, but not while the request that used it up is still held.
+async fn waiting(client: &Client, faults: &Faults, end: tokio::time::Instant) -> Vec<Waiting> {
     let unknown = |entry| Waiting { entry, live: true, why: Some(MAY.into()), silent: true, older: false };
     let Ok(_none_on_its_way) = tokio::time::timeout_at(end, faults.arming.lock()).await else { return faults.at(client).into_iter().map(unknown).collect() };
     let mut found = Vec::new();
@@ -512,7 +510,7 @@ async fn waiting(client: &Client, faults: &Faults, limit: Duration) -> Vec<Waiti
 /// none can be armed and out of its sight.
 #[tauri::command]
 async fn left(faults: State<'_, Faults>) -> Result<Vec<Entry>, Problem> {
-    Ok(waiting(&client(), &faults, Duration::from_secs(5)).await.into_iter().filter(|w| w.live && !w.silent).map(|w| w.entry).collect())
+    Ok(waiting(&client(), &faults, tokio::time::Instant::now() + Duration::from_secs(5)).await.into_iter().filter(|w| w.live && !w.silent).map(|w| w.entry).collect())
 }
 
 /// A rule that an earlier run left armed, as it could not ask. `Earlier` in rules.ts.
@@ -1153,7 +1151,7 @@ pub(crate) mod tests {
     fn a_rule_found_after_a_lost_reply_is_known_by_its_token_from_then_on() {
         let (known, _) = answered(vec![(200, json!({"rules": [{"id": "studio-1", "arm": 9, "remaining": 1}]})), (404, json!({})), (404, json!({}))], async |c| {
             let faults = holding(&c, &[("studio-1", None)]);
-            waiting(&c, &faults, Duration::from_secs(5)).await;
+            waiting(&c, &faults, tokio::time::Instant::now() + Duration::from_secs(5)).await;
             faults.at(&c)
         });
         assert_eq!(known[0].arm, Some(9));
@@ -1176,7 +1174,7 @@ pub(crate) mod tests {
         ] {
             let ((found, left), _) = answered(replies, async |c| {
                 let faults = holding(&c, &[("studio-1", Some(7))]);
-                (waiting(&c, &faults, Duration::from_secs(5)).await.len(), faults.at(&c).len())
+                (waiting(&c, &faults, tokio::time::Instant::now() + Duration::from_secs(5)).await.len(), faults.at(&c).len())
             });
             assert_eq!((found, left), (count, kept));
         }
@@ -1247,7 +1245,7 @@ pub(crate) mod tests {
             closing
         }).0;
         let marked = json!({"if_undone": GONE});
-        assert_eq!(says(json!([rule("studio-1", marked.clone()), rule("studio-2", marked)]), None), Closing { count: 2, why: vec![GONE.into()], silent: false, older: false }, "once");
+        assert_eq!(says(json!([rule("studio-1", marked.clone()), rule("studio-2", marked)]), Some((200, json!({"rules": plain(), "if_all_undone": GONE})))), Closing { count: 2, why: vec![GONE.into()], silent: false, older: false }, "once");
         assert_eq!(says(plain(), Some((200, json!({"rules": plain(), "if_all_undone": GONE})))).why, [GONE]);
         assert!(says(plain(), Some((200, json!({"rules": plain()})))).why.is_empty());
         // Somebody else's rule is there too: it can't be told whether that one keeps the host.
@@ -1255,7 +1253,7 @@ pub(crate) mod tests {
         assert_eq!(says(plain(), Some((500, json!({})))), Closing { count: 2, why: vec![MAY.into()], silent: true, older: false });
         // A daemon from before `says`.
         let old = json!([{"id": "studio-1", "remaining": 1}, {"id": "studio-2", "remaining": 0}]);
-        assert_eq!(says(old, None), Closing { count: 1, why: vec![MAY.into()], silent: false, older: true });
+        assert_eq!(says(old.clone(), Some((200, json!({ "rules": old })))), Closing { count: 1, why: vec![MAY.into()], silent: false, older: true });
     }
 
     #[test]
@@ -1333,6 +1331,43 @@ pub(crate) mod tests {
             assert_eq!(closed_unasked(0, move |_, _| (200, other.clone())), (vec![MAY.to_string()], vec![]), "{body}");
             assert_eq!(answered(vec![(200, body.clone())], async |c| armed_in(&c, "phone").await).0, Err(Problem::Unsure), "{body}");
         }
+    }
+
+    #[test]
+    fn closing_names_what_all_let_out_together_also_when_one_alone_lets_something_out() {
+        const BOTH: &str = "All undone, one and two are no longer read, so their writes can reach the real API.";
+        let of = |id: &str| json!({"id": id, "remaining": 1, "says": "x"});
+        let ours = || { let mut all = json!([of("studio-1"), of("studio-2"), of("studio-3")]); all[0]["if_undone"] = json!(GONE); all };
+        let close = |rules: Value, last: Value| answered(vec![(200, json!({"rules": rules})); 3].into_iter().chain([(200, last)]).collect(), async |c| {
+            closing_undoes(&c, &holding(&c, &[("studio-1", Some(7)), ("studio-2", Some(8)), ("studio-3", Some(9))]), Duration::from_secs(5)).await.why
+        }).0;
+        assert_eq!(close(ours(), json!({"rules": ours(), "if_all_undone": BOTH})), [BOTH, GONE]);
+        let mut with_another = ours();
+        with_another.as_array_mut().unwrap().push(of("x"));
+        assert_eq!(close(with_another.clone(), json!({"rules": with_another, "if_all_undone": BOTH})), [MAY, GONE]);
+    }
+
+    #[test]
+    fn the_look_at_all_together_ends_with_the_time_for_the_others() {
+        let start = std::time::Instant::now();
+        let session = json!({"rules": [{"id": "studio-1", "remaining": 1, "says": "x"}, {"id": "studio-2", "remaining": 1, "says": "x"}]});
+        // It tells how each stands, and then it is silent.
+        let quiet = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = Client::new(quiet.local_addr().unwrap(), SECRET.into());
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = quiet.accept().unwrap();
+                let _ = sock.read(&mut [0; 4096]).unwrap();
+                let body = session.to_string();
+                write!(sock, "HTTP/1.1 200 x\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+            quiet
+        });
+        let faults = holding(&client, &[("studio-1", Some(7)), ("studio-2", Some(8))]);
+        let closing = tauri::async_runtime::block_on(closing_undoes(&client, &faults, Duration::from_millis(700)));
+        assert_eq!(closing, Closing { count: 2, why: vec![MAY.into()], silent: true, older: false });
+        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+        drop(server.join());
     }
 
     #[test]

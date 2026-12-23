@@ -17,6 +17,7 @@ One binary, `fault-proxy`. Every command that talks to a running daemon uses the
 | `fault-proxy flows [--path P] [--method M] [--status N] [--rule R] [--outcome O] [--since ID] [--limit N] [--json]` / `flow ID [--curl]` | Flows, newest first (redacted), a line each as [below](#flows---follow), or JSON with `--json`; stderr says when the limit was reached; with `--since`, the oldest page after that id, so polling skips nothing still kept (the newest 10,000 per session; a paced flow changes in place, re-read it by id) |
 | `fault-proxy flows --follow [filters] [--since ID] [--json]` | A line per request as it happens, after those still kept: see [Following](#flows---follow) |
 | `fault-proxy wait --path P [--method M] [--count n] [--timeout-ms 30000]` | Until requests matching arrive (from the last arm or reset) |
+| `fault-proxy reset` | Start a new run in the session: its [requests and counts](02-control-api.md#sessions) go, its rules stay |
 | `fault-proxy mark` | A mark in the session's time, to take right before an action |
 | `fault-proxy wait-flow [--rule R] [--host H] [--status N] [--outcome O] [--path P] [--method M] [--since ID] [--after MARK] [--count n] [--timeout-ms 30000]` | Until flows with a final outcome match: the fault was served by that rule, the retry forwarded. `--after MARK`: only requests started after the mark (its number, or all that `mark` printed: `--after "$(fault-proxy mark)"`) |
 | `fault-proxy summary` / `verify` | Counts per outcome and rule, expectation results; `verify` exits 1 if one fails or there is none, and warns when the session saw no request |
@@ -36,7 +37,7 @@ The global `--session S` (or `FAULT_PROXY_SESSION`) picks the session commands a
 Exit codes: 1 when a check said no (an expectation failed or there was none, a wait ran out, `lint` or `doctor` found something), 2 when
 the command line is wrong, 3 when it couldn't be done (no daemon, no such session or file).
 A rules file with mistakes is a no from `lint` (1), and something `arm`, `session new` and `rules explain` can't do (3). `serve` that
-can't start is a 3 too. `session end` gives 1 if any expectation failed, whatever else went wrong. A `device detach` or `restore` that leaves something to look at, exit 1.
+can't start is a 3 too. `session end` gives 1 if any expectation failed, whatever else went wrong. A `device detach` or `restore` that leaves something to look at exits 1.
 
 `FAULT_PROXY_CONTROL=127.0.0.1:PORT` tells the commands where the daemon is when `serve` got another `--control-port`, and
 `FAULT_PROXY_HOME` moves the folder of the CA, the control secret and saved runs, for `serve` and the commands alike. An API with a
@@ -104,14 +105,22 @@ setting, though `adb devices` starts adb's own server if none runs. It can take 
 program's arguments, given only when it undoes a change fault-proxy made: run it without a shell, and only when a person asks.
 `undo` says how to reverse the fix, when it can be.
 
-**Built (Dec 2026):** 1 (daemon), 2 (CA and secret modes, CA expiry), 3, 4 and 7 together (each adb device's
-*effective* proxy — global or Wi-Fi — must be empty or a live fault-proxy port on this machine; the fix names which
-setting to change; one that can't be read is a warning, never `ok`), 11, and WireGuard peer configs still pointing at an address this machine has now (DHCP drift; it may have several).
-10 (an attached device whose port nothing listens on any more, and a Simulator route) is built too: the fix detaches only that one, since others may be in
-use. When the daemon can't be asked (a wrong address or secret, or none there), or another `FAULT_PROXY_HOME` attached the device,
-`doctor` says that it can't tell and offers nothing to undo; it says "isn't running" only when nothing listens. For a USB phone it also checks that `adb reverse` still carries
-the port. So is 9 (a peer the running daemon doesn't serve, or that hasn't connected since it started), and a warning when a device's newest TLS handshake
-failed. **Deferred:** 5, 6, 8, 12.
+| It looks at | And is content when |
+|---|---|
+| The daemon | It answers. "Isn't running" only when nothing listens |
+| The CA and the control secret | They are there, whole, readable by you alone (`0600`), and the CA has 30 days or more left |
+| This Mac's own HTTP proxy | It is off, so that a test touches only its devices |
+| The macOS firewall | It lets devices and WireGuard reach this program |
+| Each Android device's proxy, global or Wi-Fi | It is empty, or a live fault-proxy port on this machine. One that can't be read is a warning, never `ok` |
+| Each device that `device attach` changed | Its port is still live and, for a USB phone, `adb reverse` still carries it. The fix detaches only that one, since others may be in use |
+| Each WireGuard phone | Its settings name an address this machine has now (it may have several) and take IPv6 into the tunnel, the daemon serves it, and it has connected |
+| Each device's newest TLS handshake | It didn't fail |
+| The Simulator's route | Below |
+
+When the daemon can't be asked (a wrong address or secret, or none there), or another `FAULT_PROXY_HOME` attached the device,
+`doctor` says that it can't tell and offers nothing to undo.
+
+It doesn't look whether a device has the CA, whether a phone's Wi-Fi proxy inside the tunnel still answers, or at Proxyman's settings.
 
 `device attach SERIAL [--session S] [--ca]` sets an Android device's global proxy to a session's port (emulators via
 `10.0.2.2`, USB phones via `adb reverse`), and `--ca` adds the CA to an emulator's user store. If that folder is missing it is made as Android makes it, and removed again
@@ -134,21 +143,3 @@ warns about each app whose web pages remember an HTTP/3 route to a target, and u
 `session end NAME --har FILE [--share]` saves the HAR from the same step that ends the session. The file is written
 next to its target and moved into place only when complete, so an existing file is never left half-written; the
 command exits 1 if an expectation failed, and otherwise 3 if the HAR could not be written.
-
-1. Daemon reachable; ports free or owned by fault-proxy.
-2. CA exists, permissions `0600` on the key, fingerprint printed.
-3. **Mac proxy state**: the Mac's own HTTP/HTTPS proxy is off (or points where expected), so runs stay device-scoped.
-4. **Android emulator**: `settings get global http_proxy` matches what a session expects — and is `:0`/empty when
-   no session is attached (a leftover proxy breaks later runs in confusing ways).
-5. **Android CA**: the fingerprint is in the device's user or system store.
-6. **Real device reachability**: a canary request through the route (`/fault-proxy/canary` on a target host is
-   answered locally) proves the device reaches the proxy *and* trusts the CA.
-7. **Stale Wi-Fi proxy**: when a phone's proxy points at a LAN address, check it is still this Mac's current address.
-8. **iOS Simulator chain**: Proxyman reachable, External Proxy points at fault-proxy, include list holds only the
-   targets, Network Extension state (read through `proxyman-cli` when installed).
-9. **WireGuard**: warn when a peer has not connected.
-10. **Journal**: no attached device left without a live port, and no PAC of fault-proxy's on without its daemon.
-11. **macOS application firewall**: the binary is allowed to accept incoming connections (UDP for WireGuard,
-    TCP for the proxy port). Without it, phones send handshakes and get nothing back.
-12. **Phone Wi-Fi proxy inside the tunnel**: a WireGuard peer whose traffic goes to an HTTP proxy address that no
-    longer answers (a stale proxy setting) is reported with the address to remove.

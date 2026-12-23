@@ -54,10 +54,7 @@ fn unb64_key(s: &str) -> Result<[u8; 32]> {
 }
 
 fn random_key() -> Result<StaticSecret> {
-    use std::io::Read as _;
-    let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(StaticSecret::from(bytes))
+    Ok(StaticSecret::from(crate::private::random()?))
 }
 
 /// One device's tunnel: its keys and address. Stored as `<config>/wireguard/peers/<name>.json` (0600).

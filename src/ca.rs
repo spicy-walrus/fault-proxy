@@ -51,10 +51,7 @@ pub fn generate_pem(common_name: &str) -> Result<String> {
 /// A per-CA name. Android files a user CA under the hash of its subject, so two CAs with one name would
 /// share a file on a device and the second install would replace the first.
 fn unique_common_name() -> Result<String> {
-    use std::io::Read as _;
-    let mut bytes = [0u8; 4];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(format!("fault-proxy CA (test only) {}", hex::encode(bytes)))
+    Ok(format!("fault-proxy CA (test only) {}", hex::encode(crate::private::random::<4>()?)))
 }
 
 /// The first certificate block of a PEM file (one that also holds a private key gives only the certificate).

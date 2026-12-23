@@ -163,9 +163,7 @@ pub fn valid_id(id: &str) -> bool {
 }
 
 fn random_id() -> io::Result<String> {
-    let mut bytes = [0; 16];
-    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(hex::encode(bytes))
+    Ok(hex::encode(crate::private::random::<16>()?))
 }
 
 impl Recording {

@@ -9,12 +9,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use fault_proxy::client::{Client, DEFAULT_CONTROL, config_dir};
+use fault_proxy::follow::{self, Event};
 use journal::{Entry, Journal};
 use serde_json::{Value, json};
 use tauri::ipc::Channel;
 use tauri::menu::{Menu, MenuItem};
 use tauri::{Manager as _, State};
-use tokio::io::AsyncBufReadExt as _;
 
 /// What the page shows. App.svelte has the same type.
 #[derive(serde::Serialize, Debug, PartialEq)]
@@ -39,14 +39,6 @@ async fn daemon() -> Daemon {
     find(&client(), Duration::from_secs(5)).await
 }
 
-/// What the page is told about the session it watches: the daemon's own events (`flows`, `reset`, `gap`, `end`), and
-/// `open`, `lost` (trying again) and `missing` (no such session), which have no data.
-#[derive(serde::Serialize, Clone, Debug, PartialEq)]
-struct Event {
-    event: String,
-    data: Value,
-}
-
 /// The one stream there is. An open one keeps its session from expiring, so a new one ends the last.
 #[derive(Default)]
 struct Watching(Mutex<Option<tauri::async_runtime::JoinHandle<()>>>);
@@ -58,55 +50,13 @@ fn watch(session: String, to: Channel<Event>, watching: tauri::State<'_, Watchin
     if let Some(last) = current.take() {
         last.abort();
     }
-    // The daemon sends a comment every 15 seconds, so 40 of silence is a lost connection.
-    *current = Some(tauri::async_runtime::spawn(async move { relay(client, &session, |e| to.send(e).is_ok(), Duration::from_secs(40), Duration::from_secs(1)).await }));
+    *current = Some(tauri::async_runtime::spawn(async move { follow::relay(client, &session, page(|e| to.send(e).is_ok()), follow::SILENCE, follow::RETRY).await }));
     Ok(())
 }
 
-/// Pass a session's events on until it ends, the session is gone or nobody listens (`send` says no). A lost
-/// connection is opened again after `retry`, from the last event received, with the secret as it is by then.
-async fn relay(client: impl Fn() -> Client, session: &str, send: impl Fn(Event) -> bool, silence: Duration, retry: Duration) {
-    let path = format!("/v1/sessions/{session}/flows/stream");
-    let own = |event: &str| send(Event { event: event.into(), data: Value::Null });
-    let mut last = None;
-    loop {
-        match tokio::time::timeout(silence, client().stream(&path, last)).await {
-            Ok(Ok((404, _))) => {
-                own("missing");
-                return;
-            }
-            Ok(Ok((200, mut body))) => {
-                if !own("open") {
-                    return;
-                }
-                let (mut line, mut id, mut event, mut data) = (String::new(), None, String::new(), Value::Null);
-                // A line cut short has no line break: its event never got here whole, and is sent again.
-                while let Ok(Ok(_)) = tokio::time::timeout(silence, body.read_line(&mut line)).await
-                    && let Some(text) = line.strip_suffix('\n')
-                {
-                    match text.split_once(": ") {
-                        Some(("event", v)) => event = v.into(),
-                        Some(("id", v)) => id = v.parse().ok(),
-                        Some(("data", v)) => data = serde_json::from_str(v).unwrap_or_default(),
-                        None if text.is_empty() && !event.is_empty() => {
-                            let ended = event == "end";
-                            if !send(Event { event: std::mem::take(&mut event), data: data.take() }) || ended {
-                                return;
-                            }
-                            last = id.take().or(last);
-                        }
-                        _ => {}
-                    }
-                    line.clear();
-                }
-            }
-            _ => {}
-        }
-        if !own("lost") {
-            return;
-        }
-        tokio::time::sleep(retry).await;
-    }
+/// What the page is told of a session's stream. A refused secret is no news to it: the next try reads the file again.
+fn page(send: impl Fn(Event) -> bool) -> impl FnMut(Event) -> bool {
+    move |e| e.event == "refused" || send(e)
 }
 
 async fn find(client: &Client, limit: Duration) -> Daemon {
@@ -649,37 +599,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Stand-in streams, one per connection; then what the page was told, and each request's Last-Event-ID.
-    fn relayed(replies: Vec<&'static str>, wanted: usize) -> (Vec<String>, Vec<Option<String>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let mut asked = Vec::new();
-            for reply in replies {
-                let (mut sock, _) = listener.accept().unwrap();
-                let mut request = [0; 1024];
-                let n = sock.read(&mut request).unwrap();
-                asked.push(String::from_utf8_lossy(&request[..n]).lines().find_map(|l| l.strip_prefix("Last-Event-ID: ").map(str::to_string)));
-                sock.write_all(reply.as_bytes()).unwrap();
-                if reply.ends_with(": silent\n\n") {
-                    drop(sock.read(&mut [0; 1])); // until the app gives up on it
-                }
-            }
-            asked
-        });
-        let told = Mutex::new(Vec::new());
-        let send = |e: Event| {
-            let mut told = told.lock().unwrap();
-            told.push(if e.data.is_null() { e.event } else { format!("{} {}", e.event, e.data) });
-            told.len() < wanted
-        };
-        let client = Client::new(addr, SECRET.into());
-        tauri::async_runtime::block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), relay(|| client.clone(), "phone", send, Duration::from_millis(300), Duration::from_millis(10))).await.expect("it stops")
-        });
-        (told.into_inner().unwrap(), server.join().unwrap())
-    }
-
     /// Stand-in replies, one per connection; then what `act` made of them, and each request as it came in.
     pub fn answered<T>(replies: Vec<(u16, Value)>, act: impl AsyncFnOnce(Client) -> T) -> (T, Vec<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1019,28 +938,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn events_are_passed_on_until_the_session_ends() {
-        let (told, asked) = relayed(vec!["HTTP/1.0 200 OK\r\n\r\nevent: gap\ndata: {}\n\n: still here\n\nevent: flows\nid: 7\ndata: {\"flows\":[1]}\n\nevent: end\ndata: {}\n\nevent: gap\ndata: {}\n\n"], 99);
-        assert_eq!(told, ["open", "gap {}", r#"flows {"flows":[1]}"#, "end {}"]);
-        assert_eq!(asked, [None]);
-    }
-
-    #[test]
-    fn a_lost_stream_resumes_after_the_last_whole_event() {
-        let (told, asked) = relayed(
-            vec![
-                "HTTP/1.0 200 OK\r\n\r\nevent: flows\nid: 7\ndata: 1\n\nevent: gap\ndata: {}\n\nevent: flows\nid: 8\ndata: 2",
-                "HTTP/1.0 503 Busy\r\n\r\n",
-                "HTTP/1.0 200 OK\r\n\r\n: silent\n\n",
-                "HTTP/1.0 404 Not Found\r\n\r\n",
-            ],
-            99,
-        );
-        assert_eq!(told, ["open", "flows 1", "gap {}", "lost", "lost", "open", "lost", "missing"]);
-        assert_eq!(asked, [None, Some("7".into()), Some("7".into()), Some("7".into())]);
-    }
-
-    #[test]
     fn each_try_uses_the_secret_as_it_is_by_then() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1055,8 +952,14 @@ pub(crate) mod tests {
         });
         let tries = std::sync::atomic::AtomicUsize::new(0);
         let client = || Client::new(addr, format!("secret-{}", tries.fetch_add(1, Ordering::Relaxed)));
-        tauri::async_runtime::block_on(relay(client, "phone", |_| true, Duration::from_secs(5), Duration::from_millis(1)));
+        let told = Mutex::new(Vec::new());
+        let send = |e: Event| {
+            told.lock().unwrap().push(e.event);
+            true
+        };
+        tauri::async_runtime::block_on(follow::relay(client, "phone", page(send), Duration::from_secs(5), Duration::from_millis(1)));
         assert_eq!(server.join().unwrap(), ["secret-0", "secret-1"]);
+        assert_eq!(told.into_inner().unwrap(), ["lost", "missing"], "the page knows no `refused`");
     }
 
     #[test]
@@ -1064,13 +967,5 @@ pub(crate) mod tests {
         let after = |id: &str, times: usize| (0..times).fold(1.0, |z, _| ZOOM.iter().find(|(name, ..)| *name == id).unwrap().3(z));
         assert_eq!([after("larger", 1), after("larger", 99), after("smaller", 1), after("smaller", 99), after("actual", 1)], [1.2, 3.0, 0.8, 0.6, 1.0]);
         assert_eq!(ZOOM[2].3(2.4), 1.0);
-    }
-
-    #[test]
-    fn it_stops_when_nobody_listens() {
-        let stream = "HTTP/1.0 200 OK\r\n\r\nevent: gap\ndata: {}\n\nevent: gap\ndata: {}\n\n";
-        assert_eq!(relayed(vec![stream], 1).0, ["open"]);
-        assert_eq!(relayed(vec![stream], 2).0, ["open", "gap {}"]);
-        assert_eq!(relayed(vec!["HTTP/1.0 503 Busy\r\n\r\n"], 1).0, ["lost"]);
     }
 }

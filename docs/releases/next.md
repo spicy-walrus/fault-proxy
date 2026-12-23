@@ -26,6 +26,7 @@ that uses `fault-proxy mcp`: [three of its tools have a new name](#what-changed)
 - **Phones without a restart.** `wg peer add` lets a phone in within a second, and `wg peer rm` puts it out and ends its connections.
 - **Web pages can read fault-proxy's own answers.** A browser used to show the page only a network error. It also asks first whether it may send some requests; where
   the request would be answered here, so is that question. [How](../spec/01-rules.md#respond--answer-locally-never-contact-the-backend)
+- **`fault-proxy reset`** starts a new run in a session: its requests and counts go, its rules stay. The API, the MCP tools and the npm client could do that already.
 - **`simulator attach --ca`** also trusts the certificate in every running Simulator, so one command is enough. `detach` leaves it there.
 - **The app** (built from source) lists the iOS Simulator on its first screen, and calls a session after its device.
 
@@ -46,6 +47,7 @@ that uses `fault-proxy mcp`: [three of its tools have a new name](#what-changed)
 - **`restore`** puts this Mac's own settings back first, and gives each device at most 15 seconds. A frozen emulator used to hold up everything.
 - **`device detach` takes about 3 seconds longer for an emulator:** it waits until Android has saved the change. An emulator closed right after it used to start again with our proxy, and
   without a network.
+- **`spikes/`,** finished experiments, is no longer in the download.
 - **Maestro:** `disarm` takes back every rule the flow has armed. Before, it took back only the last one. If your flow arms two rules and drops one of them in the
   middle, name it: `RULE_ID: status-503-once`. A rule that somebody else has armed since under the same id stays.
 - **Playwright:** the session made for a test has a name that ends in 8 random characters. The same test can run twice at once, or again after a killed run.

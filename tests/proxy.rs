@@ -4677,7 +4677,7 @@ async fn small_things_a_person_can_do_to_a_change() {
     assert!(status == 422 && refused["detail"].as_str().unwrap().contains("/user/a"), "{refused}");
 }
 
-/// Asks as an app that waits half a second, over either version of HTTP.
+/// Asks as an app that waits a second and a half, over either version of HTTP.
 async fn impatient(h: &Harness, version: &str, method: &str, port: u16, path: &str) {
     impatient_at(h.proxy, version, method, port, path).await;
 }

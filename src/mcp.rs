@@ -460,17 +460,12 @@ impl FaultProxyMcp {
         if p.run_id.is_some() {
             out["run"] = v["run"].take();
         }
-        if let (Some(path), Some(staged)) = (&p.har_path, staged) {
-            let share = p.har_share == Some(true);
-            let written = match har.ok_or("the daemon returned no HAR (is it older than this client?)").and_then(|h| crate::client::har_problem(&h, share).map_or(Ok(h), Err)) {
-                Ok(h) => serde_json::to_string_pretty(&h).map_err(|e| e.to_string()).and_then(|t| staged.publish(&(t + "\n")).map_err(|e| e.to_string())),
-                Err(why) => Err(why.to_string()),
-            };
-            if let Err(e) = written {
-                // The summary is kept; only the file is missing.
-                out["detail"] = json!(format!("{path}: {e}"));
-                return Ok(CallToolResult::structured_error(out));
-            }
+        if let (Some(path), Some(staged)) = (&p.har_path, staged)
+            && let Err(e) = staged.publish_har(har.as_ref(), p.har_share == Some(true))
+        {
+            // The summary is kept; only the file is missing.
+            out["detail"] = json!(format!("{path}: {e}"));
+            return Ok(CallToolResult::structured_error(out));
         }
         Ok(CallToolResult::structured(out))
     }
@@ -561,12 +556,8 @@ impl FaultProxyMcp {
         let staged = stage_new(&p.path)?;
         let share = if p.share == Some(true) { "?share=1" } else { "" };
         let har = self.client.ok("GET", &format!("{}/har{share}", self.s()), None).await.map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
-        if let Some(why) = crate::client::har_problem(&har, p.share == Some(true)) {
-            return Err(McpError::internal_error(format!("{why}; nothing was written"), None));
-        }
-        let text = serde_json::to_string_pretty(&har).map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        staged.publish(&(text + "\n")).map_err(|e| McpError::internal_error(format!("write {}: {e}", p.path), None))?;
-        Ok(CallToolResult::structured(json!({"path": p.path, "entries": har["log"]["entries"].as_array().map_or(0, Vec::len)})))
+        let entries = staged.publish_har(Some(&har), p.share == Some(true)).map_err(|why| McpError::internal_error(format!("{} was not written: {why}", p.path), None))?;
+        Ok(CallToolResult::structured(json!({"path": p.path, "entries": entries})))
     }
 
     #[tool(description = "A kept answer (see capture_set) as a respond rule with the body inline (sensitive keys masked). Arm it with rule_arm to give the app that answer from here on.", annotations(read_only_hint = true, open_world_hint = false))]

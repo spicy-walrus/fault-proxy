@@ -376,6 +376,17 @@ impl Staged {
     }
 }
 
+impl Staged {
+    /// Publish `har`, if it is one and as safe to share as was asked. How many entries it has, or why it was not written.
+    pub fn publish_har(self, har: Option<&Value>, share: bool) -> Result<usize, String> {
+        let har = har.ok_or("the daemon returned no HAR (is it older than this client?)")?;
+        har_problem(har, share).map_or(Ok(()), Err)?;
+        let text = serde_json::to_string_pretty(har).map_err(|e| e.to_string())? + "\n";
+        self.publish(&text).map_err(|e| e.to_string())?;
+        Ok(har["log"]["entries"].as_array().map_or(0, Vec::len))
+    }
+}
+
 impl Drop for Staged {
     fn drop(&mut self) {
         // The temporary name, if it still holds the file made at stage time (unpublished, or a second link to the

@@ -13,4 +13,5 @@ target hosts to fault-proxy. fault-proxy never changes Proxyman settings; `docto
 `proxyman_chain_settings` returns the exact values for an agent with the Proxyman MCP to apply.
 
 **Consequences.** Proxyman is required for Simulator lanes only. Android and real devices don't need it.
+Neither that check nor that tool was built: set the External Proxy by hand, or use `simulator attach` (0006).
 Revisit if Proxyman's External Proxy changes, or if a signed extension of our own becomes worthwhile.

@@ -166,7 +166,8 @@ A rule made from a captured flow
 Header, query and body conditions are flags only. Their keys and values stay out of the file.
 
 The header includes daemon version, session start and save times in Unix milliseconds, commit
-order, verdict and flow total. Active rules appear in final priority order, followed by disarmed
+order, verdict, flow total and `unread`: how many of these zesty read nothing of, as they passed by or were refused. A write in one
+is in no check. Runs from before 0.5.2 don't have it. A rule with a `sequence` has no `status`. Active rules appear in final priority order, followed by disarmed
 rules. Each flow's `rule` is a one-based position in that list, so reused IDs remain distinct.
 Checks record expected and observed counts, the time limit if given, and the result.
 The newest 10,000 flows include unfinished streams and connections. The header's `total` counts earlier

@@ -20,6 +20,7 @@
   import { afterReading, and, gone, keep, over, passedBy, readable, readsNow, remember, remembered, type Read } from "./reads.ts";
   import type { About } from "./setup.ts";
   import Rules from "./Rules.svelte";
+  import Runs from "./Runs.svelte";
   import { handled, isOwn, known, letsOut, listed, once, usedUp, waits, type Earlier, type Held, type Rule } from "./rules.ts";
   import Sessions from "./Sessions.svelte";
   import Setup from "./Setup.svelte";
@@ -179,6 +180,8 @@
     };
   }
 
+  // The saved runs, over all of a session.
+  let runs = $state(false);
   // The first screen again, over the requests.
   let connecting = $state(false);
   let width = $state(innerWidth);
@@ -526,6 +529,11 @@
 
 <div class="tools">
   {@render name()}
+  <div class="places" role="group" aria-label="Show">
+    <button aria-pressed={!runs} onclick={() => (runs = false)}>Requests</button>
+    <button aria-pressed={runs} onclick={() => leave(() => (runs = true))}>Runs</button>
+  </div>
+  {#if !runs}
   <p class="session"><b title={device || session}>{device || session}</b>{#if device}<small>{session}</small>{/if}</p>
   <input type="search" bind:value={query} placeholder="Find a path, status or outcome" aria-label="Find a request" spellcheck="false" autocomplete="off" autocapitalize="off" />
   {#if listed(waiting, rules) || panel === "rules"}
@@ -533,6 +541,7 @@
   {/if}
   <button aria-pressed={!follow} onclick={() => (follow ? list.hold() : (follow = true))}><Icon name={follow ? "pause" : "play"} />{follow ? "Pause" : "Follow"}</button>
   <span class="count">{searching ? `${shown.length.toLocaleString("en")} of ` : ""}{plural(read.length, "request")}</span>
+  {/if}
 </div>
 <div role="status">
   {#if showing}
@@ -550,7 +559,17 @@
     <div class="strip"><Standing {fault} more={story(fault, now)?.steps[1]?.title} onundo={() => undoOwn(fault)} ondone={() => { dismiss(fault.id); list.focus(); }} /></div>
   {/if}
 {/each}
-<div class="body">
+{#if lost.length}
+  <div class="strip gone" role="alert">
+    <p><strong>zesty doesn’t read {and(lost)} any more, so a write there may reach the real API.</strong> It was started again, or somebody took {lost.length > 1 ? "them" : "it"} away.</p>
+    <button class="main" onclick={() => void readAgain()}>Read {lost.length > 1 ? "them" : "it"} again</button>
+    <button onclick={() => wasIn.set(session, was.filter(h => !lost.includes(h)))}>Leave it</button>
+  </div>
+{/if}
+{#if runs && ended && (link === "end" || link === "missing")}<div class="strip gone" role="alert"><p>The session {session} has ended. <strong>{ended}</strong></p></div>{/if}
+<!-- In the place of the requests: what stands above, such as a warning, stays. -->
+{#if runs}<Runs />{/if}
+<div class="body" hidden={runs}>
 <Sessions
   {sessions} {devices} {counts} open={session} {connecting} small={width < 760 || (!!panel && width < 1120)}
   onopen={name => { if (name !== session) leave(() => watch(name)); else connecting = false; }} onconnect={() => leave(() => { panel = ""; connecting = !connecting; })} />
@@ -568,13 +587,6 @@
   </div>
 {/if}
 
-{#if lost.length}
-  <div class="strip gone" role="alert">
-    <p><strong>zesty doesn’t read {and(lost)} any more, so a write there may reach the real API.</strong> It was started again, or somebody took {lost.length > 1 ? "them" : "it"} away.</p>
-    <button class="main" onclick={() => void readAgain()}>Read {lost.length > 1 ? "them" : "it"} again</button>
-    <button onclick={() => wasIn.set(session, was.filter(h => !lost.includes(h)))}>Leave it</button>
-  </div>
-{/if}
 {#if along.length}
   <div class="strip" role="status">
     <p>zesty reads {and(along)} as well now, because a rule names {along.length > 1 ? "them" : "it"}. {along.length > 1 ? "They stay" : "It stays"} when the rule is undone, until you stop {along.length > 1 ? "them" : "it"} under “Connect a device”.</p>
@@ -662,6 +674,26 @@
 </div>
 
 <style>
+  .body[hidden] {
+    display: none;
+  }
+  .places {
+    display: flex;
+    gap: 4px;
+    border: 1px solid var(--line);
+    border-radius: 11px;
+    padding: 3px;
+  }
+  .places button {
+    min-height: 30px;
+    border-color: transparent;
+    padding: 0 12px;
+    background: none;
+  }
+  .places [aria-pressed="true"] {
+    background: var(--accent);
+    color: var(--on);
+  }
   .tools {
     display: flex;
     flex-wrap: wrap;

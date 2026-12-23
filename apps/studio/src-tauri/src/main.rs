@@ -377,6 +377,28 @@ async fn armed(session: String) -> Result<Vec<Value>, Problem> {
     armed_in(&client(), &session).await
 }
 
+/// What tests, agents and the command line saved: the heads, or one run whole. The daemon keeps no real host or path of the traffic in them.
+async fn runs_in(client: &Client, id: Option<&str>) -> Result<Value, Problem> {
+    if id.is_some_and(|id| !fault_proxy::runs::valid_id(id)) {
+        return Err(Problem::Refused);
+    }
+    match ask(client, "GET", &id.map_or("/v1/runs".into(), |id| format!("/v1/runs/{id}")), None).await? {
+        (200, found) => Ok(found),
+        (404, _) => Err(Problem::Ended),
+        _ => Err(Problem::Unsure),
+    }
+}
+
+#[tauri::command]
+async fn runs() -> Result<Value, Problem> {
+    runs_in(&client(), None).await
+}
+
+#[tauri::command]
+async fn run(id: String) -> Result<Value, Problem> {
+    runs_in(&client(), Some(&id)).await
+}
+
 /// Undo a rule that this window didn't arm: the page has asked first. `arm`: only as it was when the person saw it. `said` as for `take_away`.
 async fn disarm_in(client: &Client, session: &str, id: &str, arm: u64, said: bool) -> Result<Option<String>, Problem> {
     fault_proxy::sessions::check_name(session).map_err(|_| Problem::Refused)?;
@@ -844,7 +866,7 @@ fn main() {
             app.manage(Faults { earlier: Mutex::new(earlier), journal: Mutex::new(journal), ..Default::default() });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![daemon, watch, agents, armed, disarm, held, check, arm, undo, tidy, left, own, read_host, ended, earlier, close, stay, editing, about, answer::answer, answer::compare, answer::keep, answer::change])
+        .invoke_handler(tauri::generate_handler![daemon, watch, agents, armed, disarm, held, check, arm, undo, tidy, left, own, read_host, ended, runs, run, earlier, close, stay, editing, about, answer::answer, answer::compare, answer::keep, answer::change])
         .build(tauri::generate_context!())
         .expect("zesty Studio could not start")
         .run(|app, event| {
@@ -1649,6 +1671,20 @@ pub(crate) mod tests {
         assert_eq!(said(404, "no session phone"), None);
         assert_eq!(said(200, "no session phone. x"), None, "one of that name is there again");
         assert_eq!(answered(vec![], async |c| ended_in(&c, "a/b").await).1.len(), 0);
+    }
+
+    #[test]
+    fn saved_runs_are_only_read_and_by_an_id_that_can_be_one() {
+        const ID: &str = "3fac4957227635caa13856bf2e3c39b1";
+        let (got, requests) = answered(vec![(200, json!({"runs": [], "skipped": 2}))], async |c| runs_in(&c, None).await);
+        assert_eq!((got, asked(&requests)), (Ok(json!({"runs": [], "skipped": 2})), vec!["GET /v1/runs"]));
+        let one = |status: u16| answered(vec![(status, json!({"header": {}}))], async |c| runs_in(&c, Some(ID)).await);
+        assert_eq!(asked(&one(200).1), [format!("GET /v1/runs/{ID}")]);
+        assert_eq!((one(404).0, one(503).0), (Err(Problem::Ended), Err(Problem::Unsure)));
+        for id in ["", "../sessions", "3FAC4957227635CAA13856BF2E3C39B1"] {
+            let (got, requests) = answered(vec![], async |c| runs_in(&c, Some(id)).await);
+            assert_eq!((got, requests.len()), (Err(Problem::Refused), 0), "{id}");
+        }
     }
 
     #[test]

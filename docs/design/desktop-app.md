@@ -371,6 +371,15 @@ else, and for any rule that keeps a write from the real API, with the daemon's o
 
 A request that has no answer yet stands above the list, with how long it has waited and the rule that holds it.
 
+## Saved runs
+
+**Runs,** beside Requests at the top, shows what a test, an agent or the command line saved, and says how one is made: the window can't, as a run is a session of its own and the default one can't be
+saved. Read only. A run has its checks, the failed ones first ("wanted 1, was 3"), what was armed in a sentence each, its requests, and the text for a ticket, which stands there to be read before it is
+copied: title, verdict, checks, rules, the first 20 requests that a rule handled, and the others as a number. It names no host, and an id in a path becomes `{id}`; the title and the names are as somebody
+typed them, and a line says so. zesty keeps no real path of the traffic in a run: a request has the path of the rule that handled it, the others are "path 2".
+
+"Passed" without a single request is said to be just that. Runs takes only the place of the requests: a warning, such as a host that isn't read any more, stays above it.
+
 ## Buttons
 
 All have one style, in `App.svelte`. Under the pointer orange rises from below and the button's icon makes one small move; pressed, the button gives. A list to pick from fills the

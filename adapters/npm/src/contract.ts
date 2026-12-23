@@ -801,6 +801,10 @@ export interface RunHeader {
   ordinal: number;
   verdict: Verdict | null;
   total: number;
+  /**
+   * Those of `total` that zesty read nothing of. Runs from before 0.5.2 don't say.
+   */
+  unread?: number;
 }
 export interface SavedRun {
   header: RunHeader;

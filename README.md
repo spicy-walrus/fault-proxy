@@ -15,7 +15,7 @@ Make the first HTTPS request fail and the retry succeed: `fault-proxy` shows you
 
 ```sh
 brew install spicy-walrus/tap/fault-proxy                   # Apple silicon Mac, or x86_64 Linux
-docker pull ghcr.io/spicy-walrus/zesty-fault-proxy:0.5.0    # or in containers and CI
+docker pull ghcr.io/spicy-walrus/zesty-fault-proxy:0.5.1    # or in containers and CI
 ```
 
 [By hand, from source, or from an older version](docs/install.md) · [The Docker guide](docs/containers.md)
@@ -91,7 +91,7 @@ Its requests must be in `fault-proxy --session demo flows`. In a test, wait for 
 ## What it can do
 
 **Make a request fail**
-- One command, no file: `fault-proxy fail GET /v1/bills 503`, `fault-proxy fail payment /v1/payments` or `fault-proxy fail login`.
+- No file needed: name your API with `fault-proxy read api.example.com`, then `fault-proxy fail GET /v1/bills 503`, `fault-proxy fail payment /v1/payments` or `fault-proxy fail login`.
 - An error, a cut connection, no answer, half an answer or a slow one: once, every time, or by chance. [All the rules](docs/spec/01-rules.md)
 
 **Change an answer**

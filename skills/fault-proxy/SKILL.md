@@ -5,7 +5,7 @@ description: Make chosen HTTPS requests from a phone, emulator, simulator, brows
 
 # fault-proxy
 
-This describes **0.5.0**, the first with `fail`: check `fault-proxy --version`. An older one lacks some of it: `fault-proxy --help` says what it has.
+This describes **0.5.1**: check `fault-proxy --version`. An older one lacks some of it: `fault-proxy --help` says what it has.
 
 It is a local HTTPS proxy with rules. A device reaches it as its HTTP proxy or over WireGuard. It decrypts only the **target** hosts (the device
 must trust its CA) and passes everything else on unread. Rules belong to a **session**: one per device or test.
@@ -18,6 +18,7 @@ The MCP tool first, then the command. Commands act on `--session S`, MCP tools o
 |---|---|---|
 | Is everything ready? | `doctor` | `fault-proxy doctor` |
 | Start a session, **with its targets** | `session_create` with `port: 0` and a `document` | `fault-proxy session new S --port 0 --rules app.yaml`, or `--target api.example.com` without a file |
+| Read a host in a session that runs already | none: ask the person, as it changes the session for everybody in it | `fault-proxy --session S read api.example.com` |
 | An error | `fail` with `what: error` | `fault-proxy fail GET /v1/bills 503` |
 | Slow | `fail` with `what: slow` | `fault-proxy fail GET /v1/bills slow 3` |
 | No connection | `fail` with `what: no-connection` | `fault-proxy fail no-connection` |
@@ -104,7 +105,7 @@ doesn't exist, `times: 0`, a rewrite that changes nothing, a pointer without its
 - **A browser sends a request again by itself when a used connection breaks** (seen in Chromium). So `fail: { kind: reset }` with `times: 1` is used up without the page
   noticing, and if `allow_writes` lets the write through, the second one is real. Leave out `times`, as `fail` does, and undo it afterwards.
 - **Start the session before the app.** A request already under way fails, but a write may have reached the API, and the app may send it again.
-- **`targets` and `allow_writes` are fixed when the session is made.** Arming a document later doesn't change them: read its `warnings`.
+- **`allow_writes` is fixed when the session is made,** and arming a document later changes neither it nor `targets`: read its `warnings`. Only a person adds a host to a session that runs, with `read`.
 - **A session with only a port ends after 30 idle minutes,** and its port closes. One with a peer or a source stays until you end it. Stop the app first:
   its traffic then goes on in `default`, without your rules.
 - Never add sign-in, payment or other companies' hosts to `targets` just to make a test pass. Two lanes never share a test account.

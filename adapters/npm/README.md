@@ -34,7 +34,7 @@ test("bills fail once, then recover", async ({ browser, faultSession }) => {
 
 If a wait runs out, look at `session.warnings`: it says which rule can never be served there, and why.
 
-The daemon must be running (`fault-proxy serve`); the client reads its secret from the config folder, or
+The daemon must be running (`fault-proxy start`); the client reads its secret from the config folder, or
 `FAULT_PROXY_SECRET`.
 
 **In a lane a runner set up** (`FAULT_PROXY_SESSION`), tests share the lane's session. Each test's own armings are removed after it, by arming token: a

@@ -12,7 +12,7 @@ The CLI and the MCP server are clients of this API. They cover most of it, with 
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/health` | `version`, `proxy` (its address), `ca_sha256`, `sessions` (names), `orphaned_flows` (requests and stream completions whose session had ended, and writes that were held back when it was reset; recorded nowhere), `features` (what this daemon can do, for clients that must check first: `har_share`, before ending a session with a share-safe HAR; `flow_stream`, the [flow stream](#following-flows); `saved_runs_v1`, [saved runs](#saved-runs); `devices`, the [devices](#devices); `change_answer`, [changing an answer](#changing-an-answer); `fail`, [one fault from a few words](#one-fault-from-a-few-words); `disarm_if_safe`, `?if_safe=1` when [undoing a rule](#rules-and-scenarios); `targets_change`, [changing the targets](#changing-the-targets)), `started_by` (the `serve --started-by` label, `cli` without one), `open_connections` (proxy connections open now), `active_sessions` (names of the sessions used lately) |
+| GET | `/v1/health` | `version`, `proxy` (its address), `ca_sha256`, `sessions` (names), `orphaned_flows` (requests and stream completions whose session had ended, and writes that were held back when it was reset; recorded nowhere), `features` (what this daemon can do, for clients that must check first: `har_share`, before ending a session with a share-safe HAR; `flow_stream`, the [flow stream](#following-flows); `saved_runs_v1`, [saved runs](#saved-runs); `devices`, the [devices](#devices); `change_answer`, [changing an answer](#changing-an-answer); `fail`, [one fault from a few words](#one-fault-from-a-few-words); `disarm_if_safe`, `?if_safe=1` when [undoing a rule](#rules-and-scenarios); `targets_change`, [changing the targets](#changing-the-targets)), `started_by` (the `serve --started-by` label, `cli` without one, `start` for a daemon that `fault-proxy start` started), `pid` (its process, on the machine or in the container it runs in), `open_connections` (proxy connections open now), `active_sessions` (names of the sessions used lately) |
 
 `active_sessions` lists the sessions used within their ttl (30 minutes for `default`; with ttl 0, until ended). Use is
 creating the session, any API call on it that isn't a GET, or a recorded request, timed from when the request began.
@@ -62,6 +62,7 @@ here is a way in, not a piece of hardware.
 | `handshake_ms_ago` | The last WireGuard handshake |
 | `decrypted` | The newest request read inside TLS, `{host, ms_ago}`: the app that sent it accepted the certificate |
 | `handshake_failed` | The newest TLS connection that ended before the client sent anything in it, during the handshake or right after, `{host, ms_ago, alert?}`. The `alert` is what the app answered. `UnknownCA`, `BadCertificate`, `CertificateUnknown`, `CertificateExpired`, `CertificateRevoked`, `UnsupportedCertificate` and `AccessDenied` mean it refused the certificate: it doesn't trust the CA, or pins its own. Any other alert means something else went wrong. Without one the reason is unknown: some apps refuse that way, often those that pin their own certificate, and an app that cancels a request, soon closes a connection it didn't use, or offers no TLS version or cipher the daemon has looks the same. A connection kept open unused for 5 seconds that ends without an alert is no failure, and isn't here. So an end without an alert never takes the place of an alert for the same host, and `doctor` doesn't warn about it when the newest request read was for the same host: an app that pins its certificate, beside one that works with that host, gets no warning |
+| `old_address` | A phone over WireGuard that has not connected since the daemon started, and whose settings as saved here lead to an address this machine doesn't have: `{was, now}`, the saved `Endpoint` and what to put there. The phone's own may have been changed since |
 
 For an attached device and the Simulator, only connections opened after it was attached count, however recently an older one was used.
 
@@ -166,7 +167,8 @@ A rule made from a captured flow
 Header, query and body conditions are flags only. Their keys and values stay out of the file.
 
 The header includes daemon version, session start and save times in Unix milliseconds, commit
-order, verdict and flow total. Active rules appear in final priority order, followed by disarmed
+order, verdict, flow total and `unread`: how many of these zesty read nothing of, as they passed by or were refused. A write in one
+is in no check. Runs from before 0.5.2 don't have it. A rule with a `sequence` has no `status`. Active rules appear in final priority order, followed by disarmed
 rules. Each flow's `rule` is a one-based position in that list, so reused IDs remain distinct.
 Checks record expected and observed counts, the time limit if given, and the result.
 The newest 10,000 flows include unfinished streams and connections. The header's `total` counts earlier
@@ -352,8 +354,8 @@ request with that method, host and path. `body` is an edited copy of what `.../b
 - Numbers count as edited only when their value changed: an editor in JavaScript may write 10.0 as 10, and rounds integers past 2^53.
 - Without a kept copy only `status` can be changed: the session keeps no answers (409: turn `capture` on and make the app ask again), or
   the answer was not JSON, over 256 KB, compressed anyway, sent at a set speed (`down_kbps`), or came from another server or a rule.
-- With only `status`, a read keeps the API's body. A write gets the kept one, or an empty body when there is none. With a masked value in
-  the kept one it is a 422: send a `body` with that filled in too.
+- With only `status`, a read keeps the API's body. A write gets `{}` for a status of 400 or more, else the kept body, or an empty one when
+  there is none. With a masked value in the kept one that is a 422: send a `body` with that filled in too.
 - The query is not kept and the rule can't name a port, so a change meant for page 1 can reach page 2, or the same path on another port.
 - A session that lists other `targets` gets a 422: none of its rules would see this host.
 

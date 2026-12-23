@@ -1,6 +1,6 @@
 {
   "identifier": "main",
-  "description": "The window may ask which daemon was found and watch one session's flows, hear what agents show, see the rules of a session and undo one, make a request like one of them fail, change one answer, take those back, have a session keep its answers, and close; nothing else",
+  "description": "The window may ask which daemon was found, start it, look at the usual one instead, watch one session's flows, hear what agents show, see the rules of a session and undo one, make a request like one of them fail, change one answer, take those back, have a session keep its answers, look at saved runs, and close; nothing else",
   "windows": ["main"],
-  "permissions": ["allow-daemon", "allow-watch", "allow-agents", "allow-armed", "allow-disarm", "allow-held", "allow-check", "allow-arm", "allow-undo", "allow-tidy", "allow-left", "allow-own", "allow-read-host", "allow-ended", "allow-earlier", "allow-close", "allow-stay", "allow-editing", "allow-answer", "allow-compare", "allow-keep", "allow-change", "allow-about"]
+  "permissions": ["allow-daemon", "allow-watch", "allow-agents", "allow-armed", "allow-disarm", "allow-held", "allow-check", "allow-arm", "allow-undo", "allow-tidy", "allow-left", "allow-own", "allow-read-host", "allow-ended", "allow-runs", "allow-run", "allow-earlier", "allow-close", "allow-stay", "allow-editing", "allow-answer", "allow-compare", "allow-keep", "allow-change", "allow-about", "allow-start", "allow-use-other"]
 }

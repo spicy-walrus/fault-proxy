@@ -16,7 +16,7 @@ refused secret, or another program on that port), and when the daemon is older t
 never tells you to stop a daemon that something else may be using.
 
 **The list.** Pick a session and its requests appear as they happen, newest last: time of day, outcome, method, host, path, status and how long it
-took. With one host, that is said once, in the column's head. A path that doesn't fit loses its middle, not its end. The list follows the newest until you scroll up, press Pause or select a row, and then stays where it is. Enter or a click opens what is known about a request,
+took. With one host, that is said once, in the column's head. A path that doesn't fit loses its middle, not its end. The list follows the newest until you scroll up, press “Hold the list” or select a row, and then stays where it is. Enter or a click opens what is known about a request,
 and Escape closes it. The window says when a session was reset or has ended, when requests are missing, and when the connection is lost, which it
 then tries again. It holds the 10,000 requests the daemon keeps, and up to 20,000 while you have scrolled up. It opens on `default`, which never
 expires, so looking keeps no other session alive.
@@ -345,6 +345,26 @@ Both say that what an app changed at a host that passed by really happened. In a
 - **It ends the question at Undo.** In a session without hosts of its own, that question offers "Undo, and go on reading": zesty takes in the hosts that the rules name,
   and then undoes without a warning, as their writes stay blocked.
 - A zesty that can't change its hosts while it runs (no `targets_rev`) gets none of this.
+- **A host is opened for everything that goes through zesty,** not for this session's app alone. So the app adds: "Every program that goes through zesty has to trust zesty's
+  certificate for that."
+
+### What a guide says of the device
+
+A guide says at its connecting step what zesty has seen: "Seen: jos-iphone", "Seen: something on port 8899", "Attached: Pixel 9. Nothing has come from it yet." **It ticks the step
+only for a phone's own tunnel over WireGuard,** and only if its name says that it is an iPhone, or runs Android. An attached emulator, phone or Simulator is its port for zesty, and any program of this
+computer can use a port: there it says "Seen: something over Pixel 9's connection". A device that only an earlier run attached isn't mentioned until something comes from it.
+
+**A hang-up is told, with its usual causes.** An app that connects and ends before zesty could read anything makes no row, and the window used to go on waiting. Tried with
+a real iOS: without the certificate, with an app that takes only its own, and with one that gave up, zesty sees exactly the same, and no reason. So the app names them all and
+says for certain only what an app said itself in a TLS alert. What was read before says little more: on Android a browser may accept what an app doesn't, Simulators share one
+route, and programs of a computer one port. Only an iPhone's own tunnel shows that the phone trusts the certificate. The condition is the one of `fault-proxy doctor`: a spare connection to a
+host that was read is no problem. It says when it was, stands first on the first screen and as one line with "Why?" in the list, and goes after ten minutes.
+
+**A phone that never came** may be looking for this computer at an address it no longer has. If the settings saved here name such an address, the first screen says so, with the one to put there. It says "if its WireGuard
+app says that too": the phone may have been mended since, and nobody here can see it.
+
+**The steps are for somebody who has never done it:** commands go into the Terminal app, and the guide says so. WireGuard begins with `start --wireguard`, with the hosts that are read now, and the app for the phone. The browser guide
+starts a Chrome of its own that has the proxy and takes the certificate.
 
 ## What is armed
 
@@ -353,6 +373,15 @@ often it was used, and which request used it last. Rules that do nothing any mor
 else, and for any rule that keeps a write from the real API, with the daemon's own reason (`if_undone`). The Undo that stands there right after arming asks the same way for such a rule, and for one that couldn't be looked at. Closing the app, which undoes its own, says it too. A used-up rule of the app's own is taken away by itself, but not one that still keeps writes in: that one stays until the app is closed, or until **Undo the used-up ones** is pressed ("Undo yours", if others have some too): one question for all, and not for one whose request still waits. It takes in what the app's list has from an earlier start. **When the app can't ask,** as it is quit from the Dock, by logging out or by a crash, such a rule, or one it couldn't look at, stays armed and the next start asks about it; until then `rules armed` shows it, armed by zesty Studio. The others are undone; after a crash the next start shows them, with Undo. It undoes only the arming that was on screen. Who armed a rule is what a program calls itself: a label, no proof.
 
 A request that has no answer yet stands above the list, with how long it has waited and the rule that holds it.
+
+## Saved runs
+
+**Runs,** beside Requests at the top, shows what a test, an agent or the command line saved, and says how one is made: the window can't, as a run is a session of its own and the default one can't be
+saved. Read only. A run has its checks, the failed ones first ("wanted 1, was 3"), what was armed in a sentence each, its requests, and the text for a ticket, which stands there to be read before it is
+copied: title, verdict, checks, rules, the first 20 requests that a rule handled, and the others as a number. It names no host, and an id in a path becomes `{id}`; the title and the names are as somebody
+typed them, and a line says so. zesty keeps no real path of the traffic in a run: a request has the path of the rule that handled it, the others are "path 2".
+
+"Passed" without a single request is said to be just that. Runs takes only the place of the requests: a warning, such as a host that isn't read any more, stays above it.
 
 ## Buttons
 

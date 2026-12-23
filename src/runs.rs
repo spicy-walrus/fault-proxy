@@ -120,6 +120,9 @@ struct RunHeader {
     ordinal: u64,
     verdict: Option<Verdict>,
     total: u64,
+    /// Those of `total` that zesty read nothing of. Runs from before 0.5.2 don't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unread: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -174,7 +177,8 @@ impl Recording {
 
     pub fn rule(&mut self, arm: u64, id: &str, rule: &Rule, matches: u64, hits: u64, disarmed: bool) {
         let (action, status) = match &rule.action {
-            Action::Respond(r) => ("respond", r.answer.status),
+            // A row of answers has no one status.
+            Action::Respond(r) => ("respond", r.answer.status.filter(|_| r.sequence.is_empty())),
             Action::Fail(_) => ("fail", None),
             Action::Block(b) => ("block", b.status),
             Action::Pass(_) => ("pass", None),
@@ -265,6 +269,7 @@ impl Recording {
                 ordinal: 0,
                 verdict,
                 total: session.flows.summary().total,
+                unread: Some(session.flows.unread()),
             },
             rules: self.rules,
             checks,
@@ -468,6 +473,29 @@ mod tests {
         let mut sessions = crate::sessions::Sessions::new(&Default::default(), 1, Instant::now()).unwrap();
         let s = sessions.get_mut("default").unwrap();
         Recording { id: random_id().unwrap(), rules: vec![], label: None }.finish(s)
+    }
+
+    #[test]
+    fn what_was_not_read_is_counted_also_when_its_row_is_gone() {
+        let mut sessions = crate::sessions::Sessions::new(&Default::default(), 1, Instant::now()).unwrap();
+        let s = sessions.get_mut("default").unwrap();
+        let flow = |outcome: &str, method: Option<&str>| crate::flows::NewFlow { host: "h.test".into(), outcome: outcome.into(), method: method.map(str::to_string), ..Default::default() };
+        let counted = |s: &Session| {
+            let run = Recording { id: random_id().unwrap(), rules: vec![], label: None }.finish(s);
+            (run.header.total, run.header.unread, run.flows.len())
+        };
+        s.flows.record(flow("refused", None), Instant::now());
+        for _ in 0..9_999 {
+            s.flows.record(flow("tunnelled", None), Instant::now());
+        }
+        assert_eq!(counted(s), (10_000, Some(10_000), 10_000), "all rows are kept");
+        s.flows.record(flow("tunnelled", None), Instant::now());
+        assert_eq!(counted(s), (10_001, Some(10_001), 10_000), "the refused one's row is gone, and it was no request");
+        s.flows.record(flow("refused", Some("GET")), Instant::now());
+        assert_eq!(counted(s).1, Some(10_001), "a request that was refused had been read");
+        s.flows.clear();
+        s.flows.record(flow("refused", None), Instant::now());
+        assert_eq!(counted(s), (1, Some(1), 1), "a reset begins again");
     }
 
     /// A temporary home, its open store and the store's folder.

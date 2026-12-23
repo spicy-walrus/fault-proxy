@@ -2,6 +2,7 @@
 //! request fail. The control secret stays on this side: the page gets typed replies, never an error as the daemon wrote it.
 
 mod answer;
+mod begin;
 mod journal;
 
 use std::collections::HashSet;
@@ -9,7 +10,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use fault_proxy::client::{Client, DEFAULT_CONTROL, config_dir};
+use fault_proxy::client::Client;
 use fault_proxy::follow::{self, Event};
 use journal::{Entry, Journal};
 use serde_json::{Value, json};
@@ -21,9 +22,9 @@ use tauri::{Manager as _, State};
 #[derive(serde::Serialize, Debug, PartialEq)]
 #[serde(tag = "state", rename_all = "snake_case")]
 enum Daemon {
-    Connected { address: String, version: String, proxy: String, sessions: Vec<String>, devices: Vec<Value>, counts: Vec<Value> },
+    Connected { address: String, version: String, pid: Option<u64>, proxy: String, sessions: Vec<String>, devices: Vec<Value>, counts: Vec<Value> },
     /// Nothing listens there.
-    Missing { address: String },
+    Missing { address: String, begin: begin::Begin },
     /// Something listens, but it refused our secret or (`secret: false`) gave no answer a daemon would.
     Refused { address: String, secret: bool },
     /// It can't stream flows, which the app is built on.
@@ -31,8 +32,7 @@ enum Daemon {
 }
 
 fn client() -> Client {
-    // Without a secret to read, ask anyway: whether a daemon is there is what the window has to say.
-    Client::from_env(&config_dir()).unwrap_or_else(|_| Client::new(DEFAULT_CONTROL.parse().expect("a valid address"), String::new())).named("zesty Studio")
+    begin::client().named("zesty Studio")
 }
 
 #[tauri::command]
@@ -79,7 +79,7 @@ async fn find(client: &Client, limit: Duration) -> Daemon {
     let address = client.addr.to_string();
     let (status, health) = match tokio::time::timeout(limit, client.call("GET", "/v1/health", None)).await {
         Ok(Ok(reply)) => reply,
-        Ok(Err(e)) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) => return Daemon::Missing { address },
+        Ok(Err(e)) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) => return Daemon::Missing { address, begin: begin::begin(client).await },
         _ => return Daemon::Refused { address, secret: false },
     };
     let text = |key: &str| health[key].as_str().map(str::to_string);
@@ -98,7 +98,7 @@ async fn find(client: &Client, limit: Duration) -> Daemon {
                     Ok(Ok((200, v))) => v["sessions"].as_array().into_iter().flatten().map(|s| json!({"name": s["name"], "armed": s["armed"], "flows": s["flows"], "hosts": s["hosts"]})).collect(),
                     _ => Vec::new(),
                 };
-                Daemon::Connected { address, version, proxy, sessions, devices, counts }
+                Daemon::Connected { address, version, pid: health["pid"].as_u64(), proxy, sessions, devices, counts }
             } else {
                 Daemon::Old { address, version }
             }
@@ -107,13 +107,20 @@ async fn find(client: &Client, limit: Duration) -> Daemon {
     }
 }
 
-/// A device as the page may know it: no serial, no address. `Place` in devices.ts.
+/// A device as the page may know it: no serial, and no address but this computer's own. `Place` in devices.ts.
 fn place(d: &Value) -> Value {
     let emulator = d["id"].as_str().is_some_and(|id| id.starts_with("android:emulator-"));
     // A phone's tunnel says hello every two minutes while it is used.
     let on = d["open_connections"].as_u64().is_some_and(|n| n > 0) || d["handshake_ms_ago"].as_u64().is_some_and(|ms| ms < 180_000);
     let seen = [&d["connected_ms_ago"], &d["handshake_ms_ago"]].into_iter().filter_map(Value::as_u64).min();
-    json!({"session": d["session"], "names": d.get("names").cloned().unwrap_or_else(|| json!([])), "kind": if emulator { json!("emulator") } else { d["kind"].clone() }, "on": on, "seen_ms": seen})
+    let read = &d["decrypted"];
+    let failed = &d["handshake_failed"];
+    let alert = failed["alert"].is_string();
+    // As `fault-proxy doctor` has it: an app that works leaves unused connections behind too.
+    let fine = !read.is_null() && !(failed["ms_ago"].as_u64() < read["ms_ago"].as_u64() && (alert || failed["host"] != read["host"]));
+    let refused = failed["alert"].as_str().is_some_and(|a| ["UnknownCA", "BadCertificate", "CertificateUnknown", "CertificateExpired", "CertificateRevoked", "UnsupportedCertificate", "AccessDenied"].contains(&a));
+    let hung = if failed.is_null() || fine { Value::Null } else { json!({"host": failed["host"], "ms": failed["ms_ago"], "refused": refused}) };
+    json!({"read_ms": read["ms_ago"], "hung": hung, "attached_earlier": d["attached_earlier"] == true, "old_address": d["old_address"], "session": d["session"], "names": d.get("names").cloned().unwrap_or_else(|| json!([])), "kind": if emulator { json!("emulator") } else { d["kind"].clone() }, "on": on, "seen_ms": seen})
 }
 
 /// The faults the page can ask for. It can't send a rule of its own. A changed answer is armed by `change` only.
@@ -368,6 +375,28 @@ async fn armed_in(client: &Client, session: &str) -> Result<Vec<Value>, Problem>
 #[tauri::command]
 async fn armed(session: String) -> Result<Vec<Value>, Problem> {
     armed_in(&client(), &session).await
+}
+
+/// What tests, agents and the command line saved: the heads, or one run whole. The daemon keeps no real host or path of the traffic in them.
+async fn runs_in(client: &Client, id: Option<&str>) -> Result<Value, Problem> {
+    if id.is_some_and(|id| !fault_proxy::runs::valid_id(id)) {
+        return Err(Problem::Refused);
+    }
+    match ask(client, "GET", &id.map_or("/v1/runs".into(), |id| format!("/v1/runs/{id}")), None).await? {
+        (200, found) => Ok(found),
+        (404, _) => Err(Problem::Ended),
+        _ => Err(Problem::Unsure),
+    }
+}
+
+#[tauri::command]
+async fn runs() -> Result<Value, Problem> {
+    runs_in(&client(), None).await
+}
+
+#[tauri::command]
+async fn run(id: String) -> Result<Value, Problem> {
+    runs_in(&client(), Some(&id)).await
 }
 
 /// Undo a rule that this window didn't arm: the page has asked first. `arm`: only as it was when the person saw it. `said` as for `take_away`.
@@ -837,7 +866,7 @@ fn main() {
             app.manage(Faults { earlier: Mutex::new(earlier), journal: Mutex::new(journal), ..Default::default() });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![daemon, watch, agents, armed, disarm, held, check, arm, undo, tidy, left, own, read_host, ended, earlier, close, stay, editing, about, answer::answer, answer::compare, answer::keep, answer::change])
+        .invoke_handler(tauri::generate_handler![daemon, watch, agents, armed, disarm, held, check, arm, undo, tidy, left, own, read_host, ended, runs, run, earlier, close, stay, editing, about, begin::start, begin::use_other, answer::answer, answer::compare, answer::keep, answer::change])
         .build(tauri::generate_context!())
         .expect("zesty Studio could not start")
         .run(|app, event| {
@@ -909,22 +938,38 @@ pub(crate) mod tests {
             {"id": "android:SERIAL", "kind": "android", "session": "phone", "names": ["Jo’s phone"], "port": 1, "open_connections": 0, "connected_ms_ago": 70},
             {"id": "android:emulator-5554", "kind": "android", "session": "emu", "open_connections": 1},
             {"id": "wireguard:p", "kind": "wireguard", "session": "p", "names": ["p"], "open_connections": 0, "connected_ms_ago": 400_000, "handshake_ms_ago": 179_999},
-            {"id": "wireguard:q", "kind": "wireguard", "names": ["q"], "open_connections": 0, "handshake_ms_ago": 180_000},
+            {"id": "wireguard:q", "kind": "wireguard", "names": ["q"], "open_connections": 0, "handshake_ms_ago": 180_000, "old_address": {"was": "192.0.2.1:51820", "now": "192.0.2.2:51820"}},
         ]});
         let sessions = json!({"sessions": [{"name": "phone", "armed": 2, "flows": 9, "hosts": ["h.test"], "client": {"source": "192.0.2.1"}}]});
         let (daemon, requests) = answered(vec![(200, health(&["flow_stream"])), (200, devices), (200, sessions)], async |c| find(&c, Duration::from_secs(5)).await);
         let Daemon::Connected { devices, counts, .. } = daemon else { panic!("{daemon:?}") };
         assert_eq!(devices, [
-            json!({"session": "phone", "names": ["Jo’s phone"], "kind": "android", "on": false, "seen_ms": 70}),
-            json!({"session": "emu", "names": [], "kind": "emulator", "on": true, "seen_ms": null}),
-            json!({"session": "p", "names": ["p"], "kind": "wireguard", "on": true, "seen_ms": 179_999}),
-            json!({"session": null, "names": ["q"], "kind": "wireguard", "on": false, "seen_ms": 180_000}),
+            json!({"session": "phone", "names": ["Jo’s phone"], "kind": "android", "on": false, "seen_ms": 70, "read_ms": null, "hung": null, "attached_earlier": false, "old_address": null}),
+            json!({"session": "emu", "names": [], "kind": "emulator", "on": true, "seen_ms": null, "read_ms": null, "hung": null, "attached_earlier": false, "old_address": null}),
+            json!({"session": "p", "names": ["p"], "kind": "wireguard", "on": true, "seen_ms": 179_999, "read_ms": null, "hung": null, "attached_earlier": false, "old_address": null}),
+            json!({"session": null, "names": ["q"], "kind": "wireguard", "on": false, "seen_ms": 180_000, "read_ms": null, "hung": null, "attached_earlier": false, "old_address": {"was": "192.0.2.1:51820", "now": "192.0.2.2:51820"}}),
         ]);
         assert_eq!(counts, [json!({"name": "phone", "armed": 2, "flows": 9, "hosts": ["h.test"]})]);
         assert_eq!(asked(&requests), ["GET /v1/health", "GET /v1/devices", "GET /v1/sessions"], "however many sessions there are");
         // An error there is no reason to lose the daemon.
         let (daemon, _) = answered(vec![(200, health(&["flow_stream"])), (500, json!({"error": "x"})), (500, json!({}))], async |c| find(&c, Duration::from_secs(5)).await);
         assert!(matches!(daemon, Daemon::Connected { devices, counts, .. } if devices.is_empty() && counts.is_empty()));
+    }
+
+    #[test]
+    fn a_hang_up_is_passed_on_until_that_host_was_read_and_only_an_alert_makes_it_certain() {
+        let hung = |read: Value, failed: Value| place(&json!({"id": "port:1", "kind": "port", "decrypted": read, "handshake_failed": failed}))["hung"].clone();
+        let failed = json!({"host": "h", "ms_ago": 600});
+        assert_eq!(hung(Value::Null, failed.clone()), json!({"host": "h", "ms": 600, "refused": false}));
+        assert_eq!(hung(json!({"host": "h", "ms_ago": 100}), failed.clone()), Value::Null, "read since");
+        assert_eq!(hung(json!({"host": "h", "ms_ago": 900}), failed.clone()), Value::Null, "read before: a spare connection");
+        assert_eq!(hung(json!({"host": "h", "ms_ago": 900}), json!({"host": "h", "ms_ago": 600, "alert": "UnknownCA"}))["refused"], true, "read before, but now it says no");
+        assert_eq!(hung(json!({"host": "other", "ms_ago": 900}), failed.clone())["host"], "h", "another host says nothing about this one");
+        assert_eq!(hung(json!({"host": "other", "ms_ago": 100}), failed), Value::Null, "it goes on working");
+        assert_eq!(hung(Value::Null, Value::Null), Value::Null);
+        for (alert, refused) in [("UnknownCA", true), ("HandshakeFailure", false)] {
+            assert_eq!(hung(Value::Null, json!({"host": "h", "ms_ago": 1, "alert": alert}))["refused"], refused);
+        }
     }
 
     #[test]
@@ -960,7 +1005,7 @@ pub(crate) mod tests {
     #[test]
     fn nothing_listening_is_missing() {
         let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap(); // closed again
-        assert_eq!(found_at(addr), Daemon::Missing { address: addr.to_string() });
+        assert!(matches!(found_at(addr), Daemon::Missing { address, .. } if address == addr.to_string()));
     }
 
     #[test]
@@ -1626,6 +1671,20 @@ pub(crate) mod tests {
         assert_eq!(said(404, "no session phone"), None);
         assert_eq!(said(200, "no session phone. x"), None, "one of that name is there again");
         assert_eq!(answered(vec![], async |c| ended_in(&c, "a/b").await).1.len(), 0);
+    }
+
+    #[test]
+    fn saved_runs_are_only_read_and_by_an_id_that_can_be_one() {
+        const ID: &str = "3fac4957227635caa13856bf2e3c39b1";
+        let (got, requests) = answered(vec![(200, json!({"runs": [], "skipped": 2}))], async |c| runs_in(&c, None).await);
+        assert_eq!((got, asked(&requests)), (Ok(json!({"runs": [], "skipped": 2})), vec!["GET /v1/runs"]));
+        let one = |status: u16| answered(vec![(status, json!({"header": {}}))], async |c| runs_in(&c, Some(ID)).await);
+        assert_eq!(asked(&one(200).1), [format!("GET /v1/runs/{ID}")]);
+        assert_eq!((one(404).0, one(503).0), (Err(Problem::Ended), Err(Problem::Unsure)));
+        for id in ["", "../sessions", "3FAC4957227635CAA13856BF2E3C39B1"] {
+            let (got, requests) = answered(vec![], async |c| runs_in(&c, Some(id)).await);
+            assert_eq!((got, requests.len()), (Err(Problem::Refused), 0), "{id}");
+        }
     }
 
     #[test]

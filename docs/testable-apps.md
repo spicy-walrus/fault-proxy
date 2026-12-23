@@ -62,10 +62,15 @@ For a real phone that should send everything (even apps that ignore the Wi-Fi pr
 
 1. `fault-proxy wg peer add pixel --endpoint <this Mac's LAN IP>` prints a QR code and writes a `.conf`.
    One peer per phone: two phones on one config can't be told apart. A phone added or removed while the daemon runs is let in or put out within a second.
-2. Import it into the phone's WireGuard app (scan the QR), and start `fault-proxy serve --wireguard`.
+2. Import it into the phone's WireGuard app (scan the QR), and run `fault-proxy start --wireguard --target api.example.com`, with your own hosts.
+   Named there, they are read from the first moment: after a restart the phone is back before its session is, and its writes would be real until then.
 3. `fault-proxy session new pixel --peer pixel --rules app.yaml`: the session follows the peer, not a port.
 4. Turn the tunnel on, open `http://10.66.0.1/ca.crt` to get the CA, and trust it (Android above, iOS below).
-5. When done: turn the tunnel off first, then `fault-proxy session end pixel`. Without the session, the phone's writes reach the real API.
+5. When done: turn the tunnel off first, then `fault-proxy session end pixel`. Without the session, the phone's writes to a host that you didn't name in step 2 reach the real API.
+
+**No internet on the phone, and nothing in `flows`?** This Mac may have a new address, for example after a restart: the tunnel still leads to the old one. `fault-proxy doctor` says so, and names the new one.
+In the phone's WireGuard app, edit the tunnel and change only the `Endpoint`, port included. No key has to be typed. With a VPN on, use this Mac's Wi-Fi address: `doctor` names the VPN's then.
+To end it for good, give this Mac a fixed address in your router (often called a DHCP reservation).
 
 What is different for the phone while the tunnel is on:
 

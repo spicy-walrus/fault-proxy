@@ -28,6 +28,7 @@ examine_globs = [
   "src/upstream.rs",
   "src/sniff.rs",
   "src/body.rs",
+  "src/start.rs",
 ]
 # These only shell out (adb, openssl, socketfilterfw, the routing table) or read the environment: a unit test would
 # test a fake. They were proved on real emulators and phones; their pure parts (previous_setting, attach's
@@ -45,4 +46,8 @@ exclude_re = [
   "src/device.rs:\\d+:8: delete ! in attach",
   # After a failed CA link, attach reads the slot again over adb to decide what to keep (checked on an emulator).
   "src/device.rs:\\d+:\\d+: (delete ! in attach_locked|replace == with != in attach_locked)",
+  # Only a clock that reads exactly the limit, to the nanosecond, would show it.
+  "src/start.rs:\\d+:\\d+: replace < with <= in came_up",
+  # It only puts in the usual address, where no test may sit: another_now, which it calls, is tested.
+  "src/client.rs:\\d+:\\d+: replace another -> .* with None",
 ]

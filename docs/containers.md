@@ -3,7 +3,7 @@
 For CI jobs and services that run in containers. Each release has an image, for x86_64 and arm64:
 
 ```sh
-docker pull ghcr.io/spicy-walrus/zesty-fault-proxy:0.5.1
+docker pull ghcr.io/spicy-walrus/zesty-fault-proxy:0.5.2
 ```
 
 Name the version: `latest` moves with each release. The image holds one binary, runs as a non-root user (uid 65532) and has no
@@ -29,7 +29,7 @@ the same place in both and nothing is opened to other containers:
 ```yaml
 services:
   zesty:
-    image: ghcr.io/spicy-walrus/zesty-fault-proxy:0.5.1
+    image: ghcr.io/spicy-walrus/zesty-fault-proxy:0.5.2
     volumes: ["zesty:/data"]
   tests:
     image: your-tests
@@ -43,7 +43,8 @@ volumes: { zesty: }
 
 - **`/data` holds the CA's private key and the control secret**, made at first start. Mount only the secret into the
   tests, as above, and only if they use the control API. The file is readable by root and uid 65532 alone.
-- **`ports`, `networks` and `extra_hosts` go on `zesty`**, not on the container that joined it. Two containers in one
+- **`ports`, `networks` and `extra_hosts` go on `zesty`**, not on the container that joined it. A published port also needs
+  [`--bind`](#from-outside-the-container), or it answers nothing. Two containers in one
   network can't listen on the same port.
 - **If `zesty` restarts, start the tests container again too.** It has lost its network, and the sessions are gone.
 - **A server with a private certificate:** mount its CA into `zesty` and set `SSL_CERT_EXTRA_FILE` to it. It is trusted
@@ -59,6 +60,23 @@ docker compose exec -T zesty fault-proxy session end ci   # exits 1 if an expect
 ```
 
 The proxy shuts down on SIGINT (sent by `docker stop`) or SIGTERM.
+
+## From outside the container
+
+For an app or a browser that runs on the computer itself, publish the port and have fault-proxy listen beyond its own container:
+
+```sh
+docker run -d --rm --name zesty -p 127.0.0.1:8899:8899 -v zesty:/data \
+  ghcr.io/spicy-walrus/zesty-fault-proxy:0.5.2 serve --bind 0.0.0.0 --target api.example.com
+curl -fsS --retry 9 --retry-delay 1 --retry-all-errors -x http://127.0.0.1:8899 -o zesty.crt http://fault-proxy.test/ca.crt    # the certificate to trust
+docker exec zesty fault-proxy fail GET /v1/bills 503
+```
+
+Without `--bind` the published port gives an empty answer: fault-proxy then listens on the container's own `127.0.0.1`.
+
+**What `--bind 0.0.0.0` opens:** the proxy, without a password. With `127.0.0.1:` before the port, as above, that is for this computer and for other
+containers in the same Docker network. Without it anybody on your network can send traffic through this computer. The control API stays inside the
+container in any case, also if you publish its port: use `docker exec`, as above.
 
 ## Trust the CA
 

@@ -11,6 +11,7 @@
   import { called, type Count, type Place } from "./devices.ts";
   import FailNext from "./FailNext.svelte";
   import { MAYBE, checked, join, plan, standing, type Armed, type Check, type Problem } from "./fault.ts";
+  import { hangUp } from "./help.ts";
   import Icon from "./Icon.svelte";
   import FlowList from "./FlowList.svelte";
   import { KEEP, find, merge } from "./flows.ts";
@@ -19,6 +20,7 @@
   import { afterReading, and, gone, keep, over, passedBy, readable, readsNow, remember, remembered, type Read } from "./reads.ts";
   import type { About } from "./setup.ts";
   import Rules from "./Rules.svelte";
+  import Runs from "./Runs.svelte";
   import { handled, isOwn, known, letsOut, listed, once, usedUp, waits, type Earlier, type Held, type Rule } from "./rules.ts";
   import Sessions from "./Sessions.svelte";
   import Setup from "./Setup.svelte";
@@ -28,8 +30,8 @@
   import StillArmed from "./StillArmed.svelte";
   import UndoAsk from "./UndoAsk.svelte";
 
-  /** `sessions` as last heard; `refresh` asks again. */
-  let { sessions, devices, counts, proxy, refresh, name, version, agents = $bindable() }: { sessions: string[]; devices: Place[]; counts: Count[]; proxy: string; refresh: () => void; name: Snippet; version: string; agents: boolean } = $props();
+  /** `sessions` as last heard; `refresh` asks again. `dropped`: hosts that nobody reads since a restart, which the window says itself. */
+  let { sessions, devices, counts, proxy, refresh, name, version, dropped, address, agents = $bindable() }: { sessions: string[]; devices: Place[]; counts: Count[]; proxy: string; refresh: () => void; name: Snippet; version: string; dropped: string[]; address: string; agents: boolean } = $props();
 
   // `Event` in src-tauri/src/main.rs.
   type Message = FlowEvent | { event: "open" | "lost" | "missing" };
@@ -78,16 +80,17 @@
     const [asked, turn] = [session, changes];
     const [ms, found] = await invoke<[number, About]>("about", { session }).catch(() => [0, undefined] as const);
     if (asked !== session || !ms || !found || turn !== changes) return; // an answer from before a change of ours is an old one
-    [started, about] = [ms, found];
+    [started, about, fresh] = [ms, found, true];
     seen(found.targets);
     lastRead = found.targets.length ? found.targets : named;
     reach();
   }
 
   // What the session reads is asked for every second. Nothing that is said of it is kept: while zesty doesn't answer, nobody knows.
-  const targets = $derived(link === "open" ? (about?.targets ?? []) : []);
+  let fresh = $state(false); // asked since the connection was made
+  const targets = $derived(link === "open" && fresh ? (about?.targets ?? []) : []);
   const named = $derived(counts.find(c => c.name === session)?.hosts ?? []);
-  const canRead = $derived(link === "open" && about?.rev != null);
+  const canRead = $derived(link === "open" && fresh && about?.rev != null);
   let changes = 0;
   // What the end of this session lets out, in zesty's words.
   let ending = $state("");
@@ -97,10 +100,12 @@
   // Every host that this window has seen read here, but for those that the person took away.
   const wasIn = new SvelteMap<string, string[]>();
   const was = $derived(wasIn.get(session) ?? []);
-  const lost = $derived(canRead ? gone(was, targets, named) : []);
+  const lost = $derived(canRead ? gone(was, targets, named).filter(h => !dropped.includes(h)) : []);
   // Hosts that the first one brought along, as rules name them.
   let came = $state.raw<string[]>([]);
   const along = $derived(came.filter(h => targets.includes(h)));
+  // It makes no row, so the list has to say it.
+  const hung = $derived(hangUp(devices.filter(d => d.session === session)));
   const missed = $derived(passedBy(rows, targets));
   // What went wrong with the last host. Never what is read.
   let news = $state("");
@@ -145,7 +150,8 @@
   }
 
   async function readAgain() {
-    for (const host of lost) if (!(await readHost(host, false, null))) return;
+    const at = session;
+    for (const host of lost) if (at !== session || !(await readHost(host, false, null))) return;
   }
 
   /** `targets_rev` as it is now: a yes is for what stands on screen, and every rule armed or undone moves it. */
@@ -174,6 +180,8 @@
     };
   }
 
+  // The saved runs, over all of a session.
+  let runs = $state(false);
   // The first screen again, over the requests.
   let connecting = $state(false);
   let width = $state(innerWidth);
@@ -347,6 +355,7 @@
       // Somebody else may have done it: an edit stays, though the answer it was made from is gone.
       const editing = panel === "change" && dirty ? selected : undefined;
       clear("reset");
+      fresh = false;
       forget();
       void learn();
       refresh();
@@ -354,6 +363,7 @@
     } else if (message.event === "gap") note = "gap";
     else {
       link = message.event;
+      fresh = false;
       if (link === "open") {
         void findLeft();
         void learn();
@@ -519,13 +529,19 @@
 
 <div class="tools">
   {@render name()}
+  <div class="places" role="group" aria-label="Show">
+    <button aria-pressed={!runs} onclick={() => (runs = false)}>Requests</button>
+    <button aria-pressed={runs} onclick={() => leave(() => (runs = true))}>Runs</button>
+  </div>
+  {#if !runs}
   <p class="session"><b title={device || session}>{device || session}</b>{#if device}<small>{session}</small>{/if}</p>
   <input type="search" bind:value={query} placeholder="Find a path, status or outcome" aria-label="Find a request" spellcheck="false" autocomplete="off" autocapitalize="off" />
   {#if listed(waiting, rules) || panel === "rules"}
     <button aria-pressed={panel === "rules"} onclick={() => leave(() => { panel = panel === "rules" ? "" : "rules"; void review(); })}><Icon name="bolt" />{waiting} armed</button>
   {/if}
-  <button aria-pressed={!follow} onclick={() => (follow ? list.hold() : (follow = true))}><Icon name={follow ? "pause" : "play"} />{follow ? "Pause" : "Follow"}</button>
+  <button aria-pressed={!follow} onclick={() => (follow ? list.hold() : (follow = true))}>{follow ? "Hold the list" : "Follow the list"}</button>
   <span class="count">{searching ? `${shown.length.toLocaleString("en")} of ` : ""}{plural(read.length, "request")}</span>
+  {/if}
 </div>
 <div role="status">
   {#if showing}
@@ -543,7 +559,18 @@
     <div class="strip"><Standing {fault} more={story(fault, now)?.steps[1]?.title} onundo={() => undoOwn(fault)} ondone={() => { dismiss(fault.id); list.focus(); }} /></div>
   {/if}
 {/each}
-<div class="body">
+{#if lost.length}
+  <div class="strip gone" role="alert">
+    <p><strong>zesty doesn’t read {and(lost)} any more, so a write there may reach the real API.</strong> It was started again, or somebody took {lost.length > 1 ? "them" : "it"} away.</p>
+    <button class="main" onclick={() => void readAgain()}>Read {lost.length > 1 ? "them" : "it"} again</button>
+    <button onclick={() => wasIn.set(session, was.filter(h => !lost.includes(h)))}>Leave it</button>
+  </div>
+{/if}
+{#if runs && ended && (link === "end" || link === "missing")}<div class="strip gone" role="alert"><p>The session {session} has ended. <strong>{ended}</strong></p></div>{/if}
+<!-- In the place of the requests: what stands above, such as a warning, stays. -->
+<!-- Another zesty has other runs. -->
+{#if runs}{#key address}<Runs />{/key}{/if}
+<div class="body" hidden={runs}>
 <Sessions
   {sessions} {devices} {counts} open={session} {connecting} small={width < 760 || (!!panel && width < 1120)}
   onopen={name => { if (name !== session) leave(() => watch(name)); else connecting = false; }} onconnect={() => leave(() => { panel = ""; connecting = !connecting; })} />
@@ -554,19 +581,13 @@
       <button aria-pressed={kind === id} onclick={() => (kind = id)}>{label}</button>
     {/each}
     {#if session !== "default" && (link === "open" || link === "opening")}<span class="kept">Watching it keeps this session open.</span>{/if}
+    {#if hung}<span class="kept">An app hung up on {hung.host} · <button class="link" onclick={() => leave(() => { panel = ""; connecting = true; })}>Why?</button></span>{/if}
     {#if passed.length}
       <span class="kept unread">{plural(passed.length, "unread connection")} to {plural(elsewhere, "host")} {all ? "shown" : "hidden"} · <button class="link" onclick={() => (all = !all)}>{all ? "Hide" : "Show"}</button></span>
     {/if}
   </div>
 {/if}
 
-{#if lost.length}
-  <div class="strip gone" role="alert">
-    <p><strong>zesty doesn’t read {and(lost)} any more, so a write there may reach the real API.</strong> It was started again, or somebody took {lost.length > 1 ? "them" : "it"} away.</p>
-    <button class="main" onclick={() => void readAgain()}>Read {lost.length > 1 ? "them" : "it"} again</button>
-    <button onclick={() => wasIn.set(session, was.filter(h => !lost.includes(h)))}>Leave it</button>
-  </div>
-{/if}
 {#if along.length}
   <div class="strip" role="status">
     <p>zesty reads {and(along)} as well now, because a rule names {along.length > 1 ? "them" : "it"}. {along.length > 1 ? "They stay" : "It stays"} when the rule is undone, until you stop {along.length > 1 ? "them" : "it"} under “Connect a device”.</p>
@@ -576,7 +597,7 @@
 
 <div class="notes" role="status">
   {#if link === "lost"}
-    <p>Lost the connection to zesty. Trying again… If it stopped, start it in a terminal: <code>fault-proxy serve</code></p>
+    <p>Lost the connection to zesty. Trying again…</p>
   {:else if link === "end"}
     <p>This session has ended. These were its last requests.{#if ended}{" "}<strong>{ended}</strong>{/if}</p>
   {:else if link === "missing"}
@@ -600,7 +621,7 @@
 {/if}
 
 <div class="split">
-  {#if about && (connecting || (!rows.length && link === "open" && (note !== "reset" || (canRead && !targets.length))))}<div class={{ cover: true, beside: panel === "rules" }}><Setup {session} {proxy} about={{ ...about, targets, rev: canRead ? about.rev : null }} {named} told={news} onread={host => void readHost(host, false, null)} onstop={stopHost} onback={rows.length ? () => { connecting = false; } : undefined} /></div>{/if}
+  {#if about && (connecting || (!rows.length && link === "open" && (note !== "reset" || (canRead && !targets.length))))}<div class={{ cover: true, beside: panel === "rules" }}><Setup {session} {proxy} about={{ ...about, targets, rev: canRead ? about.rev : null }} devices={devices.filter(d => d.session === session)} {named} told={news} onread={host => void readHost(host, false, null)} onstop={stopHost} onback={rows.length ? () => { connecting = false; } : undefined} /></div>{/if}
   <FlowList bind:this={list} rows={shown} bind:follow {selected} mine={mineHere} narrow={panel === "change"} tight={!!panel} {started} onselect={(flow, show) => leave(() => { selected = flow; news = ""; if (show || panel) panel = "detail"; })} />
   {#if sheet && last}
     <Panel title={told?.title ?? (last.wanted.fault.kind === "answer" ? "Change this answer" : "Fail this next time")} wide={panel === "change"} onclose={close}>
@@ -654,6 +675,26 @@
 </div>
 
 <style>
+  .body[hidden] {
+    display: none;
+  }
+  .places {
+    display: flex;
+    gap: 4px;
+    border: 1px solid var(--line);
+    border-radius: 11px;
+    padding: 3px;
+  }
+  .places button {
+    min-height: 30px;
+    border-color: transparent;
+    padding: 0 12px;
+    background: none;
+  }
+  .places [aria-pressed="true"] {
+    background: var(--accent);
+    color: var(--on);
+  }
   .tools {
     display: flex;
     flex-wrap: wrap;
@@ -797,30 +838,11 @@
   }
   .agent,
   .notes p,
-  .again,
-  .strip {
+  .again {
     margin: 0;
     border-top: 1px solid var(--line);
     padding: 8px 14px;
     background: var(--panel);
-  }
-  .strip:has(> p) {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 8px 12px;
-  }
-  .strip > p {
-    flex: 1 1 320px;
-    margin: 0;
-    overflow-wrap: anywhere;
-  }
-  .strip > p + button {
-    margin: 0;
-  }
-  .gone {
-    border-left: 4px solid #ff7b7b;
-    background: #2a171a;
   }
   .split {
     position: relative;

@@ -312,6 +312,16 @@ async fn a_peers_last_handshake_is_listed_and_a_peer_the_daemon_does_not_serve_h
     let _ = shared.devices.wireguard.set(core.clone());
     connect(&core, &phone, public, "192.0.2.7:5000".parse().unwrap(), &udp_packet(phone.address, SERVER_IP, 53, b"x"));
     assert_eq!(seen().await, [row("wireguard:phone", Some("default"), true), row("wireguard:idle", Some("default"), false), row("wireguard:late", None, false)]);
+    // Settings that lead to an address this machine doesn't have are told of a phone that never came, not of one that did, however old they are.
+    for name in ["phone", "idle", "late"] {
+        std::fs::write(dir.join(format!("wireguard/{name}.conf")), "[Peer]\nEndpoint = 192.0.2.1:51821\n").unwrap();
+    }
+    let old = async || fault_proxy::devices::list(&shared, main, Instant::now()).await.unwrap().into_iter().filter_map(|d| d.old_address.map(|o| (d.id, o.was, o.now))).collect::<Vec<_>>();
+    if let Some(ip) = fault_proxy::doctor::lan_ip() {
+        assert_eq!(old().await, [("wireguard:idle".to_string(), "192.0.2.1:51821".to_string(), format!("{ip}:51821"))], "with the port it had");
+        std::fs::write(dir.join("wireguard/idle.conf"), format!("[Peer]\nEndpoint = {ip}:51821\n")).unwrap();
+    }
+    assert_eq!(old().await, [], "an address of this machine");
     // The same name with a new key is another phone's config: the running daemon doesn't serve it.
     let client = || fault_proxy::sessions::Client { source: phone.address.into(), wireguard_peer: Some("phone".into()), port: None };
     let old = shared.devices.visit(&client());

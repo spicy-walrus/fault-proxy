@@ -1,5 +1,7 @@
 <script lang="ts">
   import Hosts from "./Hosts.svelte";
+  import type { Place } from "./devices.ts";
+  import { hangUp, seen, strayed } from "./help.ts";
   import Icon from "./Icon.svelte";
   import { first, possible, start, ways, type About } from "./setup.ts";
 
@@ -7,6 +9,8 @@
     session: string;
     proxy: string;
     about: About;
+    /** Those of this session. */
+    devices: Place[];
     /** Back to the list, when there is one behind this. */
     onback: (() => void) | undefined;
     /** The hosts it reads because rules name them, if it has none of its own. */
@@ -16,7 +20,7 @@
     onread: (host: string) => void;
     onstop: (host: string) => void;
   }
-  let { session, proxy, about, onback, named, told, onread, onstop }: Props = $props();
+  let { session, proxy, about, devices, onback, named, told, onread, onstop }: Props = $props();
   const all = $derived(ways(session, proxy, about));
   // What the person picked. Until then, what fits the session.
   let picked = $state<string>();
@@ -27,6 +31,10 @@
   const at = $derived(how[way.id] ?? first(way));
   const guide = $derived(way.guides[at]!);
 
+  const was = $derived(seen(guide, devices, session === "default" ? Number(proxy.slice(proxy.lastIndexOf(":") + 1)) : about.port));
+  const terminal = $derived(guide.steps.some(s => s.terminal));
+  const hung = $derived(hangUp(devices));
+
   async function copy(command: string) {
     await navigator.clipboard.writeText(command).then(() => (copied = command), () => (copied = ""));
     setTimeout(() => copied === command && (copied = ""), 1400);
@@ -35,6 +43,8 @@
 
 <section>
   {#if onback}<p class="back"><button onclick={onback}><Icon name="back" />Back to the requests</button></p>{/if}
+  {#if hung}<div class="hung" role="status"><h3>{hung.what}</h3><p>{hung.why}</p></div>{/if}
+  {#each strayed(devices) as { what, why } (what)}<div class="hung" role="status"><h3>{what}</h3><p>{why}</p></div>{/each}
   {#if about.rev !== null}<Hosts targets={about.targets} {named} {told} {onread} {onstop} />{/if}
   <h2>{about.rev !== null ? "Where does your app run?" : "What are you testing?"}</h2>
   <p class="quiet">Pick one and follow its steps. {onback ? "The commands are for the session that is open." : "This turns into the list of requests by itself."}</p>
@@ -59,11 +69,13 @@
   {#if guide.no}
     <p class="no" role="status">{guide.no}</p>
   {:else}
+    {#if terminal}<p class="quiet terminal">Commands go into the Terminal app of this Mac: copy one, paste it there and press Return.</p>{/if}
     <ol>
-      {#each guide.steps as { title, does, command } (title)}
-        <li>
+      {#each guide.steps as { title, does, command, seen: here } (title)}
+        <li class={{ done: here && was?.tick }}>
           <h3>{title}</h3>
           {#if does}<p>{does}</p>{/if}
+          {#if here && was}<p class="was" role="status">{was.text}</p>{/if}
           {#if command}
             <div class="command">
               <!-- Word by word, or a line could end inside "--endpoint". -->
@@ -79,7 +91,7 @@
       <h3>Good to know</h3>
       {#each guide.know as line (line)}<p>{line}</p>{/each}
     </div>
-    {#if !onback}<p class="wait"><i></i>Waiting for the first request</p>{/if}
+    {#if !onback && !hung}<p class="wait"><i></i>Waiting for the first request</p>{/if}
   {/if}
 </section>
 
@@ -212,6 +224,18 @@
     border-radius: 12px;
     background: var(--panel);
   }
+  .hung {
+    margin-bottom: 18px;
+    border: 1px solid #6b5a24;
+    border-left: 3px solid #ffd15c;
+    border-radius: 0 10px 10px 0;
+    padding: 12px 16px;
+    background: #231f14;
+    overflow-wrap: anywhere;
+  }
+  .hung p {
+    margin-top: 4px;
+  }
   .no {
     padding: 16px 20px;
     overflow-wrap: anywhere;
@@ -243,6 +267,18 @@
     color: var(--on);
     font-weight: 700;
     font-size: 14px;
+  }
+  /* The sign says it, not the colour alone. */
+  li.done::before {
+    background: #1c4f48;
+    color: #8ff0e1;
+    content: "✓" / "Done:";
+  }
+  .was {
+    color: var(--teal);
+  }
+  .terminal {
+    margin-bottom: 10px;
   }
   li > * {
     grid-column: 2;

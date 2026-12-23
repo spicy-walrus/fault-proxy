@@ -5,7 +5,7 @@ description: Make chosen HTTPS requests from a phone, emulator, simulator, brows
 
 # fault-proxy
 
-This describes **0.5.1**: check `fault-proxy --version`. An older one lacks some of it: `fault-proxy --help` says what it has.
+This describes **0.5.2**: check `fault-proxy --version`. An older one lacks some of it: `fault-proxy --help` says what it has.
 
 It is a local HTTPS proxy with rules. A device reaches it as its HTTP proxy or over WireGuard. It decrypts only the **target** hosts (the device
 must trust its CA) and passes everything else on unread. Rules belong to a **session**: one per device or test.
@@ -39,7 +39,7 @@ The MCP tool first, then the command. Commands act on `--session S`, MCP tools o
 
 ## The loop
 
-1. **`doctor` first** (the daemon is `fault-proxy serve`). Fix every `fail` before driving a device: a stale proxy setting looks just like a broken app.
+1. **`doctor` first** (no daemon? `fault-proxy start --target api.example.com` puts it in the background; go by its last line, what it reads now). Fix every `fail` before driving a device: a stale proxy setting looks just like a broken app.
 2. **Has the device a session already?** `devices_list` says so: `session_use` it, which names its targets. **Else make one with its targets. No target, no fault:** `session_create` with `document: "version: 1\ntargets: [api.example.com]"`. When you
    arm something, read the `warnings`: a rule can be armed and never be served. Slow, cut short or rewritten needs the real answer: for a write, only with `allow_writes`.
 3. **Arm the smallest fault,** with `fail` if one of its words fits: one method, and the path exactly as the app asks it (with a wrong one, a write that is allowed goes through for real). It says in `note` what will happen and how long it holds: pass that on. **A read by its path fails
@@ -64,7 +64,7 @@ an error (`fail` with `what: error`), a cut connection (`what: no-connection`), 
 |---|---|
 | Android emulator | `fault-proxy device attach SERIAL --session S --ca`. Close Chrome fully if it was open. `fault-proxy device detach SERIAL` before the session ends |
 | Android phone on USB | The same without `--ca`: a person installs the CA |
-| Any phone, also apps that ignore a proxy | `fault-proxy wg peer add NAME --endpoint IP`, `fault-proxy serve --wireguard`, `fault-proxy session new S --peer NAME`. A config from before 0.4.0 must be imported again: `fault-proxy wg peer config NAME --endpoint IP` |
+| Any phone, also apps that ignore a proxy | `fault-proxy wg peer add NAME --endpoint IP`, `fault-proxy start --wireguard --target HOST` (after a restart the phone is back before its session is: without the host its writes are real), `fault-proxy session new S --peer NAME`. A config from before 0.4.0 must be imported again: `fault-proxy wg peer config NAME --endpoint IP` |
 | iOS Simulator | `fault-proxy --session S simulator attach --ca`, with the Simulator running. It changes a setting of the Mac: ask first |
 | Browser in a test | Its proxy set to the session's port |
 | Cloud devices, the CA per platform | `docs/testable-apps.md` in the repository |

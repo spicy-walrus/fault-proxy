@@ -30,7 +30,7 @@
   }
   const strip = $derived(small || folded);
 
-  const used = $derived(devices.some(d => d.session === "default") || counts.some(c => c.name === "default" && (c.flows > 0 || c.armed > 0)));
+  const used = $derived(devices.some(d => d.session === "default") || counts.some(c => c.name === "default" && (c.flows > 0 || c.armed > 0 || c.hosts.length > 0)) || !sessions.some(s => s !== "default"));
   let list = $state.raw<string[]>([]);
   let seen = $state.raw<Record<string, number>>({});
   $effect.pre(() => {

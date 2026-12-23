@@ -1,0 +1,61 @@
+<script lang="ts">
+  import { invoke } from "@tauri-apps/api/core";
+  import Icon from "./Icon.svelte";
+  import { before, came, typed, type Begin, type Pressed } from "./start.ts";
+
+  /** `hosts`: what was read when zesty was last seen. `told`: what came of the button, for after this card too. */
+  let { address, begin, hosts, refresh, told }: { address: string; begin: Begin; hosts: string[]; refresh: () => void; told: (said: string) => void } = $props();
+
+  let busy = $state(false);
+  let news = $state("");
+
+  async function start() {
+    [busy, news] = [true, ""];
+    news = came(await invoke<Pressed>("start", { hosts }).catch(() => ({ state: "unsure" }) as const));
+    told(news);
+    busy = false;
+    refresh();
+  }
+
+  async function useOther() {
+    if (await invoke<boolean>("use_other").catch(() => false)) refresh();
+    else news = `The one at ${begin.another} doesn’t take the secret in ~/.config/fault-proxy, so this window stays with its own.`;
+  }
+</script>
+
+<div class="card" role="status">
+  <h2>zesty isn’t running</h2>
+  <p>Nothing answers at <code>{address}</code>.</p>
+  {#if begin.simulator}<p><strong>The iOS Simulator may go straight to the real API,</strong> also after the start: attach it again then.</p>{/if}
+  {#if begin.program}
+    <p>{before(hosts)}</p>
+    <p><button class="main" disabled={busy} onclick={() => void start()}><Icon name="bolt" />{busy ? "Starting…" : "Start zesty"}</button></p>
+    <p class="quiet">It goes on in the background when you close this window. Or in a terminal: <code>{typed(begin.command, hosts)}</code></p>
+    {#if begin.phones}<p class="quiet">Your phones have no internet until it runs with WireGuard. For them, start it in a terminal instead: <code>{typed(begin.command, hosts, true)}</code></p>{/if}
+  {:else if begin.named}
+    <p><code>FAULT_PROXY_BIN</code> names <code>{begin.named}</code>, and there is no program that can be run.</p>
+  {:else}
+    <p><code>fault-proxy</code> isn’t installed, or not where this app looks. Install it in a terminal: <code>brew install spicy-walrus/tap/fault-proxy</code></p>
+  {/if}
+  {#if begin.another}<p>Another zesty runs at <code>{begin.another}</code>. <button disabled={busy} onclick={() => void useOther()}>Use that one</button></p>{/if}
+  {#if news}<p role="alert" class="news">{news}</p>{/if}
+</div>
+
+<style>
+  code {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    user-select: text;
+  }
+  .quiet {
+    color: var(--muted);
+  }
+  .quiet code {
+    color: var(--text);
+  }
+  .news {
+    border-left: 4px solid #ff7b7b;
+    padding-left: 12px;
+    white-space: pre-line;
+  }
+</style>

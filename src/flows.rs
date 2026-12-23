@@ -83,6 +83,8 @@ pub struct FlowLog {
     kept: Kept,
     summary: Summary,
     faults_served: u64,
+    /// Connections of which no request was read. Counted as they come: a row may be gone when somebody asks.
+    unread: u64,
     /// Requests of this run without an answer, by when they started, until they are recorded.
     waiting: Vec<(Instant, Waiting)>,
     /// Wakes the streams reading this log. Holds nothing until the session ends, then the rows as they were, so a
@@ -154,7 +156,7 @@ impl Default for FlowLog {
         epoch();
         let started_unix_ms =
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-        Self { started: Instant::now(), started_unix_ms, next_id: 1, cleared_below: 1, kept: Kept::new(), summary: Summary::default(), faults_served: 0, waiting: Vec::new(), changed: tokio::sync::watch::Sender::new(None) }
+        Self { started: Instant::now(), started_unix_ms, next_id: 1, cleared_below: 1, kept: Kept::new(), summary: Summary::default(), faults_served: 0, unread: 0, waiting: Vec::new(), changed: tokio::sync::watch::Sender::new(None) }
     }
 }
 
@@ -228,6 +230,7 @@ impl FlowLog {
         let id = self.next_id;
         self.next_id += 1;
         self.summary.total += 1;
+        self.unread += u64::from(f.method.is_none());
         *self.summary.by_outcome.entry(f.outcome.clone()).or_default() += 1;
         if let Some(r) = &f.rule {
             *self.summary.by_rule.entry(r.clone()).or_default() += 1;
@@ -278,6 +281,11 @@ impl FlowLog {
         self.faults_served
     }
 
+    /// Those of the summary's `total` that nothing was read of.
+    pub fn unread(&self) -> u64 {
+        self.unread
+    }
+
     /// `t` on the clock of a flow's `at_ms`: milliseconds since the session started.
     pub fn at_ms(&self, t: Instant) -> u64 {
         t.duration_since(self.started).as_millis() as u64
@@ -296,6 +304,7 @@ impl FlowLog {
         self.kept = Kept { losses: self.kept.losses, ..Kept::new() };
         self.summary = Summary::default();
         self.faults_served = 0;
+        self.unread = 0;
         self.waiting.clear();
         self.cleared_below = self.next_id;
         self.changed.send_replace(None);

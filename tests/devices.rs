@@ -606,7 +606,7 @@ fn a_doctor_that_cannot_ask_the_daemon_tells_nobody_to_detach_a_device_in_use() 
     let second = b.dir.join("second");
     let daemon = of(&doctor(&[("FAULT_PROXY_HOME", second.to_str().unwrap())]), "daemon");
     assert!(daemon["problem"].as_str().unwrap().contains("hasn't been started here yet"), "{daemon}");
-    assert!(daemon["fix"].as_str().unwrap().starts_with("start it: fault-proxy serve") && daemon["detail"].as_str().unwrap().contains(second.to_str().unwrap()), "{daemon}");
+    assert!(daemon["fix"].as_str().unwrap().starts_with("start it: fault-proxy start") && daemon["detail"].as_str().unwrap().contains(second.to_str().unwrap()), "{daemon}");
     let theirs = b.start(b.command(&["serve", "--port", "0", "--control-port", "0"]).env("FAULT_PROXY_HOME", &second));
     let checks = doctor(&[("FAULT_PROXY_HOME", second.to_str().unwrap()), ("FAULT_PROXY_CONTROL", &theirs.control)]);
     assert_eq!(of(&checks, "daemon")["status"], "ok");
@@ -861,6 +861,34 @@ fn an_attached_device_is_called_what_it_calls_itself_or_nothing() {
     }
     let names = |session: &str| b.devices(&d.control).into_iter().find(|x| x["session"] == session).unwrap().get("names").cloned();
     assert_eq!([names("a"), names("b"), names("c"), names("d")], [Some(json!(["Jo’s phone"])), Some(json!(["SM-2"])), None, Some(json!(["Pixel_9"]))]);
+}
+
+#[test]
+fn a_server_that_hangs_up_gets_a_short_line_in_the_log() {
+    let b = Bench::new("hangs-up", &[]);
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let to = server.local_addr().unwrap();
+    std::thread::spawn(move || {
+        // The first gets no answer, the next ones half of one.
+        for (n, mut c) in server.incoming().map_while(Result::ok).enumerate() {
+            let _ = c.read(&mut [0; 4096]);
+            if n > 0 {
+                let _ = c.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\nhalf");
+            }
+        }
+    });
+    let rules = b.dir.join("there.yaml");
+    std::fs::write(&rules, format!("version: 1\ntargets: [api.example.test]\nrules:\n  - match: {{ path: /** }}\n    forward: {{ to: \"http://{to}\" }}\n")).unwrap();
+    let d = b.serve();
+    let made: Value = serde_json::from_str(&b.ok(&d, &["session", "new", "a", "--port", "0", "--rules", rules.to_str().unwrap()])).unwrap();
+    assert!(b.curl(&made["port"], "PRIVATEPATH?token=PRIVATETOKEN"), "answered with a 502");
+    assert!(!b.curl(&made["port"], "PRIVATEPATH?token=PRIVATETOKEN"), "cut off");
+    let flows = b.ok(&d, &["--session", "a", "flows"]) + &b.ok(&d, &["--session", "a", "har"]) + &b.ok(&d, &["--session", "a", "status"]);
+    assert!(flows.contains("upstream-error") && !flows.contains("PRIVATETOKEN"), "{flows}");
+    let log = std::fs::read_to_string(b.dir.join("log")).unwrap();
+    let line = log.lines().find_map(|l| l.strip_prefix(&format!("upstream GET api.example.test (sent to http://{to}): "))).unwrap_or_default();
+    assert!(!line.is_empty(), "it still says what went wrong: {log}");
+    assert!(!log.contains("PRIVATE"), "{log}");
 }
 
 #[test]

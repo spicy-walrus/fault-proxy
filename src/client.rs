@@ -14,7 +14,69 @@ pub const DEFAULT_CONTROL: &str = "127.0.0.1:8790";
 pub fn config_dir() -> PathBuf {
     std::env::var_os("FAULT_PROXY_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config/fault-proxy"))
+        .unwrap_or_else(usual_dir)
+}
+
+/// `~/.config/fault-proxy`, whatever `$FAULT_PROXY_HOME` says.
+pub fn usual_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config/fault-proxy")
+}
+
+/// Where the daemon is: `$FAULT_PROXY_CONTROL`, or the usual address.
+pub fn control_address() -> Result<SocketAddr> {
+    std::env::var("FAULT_PROXY_CONTROL").unwrap_or_else(|_| DEFAULT_CONTROL.into()).parse().context("FAULT_PROXY_CONTROL isn't an IP address and port, such as 127.0.0.1:8790")
+}
+
+/// Whether a fault-proxy answers there. Asked without a secret: it says no to that in its own words, and not which version it is.
+pub async fn is_zesty(addr: SocketAddr) -> bool {
+    tokio::task::spawn_blocking(move || is_zesty_now(addr)).await.unwrap_or(false)
+}
+
+fn is_zesty_now(addr: SocketAddr) -> bool {
+    use std::io::{Read as _, Write as _};
+    let limit = std::time::Duration::from_secs(1);
+    let until = std::time::Instant::now() + limit;
+    let ask = || {
+        let mut sock = std::net::TcpStream::connect_timeout(&addr, limit).ok()?;
+        sock.write_all(format!("GET /v1/health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes()).ok()?;
+        let mut raw = [0; 4096]; // its answer is one short sentence: nobody can keep us here with a long one
+        let mut n = 0;
+        // All of it within the limit, not each piece of it.
+        loop {
+            sock.set_read_timeout(Some(until.checked_duration_since(std::time::Instant::now()).filter(|left| !left.is_zero())?)).ok()?;
+            match sock.read(&mut raw[n..]) {
+                Ok(more @ 1..) => n += more,
+                _ => break,
+            }
+        }
+        let (status, said) = parse_response(&raw[..n]).ok()?;
+        Some(status == 401 && said["detail"].as_str()?.contains("control-secret file"))
+    };
+    ask().unwrap_or(false)
+}
+
+/// The usual address, if `addr` is another one and a fault-proxy answers there.
+pub async fn another(addr: SocketAddr) -> Option<SocketAddr> {
+    let usual = DEFAULT_CONTROL.parse().ok()?;
+    tokio::task::spawn_blocking(move || another_now(addr, usual)).await.ok().flatten()
+}
+
+fn another_now(addr: SocketAddr, usual: SocketAddr) -> Option<SocketAddr> {
+    (addr != usual && is_zesty_now(usual)).then_some(usual)
+}
+
+/// For whoever looks in the wrong place.
+fn elsewhere(other: Option<SocketAddr>) -> String {
+    other.map_or(String::new(), |a| format!(". Another zesty answers at {a}"))
+}
+
+async fn connect(addr: SocketAddr) -> Result<TcpStream> {
+    let e = match TcpStream::connect(addr).await {
+        Ok(sock) => return Ok(sock),
+        Err(e) => e,
+    };
+    let other = elsewhere(another(addr).await);
+    Err(e).with_context(|| format!("fault-proxy is not listening on {addr}{other}"))
 }
 
 #[derive(Debug, Clone)]
@@ -32,13 +94,18 @@ impl Client {
         Self { addr, secret, by: None, max_reply: MAX_REPLY }
     }
 
+    /// With the secret in `dir` and no other: `$FAULT_PROXY_SECRET` may be for another daemon. None there yet: with none.
+    pub fn of_folder(addr: SocketAddr, dir: &Path) -> Self {
+        Self::new(addr, std::fs::read_to_string(dir.join("control-secret")).unwrap_or_default().trim().to_string())
+    }
+
     /// Address from `$FAULT_PROXY_CONTROL` (default 127.0.0.1:8790); secret from `$FAULT_PROXY_SECRET` or the file.
     pub fn from_env(dir: &Path) -> Result<Self> {
-        let addr = std::env::var("FAULT_PROXY_CONTROL").unwrap_or_else(|_| DEFAULT_CONTROL.into()).parse().context("FAULT_PROXY_CONTROL isn't an IP address and port, such as 127.0.0.1:8790")?;
+        let addr = control_address()?;
         let secret = match std::env::var("FAULT_PROXY_SECRET") {
             Ok(s) => s,
             Err(_) => std::fs::read_to_string(dir.join("control-secret"))
-                .with_context(|| format!("no control secret in {} — is `fault-proxy serve` running?", dir.display()))?
+                .with_context(|| format!("no control secret in {} — has it been started? `fault-proxy start`{}", dir.display(), elsewhere(DEFAULT_CONTROL.parse().ok().and_then(|usual| another_now(addr, usual)))))?
                 .trim()
                 .to_string(),
         };
@@ -62,7 +129,7 @@ impl Client {
     }
 
     async fn exchange(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, Value)> {
-        let mut sock = TcpStream::connect(self.addr).await.with_context(|| format!("fault-proxy is not listening on {}", self.addr))?;
+        let mut sock = connect(self.addr).await?;
         let body = body.unwrap_or("");
         // Its name comes from elsewhere: nothing in it may start another header.
         let by: String = self.by.iter().flat_map(|b| b.chars()).filter(|c| !c.is_control()).take(BY_MAX).collect();
@@ -86,7 +153,7 @@ impl Client {
     /// HTTP/1.0, so the body is plain text without chunk framing, and ends with the connection. The caller sets the
     /// deadlines.
     pub async fn stream(&self, path: &str, last_event_id: Option<u64>) -> Result<(u16, BufReader<TcpStream>)> {
-        let mut sock = TcpStream::connect(self.addr).await.with_context(|| format!("fault-proxy is not listening on {}", self.addr))?;
+        let mut sock = connect(self.addr).await?;
         let resume = last_event_id.map(|id| format!("Last-Event-ID: {id}\r\n")).unwrap_or_default();
         sock.write_all(format!("GET {path} HTTP/1.0\r\nHost: {}\r\nAuthorization: Bearer {}\r\n{resume}\r\n", self.addr, self.secret).as_bytes()).await?;
         let mut body = BufReader::new(sock);
@@ -483,6 +550,46 @@ pub fn har_problem(v: &Value, share: bool) -> Option<&'static str> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_usual_folder_is_the_one_in_the_home_folder() {
+        let home = std::env::var_os("HOME").expect("tests have a home");
+        assert_eq!(usual_dir(), Path::new(&home).join(".config/fault-proxy"));
+    }
+
+    #[test]
+    fn only_a_zestys_own_refusal_makes_it_a_zesty() {
+        use std::io::{Read as _, Write as _};
+        let own = r#"{"detail": "the secret is in the control-secret file"}"#;
+        for (status, body, zesty) in [("401 Unauthorized", own, true), ("401 Unauthorized", r#"{"detail": "log in first"}"#, false), ("200 OK", own, false)] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                let _ = sock.read(&mut [0; 1024]);
+                let _ = write!(sock, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\r\n{body}");
+            });
+            assert_eq!(is_zesty_now(at), zesty, "{status} {body}");
+        }
+    }
+
+    #[test]
+    fn another_zesty_is_named_only_if_one_answers_at_the_usual_address_and_that_is_not_the_one_asked() {
+        use std::io::{Read as _, Write as _};
+        let zesty = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let usual = zesty.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut sock in zesty.incoming().flatten() {
+                let _ = sock.read(&mut [0; 1024]);
+                let _ = sock.write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\n\r\n{\"detail\": \"the secret is in the control-secret file\"}");
+            }
+        });
+        let nobody = SocketAddr::from(([127, 0, 0, 1], 1));
+        assert_eq!(another_now(nobody, usual), Some(usual));
+        assert_eq!(another_now(usual, usual), None, "the one asked is no other");
+        assert_eq!(another_now(usual, nobody), None, "none answers there");
+        assert_eq!((elsewhere(Some(usual)), elsewhere(None)), (format!(". Another zesty answers at {usual}"), String::new()));
+    }
 
     #[test]
     fn body_files_are_inlined_relative_to_the_rules_file_and_kept_inside_it() {

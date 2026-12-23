@@ -2618,7 +2618,13 @@
       },
       "started_by": {
         "type": "string",
-        "description": "The label `serve --started-by` was given; `cli` without one."
+        "description": "The label `serve --started-by` was given; `cli` without one, `start` for one that `fault-proxy start` started."
+      },
+      "pid": {
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0,
+        "description": "The daemon's process id, on the machine or in the container it runs in."
       },
       "open_connections": {
         "type": "integer",
@@ -2642,6 +2648,7 @@
       "orphaned_flows",
       "features",
       "started_by",
+      "pid",
       "open_connections",
       "active_sessions"
     ],
@@ -3440,6 +3447,14 @@
             "type": "integer",
             "format": "uint64",
             "minimum": 0
+          },
+          "unread": {
+            "type": [
+              "integer"
+            ],
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Those of `total` that zesty read nothing of. Runs from before 0.5.2 don't say."
           }
         },
         "required": [
@@ -3549,6 +3564,14 @@
             "type": "integer",
             "format": "uint64",
             "minimum": 0
+          },
+          "unread": {
+            "type": [
+              "integer"
+            ],
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Those of `total` that zesty read nothing of. Runs from before 0.5.2 don't say."
           }
         },
         "required": [
@@ -3982,6 +4005,17 @@
               }
             ],
             "description": "The newest one."
+          },
+          "old_address": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/OldAddress"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "This phone has not connected since the daemon started, and its settings as saved here lead to an address this machine doesn't have."
           }
         },
         "required": [
@@ -4056,6 +4090,23 @@
           "ms_ago"
         ],
         "description": "A TLS connection that ended before the client sent anything in it: during the handshake, or right after."
+      },
+      "OldAddress": {
+        "type": "object",
+        "properties": {
+          "was": {
+            "type": "string",
+            "description": "The `Endpoint` in the saved settings. The phone's own may have been changed since."
+          },
+          "now": {
+            "type": "string",
+            "description": "What to put there: this machine's address on its default route, with the same port."
+          }
+        },
+        "required": [
+          "was",
+          "now"
+        ]
       }
     }
   },

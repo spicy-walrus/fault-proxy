@@ -15,22 +15,18 @@ Make the first HTTPS request fail and the retry succeed: `fault-proxy` shows you
 
 ```sh
 brew install spicy-walrus/tap/fault-proxy                   # Apple silicon Mac, or x86_64 Linux
-docker pull ghcr.io/spicy-walrus/zesty-fault-proxy:0.5.1    # or in containers and CI
+docker pull ghcr.io/spicy-walrus/zesty-fault-proxy:0.5.2    # or in containers and CI
 ```
 
 [By hand, from source, or from an older version](docs/install.md) · [The Docker guide](docs/containers.md)
 
 ## Try it
 
-This needs only curl. Every answer comes from `fault-proxy`, so no API is called. Start it, and leave it running:
+This needs only curl. Every answer comes from `fault-proxy`, so no API is called. In an empty folder:
 
 ```sh
-fault-proxy serve
-```
+fault-proxy start                 # in the background, until: fault-proxy stop
 
-In a second terminal, in an empty folder:
-
-```sh
 cat > app.yaml <<'YAML'
 version: 1
 targets: [api.example.test]       # the hosts to read
@@ -60,7 +56,7 @@ The first request failed, the retry worked, and the write was blocked. Newest fi
     1  served               GET     503       0 ms  api.example.test/status
 ```
 
-`fault-proxy session end demo` cleans up.
+`fault-proxy session end demo`, then `fault-proxy stop`, cleans up.
 
 ## Send your program through it
 
@@ -87,7 +83,7 @@ CHROME=google-chrome    # on a Mac: "/Applications/Google Chrome.app/Contents/Ma
 Its requests must be in `fault-proxy --session demo flows`. In a test, wait for the fault itself: `fault-proxy --session demo wait-flow --rule fails-once --status 503`.
 
 [Older Node, Java and containers](docs/containers.md#trust-the-ca) · [a browser test with Playwright](adapters/npm/) · [an Android emulator or phone](docs/testable-apps.md#android) ·
-[an iPhone or the iOS Simulator](docs/testable-apps.md#ios) · [any phone on Wi-Fi](docs/testable-apps.md#wireguard-a-phone-on-wi-fi)
+[an iPhone or the iOS Simulator](docs/testable-apps.md#ios) · [any phone on Wi-Fi](docs/testable-apps.md#wireguard-a-phone-on-wi-fi), best with a fixed address for your computer in the router
 
 ## What it can do
 
@@ -115,9 +111,11 @@ Its requests must be in `fault-proxy --session demo flows`. In a test, wait for 
 - `fault-proxy mcp` gives it [the tools](docs/spec/03-mcp.md), and [the skill](skills/fault-proxy/SKILL.md) tells it how to go about a test.
 
 **Click instead of type**
-- [A desktop app for macOS](docs/design/desktop-app.md) lists requests, makes the next one fail, changes a real answer, and lets an agent show you something. It is not released: for now you build it from source.
+- [A desktop app for macOS](docs/design/desktop-app.md) lists requests, makes the next one fail, changes a real answer, shows saved runs, and lets an agent show you something. It is not released: for now you build it from source.
 
 ## What's to come
+
+Until 1.0 this is a beta: commands, options and rule files can still change. [Each release](https://github.com/spicy-walrus/zesty-fault-proxy/releases) says what did.
 
 - WebSockets on the hosts you name. Today they open and carry nothing.
 - A bad connection on purpose, for phones on WireGuard.

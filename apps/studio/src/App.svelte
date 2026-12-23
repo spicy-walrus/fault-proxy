@@ -2,14 +2,17 @@
   import { invoke } from "@tauri-apps/api/core";
   import type { HealthReply } from "../../../adapters/npm/src/contract.ts";
   import mark from "../../../docs/assets/mark.svg";
+  import Begin from "./Begin.svelte";
   import Closing from "./Closing.svelte";
   import type { Count, Place } from "./devices.ts";
+  import { and, type Read } from "./reads.ts";
+  import { dropped, remember, stuck, type Begin as Missing, type Memory } from "./start.ts";
   import Traffic from "./Traffic.svelte";
 
   // `Daemon` in src-tauri/src/main.rs.
   type Daemon = { address: string } & (
-    | ({ state: "connected"; devices: Place[]; counts: Count[] } & Pick<HealthReply, "version" | "proxy" | "sessions">)
-    | { state: "missing" }
+    | ({ state: "connected"; pid: number | null; devices: Place[]; counts: Count[] } & Pick<HealthReply, "version" | "proxy" | "sessions">)
+    | { state: "missing"; begin: Missing }
     | { state: "refused"; secret: boolean }
     | ({ state: "old" } & Pick<HealthReply, "version">)
   );
@@ -18,6 +21,11 @@
   // The last one connected to. The requests stay on screen while it is away.
   let known = $state.raw<Extract<Daemon, { state: "connected" }>>();
   let checking = false;
+  // The hosts that it read, and what isn't read of them since it was started again.
+  let memory = $state.raw<Memory>({ before: [], last: [] });
+  const lost = $derived(known && daemon?.state === "connected" ? dropped(memory.before, known.counts) : []);
+  // What the start had to say, and what "Read again" didn't do.
+  let said = $state("");
 
   // Whether agents may show things in this window. Off stays off.
   const NO = "no-agents";
@@ -28,27 +36,42 @@
     if (checking) return;
     checking = true;
     try {
-      daemon = await invoke<Daemon>("daemon");
-      if (daemon.state === "connected") known = daemon;
+      const now = await invoke<Daemon>("daemon");
+      if (now.state === "connected") {
+        memory = remember(memory, known, now, daemon?.state === "missing");
+        known = now;
+      }
+      daemon = now;
     } finally {
       checking = false;
     }
   }
+
+  // Any session will do: a write there is blocked in all of them then.
+  async function readAgain() {
+    const left: string[] = [];
+    for (const host of lost) {
+      const got = await invoke<Read>("read_host", { session: "default", host, stop: false, rev: null }).catch(() => undefined);
+      if (got?.state !== "done") left.push(host);
+    }
+    said = stuck(left);
+    await check();
+  }
+
   check();
   // Sessions come and go, and so does the daemon. Asking this doesn't count as using it.
   setInterval(check, 2000);
 </script>
 
 <main>
-  {#snippet name()}<h1><img src={mark} alt="" width="28" height="28" />zesty Studio</h1>{/snippet}
+  {#snippet name()}<h1 aria-label="zesty Studio, beta"><img src={mark} alt="" width="28" height="28" />zesty Studio<small>beta</small></h1>{/snippet}
   {#if !known}{@render name()}{/if}
-  {#if !known || (daemon?.state !== "connected" && daemon?.state !== "missing")}
+  {#if daemon?.state === "missing"}
+    <Begin address={daemon.address} begin={daemon.begin} hosts={[...new Set([...memory.before, ...memory.last])].sort()} refresh={check} told={words => (said = words)} />
+  {:else if !known || daemon?.state !== "connected"}
     <div class="card" role="status">
       {#if !daemon || daemon.state === "connected"}
         <p>Looking for zesty…</p>
-      {:else if daemon.state === "missing"}
-        <h2>zesty isn’t running</h2>
-        <p>Nothing answers at <code>{daemon.address}</code>. Start it in a terminal: <code>fault-proxy serve</code></p>
       {:else if daemon.state === "old"}
         <h2>This zesty is too old for the app</h2>
         <p>Version {daemon.version} at <code>{daemon.address}</code> can’t show requests as they happen. The app needs <code>fault-proxy</code> 0.4.0 or newer.</p>
@@ -62,10 +85,23 @@
       {/if}
     </div>
   {/if}
+  {#if daemon?.state === "connected" && lost.length}
+    <div class="strip gone" role="alert">
+      <p><strong>zesty was started again and doesn’t read {and(lost)} any more, so a write there may reach the real API.</strong></p>
+      <button class="main" onclick={() => void readAgain()}>Read {lost.length > 1 ? "them" : "it"} again</button>
+      <button onclick={() => (memory = { ...memory, before: [] })}>Leave it</button>
+    </div>
+  {/if}
+  {#if daemon?.state === "connected" && said}
+    <div class="strip" role="status">
+      <p class="said">{said}</p>
+      <button onclick={() => (said = "")}>All right</button>
+    </div>
+  {/if}
   <!-- Once there, always there: it holds the only Undo for what was armed. -->
   {#if known}
-    <Traffic sessions={known.sessions} devices={known.devices} counts={known.counts} proxy={known.proxy} refresh={check} {name} version={known.version} bind:agents />
-    <footer>zesty {known.version} · proxy {known.proxy} <label><input type="checkbox" bind:checked={agents} /> Agents may show things here</label></footer>
+    <Traffic sessions={known.sessions} devices={known.devices} counts={known.counts} proxy={known.proxy} refresh={check} dropped={lost} address={known.address} {name} version={known.version} bind:agents />
+    <footer>zesty {known.version} at {known.address} · proxy {known.proxy} <label><input type="checkbox" bind:checked={agents} /> Agents may show things here</label></footer>
   {/if}
 </main>
 <Closing />
@@ -112,10 +148,45 @@
     margin: 0;
     font-size: 16px;
   }
+  h1 small {
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 1px 7px;
+    color: var(--muted);
+    font-weight: 500;
+    font-size: 12px;
+  }
   main > h1 {
     padding: 12px 14px;
   }
-  .card {
+  :global(.strip) {
+    margin: 0;
+    border-top: 1px solid var(--line);
+    padding: 8px 14px;
+    background: var(--panel);
+  }
+  :global(.strip:has(> p)) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+  }
+  :global(.strip > p) {
+    flex: 1 1 320px;
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+  :global(.strip > p + button) {
+    margin: 0;
+  }
+  :global(.gone) {
+    border-left: 4px solid #ff7b7b;
+    background: #2a171a;
+  }
+  .said {
+    white-space: pre-line;
+  }
+  :global(.card) {
     margin: 12px 14px;
     border: 1px solid var(--line);
     border-radius: 12px;
@@ -252,9 +323,6 @@
   }
   :global(button:not(:disabled):hover .i-copy) {
     transform: translate(1px, -1px);
-  }
-  :global(button:not(:disabled):hover .i-pause) {
-    transform: scaleY(1.15);
   }
   :global(button:not(:disabled):hover .i-ticket) {
     transform: rotate(-8deg);

@@ -1,7 +1,7 @@
 import type { SessionInfo } from "../../../adapters/npm/src/contract.ts";
 import type { IconName } from "./icons.ts";
 
-/** A device as the app's Rust side passes it on (`find` in src-tauri/src/main.rs): no serial, no address. */
+/** A device as the app's Rust side passes it on (`find` in src-tauri/src/main.rs): no serial, and no address but this computer's own. */
 export interface Place {
   /** Where its next connection goes. None: nowhere. */
   session: string | null;
@@ -12,6 +12,14 @@ export interface Place {
   on: boolean;
   /** How long ago it last connected. None: not since zesty started. */
   seen_ms: number | null;
+  /** How long ago zesty last read a request from it. None: not one. */
+  read_ms: number | null;
+  /** Attached by an earlier run, so perhaps it isn't there any more. */
+  attached_earlier: boolean;
+  /** Its newest connection that ended before anything could be read, if that may be a problem. `refused`: it said that it was the certificate. */
+  hung: { host: string; ms: number; refused: boolean } | null;
+  /** A phone that has not connected since zesty started, whose settings as saved here lead to an address this computer doesn't have. */
+  old_address: { was: string; now: string } | null;
 }
 
 /** What zesty counts for a session, whoever looks. */

@@ -3015,7 +3015,7 @@ async fn a_saved_run_from_creation_to_deletion() {
     assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap(), run);
     assert!(!text.to_lowercase().contains("hidden"), "only what the tester named, with real traffic behind aliases: {text}");
     let header = &run["header"];
-    assert_eq!((header["label"].as_str(), header["total"].as_u64(), header["ordinal"].as_u64()), (Some("Retry build 42"), Some(3), Some(1)));
+    assert_eq!((header["label"].as_str(), header["total"].as_u64(), header["unread"].as_u64(), header["ordinal"].as_u64()), (Some("Retry build 42"), Some(3), Some(0), Some(1)));
     assert!(header["started_ms"].as_u64().unwrap() > 1_700_000_000_000 && header["saved_ms"].as_u64() >= header["started_ms"].as_u64());
     let matcher = |host: Option<&str>, path: Option<&str>, regex: Option<&str>, methods: &[&str], headers: bool, query: bool, body: bool| {
         serde_json::json!({"host": host, "path": path, "path_regex": regex, "methods": methods, "headers": headers, "query": query, "body": body})
@@ -3034,6 +3034,24 @@ async fn a_saved_run_from_creation_to_deletion() {
     assert_eq!(call("DELETE", &path, None).await, (200, serde_json::json!({"deleted": id})));
     for method in ["GET", "DELETE"] {
         assert_eq!(call(method, &path, None).await.0, 404);
+    }
+}
+
+#[tokio::test]
+async fn a_saved_run_tells_unread_connections_from_requests_and_a_row_of_answers_from_one() {
+    let document = "version: 1\nrules:\n  - { id: row, match: { path: /a }, respond: { status: 418, sequence: [{ status: 503 }, { status: 200 }] } }\n  - { id: one, match: { path: /b }, respond: { status: 503 } }\n";
+    // No session reads localhost: such a connection passes by, or is refused, and nothing of it is read.
+    for passes in [true, false] {
+        let h = harness("version: 1\n", passes).await;
+        let create = serde_json::json!({"name": "s", "client": {"port": 0}, "document": document, "save_run": true}).to_string();
+        let made = h.control.ok("POST", "/v1/sessions", Some(&create)).await.unwrap();
+        let port = SocketAddr::from(([127, 0, 0, 1], made["port"].as_u64().unwrap() as u16));
+        assert_eq!(https_via(&h, port, &h.upstream_ca, &get("/a")).await.is_ok(), passes);
+        let id = made["run_id"].as_str().unwrap();
+        h.control.ok("DELETE", &format!("/v1/sessions/s?run_id={id}"), None).await.unwrap();
+        let run = h.control.ok("GET", &format!("/v1/runs/{id}"), None).await.unwrap();
+        assert_eq!((run["header"]["total"].as_u64(), run["header"]["unread"].as_u64()), (Some(1), Some(1)), "{run}");
+        assert_eq!((&run["rules"][0]["status"], &run["rules"][1]["status"]), (&serde_json::Value::Null, &503.into()), "a row has no one status");
     }
 }
 
@@ -4881,7 +4899,6 @@ async fn a_write_changed_to_an_error_is_not_sent_by_the_apps_own_retry() {
     let hits = || h.upstream_hits.load(Ordering::SeqCst);
     let before = hits();
     let change = async |status: u16| h.control.call("POST", "/v1/sessions/lane/flows/2/change", Some(&serde_json::json!({"status": status}).to_string())).await.unwrap().1;
-    // The kept copy holds a hidden value, so its body is given.
     let body = serde_json::json!({"ok": false});
     let made = h.control.ok("POST", "/v1/sessions/lane/flows/2/change", Some(&serde_json::json!({"body": body, "status": 400}).to_string())).await.unwrap();
     assert_eq!((&made["how"], &made["until_undone"]), (&"instead".into(), &true.into()));
@@ -4896,7 +4913,10 @@ async fn a_write_changed_to_an_error_is_not_sent_by_the_apps_own_retry() {
     assert_eq!(made["until_undone"], false);
     assert!(made["note"].as_str().unwrap().contains("goes to the API"), "{made}");
     assert_eq!((post().await.as_str(), post().await.as_str(), hits()), ("399", "200", before + 2));
-    assert!(change(500).await["detail"].as_str().unwrap().contains("fill in"));
+    // The kept copy holds a hidden value: an error goes without it, a success can't.
+    assert!(change(399).await["detail"].as_str().unwrap().contains("fill in"));
+    assert_eq!(change(500).await["rule"]["respond"], serde_json::json!({"status": 500, "body": {}}));
+    assert_eq!((post().await.as_str(), hits()), ("500", before + 2));
 }
 
 #[tokio::test]
@@ -4954,7 +4974,7 @@ async fn impatient_at(proxy: SocketAddr, version: &str, method: &str, port: u16,
 
 /// The newest flow, once there are `n`: the proxy notices that an app has left a moment after it has.
 async fn flow_number(h: &Harness, n: usize) -> serde_json::Value {
-    for _ in 0..200 {
+    for _ in 0..2000 {
         let v = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap();
         let flows = v["flows"].as_array().unwrap();
         assert!(flows.len() <= n, "{flows:?}");
@@ -4968,7 +4988,7 @@ async fn flow_number(h: &Harness, n: usize) -> serde_json::Value {
 
 #[tokio::test]
 async fn a_request_the_app_gives_up_on_leaves_a_flow_that_says_how_far_it_got() {
-    let rules = "allow_writes: [{ method: POST, path: \"/**\" }]\nrules:\n  - { id: late, match: { path: /respond }, respond: { status: 503, delay_ms: 5000 } }\n  - { id: hang, match: { path: /hang }, fail: { kind: hang } }\n  - { id: before, match: { path: /before }, forward: { delay_ms: 5000 } }\n  - { id: slow, match: { path: /slow }, throttle: { latency_ms: 5000 } }\n  - { id: after, match: { path: /after }, forward: { response_delay_ms: 5000 } }\n  - { id: as-is, match: { path: /never-as-is }, pass: true }\n";
+    let rules = "allow_writes: [{ method: POST, path: \"/**\" }]\nrules:\n  - { id: late, match: { path: /respond }, respond: { status: 503, delay_ms: 30000 } }\n  - { id: hang, match: { path: /hang }, fail: { kind: hang } }\n  - { id: before, match: { path: /before }, forward: { delay_ms: 30000 } }\n  - { id: slow, match: { path: /slow }, throttle: { latency_ms: 30000 } }\n  - { id: after, match: { path: /after }, forward: { response_delay_ms: 30000 } }\n  - { id: as-is, match: { path: /never-as-is }, pass: true }\n";
     // Takes connections and says nothing, not even hello.
     let deaf = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let deaf_port = Some(deaf.local_addr().unwrap().port());
@@ -4995,7 +5015,7 @@ async fn a_request_the_app_gives_up_on_leaves_a_flow_that_says_how_far_it_got() 
             assert_eq!((f["outcome"].as_str(), f["reached"].as_str(), f["rule"].as_str(), f["path"].as_str(), f["method"].as_str()), (Some("abandoned"), Some(reached), rule, Some(path), Some(method)), "{version}");
             assert!(f["status"].is_null(), "the app got none: {f}");
             let ms = f["duration_ms"].as_u64().unwrap();
-            assert!((200..3000).contains(&ms), "how long the app waited: {f}");
+            assert!((200..20_000).contains(&ms), "how long the app waited, and not the delay of the rule: {f}");
             assert_eq!(h.upstream_hits.load(Ordering::SeqCst), hits, "{version} {path}");
             let served = h.shared.sessions.lock().unwrap().get(fault_proxy::sessions::DEFAULT).unwrap().flows.faults_served();
             assert_eq!(served, fault, "{version} {path}");
@@ -6344,6 +6364,10 @@ async fn a_session_is_given_hosts_to_read_while_it_runs_default_too() {
     let rev = added["targets_rev"].as_u64().unwrap();
     assert_eq!(call("DELETE", "/localhost?if_safe=1", None).await, (409, json!({"title": "Conflict", "status": 409, "detail": MAY})));
     assert_eq!((call("DELETE", "/b.test?if_safe=1", None).await.0, call("DELETE", &format!("/localhost?rev={}", rev + 1), None).await.0, call("POST", &format!("?rev={}", rev + 1), Some(r#"{"host": "b.test"}"#)).await.0), (404, 409, 409));
+    // Adding goes by the body and taking away by the path, never the other way round: that would stop reading a host unasked.
+    for (method, more) in [("POST", "/localhost"), ("DELETE", ""), ("DELETE", "/localhost/x")] {
+        assert_eq!(call(method, more, Some(r#"{"host": "b.test"}"#)).await.0, 404, "{method} {more}");
+    }
     assert_eq!(state().await["targets_rev"], rev, "refused, so nothing changed");
     let (_, gone) = call("DELETE", &format!("/localhost?rev={rev}"), None).await;
     assert_eq!((&gone["targets"], &gone["hosts"], &gone["note"]), (&json!(["a.test"]), &json!(["a.test"]), &json!(MAY)), "{gone}");

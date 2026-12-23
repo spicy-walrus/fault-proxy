@@ -539,7 +539,7 @@
   {#if listed(waiting, rules) || panel === "rules"}
     <button aria-pressed={panel === "rules"} onclick={() => leave(() => { panel = panel === "rules" ? "" : "rules"; void review(); })}><Icon name="bolt" />{waiting} armed</button>
   {/if}
-  <button aria-pressed={!follow} onclick={() => (follow ? list.hold() : (follow = true))}><Icon name={follow ? "pause" : "play"} />{follow ? "Pause" : "Follow"}</button>
+  <button aria-pressed={!follow} onclick={() => (follow ? list.hold() : (follow = true))}>{follow ? "Hold the list" : "Follow the list"}</button>
   <span class="count">{searching ? `${shown.length.toLocaleString("en")} of ` : ""}{plural(read.length, "request")}</span>
   {/if}
 </div>

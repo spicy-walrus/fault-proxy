@@ -326,9 +326,6 @@
   :global(button:not(:disabled):hover .i-copy) {
     transform: translate(1px, -1px);
   }
-  :global(button:not(:disabled):hover .i-pause) {
-    transform: scaleY(1.15);
-  }
   :global(button:not(:disabled):hover .i-ticket) {
     transform: rotate(-8deg);
   }

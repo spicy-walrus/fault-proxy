@@ -18,7 +18,7 @@
   import { story } from "./recover.ts";
   import type { About } from "./setup.ts";
   import Rules from "./Rules.svelte";
-  import { handled, isOwn, known, listed, waits, type Earlier, type Held, type Rule } from "./rules.ts";
+  import { handled, isOwn, known, letsOut, listed, once, usedUp, waits, type Earlier, type Held, type Rule } from "./rules.ts";
   import Sessions from "./Sessions.svelte";
   import Setup from "./Setup.svelte";
   import Story from "./Story.svelte";
@@ -138,14 +138,48 @@
       if (link !== "lost") rules = undefined; // they went with the session
       return;
     }
-    const [now, all] = await Promise.all([
+    const [now, all, own] = await Promise.all([
       invoke<Held[] | null>("held", { session }).catch(() => null),
       invoke<Rule[]>("armed", { session }).catch(() => undefined),
+      invoke<Armed[]>("own"),
     ]);
+    for (const a of own) if (!mine.has(a.id)) mine.set(a.id, a);
     if (asked !== session) return;
     held = now ?? [];
     if (all) rules = all;
   }
+  /** Undo this window's used-up faults, those left from an earlier run too, after one question for all. */
+  async function undoUsedUp() {
+    const seen = usedUp(rules ?? [], [...mine.values()], session, held);
+    const asked = invoke<Rule[]>("armed", { session });
+    // null: gone. One that a reset has armed again isn't used up any more.
+    const now = (await Promise.all(seen.map(r => known(asked, r.id, r.arm)))).map((r, i) => ({ id: seen[i]!.id, rule: r })).filter(({ rule }) => rule === undefined || rule?.spent);
+    const why = once(now.flatMap(({ rule }) => letsOut(rule ?? undefined)));
+    const ids = now.map(({ id }) => id);
+    if (why.length) askUndo.ask(ofThem(ids.length), why, () => void undoAll(ids, true), ids.length > 1);
+    else await undoAll(ids, false);
+  }
+
+  const ofThem = (n: number) => (n === 1 ? "A used-up fault of this window. It fails nothing any more." : `${n} used-up faults of this window. They fail nothing any more.`);
+
+  async function undoAll(ids: string[], said: boolean) {
+    const refused: [string, string][] = [];
+    silent = false;
+    for (const id of ids) {
+      try {
+        const why = await invoke<string | null>("undo", { id, said });
+        if (why) refused.push([id, why]);
+        else change(id, { undone: true });
+      } catch {
+        silent = true;
+      }
+    }
+    await review();
+    if (refused.length) askUndo.ask(ofThem(refused.length), once(refused.map(([, why]) => why)), () => void undoAll(refused.map(([id]) => id), true), refused.length > 1);
+  }
+  // Undoing the used-up ones got no answer, for one at least.
+  let silent = $state(false);
+
   /** Undo one of them. An own one is on the strip as well. Whether it worked. */
   async function takeBack(rule: Rule, said: boolean): Promise<boolean> {
     const own = isOwn(faults, session, rule);
@@ -460,7 +494,7 @@
     </Panel>
   {:else if panel === "rules"}
     <Panel title="Armed in {session}" onclose={close}>
-      <Rules {rules} mine={new Set(rules?.filter(r => isOwn([...mine.values()], session, r)).map(r => r.id))} by={handled(rows)} onask={(rule, then) => askFirst(session, rule, isOwn([...mine.values()], session, rule), rule.says ?? `The rule ${rule.id}.`, then)} onundo={takeBack} onshow={flow => { selected = flow; panel = "detail"; void tick().then(() => list.bring(flow.id)); }} />
+      <Rules {rules} {silent} used={usedUp(rules ?? [], [...mine.values()], session, held).length} onclear={undoUsedUp} mine={new Set(rules?.filter(r => isOwn([...mine.values()], session, r)).map(r => r.id))} by={handled(rows)} onask={(rule, then) => askFirst(session, rule, isOwn([...mine.values()], session, rule), rule.says ?? `The rule ${rule.id}.`, then)} onundo={takeBack} onshow={flow => { selected = flow; panel = "detail"; void tick().then(() => list.bring(flow.id)); }} />
     </Panel>
   {:else if panel === "fail" && selected}
     <Panel title="Fail this next time" onclose={close}>

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
-  import { SILENT } from "./rules.ts";
+  import { OLDER, SILENT } from "./rules.ts";
 
   // `on_close` in src-tauri/src/main.rs sends this when a fault could still be met, or an edit would be lost.
   let count = $state(0);
@@ -8,13 +8,13 @@
   // What undoing lets out, in the daemon's words.
   let why = $state<string[]>([]);
   // Why no more than that is known.
-  let silent = $state(false);
+  let [silent, older] = $state([false, false]);
   let closing = $state(false);
   let dialog: HTMLDialogElement;
   const them = $derived(count === 1 ? "the fault" : "the faults");
 
   function ask(e: Event) {
-    ({ count, editing, why, silent } = (e as CustomEvent<{ count: number; editing: boolean; why: string[]; silent: boolean }>).detail);
+    ({ count, editing, why, silent, older } = (e as CustomEvent<{ count: number; editing: boolean; why: string[]; silent: boolean; older: boolean }>).detail);
     dialog.showModal();
   }
 
@@ -34,7 +34,7 @@
   {#if count}<p>Closing undoes {count === 1 ? "it" : "them"}, so the app you are testing gets its usual answers again.</p>{/if}
   {#if !count && why.length}<p>A fault that is used up is still there, and closing takes it away.</p>{/if}
   {#each why as line (line)}<p><strong>{line}</strong></p>{/each}
-  {#if silent}<p>{SILENT}</p>{/if}
+  {#if silent}<p>{SILENT}</p>{:else if older}<p>{OLDER}</p>{/if}
   {#if editing}<p>What you changed in an answer isn’t armed, and closing drops it.</p>{/if}
   <form method="dialog">
     <button class="main" type="button" onclick={undo} disabled={closing}>{closing ? "Closing…" : count ? `Undo ${them} and close` : editing ? "Drop it and close" : "Close it"}</button>

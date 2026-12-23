@@ -437,7 +437,7 @@
     </Panel>
   {:else if panel === "rules"}
     <Panel title="Armed in {session}" onclose={close}>
-      <Rules {rules} {mine} by={handled(rows)} onask={(rule, then) => askFirst(session, rule.id, rule.says, then)} onundo={takeBack} onshow={flow => { selected = flow; panel = "detail"; void tick().then(() => list.bring(flow.id)); }} />
+      <Rules {rules} {mine} by={handled(rows)} onask={(rule, then) => askFirst(session, rule.id, rule.says ?? `The rule ${rule.id}.`, then)} onundo={takeBack} onshow={flow => { selected = flow; panel = "detail"; void tick().then(() => list.bring(flow.id)); }} />
     </Panel>
   {:else if panel === "fail" && selected}
     <Panel title="Fail this next time" onclose={close}>

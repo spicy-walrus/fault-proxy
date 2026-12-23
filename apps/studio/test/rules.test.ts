@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Flow } from "../../../adapters/npm/src/contract.ts";
-import { SILENT, before, handled, known, used, waits, who, type Rule } from "../src/rules.ts";
+import { OLDER, SILENT, before, handled, known, used, waits, who, type Rule } from "../src/rules.ts";
 
 const rule = (more: Partial<Rule> = {}): Rule => ({ id: "r", arm: 1, hits: 0, matches: 0, remaining: 1, says: "The next GET /p gets a 503.", ...more });
 
@@ -29,6 +29,9 @@ test("what isn't known is asked about, never undone at once", () => {
   const MAY = "Undone, a write may reach the real API.";
   assert.deepEqual(before(undefined, true), [MAY, SILENT]);
   assert.deepEqual(before(undefined, false), ["Whoever armed it may still count on it.", MAY, SILENT]);
+  const { says: _, ...old } = rule(); // a daemon from before `says`
+  assert.deepEqual(before(old as Rule, true), [MAY, OLDER]);
+  assert.deepEqual(before(old as Rule, false), ["It isn’t known who armed it. Whoever did may still count on it.", MAY, OLDER]);
 });
 
 test("a look that fails or takes too long leaves it unknown; a rule or session that is gone is known", async () => {

@@ -63,7 +63,8 @@ stops being JSON.
 **Closing undoes it.** Closing the window or choosing Quit takes back every fault this copy of the app armed, and asks first if one is still
 waiting. Closing again while it asks counts as a yes, for the faults it asked about and no other. Quit from the Dock and logging out can't be asked
 about: they undo it straight away, except a fault that keeps a write from the real API, or may. That one stays armed, and the next start asks.
-**What the app doesn't know, it doesn't undo unasked.** If zesty doesn't answer in time or gives an error, the app asks with a general sentence, "Undone, a write may reach the real API.", and says why it can't tell more. If nothing listens
+**What the app doesn't know, it doesn't undo unasked.** If zesty doesn't answer in time or gives an error, or is too old to say what undoing lets out
+(before `says`), the app asks with a general sentence, "Undone, a write may reach the real API.", and says why it can't tell more. If nothing listens
 there any more, no rule is left, and the window just closes.
 If that isn't possible, because the app crashed or zesty didn't answer in time, the next opening shows what was left, with Undo. A fault still
 on its way to zesty is waited for, and one that got no answer stays on the list for a minute, as it may yet be armed.

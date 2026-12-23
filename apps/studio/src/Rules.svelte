@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { Flow } from "../../../adapters/npm/src/contract.ts";
   import Icon from "./Icon.svelte";
-  import { used, who, type Rule } from "./rules.ts";
+  import { OLDER, used, who, type Rule } from "./rules.ts";
 
   interface Props {
     /** None: zesty hasn't said yet. */
@@ -29,7 +29,7 @@
 
 {#snippet item(rule: Rule)}
   <li>
-    <p class={{ says: true, done: rule.spent }}>{rule.says}</p>
+    <p class={{ says: true, done: rule.spent }}>{rule.says ?? `The rule ${rule.id}.`}</p>
     <p class="quiet">{who(rule, mine.has(rule.id))}, {used(rule)}. Its id: {rule.id}</p>
     {#if stuck === rule.id}<p role="alert">zesty didn’t answer, so this may still be armed. Try again.</p>{/if}
     <div class="acts">
@@ -45,7 +45,7 @@
   <p>Nothing is armed in this session: every request gets what it usually gets.</p>
 {/if}
 {#if live.length}
-  <p class="quiet">They are tried from the top. The first that fits a request handles it.</p>
+  <p class="quiet">They are tried from the top. The first that fits a request handles it.{rules?.some(r => !r.says) ? ` ${OLDER}` : ""}</p>
   <ol>{#each live as rule (rule.arm)}{@render item(rule)}{/each}</ol>
 {/if}
 {#if spent.length}

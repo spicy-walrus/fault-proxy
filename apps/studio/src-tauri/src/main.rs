@@ -401,14 +401,21 @@ struct Waiting {
     why: Option<String>,
     /// The daemon said nothing in time.
     silent: bool,
+    /// The daemon is too old to say it.
+    older: bool,
 }
 
 /// What is said where the daemon has no sentence, or none for just these.
 const MAY: &str = "Undone, a write may reach the real API.";
 
-/// What undoing `rule` lets out, in the daemon's words.
+/// What undoing `rule` lets out, in the daemon's words. An older daemon has none for any rule: then it may.
 fn why(rule: &Value) -> Option<String> {
-    rule["if_undone"].as_str().map(str::to_string)
+    rule["if_undone"].as_str().or_else(|| older(rule).then_some(MAY)).map(str::to_string)
+}
+
+/// Whether it comes from a daemon that doesn't say what a rule does.
+fn older(rule: &Value) -> bool {
+    !rule["says"].is_string()
 }
 
 /// What the page asks before the window closes.
@@ -419,12 +426,13 @@ struct Closing {
     why: Vec<String>,
     /// Why no more is known.
     silent: bool,
+    older: bool,
 }
 
 /// Look at what closing would undo, for at most `limit`, and remember it: a yes is for these only.
 async fn closing_undoes(client: &Client, faults: &Faults, limit: Duration) -> Closing {
     let left = waiting(client, faults, limit).await;
-    let mut closing = Closing { count: left.iter().filter(|w| w.live).count(), why: left.iter().filter_map(|w| w.why.clone()).collect(), silent: left.iter().any(|w| w.silent) };
+    let mut closing = Closing { count: left.iter().filter(|w| w.live).count(), why: left.iter().filter_map(|w| w.why.clone()).collect(), silent: left.iter().any(|w| w.silent), older: left.iter().any(|w| w.older) };
     if closing.why.is_empty() {
         // Each alone may leave a host read that all together do not.
         let sessions: std::collections::BTreeSet<&str> = left.iter().map(|w| w.entry.session.as_str()).collect();
@@ -458,7 +466,7 @@ async fn closing_undoes(client: &Client, faults: &Faults, limit: Duration) -> Cl
 /// about. Any other that is used up, or gone with its session, is tidied away, but not while the request that used it up is still held.
 async fn waiting(client: &Client, faults: &Faults, limit: Duration) -> Vec<Waiting> {
     let end = tokio::time::Instant::now() + limit;
-    let unknown = |entry| Waiting { entry, live: true, why: Some(MAY.into()), silent: true };
+    let unknown = |entry| Waiting { entry, live: true, why: Some(MAY.into()), silent: true, older: false };
     let Ok(_none_on_its_way) = tokio::time::timeout_at(end, faults.arming.lock()).await else { return faults.at(client).into_iter().map(unknown).collect() };
     let mut found = Vec::new();
     for mut entry in faults.at(client) {
@@ -481,7 +489,7 @@ async fn waiting(client: &Client, faults: &Faults, limit: Duration) -> Vec<Waiti
         }
         let why = why(&rule);
         if live || why.is_some() {
-            found.push(Waiting { entry, live, why, silent: false });
+            found.push(Waiting { entry, live, why, silent: false, older: older(&rule) });
             continue;
         }
         let served = format!("/v1/sessions/{}/flows?limit=1&rule={}", entry.session, entry.id);
@@ -508,6 +516,8 @@ struct Earlier {
     session: String,
     says: String,
     why: String,
+    /// The daemon is too old to say more.
+    older: bool,
 }
 
 /// What an earlier run left that keeps a write from the real API: to be asked about, once. An answer that doesn't come is asked for again.
@@ -522,7 +532,9 @@ async fn earlier_in(client: &Client, faults: &Faults) -> Vec<Earlier> {
             Look::Rule(rule) => {
                 let _ = told(&entry.id);
                 if let Some(why) = why(&rule) {
-                    found.push(Earlier { says: rule["says"].as_str().unwrap_or_default().into(), why, id: entry.id, session: entry.session });
+                    let Wanted { method, path, host, .. } = &entry.wanted;
+                    let says = rule["says"].as_str().map_or_else(|| format!("A fault for {method} {path} on {host}."), str::to_string);
+                    found.push(Earlier { says, why, older: older(&rule), id: entry.id, session: entry.session });
                 }
             }
             Look::Gone => drop(told(&entry.id)),
@@ -1196,8 +1208,8 @@ pub(crate) mod tests {
         // Neither alone lets anything out. Once the first is gone, the second does.
         let (left, requests) = quit(vec![session(json!([live("studio-1"), live("studio-2")])), (200, json!({})), session(json!([marked("studio-2")]))]);
         assert_eq!((left, undone(&requests)), (vec!["studio-2".to_string()], vec!["DELETE /v1/sessions/phone/rules/studio-1?arm=7".to_string()]));
-        // Neither could be looked at: both stay.
-        let (left, requests) = quit(vec![(500, json!({})), (500, json!({}))]);
+        // One look failed, and the other is at a daemon that says nothing about its rules: both stay.
+        let (left, requests) = quit(vec![(500, json!({})), session(json!([{"id": "studio-2", "remaining": 1}]))]);
         assert_eq!((left.len(), undone(&requests).len()), (2, 0));
     }
 
@@ -1210,9 +1222,11 @@ pub(crate) mod tests {
             (earlier_in(&c, &faults).await, earlier_in(&c, &faults).await.len())
         }).0;
         let (found, again) = start(rule(json!({"if_undone": GONE})), true);
-        assert_eq!((found, again), (vec![Earlier { id: "studio-1".into(), session: "phone".into(), says: "Every POST /p gets a 503.".into(), why: GONE.into() }], 0));
+        assert_eq!((found, again), (vec![Earlier { id: "studio-1".into(), session: "phone".into(), says: "Every POST /p gets a 503.".into(), why: GONE.into(), older: false }], 0));
         assert_eq!(start(rule(json!({})), true), (vec![], 0), "nothing to ask about");
         assert_eq!(start((500, json!({})), true).1, 1, "no answer: asked about the next time");
+        let (found, _) = start((200, json!({"rules": [{"id": "studio-1", "remaining": 1}]})), true);
+        assert_eq!((found[0].says.as_str(), found[0].why.as_str(), found[0].older), ("A fault for GET /v1/accounts/{id} on api.example.com.", MAY, true));
         assert_eq!(start(rule(json!({"if_undone": GONE})), false), (vec![], 0), "this run's own");
     }
 
@@ -1227,12 +1241,15 @@ pub(crate) mod tests {
             closing
         }).0;
         let marked = json!({"if_undone": GONE});
-        assert_eq!(says(json!([rule("studio-1", marked.clone()), rule("studio-2", marked)]), None), Closing { count: 2, why: vec![GONE.into()], silent: false }, "once");
+        assert_eq!(says(json!([rule("studio-1", marked.clone()), rule("studio-2", marked)]), None), Closing { count: 2, why: vec![GONE.into()], silent: false, older: false }, "once");
         assert_eq!(says(plain(), Some((200, json!({"rules": plain(), "if_all_undone": GONE})))).why, [GONE]);
         assert!(says(plain(), Some((200, json!({"rules": plain()})))).why.is_empty());
         // Somebody else's rule is there too: it can't be told whether that one keeps the host.
         assert_eq!(says(plain(), Some((200, json!({"rules": [{"id": "studio-1"}, {"id": "studio-2"}, {"id": "x"}], "if_all_undone": GONE})))).why, [MAY]);
-        assert_eq!(says(plain(), Some((500, json!({})))), Closing { count: 2, why: vec![MAY.into()], silent: true });
+        assert_eq!(says(plain(), Some((500, json!({})))), Closing { count: 2, why: vec![MAY.into()], silent: true, older: false });
+        // A daemon from before `says`.
+        let old = json!([{"id": "studio-1", "remaining": 1}, {"id": "studio-2", "remaining": 0}]);
+        assert_eq!(says(old, None), Closing { count: 1, why: vec![MAY.into()], silent: false, older: true });
     }
 
     #[test]

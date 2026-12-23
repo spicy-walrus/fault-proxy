@@ -9,12 +9,15 @@ export interface Earlier {
   session: string;
   says: string;
   why: string;
+  /** From a daemon that can't say more. */
+  older: boolean;
 }
 
 /** Said where the daemon has no sentence of its own. What the app doesn't know, it doesn't undo unasked. */
 const MAY = "Undone, a write may reach the real API.";
 /** Why no more is known. */
 export const SILENT = "zesty didn’t answer in time, so this app can’t tell more.";
+export const OLDER = "This zesty is older than the app and can’t say more.";
 
 /** The rule `id` as `armed` tells it now. null: it isn't there any more. undefined: nobody knows, as no answer came within `limit` ms. */
 export function known(armed: Promise<Rule[]>, id: string, limit = 1500): Promise<Rule | null | undefined> {
@@ -40,6 +43,7 @@ export function before(rule: Rule | undefined, mine: boolean): string[] {
   const why: string[] = [];
   if (!mine) why.push(rule.by === FILE ? "It comes from a rules file, so it stays away until the file is loaded again." : `${who(rule, false)}. Whoever did may still count on it.`);
   if (rule.if_undone) why.push(rule.if_undone); // the daemon's own words: the reason differs
+  else if (!rule.says) why.push(MAY, OLDER); // from before it said such things
   return why;
 }
 

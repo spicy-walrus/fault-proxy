@@ -186,9 +186,11 @@ struct Faults {
     journal: Mutex<Journal>,
     /// Held while one is on its way to the daemon: until it has answered, a rule that isn't there may still come.
     arming: tokio::sync::Mutex<()>,
+    /// Held while one that is done with is taken away.
+    tidying: tokio::sync::Mutex<()>,
     /// The page is asking whether to undo them and close.
     asked: AtomicBool,
-    /// Those it asks about: a yes is for no other.
+    /// Those of which it says that undoing them lets a write out, or may: a yes to that is for no other.
     shown: Mutex<HashSet<String>>,
     /// Nothing more may be armed.
     closing: AtomicBool,
@@ -265,25 +267,56 @@ fn ours(id: &str) -> bool {
     id.strip_prefix(OURS).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Take back one of this copy's own faults. There is no way to name another's.
-async fn undo_in(client: &Client, faults: &Faults, id: &str) -> Result<(), Problem> {
-    let Some(entry) = faults.at(client).into_iter().find(|e| e.id == id) else {
-        return Ok(()); // undone already
-    };
-    let session = &entry.session;
-    let only = entry.arm.map(|arm| format!("?arm={arm}")).unwrap_or_default();
-    match ask(client, "DELETE", &format!("/v1/sessions/{session}/rules/{id}{only}"), None).await?.0 {
-        200 => faults.journal().gone(id),
-        404 if settled(&entry) => faults.journal().gone(id), // gone already is as good
-        404 => {}
-        _ => return Err(Problem::Unsure),
+/// How taking a rule away went.
+#[derive(Debug, PartialEq)]
+enum Taken {
+    Away,
+    /// It isn't there.
+    Missing,
+    /// Still armed: undoing it lets a write out, or may. In a sentence to ask with.
+    Stays(String),
+}
+
+/// Take away a rule: only that `arm`, if it is known. `said`: the person was told that a write may get out by it, and said yes. If not, the daemon
+/// decides, as only it can look and undo in one step: another copy of the app may be undoing the only other rule that keeps those writes in.
+async fn take_away(client: &Client, session: &str, id: &str, arm: Option<u64>, said: bool) -> Result<Taken, Problem> {
+    if !said {
+        let (_, health) = ask(client, "GET", "/v1/health", None).await?;
+        // One that doesn't know the question would pass over it, and undo.
+        if !health["features"].as_array().is_some_and(|f| f.iter().any(|f| f == "disarm_if_safe")) {
+            return match look_at(client, session, id).await {
+                Look::Rule(rule) => Ok(Taken::Stays(why(&rule).unwrap_or_else(|| MAY.into()))),
+                Look::Gone => Ok(Taken::Missing),
+                Look::Nobody | Look::Unknown => Err(Problem::Unsure),
+            };
+        }
     }
-    Ok(())
+    let query = fault_proxy::client::query(&[("arm", arm.map(|arm| arm.to_string())), ("if_safe", (!said).then(|| "1".into()))]);
+    let only = if query.is_empty() { query } else { format!("?{query}") };
+    match ask(client, "DELETE", &format!("/v1/sessions/{session}/rules/{id}{only}"), None).await? {
+        (200, _) => Ok(Taken::Away),
+        (404, _) => Ok(Taken::Missing),
+        (409, refused) if !said => Ok(Taken::Stays(refused["detail"].as_str().unwrap_or(MAY).into())),
+        _ => Err(Problem::Unsure),
+    }
+}
+
+/// Take back one of this copy's own faults. There is no way to name another's. `said` as for `take_away`. Gives why it stays armed, if it does.
+async fn undo_in(client: &Client, faults: &Faults, id: &str, said: bool) -> Result<Option<String>, Problem> {
+    let Some(entry) = faults.at(client).into_iter().find(|e| e.id == id) else {
+        return Ok(None); // undone already
+    };
+    match take_away(client, &entry.session, id, entry.arm, said).await? {
+        Taken::Stays(why) => return Ok(Some(why)),
+        Taken::Missing if !settled(&entry) => {}
+        Taken::Away | Taken::Missing => faults.journal().gone(id), // gone already is as good
+    }
+    Ok(None)
 }
 
 #[tauri::command]
-async fn undo(id: String, faults: State<'_, Faults>) -> Result<(), Problem> {
-    undo_in(&client(), &faults, &id).await
+async fn undo(id: String, said: bool, faults: State<'_, Faults>) -> Result<Option<String>, Problem> {
+    undo_in(&client(), &faults, &id, said).await
 }
 
 /// What is known of a rule when it is looked at once.
@@ -298,10 +331,10 @@ enum Look {
     Unknown,
 }
 
-async fn look_at(client: &Client, entry: &Entry) -> Look {
-    match ask(client, "GET", &format!("/v1/sessions/{}", entry.session), None).await {
+async fn look_at(client: &Client, session: &str, id: &str) -> Look {
+    match ask(client, "GET", &format!("/v1/sessions/{session}"), None).await {
         Ok((200, mut s)) => match s["rules"].as_array_mut() {
-            Some(rules) => rules.iter_mut().find(|r| r["id"] == *entry.id).map_or(Look::Gone, |r| Look::Rule(r.take())),
+            Some(rules) => rules.iter_mut().find(|r| r["id"] == id).map_or(Look::Gone, |r| Look::Rule(r.take())),
             None => Look::Unknown,
         },
         Ok((404, _)) => Look::Gone,
@@ -311,20 +344,15 @@ async fn look_at(client: &Client, entry: &Entry) -> Look {
 }
 
 /// Take away a rule that is done with, unasked: a reset would arm it again. Not one that keeps a write from the real API even so, or may. It
-/// stays, and closing the app asks.
-async fn tidy_in(client: &Client, faults: &Faults, id: &str) -> Result<(), Problem> {
-    let Some(entry) = faults.at(client).into_iter().find(|e| e.id == id) else { return Ok(()) };
-    match look_at(client, &entry).await {
-        Look::Rule(rule) if why(&rule).is_some() => Ok(()),
-        Look::Rule(_) | Look::Gone => undo_in(client, faults, id).await,
-        Look::Nobody => Ok(()),
-        Look::Unknown => Err(Problem::Unsure),
-    }
-}
-
+/// stays, and closing the app asks. One after another.
 #[tauri::command]
 async fn tidy(id: String, faults: State<'_, Faults>) -> Result<(), Problem> {
     tidy_in(&client(), &faults, &id).await
+}
+
+async fn tidy_in(client: &Client, faults: &Faults, id: &str) -> Result<(), Problem> {
+    let _alone = faults.tidying.lock().await;
+    undo_in(client, faults, id, false).await.map(drop)
 }
 
 /// Every rule of the session, in the order they are tried, whoever armed it. `Rule` in rules.ts.
@@ -343,21 +371,21 @@ async fn armed(session: String) -> Result<Vec<Value>, Problem> {
     armed_in(&client(), &session).await
 }
 
-/// Undo a rule that this window didn't arm: the page has asked first. `arm`: only as it was when the person saw it.
-async fn disarm_in(client: &Client, session: &str, id: &str, arm: u64) -> Result<(), Problem> {
+/// Undo a rule that this window didn't arm: the page has asked first. `arm`: only as it was when the person saw it. `said` as for `take_away`.
+async fn disarm_in(client: &Client, session: &str, id: &str, arm: u64, said: bool) -> Result<Option<String>, Problem> {
     fault_proxy::sessions::check_name(session).map_err(|_| Problem::Refused)?;
     if !fault_proxy::rules::valid_id(id) {
         return Err(Problem::Refused);
     }
-    match ask(client, "DELETE", &format!("/v1/sessions/{session}/rules/{id}?arm={arm}"), None).await?.0 {
-        200 | 404 => Ok(()), // gone already is as good
-        _ => Err(Problem::Unsure),
-    }
+    Ok(match take_away(client, session, id, Some(arm), said).await? {
+        Taken::Stays(why) => Some(why),
+        Taken::Away | Taken::Missing => None, // gone already is as good
+    })
 }
 
 #[tauri::command]
-async fn disarm(session: String, id: String, arm: u64) -> Result<(), Problem> {
-    disarm_in(&client(), &session, &id, arm).await
+async fn disarm(session: String, id: String, arm: u64, said: bool) -> Result<Option<String>, Problem> {
+    disarm_in(&client(), &session, &id, arm, said).await
 }
 
 /// The session's requests that have no answer yet. `Held` in rules.ts.
@@ -375,12 +403,12 @@ async fn held(session: String) -> Result<Value, Problem> {
 }
 
 /// Take back all of them. One that can't be undone now stays in the journal, for the next opening. So does one that keeps a write from the
-/// real API, or may, unless the person was `asked` about that very one: each is looked at when its turn comes, as two may do that only together.
-async fn undo_all(client: &Client, faults: &Faults, limit: Duration, asked: &HashSet<String>) {
+/// real API, or may, unless the person was told so of that very one, and said yes (`said`).
+async fn undo_all(client: &Client, faults: &Faults, limit: Duration, said: &HashSet<String>) {
     let all = async {
         let _none_on_its_way = faults.arming.lock().await;
         for entry in faults.at(client) {
-            let _ = if asked.contains(&entry.id) { undo_in(client, faults, &entry.id).await } else { tidy_in(client, faults, &entry.id).await };
+            let _ = undo_in(client, faults, &entry.id, said.contains(&entry.id)).await;
         }
         answer::stop_keeping(client, faults).await;
     };
@@ -435,11 +463,12 @@ struct Closing {
     older: bool,
 }
 
-/// Look at what closing would undo, for at most `limit`, and remember it: a yes is for these only.
+/// Look at what closing would undo, for at most `limit`, and remember of which it says that a write may get out: a yes to that is for these only.
 async fn closing_undoes(client: &Client, faults: &Faults, limit: Duration) -> Closing {
     let end = tokio::time::Instant::now() + limit;
     let left = waiting(client, faults, end).await;
     let mut closing = Closing { count: left.iter().filter(|w| w.live).count(), why: left.iter().filter_map(|w| w.why.clone()).collect(), silent: left.iter().any(|w| w.silent), older: left.iter().any(|w| w.older) };
+    let mut told: HashSet<&str> = left.iter().filter(|w| w.why.is_some()).map(|w| w.entry.session.as_str()).collect();
     // Together they may let out more than each alone. Where one is unknown, that is said already.
     let sessions: std::collections::BTreeSet<&str> = left.iter().map(|w| w.entry.session.as_str()).collect();
     for session in sessions {
@@ -452,18 +481,20 @@ async fn closing_undoes(client: &Client, faults: &Faults, limit: Duration) -> Cl
                 if let Some(all) = s["if_all_undone"].as_str() {
                     let only_ours = s["rules"].as_array().is_some_and(|rules| rules.iter().all(|r| own.iter().any(|w| r["id"] == *w.entry.id)));
                     closing.why.push(if only_ours { all.into() } else { MAY.into() });
+                    told.insert(session);
                 }
             }
             Ok(Ok((404, _))) => {}
             _ => {
                 closing.why.push(MAY.into());
                 closing.silent = true;
+                told.insert(session);
             }
         }
     }
     closing.why.sort_unstable();
     closing.why.dedup();
-    *faults.shown() = left.into_iter().map(|w| w.entry.id).collect();
+    *faults.shown() = left.iter().filter(|w| told.contains(w.entry.session.as_str())).map(|w| w.entry.id.clone()).collect();
     closing
 }
 
@@ -474,10 +505,10 @@ async fn waiting(client: &Client, faults: &Faults, end: tokio::time::Instant) ->
     let Ok(_none_on_its_way) = tokio::time::timeout_at(end, faults.arming.lock()).await else { return faults.at(client).into_iter().map(unknown).collect() };
     let mut found = Vec::new();
     for mut entry in faults.at(client) {
-        let rule = match tokio::time::timeout_at(end, look_at(client, &entry)).await.unwrap_or(Look::Unknown) {
+        let rule = match tokio::time::timeout_at(end, look_at(client, &entry.session, &entry.id)).await.unwrap_or(Look::Unknown) {
             Look::Rule(rule) => rule,
             Look::Gone => {
-                let _ = tokio::time::timeout_at(end, undo_in(client, faults, &entry.id)).await;
+                let _ = tokio::time::timeout_at(end, undo_in(client, faults, &entry.id, false)).await;
                 continue;
             }
             Look::Nobody => continue,
@@ -500,7 +531,7 @@ async fn waiting(client: &Client, faults: &Faults, end: tokio::time::Instant) ->
         if let Ok(Ok((200, page))) = tokio::time::timeout_at(end, ask(client, "GET", &served, None)).await
             && page["flows"].get(0).is_some()
         {
-            let _ = tokio::time::timeout_at(end, undo_in(client, faults, &entry.id)).await;
+            let _ = tokio::time::timeout_at(end, undo_in(client, faults, &entry.id, false)).await;
         }
     }
     found
@@ -532,7 +563,7 @@ async fn earlier_in(client: &Client, faults: &Faults) -> Vec<Earlier> {
         if !faults.earlier.lock().is_ok_and(|ids| ids.contains(&entry.id)) {
             continue;
         }
-        match look_at(client, &entry).await {
+        match look_at(client, &entry.session, &entry.id).await {
             Look::Rule(rule) => {
                 let _ = told(&entry.id);
                 if let Some(why) = why(&rule) {
@@ -558,8 +589,8 @@ async fn earlier(faults: State<'_, Faults>) -> Result<Vec<Earlier>, Problem> {
 async fn close(window: tauri::Window) {
     let faults = window.state::<Faults>();
     faults.closing.store(true, Ordering::Relaxed);
-    let asked = faults.shown().clone();
-    undo_all(&client(), &faults, Duration::from_secs(3), &asked).await;
+    let said = faults.shown().clone();
+    undo_all(&client(), &faults, Duration::from_secs(3), &said).await;
     let _ = window.destroy();
 }
 
@@ -1046,21 +1077,21 @@ pub(crate) mod tests {
 
     #[test]
     fn only_a_fault_of_this_copy_can_be_undone_and_only_that_arming() {
-        for (status, undone, kept) in [(200, Ok(()), 0), (404, Ok(()), 0), (500, Err(Problem::Unsure), 1)] {
+        for (status, undone, kept) in [(200, Ok(None), 0), (404, Ok(None), 0), (409, Err(Problem::Unsure), 1), (500, Err(Problem::Unsure), 1)] {
             let ((done, left), requests) = answered(vec![(status, json!({}))], async |c| {
                 let faults = holding(&c, &[("studio-12", Some(7))]);
-                (undo_in(&c, &faults, "studio-12").await, faults.at(&c).len())
+                (undo_in(&c, &faults, "studio-12", true).await, faults.at(&c).len())
             });
             assert_eq!((done, left), (undone, kept), "{status}");
             assert_eq!(asked(&requests), ["DELETE /v1/sessions/phone/rules/studio-12?arm=7"]);
         }
         // Another copy's, someone else's, or one armed in another daemon: nothing is sent.
         for id in ["studio-13", "bills-down"] {
-            let (done, requests) = answered(vec![(200, json!({}))], async |c| undo_in(&c, &holding(&c, &[("studio-12", Some(7))]), id).await);
-            assert_eq!((done, requests.len()), (Ok(()), 0), "{id}");
+            let (done, requests) = answered(vec![(200, json!({}))], async |c| undo_in(&c, &holding(&c, &[("studio-12", Some(7))]), id, true).await);
+            assert_eq!((done, requests.len()), (Ok(None), 0), "{id}");
         }
         let elsewhere = holding(&Client::new("127.0.0.1:1".parse().unwrap(), String::new()), &[("studio-12", Some(7))]);
-        assert_eq!(answered(vec![(200, json!({}))], async |c| undo_in(&c, &elsewhere, "studio-12").await).1.len(), 0);
+        assert_eq!(answered(vec![(200, json!({}))], async |c| undo_in(&c, &elsewhere, "studio-12", true).await).1.len(), 0);
         assert_eq!(elsewhere.journal().entries.len(), 1);
     }
 
@@ -1131,7 +1162,7 @@ pub(crate) mod tests {
         for (id, arm, kept) in [(&fresh, None, 1), (&fresh, Some(7), 0), (&old, None, 0)] {
             let (left, _) = answered(vec![(404, json!({}))], async |c| {
                 let faults = holding(&c, &[(id, arm)]);
-                undo_in(&c, &faults, id).await.unwrap();
+                undo_in(&c, &faults, id, true).await.unwrap();
                 faults.at(&c).len()
             });
             assert_eq!(left, kept, "{id} {arm:?}");
@@ -1160,16 +1191,20 @@ pub(crate) mod tests {
     #[test]
     fn only_a_fault_that_can_still_be_met_is_waiting_and_a_spent_one_is_tidied_away() {
         let session = |rules: Value| (200, json!({ "rules": rules }));
+        let can = || (200, json!({"features": ["disarm_if_safe"]}));
         let none = || (404, json!({}));
         for (replies, count, kept) in [
             (vec![session(json!([{"id": "studio-1", "says": "x", "remaining": 1}])), none(), none()], 1, 1),
             (vec![session(json!([{"id": "studio-1", "says": "x", "remaining": null}])), none(), none()], 1, 1),
             (vec![session(json!([{"id": "studio-1", "says": "x", "remaining": 0, "hits": 1}])), none(), none(), (200, json!({}))], 0, 1), // held
-            (vec![session(json!([{"id": "studio-1", "says": "x", "remaining": 0, "hits": 1}])), (200, json!({"flows": [{"id": 5}]})), none(), none(), (200, json!({}))], 0, 0),
+            (vec![session(json!([{"id": "studio-1", "says": "x", "remaining": 0, "hits": 1}])), (200, json!({"flows": [{"id": 5}]})), can(), (200, json!({}))], 0, 0),
+            // By now it is the last that names its host: the daemon refuses, and the next start asks.
+            (vec![session(json!([{"id": "studio-1", "says": "x", "remaining": 0, "hits": 1}])), (200, json!({"flows": [{"id": 5}]})), can(), (409, json!({"detail": GONE}))], 0, 1),
             // Used up, but the last that names its host: undone, writes there would be real. It stays, and closing asks.
             (vec![session(json!([{"id": "studio-1", "says": "x", "remaining": 0, "hits": 1, "if_undone": GONE}])), (200, json!({"flows": [{"id": 5}]})), none(), none()], 1, 1),
-            (vec![session(json!([])), none(), none(), none()], 0, 0),
-            (vec![none(), none()], 0, 0),
+            (vec![session(json!([])), can(), none()], 0, 0),
+            (vec![none(), can(), none()], 0, 0),
+            (vec![none(), (200, json!({"features": []})), none()], 0, 0),
             (vec![(500, json!({}))], 1, 1), // nothing is known: closing asks
         ] {
             let ((found, left), _) = answered(replies, async |c| {
@@ -1183,38 +1218,50 @@ pub(crate) mod tests {
     const GONE: &str = "h is no longer read, so its writes can reach the real API.";
 
     #[test]
-    fn a_rule_that_is_done_with_is_taken_away_but_not_one_that_still_keeps_writes_in() {
-        for (more, sent) in [(json!({}), true), (json!({"if_undone": GONE}), false)] {
-            let mut rule = json!({"id": "studio-1", "arm": 7, "remaining": 0, "hits": 1, "says": "x"});
-            rule.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
-            let (left, requests) = answered(vec![(200, json!({"rules": [rule]})), (200, json!({}))], async |c| {
+    fn unasked_a_rule_goes_only_if_the_daemon_finds_that_no_write_gets_out() {
+        let can = || (200, json!({"features": ["disarm_if_safe"]}));
+        let rule = |more: Value| (200, json!({"rules": [{"id": "studio-1", "remaining": 1, "says": more["says"], "if_undone": more["if_undone"]}]}));
+        let old = || (200, json!({"features": ["show"]}));
+        for (replies, done, left) in [
+            (vec![can(), (200, json!({}))], Ok(None), 0),
+            (vec![can(), (404, json!({}))], Ok(None), 0),
+            (vec![can(), (409, json!({"detail": GONE}))], Ok(Some(GONE.to_string())), 1),
+            (vec![can(), (409, json!({}))], Ok(Some(MAY.to_string())), 1),
+            (vec![can(), (500, json!({}))], Err(Problem::Unsure), 1),
+            (vec![(500, json!({}))], Err(Problem::Unsure), 1),
+            // One that can't refuse is never asked to undo, whatever it says of the rule.
+            (vec![old(), rule(json!({"says": "x"}))], Ok(Some(MAY.to_string())), 1),
+            (vec![old(), rule(json!({"says": "x", "if_undone": GONE}))], Ok(Some(GONE.to_string())), 1),
+            (vec![old(), rule(json!({}))], Ok(Some(MAY.to_string())), 1),
+            (vec![old(), (200, json!({"rules": []}))], Ok(None), 0),
+            (vec![old(), (500, json!({}))], Err(Problem::Unsure), 1),
+        ] {
+            let knows = replies[0] == can();
+            let ((got, kept), requests) = answered(replies.clone(), async |c| {
                 let faults = holding(&c, &[("studio-1", Some(7))]);
-                tidy_in(&c, &faults, "studio-1").await.unwrap();
-                faults.at(&c).len()
+                (undo_in(&c, &faults, "studio-1", false).await, faults.at(&c).len())
             });
-            assert_eq!((left, asked(&requests).iter().any(|r| r.starts_with("DELETE"))), (usize::from(!sent), sent), "{requests:?}");
+            let then = if knows { "DELETE /v1/sessions/phone/rules/studio-1?arm=7&if_safe=1" } else { "GET /v1/sessions/phone" };
+            let sent = ["GET /v1/health", then];
+            assert_eq!((got, kept, asked(&requests)), (done, left, sent[..replies.len()].to_vec()), "{replies:?}");
         }
+        // Somebody else's, where only "whoever armed it may count on it" was said.
+        let (got, requests) = answered(vec![can(), (409, json!({"detail": GONE}))], async |c| disarm_in(&c, "phone", "by-agent", 5, false).await);
+        assert_eq!((got, asked(&requests)[1]), (Ok(Some(GONE.into())), "DELETE /v1/sessions/phone/rules/by-agent?arm=5&if_safe=1"));
     }
 
     #[test]
-    fn unasked_a_fault_that_keeps_writes_in_stays_and_the_others_go() {
-        let session = |rules: Value| (200, json!({ "rules": rules }));
-        let quit = |replies: Vec<(u16, Value)>| answered(replies, async |c| {
-            let faults = holding(&c, &[("studio-1", Some(7)), ("studio-2", Some(8))]);
-            undo_all(&c, &faults, Duration::from_secs(5), &HashSet::new()).await;
-            faults.at(&c).into_iter().map(|e| e.id).collect::<Vec<_>>()
+    fn what_is_done_with_goes_one_after_another() {
+        let (client, left) = two_name_a_host(true);
+        let faults = holding(&client, &[("studio-1", Some(7)), ("studio-2", Some(8))]);
+        tauri::async_runtime::block_on(async {
+            let hold = faults.tidying.lock().await;
+            assert!(tokio::time::timeout(Duration::from_millis(100), tidy_in(&client, &faults, "studio-1")).await.is_err(), "it waits for the one before");
+            drop(hold);
+            let (one, two) = tokio::join!(tidy_in(&client, &faults, "studio-1"), tidy_in(&client, &faults, "studio-2"));
+            assert_eq!((one, two), (Ok(()), Ok(())));
         });
-        let undone = |requests: &[String]| asked(requests).iter().filter(|r| r.starts_with("DELETE")).map(|r| r.to_string()).collect::<Vec<_>>();
-        let live = |id: &str| json!({"id": id, "remaining": 1, "says": "x"});
-        let marked = |id: &str| json!({"id": id, "remaining": 1, "says": "x", "if_undone": GONE});
-        let (left, requests) = quit(vec![session(json!([marked("studio-1"), live("studio-2")])), session(json!([marked("studio-1"), live("studio-2")])), (200, json!({}))]);
-        assert_eq!((left, undone(&requests)), (vec!["studio-1".to_string()], vec!["DELETE /v1/sessions/phone/rules/studio-2?arm=8".to_string()]));
-        // Neither alone lets anything out. Once the first is gone, the second does.
-        let (left, requests) = quit(vec![session(json!([live("studio-1"), live("studio-2")])), (200, json!({})), session(json!([marked("studio-2")]))]);
-        assert_eq!((left, undone(&requests)), (vec!["studio-2".to_string()], vec!["DELETE /v1/sessions/phone/rules/studio-1?arm=7".to_string()]));
-        // One look failed, and the other is at a daemon that says nothing about its rules: both stay.
-        let (left, requests) = quit(vec![(500, json!({})), session(json!([{"id": "studio-2", "remaining": 1}]))]);
-        assert_eq!((left.len(), undone(&requests).len()), (2, 0));
+        assert_eq!(*left.lock().unwrap(), ["studio-2"]);
     }
 
     #[test]
@@ -1241,7 +1288,7 @@ pub(crate) mod tests {
         let says = |rules: Value, then: Option<(u16, Value)>| answered([Some((200, json!({"rules": rules.clone()}))), Some((200, json!({ "rules": rules }))), then].into_iter().flatten().collect(), async |c| {
             let faults = holding(&c, &[("studio-1", Some(7)), ("studio-2", Some(8))]);
             let closing = closing_undoes(&c, &faults, Duration::from_secs(5)).await;
-            assert_eq!(faults.shown().len(), 2, "a yes is for both");
+            assert_eq!(faults.shown().len(), if closing.why.is_empty() { 0 } else { 2 }, "a yes is for both, but only where it was said that a write may get out");
             closing
         }).0;
         let marked = json!({"if_undone": GONE});
@@ -1258,13 +1305,12 @@ pub(crate) mod tests {
 
     #[test]
     fn a_yes_is_only_for_what_was_asked_about_and_no_daemon_is_no_question() {
-        let marked = json!({"rules": [{"id": "studio-1", "remaining": 1, "says": "x", "if_undone": GONE}, {"id": "studio-2", "remaining": 1, "says": "x", "if_undone": GONE}]});
-        let (left, requests) = answered(vec![(200, json!({})), (200, marked)], async |c| {
+        let (left, requests) = answered(vec![(200, json!({})), (200, json!({"features": ["disarm_if_safe"]})), (409, json!({"detail": GONE}))], async |c| {
             let faults = holding(&c, &[("studio-1", Some(7)), ("studio-2", Some(8))]);
             undo_all(&c, &faults, Duration::from_secs(5), &HashSet::from(["studio-1".to_string()])).await;
             yes(&c, &faults)
         });
-        assert_eq!((left, asked(&requests).len()), (HashSet::from(["studio-2".to_string()]), 2));
+        assert_eq!((left, asked(&requests).len()), (HashSet::from(["studio-2".to_string()]), 3));
         // Nothing listens there: its rules went with it, so the window may close.
         let gone = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let client = Client::new(gone, SECRET.into());
@@ -1302,6 +1348,55 @@ pub(crate) mod tests {
         });
         let undone = requests.lock().unwrap().iter().filter(|r| r.starts_with("DELETE")).cloned().collect();
         (told, undone)
+    }
+
+    /// A daemon with the rules studio-1 and studio-2, the only ones to name a host: whichever goes last lets writes there out. It answers a
+    /// look only when both copies have looked, as if they quit at the same moment. `knows`: it can refuse such an undo.
+    fn two_name_a_host(knows: bool) -> (Client, std::sync::Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = Client::new(listener.local_addr().unwrap(), SECRET.into());
+        let left = std::sync::Arc::new(Mutex::new(vec!["studio-1".to_string(), "studio-2".to_string()]));
+        let (rules, both) = (left.clone(), std::sync::Arc::new(std::sync::Barrier::new(2)));
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let (mut sock, rules, both) = (sock.unwrap(), rules.clone(), both.clone());
+                std::thread::spawn(move || {
+                    let mut request = [0; 4096];
+                    let got = sock.read(&mut request).unwrap();
+                    let asked = String::from_utf8_lossy(&request[..got]).split(" HTTP").next().unwrap().to_string();
+                    let (status, body) = if asked.starts_with("DELETE") {
+                        let mut rules = rules.lock().unwrap();
+                        let last = rules.len() == 1;
+                        if knows && last && asked.contains("if_safe=1") {
+                            (409, json!({ "detail": GONE }))
+                        } else {
+                            rules.retain(|id| !asked.contains(id.as_str()));
+                            (200, json!({}))
+                        }
+                    } else if asked.contains("/health") {
+                        (200, json!({"features": if knows { json!(["disarm_if_safe"]) } else { json!(["show"]) }}))
+                    } else {
+                        let now = rules.lock().unwrap().clone();
+                        both.wait();
+                        (200, json!({"rules": now.iter().map(|id| { let mut r = json!({"id": id, "remaining": 1, "says": "x"}); if now.len() == 1 { r["if_undone"] = json!(GONE); } r }).collect::<Vec<_>>()}))
+                    };
+                    let body = body.to_string();
+                    let _ = write!(sock, "HTTP/1.1 {status} x\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        (client, left)
+    }
+
+    #[test]
+    fn two_copies_that_quit_at_once_never_undo_the_last_rule_that_keeps_writes_in() {
+        for (knows, stay) in [(true, 1), (false, 2)] {
+            let (client, left) = two_name_a_host(knows);
+            let (one, two) = (holding(&client, &[("studio-1", Some(7))]), holding(&client, &[("studio-2", Some(8))]));
+            let unasked = HashSet::new();
+            tauri::async_runtime::block_on(async { tokio::join!(undo_all(&client, &one, Duration::from_secs(3), &unasked), undo_all(&client, &two, Duration::from_secs(3), &unasked)) });
+            assert_eq!((left.lock().unwrap().len(), one.at(&client).len() + two.at(&client).len()), (stay, stay), "a daemon that can refuse: {knows}");
+        }
     }
 
     /// Its one rule here, whose undoing lets writes out.
@@ -1416,12 +1511,12 @@ pub(crate) mod tests {
         let (got, requests) = answered(vec![(200, json!({"rules": rules, "name": "phone"}))], async |c| armed_in(&c, "phone").await);
         assert_eq!((json!(got.unwrap()), asked(&requests)), (rules, vec!["GET /v1/sessions/phone"]));
         assert_eq!(answered(vec![(404, json!({}))], async |c| armed_in(&c, "phone").await).0, Err(Problem::Ended));
-        let undo = |status: u16| answered(vec![(status, json!({}))], async |c| disarm_in(&c, "phone", "by-agent", 5).await);
+        let undo = |status: u16| answered(vec![(status, json!({}))], async |c| disarm_in(&c, "phone", "by-agent", 5, true).await);
         let (got, requests) = undo(200);
-        assert_eq!((got, asked(&requests)), (Ok(()), vec!["DELETE /v1/sessions/phone/rules/by-agent?arm=5"]));
-        assert_eq!((undo(404).0, undo(500).0), (Ok(()), Err(Problem::Unsure)));
+        assert_eq!((got, asked(&requests)), (Ok(None), vec!["DELETE /v1/sessions/phone/rules/by-agent?arm=5"]));
+        assert_eq!((undo(404).0, undo(500).0), (Ok(None), Err(Problem::Unsure)));
         for (session, id) in [("a/b", "x"), ("phone", "x/../y"), ("phone", "")] {
-            let (got, requests) = answered(vec![], async |c| disarm_in(&c, session, id, 5).await);
+            let (got, requests) = answered(vec![], async |c| disarm_in(&c, session, id, 5, true).await);
             assert_eq!((got, requests.len()), (Err(Problem::Refused), 0), "{session} {id}: never sent");
         }
         let (got, requests) = answered(vec![(200, json!({"flows": [], "waiting": [{"method": "GET", "waiting_ms": 5}]}))], async |c| held_in(&c, "phone").await);

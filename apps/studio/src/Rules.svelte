@@ -11,9 +11,9 @@
     /** The newest request that each handled. */
     by: Map<string, Flow>;
     /** Undo it by `then`, asking first where there is something to say. */
-    onask: (rule: Rule, then: () => void) => void;
-    /** Whether it worked. */
-    onundo: (rule: Rule) => Promise<boolean>;
+    onask: (rule: Rule, then: (said: boolean) => void) => void;
+    /** `said`: it was said that a write may get out. Whether it worked. */
+    onundo: (rule: Rule, said: boolean) => Promise<boolean>;
     onshow: (flow: Flow) => void;
   }
   let { rules, mine, by, onask, onundo, onshow }: Props = $props();
@@ -22,8 +22,8 @@
   const live = $derived(rules?.filter(r => !r.spent) ?? []);
   const spent = $derived(rules?.filter(r => r.spent) ?? []);
 
-  async function undo(rule: Rule) {
-    stuck = (await onundo(rule)) ? "" : rule.id;
+  async function undo(rule: Rule, said: boolean) {
+    stuck = (await onundo(rule, said)) ? "" : rule.id;
   }
 </script>
 
@@ -34,7 +34,7 @@
     {#if stuck === rule.id}<p role="alert">zesty didn’t answer, so this may still be armed. Try again.</p>{/if}
     <div class="acts">
       {#if by.has(rule.id)}<button onclick={() => onshow(by.get(rule.id)!)}>{rule.spent ? "Used by" : "Last used by"} request {by.get(rule.id)!.id}</button>{/if}
-      {#if !rule.spent}<button onclick={() => onask(rule, () => void undo(rule))}><Icon name="undo" />Undo</button>{/if}
+      {#if !rule.spent}<button onclick={() => onask(rule, said => void undo(rule, said))}><Icon name="undo" />Undo</button>{/if}
     </div>
   </li>
 {/snippet}

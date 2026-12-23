@@ -141,12 +141,22 @@
     if (all) rules = all;
   }
   /** Undo one of them. An own one is on the strip as well. Whether it worked. */
-  async function takeBack(rule: Rule): Promise<boolean> {
+  async function takeBack(rule: Rule, said: boolean): Promise<boolean> {
     const own = faults.some(a => a.id === rule.id);
-    const done = own ? (await undo(rule.id), !faults.find(a => a.id === rule.id)?.stuck) : await invoke("disarm", { session, id: rule.id, arm: rule.arm }).then(() => true, () => false);
+    const done = own ? await undo(rule.id, said) : await disarm(session, rule, said);
     await review();
     refresh();
     return done;
+  }
+
+  async function disarm(session: string, rule: Rule, said: boolean): Promise<boolean> {
+    try {
+      const why = await invoke<string | null>("disarm", { session, id: rule.id, arm: rule.arm, said });
+      if (why) askUndo.ask(rule.says ?? `The rule ${rule.id}.`, [why], () => void disarm(session, rule, true).then(review));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** The person did something: what an agent has under way moves nothing any more, and is only offered. */
@@ -266,23 +276,29 @@
   let askUndo: ReturnType<typeof UndoAsk>;
   let still: ReturnType<typeof StillArmed>;
   /** Every Undo: looks at the rule once more first, as undoing it may let a write out by now. */
-  async function askFirst(session: string, id: string, what: string, then: () => void) {
+  async function askFirst(session: string, id: string, what: string, then: (said: boolean) => void) {
     askUndo.undo(await known(invoke<Rule[]>("armed", { session }), id), mine.has(id), what, then);
   }
 
+  const inWords = (fault: Armed) => plan(fault).replace(/^./, first => first.toUpperCase()) + ".";
+
   /** The strip's and the sheet's. */
   function undoOwn(fault: Armed) {
-    const what = plan(fault);
-    void askFirst(fault.session, fault.id, `${what[0]!.toUpperCase()}${what.slice(1)}.`, () => void undo(fault.id));
+    void askFirst(fault.session, fault.id, inWords(fault), said => void undo(fault.id, said));
   }
 
-  async function undo(id: string) {
+  /** `said`: the person knows that a write may get out by it. If not, zesty may refuse, and then they are asked. Whether it was answered. */
+  async function undo(id: string, said: boolean): Promise<boolean> {
     change(id, { stuck: false });
     try {
-      await invoke("undo", { id });
-      change(id, { undone: true });
+      const why = await invoke<string | null>("undo", { id, said });
+      const fault = faults.find(a => a.id === id);
+      if (!why) change(id, { undone: true });
+      else if (fault) askUndo.ask(inWords(fault), [why], () => void undo(id, true));
+      return true;
     } catch {
       change(id, { stuck: true });
+      return false;
     }
   }
 
@@ -344,7 +360,7 @@
 }} />
 
 <UndoAsk bind:this={askUndo} />
-<StillArmed bind:this={still} onundo={id => void undo(id)} />
+<StillArmed bind:this={still} onundo={id => void undo(id, true)} />
 <dialog bind:this={ask} aria-labelledby="drop">
   <h2 id="drop">Drop your edit?</h2>
   <p>What you changed in this answer isn’t armed, and isn’t kept anywhere.</p>

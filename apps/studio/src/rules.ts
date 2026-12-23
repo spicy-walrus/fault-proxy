@@ -37,14 +37,17 @@ export function who(rule: Rule, mine: boolean): string {
 
 export const used = (rule: Rule) => (rule.hits === 0 ? "not used yet" : rule.hits === 1 ? "used once" : `used ${rule.hits.toLocaleString("en")} times`);
 
-/** What to say before `rule` is undone. Nothing: undo it at once. No rule: how it stands isn't known. */
+/** What undoing `rule` lets out, or may. Nothing: no write, as far as zesty said. No rule: how it stands isn't known. */
+export function letsOut(rule: Rule | undefined): string[] {
+  if (!rule) return [MAY, SILENT];
+  if (rule.if_undone) return [rule.if_undone]; // the daemon's own words: the reason differs
+  return rule.says ? [] : [MAY, OLDER]; // from before it said such things
+}
+
+/** What to say before `rule` is undone. Nothing: undo it at once. */
 export function before(rule: Rule | undefined, mine: boolean): string[] {
-  if (!rule) return [...(mine ? [] : ["Whoever armed it may still count on it."]), MAY, SILENT];
-  const why: string[] = [];
-  if (!mine) why.push(rule.by === FILE ? "It comes from a rules file, so it stays away until the file is loaded again." : `${who(rule, false)}. Whoever did may still count on it.`);
-  if (rule.if_undone) why.push(rule.if_undone); // the daemon's own words: the reason differs
-  else if (!rule.says) why.push(MAY, OLDER); // from before it said such things
-  return why;
+  const whose = mine ? [] : [!rule ? "Whoever armed it may still count on it." : rule.by === FILE ? "It comes from a rules file, so it stays away until the file is loaded again." : `${who(rule, false)}. Whoever did may still count on it.`];
+  return [...whose, ...letsOut(rule)];
 }
 
 /** The newest request that each rule handled. */

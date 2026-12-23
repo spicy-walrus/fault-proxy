@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Flow } from "../../../adapters/npm/src/contract.ts";
-import { OLDER, SILENT, before, handled, known, used, waits, who, type Rule } from "../src/rules.ts";
+import { OLDER, SILENT, before, letsOut, handled, known, used, waits, who, type Rule } from "../src/rules.ts";
 
 const rule = (more: Partial<Rule> = {}): Rule => ({ id: "r", arm: 1, hits: 0, matches: 0, remaining: 1, says: "The next GET /p gets a 503.", ...more });
 
@@ -32,6 +32,12 @@ test("what isn't known is asked about, never undone at once", () => {
   const { says: _, ...old } = rule(); // a daemon from before `says`
   assert.deepEqual(before(old as Rule, true), [MAY, OLDER]);
   assert.deepEqual(before(old as Rule, false), ["It isn’t known who armed it. Whoever did may still count on it.", MAY, OLDER]);
+});
+
+test("whose rule it is says nothing about writes", () => {
+  assert.deepEqual(letsOut(rule()), []); // asked about for another reason: zesty may still refuse
+  assert.equal(before(rule(), false).length, 1);
+  assert.deepEqual(letsOut(rule({ if_undone: "x" })), ["x"]);
 });
 
 test("a look that fails or takes too long leaves it unknown; a rule or session that is gone is known", async () => {

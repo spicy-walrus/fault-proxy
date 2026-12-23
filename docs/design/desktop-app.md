@@ -66,6 +66,11 @@ about: they undo it straight away, except a fault that keeps a write from the re
 **What the app doesn't know, it doesn't undo unasked.** If zesty doesn't answer in time or gives an error or something that isn't zesty's, or is too old to say what undoing lets out
 (before `says`), the app asks with a general sentence, "Undone, a write may reach the real API.", and says why it can't tell more. If nothing listens
 there any more, no rule is left, and the window just closes.
+**An undo without that warning is zesty's decision.** Two rules may keep a write in only together, and two copies of the app may undo one each at the same
+moment. So wherever nobody was told that a write may get out, on quitting, tidying up or an Undo without a question, the app sends `if_safe=1`: refused
+if undoing it could let a write reach the real API, as far as the session shows, and looked at and undone in one step. A refused one stays armed and in the
+list; Undo in the window then asks with zesty's reason, otherwise closing or the next start does. The app first looks for `disarm_if_safe` in zesty's
+features, as one that doesn't know the question would pass over it; there the rule stays armed. What is done with goes one after another.
 If that isn't possible, because the app crashed or zesty didn't answer in time, the next opening shows what was left, with Undo. A fault still
 on its way to zesty is waited for, and one that got no answer stays on the list for a minute, as it may yet be armed.
 

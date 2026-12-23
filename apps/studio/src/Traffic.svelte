@@ -5,12 +5,12 @@
   import type { Snippet } from "svelte";
   import type { Flow, FlowEvent, ShowEvent } from "../../../adapters/npm/src/contract.ts";
   import { free, says, turn, type Shown } from "./agent.ts";
-  import { newer } from "./answer.ts";
+  import { newer, type NotChanged } from "./answer.ts";
   import ChangeAnswer from "./ChangeAnswer.svelte";
   import Detail from "./Detail.svelte";
   import { called, type Count, type Place } from "./devices.ts";
   import FailNext from "./FailNext.svelte";
-  import { checked, join, plan, standing, type Armed, type Check, type Problem } from "./fault.ts";
+  import { MAYBE, checked, join, plan, standing, type Armed, type Check, type Problem } from "./fault.ts";
   import Icon from "./Icon.svelte";
   import FlowList from "./FlowList.svelte";
   import { KEEP, find, merge } from "./flows.ts";
@@ -250,12 +250,11 @@
   async function look() {
     now = Date.now();
     await Promise.all(faults.map(async asked => {
-      const change = await invoke<Check>("check", { session: asked.session, flow: asked.flow, id: asked.id, arm: asked.arm }).then(
+      const change = await invoke<Check>("check", { session: asked.session, flow: asked.flow, rule: [asked.id, asked.arm] }).then(
         check => (a: Armed) => checked(a, check),
         (problem: Problem) => (a: Armed) => ({ ...a, problem }),
       );
       faults = faults.map(a => (a.id === asked.id ? change(a) : a));
-      for (const a of faults) if (a.arm !== mine.get(a.id)?.arm) mine.set(a.id, a);
     }));
   }
   $effect(() => {
@@ -339,6 +338,7 @@
       armed(next, arm);
       return "";
     } catch (why) {
+      if (why === "unsure" || (why as NotChanged)?.why === "unsure") return MAYBE;
       return why === "ended" ? "This session has ended, so nothing can be armed in it." : "zesty didn’t arm it again. Pick the request and set it up anew.";
     }
   }

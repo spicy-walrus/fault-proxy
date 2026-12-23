@@ -35,16 +35,16 @@ test("what isn't known is asked about, never undone at once", () => {
 });
 
 test("a rule is this window's only by session, id and arm together", async () => {
-  const own = [{ session: "default", id: "studio-1", arm: 7 }, { session: "default", id: "studio-2", arm: null }];
+  const own = [{ session: "default", id: "studio-1", arm: 7 }, { session: "default", id: "studio-2", arm: null as unknown as number }];
   assert.ok(isOwn(own, "default", { id: "studio-1", arm: 7 }));
   assert.ok(!isOwn(own, "b", { id: "studio-1", arm: 7 }), "a copied id in another session");
   assert.ok(!isOwn(own, "default", { id: "studio-1", arm: 8 }), "armed again by somebody else");
   assert.ok(!isOwn(own, "default", { id: "x", arm: 7 }));
-  assert.ok(isOwn(own, "default", { id: "studio-2", arm: 9 }), "the reply with its arm was lost: only the id is known");
+  assert.ok(!isOwn(own, "default", { id: "studio-2", arm: 9 }), "without an arm it is nobody's: the id alone says nothing");
   // The look before an Undo is at that arming too.
   const there = rule({ id: "studio-1", arm: 8 });
   assert.equal(await known(Promise.resolve([there]), "studio-1", 7), null);
-  assert.equal(await known(Promise.resolve([there]), "studio-1", null), there);
+  assert.equal(await known(Promise.resolve([there]), "studio-1", 8), there);
 });
 
 test("whose rule it is says nothing about writes", () => {

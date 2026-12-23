@@ -39,7 +39,7 @@
     background: var(--side);
   }
   aside :global(.buttons button) {
-    padding-inline: 9px;
+    padding-inline: 7px;
   }
   aside :global(.buttons p) {
     flex: 1 0 100%;

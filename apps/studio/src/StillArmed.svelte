@@ -9,9 +9,9 @@
 
   /** Ask about what an earlier run left armed. */
   export function ask(found: Earlier[]) {
-    if (!found.length || dialog.open) return;
-    left = found;
-    dialog.showModal();
+    if (!found.length) return;
+    left = dialog.open ? [...left, ...found] : found;
+    if (!dialog.open) dialog.showModal();
   }
 </script>
 

@@ -10,7 +10,7 @@
   import Detail from "./Detail.svelte";
   import { called, type Count, type Place } from "./devices.ts";
   import FailNext from "./FailNext.svelte";
-  import { checked, join, standing, type Armed, type Check, type Problem } from "./fault.ts";
+  import { checked, join, plan, standing, type Armed, type Check, type Problem } from "./fault.ts";
   import Icon from "./Icon.svelte";
   import FlowList from "./FlowList.svelte";
   import { KEEP, find, merge } from "./flows.ts";
@@ -18,7 +18,7 @@
   import { story } from "./recover.ts";
   import type { About } from "./setup.ts";
   import Rules from "./Rules.svelte";
-  import { handled, waits, type Earlier, type Held, type Rule } from "./rules.ts";
+  import { handled, known, waits, type Earlier, type Held, type Rule } from "./rules.ts";
   import Sessions from "./Sessions.svelte";
   import Setup from "./Setup.svelte";
   import Story from "./Story.svelte";
@@ -205,7 +205,6 @@
       link = message.event;
       if (link === "open") {
         void findLeft();
-        void invoke<Earlier[]>("earlier").then(found => still.ask(found));
         void learn();
       } else {
         if (link !== "lost") forget();
@@ -254,6 +253,7 @@
   /** What is armed and not on screen: left by a crash or by a page that was loaded again, or armed after all, long after
    * it was sent. */
   async function findLeft() {
+    void invoke<Earlier[]>("earlier").then(found => still.ask(found)); // again while zesty gives no answer
     add(...(await invoke<Armed[]>("left")));
   }
 
@@ -265,10 +265,15 @@
 
   let askUndo: ReturnType<typeof UndoAsk>;
   let still: ReturnType<typeof StillArmed>;
-  /** The strip's and the sheet's Undo. Whether it may let a write out is known once zesty has told how the rule stands. */
-  async function undoOwn(fault: Armed) {
-    if (!fault.check) await look();
-    askUndo.undo((faults.find(a => a.id === fault.id) ?? fault).check?.rule, true, () => void undo(fault.id));
+  /** Every Undo: looks at the rule once more first, as undoing it may let a write out by now. */
+  async function askFirst(session: string, id: string, what: string, then: () => void) {
+    askUndo.undo(await known(invoke<Rule[]>("armed", { session }), id), mine.has(id), what, then);
+  }
+
+  /** The strip's and the sheet's. */
+  function undoOwn(fault: Armed) {
+    const what = plan(fault);
+    void askFirst(fault.session, fault.id, `${what[0]!.toUpperCase()}${what.slice(1)}.`, () => void undo(fault.id));
   }
 
   async function undo(id: string) {
@@ -432,7 +437,7 @@
     </Panel>
   {:else if panel === "rules"}
     <Panel title="Armed in {session}" onclose={close}>
-      <Rules {rules} {mine} by={handled(rows)} onask={(rule, then) => askUndo.undo(rule, mine.has(rule.id), then)} onundo={takeBack} onshow={flow => { selected = flow; panel = "detail"; void tick().then(() => list.bring(flow.id)); }} />
+      <Rules {rules} {mine} by={handled(rows)} onask={(rule, then) => askFirst(session, rule.id, rule.says, then)} onundo={takeBack} onshow={flow => { selected = flow; panel = "detail"; void tick().then(() => list.bring(flow.id)); }} />
     </Panel>
   {:else if panel === "fail" && selected}
     <Panel title="Fail this next time" onclose={close}>

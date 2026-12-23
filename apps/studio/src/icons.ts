@@ -20,6 +20,7 @@ export const ICONS = {
   fold: '<path d="M14.5 6l-6 6 6 6"/>',
   unfold: '<path d="M9.5 6l6 6-6 6"/>',
   back: '<path d="M10.5 5.5 4 12l6.5 6.5M4.500 12H20"/>',
+  wait: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3.5 2"/>',
   warn: '<path d="M12 3.500 21.500 20h-19ZM12 10v4.500M12 17.300v.1"/>',
 };
 

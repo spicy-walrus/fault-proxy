@@ -719,6 +719,52 @@ fn a_session_can_be_reset_from_the_command_line() {
 }
 
 #[test]
+fn what_is_armed_is_listed_with_who_did_it_and_one_arming_is_undone_not_the_next_of_that_name() {
+    let tmp = tempfile::tempdir().expect("home");
+    std::fs::write(tmp.path().join("app.yaml"), "version: 1\ntargets: [api.example.test]\nallow_writes: [{ host: api.example.test, method: POST, path: /pay }]\nrules:\n  - { id: pay, match: { method: POST, path: /pay }, respond: { status: 402, body: { a: hush } } }\n").expect("write");
+    let file = tmp.path().join("app.yaml").to_str().expect("utf-8").to_string();
+    with_daemon(tmp.path(), &[], |run| {
+        let app = |args: &[&str]| run(&[&["--session", "app"], args].concat());
+        let out = |o: &std::process::Output| String::from_utf8(o.stdout.clone()).expect("utf-8");
+        let empty = run(&["rules", "armed"]);
+        assert!(empty.status.success() && empty.stdout.is_empty() && stderr(&empty).contains("nothing is armed in session default"), "{empty:?}");
+        assert!(run(&["session", "new", "app", "--port", "0", "--rules", &file]).status.success());
+        assert!(app(&["fail", "GET", "/bills", "503", "--id", "mine"]).status.success());
+        let said = out(&app(&["rules", "armed"]));
+        assert_eq!(said.lines().collect::<Vec<_>>(), [
+            "The next GET /bills on api.example.test gets a 503 from fault-proxy.  (mine, by command line, not used yet)",
+            "Every POST /pay gets a 402 from fault-proxy.  (pay, by rules file, not used yet; undone, a write may reach the real API)",
+        ]);
+        let json = out(&app(&["rules", "armed", "--json"]));
+        assert!(!json.contains("hush"), "{json}");
+        let first = serde_json::from_str::<serde_json::Value>(&json).expect("JSON")["rules"][0].clone();
+        let arm = first["arm"].as_u64().expect("arm").to_string();
+        assert_eq!((first["id"].as_str(), first["by"].as_str(), first["hits"].as_u64(), first["remaining"].as_u64()), (Some("mine"), Some("command line"), Some(0), Some(1)));
+
+        // Somebody undoes it and arms another under the same id: an Undo of the first leaves that alone.
+        assert!(app(&["disarm", "mine"]).status.success());
+        assert!(app(&["fail", "GET", "/usage", "500", "--id", "mine"]).status.success());
+        let late = app(&["disarm", "mine", "--arm", &arm]);
+        assert!(late.status.code() == Some(3) && stderr(&late).contains("no armed rule mine from that arming"), "{late:?}");
+        assert!(out(&app(&["rules", "armed"])).contains("/usage"));
+        let now = serde_json::from_str::<serde_json::Value>(&out(&app(&["rules", "armed", "--json"]))).expect("JSON")["rules"][0]["arm"].to_string();
+        assert!(app(&["disarm", "mine", "--arm", &now]).status.success());
+        assert!(!out(&app(&["rules", "armed"])).contains("mine"));
+        // Undoing what kept a write from the real API is told, one or all; undoing another isn't.
+        const REAL: &str = "undone, a write may reach the real API";
+        assert!(app(&["fail", "GET", "/bills", "503", "--id", "read"]).status.success());
+        let quiet = app(&["disarm", "read"]);
+        assert!(quiet.status.success() && !stderr(&quiet).contains(REAL), "{quiet:?}");
+        assert!(stderr(&app(&["disarm", "--all"])).contains(REAL));
+        assert!(app(&["arm", &file]).status.success());
+        assert!(stderr(&app(&["disarm", "pay"])).contains(REAL));
+        for args in [&["disarm", "--arm", "5"][..], &["disarm", "--all", "--arm", "5"], &["disarm", "mine", "--arm", "x"]] {
+            assert_eq!(run(args).status.code(), Some(2), "asked wrongly: {args:?}");
+        }
+    });
+}
+
+#[test]
 fn a_script_can_tell_a_failed_check_from_one_that_could_not_be_made() {
     let tmp = tempfile::tempdir().expect("home");
     let home = tmp.path();

@@ -178,6 +178,9 @@ enum Command {
         /// The rule's id.
         #[arg(required_unless_present_any = ["all", "check"], conflicts_with = "all")]
         id: Option<String>,
+        /// Only if it is still this arming, the `arm` that `rules armed --json` gives: an id can be given out again.
+        #[arg(long, value_name = "N", requires = "id", conflicts_with_all = ["all", "check"])]
+        arm: Option<u64>,
         /// Every rule in the session. Expectations stay.
         #[arg(long)]
         all: bool,
@@ -556,6 +559,13 @@ The QR code and file hold this phone's private key; don't share them.", peer.nam
 
 #[derive(Subcommand)]
 enum RulesAction {
+    /// What is armed in the session, in the order it is tried: what each rule still does, who armed it and how often it was used.
+    /// Undo one with `fault-proxy disarm ID`.
+    Armed {
+        /// As JSON: `{rules: [{id, says, by?, hits, spent?, real_after?, ...}]}`, as `GET /v1/sessions/S` has them.
+        #[arg(long)]
+        json: bool,
+    },
     /// Which rule would handle a request, and why the others don't: target, write policy, each rule's verdict.
     /// e.g. `fault-proxy rules explain app.yaml GET https://api.example.com/v2/bills/42`
     /// With a daemon: `rules explain --flow 42` asks what the rules armed now would do with a request already seen.
@@ -593,6 +603,26 @@ enum CaAction {
         #[arg(long)]
         pem: bool,
     },
+}
+
+/// Said of an Undo that the daemon marks `real_after`: the app says the same.
+const REAL: &str = "WARNING: undone, a write may reach the real API.";
+
+/// Whether undoing one of the rules that `which` picks may let a write out. Asked before: afterwards they are gone.
+async fn real_after(c: &Client, session: &str, which: impl Fn(&Value) -> bool) -> bool {
+    c.ok("GET", session, None).await.is_ok_and(|s| s["rules"].as_array().is_some_and(|rules| rules.iter().any(|r| which(r) && r["real_after"] == true)))
+}
+
+/// A rule as `rules armed` shows it. What others wrote (an id, a path, a name) can't move the cursor.
+fn armed_line(r: &Value) -> String {
+    let by = r["by"].as_str().map(|b| format!(", by {b}")).unwrap_or_default();
+    let used = match r["hits"].as_u64().unwrap_or_default() {
+        0 => "not used yet".into(),
+        1 => "used once".into(),
+        n => format!("used {n} times"),
+    };
+    let real = if r["real_after"] == true { "; undone, a write may reach the real API" } else { "" };
+    format!("{}  ({}{by}, {used}{real})", r["says"].as_str().unwrap_or("this daemon doesn't say what it does"), text(&r["id"])).chars().map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect()
 }
 
 /// Undo the Simulator's route: through the daemon that holds it, or here when none does (it crashed).
@@ -990,6 +1020,19 @@ async fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Command::Rules { action: RulesAction::Armed { json } } => {
+            let rules = Client::from_env(&dir)?.ok("GET", &session, None).await?["rules"].take();
+            if json {
+                print(&json!({"rules": rules}));
+                return Ok(());
+            }
+            let rules = rules.as_array().map(Vec::as_slice).unwrap_or_default();
+            rules.iter().for_each(|r| println!("{}", armed_line(r)));
+            if rules.is_empty() {
+                eprintln!("nothing is armed in session {}", cli.session);
+            }
+            Ok(())
+        }
         Command::Rules { action: RulesAction::Explain { flow: Some(id), .. } } => {
             print(&Client::from_env(&dir)?.ok("GET", &format!("{session}/flows/{id}/explain"), None).await?);
             Ok(())
@@ -1103,12 +1146,19 @@ async fn run(cli: Cli) -> Result<()> {
                         println!("Undo: fault-proxy {own}disarm {}", v["id"].as_str().unwrap_or_default());
                     }
                 }
-                Command::Disarm { id: Some(id), .. } => {
+                Command::Disarm { id: Some(id), arm, .. } => {
                     anyhow::ensure!(rules::valid_id(&id), Usage(format!("{id:?} is not a rule id")));
-                    print(&c.ok("DELETE", &format!("{session}/rules/{id}"), None).await?)
+                    let real = real_after(&c, &session, |r| r["id"] == *id && arm.is_none_or(|n| r["arm"] == n)).await;
+                    let only = arm.map(|n| format!("?arm={n}")).unwrap_or_default();
+                    print(&c.ok("DELETE", &format!("{session}/rules/{id}{only}"), None).await?);
+                    if real { eprintln!("{REAL}"); }
                 }
                 Command::Disarm { check: Some(name), .. } => print(&c.ok("DELETE", &format!("{session}/expect?{}", client::query(&[("name", Some(name))])), None).await?),
-                Command::Disarm { .. } => print(&c.ok("DELETE", &format!("{session}/rules"), None).await?),
+                Command::Disarm { .. } => {
+                    let real = real_after(&c, &session, |_| true).await;
+                    print(&c.ok("DELETE", &format!("{session}/rules"), None).await?);
+                    if real { eprintln!("{REAL}"); }
+                }
                 Command::Flows { limit, host, outcome, path, method, status, rule, since, follow, json } => {
                     let q = fault_proxy::client::query(&[
                         ("limit", Some(limit.to_string())),
@@ -1351,6 +1401,20 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port
 mod tests {
     use super::*;
     use clap::CommandFactory as _;
+
+    #[test]
+    fn an_armed_rule_is_one_line_that_says_what_who_and_how_often() {
+        let line = |more: Value| {
+            let mut r = json!({"id": "r1", "arm": 7, "hits": 0, "says": "The next GET /p gets a 503."});
+            r.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            armed_line(&r)
+        };
+        assert_eq!(line(json!({})), "The next GET /p gets a 503.  (r1, not used yet)");
+        assert_eq!(line(json!({"by": "claude-code", "hits": 1, "spent": true})), "The next GET /p gets a 503.  (r1, by claude-code, used once)");
+        assert_eq!(line(json!({"hits": 3, "real_after": true})), "The next GET /p gets a 503.  (r1, used 3 times; undone, a write may reach the real API)");
+        assert!(!line(json!({"by": "a\u{1b}[2J\nb", "says": "x\ry"})).contains(char::is_control));
+        assert!(armed_line(&json!({"id": "old", "hits": 0})).starts_with("this daemon doesn't say"), "an older daemon");
+    }
 
     #[test]
     fn a_proxy_that_is_open_to_the_network_says_so() {

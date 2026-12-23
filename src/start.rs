@@ -299,3 +299,19 @@ async fn in_use(dir: &Path, client: &Client) -> Vec<String> {
     }
     lost
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_a_refused_connection_says_that_nobody_is_there() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let other = std::thread::spawn(move || listener.incoming().take(2).for_each(drop)); // hangs up on whoever comes: on `look`, and on `is_zesty`
+        assert!(matches!(look(&Client::new(at, "x".into())).await, There::Other));
+        other.join().unwrap(); // and closes
+        assert!(matches!(look(&Client::new(at, "x".into())).await, There::Nobody));
+    }
+}

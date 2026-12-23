@@ -6,6 +6,7 @@ examine_globs = [
   "src/engine.rs",
   "src/fail.rs",
   "src/rules.rs",
+  "src/says.rs",
   "src/yaml.rs",
   "src/sessions.rs",
   "src/shown.rs",

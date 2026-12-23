@@ -613,6 +613,14 @@ mod tests {
     }
 
     #[test]
+    fn a_path_alone_is_a_read_where_only_another_host_lets_writes_through() {
+        let all = session("version: 1\ntargets: [api.example.com, b.example.com]\nallow_writes: [{ host: b.example.com, method: POST, path: /** }]\n", &[], None);
+        let on = |host: &str| ask(&all, json!({"what": "error", "path": "/v1/a", "status": 503, "host": host}));
+        assert!(on("api.example.com").unwrap().note.starts_with("The next GET /v1/a on api.example.com"));
+        assert!(on("b.example.com").unwrap_err().contains("which method?"));
+    }
+
+    #[test]
     fn it_warns_when_nothing_matches_and_when_a_browser_would_hide_it() {
         // Armed for a wrong path, the app's own payment would be real: said before there is any traffic, and whatever else there was.
         let typo = json!({"what": "payment", "path": "/v1/payment"});

@@ -721,6 +721,41 @@ impl Engine {
         self.rules().into_iter().find(|r| r.id == id)?.if_undone
     }
 
+    /// What holds once the rule `id` is undone, if that lets nothing out (`if_disarmed` says what it does).
+    pub fn now_undone(&self, id: &str) -> Option<String> {
+        let (i, now) = (self.rules.iter().position(|r| r.id == id)?, Instant::now());
+        let m = &self.rules[i].rule.matcher;
+        if self.if_disarmed(id).is_some() {
+            return None;
+        }
+        if let Some(why) = self.unseen(m) {
+            return Some(format!("Undone, it did nothing here: {why}."));
+        }
+        let others = self.rules.iter().enumerate().any(|(j, r)| j != i && r.may_share(m, now));
+        Some(crate::says::undone("Undone", m, &self.acts_on(m), self.open_to(m), others))
+    }
+
+    /// The same for all of them.
+    pub fn now_all_undone(&self) -> Option<String> {
+        if self.rules.is_empty() || self.if_all_undone().is_some() {
+            return None;
+        }
+        if self.targets.is_empty() {
+            return Some("All undone, they did nothing here: this session reads no host.".into());
+        }
+        let all = Match::default();
+        Some(crate::says::undone("All undone", &all, &self.acts_on(&all), self.open_to(&all), false))
+    }
+
+    /// What the session itself does with the writes that `m` matches.
+    fn open_to(&self, m: &Match) -> Writes {
+        match () {
+            () if m.method.as_ref().is_some_and(|ms| !methods(ms).iter().any(|m| is_write(m))) => Writes::Fine,
+            () if self.write_may_pass(m) => Writes::Perhaps,
+            () => Writes::Blocked,
+        }
+    }
+
     /// Say who armed these.
     pub fn armed_by(&mut self, ids: &[String], by: Option<&str>) {
         for r in self.rules.iter_mut().filter(|r| ids.contains(&r.id)) {
@@ -864,6 +899,15 @@ impl Engine {
     /// through. The host needn't be a target of this session: another one may have had it decrypted.
     pub fn may_send(&self, req: &Request<'_>) -> bool {
         !self.write_block || !is_write(req.method) || self.granted(req, |host| host.is_none_or(|h| host_matches(h, req.host))) && !names_another_host(req)
+    }
+
+    /// Why no `allow_writes` entry covers `req`, whatever it names.
+    pub fn never_granted(req: &Request<'_>) -> Option<&'static str> {
+        if climbs(req.path) {
+            Some("No entry covers a path with a . or .. segment, or one encoded several times.")
+        } else {
+            names_another_host(req).then_some("No entry covers a request whose Host header names another host.")
+        }
     }
 
     /// Whether a rule may send `req` to `to` instead: a write needs an entry with that host written out. One for the real

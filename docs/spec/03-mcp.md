@@ -53,7 +53,7 @@ Client config example (Claude Code / Codex):
 |---|---|---|
 | `session_create` | — | `{name, wireguard_peer?, source?, port?, document?, ttl_secs?, capture_bodies?, no_cache?, save_run?, label?, use?: true}`; switches to it unless `use: false`. With `save_run`, keep the `run_id` it returns; with `capture_bodies`, the `capture_turn` |
 | `session_use` | idempotent | Make every other tool act on this session. The reply names its `targets`, rules and checks |
-| `session_list` | read-only | Sessions with rule and flow counts, and which one this connection uses |
+| `session_list` | read-only | Sessions with rule and flow counts, and which one this connection uses (`current`, null with a `note` once that one has ended) |
 | `session_reset` | idempotent | Clear counters and flows, keep rules. Requests that began before it count for nothing afterwards |
 | `session_end` | destructive | Disarm everything in it and return the final summary; `har_path` (+ `har_share`) also writes its HAR to a new file, and a failed write keeps the summary with `detail` saying why. A session that records a [saved run](02-control-api.md#saved-runs) needs its `run_id`; `run` then says whether it was saved |
 | `runs_list` | read-only | Saved runs on this machine, newest first: `{limit?: 20}` → `{runs, skipped, left_out}` |
@@ -65,8 +65,8 @@ Client config example (Claude Code / Codex):
 |---|---|---|
 | `rule_arm` | — | Arm a full rule ([01 Rules](01-rules.md)); `position: first\|last` |
 | `rule_list` | read-only | Armed rules in the order they are tried: what each still does in a sentence, who armed it, its hits and remaining uses ([the fields](02-control-api.md#what-each-rule-does-and-whose-it-is)). No values of headers and no bodies: those can be large or private, and don't belong in an agent's context. The [control API](02-control-api.md#reading-a-rule-back) returns it |
-| `rule_disarm` | idempotent | A rule by its `id`, or the checks of a name: `{check}` → `count`. A `note` in the reply says when a write can reach the real API now. A session that records a saved run keeps its checks |
-| `rule_disarm_all` | destructive, idempotent | Every rule in the session → `count`, and how many `checks` stay |
+| `rule_disarm` | idempotent | A rule by its `id`, or the checks of a name: `{check}` → `count`. A `note` in the reply says when a write can reach the real API now, else `now` says what holds. A session that records a saved run keeps its checks |
+| `rule_disarm_all` | destructive, idempotent | Every rule in the session → `count`, and how many `checks` stay, with `note` or `now` |
 | `scenario_arm` | — | Arm a rules document given as text `{document}` → the armed ids and `warnings` (what it won't do in this running session) |
 | `rules_lint` | read-only | Validate a rules document given as text: its problems, or valid with rule and expectation counts, and `warnings`. With problems, or for an empty document, also `format`: a document that shows all there is |
 | `rules_explain` | read-only | Which rule would handle a request, and why the others don't (the failing part of each match, the write policy, whether the host is decrypted). For `{flow}`: a [flow already seen](02-control-api.md#dry-run-of-a-flow), by the rules armed now. For `{document, method, url, headers?, body?}`: offline, by that document |
@@ -101,7 +101,7 @@ To edit one real answer you have seen: `change_answer`. To give a real answer ag
 |---|---|---|
 | `flow_mark` | read-only | A mark in the session's time: take it right before an action, then pass it as `after` to `wait_for_flow` |
 | `wait_for_flow` | read-only | Block until flows with a final outcome match `{rule?, host?, status?, outcome?, path?, method?, since?, after?, count?, timeout_ms?}` (`after`: only requests started after a `flow_mark`): the fault was served by that rule, or the retry forwarded. Counts from the last arm or reset. Gives their rows (the newest 20, also when `matched` is more), and on a time-out what came instead. Do this before describing the UI. With `{match, count?, timeout_ms?}` instead: until such requests have arrived, also ones still held or unanswered; `match` is as in [rules](01-rules.md#match), so it can look at headers, query and body |
-| `expect_add` | — | Add expectations ([01 Rules](01-rules.md#expectations)). They count from now on; `rule_disarm` takes one back |
+| `expect_add` | — | Add expectations ([01 Rules](01-rules.md#expectations)). They count from now on, and pass or fail only in `verify`; `rule_disarm` takes one back |
 | `verify` | read-only | Check expectations now; counts and pass/fail only. `passed` is null without any |
 
 ### Recording and fixtures

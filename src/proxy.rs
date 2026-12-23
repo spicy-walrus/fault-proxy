@@ -786,7 +786,8 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     let result: Result<Response, BoxError> = async {
     match decision {
         Decision::Blocked => {
-            shared.record(session, flow(Some(403), "blocked", None), started);
+            let never = engine::Engine::never_granted(&engine::Request { host: &host, method: &method, path: &path, headers: &headers, ..Default::default() }).map_or(String::new(), |why| format!(" {why}"));
+            shared.record(session, NewFlow { reason: Some(format!("a write that this session doesn't allow: no allow_writes entry covers it.{never}")), ..flow(Some(403), "blocked", None) }, started);
             let Some((name, targets)) = shared.sessions.lock().ok().and_then(|mut s| s.by_instance_mut(session).map(|s| (s.name.clone(), s.engine.is_target(&host)))) else {
                 return Ok(ended_reply());
             };
@@ -795,11 +796,11 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             } else {
                 "the session doesn't target this host, though this connection is decrypted because another one did: send the write through a session that lists it under allow_writes"
             };
-            let reason = format!("session {name:?} doesn't allow this write: {fix}. No entry covers a path with a . or .. segment or encoded several times, or a Host header that names another host.");
+            let reason = format!("session {name:?} doesn't allow this write: {fix}.{never}");
             Ok(json_response(StatusCode::FORBIDDEN, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": reason}).to_string()))
         }
         Decision::NotAllowedThere { rule_id, host: there, .. } => {
-            shared.record(session, NewFlow { write_refused: true, ..flow(Some(403), "blocked", Some(&rule_id)) }, started);
+            shared.record(session, NewFlow { write_refused: true, reason: Some(format!("a write, and no allow_writes entry names {there}, where the rule sends it")), ..flow(Some(403), "blocked", Some(&rule_id)) }, started);
             let reason = format!("rule {rule_id} sends this to {there}, and no allow_writes entry names that host for this write. Add one with host: {there}, this method and this path to the document the session is created with. It was not sent anywhere.");
             Ok(json_response(StatusCode::FORBIDDEN, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": reason}).to_string()))
         }

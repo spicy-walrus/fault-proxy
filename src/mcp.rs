@@ -419,10 +419,14 @@ impl FaultProxyMcp {
         }
     }
 
-    #[tool(description = "The sessions, one per device or test, each with its own rules, counts and requests, and which one you are on.", annotations(read_only_hint = true, open_world_hint = false))]
+    #[tool(description = "The sessions, one per device or test, each with its own rules and requests, and which one you are on.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn session_list(&self) -> Result<CallToolResult, McpError> {
         let list = self.client.ok("GET", "/v1/sessions", None).await.map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
-        Ok(CallToolResult::structured(json!({"current": self.current(), "sessions": list["sessions"]})))
+        let current = self.current();
+        if list["sessions"].as_array().is_some_and(|all| all.iter().any(|s| s["name"] == current)) {
+            return Ok(CallToolResult::structured(json!({"current": current, "sessions": list["sessions"]})));
+        }
+        Ok(CallToolResult::structured(json!({"current": null, "note": format!("session {current} has ended: choose another with session_use"), "sessions": list["sessions"]})))
     }
 
     #[tool(description = "Start a session that claims one device's traffic (a WireGuard peer, a source IP or a port of its own), and switch to it unless `use` is false.", annotations(open_world_hint = false))]
@@ -539,7 +543,7 @@ impl FaultProxyMcp {
         Ok(CallToolResult::structured(crate::doctor::as_json(checks)))
     }
 
-    #[tool(description = "Show the person this session in zesty Studio, the app beside you: one flow, or a search. For what they should look at themselves, not for each step. `listening` 0: nobody got it.", annotations(open_world_hint = false))]
+    #[tool(description = "Show the person this session in zesty Studio, the app beside you: one flow, or a search. For what they should look at themselves, not for each step.", annotations(open_world_hint = false))]
     async fn show(&self, Parameters(p): Parameters<ShowPerson>) -> Result<CallToolResult, McpError> {
         self.api("POST", "/v1/show", Some(json!(crate::show::Show { session: self.current(), flow: p.flow, search: p.search }).to_string())).await
     }
@@ -676,7 +680,7 @@ impl FaultProxyMcp {
         self.api("DELETE", &format!("{}/{path}", self.s()), None).await
     }
 
-    #[tool(description = "Disarm every rule in the session. Checks stay. The reply's `note` says when a real write can follow.", annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
+    #[tool(description = "Disarm every rule in the session. Checks stay. `note`: a real write can follow.", annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     async fn rule_disarm_all(&self) -> Result<CallToolResult, McpError> {
         self.api("DELETE", &format!("{}/rules", self.s()), None).await
     }
@@ -726,7 +730,7 @@ impl FaultProxyMcp {
         Ok(result)
     }
 
-    #[tool(description = "Block until requests like this were answered: by the rule you armed (proof that your fault was served), or as the retry that got through. Gives their rows, and when the time runs out what came instead. Counts from the last arm or reset. Do it before you say that the screen shows a fault. **With `match` it returns as soon as such a request arrives,** answered or not.", annotations(read_only_hint = true, open_world_hint = false))]
+    #[tool(description = "Block until requests like this were answered: by the rule you armed (proof that your fault was served), or as the retry that got through. Gives their rows, or in the end what came instead. Counts from the last arm or reset. Do it before you say that the screen shows a fault, then look at the screen: it may lag. **With `match` it returns as soon as such a request arrives,** answered or not.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn wait_for_flow(&self, Parameters(p): Parameters<WaitForFlow>) -> Result<CallToolResult, McpError> {
         let (count, timeout_ms) = (p.count.unwrap_or(1), p.timeout_ms.unwrap_or(10_000).min(120_000));
         if let Some(matcher) = p.matcher {
@@ -776,9 +780,15 @@ impl FaultProxyMcp {
         Ok(CallToolResult::structured(out))
     }
 
-    #[tool(description = "Add checks (a document's `expect`), for `verify`. They count requests from now on.", annotations(open_world_hint = false))]
+    #[tool(description = "Add checks (a document's `expect`), for `verify`. They count from now on.", annotations(open_world_hint = false))]
     async fn expect_add(&self, Parameters(p): Parameters<Expectations>) -> Result<CallToolResult, McpError> {
-        self.api("POST", &format!("{}/expect", self.s()), Some(p.expectations.to_string())).await
+        let mut result = self.api("POST", &format!("{}/expect", self.s()), Some(p.expectations.to_string())).await?;
+        // Before anything has happened, a check has neither passed nor failed: `verify` says.
+        if let Some(v) = result.structured_content.as_mut().filter(|v| v["expectations"].is_array()) {
+            v["expectations"].as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut).for_each(|e| drop(e.remove("passed")));
+            return Ok(CallToolResult::structured(v.take()));
+        }
+        Ok(result)
     }
 
     #[tool(description = "Look at every check now. `passed` is null without any. With `requests` 0 the app never reached this session, so a check for none proves nothing.", annotations(read_only_hint = true, open_world_hint = false))]

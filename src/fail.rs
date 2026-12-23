@@ -49,6 +49,7 @@ pub struct Ask {
     /// Needed when the session has more than one target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// For `error`: 400 to 599.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -237,7 +238,7 @@ pub fn plan(ask: &Ask, s: &Session) -> Result<FailReply, String> {
             })?;
             (" The real API is not called.".to_string(), "served", action)
         }
-        What::NoConnection => (" The real API is not called.".into(), "failed:reset", Action::Fail(Fail { kind: FailKind::Reset, after_bytes: None, for_ms: None, bytes_per_sec: None, body_text: None })),
+        What::NoConnection => (" The real API is not called. A browser tries again by itself, so one tap can be several requests.".into(), "failed:reset", Action::Fail(Fail { kind: FailKind::Reset, after_bytes: None, for_ms: None, bytes_per_sec: None, body_text: None })),
         What::Slow => {
             let seconds = ask.seconds.ok_or(HOW_LONG)?;
             if !(0.001..=LONGEST).contains(&seconds) {
@@ -268,6 +269,8 @@ pub fn plan(ask: &Ask, s: &Session) -> Result<FailReply, String> {
         Some(_) if breaks && writes => "The one after that gets a 403: this session blocks it.".into(),
         Some(_) => format!("The one after that {next}."),
         None if breaks && writes && others => format!("This holds until you undo it. After that, such a request {next}."),
+        None if breaks && passes && method.is_none() => "This holds until you undo it. After that, a read gets the real answer, and a write can be real.".into(),
+        None if breaks && writes && !passes && method.is_none() => "This holds until you undo it. After that, a read gets the real answer, and a write a 403: this session blocks it.".into(),
         None if breaks && passes => "This holds until you undo it. After that, the next write is real.".into(),
         None if breaks && writes => "This holds until you undo it. After that, this session blocks writes with a 403.".into(),
         None => "This holds until you undo it.".to_string(),
@@ -459,6 +462,7 @@ mod tests {
         let (reads, pays) = (session(ONE, &[], None), session(PAYS, &[], None));
         const REAL: &str = "The real API is not called.";
         const HELD: &str = "This holds until you undo it.";
+        const AGAIN: &str = "A browser tries again by itself, so one tap can be several requests.";
         const GET: &str = "Only a GET: name the method if you mean another.";
         for (all, v, note, times) in [
             (&reads, json!({"what": "error", "method": "get", "path": "/v1/bills", "status": 503}), format!("The next GET /v1/bills on api.example.com gets a 503 from fault-proxy. {REAL} The one after that gets the real answer."), Some(1)),
@@ -466,14 +470,14 @@ mod tests {
             (&reads, json!({"what": "error", "method": "GET", "path": "/v1/bills", "status": 503, "until_undone": true}), format!("Every GET /v1/bills on api.example.com gets a 503 from fault-proxy. {REAL} {HELD}"), None),
             (&reads, json!({"what": "error", "path": "/v1/bills", "status": 500}), format!("The next GET /v1/bills on api.example.com gets a 500 from fault-proxy. {REAL} The one after that gets the real answer. {GET}"), Some(1)),
             (&reads, json!({"what": "slow", "path": "/v1/bills", "seconds": 3}), format!("The next GET /v1/bills on api.example.com gets its real answer 3 s late. The one after that gets the real answer. {GET}"), Some(1)),
-            (&reads, json!({"what": "no-connection", "path": "/v1/bills"}), format!("Every request for /v1/bills on api.example.com is cut off without an answer. {REAL} {HELD} After that, this session blocks writes with a 403."), None),
+            (&reads, json!({"what": "no-connection", "path": "/v1/bills"}), format!("Every request for /v1/bills on api.example.com is cut off without an answer. {REAL} {AGAIN} {HELD} After that, a read gets the real answer, and a write a 403: this session blocks it."), None),
             (&reads, json!({"what": "payment", "path": "/v1/payments"}), format!("Every POST /v1/payments on api.example.com gets a 402 from fault-proxy. {REAL} {HELD} After that, this session blocks writes with a 403."), None),
             (&pays, json!({"what": "payment", "path": "/v1/payments"}), format!("Every POST /v1/payments on api.example.com gets a 402 from fault-proxy. {REAL} {HELD} After that, the next write is real."), None),
             (&pays, json!({"what": "payment", "path": "/v1/payments", "times": 1, "then_real": true}), format!("The next POST /v1/payments on api.example.com gets a 402 from fault-proxy. {REAL} The one after that is real."), Some(1)),
             (&reads, json!({"what": "payment", "path": "/v1/payments", "times": 1}), format!("The next POST /v1/payments on api.example.com gets a 402 from fault-proxy. {REAL} The one after that gets a 403: this session blocks it."), Some(1)),
-            (&pays, json!({"what": "login"}), format!("Every request to api.example.com gets a 401 from fault-proxy. {REAL} {HELD} After that, the next write is real."), None),
+            (&pays, json!({"what": "login"}), format!("Every request to api.example.com gets a 401 from fault-proxy. {REAL} {HELD} After that, a read gets the real answer, and a write can be real."), None),
             (&reads, json!({"what": "login", "times": 1}), format!("The next request to api.example.com gets a 401 from fault-proxy. {REAL} After that, a read gets the real answer, and a write a 403: this session blocks it."), Some(1)),
-            (&reads, json!({"what": "no-connection", "method": "GET", "path": "/v1/bills"}), format!("Every GET /v1/bills on api.example.com is cut off without an answer. {REAL} {HELD}"), None),
+            (&reads, json!({"what": "no-connection", "method": "GET", "path": "/v1/bills"}), format!("Every GET /v1/bills on api.example.com is cut off without an answer. {REAL} {AGAIN} {HELD}"), None),
             (&reads, json!({"what": "slow", "method": "GET", "path": "/v1/bills", "seconds": 3}), "The next GET /v1/bills on api.example.com gets its real answer 3 s late. The one after that gets the real answer.".into(), Some(1)),
             (&reads, json!({"what": "slow", "seconds": 0.5}), format!("Every request to api.example.com gets its real answer 0.5 s late. A write gets a 403 at once: this session blocks it. {HELD}"), None),
             (&pays, json!({"what": "slow", "method": "POST", "path": "/v1/payments", "seconds": 3}), "The next POST /v1/payments on api.example.com gets its real answer 3 s late. A write really happens there. The one after that gets the real answer.".into(), Some(1)),

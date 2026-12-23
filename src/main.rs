@@ -68,7 +68,7 @@ struct Cli {
 enum Command {
     /// Run the proxy and the control API in the foreground.
     Serve {
-        /// Address the proxy listens on. `0.0.0.0` lets other machines on the network use it; the control API stays local.
+        /// Address the proxy listens on. With `0.0.0.0` anybody on the network can use it, without a password; the control API stays local.
         #[arg(long, default_value = "127.0.0.1")]
         bind: String,
         /// The main proxy port, for traffic no session claims (0 = any free port).
@@ -322,6 +322,9 @@ enum Command {
         #[arg(long, default_value_t = 30_000)]
         timeout_ms: u64,
     },
+    /// Start a new run in the session: forget its requests and counts, keep its rules. A request still on its way counts for
+    /// nothing afterwards, and a write that is still arriving or held back is not sent. A session with a saved run can't: end it.
+    Reset,
     /// A mark in the session's time, to take right before an action; then `wait-flow --after MARK` counts only
     /// requests that started after it.
     Mark,
@@ -461,6 +464,10 @@ enum SimulatorAction {
         /// Switch off a proxy or PAC that something else turned on; it is put back afterwards.
         #[arg(long)]
         replace: bool,
+        /// Also trust the CA's certificate in each running Simulator. `detach` leaves it there: macOS can only empty a
+        /// Simulator's whole keychain.
+        #[arg(long)]
+        ca: bool,
     },
     /// Put the Mac's settings back as they were.
     Detach,
@@ -642,16 +649,10 @@ async fn end_session(c: &Client, name: &str, har: Option<&std::path::Path>, shar
     print(&summary);
     client::nothing_seen(&summary).iter().for_each(|w| eprintln!("{w}"));
     if let (Some(path), Some(staged)) = (har, staged) {
-        match doc.ok_or("the daemon returned no HAR (is it older than this CLI?)").and_then(|d| client::har_problem(&d, share).map_or(Ok(d), Err)) {
-            Ok(doc) => match staged.publish(&(serde_json::to_string_pretty(&doc)? + "\n")) {
-                Ok(()) => eprintln!("{} entries -> {}", doc["log"]["entries"].as_array().map_or(0, Vec::len), path.display()),
-                Err(e) => {
-                    eprintln!("could not write {}: {e}", path.display());
-                    code = worse(code, COULD_NOT);
-                }
-            },
+        match staged.publish_har(doc.as_ref(), share) {
+            Ok(entries) => eprintln!("{entries} entries -> {}", path.display()),
             Err(why) => {
-                eprintln!("{why}; {} was not written", path.display());
+                eprintln!("{} was not written: {why}", path.display());
                 code = worse(code, COULD_NOT);
             }
         }
@@ -665,8 +666,8 @@ fn text(v: &Value) -> &str {
 
 /// A rules file for the daemon. It gets JSON, so what only the file shows is said here.
 fn read_rules(file: &std::path::Path) -> Result<String> {
-    let document = client::read_document(file)?;
-    for w in fault_proxy::yaml::warnings(&std::fs::read_to_string(file)?) {
+    let (document, warnings) = client::read_document(file)?;
+    for w in warnings {
         eprintln!("WARNING: {}: {w}", file.display());
     }
     Ok(document)
@@ -681,6 +682,12 @@ fn tell(v: &Value) {
     for w in v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         eprintln!("WARNING: {w}");
     }
+}
+
+/// Where the proxy listens, and who that lets in.
+fn listens(proxy: SocketAddr) -> String {
+    let open = if proxy.ip().is_loopback() { "" } else { "\n           Open to the network: anybody on it can send traffic through this machine. There is no password." };
+    format!("{proxy} (HTTP CONNECT){open}")
 }
 
 fn yes(question: &str) -> Result<bool> {
@@ -824,8 +831,16 @@ async fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Command::Simulator { action: SimulatorAction::Attach { replace } } => {
+        Command::Simulator { action: SimulatorAction::Attach { replace, ca } } => {
             let c = Client::from_env(&dir)?;
+            // First: when no Simulator takes it, the Mac's settings are left alone.
+            if ca {
+                let (trusted, refused) = simulator::trust(&std::fs::read_to_string(dir.join("ca.pem")).context("read the CA")?)?;
+                println!("Certificate trusted in {}. detach leaves it there: macOS can only empty a Simulator's whole keychain (xcrun simctl keychain UDID reset).", trusted.join(", "));
+                for w in refused {
+                    eprintln!("WARNING: {w}");
+                }
+            }
             let r = c.ok("POST", "/v1/simulator", Some(&json!({"session": cli.session, "replace": replace}).to_string())).await?;
             let hosts: Vec<&str> = r["hosts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             println!("{}: PAC on, {} → {} (session {})  — undo: fault-proxy simulator detach", text(&r["service"]), hosts.join(", "), text(&r["proxy"]), cli.session);
@@ -855,12 +870,13 @@ async fn run(cli: Cli) -> Result<()> {
             let (folder, fixture) = if below { ("this folder".into(), out.clone()) } else {
                 (out.parent().unwrap_or(&out).display().to_string(), out.file_name().map(PathBuf::from).unwrap_or_default())
             };
-            let path = match cap["path"].as_str().and_then(|p| fault_proxy::change::literal(p, |_| false)) {
-                Some(pattern) => format!("path_regex: {}", Value::String(pattern)),
-                None => format!("path: {}", cap["path"]),
+            // In a pattern, `{id}` would mean itself.
+            let (path, any) = match cap["path"].as_str().and_then(|p| fault_proxy::change::literal(p, |_| false)) {
+                Some(pattern) => (format!("path_regex: {}", Value::String(pattern)), "[^/]+"),
+                None => (format!("path: {}", cap["path"]), "{id}"),
             };
             println!(
-                "# {} written{}\n# Save these rules in {folder}: body_file is looked up from there.\n# The match holds the real host and path: put {{id}} in place of an id before arming this in a session you save.\nversion: 1\ntargets: [{}]\nrules:\n  - id: fixture-{id}\n    match: {{ host: {}, method: {}, {path} }}\n    respond: {{ status: {}, body_file: {} }}",
+                "# {} written{}\n# Save these rules in {folder}: body_file is looked up from there.\n# The match holds the real host and path: put {any} in place of an id before arming this in a session you save.\nversion: 1\ntargets: [{}]\nrules:\n  - id: fixture-{id}\n    match: {{ host: {}, method: {}, {path} }}\n    respond: {{ status: {}, body_file: {} }}",
                 out.display(),
                 if redacted.is_empty() { String::new() } else { format!("; redacted: {}", redacted.join(", ")) },
                 // JSON strings are valid YAML, quoted and escaped whatever the path holds.
@@ -873,23 +889,25 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Restore => {
-            let report = fault_proxy::device::restore(&dir);
-            let mut failed = false;
-            for (serial, r) in &report {
-                match r {
-                    Ok(None) => println!("{serial}: restored"),
-                    Ok(Some(note)) => { failed = true; println!("{serial}: restored, but {note}") }
-                    Err(e) => { failed = true; println!("{serial}: NOT restored ({e:#})") }
-                }
-            }
+            // The Mac first: a device may take long to answer.
             let simulator = undo_simulator(&dir).await;
-            if report.is_empty() && matches!(simulator, Ok(None)) { println!("nothing to restore"); }
+            let none = matches!(simulator, Ok(None));
+            let mut code = 0;
             match simulator {
                 Ok(None) => {}
                 Ok(Some(u)) => println!("{}", undone(&u)),
-                Err(e) => { failed = true; println!("Simulator route: NOT restored ({e:#})") }
+                Err(e) => { code = COULD_NOT; println!("Simulator route: NOT restored ({e:#})") }
             }
-            if failed { std::process::exit(1); }
+            let report = fault_proxy::device::restore(&dir);
+            for (serial, r) in &report {
+                match r {
+                    Ok(None) => println!("{serial}: restored"),
+                    Ok(Some(note)) => { code = code.max(SAID_NO); println!("{serial}: restored, but {note}") }
+                    Err(e) => { code = COULD_NOT; println!("{serial}: NOT restored ({e:#})") }
+                }
+            }
+            if report.is_empty() && none { println!("nothing to restore"); }
+            if code != 0 { std::process::exit(code); }
             Ok(())
         }
         Command::Runs { action } => {
@@ -1145,15 +1163,15 @@ async fn run(cli: Cli) -> Result<()> {
                 Command::Har { out, share } => {
                     let staged = out.as_ref().map(|p| client::Staged::stage(p, true).with_context(|| format!("{}", p.display()))).transpose()?;
                     let har = c.ok("GET", &format!("{session}/har{}", if share { "?share=1" } else { "" }), None).await?;
-                    if let Some(why) = client::har_problem(&har, share) {
-                        anyhow::bail!("{why}; nothing was written");
-                    }
                     match (out, staged) {
                         (Some(path), Some(staged)) => {
-                            staged.publish(&(serde_json::to_string_pretty(&har)? + "\n")).with_context(|| format!("write {}", path.display()))?;
-                            println!("{} entries -> {}", har["log"]["entries"].as_array().map_or(0, Vec::len), path.display());
+                            let entries = staged.publish_har(Some(&har), share).map_err(|why| anyhow::anyhow!("{} was not written: {why}", path.display()))?;
+                            println!("{entries} entries -> {}", path.display());
                         }
-                        _ => print(&har),
+                        _ => {
+                            client::har_problem(&har, share).map_or(Ok(()), |why| Err(anyhow::anyhow!(why)))?;
+                            print(&har);
+                        }
                     }
                 }
                 Command::Summary => print(&c.ok("GET", &format!("{session}/summary"), None).await?),
@@ -1180,6 +1198,7 @@ async fn run(cli: Cli) -> Result<()> {
                     let body = json!({"match": matcher, "count": count, "timeout_ms": timeout_ms}).to_string();
                     print(&c.ok("POST", &format!("{session}/wait"), Some(&body)).await?);
                 }
+                Command::Reset => print(&c.ok("POST", &format!("{session}/reset"), None).await?),
                 Command::Mark => print(&c.ok("POST", &format!("{session}/mark"), None).await?),
                 Command::WaitFlow { rule, host, status, outcome, path, method, since, after, count, timeout_ms } => {
                     let q = client::query(&[
@@ -1273,8 +1292,9 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port
     let control_listener = TcpListener::bind(("127.0.0.1", control_port)).await.with_context(|| format!("bind control 127.0.0.1:{control_port}"))?;
     let control = Arc::new(Control { shared: shared.clone(), secret, proxy_addr, control_addr: control_listener.local_addr()? });
     log::out(format!(
-        "fault-proxy {}\n  proxy    {proxy_addr} (HTTP CONNECT)\n  control  {} (bearer secret in {})\n  CA       {} (sha256 {})\n  rules    {}",
+        "fault-proxy {}\n  proxy    {}\n  control  {} (bearer secret in {})\n  CA       {} (sha256 {})\n  rules    {}",
         env!("CARGO_PKG_VERSION"),
+        listens(proxy_addr),
         control_listener.local_addr()?,
         dir.join("control-secret").display(),
         dir.join("ca.pem").display(),
@@ -1314,6 +1334,14 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, port: u16, control_port
 mod tests {
     use super::*;
     use clap::CommandFactory as _;
+
+    #[test]
+    fn a_proxy_that_is_open_to_the_network_says_so() {
+        for (address, open) in [("127.0.0.1:8899", false), ("[::1]:8899", false), ("0.0.0.0:8899", true), ("[::]:8899", true), ("192.0.2.4:8899", true)] {
+            let said = listens(address.parse().unwrap());
+            assert!(said.starts_with(&format!("{address} (HTTP CONNECT)")) && said.contains("There is no password") == open, "{said}");
+        }
+    }
 
     #[test]
     fn every_command_and_argument_says_what_it_is_for() {

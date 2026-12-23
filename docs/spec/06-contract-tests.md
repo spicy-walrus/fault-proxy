@@ -10,13 +10,16 @@ src/, and adapters/npm/test. A case marked **planned** describes something not b
 
 ## Routing and TLS
 
-1. CONNECT to a target host is decrypted; the client sees a leaf certificate for that host signed by the CA.
+1. CONNECT to a target host is decrypted; the client sees a leaf certificate for that host signed by the CA. A target may be an
+   IPv4 or IPv6 address, for which a client names no server.
 2. CONNECT to a non-target host is tunnelled without decryption (the client sees the upstream certificate). After a crash
    inside fault-proxy that leaves it unable to say which hosts are targets, nothing is, and the Simulator's route stays.
 3. CONNECT to loopback, link-local or private addresses, or to this machine by its public one, is refused unless allowed; a hostname that resolves to
    one is refused too (DNS rebinding).
 4. A plain-HTTP request to the proxy port that is not CONNECT gets 400.
 5. HTTP/2 is negotiated with clients that offer it; HTTP/1.1 clients still work.
+115. A client that comes by a session's own port or WireGuard peer can't pick another session with `X-Fault-Session`: a 403, a `blocked`
+    flow with the reason in its own session, and nothing sent. By the main port the header picks.
 
 ## Rules
 
@@ -30,8 +33,8 @@ src/, and adapters/npm/test. A case marked **planned** describes something not b
 
 ## Faults
 
-12. `reset`, `close`, `hang` (bounded by `for_ms`), `truncate`, `slow_body`, `malformed`, `tls_alert`,
-    `h2_rst_stream` each produce the documented client-side error.
+12. `reset`, `close`, `hang` (bounded by `for_ms`), `truncate`, `slow_body`, `malformed`
+    each produce the documented client-side error.
 13. `delay_ms` delays without changing the response.
 
 ## Safety
@@ -90,6 +93,8 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
     undone too.
 46. Attaching names the apps in running Simulators whose web pages remember an HTTP/3 route to a target, and says when it can't look.
     `doctor` also warns until the session has seen a decrypted request since attaching.
+111. `simulator attach --ca` gives each running Simulator the certificate, never the key, before the Mac is changed. When none runs or none takes it, nothing is
+    changed.
 47. A forwarded reply never carries the backend's `Alt-Svc`, whatever a rule does with it; one a rule sets itself stays.
 
 ## Devices and doctor
@@ -103,6 +108,9 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
     that would change a setting something else made. No text from a device is put in a command to
     paste unless it is harmless to a shell.
 51. Serials and peer names are in no flow, HAR, saved run or log line.
+112. An emulator that got the serial of an attached one is not changed by detaching, and the attached one stays in the journal until it is back.
+113. A device that never answers keeps `restore` from no other device, and from nothing on the Mac.
+114. An emulator killed right after `device detach` starts again without our proxy.
 97. The user CA folder is made as Android makes it, or repaired when it is one `adb push` made, and what others keep in it stays. One
     that attaching made goes when detaching, unless another CA is in it.
 98. A device whose proxy can't be read is never `ok`. A connection kept open unused for 5 seconds is no failed handshake,
@@ -153,7 +161,8 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 78. An unused connection leaves none. A cancelled upload leaves one too, without a rule, and counts for no expectation. A connection closed by a fault on another request is `dropped`, never `abandoned`.
 79. A changed answer the app gave up on is used up. Its row reads `abandoned` and names the change, and the next answer is unchanged.
 80. A write changed to an error stays changed when the app leaves, and none is sent.
-81. A `truncate` that cut nothing leaves one row when the app leaves meanwhile: `forwarded` with a `reason`, or `abandoned`.
+81. A `truncate` that cut nothing leaves one row when the app leaves meanwhile: `forwarded` with a `reason`, or `abandoned`. One whose API
+    breaks off before the cut is an `upstream-error`.
 82. A request made while a change is being compared came before it: a wait doesn't count it.
 93. A change with an id of its own is replaced only by one with that id. Any other for the same request is a 409 that names it,
     and changes nothing. A trailing dot or capitals in the host don't make it another request.

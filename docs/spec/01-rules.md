@@ -24,6 +24,9 @@ as `12.5` with a warning from `lint` and when it is armed, in case it is text, s
 or an answer pasted into it with its quoted keys. **One exception:** beside or below a key in double quotes, a number such as
 `1.10` or `1e3` is still changed, without a word. Quote such a number too.
 
+**In a mock file** (`body_file`), `serve --rules` sends every number as written. `arm` and `session new` send the file's JSON along, where `12.50` becomes
+`12.5` and an id of more than 19 digits may become another one: they warn, and so does `lint`.
+
 **List the hosts in `targets`.** In a session without any, a host counts as a target only while a rule that names it is armed: before and after that its
 requests go by unread, past the write block too. A rule that will never see a request is armed all the same, with a warning in the reply.
 
@@ -49,11 +52,11 @@ All present fields must match (AND). A key that doesn't exist is refused, here a
 |---|---|
 | `host` | Exact host, `*.example.com` (its subdomains) or an IP address. A URL or a port is refused: no host would ever equal it |
 | `method` | One method or a list, in any case. Any word is allowed, but a slip such as `GETT` is refused. Default: any |
-| `path` | Exact path. `{name}` matches one segment, `**` matches the rest (only at the end) |
+| `path` | Exact path, as it is sent: `/a%20b`. `{name}` matches one whole segment, `**` matches the rest (only at the end). A path no request can have is refused: a space or `ü` as such, or `{id}.json`, for which there is `path_regex` |
 | `path_regex` | Alternative to `path`; anchored |
-| `query` | Map of name → exact value, or `{present: true}` / `{absent: true}` |
+| `query` | Map of name → exact value, as you read it (`hello world` matches `hello%20world` and `hello+world`) or as it is sent, or `{present: true}` / `{absent: true}` |
 | `headers` | Map of lowercase name → exact value or `{regex: ...}` |
-| `body` | List of JSON Pointer checks: `{pointer: /items/0/id, equals: ...}` (`null` is a value too), `{pointer: ..., exists: true}` or `{pointer: ..., fields: 3}` (an object with exactly three fields) |
+| `body` | List of JSON Pointer checks: `{pointer: /items/0/id, equals: ...}` (`null` is a value too, and 10 equals 10.0), `{pointer: ..., exists: true}` or `{pointer: ..., fields: 3}` (an object with exactly three fields) |
 
 In YAML, quote any path that contains `{name}` (`path: "/v1/accounts/{id}/bills"`); unquoted braces start a map.
 
@@ -157,15 +160,15 @@ and a port; the path and query stay as the app sent them. `delay_ms`, `response_
 
 | `fail.kind` | Effect |
 |---|---|
-| `reset` | TCP RST right after the request arrives (or after `after_bytes` of response) |
+| `reset` | TCP RST right after the request arrives |
 | `close` | Clean close with no response |
 | `hang` | Accept and never answer; `for_ms` bounds it (default: until the client gives up, at most 10 minutes). The outcome is `abandoned` if the client gives up first, `failed:hang` if it was still waiting at the end |
-| `truncate` | Send headers and `after_bytes` (at most 8 MB) of the real or fixture body, then close. Reads only up to the cut, so a large or endless body is cut at once; promises the upstream's length, or one byte past the cut. The app has the headers and those bytes before the reply breaks off (over HTTP/2, a stream error). The backend is asked for an uncompressed reply, so `after_bytes` counts bytes of the text (not for a `Range`). A reply that ends before the cut, or to a HEAD, arrives whole: the outcome is `forwarded`, with a `reason` |
+| `truncate` | Send headers and `after_bytes` (at most 8 MB) of the real or fixture body, then close. Reads only up to the cut, so a large or endless body is cut at once; promises the upstream's length, or one byte past the cut. The app has the headers and those bytes before the reply breaks off (over HTTP/2, a stream error). The backend is asked for an uncompressed reply, so `after_bytes` counts bytes of the text (not for a `Range`). A reply that ends before the cut, or to a HEAD, arrives whole: the outcome is `forwarded`, with a `reason`. If the real API breaks off before the cut, that is no fault of yours: a 502 and `upstream-error` |
 | `slow_body` | Drip the body at `bytes_per_sec` |
 | `malformed` | Valid headers, body replaced with invalid JSON (or `body_text`) |
-| `tls_alert` | Close the connection (shortcut: no real TLS alert record is sent yet, so a client sees a closed connection) |
-| `h2_rst_stream` | Close the connection (shortcut: a real HTTP/2 `RST_STREAM` is not sent yet) |
-| `dns_fail` | Close the connection (shortcut: the planned WireGuard-mode `SERVFAIL`/`NXDOMAIN` answer is not built yet) |
+
+An option that its `kind` doesn't use is refused: `for_ms` is only for `hang`, `after_bytes` for `truncate`, `bytes_per_sec` for `slow_body`, `body_text` for
+`malformed`.
 
 ### `throttle`
 
@@ -195,9 +198,11 @@ Forward unchanged. Useful to carve an exception above a broader rule.
 limits:
   times: 2            # stop matching after 2 hits
   after: 1            # skip the first match, start on the second
-  probability: 0.3    # random faults; reproducible with the session seed
+  probability: 0.3    # random faults; reproducible with the session seed, again from the start after a reset
   window_ms: 60000    # only match within this long after arming
 ```
+
+A limit without a value (`times:`) is refused: it would mean no limit.
 
 A browser sends a request again by itself when a used connection breaks (seen in Chromium). So `fail: { kind: reset }` with `times: 1` is used up
 without the page noticing, and if `allow_writes` lets the write through, **the second one is real**. Leave out `times` and remove the rule afterwards.

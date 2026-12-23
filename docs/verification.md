@@ -45,7 +45,7 @@ Setup: `fault-proxy wg peer add` for each phone (one key and tunnel address per 
   used its one hit) and the app recovered — "fail once, then recover" with no disarm.
 
 Earlier spike runs (connection resets, HTTP rules, apps that ignore the Wi-Fi proxy): see
-[`spikes/wg-relay`](../spikes/wg-relay/).
+[`spikes/wg-relay`](https://github.com/spicy-walrus/zesty-fault-proxy/tree/435a442/spikes/wg-relay), as it was then.
 
 ## 20 Dec 2026 — sessions per device, two phones at once
 

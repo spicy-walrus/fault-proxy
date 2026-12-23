@@ -488,7 +488,7 @@ where
     let abort = io.abort.clone();
     let visit = Arc::new(visit);
     let (hello, sent) = (Arc::new(AtomicBool::new(false)), Arc::new(OnceLock::new()));
-    let resolver = Arc::new(Hello { ca: shared.ca.clone(), came: hello.clone() });
+    let resolver = Arc::new(Hello { ca: shared.ca.clone(), host: host.clone(), came: hello.clone() });
     let tls = TlsServerConfig::new().with_alpn_http_auto().with_modify_rustls_config(move |mut config| {
         config.cert_resolver = resolver.clone();
         Ok(config)
@@ -564,15 +564,15 @@ fn as_json(status: StatusCode, mut resp: Response) -> Response {
     resp
 }
 
-/// Answers a request whose body is over MAX_BODY. No rule can judge it, but it counts: the app did send it.
-fn too_big(shared: &Shared, session: u64, req: engine::Request<'_>, port: u16, started: Instant) -> Response {
-    const WHY: &str = "the request's body is over 8 MB, the most fault-proxy reads: it was not sent on";
+const TOO_BIG: &str = "the request's body is over 8 MB, the most fault-proxy reads: it was not sent on";
+
+/// Refuses a request that no rule gets to judge. It counts all the same: the app did send it.
+fn turn_away(shared: &Shared, session: u64, req: engine::Request<'_>, port: u16, started: Instant, status: StatusCode, why: &str) -> Response {
     if let Ok(mut sessions) = shared.sessions.lock()
         && let Some(s) = sessions.by_instance_mut(session).filter(|s| s.engine.is_target(req.host))
     {
         s.engine.note(&req, started);
     }
-    let status = StatusCode::PAYLOAD_TOO_LARGE;
     shared.record(session, NewFlow {
         host: req.host.into(),
         port: (port != 443).then_some(port),
@@ -580,10 +580,10 @@ fn too_big(shared: &Shared, session: u64, req: engine::Request<'_>, port: u16, s
         path: Some(req.path.into()),
         status: Some(status.as_u16()),
         outcome: "blocked".into(),
-        reason: Some(WHY.into()),
+        reason: Some(why.into()),
         ..Default::default()
     }, started);
-    json_response(status, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": WHY}).to_string())
+    json_response(status, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": why}).to_string())
 }
 
 /// The HTTP handler for decrypted requests. An `Err` closes the connection without a response (`close`, `reset`).
@@ -603,6 +603,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     let (mut parts, body) = req.into_parts();
     let header = parts.headers.remove(HEADER).and_then(|v| v.to_str().ok().map(str::to_string)); // ours: never forwarded
     let session = shared.pick(&client, header.as_deref());
+    let barred = shared.sessions.lock().ok().and_then(|s| s.barred(&client, header.as_deref()));
     // An app that leaves before all of it is here ends this, over HTTP/2 without a word.
     let mut uploading = Unanswered {
         flow: Some(NewFlow { host: host.clone(), port: (port != 443).then_some(port), method: Some(method.clone()), path: Some(path.clone()), outcome: "abandoned".into(), ..Default::default() }),
@@ -613,13 +614,16 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         uploading.flow = None;
     }
     if read.rest.is_some() {
-        return Ok(too_big(&shared, session, engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: None, body_len: read.data.len() }, port, started));
+        return Ok(turn_away(&shared, session, engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: None, body_len: read.data.len() }, port, started, StatusCode::PAYLOAD_TOO_LARGE, TOO_BIG));
     }
     if !read.whole {
         return Err(anyhow!("the app broke off its upload").into());
     }
     let bytes = read.data;
     let json: Option<Value> = serde_json::from_slice(&bytes).ok();
+    if let Some(why) = barred {
+        return Ok(turn_away(&shared, session, engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: json.as_ref(), body_len: bytes.len() }, port, started, StatusCode::FORBIDDEN, &why));
+    }
     let write = engine::is_write(&method);
     // A refused write has no flow to record once its session, or its run, is over.
     let over_reply = |what: &str| json_response(StatusCode::FORBIDDEN, &format!(r#"{{"error":"blocked-by-fault-proxy","reason":"the session {what} before this write was sent"}}"#));
@@ -671,7 +675,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         Decision::Rule { action: Action::Forward(Forward { to: Some(to), .. }), .. } => Some(destination(to).map_err(anyhow::Error::msg)?),
         _ => None,
     };
-    let real = format!("https://{host}{}", if port == 443 { String::new() } else { format!(":{port}") });
+    let real = Destination { https: true, host: host.clone(), port }.to_string();
     let flow = |status: Option<u16>, outcome: &str, rule: Option<&str>| NewFlow {
         arm,
         host: host.clone(),
@@ -819,7 +823,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 Err(e) => upstream_error(e, rule.as_deref()),
             }
         }
-        Decision::Rule { rule_id, action, answer, .. } => match action {
+        Decision::Rule { arm, rule_id, action, answer, from_flow } => match action {
             Action::Respond(_) => {
                 let answer = answer.unwrap_or_default();
                 if let Some(ms) = answer.delay_ms {
@@ -893,7 +897,14 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 }
                 let refused = plain && resp.status() == StatusCode::NOT_ACCEPTABLE;
                 let (resp, outcome, reason) = rewrite_response(resp, &fw, head).await?;
-                let reason = reason.or_else(|| refused.then(|| REFUSED_PLAIN.into()));
+                // Another status than the changed answer had, such as a 401 before a retry.
+                if from_flow
+                    && outcome == "forwarded"
+                    && let Some(s) = shared.sessions.lock().ok().as_mut().and_then(|s| s.by_instance_mut(session))
+                {
+                    s.engine.give_back(arm, started);
+                }
+                let reason = refused.then(|| REFUSED_PLAIN.into()).or(reason);
                 let outcome = if to.is_some() && outcome == "forwarded" { "rerouted" } else { outcome };
                 let delayed = fw.delay_ms > 0 || fw.response_delay_ms > 0;
                 let flow = flow(Some(resp.status().as_u16()), outcome, Some(&rule_id));
@@ -914,7 +925,8 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 let refused = plain && real.as_ref().is_some_and(|r| r.status() == StatusCode::NOT_ACCEPTABLE);
                 let (result, uncut) = match fail(&f, real, head).await {
                     Ok((resp, uncut)) => (Ok(resp), uncut),
-                    Err(e) => (Err(e), None),
+                    Err(e) if e.is::<DropConnection>() => (Err(e), None),
+                    Err(e) => return upstream_error(e, Some(&rule_id)), // the server broke off by itself, before the cut
                 };
                 let status = result.as_ref().ok().map(|r| r.status().as_u16());
                 // Nothing was cut: the app has the real reply, and no fault was served.
@@ -946,9 +958,6 @@ fn fail_name(kind: FailKind) -> &'static str {
         FailKind::Truncate => "truncate",
         FailKind::SlowBody => "slow_body",
         FailKind::Malformed => "malformed",
-        FailKind::TlsAlert => "tls_alert",
-        FailKind::H2RstStream => "h2_rst_stream",
-        FailKind::DnsFail => "dns_fail",
     }
 }
 
@@ -1169,7 +1178,9 @@ const ENCODINGS: [&str; 6] = ["gzip", "x-gzip", "deflate", "br", "zstd", "compre
 async fn rewrite_response(resp: Response, fw: &Forward, head: bool) -> Result<(Response, &'static str, Option<String>), BoxError> {
     let Some(rw) = &fw.rewrite else { return Ok((resp, "forwarded", None)) };
     if !rw.only_status.contains(&resp.status().as_u16()) {
-        return Ok((resp, "forwarded", None));
+        let only = rw.only_status.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
+        let why = format!("the answer's status is {}, and the rule changes only {only}: passed on as it came", resp.status().as_u16());
+        return Ok((resp, "forwarded", Some(why)));
     }
     let (mut parts, body) = resp.into_parts();
     let apply_head = |parts: &mut rama::http::response::Parts| -> Result<(), BoxError> {
@@ -1274,9 +1285,8 @@ fn until_gone(data: Vec<u8>) -> (Bytes, tokio::sync::oneshot::Receiver<()>) {
 async fn fail(f: &Fail, real: Option<Response>, head: bool) -> Result<(Response, Option<String>), BoxError> {
     match f.kind {
         // No response at all: the server drops the connection.
-        // Explicit mode can't send a TLS alert, an HTTP/2 stream reset or a DNS failure yet: those drop the connection.
         FailKind::Reset => Err(Box::new(DropConnection { reset: true })),
-        FailKind::Close | FailKind::TlsAlert | FailKind::H2RstStream | FailKind::DnsFail => Err(Box::new(DropConnection { reset: false })),
+        FailKind::Close => Err(Box::new(DropConnection { reset: false })),
         FailKind::Hang => {
             tokio::time::sleep(Duration::from_millis(f.for_ms.unwrap_or(10 * 60 * 1000))).await;
             Err(Box::new(DropConnection { reset: false }))

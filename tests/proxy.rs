@@ -80,7 +80,8 @@ async fn upstream(scope: &rama::graceful::Scope, connections: Arc<AtomicUsize>, 
                 let tls = TlsServerConfig::new();
                 let tls = if h2 { tls.with_alpn_http_auto() } else { tls };
                 let tls = tls.with_modify_rustls_config(move |mut c| {
-                    c.cert_resolver = ca.clone();
+                    // As a real server: a certificate also for a client that names no server.
+                    c.cert_resolver = Arc::new(fault_proxy::devices::Hello { ca: ca.clone(), host: "localhost".into(), came: Arc::default() });
                     Ok(c)
                 });
                 let lost = Arc::new(tokio::sync::Notify::new());
@@ -89,7 +90,7 @@ async fn upstream(scope: &rama::graceful::Scope, connections: Arc<AtomicUsize>, 
                     let counter = counter.clone();
                     let lost = lost.clone();
                     async move {
-                        counter.fetch_add(1, Ordering::SeqCst);
+                        let before = counter.fetch_add(1, Ordering::SeqCst);
                         if req.uri().request_target().starts_with("/never") {
                             std::future::pending::<()>().await; // it has the request, and no answer comes
                         }
@@ -211,6 +212,9 @@ async fn upstream(scope: &rama::graceful::Scope, connections: Arc<AtomicUsize>, 
                         if let Some(value) = req.headers().get("upgrade") {
                             resp.headers_mut().insert("x-upgrade", value.clone());
                         }
+                        if req.uri().request_target() == "/flaky" && before == 1 {
+                            *resp.status_mut() = rama::http::StatusCode::UNAUTHORIZED;
+                        }
                         if req.uri().request_target() == "/close" {
                             resp.headers_mut().insert("connection", "close".parse().unwrap());
                         }
@@ -319,6 +323,11 @@ async fn tls_via(proxy: SocketAddr, port: u16, root: &[u8]) -> Result<tokio_rust
 }
 
 async fn tls_on(sock: TcpStream, root: &[u8]) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
+    tls_to(sock, root, "localhost").await
+}
+
+/// With an IP address as its `name`, a client names no server in its hello.
+async fn tls_to(sock: TcpStream, root: &[u8], name: &'static str) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(root.to_vec().into()).unwrap();
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
@@ -327,7 +336,7 @@ async fn tls_on(sock: TcpStream, root: &[u8]) -> Result<tokio_rustls::client::Tl
         .with_root_certificates(roots)
         .with_no_client_auth();
     tokio_rustls::TlsConnector::from(Arc::new(config))
-        .connect(ServerName::try_from("localhost").unwrap(), sock)
+        .connect(ServerName::try_from(name).unwrap(), sock)
         .await
         .map_err(|e| format!("handshake: {e}"))
 }
@@ -379,7 +388,7 @@ async fn connection_faults() {
     // [12]
     let h = harness(
         &format!(
-            "{TARGET}rules:\n  - match: {{ path: /alert }}\n    fail: {{ kind: tls_alert }}\n  - match: {{ path: /hang }}\n    fail: {{ kind: hang, for_ms: 10 }}\n  - match: {{ path: /pace }}\n    throttle: {{ latency_ms: 1 }}\n  - id: drop\n    match: {{ path: /reset }}\n    fail: {{ kind: reset }}\n  - id: cut\n    match: {{ path: /cut }}\n    fail: {{ kind: truncate, after_bytes: 10 }}\n  - id: junk\n    match: {{ path: /junk }}\n    fail: {{ kind: malformed }}\n  - id: drip\n    match: {{ path: /drip }}\n    fail: {{ kind: slow_body, bytes_per_sec: 200 }}\n"
+            "{TARGET}rules:\n  - match: {{ path: /close }}\n    fail: {{ kind: close }}\n  - match: {{ path: /hang }}\n    fail: {{ kind: hang, for_ms: 10 }}\n  - match: {{ path: /pace }}\n    throttle: {{ latency_ms: 1 }}\n  - id: drop\n    match: {{ path: /reset }}\n    fail: {{ kind: reset }}\n  - id: cut\n    match: {{ path: /cut }}\n    fail: {{ kind: truncate, after_bytes: 10 }}\n  - id: junk\n    match: {{ path: /junk }}\n    fail: {{ kind: malformed }}\n  - id: drip\n    match: {{ path: /drip }}\n    fail: {{ kind: slow_body, bytes_per_sec: 200 }}\n"
         ),
         false,
     )
@@ -388,7 +397,14 @@ async fn connection_faults() {
     let reset = https(&h, &h.proxy_ca, &get("/reset")).await;
     assert!(reset.is_err(), "reset must not deliver a response: {reset:?}");
 
-    assert!(https(&h, &h.proxy_ca, &get("/alert")).await.is_err());
+    // A reset is one on the wire too, which apps treat differently from a connection that just ends.
+    let ends = async |path: &str| {
+        let mut tls = tls_via(h.proxy, h.upstream_port, &h.proxy_ca).await.unwrap();
+        tls.write_all(get(path).as_bytes()).await.unwrap();
+        tls.read_to_end(&mut Vec::new()).await.unwrap_err().kind()
+    };
+    assert_eq!(ends("/reset").await, std::io::ErrorKind::ConnectionReset);
+    assert_eq!(ends("/close").await, std::io::ErrorKind::UnexpectedEof, "closed, not reset");
     assert!(https(&h, &h.proxy_ca, &get("/hang")).await.is_err());
     assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 1);
     let cut = https(&h, &h.proxy_ca, &get("/cut")).await;
@@ -1358,6 +1374,28 @@ async fn a_rule_by_hand_says_when_it_goes_behind_or_ahead_of_a_fail() {
     }
     let v = h.control.ok("GET", "/v1/sessions/default/summary", None).await.unwrap();
     assert_eq!((v["rules"][0]["id"].as_str(), v["rules"][1]["id"].as_str()), (Some("next"), Some("mine")));
+}
+
+#[tokio::test]
+async fn a_change_waits_for_an_answer_it_can_change() {
+    let h = harness(TARGET, false).await;
+    h.control.ok("POST", "/v1/sessions/default/capture", Some(r#"{"on":true}"#)).await.unwrap();
+    let ask = async |path: &str| https(&h, &h.proxy_ca, &get(path)).await.unwrap();
+    let newest = async || h.control.ok("GET", "/v1/sessions/default/flows?limit=1", None).await.unwrap()["flows"][0].clone();
+    ask("/flaky").await; // a 200, then a 401, then 200s
+    let r = h.control.ok("POST", "/v1/sessions/default/flows/1/change", Some(r#"{"status":503}"#)).await.unwrap();
+    assert!(r["note"].as_str().unwrap().contains("whatever its query"), "{r}");
+    assert!(ask("/flaky").await.starts_with("HTTP/1.1 401"), "not an answer like the one that was changed");
+    let f = newest().await;
+    assert_eq!((&f["outcome"], &f["reason"]), (&"forwarded".into(), &"the answer's status is 401, and the rule changes only 200: passed on as it came".into()), "{f}");
+    assert!(ask("/flaky").await.starts_with("HTTP/1.1 503"), "still there for the next");
+    assert!(ask("/flaky").await.starts_with("HTTP/1.1 200"), "and used up by it");
+
+    // A rule written by hand counts every request it handles, as before.
+    let h = harness(&format!("{TARGET}rules:\n  - {{ id: r, match: {{ path: /flaky }}, limits: {{ times: 1 }}, forward: {{ rewrite: {{ status: 503, only_status: [401] }} }} }}\n"), false).await;
+    let ask = async |path: &str| https(&h, &h.proxy_ca, &get(path)).await.unwrap();
+    ask("/flaky").await;
+    assert!(ask("/flaky").await.starts_with("HTTP/1.1 401"));
 }
 
 /// An agent's connection to `fault-proxy mcp`.
@@ -4693,7 +4731,7 @@ async fn small_things_a_person_can_do_to_a_change() {
     assert!(status == 422 && refused["detail"].as_str().unwrap().contains("/user/a"), "{refused}");
 }
 
-/// Asks as an app that waits half a second, over either version of HTTP.
+/// Asks as an app that waits a second and a half, over either version of HTTP.
 async fn impatient(h: &Harness, version: &str, method: &str, port: u16, path: &str) {
     impatient_at(h.proxy, version, method, port, path).await;
 }
@@ -5527,4 +5565,70 @@ rules:
     let reply = https_via(&h, SocketAddr::from(([127, 0, 0, 1], port)), &h.proxy_ca, &format!("OPTIONS /pay HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{from}{asks}\r\n")).await.unwrap();
     assert!(reply.starts_with("HTTP/1.1 204"), "{reply}");
     assert_eq!(h.upstream_hits.load(Ordering::SeqCst), hits + 1);
+}
+
+#[tokio::test]
+async fn a_truncate_does_not_claim_a_break_that_was_the_apis() {
+    // The API sends 12 bytes and breaks off: behind that a cut never happens, before it, it does.
+    let h = harness(&format!("{TARGET}rules:\n  - {{ match: {{ path: /broken, method: GET }}, fail: {{ kind: truncate, after_bytes: 100 }} }}\n"), false).await;
+    let got = https(&h, &h.proxy_ca, &get("/broken")).await.unwrap();
+    assert!(got.starts_with("HTTP/1.1 502"), "{got}");
+    assert_eq!(newest(&h).await["outcome"], "upstream-error");
+    let h = harness(&format!("{TARGET}rules:\n  - {{ match: {{ path: /broken, method: GET }}, fail: {{ kind: truncate, after_bytes: 5 }} }}\n"), false).await;
+    let cut = https(&h, &h.proxy_ca, &get("/broken")).await.unwrap_or_else(|partly| partly);
+    assert!(cut.contains("content-length: 6\r\n") && cut.ends_with("\r\n\r\nfirst"), "{cut}");
+    assert_eq!(newest(&h).await["outcome"], "failed:truncate");
+}
+
+#[tokio::test]
+async fn a_target_may_be_an_ip_address() {
+    let h = harness("version: 1\ntargets: [127.0.0.1, '::1']\n", false).await;
+    let ask = async |host: &str, name: &'static str, port: u16| {
+        let mut sock = TcpStream::connect(h.proxy).await.unwrap();
+        sock.write_all(format!("CONNECT {host}:{port} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+        sock.read_exact(&mut [0; 39]).await.unwrap();
+        let mut tls = tls_to(sock, &h.proxy_ca, name).await?;
+        tls.write_all(format!("GET /by-address HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut got = String::new();
+        tls.read_to_string(&mut got).await.map(|_| got).map_err(|e| e.to_string())
+    };
+    let got = ask("127.0.0.1", "127.0.0.1", h.upstream_port).await.unwrap();
+    assert!(got.starts_with("HTTP/1.1 200") && got.contains("/by-address"), "{got}");
+    // The test's API, also by an IPv6 address, where this machine has one.
+    let Ok(six) = TcpListener::bind("[::1]:0").await else { return };
+    let (port, api) = (six.local_addr().unwrap().port(), h.upstream_port);
+    tokio::spawn(async move {
+        let (mut from, _) = six.accept().await.unwrap();
+        let mut to = TcpStream::connect(("127.0.0.1", api)).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut from, &mut to).await;
+    });
+    let got = ask("[::1]", "::1", port).await.unwrap();
+    assert!(got.starts_with("HTTP/1.1 200") && got.contains("/by-address"), "{got}");
+}
+
+#[tokio::test]
+async fn a_client_with_a_session_of_its_own_cannot_pick_another() {
+    let h = harness("version: 1\n", false).await;
+    let new = async |v: serde_json::Value| h.control.ok("POST", "/v1/sessions", Some(&v.to_string())).await.unwrap();
+    let own = new(serde_json::json!({"name": "own", "document": TARGET, "client": {"port": 0}})).await;
+    new(serde_json::json!({"name": "loose", "document": format!("{TARGET}allow_writes: [{{ method: POST, path: /pay }}]\n")})).await;
+    let own_port: SocketAddr = format!("127.0.0.1:{}", own["port"]).parse().unwrap();
+    let pay = |name: &str| format!("POST /pay HTTP/1.1\r\nHost: localhost\r\nX-Fault-Session: {name}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+    let flows = async |session: &str| h.control.ok("GET", &format!("/v1/sessions/{session}/flows"), None).await.unwrap()["flows"].clone();
+
+    let got = https_via(&h, own_port, &h.proxy_ca, &pay("loose")).await.unwrap();
+    assert!(got.starts_with("HTTP/1.1 403") && got.contains("X-Fault-Session names session loose") && got.contains("own"), "{got}");
+    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0, "it was not sent");
+    let row = flows("own").await[0].clone();
+    assert_eq!((row["outcome"].as_str(), row["status"].as_u64()), (Some("blocked"), Some(403)));
+    assert!(row["reason"].as_str().unwrap().contains("X-Fault-Session names session loose"), "{row}");
+    assert_eq!(flows("loose").await, serde_json::json!([]));
+
+    // Its own name, or one that doesn't exist, changes nothing. By the main port the header picks, as browsers need.
+    for name in ["own", "no-such"] {
+        let got = https_via(&h, own_port, &h.proxy_ca, &pay(name).replace("POST", "GET")).await.unwrap();
+        assert!(got.starts_with("HTTP/1.1 200"), "{name}: {got}");
+    }
+    assert!(https(&h, &h.proxy_ca, &pay("loose")).await.unwrap().starts_with("HTTP/1.1 200"));
+    assert_eq!((flows("own").await.as_array().unwrap().len(), flows("loose").await.as_array().unwrap().len()), (3, 1));
 }

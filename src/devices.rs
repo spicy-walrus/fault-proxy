@@ -214,13 +214,15 @@ pub fn alert(error: &(dyn Error + 'static)) -> Option<String> {
 #[derive(Debug)]
 pub struct Hello {
     pub ca: Arc<crate::ca::Ca>,
+    /// Where the connection goes, for a client that names no server: one that connects to an IP address doesn't.
+    pub host: String,
     pub came: Arc<AtomicBool>,
 }
 
 impl rustls::server::ResolvesServerCert for Hello {
     fn resolve(&self, hello: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
         self.came.store(true, Ordering::Relaxed);
-        self.ca.resolve(hello)
+        if hello.server_name().is_none() { self.ca.leaf(&self.host).ok() } else { self.ca.resolve(hello) }
     }
 }
 
@@ -293,7 +295,13 @@ fn ms(d: Duration) -> u64 {
 
 /// The devices `device attach` changed, without what only a daemon knows.
 pub fn attached(dir: &Path) -> Result<Vec<Device>> {
-    Ok(device::journal(dir)?.iter().map(android).collect())
+    Ok(newest(device::journal(dir)?).iter().map(android).collect())
+}
+
+/// One for each serial, the last: an earlier one is an emulator that is off, whose serial another has now.
+fn newest(journal: Vec<device::Entry>) -> Vec<device::Entry> {
+    let last = |i: usize, e: &device::Entry| !journal[i + 1..].iter().any(|later| later.serial == e.serial);
+    journal.iter().enumerate().filter(|(i, e)| last(*i, e)).map(|(_, e)| e.clone()).collect()
 }
 
 fn android(e: &device::Entry) -> Device {
@@ -312,7 +320,7 @@ pub fn wireguard_id(name: &str) -> String {
 /// Every device known now. An unreadable journal or peer file is an error, never "no devices".
 pub async fn list(shared: &Shared, main: SocketAddr, now: Instant) -> Result<Vec<Device>> {
     let dir = &shared.config.config_dir;
-    let (peers, journal) = (wireguard::list_peers(dir)?, device::journal(dir)?);
+    let (peers, journal) = (wireguard::list_peers(dir)?, newest(device::journal(dir)?));
     let simulator = shared.simulator.attached().await;
     let rows = shared.devices.rows();
 

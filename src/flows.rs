@@ -30,7 +30,7 @@ pub struct Flow {
     /// `abandoned`: the app left before it had an answer (its own time-out, or it cancelled), `duration_ms` after it asked.
     /// `dropped`: a fault on another request closed the connection the two shared.
     pub outcome: String,
-    /// Why a rewrite was skipped or failed.
+    /// Why it went as it did, where the outcome alone doesn't say: a rewrite skipped, an answer that can't be made, a connection refused.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     pub rule: Option<String>,
@@ -346,10 +346,8 @@ impl Flow {
     /// keep; None for a connection-only flow.
     pub fn url(&self) -> Option<String> {
         let path = self.path.as_deref()?;
-        Some(match self.port {
-            Some(port) => format!("https://{}:{port}{path}", self.host),
-            None => format!("https://{}{path}", self.host),
-        })
+        let server = crate::rules::Destination { https: true, host: self.host.clone(), port: self.port.unwrap_or(443) };
+        Some(format!("{server}{path}"))
     }
 }
 
@@ -419,7 +417,7 @@ impl FlowFilter {
     }
 
     pub fn matches(&self, flow: &Flow) -> bool {
-        self.host.as_deref().is_none_or(|h| flow.host == h)
+        self.host.as_deref().is_none_or(|h| crate::rules::host_matches(h, &flow.host))
             && self.outcome.as_deref().is_none_or(|o| flow.outcome == o)
             && self.path.as_ref().is_none_or(|p| flow.path.as_deref().is_some_and(|fp| p.matches(fp)))
             && self.method.as_deref().is_none_or(|m| flow.method.as_deref().is_some_and(|fm| fm.eq_ignore_ascii_case(m)))
@@ -430,7 +428,7 @@ impl FlowFilter {
 }
 
 /// Decode `%XX` escapes and `+` as a space (form encoding, as URLSearchParams sends); a literal plus is `%2B`.
-fn percent_decode(s: &str) -> Result<String, String> {
+pub(crate) fn percent_decode(s: &str) -> Result<String, String> {
     let bad = || format!("bad escape in {s}");
     let mut out = Vec::with_capacity(s.len());
     let mut rest = s.as_bytes();
@@ -502,6 +500,7 @@ mod tests {
         assert_eq!(Flow { method: None, ..sample() }.curl(), None);
         assert_eq!(Flow { path: None, ..sample() }.curl(), None);
         assert_eq!(Flow { port: Some(8443), ..sample() }.url().unwrap(), "https://api.example.com:8443/v1/bills/42");
+        assert_eq!(Flow { host: "2001:db8::1".into(), ..sample() }.url().unwrap(), "https://[2001:db8::1]/v1/bills/42");
     }
 
     #[test]
@@ -681,6 +680,7 @@ mod tests {
         assert!(f(""), "no filter matches everything");
         assert!(f("host=api.example.com&outcome=served&method=post&status=503&rule=bills-down&since=6"));
         assert!(f("path=%2Fv1%2Fbills%2F%7Bid%7D") && f("path=/v1/**"));
+        assert!(f("host=API.Example.com") && f("host=*.example.com"), "a host is written as in rules");
         for miss in ["host=other", "outcome=forwarded", "path=/v1/accounts/{id}", "method=GET", "status=200", "rule=other", "since=7"] {
             assert!(!f(miss), "{miss} should not match");
         }

@@ -507,6 +507,7 @@ fn a_fixture_of_an_odd_path_matches_that_path_only() {
     let (addr, _) = stub_daemon(|_, _| CAPTURED.replace("/bills", "/v1/a*b/{x}/c.json"));
     let dir = tempfile::tempdir().expect("dir");
     let made = against(&addr, dir.path(), &["fixture", "from-flow", "1", "--out", "odd.json"]);
+    assert!(String::from_utf8_lossy(&made.stdout).contains("put [^/]+ in place of an id"), "in a pattern `{{id}}` means itself: {made:?}");
     std::fs::write(dir.path().join("odd.yaml"), &made.stdout).expect("write");
     for (path, result) in [("/v1/a*b/{x}/c.json", "handled by fixture-1"), ("/v1/a*b/{x}/cxjson", "forwarded unchanged"), ("/v1/aab/1/c.json", "forwarded unchanged")] {
         let says = printed(&against(&addr, dir.path(), &["rules", "explain", "odd.yaml", "GET", &format!("https://api.example.com{path}")]));
@@ -676,6 +677,22 @@ fn a_wait_takes_a_mark_as_it_was_printed() {
 }
 
 #[test]
+fn a_session_can_be_reset_from_the_command_line() {
+    let (addr, seen) = stub_daemon(|_, _| r#"{"reset":true}"#.into());
+    let dir = tempfile::tempdir().expect("dir");
+    assert!(against(&addr, dir.path(), &["--session", "lane", "reset"]).status.success());
+    assert_eq!(seen.lock().expect("log").as_slice(), ["POST /v1/sessions/lane/reset"]);
+    with_daemon(&dir.path().canonicalize().expect("path"), &[], |run| {
+        let out = run(&["reset"]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(run(&["--session", "nobody", "reset"]).status.code(), Some(3));
+        assert!(run(&["session", "new", "kept", "--save-run"]).status.success());
+        let out = run(&["--session", "kept", "reset"]);
+        assert!(out.status.code() == Some(3) && stderr(&out).contains("end the saved run"), "{out:?}");
+    });
+}
+
+#[test]
 fn a_script_can_tell_a_failed_check_from_one_that_could_not_be_made() {
     let tmp = tempfile::tempdir().expect("home");
     let home = tmp.path();
@@ -793,6 +810,15 @@ fn a_word_in_a_rules_file_reaches_the_app_as_it_was_written() {
             let out = run(args);
             assert!(out.status.success(), "{args:?}: {out:?}");
             assert_eq!(String::from_utf8_lossy(&out.stderr), format!("WARNING: {zero}: line 5: 1.10 is sent as 1.1; for text, put it in quotes\n"), "{args:?}");
+        }
+        // The same for a mock in a file of its own, where a very long id becomes another one.
+        file("bill.json", "{\n  \"text\": \"1.10 \\\" 2.20\",\n  \"amount\": 12.50, \"plain\": [0, -1, 12.5, 1.5e-7],\n  \"id\": 12345678901234567890123, \"cents\": 3.00\n}");
+        file("fine.json", r#"{"amount": 12.5, "text": "12.50"}"#);
+        let mock = file("mock.yaml", "version: 1\nrules:\n  - id: m\n    match: { path: /x }\n    respond: { status: 200, sequence: [{ body_file: fine.json }, { body_file: bill.json }] }\n");
+        for args in [["lint", mock.as_str()].as_slice(), &["arm", &mock], &["session", "new", "m", "--rules", &mock]] {
+            let out = run(args);
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            assert_eq!(String::from_utf8_lossy(&out.stderr), format!("WARNING: {mock}: bill.json, line 3: 12.50 is sent as 12.5, and 2 more numbers in it change too: only `serve --rules` sends them as written\n"), "{args:?}");
         }
         for args in [["lint", bad.as_str()].as_slice(), &["session", "new", "t", "--rules", &bad]] {
             let out = run(args);

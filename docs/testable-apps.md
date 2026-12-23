@@ -81,15 +81,32 @@ What is different for the phone while the tunnel is on:
 - **Real device:** download the CA (above), install it under Settings > General > VPN & Device Management,
   then turn on full trust under Settings > General > About > Certificate Trust Settings. Apps that ignore the
   Wi-Fi proxy still come through WireGuard mode.
-- **Simulator:** `xcrun simctl keychain booted add-root-cert <ca.pem>` trusts the CA. The Simulator uses the
-  Mac's network, so route it with `simulator attach` (below), or with a proxy that captures it (Proxyman's Network
+- **Simulator:** `simulator attach --ca` (below) trusts the CA in every running Simulator. By hand it is `fault-proxy ca export ca.crt --pem`,
+  then `xcrun simctl keychain booted add-root-cert ca.crt`. The Simulator uses the Mac's network, so route it with `simulator attach` (below), or with a proxy that captures it (Proxyman's Network
   Extension, with its External Proxy set to fault-proxy's port).
+
+### A real iPhone by cable, when the Wi-Fi keeps devices apart
+
+On guest and office Wi-Fi the phone often can't reach this Mac. With a USB cable in, both have an address on the cable, and no setting of the Mac changes:
+
+1. `ifconfig | grep "inet 169.254"` shows the Mac's address there. Look again after the cable was out: it may be another one.
+2. `fault-proxy serve --bind 169.254.10.135`, with that address. `serve` says that it is open to the network: here that is the cable, and the Wi-Fi can't use it.
+3. `fault-proxy session new app --port 8901 --rules app.yaml`.
+4. On the phone, joined to any Wi-Fi: Settings > Wi-Fi > (i) > Configure Proxy > Manual, that address and port 8901. Open `http://fault-proxy.test/` for the CA and trust it
+   as above.
+5. When done: stop the app, set the proxy back to what it was, then `fault-proxy session end app`.
+
+- **Only apps that follow the phone's proxy setting are caught.** Any other goes to the real API unseen, without a fault or the write block. Check that your app's requests
+  are in `flows` first.
+- **WireGuard doesn't work this way:** on the bare cable its packets never arrive, and without Wi-Fi iOS doesn't start the tunnel.
+- **What we saw** (23 Dec 2026, one iPhone with iOS 27.3): Safari's requests came through the cable and were in `flows`. We had no Wi-Fi at hand that keeps devices apart, and tried
+  no fault this way.
 
 ### The Simulator's route
 
 ```sh
 fault-proxy session new sim --port 0 --rules app.yaml   # app.yaml lists your API hosts in targets
-fault-proxy --session sim simulator attach
+fault-proxy --session sim simulator attach --ca         # with your Simulator running
 # start the app, test, stop the app, then:
 fault-proxy simulator detach
 ```
@@ -97,6 +114,8 @@ fault-proxy simulator detach
 `attach` sets an automatic proxy (PAC) on the Mac's primary network service. Only the session's target hosts go to
 fault-proxy; everything else goes direct ([0006](decisions/0006-scoped-pac-for-the-simulator.md)).
 
+- **`--ca` gives the certificate, never the key, to each running Simulator** and names them. When none runs, or none takes it, `attach` stops and changes
+  nothing. `detach` leaves the certificate there: macOS can only empty a Simulator's whole keychain. One started later doesn't have it.
 - **If the daemon dies, macOS sends the target hosts straight to the real API: no faults, and no write block.** Stop the
   app under test when that happens, and before you detach. Use this route only against a backend where such a write is
   acceptable. A fault counts only once `wait-flow` has shown it was served.

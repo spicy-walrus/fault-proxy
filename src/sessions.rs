@@ -1,6 +1,6 @@
 //! Sessions: one per device or test, each with its own engine (rules, counters, expectations) and flow log.
-//! A connection is routed by WireGuard peer, then source address; an `X-Fault-Session` header (browsers) picks a
-//! session per request. Everything else lands in `default`, which always exists.
+//! A connection is routed by its own proxy port or WireGuard peer. Without a session for those, an `X-Fault-Session` header
+//! (browsers) picks one per request, then the source address. Everything else lands in `default`, which always exists.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -179,18 +179,26 @@ impl Sessions {
             .collect()
     }
 
-    /// The session for a connection: by its own proxy port, WireGuard peer, then source address, else `default`. A header naming an
-    /// existing session wins (for browsers sharing one proxy).
-    pub fn pick(&self, client: &Client, header: Option<&str>) -> String {
-        if let Some(h) = header
-            && self.map.contains_key(h)
-        {
-            return h.to_string();
-        }
+    /// The session made for the proxy port or the WireGuard peer a client comes by.
+    fn own(&self, client: &Client) -> Option<&Session> {
         let by_port = || client.port.and_then(|p| self.map.values().find(|s| s.client.port == Some(p)));
         let by_peer = || client.wireguard_peer.as_deref().and_then(|p| self.map.values().find(|s| s.client.wireguard_peer.as_deref() == Some(p)));
+        by_port().or_else(by_peer)
+    }
+
+    /// The session for a connection: by its own proxy port or WireGuard peer; else by a header naming an existing session (for
+    /// browsers sharing one proxy), then by its source address, else `default`.
+    pub fn pick(&self, client: &Client, header: Option<&str>) -> String {
+        let by_header = || header.and_then(|h| self.map.get(h));
         let by_source = || self.map.values().find(|s| s.client.source == Some(client.source));
-        by_port().or_else(by_peer).or_else(by_source).map_or_else(|| DEFAULT.to_string(), |s| s.name.clone())
+        self.own(client).or_else(by_header).or_else(by_source).map_or_else(|| DEFAULT.to_string(), |s| s.name.clone())
+    }
+
+    /// Why a request is refused whose header names another session than the client's own: that one may allow what its own does
+    /// not. Ignored, a slip in the name would let a test pass under the wrong rules.
+    pub fn barred(&self, client: &Client, header: Option<&str>) -> Option<String> {
+        let (own, other) = (self.own(client)?, self.map.get(header?)?);
+        (own.name != other.name).then(|| format!("the header X-Fault-Session names session {}, but this port or phone belongs to session {}, and can't use another: leave the header out, or go by the main proxy port. It was not sent on", other.name, own.name))
     }
 
     /// Decrypt this host? Yes if any session targets it.
@@ -296,9 +304,11 @@ mod tests {
         assert_eq!(s.pick(&other, None), DEFAULT);
         assert_eq!(s.pick(&other, Some("web")), "web");
         assert_eq!(s.pick(&other, Some("missing")), DEFAULT, "an unknown header name falls through");
+        assert_eq!((s.pick(&wg, Some("web")), s.pick(&emu, Some("web"))), ("iphone".into(), "web".into()), "a phone stays in its own; an address may be shared by browsers");
         // Two emulators behind one address, each on its own port; the port beats the shared source address.
         s.create("emu-a", ClientMatch { port: Some(8901), ..Default::default() }, &doc(), None, now).unwrap();
         assert_eq!(s.pick(&Client { port: Some(8901), ..emu.clone() }, None), "emu-a");
+        assert_eq!(s.pick(&Client { port: Some(8901), ..emu.clone() }, Some("web")), "emu-a", "nor does the header take a port's away");
         assert_eq!(s.pick(&Client { port: Some(8899), ..emu }, None), "emu");
     }
 

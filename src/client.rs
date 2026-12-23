@@ -176,17 +176,18 @@ fn dechunk(mut data: &[u8]) -> Result<Vec<u8>> {
 
 /// A rules file as the daemon should see it: every `body_file` (relative to the file's own folder, and kept inside
 /// it) is inlined as `body` (JSON fixtures) or `body_text`. The daemon only reads fixtures under its own `--rules`
-/// folder, so documents sent over the API carry their fixtures with them.
-pub fn read_document(path: &Path) -> Result<String> {
+/// folder, so documents sent over the API carry their fixtures with them. Also the numbers that change on the way.
+pub fn read_document(path: &Path) -> Result<(String, Vec<String>)> {
     let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let mut doc: serde_json::Value = crate::yaml::read(&text).map_err(|e| anyhow!("{}: {e}", path.display()))?;
     let base = path.parent().unwrap_or(Path::new("."));
-    inline_body_files(&mut doc, base)?;
+    let mut warnings = crate::yaml::warnings(&text);
+    inline_body_files(&mut doc, base, &mut warnings)?;
     // Here, where a mistake still has its place in the file: what is sent is one line of JSON.
     if let Err(e @ crate::rules::RulesError::Parse(_)) = crate::rules::parse(&text) {
         bail!("{}: {e}", path.display());
     }
-    Ok(doc.to_string())
+    Ok((doc.to_string(), warnings))
 }
 
 /// The path of fixture `rel` under `base`, if it really is inside: no absolute path or `..`, and, followed
@@ -208,18 +209,18 @@ pub fn fixture_path(base: &Path, rel: &str) -> Result<PathBuf> {
 
 /// Inline `body_file` where the rules format has it, and nowhere else: a rule's `respond`, and each answer in its
 /// `sequence`. A `body_file` key inside a fixture body or a match is the app's data, left as it is.
-fn inline_body_files(doc: &mut serde_json::Value, base: &Path) -> Result<()> {
+fn inline_body_files(doc: &mut serde_json::Value, base: &Path, warnings: &mut Vec<String>) -> Result<()> {
     let Some(rules) = doc.get_mut("rules").and_then(serde_json::Value::as_array_mut) else { return Ok(()) };
     for respond in rules.iter_mut().filter_map(|r| r.get_mut("respond")) {
-        inline_answer(respond, base)?;
+        inline_answer(respond, base, warnings)?;
         if let Some(sequence) = respond.get_mut("sequence").and_then(serde_json::Value::as_array_mut) {
-            sequence.iter_mut().try_for_each(|a| inline_answer(a, base))?;
+            sequence.iter_mut().try_for_each(|a| inline_answer(a, base, warnings))?;
         }
     }
     Ok(())
 }
 
-fn inline_answer(answer: &mut serde_json::Value, base: &Path) -> Result<()> {
+fn inline_answer(answer: &mut serde_json::Value, base: &Path, warnings: &mut Vec<String>) -> Result<()> {
     let Some(map) = answer.as_object_mut() else { return Ok(()) };
     // Checked before anything is replaced, so the rules check still sees what the file said.
     let rel = match map.get("body_file") {
@@ -233,7 +234,10 @@ fn inline_answer(answer: &mut serde_json::Value, base: &Path) -> Result<()> {
     map.remove("body_file");
     let bytes = std::fs::read(fixture_path(base, &rel)?).with_context(|| format!("read fixture {rel}"))?;
     match serde_json::from_slice::<serde_json::Value>(&bytes) {
-        Ok(json) => map.insert("body".into(), json),
+        Ok(json) => {
+            warnings.extend(std::str::from_utf8(&bytes).ok().and_then(crate::yaml::json_numbers).map(|why| format!("{rel}, {why}")));
+            map.insert("body".into(), json)
+        }
         Err(_) => map.insert(
             "body_text".into(),
             serde_json::Value::String(String::from_utf8(bytes).map_err(|_| anyhow!("fixture {rel} is binary: serve it from the daemon's --rules folder"))?),
@@ -372,6 +376,17 @@ impl Staged {
     }
 }
 
+impl Staged {
+    /// Publish `har`, if it is one and as safe to share as was asked. How many entries it has, or why it was not written.
+    pub fn publish_har(self, har: Option<&Value>, share: bool) -> Result<usize, String> {
+        let har = har.ok_or("the daemon returned no HAR (is it older than this client?)")?;
+        har_problem(har, share).map_or(Ok(()), Err)?;
+        let text = serde_json::to_string_pretty(har).map_err(|e| e.to_string())? + "\n";
+        self.publish(&text).map_err(|e| e.to_string())?;
+        Ok(har["log"]["entries"].as_array().map_or(0, Vec::len))
+    }
+}
+
 impl Drop for Staged {
     fn drop(&mut self) {
         // The temporary name, if it still holds the file made at stage time (unpublished, or a second link to the
@@ -460,13 +475,13 @@ mod tests {
         std::fs::write(dir.join("fixtures/note.txt"), "plain").unwrap();
         let rules = "version: 1\nrules:\n  - id: a\n    match: { path: /a }\n    respond: { status: 200, body_file: fixtures/bills.json }\n  - id: b\n    match: { path: /b }\n    respond:\n      sequence:\n        - { status: 200, body_file: fixtures/note.txt }\n";
         std::fs::write(dir.join("r.yaml"), rules).unwrap();
-        let doc: serde_json::Value = serde_json::from_str(&read_document(&dir.join("r.yaml")).unwrap()).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&read_document(&dir.join("r.yaml")).unwrap().0).unwrap();
         assert_eq!(doc["rules"][0]["respond"]["body"], serde_json::json!({"items": []}));
         assert_eq!(doc["rules"][1]["respond"]["sequence"][0]["body_text"], "plain");
         assert!(!doc.to_string().contains("body_file"));
         // A body_file key that is the app's own data (inside a fixture body, or a match) is left alone.
         std::fs::write(dir.join("data.yaml"), "version: 1\nrules:\n  - id: c\n    match: { path: /c }\n    respond: { status: 200, body: { body_file: not-a-fixture } }\n").unwrap();
-        let data: serde_json::Value = serde_json::from_str(&read_document(&dir.join("data.yaml")).unwrap()).unwrap();
+        let data: serde_json::Value = serde_json::from_str(&read_document(&dir.join("data.yaml")).unwrap().0).unwrap();
         assert_eq!(data["rules"][0]["respond"]["body"]["body_file"], "not-a-fixture");
         // The parsed document is still a valid rules document.
         crate::rules::parse(&doc.to_string()).unwrap();

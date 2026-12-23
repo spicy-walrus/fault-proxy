@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use fault_proxy::ca::Ca;
 use fault_proxy::control::load_or_create_secret;
-use fault_proxy::wireguard::{add_peer, list_peers, server_secret};
+use fault_proxy::wireguard::{add_peer, list_peers, remove_peer, server_secret};
 
 fn dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("fp-first-{name}-{}", std::process::id()));
@@ -85,6 +85,9 @@ fn a_name_that_differs_only_in_its_capitals_never_replaces_a_phone() {
     let why = add_peer(&dir, "phone").unwrap_err().to_string();
     assert!(why.contains("Phone"), "it says which is there: {why}");
     assert_eq!(list_peers(&dir).unwrap(), [first]);
+    assert!(!remove_peer(&dir, "phone").unwrap(), "nor removes one");
+    assert_eq!(list_peers(&dir).unwrap().len(), 1);
+    assert!(remove_peer(&dir, "Phone").unwrap());
 }
 
 #[test]

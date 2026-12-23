@@ -74,8 +74,7 @@ export type QueryMatch =
   | {
       absent: boolean;
     };
-export type FailKind =
-  "reset" | "close" | "hang" | "truncate" | "slow_body" | "malformed" | "tls_alert" | "h2_rst_stream" | "dns_fail";
+export type FailKind = "reset" | "close" | "hang" | "truncate" | "slow_body" | "malformed";
 
 export interface Limits {
   after?: number;
@@ -161,11 +160,8 @@ export interface PointerSet {
 }
 export interface Fail {
   after_bytes?: number | null;
-  alert?: string | null;
   body_text?: string | null;
   bytes_per_sec?: number | null;
-  dns_answer?: string | null;
-  error_code?: string | null;
   for_ms?: number | null;
   kind: FailKind;
 }
@@ -562,7 +558,7 @@ export interface Flow {
    */
   reached?: Reached | null;
   /**
-   * Why a rewrite was skipped or failed.
+   * Why it went as it did, where the outcome alone doesn't say: a rewrite skipped, an answer that can't be made, a connection refused.
    */
   reason?: string;
   /**

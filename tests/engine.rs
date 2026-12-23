@@ -452,8 +452,7 @@ fn mutation_survivors_validation_and_counts() {
     assert_eq!(Count::Range { min: Some(1), max: None }.describe(), "1..");
 
     // Only a whole {name} segment is a placeholder.
-    assert!(!PathPattern::parse("/a/{}").unwrap().matches("/a/x"));
-    assert!(!PathPattern::parse("/a/{x").unwrap().matches("/a/y"));
+    assert!(PathPattern::parse("/a/{}").is_err() && PathPattern::parse("/a/{x").is_err() && PathPattern::parse("/a/x}").is_err());
     assert!(PathPattern::parse("/a/{x}").unwrap().matches("/a/y"));
     assert!(!PathPattern::parse("/a/b/**").unwrap().matches("/a"), "a shorter path never matches");
 }
@@ -1246,4 +1245,95 @@ fn a_dry_run_of_a_question_says_who_answers_it() {
     assert_eq!(said["rules"][0]["verdict"], "not asked: a browser's question meets only rules that name OPTIONS");
     let said = e.explain(&question("/y", &asking("GET")), now);
     assert_eq!(said["result"], "a browser's question before a GET: it goes to the server the GET would go to", "{said}");
+}
+
+#[test]
+fn a_query_is_compared_as_the_app_meant_it() {
+    let matches = |query: &str, sent: &str| {
+        let (mut e, t) = engine(&format!("version: 1\ntargets: [api.example.com]\nrules:\n  - {{ id: r, match: {{ path: /a, query: {{ {query} }} }}, respond: {{ status: 500 }} }}\n"));
+        matches!(e.decide(&Request { query: Some(sent), ..get("/a") }, t), Decision::Rule { .. })
+    };
+    for (query, sent) in [
+        ("q: hello world", "q=hello%20world"),
+        ("q: hello world", "q=hello+world"),
+        ("\"filter[status]\": open", "filter%5Bstatus%5D=open"),
+        ("email: \"a+b@c.example\"", "email=a%2Bb%40c.example"),
+        ("q: é", "q=%C3%A9"),
+        ("\"a b\": { present: true }", "a%20b"),
+        // Written as it is sent, as before.
+        ("q: hello%20world", "q=hello%20world"),
+        ("q: a+b", "q=a+b"),
+        ("q: 100%", "q=100%"),
+        ("q: \"%zz\"", "q=%zz"),
+    ] {
+        assert!(matches(query, sent), "{query} is {sent}");
+    }
+    for (query, sent) in [("q: hello world", "q=hello"), ("q: \"1\"", "q=2&q=1"), ("q: { absent: true }", "%71=1"), ("q: a b", "q=a%252Bb")] {
+        assert!(!matches(query, sent), "{query} is not {sent}");
+    }
+}
+
+#[test]
+fn a_path_that_no_request_can_have_is_refused() {
+    let read = |path: &str| rules::parse(&format!("version: 1\nrules:\n  - {{ match: {{ path: \"{path}\" }}, pass: true }}\n")).map(|_| ()).map_err(|e| e.to_string());
+    for (path, says) in [
+        ("/items/{id}.json", "path_regex"), ("/items/{id}:cancel", "path_regex"), ("/v{n}/x", "path_regex"), ("/items/{}", "path_regex"), ("/a}", "path_regex"),
+        ("/a b", "write /a%20b"), ("/müller/{id}", "write /m%C3%BCller/{id}"),
+    ] {
+        assert!(read(path).as_ref().is_err_and(|e| e.contains(says)), "{path}: {:?}", read(path));
+    }
+    for path in ["/items/{id}", "/items/{item id}", "/a%20b", "/a-b_c.~!$&'()+,;=:@", "/", "/**"] {
+        assert_eq!(read(path), Ok(()), "{path}");
+    }
+}
+
+#[test]
+fn a_limit_left_empty_is_refused() {
+    for (key, rest) in [("times", ""), ("window_ms", ""), ("probability", ""), ("times", ", after: 1")] {
+        let e = rules::parse(&format!("version: 1\nrules:\n  - {{ id: r, match: {{ path: /a }}, limits: {{ {key}: {rest} }}, pass: true }}\n")).unwrap_err().to_string();
+        assert!(e.contains(&format!("r.limits: {key} is empty")), "{e}");
+    }
+    let e = rules::parse("version: 1\nexpect:\n  - { name: once, match: { path: /a }, count: 1, within_ms: }\n").unwrap_err().to_string();
+    assert!(e.contains("expect once: within_ms is empty"), "{e}");
+    assert!(rules::parse_rule(serde_json::json!({"match": {"path": "/a"}, "limits": {"times": null}, "pass": true})).is_err(), "as JSON too");
+}
+
+#[test]
+fn a_number_is_the_same_however_it_is_written() {
+    let holds = |want: &str, got: &str| rules::BodyCheck { equals: Some(serde_json::from_str(want).unwrap()), ..Default::default() }.holds(Some(&serde_json::from_str(got).unwrap()));
+    for (a, b) in [("10", "10.0"), ("-0.0", "0"), ("[1, {\"n\": 2.0}]", "[1.0, {\"n\": 2}]"), ("9007199254740993", "9007199254740993")] {
+        assert!(holds(a, b) && holds(b, a), "{a} is {b}");
+    }
+    for (a, b) in [("10", "10.5"), ("10", "\"10\""), ("9007199254740993", "9007199254740992"), ("[1]", "[1, 1]"), ("{\"a\": 1}", "{\"b\": 1}"), ("{\"a\": 1}", "{\"a\": 1, \"b\": 1}")] {
+        assert!(!holds(a, b) && !holds(b, a), "{a} is not {b}");
+    }
+}
+
+#[test]
+fn chance_repeats_after_a_reset() {
+    let (mut e, t) = engine("version: 1\ntargets: [api.example.com]\nrules:\n  - { id: r, match: { path: /a }, limits: { probability: 0.5 }, respond: { status: 500 } }\n");
+    let run = |e: &mut Engine| (0..40).map(|_| matches!(e.decide(&get("/a"), t), Decision::Rule { .. })).collect::<Vec<_>>();
+    let first = run(&mut e);
+    assert_ne!(run(&mut e), first, "it goes on");
+    e.reset(t);
+    assert_eq!(run(&mut e), first);
+}
+
+#[test]
+fn a_turn_is_given_back_once_and_not_to_the_next_run() {
+    let (mut e, t0) = engine("version: 1\ntargets: [api.example.com]\nrules:\n  - { id: other, match: { path: /b }, respond: { status: 500 } }\n  - { id: r, match: { path: /a }, limits: { times: 1 }, respond: { status: 500 } }\n");
+    let hits = |e: &Engine| e.rules().iter().map(|r| r.hits).collect::<Vec<_>>();
+    let arm = e.arm_of("r").unwrap();
+    e.decide(&get("/b"), t0);
+    e.decide(&get("/a"), t0);
+    assert_eq!(hits(&e), [1, 1]);
+    e.give_back(arm, t0);
+    assert_eq!(hits(&e), [1, 0], "its own, and nobody else's");
+    e.give_back(arm, t0);
+    assert_eq!(hits(&e), [1, 0], "never below none");
+    let t1 = t0 + Duration::from_millis(10);
+    e.reset(t1);
+    e.decide(&get("/a"), t1);
+    e.give_back(arm, t0);
+    assert_eq!(hits(&e), [0, 1], "a late answer from the run before");
 }

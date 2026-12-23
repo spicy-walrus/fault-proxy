@@ -54,10 +54,7 @@ fn unb64_key(s: &str) -> Result<[u8; 32]> {
 }
 
 fn random_key() -> Result<StaticSecret> {
-    use std::io::Read as _;
-    let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(StaticSecret::from(bytes))
+    Ok(StaticSecret::from(crate::private::random()?))
 }
 
 /// One device's tunnel: its keys and address. Stored as `<config>/wireguard/peers/<name>.json` (0600).
@@ -141,7 +138,8 @@ pub fn add_peer(config: &Path, name: &str) -> Result<PeerFile> {
 
 pub fn remove_peer(config: &Path, name: &str) -> Result<bool> {
     let path = peer_file(config, name);
-    if path.exists() {
+    // By the names in the folder: on a Mac's usual file system, `phone` finds the file of `Phone` too.
+    if std::fs::read_dir(wg_dir(config).join("peers")).is_ok_and(|all| all.flatten().any(|e| Some(e.file_name().as_os_str()) == path.file_name())) {
         let _held = crate::private::hold(&wg_dir(config).join("peers")); // or a phone added meanwhile is not in that note
         let last = list_peers(config).map(|peers| last_address(config, &peers));
         std::fs::remove_file(path)?;
@@ -513,7 +511,8 @@ async fn dns(mut udp: impl AsyncRead + AsyncWrite + Unpin, resolver: impl Fn() -
 
 async fn ask(query: &[u8], resolver: SocketAddr) -> Option<Vec<u8>> {
     let upstream = UdpSocket::bind(if resolver.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await.ok()?;
-    upstream.send_to(query, resolver).await.ok()?;
+    upstream.connect(resolver).await.ok()?; // only its answers are heard
+    upstream.send(query).await.ok()?;
     let mut answer = vec![0u8; 4096];
     let n = timeout(Duration::from_secs(3), upstream.recv(&mut answer)).await.ok()?.ok()?;
     answer.truncate(n);
@@ -1049,6 +1048,8 @@ mod tests {
             let mut got = [0; 512];
             let (n, from) = timeout(Duration::from_secs(5), server.recv_from(&mut got)).await.expect("the resolver of now is asked").unwrap();
             assert_eq!(got[..n], query);
+            // Somebody else is quicker: only the one that was asked is heard.
+            UdpSocket::bind("127.0.0.1:0").await.unwrap().send_to(&[66; 40], from).await.unwrap();
             server.send_to(&[answer; 40], from).await.unwrap();
             let n = timeout(Duration::from_secs(5), phone.read(&mut got)).await.expect("answered").unwrap();
             assert_eq!(got[..n], [answer; 40]);

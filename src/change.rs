@@ -75,12 +75,7 @@ pub fn literal(path: &str, any: impl Fn(&str) -> bool) -> Option<String> {
 
 /// Equal, numbers by their value: an editor in JavaScript reads 10.0 as 10, and rounds an integer past 2^53.
 fn alike(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Number(a), Value::Number(b)) => a == b || a.as_f64() == b.as_f64(),
-        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| alike(a, b)),
-        (Value::Object(a), Value::Object(b)) => a.len() == b.len() && a.iter().all(|(k, a)| b.get(k).is_some_and(|b| alike(a, b))),
-        _ => a == b,
-    }
+    crate::rules::alike(a, b, &|a, b| a == b || a.as_f64() == b.as_f64())
 }
 
 /// The integers in `v` that such an editor rounds, by what they are rounded to. None: two of them, so there's no telling.

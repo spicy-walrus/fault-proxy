@@ -230,7 +230,7 @@ pub fn plan(ask: &Ask, s: &Session) -> Result<FailReply, String> {
             })?;
             (format!("gets a {status} from zesty. The real API is not called."), "served", action)
         }
-        What::NoConnection => ("is cut off without an answer. The real API is not called.".into(), "failed:reset", Action::Fail(Fail { kind: FailKind::Reset, after_bytes: None, for_ms: None, bytes_per_sec: None, body_text: None, alert: None, error_code: None, dns_answer: None })),
+        What::NoConnection => ("is cut off without an answer. The real API is not called.".into(), "failed:reset", Action::Fail(Fail { kind: FailKind::Reset, after_bytes: None, for_ms: None, bytes_per_sec: None, body_text: None })),
         What::Slow => {
             let seconds = ask.seconds.ok_or("how many seconds? Name them, such as 3")?;
             if !(0.001..=LONGEST).contains(&seconds) {

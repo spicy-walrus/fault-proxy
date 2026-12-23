@@ -32,6 +32,13 @@ fn status(d: &Decision) -> Option<u16> {
 }
 
 #[test]
+fn a_rule_that_never_applies_is_named_as_the_list_of_rules_names_it() {
+    let (e, _) = engine("version: 1\ntargets: [api.example.com]\nrules:\n  - { match: { path: /a }, block: {} }\n  - { match: { host: b.test }, block: {} }\n");
+    let idle = e.idle_rules();
+    assert!(idle.len() == 1 && idle[0].starts_with(&format!("{}: host b.test", e.rules()[1].id)), "{idle:?}");
+}
+
+#[test]
 fn the_parser_agrees_with_the_schema_on_the_shared_corpus() {
     // The same files scripts/check_schema.py checks against the JSON Schema: examples and valid/ parse,
     // each file in invalid/ (one problem each, mostly) is refused.

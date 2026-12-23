@@ -374,6 +374,34 @@ mod tests {
     }
 
     #[test]
+    fn one_that_ended_is_remembered_until_its_own_name_is_used_again() {
+        let now = Instant::now();
+        let mut s = Sessions::new(&doc(), 1, now).unwrap();
+        for name in ["a", "b"] {
+            let reads = crate::rules::parse(&format!("version: 1\ntargets: [{name}.test]\n")).unwrap();
+            s.create(name, ClientMatch::default(), &reads, None, now).unwrap();
+            s.end(name).unwrap();
+        }
+        assert_eq!((s.missing("a"), s.missing("b")), (format!("no session a. {ENDED}"), format!("no session b. {ENDED}")));
+        // Made again, and this time it reads nothing: its end lets nothing out.
+        s.create("a", ClientMatch::default(), &doc(), None, now).unwrap();
+        s.end("a").unwrap();
+        assert_eq!((s.missing("a"), s.missing("b")), ("no session a".into(), format!("no session b. {ENDED}")));
+    }
+
+    #[test]
+    fn the_last_hundred_that_ended_are_remembered() {
+        let now = Instant::now();
+        let mut s = Sessions::new(&doc(), 1, now).unwrap();
+        let reads = crate::rules::parse("version: 1\ntargets: [a.test]\n").unwrap();
+        for i in 0..=100 {
+            s.create(&format!("s{i}"), ClientMatch::default(), &reads, None, now).unwrap();
+            s.end(&format!("s{i}")).unwrap();
+        }
+        assert_eq!((s.missing("s0"), s.missing("s1")), ("no session s0".into(), format!("no session s1. {ENDED}")));
+    }
+
+    #[test]
     fn idle_sessions_expire_unless_touched_and_default_never_does() {
         let t0 = Instant::now();
         let mut s = Sessions::new(&doc(), 1, t0).unwrap();

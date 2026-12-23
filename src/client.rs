@@ -558,6 +558,22 @@ mod tests {
     }
 
     #[test]
+    fn only_a_zestys_own_refusal_makes_it_a_zesty() {
+        use std::io::{Read as _, Write as _};
+        let own = r#"{"detail": "the secret is in the control-secret file"}"#;
+        for (status, body, zesty) in [("401 Unauthorized", own, true), ("401 Unauthorized", r#"{"detail": "log in first"}"#, false), ("200 OK", own, false)] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                let _ = sock.read(&mut [0; 1024]);
+                let _ = write!(sock, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\r\n{body}");
+            });
+            assert_eq!(is_zesty_now(at), zesty, "{status} {body}");
+        }
+    }
+
+    #[test]
     fn another_zesty_is_named_only_if_one_answers_at_the_usual_address_and_that_is_not_the_one_asked() {
         use std::io::{Read as _, Write as _};
         let zesty = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

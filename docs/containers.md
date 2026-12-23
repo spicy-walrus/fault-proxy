@@ -68,7 +68,7 @@ For an app or a browser that runs on the computer itself, publish the port and h
 ```sh
 docker run -d --rm --name zesty -p 127.0.0.1:8899:8899 -v zesty:/data \
   ghcr.io/spicy-walrus/zesty-fault-proxy:0.5.2 serve --bind 0.0.0.0 --target api.example.com
-curl -fsS -x http://127.0.0.1:8899 -o zesty.crt http://fault-proxy.test/ca.crt    # the certificate to trust
+curl -fsS --retry 9 --retry-delay 1 --retry-all-errors -x http://127.0.0.1:8899 -o zesty.crt http://fault-proxy.test/ca.crt    # the certificate to trust
 docker exec zesty fault-proxy fail GET /v1/bills 503
 ```
 

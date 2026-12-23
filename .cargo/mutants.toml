@@ -48,4 +48,6 @@ exclude_re = [
   "src/device.rs:\\d+:\\d+: (delete ! in attach_locked|replace == with != in attach_locked)",
   # Only a clock that reads exactly the limit, to the nanosecond, would show it.
   "src/start.rs:\\d+:\\d+: replace < with <= in came_up",
+  # It only puts in the usual address, where no test may sit: another_now, which it calls, is tested.
+  "src/client.rs:\\d+:\\d+: replace another -> .* with None",
 ]

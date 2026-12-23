@@ -80,7 +80,9 @@ fn start_puts_it_in_the_background_says_what_it_reads_and_stop_ends_it() {
     let (code, out, err) = h.run(&["stop"]);
     assert_eq!((code, err.as_str()), (Some(0), ""));
     assert!(out.starts_with("Stopped."), "{out}");
-    assert!(!Command::new("/bin/kill").args(["-0", &pid.to_string()]).stderr(Stdio::null()).status().unwrap().success(), "the process is gone");
+    // Z: it has ended, and nobody has collected it, as in a container without an init process.
+    let state = Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap().stdout;
+    assert!(state.trim_ascii().is_empty() || state.trim_ascii().starts_with(b"Z"), "it still runs: {}", String::from_utf8_lossy(&state));
     let (code, out, _) = h.run(&["stop"]);
     assert!(code == Some(0) && out.contains("isn't running"), "{out}");
 }

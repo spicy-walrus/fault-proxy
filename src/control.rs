@@ -1066,7 +1066,10 @@ async fn wait_until(shared: &Shared, name: &str, run: (u64, u64), deadline: Inst
             Ok(mut g) => match g.by_instance_mut(run.0) {
                 None => return problem(StatusCode::CONFLICT, format!("session {name} ended (or was replaced) while waiting")),
                 Some(s) if s.engine.resets != run.1 => return problem(StatusCode::CONFLICT, format!("session {name} was reset while waiting")),
-                Some(s) => look(s),
+                Some(s) => {
+                    s.last_active = Instant::now(); // in use for as long as somebody waits: a caller that has gone drops this
+                    look(s)
+                }
             },
             Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "sessions lock poisoned"),
         };

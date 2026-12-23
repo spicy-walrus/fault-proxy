@@ -35,14 +35,16 @@ that uses `fault-proxy mcp`: [three of its tools have a new name](#what-changed)
 
 ## What changed
 
-- **For agents, after two of them tried the MCP tools for the first time:** `fail` with a path alone means a GET, once, and asks for everything that is missing in one go. A check can be taken back
+- **For agents, after two of them tried the MCP tools for the first time:** `fail` for an error or a delay with a path alone means a GET, once, and asks for everything that is missing in one go. A check can be taken back
   (`rule_disarm` with `check`; on the command line `disarm --check`). `wait_for_flow` gives the rows, and on a time-out says what came instead. `rule_list` says what each rule matches and does,
   `status` is shorter, `flows_list` leaves out what passed by unread unless asked with `all`, and `rules_lint` can show the whole format of a rules document. A script that reads `flows` as
   numbers from `wait_for_flow` must read `flows[].id` now. The API keeps the numbers, with `rows` beside them.
-- **`fail` with a path and no method** used to hold for every method until undone. It fails the next GET now; where the session lets some writes through, it asks for the method.
-- **Every armed rule says what it still does,** in one sentence, and who armed it, in the API and in `rule_list`.
+- **`fail` with an error or `slow`, a path and no method** used to hold for every method until undone. It is for the next GET now; where the session lets some writes through, it asks for the method.
+- **Every armed rule says what it still does,** in one sentence, who armed it, and whether a write can reach the real API once it is undone, in the API and in `rule_list`.
+- **A path with a line break or another control character** is refused, also between `{` and `}`.
 - **A request without an answer yet** shows: `waiting` in the API and in `flows_list`, a line from `flows` on the command line.
-- **`slow_body` counts as served when its body has ended.** Until then it reads `failed:slow_body-pending`, so a `wait-flow` returns later than before.
+- **`fail --method M`,** for programs that build the command: among the words, a method called `login` is the fault of that name.
+- **`slow_body` counts as served when its body has ended.** Until then it reads `failed:slow_body-pending`, so a `wait-flow` returns later than before. One that was broken off reads `failed:slow_body-incomplete`.
 - **A `body` that is a text, with a `content-type` that isn't JSON,** goes out as it is. It used to arrive in quotes.
 - **MCP:** `fault_status`, `fault_delay` and `fault_connection` are gone; `fail` takes their place, `mock_response` and `rule_arm` do the rest. A call to an old one is an error that
   says so.

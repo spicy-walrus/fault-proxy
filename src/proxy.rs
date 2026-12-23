@@ -918,7 +918,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 let recorded = shared.record(session, flow(Some(resp.status().as_u16()), outcome, Some(&rule_id)), started);
                 match recorded {
                     // A drip, streamed: 100 ms before the first slice, then the rate (even below 10 bytes a second).
-                    Some(id) if !bodyless => Ok(sent_slowly(resp, f.bytes_per_sec.unwrap_or(1), Duration::from_millis(100), &shared, (session, id, started), ["failed:slow_body-pending", "failed:slow_body", "failed:slow_body"])),
+                    Some(id) if !bodyless => Ok(sent_slowly(resp, f.bytes_per_sec.unwrap_or(1), Duration::from_millis(100), &shared, (session, id, started), ["failed:slow_body-pending", "failed:slow_body", "failed:slow_body-incomplete"])),
                     _ => Ok(resp),
                 }
             }
@@ -992,7 +992,10 @@ fn fail_name(kind: FailKind) -> &'static str {
 /// Build a local answer. `body_file` is read from the rules folder and may not leave it.
 pub fn respond(answer: &Answer, rules_dir: &Path) -> Result<Response> {
     // Text for a page or a script, not a JSON string in quotes.
-    let own_type = answer.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).is_some_and(|(_, v)| !v.to_ascii_lowercase().contains("json"));
+    let own_type = answer.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).is_some_and(|(_, v)| {
+        let kind = v.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+        !(kind.ends_with("/json") || kind.ends_with("+json"))
+    });
     let (body, default_type) = if let Some(Value::String(t)) = answer.body.as_ref().filter(|_| own_type) {
         (Bytes::from(t.clone()), "text/plain; charset=utf-8")
     } else if let Some(v) = &answer.body {

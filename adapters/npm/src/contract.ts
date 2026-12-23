@@ -679,9 +679,13 @@ export interface ArmedRule {
   by?: string;
   hits: number;
   id: string;
+  /**
+   * With `real_after`: why, in a sentence to ask with.
+   */
+  if_undone?: string;
   matches: number;
   /**
-   * It answers a write itself that the session would let through: once it is disarmed, such a write may be real.
+   * Once it is disarmed, a write may reach the real API: ask before.
    */
   real_after?: boolean;
   remaining: number | null;
@@ -834,9 +838,13 @@ export interface RuleStatus {
   by?: string;
   hits: number;
   id: string;
+  /**
+   * With `real_after`: why, in a sentence to ask with.
+   */
+  if_undone?: string;
   matches: number;
   /**
-   * It answers a write itself that the session would let through: once it is disarmed, such a write may be real.
+   * Once it is disarmed, a write may reach the real API: ask before.
    */
   real_after?: boolean;
   remaining: number | null;
@@ -858,6 +866,10 @@ export interface SessionReply {
   capture_bodies: boolean;
   client: ClientMatch;
   expectations: ExpectationResult[];
+  /**
+   * Why not to disarm all of them unasked: a write may reach the real API then. Absent otherwise.
+   */
+  if_all_undone?: string;
   name: string;
   no_cache: boolean;
   rules: RuleStatus[];

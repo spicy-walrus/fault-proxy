@@ -213,7 +213,12 @@ impl FlowLog {
 
     /// The requests without an answer, oldest first, 100 at most.
     pub fn waiting(&self) -> Vec<Waiting> {
-        self.waiting.iter().take(100).map(|(t, w)| Waiting { waiting_ms: t.elapsed().as_millis() as u64, ..w.clone() }).collect()
+        self.waiting_since(|_| true)
+    }
+
+    /// Those of them that started when `meant` says.
+    pub fn waiting_since(&self, meant: impl Fn(Instant) -> bool) -> Vec<Waiting> {
+        self.waiting.iter().filter(|(t, _)| meant(*t)).take(100).map(|(t, w)| Waiting { waiting_ms: t.elapsed().as_millis() as u64, ..w.clone() }).collect()
     }
 
     pub fn record(&mut self, f: NewFlow, started: Instant) -> u64 {
@@ -352,7 +357,12 @@ impl FlowLog {
 
     /// Whether `f`'s request started at or after `mark` (see `mark`).
     pub fn started_after(&self, f: &Flow, mark: u64) -> bool {
-        mark == 0 || f.started.is_some_and(|t| t >= *epoch() + std::time::Duration::from_nanos(mark))
+        mark == 0 || f.started.is_some_and(|t| self.is_after(t, mark))
+    }
+
+    /// The same for a request without a row.
+    pub fn is_after(&self, started: Instant, mark: u64) -> bool {
+        mark == 0 || started >= *epoch() + std::time::Duration::from_nanos(mark)
     }
 
     /// The flows, oldest first, without copying them.

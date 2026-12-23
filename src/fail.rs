@@ -292,7 +292,7 @@ pub fn plan(ask: &Ask, s: &Session) -> Result<FailReply, String> {
     if ask.arm && !guessed.is_empty() {
         return Err("a guess is only to look at: send it with arm: false, then arm it with every value named".into());
     }
-    Ok(FailReply { note: [&[format!("{}{more}", crate::says::says(&rule, times, None))][..], &ahead, &[then], &Vec::from_iter(get.then(|| ONLY_GET.to_string()))].concat().join(" "), until_undone: times.is_none(), outcome, guessed, matching: Matching { count, of }, warnings, rule, place, id: None, arm: None })
+    Ok(FailReply { note: crate::says::plain(&[&[format!("{}{more}", crate::says::says(&rule, crate::says::Now { left: times, ..Default::default() }))][..], &ahead, &[then], &Vec::from_iter(get.then(|| ONLY_GET.to_string()))].concat().join(" ")), until_undone: times.is_none(), outcome, guessed, matching: Matching { count, of }, warnings, rule, place, id: None, arm: None })
 }
 
 const ONLY_GET: &str = "Only a GET: name the method if you mean another.";
@@ -478,7 +478,7 @@ mod tests {
             (&reads, json!({"what": "slow", "seconds": 0.5}), format!("Every request to api.example.com gets its real answer 0.5 s late. A write gets a 403 at once: this session blocks it. {HELD}"), None),
             (&pays, json!({"what": "slow", "method": "POST", "path": "/v1/payments", "seconds": 3}), "The next POST /v1/payments on api.example.com gets its real answer 3 s late. A write really happens there. The one after that gets the real answer.".into(), Some(1)),
             (&reads, json!({"what": "payment", "method": "put", "path": "/v1/payments"}), format!("Every PUT /v1/payments on api.example.com gets a 402 from fault-proxy. {REAL} {HELD} After that, this session blocks writes with a 403."), None),
-            (&reads, json!({"what": "empty-list", "method": "get", "path": "/v1/bills", "list": "bills"}), "The next GET /v1/bills on api.example.com gets the real answer with nothing in bills. A total beside it stays as it is. The one after that gets the real answer.".into(), Some(1)),
+            (&reads, json!({"what": "empty-list", "method": "get", "path": "/v1/bills", "list": "bills"}), "The next GET /v1/bills on api.example.com gets the real answer with nothing in bills, if that is a 200. A total beside it stays as it is. The one after that gets the real answer.".into(), Some(1)),
         ] {
             let p = ask(all, v.clone()).unwrap_or_else(|e| panic!("{v}: {e}"));
             assert_eq!((p.note.as_str(), p.rule.limits.times, p.until_undone), (note.as_str(), times, times.is_none()), "{v}");
@@ -606,7 +606,7 @@ mod tests {
         let bare = session(ONE, &[], Some(("/v1/bills", json!([1, 2]))));
         assert!(ask(&bare, json!({"what": "empty-list", "path": "/v1/bills", "arm": false})).unwrap_err().contains("which list?"), "not unasked");
         let p = guess(&bare).unwrap();
-        assert!(p.guessed["list"] == "" && p.note.contains("with nothing in the list."), "{}", p.note);
+        assert!(p.guessed["list"] == "" && p.note.contains("with nothing in the list, if"), "{}", p.note);
         assert!(guess(&session(ONE, &[], Some(("/v1/other", json!([1]))))).unwrap_err().contains("capture on"), "another path's answer says nothing");
         let no_list = session(ONE, &[], Some(("/v1/bills", json!({"a": 1}))));
         assert!([guess(&no_list).map(|_| ()), set(&no_list, json!("a")).map(|_| ())].iter().all(|r| r.as_ref().unwrap_err().ends_with("has no list")));

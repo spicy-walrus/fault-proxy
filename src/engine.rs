@@ -10,7 +10,7 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::says::Spent;
+use crate::says::{Now, Spent, Writes, plain, says};
 use crate::rules::{
     Action, Answer, BodyCheck, Count, Destination, Document, Expectation, Forward, HeaderMatch, Match, PathPattern, QueryMatch, Rule, WriteAllowance, climbs, host_matches,
 };
@@ -315,9 +315,12 @@ pub struct RuleStatus {
     /// It does nothing any more: its `times` are used up, or its `window_ms` is over.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub spent: bool,
-    /// It answers a write itself that the session would let through: once it is disarmed, such a write may be real.
+    /// Once it is disarmed, a write may reach the real API: ask before.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub real_after: bool,
+    /// With `real_after`: why, in a sentence to ask with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub if_undone: Option<String>,
 }
 
 /// A new arming token: unique for the daemon's life (across sessions), so it names one arming of one rule.
@@ -382,6 +385,16 @@ fn kept_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// That these hosts are no longer read, if there are any.
+fn unread(hosts: &[&str]) -> Option<String> {
+    let (first, last) = match hosts {
+        [] => return None,
+        [one] => return Some(plain(&format!("{one} is no longer read, so its writes can reach the real API."))),
+        [first @ .., last] => (first.join(", "), last),
+    };
+    Some(plain(&format!("{first} and {last} are no longer read, so their writes can reach the real API.")))
+}
+
 /// Whether two rules made from flows are for the same request. A trailing dot or capitals name the same host.
 fn same_request(a: &Match, b: &Match) -> bool {
     let rest = |m: &Match| Match { host: None, ..m.clone() };
@@ -418,7 +431,7 @@ pub fn lets_go_on(action: &Action) -> bool {
     contacts_backend(action) && reroute(action).is_none()
 }
 
-fn methods(m: &crate::rules::Methods) -> &[String] {
+pub(crate) fn methods(m: &crate::rules::Methods) -> &[String] {
     match m {
         crate::rules::Methods::One(m) => std::slice::from_ref(m),
         crate::rules::Methods::Many(m) => m,
@@ -581,29 +594,84 @@ impl Engine {
 
     pub fn rules(&self) -> Vec<RuleStatus> {
         let now = Instant::now();
-        let status = |r: &Armed| {
+        let status = |(i, r): (usize, &Armed)| {
             let remaining = r.rule.limits.times.map(|t| t.saturating_sub(r.hits));
             let spent = match r.skip(now) {
-                Some(Skip::UsedUp) => Some(Spent::UsedUp),
+                _ if remaining == Some(0) => Some(Spent::UsedUp),
                 Some(Skip::Expired) => Some(Spent::Expired),
                 _ => None,
             };
-            let m = &r.rule.matcher;
-            let instead = !contacts_backend(&r.rule.action) || reroute(&r.rule.action).is_some();
-            let writes = m.method.as_ref().is_none_or(|ms| methods(ms).iter().any(|m| is_write(m)));
+            let if_undone = self.if_undone(i, spent.is_some());
+            let before = if spent.is_some() { Vec::new() } else { self.rules[..i].iter().filter(|o| o.may_share(&r.rule.matcher, now)).map(|o| o.id.as_str()).collect() };
             RuleStatus {
                 id: r.id.clone(),
                 arm: r.arm,
                 matches: r.matches,
                 hits: r.hits,
                 remaining,
-                says: crate::says::says(&r.rule, remaining, spent),
+                says: says(&r.rule, Now { left: remaining, hits: r.hits, spent, writes: self.writes(&r.rule), before, unseen: self.unseen(&r.rule.matcher) }),
                 by: r.by.clone(),
                 spent: spent.is_some(),
-                real_after: spent.is_none() && instead && writes && self.write_may_pass(m),
+                real_after: if_undone.is_some(),
+                if_undone,
             }
         };
-        self.rules.iter().map(status).collect()
+        self.rules.iter().enumerate().map(status).collect()
+    }
+
+    /// What is certain about the writes that `rule` sends on.
+    fn writes(&self, rule: &Rule) -> Writes {
+        let m = &rule.matcher;
+        if !contacts_backend(&rule.action) || m.method.as_ref().is_some_and(|ms| !methods(ms).iter().any(|m| is_write(m))) {
+            Writes::Fine
+        } else if self.write_may_go(m, reroute(&rule.action).as_ref()) {
+            Writes::Perhaps
+        } else {
+            Writes::Blocked
+        }
+    }
+
+    /// Why no request ever gets to a rule for `m`.
+    fn unseen(&self, m: &Match) -> Option<String> {
+        match &m.host {
+            Some(h) if !self.targets.is_empty() && !self.targets.iter().any(|t| host_matches(t, h) || host_matches(h, t)) => Some(format!("{h} is no target of this session")),
+            None if self.targets.is_empty() && !self.rules.iter().any(|r| r.rule.matcher.host.is_some()) => Some("neither it nor its session names a host".into()),
+            _ => None,
+        }
+    }
+
+    /// The hosts that are read only because one of these rules names them: without targets, a rule makes its host one.
+    fn held_by(&self, gone: impl Fn(usize) -> bool) -> Vec<&str> {
+        if !self.targets.is_empty() {
+            return Vec::new();
+        }
+        let gone = &gone;
+        let named = |keep: bool| self.rules.iter().enumerate().filter(move |(i, _)| gone(*i) != keep).filter_map(|(_, r)| r.rule.matcher.host.as_deref());
+        let stay: Vec<&str> = named(true).collect();
+        let mut hosts: Vec<&str> = named(false).filter(|h| !stay.iter().any(|s| s.eq_ignore_ascii_case(h) || host_matches(s, h))).collect();
+        hosts.sort_unstable();
+        hosts.dedup();
+        hosts
+    }
+
+    /// What disarming the `i`th rule can let out. More rather than less: another rule may still answer such a write.
+    fn if_undone(&self, i: usize, spent: bool) -> Option<String> {
+        let r = &self.rules[i].rule;
+        let keeps = !contacts_backend(&r.action) || reroute(&r.action).is_some();
+        let writes = r.matcher.method.as_ref().is_none_or(|ms| methods(ms).iter().any(|m| is_write(m)));
+        unread(&self.held_by(|j| j == i)).or_else(|| (!spent && keeps && writes && self.write_may_pass(&r.matcher)).then(|| "A write like it can reach the real API.".into()))
+    }
+
+    /// The same for all rules at once: each alone may leave a host read that all together do not.
+    pub fn if_all_undone(&self) -> Option<String> {
+        let now = Instant::now();
+        let any = || (0..self.rules.len()).any(|i| self.if_undone(i, matches!(self.rules[i].skip(now), Some(Skip::UsedUp | Skip::Expired))).is_some());
+        unread(&self.held_by(|_| true)).or_else(|| any().then(|| "Writes they answer can reach the real API.".into()))
+    }
+
+    /// The same for the rule `id`.
+    pub fn if_disarmed(&self, id: &str) -> Option<String> {
+        self.rules().into_iter().find(|r| r.id == id)?.if_undone
     }
 
     /// Say who armed these.

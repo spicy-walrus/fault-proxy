@@ -2247,13 +2247,19 @@
           "id": {
             "type": "string"
           },
+          "if_undone": {
+            "description": "With `real_after`: why, in a sentence to ask with.",
+            "type": [
+              "string"
+            ]
+          },
           "matches": {
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
           "real_after": {
-            "description": "It answers a write itself that the session would let through: once it is disarmed, such a write may be real.",
+            "description": "Once it is disarmed, a write may reach the real API: ask before.",
             "type": "boolean"
           },
           "remaining": {
@@ -3482,13 +3488,19 @@
           "id": {
             "type": "string"
           },
+          "if_undone": {
+            "description": "With `real_after`: why, in a sentence to ask with.",
+            "type": [
+              "string"
+            ]
+          },
           "matches": {
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
           "real_after": {
-            "description": "It answers a write itself that the session would let through: once it is disarmed, such a write may be real.",
+            "description": "Once it is disarmed, a write may reach the real API: ask before.",
             "type": "boolean"
           },
           "remaining": {
@@ -3752,13 +3764,19 @@
           "id": {
             "type": "string"
           },
+          "if_undone": {
+            "description": "With `real_after`: why, in a sentence to ask with.",
+            "type": [
+              "string"
+            ]
+          },
           "matches": {
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
           "real_after": {
-            "description": "It answers a write itself that the session would let through: once it is disarmed, such a write may be real.",
+            "description": "Once it is disarmed, a write may reach the real API: ask before.",
             "type": "boolean"
           },
           "remaining": {
@@ -3802,6 +3820,12 @@
           "$ref": "#/$defs/ExpectationResult"
         },
         "type": "array"
+      },
+      "if_all_undone": {
+        "description": "Why not to disarm all of them unasked: a write may reach the real API then. Absent otherwise.",
+        "type": [
+          "string"
+        ]
       },
       "name": {
         "type": "string"

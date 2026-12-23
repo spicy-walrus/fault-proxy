@@ -233,7 +233,8 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
     A daemon of another version is named.
 116. An agent sees which requests have no answer yet and which rule they met, gets the rows it waited for, and on a time-out what came instead. A
     reset or a cut connection leaves nothing waiting. No header value or body of a rule is in `rule_list`.
-119. Each armed rule says what it still does and who armed it, whether it is spent, and whether undoing it lets a write out. The first sentence of `fail` is the
+119. Each armed rule says what it still does and who armed it, whether it is spent, and whether undoing it, or all of them, lets a write out. It promises nothing that another rule, the write block or an entry of
+    `allow_writes` can change, and stays on one line whatever is in the rule. The first sentence of `fail` is the
     same one. No value of a header, query or body is in it, and the name of who armed it is in no flow or HAR.
 117. An expectation can be taken back by its name, but not in a session that records a saved run.
 118. The format that `rules_lint` shows is a document that works.

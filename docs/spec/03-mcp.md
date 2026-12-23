@@ -65,7 +65,7 @@ Client config example (Claude Code / Codex):
 |---|---|---|
 | `rule_arm` | — | Arm a full rule ([01 Rules](01-rules.md)); `position: first\|last` |
 | `rule_list` | read-only | Armed rules in the order they are tried: what each still does in a sentence, who armed it, its hits and remaining uses ([the fields](02-control-api.md#what-each-rule-does-and-whose-it-is)). No values of headers and no bodies: those can be large or private, and don't belong in an agent's context. The [control API](02-control-api.md#reading-a-rule-back) returns it |
-| `rule_disarm` | idempotent | A rule by its `id`, or a check by its name: `{check}`. A session that records a saved run keeps its checks |
+| `rule_disarm` | idempotent | A rule by its `id`, or the checks of a name: `{check}` → `count`. A `note` in the reply says when a write can reach the real API now. A session that records a saved run keeps its checks |
 | `rule_disarm_all` | destructive, idempotent | Every rule in the session → `count`, and how many `checks` stay |
 | `scenario_arm` | — | Arm a rules document given as text `{document}` → the armed ids and `warnings` (what it won't do in this running session) |
 | `rules_lint` | read-only | Validate a rules document given as text: its problems, or valid with rule and expectation counts. With problems, or for an empty document, also `format`: a document that shows all there is |
@@ -100,7 +100,7 @@ To edit one real answer you have seen: `change_answer`. To give a real answer ag
 | Tool | Hints | Purpose |
 |---|---|---|
 | `flow_mark` | read-only | A mark in the session's time: take it right before an action, then pass it as `after` to `wait_for_flow` |
-| `wait_for_flow` | read-only | Block until flows with a final outcome match `{rule?, host?, status?, outcome?, path?, method?, since?, after?, count?, timeout_ms?}` (`after`: only requests started after a `flow_mark`): the fault was served by that rule, or the retry forwarded. Counts from the last arm or reset. Gives their rows, and on a time-out what came instead. Do this before describing the UI. With `{match, count?, timeout_ms?}` instead: until such requests have arrived, also ones still held or unanswered; `match` is as in [rules](01-rules.md#match), so it can look at headers, query and body |
+| `wait_for_flow` | read-only | Block until flows with a final outcome match `{rule?, host?, status?, outcome?, path?, method?, since?, after?, count?, timeout_ms?}` (`after`: only requests started after a `flow_mark`): the fault was served by that rule, or the retry forwarded. Counts from the last arm or reset. Gives their rows (the newest 20, also when `matched` is more), and on a time-out what came instead. Do this before describing the UI. With `{match, count?, timeout_ms?}` instead: until such requests have arrived, also ones still held or unanswered; `match` is as in [rules](01-rules.md#match), so it can look at headers, query and body |
 | `expect_add` | — | Add expectations ([01 Rules](01-rules.md#expectations)). They count from now on; `rule_disarm` takes one back |
 | `verify` | read-only | Check expectations now; counts and pass/fail only. `passed` is null without any |
 

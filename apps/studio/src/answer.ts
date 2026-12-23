@@ -24,6 +24,9 @@ export interface Change {
 }
 export type NotChanged = { why: "ended" | "gone" | "rows" | "refused" } | { why: "held"; by: string } | { why: "hidden"; places: string[] };
 
+/** Whether closing the sheet would lose something the person did there. */
+export const begun = (edits: number, notJson: boolean, status: number | null) => edits > 0 || notJson || status !== null;
+
 /** Whether the daemon can change the next answer to a request like this one: a read needs one that the API gave. */
 export const changeable = (f: Flow) => !!f.method && !!f.path && f.status !== null && (isWrite(f.method) || ["forwarded", "rerouted", "throttled"].includes(f.outcome));
 

@@ -30,6 +30,15 @@ pub struct FlowId {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ShowPerson {
+    /// One request, by its flow id.
+    pub flow: Option<u64>,
+    /// Or a search: words in the path, method, status or outcome.
+    pub search: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct FlowGet {
     /// A flow id from flows_list.
     pub flow: u64,
@@ -528,6 +537,11 @@ impl FaultProxyMcp {
         let binary = std::env::current_exe().unwrap_or_default();
         let checks = crate::doctor::run(&crate::client::config_dir(), Ok(&self.client), &binary).await;
         Ok(CallToolResult::structured(crate::doctor::as_json(checks)))
+    }
+
+    #[tool(description = "Show the person this session in zesty Studio, the app beside you: one flow, or a search. For what they should look at themselves, not for each step. `listening` 0: nobody got it.", annotations(open_world_hint = false))]
+    async fn show(&self, Parameters(p): Parameters<ShowPerson>) -> Result<CallToolResult, McpError> {
+        self.api("POST", "/v1/show", Some(json!(crate::show::Show { session: self.current(), flow: p.flow, search: p.search }).to_string())).await
     }
 
     #[tool(description = "One flow by id, with a cURL command for its method and path (the query, headers and body are never kept, so add what the API needs).", annotations(read_only_hint = true, open_world_hint = false))]

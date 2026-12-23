@@ -23,15 +23,19 @@ pub struct Event {
     pub data: Value,
 }
 
-/// Pass a session's events on until it ends, the session is gone or nobody listens (`send` says no). A lost
+/// The path of a session's stream.
+pub fn flows(session: &str) -> String {
+    format!("/v1/sessions/{session}/flows/stream")
+}
+
+/// Pass the events of the stream at `path` on until it ends, its session is gone or nobody listens (`send` says no). A lost
 /// connection is opened again after `retry`, from the last event received, and so is a refused one: `client` is asked each
 /// time, as the secret may be another by then.
-pub async fn relay(client: impl Fn() -> Client, session: &str, mut send: impl FnMut(Event) -> bool, silence: Duration, retry: Duration) {
-    let path = format!("/v1/sessions/{session}/flows/stream");
+pub async fn relay(client: impl Fn() -> Client, path: &str, mut send: impl FnMut(Event) -> bool, silence: Duration, retry: Duration) {
     let own = |event: &str| Event { event: event.into(), data: Value::Null };
     let mut last = None;
     loop {
-        match tokio::time::timeout(silence, client().stream(&path, last)).await {
+        match tokio::time::timeout(silence, client().stream(path, last)).await {
             Ok(Ok((404, _))) => {
                 send(own("missing"));
                 return;
@@ -84,7 +88,7 @@ pub async fn print(client: &Client, session: &str, filter: FlowFilter, json: boo
         result = printer.event(&e);
         result.is_ok()
     };
-    relay(|| client.clone(), session, send, SILENCE, RETRY).await;
+    relay(|| client.clone(), &flows(session), send, SILENCE, RETRY).await;
     match result {
         Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == ErrorKind::BrokenPipe) => Ok(()),
         other => other,
@@ -191,7 +195,7 @@ mod tests {
             told.push(if e.data.is_null() { e.event } else { format!("{} {}", e.event, e.data) });
             told.len() < wanted
         };
-        tokio::time::timeout(Duration::from_secs(5), relay(|| client.clone(), "phone", send, Duration::from_millis(300), Duration::from_millis(10))).await.expect("it stops");
+        tokio::time::timeout(Duration::from_secs(5), relay(|| client.clone(), &flows("phone"), send, Duration::from_millis(300), Duration::from_millis(10))).await.expect("it stops");
         (told, tokio::time::timeout(Duration::from_secs(5), server).await.expect("it asks for every reply").unwrap())
     }
 

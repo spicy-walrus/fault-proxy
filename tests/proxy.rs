@@ -2808,6 +2808,62 @@ async fn a_flow_stream_needs_the_secret_and_refuses_what_it_does_not_know() {
     assert!(health["features"].as_array().unwrap().contains(&"flow_stream".into()), "{health}");
 }
 
+// ---- what an agent shows in zesty Studio ----
+
+/// A window that lets agents show things: it listens from when this returns.
+async fn window(h: &Harness) -> tokio::io::BufReader<TcpStream> {
+    use tokio::io::AsyncBufReadExt as _;
+    let mut sock = TcpStream::connect(h.control_addr).await.unwrap();
+    sock.write_all(b"GET /v1/show/stream HTTP/1.0\r\nAuthorization: Bearer test-secret\r\n\r\n").await.unwrap();
+    let mut reader = tokio::io::BufReader::new(sock);
+    let mut line = String::new();
+    while line != "\r\n" {
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+    }
+    reader
+}
+
+#[tokio::test]
+async fn what_an_agent_shows_reaches_the_windows_that_listen_and_the_agent_hears_how_many() {
+    use serde_json::json;
+    use tokio::io::AsyncBufReadExt as _;
+    let h = harness(TARGET, false).await;
+    let mut agent = Agent::new(&h).await;
+    https(&h, &h.proxy_ca, &get("/v1/json")).await.unwrap();
+    let id = agent.call("flows_list", json!({"path": "/v1/json"})).await.unwrap()["flows"][0]["id"].clone();
+    let nobody = agent.call("show", json!({"flow": id})).await.unwrap();
+    assert!(nobody["listening"] == 0 && nobody["note"].as_str().unwrap().starts_with("nothing was shown"), "{nobody}");
+
+    // A window that opens later hears nothing of it, and nobody's show doesn't make the next one wait.
+    let mut first = window(&h).await;
+    let second = window(&h).await;
+    let sent = agent.call("show", json!({"flow": id})).await.unwrap();
+    assert!(sent["listening"] == 2 && sent["note"].as_str().unwrap().contains("doesn't mean that anybody saw it"), "{sent}");
+    let (mut event, mut data) = (String::new(), String::new());
+    first.read_line(&mut event).await.unwrap();
+    first.read_line(&mut data).await.unwrap();
+    let started = h.control.ok("GET", "/v1/sessions/default", None).await.unwrap()["started_ms"].clone();
+    assert!(started.is_u64());
+    assert_eq!((event.trim(), serde_json::from_str::<serde_json::Value>(data.strip_prefix("data: ").unwrap()).unwrap()), ("event: show", json!({"session": "default", "started_ms": started, "flow": id})));
+
+    let soon = agent.call("show", json!({"search": "json"})).await.unwrap_err();
+    assert!(soon.contains("less than 3 seconds ago"), "{soon}");
+    drop(second);
+    tokio::time::sleep(Duration::from_millis(3100)).await;
+    assert_eq!(agent.call("show", json!({"search": "json"})).await.unwrap()["listening"], 1, "a window that closed doesn't count");
+
+    for (args, why) in [(json!({"flow": 999}), "no flow 999"), (json!({"flow": id, "search": "x"}), "not both"), (json!({"search": " "}), "1 to 100"), (json!({"search": "a\nb"}), "one line"), (json!({"search": "a\u{2028}b"}), "one line"), (json!({"search": "a\u{2029}b"}), "one line"), (json!({"search": "x".repeat(101)}), "1 to 100"), (json!({"text": "<b>"}), "has no argument `text`")] {
+        let no = agent.call("show", args.clone()).await.unwrap_err();
+        assert!(no.contains(why), "{args}: {no}");
+    }
+    let gone = h.control.call("POST", "/v1/show", Some(r#"{"session":"nope"}"#)).await.unwrap();
+    assert_eq!(gone.0, 404);
+    let stranger = Client::new(h.control_addr, "wrong".into());
+    assert_eq!(stranger.call("POST", "/v1/show", Some(r#"{"session":"default"}"#)).await.unwrap().0, 401);
+    assert_eq!(stranger.call("GET", "/v1/show/stream", None).await.unwrap().0, 401);
+}
+
 // ---- saved runs [34-38] ----
 
 const SAVED: &str = "version: 1

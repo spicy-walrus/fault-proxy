@@ -3958,6 +3958,61 @@
     "title": "SessionsReply",
     "type": "object"
   },
+  "ShowEvent": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "The `show` event of `/v1/show/stream`.",
+    "properties": {
+      "flow": {
+        "format": "uint64",
+        "minimum": 0,
+        "type": [
+          "integer"
+        ]
+      },
+      "search": {
+        "description": "Words to find in a path, method, status or outcome.",
+        "type": [
+          "string"
+        ]
+      },
+      "session": {
+        "type": "string"
+      },
+      "started_ms": {
+        "description": "When that session started, as its own `started_ms`: one made later under the same name counts its flows from 1 again.",
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "session",
+      "started_ms"
+    ],
+    "title": "ShowEvent",
+    "type": "object"
+  },
+  "ShowReply": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "listening": {
+        "description": "How many listened to the stream and were sent it.",
+        "format": "uint",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "note": {
+        "description": "What that means, in words.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "listening",
+      "note"
+    ],
+    "title": "ShowReply",
+    "type": "object"
+  },
   "SimulatorDetached": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "description": "What undoing did: the service, and what a person should know (a setting left as it is, or an address that stays).",

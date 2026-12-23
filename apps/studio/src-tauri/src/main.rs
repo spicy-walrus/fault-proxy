@@ -50,11 +50,26 @@ fn watch(session: String, to: Channel<Event>, watching: tauri::State<'_, Watchin
     if let Some(last) = current.take() {
         last.abort();
     }
-    *current = Some(tauri::async_runtime::spawn(async move { follow::relay(client, &session, page(|e| to.send(e).is_ok()), follow::SILENCE, follow::RETRY).await }));
+    *current = Some(tauri::async_runtime::spawn(async move { follow::relay(client, &follow::flows(&session), page(|e| to.send(e).is_ok()), follow::SILENCE, follow::RETRY).await }));
     Ok(())
 }
 
-/// What the page is told of a session's stream. A refused secret is no news to it: the next try reads the file again.
+/// The stream of what agents show. Without it the daemon tells them that nobody is listening.
+#[derive(Default)]
+struct Agents(Mutex<Option<tauri::async_runtime::JoinHandle<()>>>);
+
+/// Let agents show things in this window, or not.
+#[tauri::command]
+fn agents(on: bool, to: Channel<Event>, agents: tauri::State<'_, Agents>) -> Result<(), String> {
+    let mut current = agents.0.lock().map_err(|e| e.to_string())?;
+    if let Some(last) = current.take() {
+        last.abort();
+    }
+    *current = on.then(|| tauri::async_runtime::spawn(async move { follow::relay(client, "/v1/show/stream", page(|e| to.send(e).is_ok()), follow::SILENCE, follow::RETRY).await }));
+    Ok(())
+}
+
+/// What the page is told of a stream. A refused secret is no news to it: the next try reads the file again.
 fn page(send: impl Fn(Event) -> bool) -> impl FnMut(Event) -> bool {
     move |e| e.event == "refused" || send(e)
 }
@@ -471,6 +486,7 @@ fn main() {
     let zoom = Mutex::new(1.0);
     tauri::Builder::default()
         .manage(Watching::default())
+        .manage(Agents::default())
         .menu(menu)
         .on_menu_event(move |app, event| {
             let Some(window) = app.get_webview_window("main") else { return };
@@ -494,7 +510,7 @@ fn main() {
             app.manage(Faults { journal: Mutex::new(journal), ..Default::default() });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![daemon, watch, check, arm, undo, left, close, stay, editing, about, answer::answer, answer::compare, answer::keep, answer::change])
+        .invoke_handler(tauri::generate_handler![daemon, watch, agents, check, arm, undo, left, close, stay, editing, about, answer::answer, answer::compare, answer::keep, answer::change])
         .build(tauri::generate_context!())
         .expect("zesty Studio could not start")
         .run(|app, event| {
@@ -582,6 +598,28 @@ pub(crate) mod tests {
         // An error there is no reason to lose the daemon.
         let (daemon, _) = answered(vec![(200, health(&["flow_stream"])), (500, json!({"error": "x"})), (500, json!({}))], async |c| find(&c, Duration::from_secs(5)).await);
         assert!(matches!(daemon, Daemon::Connected { devices, counts, .. } if devices.is_empty() && counts.is_empty()));
+    }
+
+    #[test]
+    fn what_agents_show_is_passed_on_and_an_older_daemon_has_no_such_stream() {
+        let run = |reply: &'static str| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let client = Client::new(listener.local_addr().unwrap(), SECRET.into());
+            let server = std::thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut request = [0; 2048];
+                let n = sock.read(&mut request).unwrap();
+                sock.write_all(reply.as_bytes()).unwrap();
+                String::from_utf8_lossy(&request[..n]).into_owned()
+            });
+            let heard = Mutex::new(Vec::new());
+            tauri::async_runtime::block_on(follow::relay(|| client.clone(), "/v1/show/stream", page(|e| { heard.lock().unwrap().push(e.event.clone()); e.event != "show" }), Duration::from_secs(2), Duration::from_millis(1)));
+            (heard.into_inner().unwrap(), server.join().unwrap())
+        };
+        let (heard, request) = run("HTTP/1.0 200 OK\r\n\r\nevent: show\ndata: {\"session\":\"phone\"}\n\n");
+        assert_eq!(heard, ["open", "show"]);
+        assert!(request.starts_with("GET /v1/show/stream ") && request.contains(SECRET));
+        assert_eq!(run("HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n").0, ["missing"]);
     }
 
     #[test]
@@ -983,7 +1021,7 @@ pub(crate) mod tests {
             told.lock().unwrap().push(e.event);
             true
         };
-        tauri::async_runtime::block_on(follow::relay(client, "phone", page(send), Duration::from_secs(5), Duration::from_millis(1)));
+        tauri::async_runtime::block_on(follow::relay(client, "/v1/sessions/phone/flows/stream", page(send), Duration::from_secs(5), Duration::from_millis(1)));
         assert_eq!(server.join().unwrap(), ["secret-0", "secret-1"]);
         assert_eq!(told.into_inner().unwrap(), ["lost", "missing"], "the page knows no `refused`");
     }

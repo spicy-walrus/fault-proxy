@@ -26,6 +26,8 @@ that uses `fault-proxy mcp`: [three of its tools have a new name](#what-changed)
 - **Phones without a restart.** `wg peer add` lets a phone in within a second, and `wg peer rm` puts it out and ends its connections.
 - **Web pages can read fault-proxy's own answers.** A browser used to show the page only a network error. It also asks first whether it may send some requests; where
   the request would be answered here, so is that question. [How](../spec/01-rules.md#respond--answer-locally-never-contact-the-backend)
+- **An agent can show you something in the app:** the MCP tool `show` brings up a session, one request or a search. While you are doing something there it only offers, and it can't
+  arm, undo or change anything. "Stop agents" in the window ends it. [How](../spec/02-control-api.md#showing-something-in-zesty-studio)
 - **`fault-proxy reset`** starts a new run in a session: its requests and counts go, its rules stay. The API, the MCP tools and the npm client could do that already.
 - **`simulator attach --ca`** also trusts the certificate in every running Simulator, so one command is enough. `detach` leaves it there.
 - **The app** (built from source) has a list at the side to switch devices, also with Command-1 to Command-9. Its first screen asks what you are testing, an iOS Simulator,

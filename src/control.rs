@@ -398,12 +398,13 @@ async fn route(req: Request, c: &Control) -> Response {
     }
     // The named session, mutably, or a 404.
     macro_rules! session {
-        ($guard:ident, $name:expr) => {
+        ($guard:ident, $name:expr) => {{
+            let missing = $guard.missing($name);
             match $guard.get_mut($name) {
                 Some(s) => s,
-                None => return problem(StatusCode::NOT_FOUND, format!("no session {}", $name)),
+                None => return problem(StatusCode::NOT_FOUND, missing),
             }
-        };
+        }};
     }
 
     if let ["v1", "sessions", name, ..] = segments.as_slice()

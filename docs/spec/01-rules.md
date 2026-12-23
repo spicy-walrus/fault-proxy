@@ -27,7 +27,7 @@ or an answer pasted into it with its quoted keys. **One exception:** beside or b
 **In a mock file** (`body_file`), `serve --rules` sends every number as written. `arm` and `session new` send the file's JSON along, where `12.50` becomes
 `12.5` and an id of more than 19 digits may become another one: they warn, and so does `lint`.
 
-**List the hosts in `targets`.** In a session without any, a host counts as a target only while a rule that names it is armed: before and after that its
+**List the hosts in `targets`,** or without a file with `--target HOST` on `serve` and `session new`. In a session without any, a host counts as a target only while a rule that names it is armed: before and after that its
 requests go by unread, past the write block too. A rule that will never see a request is armed all the same, with a warning in the reply.
 
 ## Evaluation

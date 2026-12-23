@@ -41,6 +41,8 @@ The daemon must be running (`fault-proxy serve`); the client reads its secret fr
 rule that someone re-armed since under the same id stays. A daemon too old to give tokens is refused, not guessed. Whoever made the lane ends and
 verifies it.
 
+`disarm(id)`, `disarmAll()` and `disarmOwned()` give back what the daemon says: `note` warns that a write may reach the real API from now on, `now` that none gets out.
+
 ### Dry run
 
 `await session.changeAnswer(flow.id, { status: 500 })` changes that flow's answer for the app's next request (a write: until you disarm it, see `until_undone`); with

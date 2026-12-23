@@ -185,6 +185,8 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 87. A target, `match.host` or `allow_writes.host` that is no host name is refused, with the right form, in a document, a rule and an expectation.
     The daemon and the JSON Schema accept and refuse the same documents (`tests/rules-corpus/`).
 88. `verify` and `session end` give no pass without an expectation, and say how many requests they rest on.
+130. `serve` and `session new` take the hosts to read as `--target HOST`, not beside a rules file.
+129. Whoever asks for a session that has run out is told if a write may be real since.
 128. Undoing with `if_safe` is refused, and changes nothing, in a session that has `allow_writes` or no `targets`, for every rule: also one for a read, a used-up and an expired one.
 127. Ending a session, by hand or by its ttl, warns if a host of its own is read by no other session, in whatever spelling, or if any other session has `allow_writes`.
 126. A rule with `to` says only where it goes, not whose API is there.

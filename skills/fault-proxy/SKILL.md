@@ -17,7 +17,7 @@ The MCP tool first, then the command. Commands act on `--session S`, MCP tools o
 | Job | MCP | Command |
 |---|---|---|
 | Is everything ready? | `doctor` | `fault-proxy doctor` |
-| Start a session, **with its targets** | `session_create` with `port: 0` and a `document` | `fault-proxy session new S --port 0 --rules app.yaml` |
+| Start a session, **with its targets** | `session_create` with `port: 0` and a `document` | `fault-proxy session new S --port 0 --rules app.yaml`, or `--target api.example.com` without a file |
 | An error | `fail` with `what: error` | `fault-proxy fail GET /v1/bills 503` |
 | Slow | `fail` with `what: slow` | `fault-proxy fail GET /v1/bills slow 3` |
 | No connection | `fail` with `what: no-connection` | `fault-proxy fail no-connection` |

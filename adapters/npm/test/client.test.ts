@@ -115,6 +115,21 @@ test("a session on its own port answers from its rules, counts, and closes its p
   const id = await s.arm({ match: { path: "/v1/other" }, respond: { status: 418 } });
   assert.equal(await getVia(s.port!, "api.example.test", "/v1/other"), "HTTP/1.1 418 I'm a teapot");
   await s.disarm(id);
+  // The daemon's own words for what follows are handed on: a warning, or that all is well.
+  const warned = "Undone, a write may reach the real API.";
+  const open = await fp.createSession("no-targets", {});
+  await open.arm({ id: "a", match: { host: "api.example.test", path: "/a" }, block: {} });
+  await open.arm({ id: "b", match: { host: "api.example.test", path: "/b" }, block: {} });
+  assert.equal((await open.disarm("a")).note, warned);
+  assert.equal((await open.disarmOwned()).note, warned);
+  assert.deepEqual(await open.disarmOwned(), {}, "nothing was left to undo");
+  await open.arm({ id: "c", match: { host: "api.example.test" }, block: {} });
+  assert.equal((await open.disarmAll()).note, warned);
+  await open.end();
+  const sure = await fp.createSession("targets", { document: "version: 1\ntargets: [api.example.test]\nrules: [{ id: a, match: { path: /a }, block: {} }]\n" });
+  const undone = await sure.disarm("a");
+  assert.ok(undone.note === undefined && undone.now?.includes("still lets no write"), JSON.stringify(undone));
+  await sure.end();
 
   await s.end();
   await assert.rejects(getVia(s.port!, "api.example.test", "/v1/status"), "the session's port closes with it");

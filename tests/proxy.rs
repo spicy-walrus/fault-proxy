@@ -6194,6 +6194,33 @@ async fn a_list_of_sessions_names_none_that_has_ended_as_the_current_one() {
     assert!(list["current"].is_null() && list["note"].as_str().unwrap().contains("lane has ended"), "{list}");
 }
 
+/// Nobody asked for it to end, so whoever used it hears the warning with the next call.
+#[tokio::test]
+async fn a_session_that_ran_out_warns_whoever_asks_for_it_next() {
+    use serde_json::json;
+    const ENDED: &str = "Ended, a write may reach the real API.";
+    let h = harness("version: 1\n", false).await;
+    let mut agent = Agent::new(&h).await;
+    let make = json!({"name": "lane", "document": "version: 1\ntargets: [localhost]\n", "ttl_secs": 60});
+    let run_out = || h.shared.sessions.lock().unwrap().expire(Instant::now() + Duration::from_secs(61));
+    agent.call("session_create", make.clone()).await.unwrap();
+    assert_eq!(run_out(), [("lane".to_string(), Some(ENDED.to_string()))]);
+    assert_eq!(h.control.call("GET", "/v1/sessions/lane", None).await.unwrap().1["detail"], format!("no session lane. {ENDED}"));
+    for (tool, args) in [("verify", json!({})), ("rule_list", json!({})), ("rule_disarm_all", json!({})), ("rule_arm", json!({"rule": {"match": {"path": "/a"}, "block": {}}})), ("session_end", json!({"name": "lane"})), ("har_export", json!({"path": h.home.path().join("x.har")}))] {
+        let said = agent.call(tool, args).await.unwrap_err();
+        assert!(said.contains(ENDED), "{tool}: {said}");
+    }
+    let list = agent.call("session_list", json!({})).await.unwrap();
+    assert!(list["current"].is_null() && list["note"].as_str().unwrap().contains(ENDED), "{list}");
+    // One that let nothing out says nothing of it, nor one of that name made since, nor a name nobody had.
+    h.control.ok("POST", "/v1/sessions", Some(&json!({"name": "other", "document": "version: 1\ntargets: [localhost]\n"}).to_string())).await.unwrap();
+    agent.call("session_create", make).await.unwrap();
+    assert_eq!(run_out(), [("lane".to_string(), None)]);
+    for name in ["lane", "nobody"] {
+        assert_eq!(h.control.call("GET", &format!("/v1/sessions/{name}"), None).await.unwrap().1["detail"], format!("no session {name}"));
+    }
+}
+
 #[tokio::test]
 async fn an_edited_answer_says_that_its_text_looks_different() {
     use serde_json::json;

@@ -74,7 +74,7 @@ curl --proxy $P --cacert demo-ca.pem https://api.example.test/status
 
 NODE_USE_ENV_PROXY=1 HTTPS_PROXY=$P NODE_EXTRA_CA_CERTS=demo-ca.pem node app.mjs    # Node 24.5 or later
 
-cat "$(python3 -m certifi)" demo-ca.pem > bundle.pem    # not with the Python that comes with macOS: it ignores SSL_CERT_FILE
+cat "$(python3 -m certifi)" demo-ca.pem > bundle.pem    # macOS's own Python 3.9 ignores SSL_CERT_FILE: use a newer one
 HTTPS_PROXY=$P SSL_CERT_FILE=bundle.pem REQUESTS_CA_BUNDLE=bundle.pem python3 app.py
 
 KEY=$(openssl x509 -in demo-ca.pem -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64)

@@ -891,8 +891,16 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Restore => {
-            let report = fault_proxy::device::restore(&dir);
+            // The Mac first: a device may take long to answer.
+            let simulator = undo_simulator(&dir).await;
+            let none = matches!(simulator, Ok(None));
             let mut failed = false;
+            match simulator {
+                Ok(None) => {}
+                Ok(Some(u)) => println!("{}", undone(&u)),
+                Err(e) => { failed = true; println!("Simulator route: NOT restored ({e:#})") }
+            }
+            let report = fault_proxy::device::restore(&dir);
             for (serial, r) in &report {
                 match r {
                     Ok(None) => println!("{serial}: restored"),
@@ -900,13 +908,7 @@ async fn run(cli: Cli) -> Result<()> {
                     Err(e) => { failed = true; println!("{serial}: NOT restored ({e:#})") }
                 }
             }
-            let simulator = undo_simulator(&dir).await;
-            if report.is_empty() && matches!(simulator, Ok(None)) { println!("nothing to restore"); }
-            match simulator {
-                Ok(None) => {}
-                Ok(Some(u)) => println!("{}", undone(&u)),
-                Err(e) => { failed = true; println!("Simulator route: NOT restored ({e:#})") }
-            }
+            if report.is_empty() && none { println!("nothing to restore"); }
             if failed { std::process::exit(1); }
             Ok(())
         }

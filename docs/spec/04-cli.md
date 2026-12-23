@@ -106,7 +106,7 @@ program's arguments, given only when it undoes a change fault-proxy made: run it
 
 **Built (Dec 2026):** 1 (daemon), 2 (CA and secret modes, CA expiry), 3, 4 and 7 together (each adb device's
 *effective* proxy — global or Wi-Fi — must be empty or a live fault-proxy port on this machine; the fix names which
-setting to change; one that can't be read is a warning, never `ok`), 11, and WireGuard peer configs still pointing at this machine's current address (DHCP drift).
+setting to change; one that can't be read is a warning, never `ok`), 11, and WireGuard peer configs still pointing at an address this machine has now (DHCP drift; it may have several).
 10 (an attached device whose port nothing listens on any more, and a Simulator route) is built too: the fix detaches only that one, since others may be in
 use. When the daemon can't be asked (a wrong address or secret, or none there), or another `FAULT_PROXY_HOME` attached the device,
 `doctor` says that it can't tell and offers nothing to undo; it says "isn't running" only when nothing listens. For a USB phone it also checks that `adb reverse` still carries
@@ -117,7 +117,10 @@ failed. **Deferred:** 5, 6, 8, 12.
 `10.0.2.2`, USB phones via `adb reverse`), and `--ca` adds the CA to an emulator's user store. If that folder is missing it is made as Android makes it, and removed again
 on detach unless another CA is in it. One an earlier version left, which Chrome can't read, is repaired
 for good, so Chrome then sees any CA another tool put in it as well. Each change is journaled
-in `<config>/device-journal.json` before it is made; `device detach SERIAL` and `restore` put things back and flush.
+in `<config>/device-journal.json` before it is made; `device detach SERIAL` and `restore` put things back and flush. For an
+emulator they first wait 2.5 seconds, as Android saves a setting that late: it can be killed as soon as the command is done.
+An emulator's serial is only its port. When another emulator (by its AVD's name) has the serial now, neither touches it, the journal keeps the first one, and the
+message says how to undo that. The new one can be attached meanwhile. An `adb` command that takes over 15 seconds is stopped, and `restore` puts this Mac's settings back before it asks a device.
 
 `simulator attach` asks the daemon, which journals the settings in `<config>/simulator-journal.json`, changes them, and
 reads each one back; a failure at any step is undone at once. The daemon holds `<config>/simulator.lock` while attached,

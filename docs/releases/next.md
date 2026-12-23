@@ -43,6 +43,9 @@ that uses `fault-proxy mcp`: [three of its tools have a new name](#what-changed)
   and is `blocked` with the reason in `flows`. It used to run under the other session's rules and `allow_writes`. Browsers that share the main port still pick by the header.
 - **`truncate` when the API breaks off first** is `upstream-error`, and the app gets a 502. It used to read `failed:truncate`, a fault that was never served.
 - **`serve --bind`** to more than this machine says at the start that anybody on the network can use the proxy, without a password.
+- **`restore`** puts this Mac's own settings back first, and gives each device at most 15 seconds. A frozen emulator used to hold up everything.
+- **`device detach` takes about 3 seconds longer for an emulator:** it waits until Android has saved the change. An emulator closed right after it used to start again with our proxy, and
+  without a network.
 - **Maestro:** `disarm` takes back every rule the flow has armed. Before, it took back only the last one. If your flow arms two rules and drops one of them in the
   middle, name it: `RULE_ID: status-503-once`. A rule that somebody else has armed since under the same id stays.
 - **Playwright:** the session made for a test has a name that ends in 8 random characters. The same test can run twice at once, or again after a killed run.
@@ -60,4 +63,6 @@ that uses `fault-proxy mcp`: [three of its tools have a new name](#what-changed)
   the same list still uses it up: the query doesn't count.
 - **`equals: 10`** matches `10.0`. Long ids are still compared exactly.
 - **`flows --host`** no longer minds capitals and takes `*.example.com`, as in rules.
+- **`device detach` and `restore`** no longer change an emulator that only got the serial of the one you attached. They say how to undo the first one.
+- **`doctor`** accepts any address this machine has, such as Wi-Fi and a cable at once, and knows `localhost` as this machine.
 <!-- list B: one line for each branch as it is merged -->

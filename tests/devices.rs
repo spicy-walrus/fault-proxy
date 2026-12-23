@@ -518,6 +518,17 @@ fn a_device_in_use_is_fine_and_one_left_behind_is_detached_alone() {
     assert!(left["undo"].is_null(), "detaching is the undo: {left}");
     assert!(b.devices(&d.control).iter().find(|x| x["id"] == json!(id)).unwrap()["session"].is_null(), "nothing listens there");
 
+    // A person may write this machine as localhost. In use it is fine; left behind it points at a closed port, not elsewhere.
+    let port = |serial: &str| b.proxy_of(serial).rsplit(':').next().unwrap().to_string();
+    for (serial, status) in [("emulator-5554", "ok"), (SERIAL, "fail")] {
+        let was = b.proxy_of(serial);
+        let state = b.dir.join("bin/adb-state").join(serial);
+        std::fs::write(&state, format!("localhost:{}", port(serial))).unwrap();
+        let c = b.checks(&d, "android_proxy").into_iter().find(|c| c["device"] == json!(format!("android:{serial}"))).unwrap();
+        assert!(c["status"] == status && !c.to_string().contains("another machine"), "{c}");
+        std::fs::write(&state, was).unwrap();
+    }
+
     // The fix as doctor gives it.
     b.ok(&d, &["device", "detach", SERIAL]);
     assert_eq!(b.proxy_of(SERIAL), ":0");
@@ -586,6 +597,74 @@ fn a_doctor_that_cannot_ask_the_daemon_tells_nobody_to_detach_a_device_in_use() 
     let c = of(&checks, "android_proxy");
     assert!(c["status"] == "warn" && c["detail"].as_str().unwrap().contains(b.dir.join("home").to_str().unwrap()), "{c}");
     assert!(c["run"].is_null() && c["undo"].is_null() && !c["fix"].as_str().unwrap().contains("adb"), "{c}");
+}
+
+#[test]
+fn an_emulator_that_took_anothers_serial_is_left_alone_and_the_other_is_not_forgotten() {
+    let b = Bench::new("reused", &[EMULATOR]);
+    let d = b.serve();
+    let names = b.dir.join("bin/adb-names");
+    std::fs::create_dir_all(&names).unwrap();
+    let becomes = |name: &str, proxy: &str| {
+        std::fs::write(names.join(EMULATOR), name).unwrap();
+        std::fs::write(b.dir.join("bin/adb-state").join(EMULATOR), proxy).unwrap();
+    };
+    becomes("Pixel_A", "");
+    b.attach(&d, "a", EMULATOR);
+    let a = b.proxy_of(EMULATOR);
+
+    // A is shut down; B starts on the same port, with a proxy of its own.
+    becomes("Pixel_B", "10.0.2.2:9");
+    for undo in [&["device", "detach", EMULATOR][..], &["restore"]] {
+        let out = b.run(&d.control, undo);
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!out.status.success() && said.contains("Pixel_A") && said.contains("Pixel_B") && said.contains("5554"), "{undo:?}: {said}");
+        assert_eq!(b.proxy_of(EMULATOR), "10.0.2.2:9", "{undo:?}: B's own setting");
+    }
+    let left = &b.checks(&d, "attached_device")[0];
+    assert!(left["status"] == "warn" && left["detail"].as_str().unwrap().contains("Pixel_A") && left["run"].is_null(), "{left}");
+    assert!(b.checks(&d, "android_proxy")[0]["run"].is_null(), "detaching doesn't undo what B has");
+
+    // B can be used all the same, and goes back to its own.
+    b.attach(&d, "b", EMULATOR);
+    assert!(!b.run(&d.control, &["device", "attach", EMULATOR]).status.success(), "B is attached already");
+    let listed = b.devices(&d.control);
+    assert_eq!((listed.len(), &listed[0]["names"], &listed[0]["session"]), (1, &json!(["Pixel_B"]), &json!("b")), "{listed:?}");
+    b.ok(&d, &["device", "detach", EMULATOR]);
+    assert_eq!(b.proxy_of(EMULATOR), "10.0.2.2:9");
+
+    // A comes back: still known, and still ours to undo.
+    becomes("Pixel_A", &a);
+    b.ok(&d, &["device", "detach", EMULATOR]);
+    assert_eq!(b.proxy_of(EMULATOR), ":0");
+    assert!(b.devices(&d.control).is_empty());
+}
+
+#[test]
+fn an_adb_that_never_answers_keeps_no_other_device_waiting_for_ever() {
+    let b = Bench::new("hangs", &[SERIAL, EMULATOR]);
+    let d = b.serve();
+    b.attach(&d, "a", EMULATOR);
+    b.attach(&d, "b", SERIAL);
+    std::fs::write(b.dir.join("bin/adb-hangs"), EMULATOR).unwrap();
+    let start = std::time::Instant::now();
+    let out = b.run(&d.control, &["restore"]);
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(start.elapsed() < std::time::Duration::from_secs(50), "{said}");
+    assert!(!out.status.success() && said.contains("did not answer") && said.contains("still in the journal"), "{said}");
+    assert_eq!(b.proxy_of(SERIAL), ":0", "the other one is put back");
+}
+
+#[test]
+fn an_emulator_killed_right_after_detach_comes_back_without_our_proxy() {
+    let b = Bench::new("saved", &[EMULATOR]);
+    let d = b.serve();
+    b.attach(&d, "a", EMULATOR);
+    let saved = || std::fs::read_to_string(b.dir.join("bin/adb-saved").join(EMULATOR)).unwrap_or_default().trim().to_string();
+    std::fs::create_dir_all(b.dir.join("bin/adb-saved")).unwrap();
+    std::fs::write(b.dir.join("bin/adb-saved").join(EMULATOR), b.proxy_of(EMULATOR)).unwrap(); // long since
+    b.ok(&d, &["device", "detach", EMULATOR]);
+    assert_eq!(saved(), ":0", "what is on its disk when detach returns");
 }
 
 #[test]

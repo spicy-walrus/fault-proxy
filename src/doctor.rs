@@ -143,13 +143,24 @@ pub async fn run(dir: &Path, client: Result<&Client, &anyhow::Error>, binary: &P
         _ => Vec::new(),
     };
     let journal = crate::device::journal(dir);
-    let ours: Vec<&str> = journal.iter().flatten().map(|e| e.serial.as_str()).collect();
+    // Attached emulators that aren't there now, with what has their serial instead.
+    let mut away: Vec<(&crate::device::Entry, String)> = Vec::new();
+    for e in journal.iter().flatten().filter(|e| crate::device::is_emulator(&e.serial)) {
+        let said = run_cmd("adb", &["-s", &e.serial, "emu", "avd", "name"]).await;
+        away.extend(said.and_then(|s| crate::device::said_name(&s)).filter(|now| !crate::device::may_be(e, Some(now))).map(|now| (e, now)));
+    }
+    let instead = |e: &crate::device::Entry| away.iter().find(|(a, _)| *a == e).map(|(_, now)| now);
+    let ours: Vec<&str> = journal.iter().flatten().filter(|e| instead(e).is_none()).map(|e| e.serial.as_str()).collect();
     out.extend(android(dir, lan, ports, &ours).await);
     out.extend(wireguard_endpoints(dir, lan));
     out.extend(simulator(dir, client).await);
     match &journal {
         Ok(entries) => {
             for e in entries {
+                if let (Some(was), Some(now)) = (&e.name, instead(e)) {
+                    out.push(bad(Kind::AttachedDevice, &format!("attached {}", e.serial), Status::Warn, "An emulator that isn't running was left attached.", format!("{was} had this serial and still has the proxy {}; {now} has the serial now", e.proxy), "start that emulator again on the same port, then detach it with fault-proxy device detach").on(devices::android_id(&e.serial)));
+                    continue;
+                }
                 // None: this device isn't connected, so nobody can say.
                 let reversed = match e.reverse_port {
                     Some(port) => run_cmd("adb", &["-s", &e.serial, "reverse", "--list"]).await.map(|list| has_reverse(&list, port)),
@@ -442,7 +453,7 @@ pub fn android_proxy(serial: &str, proxy: &str, global: bool, lan: Option<IpAddr
     let paste = pasteable(serial) && pasteable(proxy);
     let clear = if global && !paste { "clear the device's global http_proxy setting with adb; no command is shown, because its serial or proxy has characters a shell would act on".to_string() } else if global { put(":0") } else { "on the device: Wi-Fi → this network → Proxy → None (or this machine's address)".to_string() };
     let parts = proxy.rsplit_once(':');
-    let here = parts.is_some_and(|(host, _)| host == "10.0.2.2" || host == "127.0.0.1" || lan.is_some_and(|ip| ip.to_string() == host));
+    let here = parts.is_some_and(|(host, _)| host == "10.0.2.2" || host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || own(host, lan));
     let Some(ports) = ports else {
         return bad(KIND, &name, Status::Warn, "doctor can't tell whether this device is in use.", format!("proxy {proxy}, and the daemon didn't say which ports are its own"), ASK_FIRST).on(id);
     };
@@ -479,7 +490,7 @@ fn wireguard_endpoints(dir: &Path, lan: Option<IpAddr>) -> Vec<Check> {
             let host = endpoint.rsplit_once(':').map_or(endpoint.as_str(), |(h, _)| h);
             let name = format!("wireguard {}", p.name);
             let check = match lan {
-                Some(ip) if ip.to_string() != host => bad(
+                Some(ip) if !own(host, lan) => bad(
                     Kind::WireguardEndpoint,
                     &name,
                     Status::Fail,
@@ -492,13 +503,19 @@ fn wireguard_endpoints(dir: &Path, lan: Option<IpAddr>) -> Vec<Check> {
             // 0.3.0 made configs without it. On an iPhone, IPv6 then goes around the tunnel, and with it a target's traffic.
             let around = !conf.lines().any(|l| l.starts_with("AllowedIPs") && l.contains("::/0"));
             let around = around.then(|| {
-                let fix = format!("fault-proxy wg peer config {} --endpoint {}  (then import it on the phone in place of the old one)", p.name, lan.map_or(host.to_string(), |ip| ip.to_string()));
+                let fix = format!("fault-proxy wg peer config {} --endpoint {}  (then import it on the phone in place of the old one)", p.name, lan.filter(|_| !own(host, lan)).map_or(host.to_string(), |ip| ip.to_string()));
                 bad(Kind::WireguardEndpoint, &name, Status::Warn, "This phone's IPv6 traffic can go around the tunnel, unseen.", "its config was made by an older fault-proxy: AllowedIPs lacks ::/0", &fix)
             });
             Some([Some(check), around].into_iter().flatten().map(|c| c.on(devices::wireguard_id(&p.name))).collect::<Vec<_>>())
         })
         .flatten()
         .collect()
+}
+
+/// Whether `host` is an address of this machine that others can reach. It can have several, as with Wi-Fi and a cable, or a VPN:
+/// a socket binds only to its own.
+fn own(host: &str, lan: Option<IpAddr>) -> bool {
+    host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok_and(|ip| !ip.is_loopback() && !ip.is_unspecified() && (lan == Some(ip) || UdpSocket::bind((ip, 0)).is_ok()))
 }
 
 /// This machine's address on its default route (no packet is sent).
@@ -656,12 +673,21 @@ mod tests {
         std::fs::write(dir.join("wireguard/phone.conf"), "[Peer]\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 192.168.1.5:51820\n").unwrap();
         let here = wireguard_endpoints(&dir, "192.168.1.5".parse().ok());
         let moved = wireguard_endpoints(&dir, "192.168.1.9".parse().ok());
+        // Another address of this machine, as with Wi-Fi and a cable; and its own loopback, which no phone can reach.
+        let at = |ip: &str| {
+            std::fs::write(dir.join("wireguard/phone.conf"), format!("[Peer]\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = {ip}:51820\n")).unwrap();
+            wireguard_endpoints(&dir, "192.168.1.9".parse().ok())[0].status
+        };
+        let second = lan_ip().map(|ip| at(&ip.to_string()));
+        let loopback = at("127.0.0.1");
         std::fs::write(dir.join("wireguard/phone.conf"), "[Peer]\nAllowedIPs = 0.0.0.0/0\nEndpoint = 192.168.1.5:51820\n").unwrap();
         let old = wireguard_endpoints(&dir, "192.168.1.5".parse().ok());
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(here.len(), 1);
         assert_eq!(here[0].status, Status::Ok);
         assert_eq!((moved.len(), moved[0].status), (1, Status::Fail));
+        assert!(second.is_none_or(|s| s == Status::Ok), "a tunnel that works");
+        assert_eq!(loopback, Status::Fail);
         assert_eq!((old.len(), old[0].status, old[1].status), (2, Status::Ok, Status::Warn));
         assert!(old[1].problem.as_deref().unwrap().contains("IPv6") && old[1].fix.as_deref().unwrap().contains("wg peer config phone --endpoint 192.168.1.5 "));
     }

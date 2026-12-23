@@ -18,7 +18,7 @@ src/, and adapters/npm/test. A case marked **planned** describes something not b
    one is refused too (DNS rebinding).
 4. A plain-HTTP request to the proxy port that is not CONNECT gets 400.
 5. HTTP/2 is negotiated with clients that offer it; HTTP/1.1 clients still work.
-113. A client that comes by a session's own port or WireGuard peer can't pick another session with `X-Fault-Session`: a 403, a `blocked`
+115. A client that comes by a session's own port or WireGuard peer can't pick another session with `X-Fault-Session`: a 403, a `blocked`
     flow with the reason in its own session, and nothing sent. By the main port the header picks.
 
 ## Rules
@@ -108,6 +108,9 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
     that would change a setting something else made. No text from a device is put in a command to
     paste unless it is harmless to a shell.
 51. Serials and peer names are in no flow, HAR, saved run or log line.
+112. An emulator that got the serial of an attached one is not changed by detaching, and the attached one stays in the journal until it is back.
+113. A device that never answers keeps `restore` from no other device, and from nothing on the Mac.
+114. An emulator killed right after `device detach` starts again without our proxy.
 97. The user CA folder is made as Android makes it, or repaired when it is one `adb push` made, and what others keep in it stays. One
     that attaching made goes when detaching, unless another CA is in it.
 98. A device whose proxy can't be read is never `ok`. A connection kept open unused for 5 seconds is no failed handshake,

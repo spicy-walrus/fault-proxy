@@ -62,6 +62,8 @@ pub struct ProxyConfig {
     pub head_wait: Duration,
     /// How long nothing may come of a request's body.
     pub upload_wait: Duration,
+    /// How long nothing may move, in either direction, on a connection that is passed on unread, or on a phone's.
+    pub silence: Duration,
     /// Verify upstream certificates. Only tests with a self-signed upstream turn this off.
     pub verify_upstream: bool,
     /// Address session listeners (`client.port`) bind to: the same as the main proxy.
@@ -86,6 +88,8 @@ impl Default for ProxyConfig {
             head_wait: Duration::from_secs(60),
             // A phone whose line stopped for a minute may wait another before it sends again.
             upload_wait: Duration::from_secs(180),
+            // A mail app may wait 29 minutes for new mail without a word (IMAP IDLE, RFC 2177).
+            silence: Duration::from_secs(30 * 60),
             verify_upstream: true,
             bind: std::net::Ipv4Addr::LOCALHOST.into(),
             upstream_proxy: None,
@@ -310,6 +314,7 @@ impl Tunnel {
         let started = self.started;
         let mut relayed = None;
         let mut dialled = None;
+        let moved = Mutex::new(tokio::time::Instant::now());
         let target = loop {
             if dst.is_some() {
                 self = self.named_by(&head);
@@ -347,6 +352,11 @@ impl Tunnel {
                     }
                     break Some(name);
                 }
+                () = silent(&moved, shared.config.silence) => {
+                    relayed.get_or_insert_with(|| record("tunnelled"));
+                    crate::log::err(format!("connection to {}: closed, as nothing moved on it for {} minutes", self.host, shared.config.silence.as_secs() / 60));
+                    return Ok(());
+                }
                 result = async {
                     if let Some(host) = watch.as_mut().and_then(|w| w.find(&head, |h| shared.any_targets(h))) {
                         named = Some(host);
@@ -362,9 +372,10 @@ impl Tunnel {
                             }
                         },
                     };
+                    let mut server = Heard { io: &mut upstream, moved: &moved };
                     // CONNECT can arrive alone. Wait for either peer, including a server greeting.
                     if head.is_empty() {
-                        first_bytes(&mut io, &mut head, &mut upstream, || { relayed.get_or_insert_with(|| record("tunnelled")); }).await?;
+                        first_bytes(&mut io, &mut head, &mut server, || { relayed.get_or_insert_with(|| record("tunnelled")); }).await?;
                         if dst.is_some() && !head.is_empty() {
                             spoke = true;
                             dialled = Some(upstream);
@@ -372,11 +383,11 @@ impl Tunnel {
                         }
                     }
                     // A cancelled write_all could already have sent part of the hello. Track the first write.
-                    let sent = if head.is_empty() { 0 } else { upstream.write(&head).await? };
+                    let sent = if head.is_empty() { 0 } else { server.write(&head).await? };
                     relayed.get_or_insert_with(|| record("tunnelled"));
-                    upstream.write_all(&head[sent..]).await?;
+                    server.write_all(&head[sent..]).await?;
                     let mut io = Watched { io: &mut io, watch: watch.as_mut(), wanted: |h: &str| shared.any_targets(h), named: &mut named };
-                    let _ = tokio::io::copy_bidirectional(&mut io, &mut upstream).await;
+                    let _ = tokio::io::copy_bidirectional(&mut io, &mut server).await;
                     Ok(())
                 } => match named {
                     Some(host) => {
@@ -416,7 +427,7 @@ async fn dial(host: &str, port: u16, dst: Option<SocketAddr>, shared: &Shared) -
 }
 
 /// Reads the client's first bytes onto `head` (none: it has finished). A server that speaks before is heard, and `heard` told.
-async fn first_bytes(io: &mut (impl AsyncRead + AsyncWrite + Unpin), head: &mut Vec<u8>, upstream: &mut TcpStream, mut heard: impl FnMut()) -> std::io::Result<()> {
+async fn first_bytes(io: &mut (impl AsyncRead + AsyncWrite + Unpin), head: &mut Vec<u8>, upstream: &mut (impl AsyncRead + Unpin), mut heard: impl FnMut()) -> std::io::Result<()> {
     let mut buf = [0; 8 * 1024];
     let mut open = true;
     loop {
@@ -429,6 +440,52 @@ async fn first_bytes(io: &mut (impl AsyncRead + AsyncWrite + Unpin), head: &mut 
                 if open { io.write_all(&buf[..n]).await? } else { io.shutdown().await? }
             }
         }
+    }
+}
+
+/// Waits until nothing has `moved` for `limit`.
+async fn silent(moved: &Mutex<tokio::time::Instant>, limit: Duration) {
+    loop {
+        let until = *moved.lock().unwrap_or_else(std::sync::PoisonError::into_inner) + limit;
+        if until <= tokio::time::Instant::now() {
+            return;
+        }
+        tokio::time::sleep_until(until).await;
+    }
+}
+
+/// The server's side of a connection being passed on. All of it goes through here, both ways, so this notes when something last `moved`.
+struct Heard<'a, S> {
+    io: &'a mut S,
+    moved: &'a Mutex<tokio::time::Instant>,
+}
+
+impl<S> Heard<'_, S> {
+    fn note<T>(&self, done: Poll<T>) -> Poll<T> {
+        if done.is_ready() {
+            *self.moved.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = tokio::time::Instant::now();
+        }
+        done
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Heard<'_, S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let done = Pin::new(&mut *self.io).poll_read(cx, buf);
+        self.note(done)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Heard<'_, S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        let done = Pin::new(&mut *self.io).poll_write(cx, buf);
+        self.note(done)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.io).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.io).poll_shutdown(cx)
     }
 }
 
@@ -1504,6 +1561,42 @@ impl<S: AsyncWrite + Linger + Unpin> AsyncWrite for PrefixedIo<S> {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
+}
+
+/// Closed on one side only, it still waits for a late answer, and each byte, whichever way it goes, starts the time again.
+#[tokio::test(start_paused = true)]
+#[allow(clippy::unwrap_used)]
+async fn a_connection_passed_on_may_be_silent_for_so_long_in_both_directions_together() {
+    let limit = ProxyConfig::default().silence;
+    assert_eq!(limit, Duration::from_secs(30 * 60));
+    let nearly = limit - Duration::from_secs(60);
+    let ((mut app, mut near), (mut far, mut server)) = (tokio::io::duplex(1024), tokio::io::duplex(1024));
+    let relay = async {
+        let moved = Mutex::new(tokio::time::Instant::now());
+        let mut far = Heard { io: &mut far, moved: &moved };
+        tokio::select! {
+            () = silent(&moved, limit) => tokio::time::Instant::now(),
+            _ = tokio::io::copy_bidirectional(&mut near, &mut far) => panic!("neither side has ended it"),
+        }
+    };
+    let talk = async {
+        let mut one = [0];
+        for _ in 0..2 {
+            tokio::time::sleep(nearly).await;
+            app.write_all(b"?").await.unwrap();
+            server.read_exact(&mut one).await.unwrap();
+        }
+        app.shutdown().await.unwrap();
+        assert_eq!(server.read(&mut one).await.unwrap(), 0);
+        for _ in 0..2 {
+            tokio::time::sleep(nearly).await;
+            server.write_all(b"!").await.unwrap();
+            app.read_exact(&mut one).await.unwrap();
+        }
+        tokio::time::Instant::now()
+    };
+    let (closed, last) = tokio::join!(relay, talk);
+    assert_eq!((closed - last).as_secs(), limit.as_secs());
 }
 
 #[tokio::test(start_paused = true)]

@@ -534,7 +534,7 @@ async fn a_phone_left_alone_keeps_its_session_and_its_write_block() {
     assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 0);
     h.control.ok("DELETE", "/v1/sessions/phone", None).await.unwrap();
     h.control.ok("POST", "/v1/sessions", Some(&lane(r#", "ttl_secs": 60"#))).await.unwrap();
-    assert_eq!(h.shared.sessions.lock().unwrap().expire(days), ["phone"], "an idle limit that was asked for is kept");
+    assert_eq!(h.shared.sessions.lock().unwrap().expire(days)[0].0, "phone", "an idle limit that was asked for is kept");
 }
 
 #[tokio::test]
@@ -5774,7 +5774,7 @@ async fn an_agent_sees_what_waits_what_came_and_what_is_armed() {
     // What a rule holds stays out of an agent's context: fixtures, and the values of headers.
     agent.call("rule_arm", json!({"rule": {"id": "private", "match": {"path": "/p", "headers": {"x-key": "hush-1"}}, "respond": {"status": 200, "body": {"a": "hush-2"}, "headers": {"x-b": "hush-3"}}}})).await.unwrap();
     let list = agent.ask("tools/call", json!({"name": "rule_list", "arguments": {}})).await.to_string();
-    assert!(list.contains("if the header x-key fits, gets a 200") && !list.contains("hush"), "{list}");
+    assert!(list.contains("if the header \\\"x-key\\\" fits, gets a 200") && !list.contains("hush"), "{list}");
     agent.call("rule_disarm", json!({"id": "private"})).await.unwrap();
     // Checks go by name, rules by id, and one of them must be given.
     agent.call("expect_add", json!({"expectations": [{"name": "twice, please", "match": {"path": "/x"}, "count": 2}]})).await.unwrap();
@@ -5816,7 +5816,7 @@ async fn each_rule_says_what_it_does_who_armed_it_and_what_undoing_it_lets_out()
     https_via(&h, ([127, 0, 0, 1], port).into(), &h.proxy_ca, &get("/v1/once")).await.unwrap();
     let rules = h.control.ok("GET", "/v1/sessions/lane", None).await.unwrap()["rules"].clone();
     let of = |id: &str| rules.as_array().unwrap().iter().find(|r| r["id"] == id).unwrap().clone();
-    assert_eq!(of("pay")["says"], "Unless failed takes it first, every POST /v1/pay gets a 402 from fault-proxy.");
+    assert_eq!(of("pay")["says"], "Unless failed takes it first, every POST /v1/pay on localhost gets a 402 from fault-proxy.");
     for (id, by) in [("file", json!("rules file")), ("pay", json!("Zoe\u{e9}X-Evil: 1")), ("once", json!("x".repeat(40))), ("read", json!(null)), ("failed", json!("test")), ("scene", json!("test"))] {
         assert_eq!(of(id)["by"], by, "{id}");
     }
@@ -5833,7 +5833,7 @@ async fn each_rule_says_what_it_does_who_armed_it_and_what_undoing_it_lets_out()
 async fn a_wait_keeps_its_session_while_it_runs_and_no_longer() {
     let h = harness("version: 1\n", false).await;
     let make = async |name: &str| h.control.ok("POST", "/v1/sessions", Some(&serde_json::json!({"name": name, "ttl_secs": 1}).to_string())).await.unwrap();
-    let ended = || h.shared.sessions.lock().unwrap().expire(Instant::now());
+    let ended = || h.shared.sessions.lock().unwrap().expire(Instant::now()).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
     // Both kinds of wait, each longer than the session may be idle.
     for (name, path, body) in [("rows", "flows/wait?timeout_ms=1500", None), ("arrivals", "wait", Some(r#"{"match": {"path": "/x"}, "timeout_ms": 1500}"#))] {
         make(name).await;
@@ -5862,15 +5862,16 @@ async fn undoing_a_rule_says_when_its_host_is_no_longer_read() {
     assert!(https(&h, &h.proxy_ca, post).await.unwrap().starts_with("HTTP/1.1 402"));
     let state = async || h.control.ok("GET", "/v1/sessions/default", None).await.unwrap();
     let before = state().await;
-    const GONE: &str = "localhost is no longer read, so its writes can reach the real API.";
+    const GONE: &str = "All undone, localhost is no longer read, so its writes can reach the real API.";
+    const ONE: &str = "Undone, localhost is no longer read, so its writes can reach the real API.";
     // Each alone leaves the other to hold the host; both together don't.
     assert!(before["rules"].as_array().unwrap().iter().all(|r| r.get("real_after").is_none()) && before["if_all_undone"] == GONE, "{before}");
     let first = h.control.ok("DELETE", "/v1/sessions/default/rules/a", None).await.unwrap();
     assert_eq!(first, json!({"disarmed": "a"}), "still read: a POST gets a 403 now");
     assert!(https(&h, &h.proxy_ca, post).await.unwrap().starts_with("HTTP/1.1 403"));
-    assert_eq!(state().await["rules"][0]["if_undone"], GONE);
+    assert_eq!(state().await["rules"][0]["if_undone"], ONE);
     let mut agent = Agent::new(&h).await;
-    assert_eq!(agent.call("rule_disarm", json!({"id": "b"})).await.unwrap(), json!({"disarmed": "b", "note": GONE}));
+    assert_eq!(agent.call("rule_disarm", json!({"id": "b"})).await.unwrap(), json!({"disarmed": "b", "note": ONE}));
     assert!(https(&h, &h.upstream_ca, post).await.unwrap().starts_with("HTTP/1.1 200"), "as it said: past us, to the server's own certificate");
     h.control.ok("POST", "/v1/sessions/default/rules", Some(r#"{"match": {"host": "localhost"}, "block": {}}"#)).await.unwrap();
     assert_eq!(agent.call("rule_disarm_all", json!({})).await.unwrap()["note"], GONE);
@@ -5950,6 +5951,27 @@ async fn the_list_of_sessions_tells_when_there_is_something_new() {
         h.control.ok("DELETE", "/v1/sessions/lane", None).await.unwrap();
     }
     assert!(seen[0].0 != seen[1].0 && seen[0].1 != seen[1].1, "{seen:?}");
+}
+
+#[tokio::test]
+async fn ending_a_session_says_which_hosts_are_no_longer_read() {
+    let h = harness("version: 1\ntargets: []\n", true).await;
+    let post = "POST /pay HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    for name in ["one", "two"] {
+        h.control.ok("POST", "/v1/sessions", Some(&format!(r#"{{"name": "{name}", "document": "version: 1\ntargets: [localhost]\n"}}"#))).await.unwrap();
+    }
+    assert!(h.control.ok("DELETE", "/v1/sessions/one", None).await.unwrap().get("note").is_none(), "the other still reads it");
+    assert!(https(&h, &h.proxy_ca, post).await.unwrap().starts_with("HTTP/1.1 403"));
+    assert_eq!(h.control.ok("DELETE", "/v1/sessions/two", None).await.unwrap()["note"], "Ended, localhost is no longer read, so its writes can reach the real API.");
+    assert!(https(&h, &h.upstream_ca, post).await.unwrap().starts_with("HTTP/1.1 200"), "as it said");
+}
+
+#[tokio::test]
+async fn a_check_of_a_file_warns_of_a_rule_wider_than_its_targets() {
+    let h = harness("version: 1\n", false).await;
+    let doc = r#"{"version": 1, "targets": ["api.localhost"], "rules": [{"id": "a", "match": {"host": "*.localhost"}, "block": {}}]}"#;
+    let said = h.control.ok("POST", "/v1/lint", Some(doc)).await.unwrap();
+    assert!(said["valid"] == true && said["warnings"][0].as_str().unwrap().contains("acts on api.localhost only"), "{said}");
 }
 
 #[tokio::test]

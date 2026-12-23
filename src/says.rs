@@ -31,6 +31,10 @@ pub struct Now<'a> {
     pub hits: u64,
     pub spent: Option<Spent>,
     pub writes: Writes,
+    /// How often it matched: `after` counts these.
+    pub matches: u64,
+    /// The hosts it acts on: what its session reads of those it could mean. Empty: as the rule has it.
+    pub hosts: Vec<&'a str>,
     /// The rules before it that may take a request it matches.
     pub before: Vec<&'a str>,
     /// Why it never sees a request.
@@ -41,64 +45,95 @@ pub struct Now<'a> {
 pub fn says(rule: &Rule, now: Now) -> String {
     let m = &rule.matcher;
     if let Some(spent) = now.spent {
-        let what = format!("{} {}{}.", subject(m, "request", rule.limits.times), does(&rule.action, rule.limits.times, 0), when(rule));
+        let what = format!("{} {}{}.", subject(m, "request", rule.limits.times, &now.hosts), does(&rule.action, rule.limits.times, 0), when(rule));
         return plain(&format!("{}: {what}", if spent == Spent::UsedUp { "Used up" } else { "Its time is over" }));
     }
     if let Some(why) = &now.unseen {
         return plain(&format!("Does nothing: {why}."));
     }
-    let only_writes = m.method.as_ref().is_some_and(|ms| crate::engine::methods(ms).iter().all(|m| crate::engine::is_write(m)));
+    let methods = m.method.as_ref().map(crate::engine::methods);
+    let only_writes = methods.is_some_and(|ms| ms.iter().all(|m| crate::engine::is_write(m)));
     let to = match &rule.action {
         Action::Forward(Forward { to: Some(to), .. }) => Some(to),
         _ => None,
     };
     let does = does(&rule.action, now.left, now.hits);
-    let (noun, does) = match (now.writes, only_writes, to) {
-        (Writes::Fine, ..) => ("request", does),
+    // Of a rule for GET and DELETE whose writes are blocked, only the GET is left.
+    let reads = Match { method: methods.map(|ms| Methods::Many(ms.iter().filter(|m| !crate::engine::is_write(m)).cloned().collect())), ..m.clone() };
+    let (m, noun, does) = match (now.writes, only_writes, to) {
+        (Writes::Fine, ..) => (m, "request", does),
         (Writes::Blocked, true, None) => {
-            let every = subject(m, "request", None);
+            let every = subject(m, "request", None, &now.hosts);
             return plain(&format!("Does nothing: this session blocks {}{}.", every[..1].to_lowercase(), &every[1..]));
         }
-        (Writes::Blocked, true, Some(to)) => ("request", format!("gets a 403: no allow_writes entry names {to}")),
-        (Writes::Blocked, false, Some(_)) => ("request", format!("{does}, but a write gets a 403")),
-        (Writes::Blocked, false, None) => ("read", does),
-        (Writes::Perhaps, true, _) => ("request", format!("{does}, if allow_writes lets it")),
-        (Writes::Perhaps, false, _) => ("request", format!("{does}, a write only if allow_writes lets it")),
+        (Writes::Blocked, true, Some(to)) => (m, "request", format!("gets a 403: no allow_writes entry names {to}")),
+        (Writes::Blocked, false, Some(_)) => (m, "request", format!("{does}, but a write gets a 403")),
+        (Writes::Blocked, false, None) => (&reads, "read", does),
+        (Writes::Perhaps, true, _) => (m, "request", format!("{does}, if allow_writes lets it")),
+        (Writes::Perhaps, false, _) => (m, "request", format!("{does}, a write only if allow_writes lets it")),
     };
-    let what = format!("{} {does}{}.", subject(m, noun, now.left), when(rule));
+    let still = rule.limits.after.saturating_sub(now.matches);
+    let skips = match still {
+        0 => String::new(),
+        1 => ", but not the next one".into(),
+        n => format!(", but not the next {n}"),
+    };
+    let what = format!("{} {does}{skips}{}.", subject(m, noun, now.left, &now.hosts), when(rule));
     plain(&match now.before.as_slice() {
         [] => what,
-        [first @ .., last] => {
-            let names = if first.is_empty() { (*last).to_string() } else { format!("{} or {last}", first.join(", ")) };
-            format!("Unless {names} takes it first, {}{}", what[..1].to_lowercase(), &what[1..])
-        }
+        ids => format!("Unless {} takes it first, {}{}", or(ids), what[..1].to_lowercase(), &what[1..]),
     })
+}
+
+/// `a, b or c`.
+fn or(names: &[&str]) -> String {
+    match names {
+        [first @ .., last] if !first.is_empty() => format!("{} or {last}", first.join(", ")),
+        _ => names.concat(),
+    }
+}
+
+/// A letter or digit that shows as one: some letters are blank.
+fn wordy(c: char) -> bool {
+    c.is_alphanumeric() && !matches!(c, '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{3164}' | '\u{ffa0}')
+}
+
+/// What a person or an app wrote, in quotes: words in it can't pass as ours.
+pub fn quoted(text: &str) -> String {
+    let inside: String = text.chars().map(|c| if matches!(c, '"' | '\\') { format!("\\{c}") } else { c.to_string() }).collect();
+    plain(&format!("\"{inside}\""))
+}
+
+/// A path as it is, if it is plainly one: no spaces, so no words. Else in quotes.
+pub fn path(text: &str) -> String {
+    let whole = text.starts_with('/') && text.chars().all(|c| c.is_ascii_graphic() && !matches!(c, '"' | '\\' | '`'));
+    if whole { text.into() } else { quoted(text) }
 }
 
 /// `text` on one line, and nothing in it that hides or turns around what a person reads: names in a rule may come from an app.
 pub fn plain(text: &str) -> String {
-    let odd = |c: char| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
-    text.chars().map(|c| if odd(c) { c.escape_default().to_string() } else { c.to_string() }).collect()
+    text.chars().map(|c| if c == ' ' || c.is_ascii_graphic() || wordy(c) { c.to_string() } else { c.escape_default().to_string() }).collect()
 }
 
 /// `The next GET /v1/bills on api.example.com`.
 /// `noun`: for one without a method.
-fn subject(m: &Match, noun: &str, times: Option<u64>) -> String {
+fn subject(m: &Match, noun: &str, times: Option<u64>, hosts: &[&str]) -> String {
     let method = match &m.method {
         None => noun.to_string(),
         Some(Methods::One(m)) => m.to_ascii_uppercase(),
         Some(Methods::Many(ms)) => ms.iter().map(|m| m.to_ascii_uppercase()).collect::<Vec<_>>().join(" or "),
     };
-    let on = m.host.as_ref().map(|h| format!(" on {h}")).unwrap_or_default();
+    let host = if hosts.is_empty() { m.host.clone() } else { Some(or(hosts)) };
+    let on = host.as_ref().map(|h| format!(" on {h}")).unwrap_or_default();
     let to = match (&m.path, &m.path_regex) {
-        (Some(p), _) if p != "/**" => format!("{method}{} {p}{on}", if m.method.is_some() { "" } else { " for" }),
-        (_, Some(r)) => format!("{method} for a path like {r}{on}"),
-        _ => m.host.as_ref().map_or(method.clone(), |h| format!("{method} {} {h}", if noun == "read" { "on" } else { "to" })),
+        (Some(p), _) if p != "/**" => format!("{method}{} {}{on}", if m.method.is_some() { "" } else { " for" }, path(p)),
+        (_, Some(r)) => format!("{method} for a path like {}{on}", quoted(r)),
+        _ => host.as_ref().map_or(method.clone(), |h| format!("{method} {} {h}", if noun == "read" { "on" } else { "to" })),
     };
     let named = |what: &str, names: Vec<&String>| match names.as_slice() {
         [] => None,
-        [one] => Some(format!("the {what} {one}")),
-        many => Some(format!("the {what}s {}", many.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(" and "))),
+        [one] => Some(format!("the {what} {}", quoted(one))),
+        many => Some(format!("the {what}s {}", many.iter().map(|n| quoted(n)).collect::<Vec<_>>().join(" and "))),
     };
     let only: Vec<String> = [named("query key", m.query.keys().collect()), named("header", m.headers.keys().collect()), (!m.body.is_empty()).then(|| "its body".into())].into_iter().flatten().collect();
     let only = if only.is_empty() { String::new() } else { format!(", if {} fit{},", only.join(" and "), if only.len() == 1 && m.query.len() + m.headers.len() < 2 { "s" } else { "" }) };
@@ -149,7 +184,7 @@ fn forwards(fw: &Forward, late: impl Fn(u64) -> String) -> String {
     let answer = fw.to.as_ref().map_or("gets the real answer".into(), |to| format!("goes to {to}, not to the real API,"));
     let answer = format!("{answer}{}", late(fw.delay_ms.saturating_add(fw.response_delay_ms)));
     let Some(rw) = &fw.rewrite else { return answer.trim_end_matches(',').into() };
-    let place = |pointer: &str| if pointer.is_empty() { "the list".to_string() } else { pointer.trim_start_matches('/').to_string() };
+    let place = |pointer: &str| if pointer.is_empty() { "the list".to_string() } else { quoted(pointer.trim_start_matches('/')) };
     let mut with = Vec::new();
     if let ([only], None, None, true) = (rw.set.as_slice(), &rw.merge, rw.status, rw.headers.is_empty())
         && only.value.as_array().is_some_and(Vec::is_empty)
@@ -159,11 +194,11 @@ fn forwards(fw: &Forward, late: impl Fn(u64) -> String) -> String {
         with.extend(rw.status.map(|s| format!("the status {s}")));
         let mut changed: Vec<String> = rw.set.iter().map(|s| if s.pointer.is_empty() { "the whole body".into() } else { place(&s.pointer) }).collect();
         match rw.merge.as_ref().map(|m| m.as_object()) {
-            Some(Some(m)) => changed.extend(m.keys().cloned()),
+            Some(Some(m)) => changed.extend(m.keys().map(|k| quoted(k))),
             Some(None) => changed.push("the whole body".into()),
             None => {}
         }
-        changed.extend(rw.headers.keys().map(|h| format!("header {h}")));
+        changed.extend(rw.headers.keys().map(|h| format!("header {}", quoted(h))));
         if !changed.is_empty() {
             with.push(format!("a changed {}", changed.join(", ")));
         }
@@ -173,18 +208,18 @@ fn forwards(fw: &Forward, late: impl Fn(u64) -> String) -> String {
     format!("{answer} with {}, if that is a {}{more}", with.join(" and "), statuses.join(" or "))
 }
 
-/// The limits that `left` doesn't tell.
+/// The limits that nothing else tells.
 fn when(rule: &Rule) -> String {
     let l = &rule.limits;
     let seconds = |ms: u64| ms as f64 / 1000.0;
     let all: Vec<String> = [
         l.probability.filter(|p| *p < 1.0).map(|p| {
-            // Three figures, however small.
-            let digits = (2.0 - (p * 100.0).log10().floor()).clamp(0.0, 17.0) as usize;
+            // Three figures, however small, and as many as it takes to tell it from 0 and from 100.
+            let near = p.min(1.0 - p) * 100.0;
+            let digits = (2.0 - (if p > 0.99 { near } else { p * 100.0 }).log10().floor()).clamp(0.0, 17.0) as usize;
             let percent = format!("{:.digits$}", p * 100.0);
             format!("in {} % of cases, by chance", if percent.contains('.') { percent.trim_end_matches('0').trim_end_matches('.') } else { &percent })
         }),
-        (l.after > 0).then(|| format!("after the first {}", l.after)),
         l.window_ms.map(|ms| format!("until {} s after it was armed", seconds(ms))),
     ].into_iter().flatten().collect();
     if all.is_empty() { String::new() } else { format!(", {}", all.join(", ")) }
@@ -202,7 +237,7 @@ mod tests {
             ("match: { host: h, path: /a }, respond: { status: 503, delay_ms: 1500 }", None, "Every request for /a on h gets a 503 from fault-proxy 1.5 s late."),
             ("match: { path: '/**', method: [GET, HEAD] }, respond: { sequence: [{ status: 503 }, { body: hush }] }", Some(3), "Each of the next 3: GET or HEAD gets from fault-proxy 503, then always 200."),
             ("match: { host: h, path: '/**' }, fail: { kind: reset }", None, "Every request to h is cut off without an answer."),
-            ("match: { host: h, path_regex: '/a/[0-9]+' }, fail: { kind: hang, for_ms: 2000 }", None, "Every request for a path like /a/[0-9]+ on h gets no answer for 2 s, and is then cut off."),
+            ("match: { host: h, path_regex: '/a/[0-9]+' }, fail: { kind: hang, for_ms: 2000 }", None, "Every request for a path like \"/a/[0-9]+\" on h gets no answer for 2 s, and is then cut off."),
             ("match: { path: /a }, fail: { kind: hang }", None, "Every request for /a gets no answer."),
             ("match: { path: /a }, fail: { kind: truncate, after_bytes: 10 }", None, "Every request for /a gets the real answer, cut off after 10 bytes."),
             ("match: { path: /a }, fail: { kind: slow_body, bytes_per_sec: 5 }", None, "Every request for /a gets the real answer at 5 bytes a second."),
@@ -213,13 +248,15 @@ mod tests {
             ("match: { path: /a }, block: {}, limits: { probability: 1 }", None, "Every request for /a gets a 403 from fault-proxy."), // no chance in it
             ("match: { path: /a }, forward: { delay_ms: 1000, response_delay_ms: 500 }", None, "Every request for /a gets the real answer 1.5 s late."),
             ("match: { path: /a }, forward: { to: 'http://localhost:3000' }", None, "Every request for /a goes to http://localhost:3000, not to the real API."),
-            ("match: { path: /a }, forward: { rewrite: { set: [{ pointer: /data/bills, value: [] }] } }", None, "Every request for /a gets the real answer with nothing in data/bills, if that is a 200."),
-            ("match: { path: /a }, forward: { rewrite: { status: 500, set: [{ pointer: /n, value: hush }], merge: { name: hush }, headers: { x-a: hush } } }", None, "Every request for /a gets the real answer with the status 500 and a changed n, name, header x-a, if that is a 200."),
+            ("match: { path: /a }, forward: { rewrite: { set: [{ pointer: /data/bills, value: [] }] } }", None, "Every request for /a gets the real answer with nothing in \"data/bills\", if that is a 200."),
+            ("match: { path: /a }, forward: { rewrite: { status: 500, set: [{ pointer: /n, value: hush }], merge: { name: hush }, headers: { x-a: hush } } }", None, "Every request for /a gets the real answer with the status 500 and a changed \"n\", \"name\", header \"x-a\", if that is a 200."),
             ("match: { path: /a }, forward: { rewrite: { status: 502, only_status: [404, 410], only_if: [{ pointer: /x, exists: true }] } }", None, "Every request for /a gets the real answer with the status 502, if that is a 404 or 410 and holds what the rule asks for."),
             ("match: { path: /a }, block: {}, limits: { probability: 0.0001 }", None, "Every request for /a gets a 403 from fault-proxy, in 0.01 % of cases, by chance."),
+            ("match: { path: /a }, block: {}, limits: { probability: 0.9999 }", None, "Every request for /a gets a 403 from fault-proxy, in 99.99 % of cases, by chance."),
+            ("match: { path: /a }, block: {}, limits: { probability: 0.99999 }", None, "Every request for /a gets a 403 from fault-proxy, in 99.999 % of cases, by chance."),
             ("match: { path: /a }, block: {}, limits: { probability: 0.333 }", None, "Every request for /a gets a 403 from fault-proxy, in 33.3 % of cases, by chance."),
-            ("match: { path: /a, query: { q: hush }, headers: { x-key: hush }, body: [{ pointer: /p, equals: hush }] }, block: { status: 429 }", None, "Every request for /a, if the query key q and the header x-key and its body fit, gets a 429 from fault-proxy."),
-            ("match: { path: /a, headers: { x-key: hush } }, block: {}, limits: { probability: 0.1, after: 2, window_ms: 5000 }", None, "Every request for /a, if the header x-key fits, gets a 403 from fault-proxy, in 10 % of cases, by chance, after the first 2, until 5 s after it was armed."),
+            ("match: { path: /a, query: { q: hush }, headers: { x-key: hush }, body: [{ pointer: /p, equals: hush }] }, block: { status: 429 }", None, "Every request for /a, if the query key \"q\" and the header \"x-key\" and its body fit, gets a 429 from fault-proxy."),
+            ("match: { path: /a, headers: { x-key: hush } }, block: {}, limits: { probability: 0.1, after: 2, window_ms: 5000 }", None, "Every request for /a, if the header \"x-key\" fits, gets a 403 from fault-proxy, but not the next 2, in 10 % of cases, by chance, until 5 s after it was armed."),
         ] {
             let doc = crate::rules::parse(&format!("version: 1\nrules: [{{ {rule} }}]\n")).unwrap_or_else(|e| panic!("{rule}: {e}"));
             assert_eq!(says(&doc.rules[0], Now { left, ..Default::default() }), sentence);

@@ -3618,6 +3618,12 @@
         "$ref": "#/$defs/Summary"
       },
       "har": true,
+      "note": {
+        "description": "The hosts that nothing reads any more, so that their writes can reach the real API.",
+        "type": [
+          "string"
+        ]
+      },
       "passed": {
         "description": "As in a `VerifyReply`, and so is `requests`.",
         "type": [

@@ -800,6 +800,10 @@ export interface SessionEnded {
   flows: Summary;
   har?: unknown;
   /**
+   * The hosts that nothing reads any more, so that their writes can reach the real API.
+   */
+  note?: string;
+  /**
    * As in a `VerifyReply`, and so is `requests`.
    */
   passed: boolean | null;

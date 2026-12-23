@@ -10,7 +10,7 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::says::{Now, Spent, Writes, plain, says};
+use crate::says::{Now, Spent, Writes, says};
 use crate::rules::{
     Action, Answer, BodyCheck, Count, Destination, Document, Expectation, Forward, HeaderMatch, Match, PathPattern, QueryMatch, Rule, WriteAllowance, climbs, host_matches,
 };
@@ -157,10 +157,11 @@ impl Armed {
     fn stays(&self) -> String {
         let m = &self.rule.matcher;
         let method = m.method.as_ref().map(|m| methods(m).join(" or "));
-        let what = match (method, m.path.as_deref().or(m.path_regex.as_deref()).filter(|p| *p != "/**")) {
+        let path = m.path.as_deref().filter(|p| *p != "/**").map(crate::says::path).or(m.path_regex.as_deref().map(crate::says::quoted));
+        let what = match (method, path) {
             (Some(method), Some(path)) => format!("{method} {path}"),
             (Some(method), None) => format!("every {method}"),
-            (None, Some(path)) => path.into(),
+            (None, Some(path)) => path,
             (None, None) => "every request".into(),
         };
         match reroute(&self.rule.action) {
@@ -387,14 +388,14 @@ fn kept_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// That these hosts are no longer read, if there are any.
-fn unread(hosts: &[&str]) -> Option<String> {
+/// That these hosts are no longer read once it is `done`, if there are any. A whole sentence, to stand wherever it is shown.
+pub(crate) fn unread(done: &str, hosts: &[&str]) -> Option<String> {
     let (first, last) = match hosts {
         [] => return None,
-        [one] => return Some(plain(&format!("{one} is no longer read, so its writes can reach the real API."))),
+        [one] => return Some(format!("{done}, {one} is no longer read, so its writes can reach the real API.")),
         [first @ .., last] => (first.join(", "), last),
     };
-    Some(plain(&format!("{first} and {last} are no longer read, so their writes can reach the real API.")))
+    Some(format!("{done}, {first} and {last} are no longer read, so their writes can reach the real API."))
 }
 
 /// Whether two rules made from flows are for the same request. A trailing dot or capitals name the same host.
@@ -589,6 +590,7 @@ impl Engine {
     pub fn give_back(&mut self, arm: u64, started: Instant) {
         if !self.before_reset(started) && let Some(r) = self.rules.iter_mut().find(|r| r.arm == arm) {
             r.hits = r.hits.saturating_sub(1);
+            self.rules_rev = crate::flows::next_change();
         }
     }
 
@@ -622,7 +624,7 @@ impl Engine {
                 matches: r.matches,
                 hits: r.hits,
                 remaining,
-                says: says(&r.rule, Now { left: remaining, hits: r.hits, spent, writes: self.writes(&r.rule), before, unseen: self.unseen(&r.rule.matcher) }),
+                says: says(&r.rule, Now { left: remaining, hits: r.hits, spent, writes: self.writes(&r.rule), matches: r.matches, hosts: self.acts_on(&r.rule.matcher), before, unseen: self.unseen(&r.rule.matcher) }),
                 by: r.by.clone(),
                 spent: spent.is_some(),
                 real_after: if_undone.is_some(),
@@ -642,6 +644,30 @@ impl Engine {
         } else {
             Writes::Blocked
         }
+    }
+
+    /// The hosts on which a rule for `m` can act: those it names, as far as this session reads them. Each as a pattern, once.
+    fn acts_on<'a>(&'a self, m: &'a Match) -> Vec<&'a str> {
+        let covers = |wide: &str, narrow: &str| wide.eq_ignore_ascii_case(narrow) || host_matches(wide, narrow);
+        let read: Vec<&str> = self.target_patterns().collect();
+        let mut both: Vec<&str> = match m.host.as_deref() {
+            Some(h) if read.iter().any(|t| covers(t, h)) => vec![h],
+            Some(h) => read.into_iter().filter(|t| covers(h, t)).collect(),
+            None => read,
+        };
+        both.sort_unstable();
+        both.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        let all = both.clone();
+        both.retain(|h| !all.iter().any(|o| !o.eq_ignore_ascii_case(h) && covers(o, h)));
+        both
+    }
+
+    /// What a rules file on its own would warn of, for `lint`: with targets in it, or a session's own may fit.
+    pub fn file_warnings(doc: &Document) -> Vec<String> {
+        if doc.targets.is_empty() {
+            return Vec::new();
+        }
+        Self::new(doc, 1, Instant::now()).map(|e| e.rule_warnings(&doc.rules)).unwrap_or_default()
     }
 
     /// Why no request ever gets to a rule for `m`.
@@ -672,14 +698,14 @@ impl Engine {
         let r = &self.rules[i].rule;
         let keeps = !contacts_backend(&r.action) || reroute(&r.action).is_some();
         let writes = r.matcher.method.as_ref().is_none_or(|ms| methods(ms).iter().any(|m| is_write(m)));
-        unread(&self.held_by(|j| j == i)).or_else(|| (!spent && keeps && writes && self.write_may_pass(&r.matcher)).then(|| "A write like it can reach the real API.".into()))
+        unread("Undone", &self.held_by(|j| j == i)).or_else(|| (!spent && keeps && writes && self.write_may_pass(&r.matcher)).then(|| "Undone, a write like it can reach the real API.".into()))
     }
 
     /// The same for all rules at once: each alone may leave a host read that all together do not.
     pub fn if_all_undone(&self) -> Option<String> {
         let now = Instant::now();
         let any = || (0..self.rules.len()).any(|i| self.if_undone(i, matches!(self.rules[i].skip(now), Some(Skip::UsedUp | Skip::Expired))).is_some());
-        unread(&self.held_by(|_| true)).or_else(|| any().then(|| "Writes they answer can reach the real API.".into()))
+        unread("All undone", &self.held_by(|_| true)).or_else(|| any().then(|| "All undone, writes that they answer can reach the real API.".into()))
     }
 
     /// The same for the rule `id`.
@@ -732,6 +758,9 @@ impl Engine {
                 }
                 Some(h) if !self.targets.is_empty() && !self.targets.iter().any(|t| host_matches(t, h) || host_matches(h, t)) => {
                     out.push(format!("{at}: host {h} isn't one of this session's targets, so this rule never applies to it"))
+                }
+                Some(h) if !self.targets.is_empty() && !self.acts_on(&r.matcher).contains(&h.as_str()) => {
+                    out.push(format!("{at}: host {h} is wider than what this session reads: it acts on {} only, and a write to any other goes to the real API unread (name it in targets)", self.acts_on(&r.matcher).join(", ")))
                 }
                 _ if !self.may_ever_send(r) => out.push(format!(
                     "{at}: it needs the backend, but matches only writes, and no allow_writes entry lets one through: the app gets a 403, never this fault. Answer here instead (respond, or fail with reset, close or hang), or create the session with allow_writes for it"
@@ -845,7 +874,7 @@ impl Engine {
         self.target_patterns().collect::<std::collections::BTreeSet<_>>().into_iter().map(str::to_string).collect()
     }
 
-    fn target_patterns(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn target_patterns(&self) -> impl Iterator<Item = &str> {
         let named = self.rules.iter().filter(|_| self.targets.is_empty()).filter_map(|r| r.rule.matcher.host.as_deref());
         self.targets.iter().map(String::as_str).chain(named)
     }

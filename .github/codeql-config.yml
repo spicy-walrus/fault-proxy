@@ -1,0 +1,4 @@
+# For GitHub's code scanning. Its default setup reads this file only when the repository's property `github-codeql-config-file`
+# (Settings, Custom properties) names it.
+paths-ignore:
+  - vendor

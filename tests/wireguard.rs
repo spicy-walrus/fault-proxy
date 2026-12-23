@@ -472,25 +472,109 @@ async fn a_running_daemon_lets_a_new_phone_in_and_a_removed_one_out() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// A phone's connection to a server, just opened.
+struct Opened {
+    phone: Phone,
+    backend: tokio::net::TcpListener,
+    dst: SocketAddr,
+    /// The first byte that will come to the phone.
+    first: u32,
+    /// How much the phone may send before an answer.
+    window: u16,
+    dir: std::path::PathBuf,
+    _scope: rama::graceful::Scope,
+}
+
+impl Opened {
+    async fn new(tag: &str) -> Self {
+        let dir = temp_config(tag);
+        let public = PublicKey::from(&wireguard::server_secret(&dir).unwrap());
+        let me = wireguard::add_peer(&dir, "phone").unwrap();
+        let core = Arc::new(WgCore::new(wireguard::server_secret(&dir).unwrap(), std::slice::from_ref(&me)).unwrap());
+        let scope = rama::graceful::Scope::new();
+        let sessions = Sessions::new(&rules::parse("version: 1\n").unwrap(), 1, Instant::now()).unwrap();
+        let ca = Arc::new(Ca::from_pem(&ca::generate_pem("wg window CA").unwrap()).unwrap());
+        let shared = Arc::new(Shared::new(sessions, ca, ProxyConfig { config_dir: dir.clone(), allow_private_tunnels: true, ..Default::default() }, scope.clone_weak()));
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = socket.local_addr().unwrap();
+        tokio::spawn(wireguard::serve(socket, core, shared));
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dst = backend.local_addr().unwrap();
+        let mut phone = Phone::new(&me, public, server).await;
+        phone.send(&tcp_packet(me.address, dst, 0x02, 100, 0, b"")).await;
+        let answer = phone.next(Duration::from_secs(5)).await.expect("SYN-ACK");
+        let first = u32::from_be_bytes(answer[24..28].try_into().unwrap()) + 1;
+        Self { phone, backend, dst, first, window: u16::from_be_bytes([answer[34], answer[35]]), dir, _scope: scope }
+    }
+
+    async fn send(&mut self, seq: u32, ack: u32, data: &[u8]) {
+        let packet = tcp_packet(self.phone.address, self.dst, if data.is_empty() { 0x10 } else { 0x18 }, seq, ack, data);
+        self.phone.send(&packet).await;
+    }
+
+    /// The next packet's first byte (counted from `first`), length, the byte it wants next and its window.
+    async fn next(&mut self, within: Duration) -> Option<(usize, usize, u32, u16)> {
+        let p = self.phone.next(within).await?;
+        let number = |at: usize| u32::from_be_bytes(p[at..at + 4].try_into().unwrap());
+        Some((number(24).wrapping_sub(self.first) as usize, p.len() - 20 - usize::from(p[32] >> 4) * 4, number(28), u16::from_be_bytes([p[34], p[35]])))
+    }
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+const LOST_PATCH: &str = "is vendor/ipstack still the one that is built? See vendor/README.md";
+
+/// The Wi-Fi is gone for a moment in the middle of a download.
+#[tokio::test]
+async fn what_a_stop_lost_comes_back_at_once_and_not_one_packet_for_each_timer() {
+    use tokio::io::AsyncWriteExt as _;
+    let mut c = Opened::new("stop").await;
+    c.send(101, c.first, b"hello there").await;
+    let (mut api, _) = tokio::time::timeout(Duration::from_secs(10), c.backend.accept()).await.expect("reached the server").unwrap();
+    tokio::spawn(async move { api.write_all(&[b'x'; 200_000]).await });
+    // The phone hears none of the first packets, until the library's timer sends the first one again.
+    let mut sent = 0;
+    let length = loop {
+        let (at, length, ..) = c.next(Duration::from_secs(5)).await.expect("it is sent again");
+        if at == 0 && sent > 0 && length > 0 {
+            break length;
+        }
+        sent = sent.max(at + length);
+    };
+    assert!((60_000..=65_535).contains(&sent), "{sent} bytes were on their way: a phone waits no more than it must");
+    // From now on the line is back, and each answer brings more. The timer would take 2 seconds, then 4, then 8.
+    let (mut have, start) = (length, Instant::now());
+    while have < sent {
+        c.send(112, c.first + have as u32, b"").await;
+        let mut came = have;
+        while came == have {
+            let next = c.next(Duration::from_millis(1500)).await;
+            let (at, length, ..) = next.unwrap_or_else(|| panic!("nothing more after {have} of {sent} bytes: {LOST_PATCH}"));
+            if at <= have {
+                came = came.max(at + length);
+            }
+        }
+        have = came;
+    }
+    assert!(start.elapsed() < Duration::from_secs(10), "{:?}: {LOST_PATCH}", start.elapsed());
+}
+
+/// A packet of an upload is lost: the phone must see from each answer that one is missing, and sends it again without a timer.
+#[tokio::test]
+async fn a_gap_in_an_upload_changes_nothing_in_the_answers() {
+    let mut c = Opened::new("gap").await;
+    for i in 1..4 {
+        c.send(101 + i * 1000, c.first, &[b'x'; 1000]).await;
+        let (_, _, wants, window) = c.next(Duration::from_secs(5)).await.expect("an answer");
+        assert_eq!((wants, window), (101, 48 * 1024), "{LOST_PATCH}");
+    }
+}
+
 #[tokio::test]
 async fn a_phone_may_send_much_before_it_waits_for_an_answer() {
-    let dir = temp_config("window");
-    let public = PublicKey::from(&wireguard::server_secret(&dir).unwrap());
-    let me = wireguard::add_peer(&dir, "phone").unwrap();
-    let core = Arc::new(WgCore::new(wireguard::server_secret(&dir).unwrap(), std::slice::from_ref(&me)).unwrap());
-    let scope = rama::graceful::Scope::new();
-    let sessions = Sessions::new(&rules::parse("version: 1\n").unwrap(), 1, Instant::now()).unwrap();
-    let ca = Arc::new(Ca::from_pem(&ca::generate_pem("wg window CA").unwrap()).unwrap());
-    let shared = Arc::new(Shared::new(sessions, ca, ProxyConfig { config_dir: dir.clone(), allow_private_tunnels: true, ..Default::default() }, scope.clone_weak()));
-    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let server = socket.local_addr().unwrap();
-    tokio::spawn(wireguard::serve(socket, core, shared));
-    let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dst = backend.local_addr().unwrap();
-
-    let mut phone = Phone::new(&me, public, server).await;
-    phone.send(&tcp_packet(me.address, dst, 0x02, 100, 0, b"")).await;
-    let answer = phone.next(Duration::from_secs(5)).await.expect("SYN-ACK");
-    assert_eq!(u16::from_be_bytes([answer[34], answer[35]]), 48 * 1024, "what the phone may send before an answer");
-    std::fs::remove_dir_all(dir).ok();
+    assert_eq!(Opened::new("window").await.window, 48 * 1024);
 }

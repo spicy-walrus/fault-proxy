@@ -120,6 +120,9 @@ struct RunHeader {
     ordinal: u64,
     verdict: Option<Verdict>,
     total: u64,
+    /// Those of `total` that zesty read nothing of. Runs from before 0.5.2 don't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unread: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -174,7 +177,8 @@ impl Recording {
 
     pub fn rule(&mut self, arm: u64, id: &str, rule: &Rule, matches: u64, hits: u64, disarmed: bool) {
         let (action, status) = match &rule.action {
-            Action::Respond(r) => ("respond", r.answer.status),
+            // A row of answers has no one status.
+            Action::Respond(r) => ("respond", r.answer.status.filter(|_| r.sequence.is_empty())),
             Action::Fail(_) => ("fail", None),
             Action::Block(b) => ("block", b.status),
             Action::Pass(_) => ("pass", None),
@@ -254,6 +258,10 @@ impl Recording {
                 }
             })
             .collect();
+        let summary = session.flows.summary();
+        // Counted for the whole run. A refused connection may have been read or not: that only its row tells.
+        let passed: u64 = ["tunnelled", "tunnelled-closed"].iter().filter_map(|o| summary.by_outcome.get(*o)).sum();
+        let refused = flows.iter().filter(|f| f.method.is_none() && !f.outcome.starts_with("tunnelled")).count() as u64;
         SavedRun {
             header: RunHeader {
                 id: self.id,
@@ -264,7 +272,8 @@ impl Recording {
                 saved_ms: 0,
                 ordinal: 0,
                 verdict,
-                total: session.flows.summary().total,
+                total: summary.total,
+                unread: Some(passed + refused),
             },
             rules: self.rules,
             checks,

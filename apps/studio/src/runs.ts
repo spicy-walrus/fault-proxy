@@ -1,15 +1,28 @@
 import type { Count, RunHeader, SavedFlow, SavedRule, SavedRun } from "../../../adapters/npm/src/contract.ts";
 import { template } from "./fault.ts";
 
-const n = (count: number, what: string) => `${count.toLocaleString("en")} ${what}${count === 1 ? "" : "s"}`;
+const n = (count: number, what: string, more = `${what}s`) => `${count.toLocaleString("en")} ${count === 1 ? what : more}`;
 
 export const title = (h: RunHeader) => h.label ?? "Without a title";
 
-/** The verdict in a word, and its sign. Checks for 0 of something also pass when the app never used zesty. */
-export function verdict(h: RunHeader): { word: string; sign: "yes" | "no" | "none" } {
+/** How many of its connections zesty didn't read. A write in one is in no check. undefined: the run is from before 0.5.2, and doesn't say it by its head alone. */
+const unread = (h: RunHeader, flows?: SavedFlow[]) => h.unread ?? (flows?.length === h.total ? flows.filter(f => f.method === null).length : undefined);
+
+/** What there was: only what zesty read is a request. */
+export function counted(h: RunHeader, flows?: SavedFlow[]): string {
+  const passed = unread(h, flows);
+  if (passed === undefined) return n(h.total, "request or connection", "requests or connections");
+  const read = h.total - passed;
+  return `${read ? n(read, "request") : "no request"}${passed ? `, ${n(passed, "connection")} not read` : ""}`;
+}
+
+/** The verdict in a word, and its sign. Checks for 0 of something also pass when zesty read nothing. */
+export function verdict(h: RunHeader, flows?: SavedFlow[]): { word: string; sign: "yes" | "no" | "none" } {
   if (h.verdict === "fail") return { word: "failed", sign: "no" };
   if (h.verdict === null) return { word: "no checks", sign: "none" };
-  return h.total ? { word: "passed", sign: "yes" } : { word: "passed, but without a single request", sign: "none" };
+  const passed = unread(h, flows);
+  if (h.total === (passed ?? 0)) return { word: "passed, but zesty read no request", sign: "none" };
+  return { word: "passed", sign: passed === undefined ? "none" : "yes" };
 }
 
 /** "1 or more within 5 s" */
@@ -20,7 +33,7 @@ export function wanted(count: Count, within: number | null): string {
 
 /** What a rule did, from the little that a run keeps of it. `names`: with the host, and the path as somebody wrote it. */
 export function armed(rule: SavedRule, names: boolean): string {
-  const { match: m, action, status, times } = rule;
+  const { match: m, action, status, times, after, probability, window_ms } = rule;
   const many = times !== null && times > 1;
   const where = m.path ?? m.path_regex;
   const what = [
@@ -31,7 +44,8 @@ export function armed(rule: SavedRule, names: boolean): string {
     (m.headers || m.query || m.body) && `with certain ${[m.headers && "headers", m.query && "query values", m.body && "content"].filter(Boolean).join(" and ")}`,
   ].filter(Boolean).join(" ");
   const does: Record<string, [one: string, more: string]> = {
-    respond: [`gets a ${status} from zesty`, `get a ${status} from zesty`],
+    // Only a row of answers has no status.
+    respond: status === null ? ["gets one answer after another from zesty", "get one answer after another from zesty"] : [`gets a ${status} from zesty`, `get a ${status} from zesty`],
     fail: ["is broken off on purpose", "are broken off on purpose"],
     block: ["is blocked", "are blocked"],
     pass: ["goes on as it is", "go on as they are"],
@@ -40,7 +54,12 @@ export function armed(rule: SavedRule, names: boolean): string {
     throttle: ["gets its answer late or slowly", "get their answers late or slowly"],
   };
   const [one, more] = Object.hasOwn(does, action) ? does[action]! : [`is handled by the rule (${action})`, `are handled by the rule (${action})`];
-  return `${what} ${many ? more : one}.`;
+  const limits = [
+    probability !== null && probability < 1 && `, in ${Number((probability * 100).toPrecision(10))} % of cases, by chance`,
+    window_ms !== null && `, until ${window_ms / 1000} s after it was armed`,
+  ].filter(Boolean).join("");
+  const first = after ? `After the first ${after === 1 ? "one" : after}, ${what[0]!.toLowerCase()}${what.slice(1)}` : what;
+  return `${first} ${many ? more : one}${limits}.`;
 }
 
 /** The path of `flow`: that of its rule, as somebody wrote it. zesty keeps no real paths in a run, only which are the same. */
@@ -61,13 +80,22 @@ export function ticket(run: SavedRun): string {
   const failed = checks.filter(c => !c.passed);
   const at = new Date(h.started_ms);
   const day = `${at.toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" })}, ${at.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}`;
-  const shown = flows.filter(f => f.rule !== null).slice(0, LINES);
-  const others = h.total - shown.length;
+  const handled = flows.filter(f => f.rule !== null);
+  const shown = handled.slice(0, LINES);
+  const more = handled.length - shown.length;
+  const others = flows.filter(f => f.rule === null && f.method !== null).length;
+  const passed = unread(h, flows);
+  // zesty keeps the newest 10,000 of them.
+  const gone = h.total - flows.length;
+  const rest = [more && `${more} more that a rule handled`, others && (handled.length ? n(others, "other request") : `${n(others, "request")} that no rule handled`), gone > 0 && `${n(gone, "earlier one")} that the run doesn't keep`].filter(Boolean).join(", and ");
   const blocks = [
-    [`${h.label ?? "Run without a title"}: ${!checks.length ? "no checks" : failed.length ? `${failed.length} of ${n(checks.length, "check")} failed` : `${n(checks.length, "check")} passed${h.total ? "" : ", but without a single request"}`}`, `${day}, zesty ${h.daemon_version}, ${n(h.total, "request")}`],
-    [...failed, ...checks.filter(c => c.passed)].map(c => `${c.passed ? "passed" : "FAILED"}  ${c.name}: wanted ${wanted(c.expected, c.within_ms)}, was ${c.count}`),
+    [`${h.label ?? "Run without a title"}: ${!checks.length ? "no checks" : failed.length ? `${failed.length} of ${n(checks.length, "check")} failed` : `${n(checks.length, "check")} ${verdict({ ...h, verdict: "pass" }, flows).word}`}`, `${day}, zesty ${h.daemon_version}, ${counted(h, flows)}`],
+    [
+      ...[...failed, ...checks.filter(c => c.passed)].map(c => `${c.passed ? "passed" : "FAILED"}  ${c.name.replace(/\s+/g, " ")}: wanted ${wanted(c.expected, c.within_ms)}, was ${c.count}`),
+      ...(checks.length && passed !== 0 ? ["The checks know nothing of what zesty didn't read."] : []),
+    ],
     rules.map(r => `${armed(r, false)} Used ${n(r.hits, "time")}.`),
-    [...shown.map(f => `${since(f.at_ms)}  ${f.method ?? "—"} ${template(path(f, rules))}  ${f.status ?? "no answer"}  ${f.outcome}`), ...(others > 0 ? [`${shown.length ? "and " : ""}${n(others, shown.length ? "other request" : "request")}`] : [])],
+    [...shown.map(f => `${since(f.at_ms)}  ${f.method ?? "—"} ${template(path(f, rules))}  ${f.status ?? "no answer"}  ${f.outcome}`), ...(rest ? [`${shown.length ? "and " : ""}${rest}`] : [])],
     ["What went over the network, as zesty saw it. It can't tell what the screen showed."],
   ];
   return blocks.filter(b => b.length).map(b => b.join("\n")).join("\n\n");

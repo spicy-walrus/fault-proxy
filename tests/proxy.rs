@@ -3015,7 +3015,7 @@ async fn a_saved_run_from_creation_to_deletion() {
     assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap(), run);
     assert!(!text.to_lowercase().contains("hidden"), "only what the tester named, with real traffic behind aliases: {text}");
     let header = &run["header"];
-    assert_eq!((header["label"].as_str(), header["total"].as_u64(), header["ordinal"].as_u64()), (Some("Retry build 42"), Some(3), Some(1)));
+    assert_eq!((header["label"].as_str(), header["total"].as_u64(), header["unread"].as_u64(), header["ordinal"].as_u64()), (Some("Retry build 42"), Some(3), Some(0), Some(1)));
     assert!(header["started_ms"].as_u64().unwrap() > 1_700_000_000_000 && header["saved_ms"].as_u64() >= header["started_ms"].as_u64());
     let matcher = |host: Option<&str>, path: Option<&str>, regex: Option<&str>, methods: &[&str], headers: bool, query: bool, body: bool| {
         serde_json::json!({"host": host, "path": path, "path_regex": regex, "methods": methods, "headers": headers, "query": query, "body": body})
@@ -3034,6 +3034,24 @@ async fn a_saved_run_from_creation_to_deletion() {
     assert_eq!(call("DELETE", &path, None).await, (200, serde_json::json!({"deleted": id})));
     for method in ["GET", "DELETE"] {
         assert_eq!(call(method, &path, None).await.0, 404);
+    }
+}
+
+#[tokio::test]
+async fn a_saved_run_tells_unread_connections_from_requests_and_a_row_of_answers_from_one() {
+    let document = "version: 1\nrules:\n  - { id: row, match: { path: /a }, respond: { status: 418, sequence: [{ status: 503 }, { status: 200 }] } }\n  - { id: one, match: { path: /b }, respond: { status: 503 } }\n";
+    // No session reads localhost: such a connection passes by, or is refused, and nothing of it is read.
+    for passes in [true, false] {
+        let h = harness("version: 1\n", passes).await;
+        let create = serde_json::json!({"name": "s", "client": {"port": 0}, "document": document, "save_run": true}).to_string();
+        let made = h.control.ok("POST", "/v1/sessions", Some(&create)).await.unwrap();
+        let port = SocketAddr::from(([127, 0, 0, 1], made["port"].as_u64().unwrap() as u16));
+        assert_eq!(https_via(&h, port, &h.upstream_ca, &get("/a")).await.is_ok(), passes);
+        let id = made["run_id"].as_str().unwrap();
+        h.control.ok("DELETE", &format!("/v1/sessions/s?run_id={id}"), None).await.unwrap();
+        let run = h.control.ok("GET", &format!("/v1/runs/{id}"), None).await.unwrap();
+        assert_eq!((run["header"]["total"].as_u64(), run["header"]["unread"].as_u64()), (Some(1), Some(1)), "{run}");
+        assert_eq!((&run["rules"][0]["status"], &run["rules"][1]["status"]), (&serde_json::Value::Null, &503.into()), "a row has no one status");
     }
 }
 

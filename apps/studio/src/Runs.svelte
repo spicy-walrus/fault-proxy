@@ -1,24 +1,26 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
-  import type { RunHeader, RunsReply, SavedRun } from "../../../adapters/npm/src/contract.ts";
+  import type { RunHeader, RunsReply, SavedFlow, SavedRun } from "../../../adapters/npm/src/contract.ts";
   import Icon from "./Icon.svelte";
   import Outcome from "./Outcome.svelte";
-  import { armed, path, since, ticket, title, verdict, wanted } from "./runs.ts";
+  import { armed, counted, path, since, ticket, title, verdict, wanted } from "./runs.ts";
 
   let all = $state.raw<RunsReply>();
   let run = $state.raw<SavedRun>();
   let picked = $state("");
   let trouble = $state("");
   let copied = $state(false);
+  let away = $state(false);
+  /** Deleted by somebody, or by zesty for its age. */
+  const gone = $derived(Boolean(run && all && !all.runs.some(h => h.id === run!.header.id)));
   /** So many of a run's requests at most: the ticket and the checks say what matters. */
   const ROWS = 200;
 
   async function look() {
     const found = await invoke<RunsReply>("runs").catch(() => undefined);
     if (found) all = found;
+    away = !found;
     if (!picked && all?.runs[0]) void pick(all.runs[0].id);
-    if (!found && !all) trouble = "zesty didn’t answer. It is asked again by itself.";
-    else if (!picked) trouble = "";
   }
 
   async function pick(id: string) {
@@ -28,7 +30,7 @@
       const found = await invoke<SavedRun>("run", { id });
       if (picked === id) run = found;
     } catch (why) {
-      if (picked === id) trouble = why === "ended" ? "This run isn’t there any more." : "zesty couldn’t read this run just now. Pick it again.";
+      if (picked === id) trouble = why === "ended" ? "This run isn’t there any more." : "zesty couldn’t read this run. It may be busy, or the file is damaged.";
     }
   }
 
@@ -46,11 +48,10 @@
   const SIGNS = { yes: "check", no: "x", none: "minus" } as const;
   const text = $derived(run ? ticket(run) : "");
   const day = (h: RunHeader) => new Date(h.started_ms).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
-  const requests = (n: number) => `${n.toLocaleString("en")} request${n === 1 ? "" : "s"}`;
 </script>
 
-{#snippet mark(h: RunHeader)}
-  <span class="verdict {verdict(h).sign}"><Icon name={SIGNS[verdict(h).sign]} />{verdict(h).word}</span>
+{#snippet mark(h: RunHeader, flows?: SavedFlow[])}
+  <span class="verdict {verdict(h, flows).sign}"><Icon name={SIGNS[verdict(h, flows).sign]} />{verdict(h, flows).word}</span>
 {/snippet}
 
 {#snippet how()}
@@ -69,7 +70,7 @@
     <nav aria-label="Saved runs">
       <ul>
         {#each all.runs as h (h.id)}
-          <li><button aria-current={h.id === picked} onclick={() => void pick(h.id)}><span class="name">{title(h)}</span>{@render mark(h)}<small>{day(h)} · {requests(h.total)}</small></button></li>
+          <li><button aria-current={h.id === picked} onclick={() => void pick(h.id)}><span class="name">{title(h)}</span>{@render mark(h)}<small>{day(h)} · {counted(h)}</small></button></li>
         {/each}
       </ul>
       {#if all.skipped}<p class="quiet">{all.skipped === 1 ? "One more file" : `${all.skipped} more files`} couldn’t be read.</p>{/if}
@@ -77,13 +78,15 @@
     </nav>
   {/if}
   <section aria-label="One run">
+    {#if away}<p role="alert">zesty doesn’t answer. It is asked again by itself{all ? ", and this is what it said before" : ""}.</p>{/if}
     {#if trouble}<p role="alert">{trouble}</p>{/if}
-    {#if all && !all.runs.length}
+    {#if gone && !away}<p role="alert">This run was deleted. Once you pick another, it is gone.</p>{/if}
+    {#if all && !all.runs.length && !run}
       <h2>No saved runs yet</h2>
       {@render how()}
     {:else if run}
       <h2>{title(run.header)}</h2>
-      <p class="quiet">{@render mark(run.header)} {day(run.header)} · {requests(run.header.total)} · zesty {run.header.daemon_version}</p>
+      <p class="quiet">{@render mark(run.header, run.flows)} {day(run.header)} · {counted(run.header, run.flows)} · zesty {run.header.daemon_version}</p>
       {#if run.checks.length}
         <h3>Checks</h3>
         <ul class="checks">
@@ -98,7 +101,7 @@
       {/if}
       <h3>For a ticket</h3>
       <pre>{text}</pre>
-      <p class="quiet">The title, the names of the checks and the paths are as somebody typed them: read them before you share this.</p>
+      <p class="quiet">The path of a rule can be that of a real request, and a name or a short number in it stays, as in the title and the names of the checks. Read them before you share this.</p>
       <button class={{ main: true, copied }} onclick={() => void copy(text)}><Icon name={copied ? "check" : "ticket"} />{copied ? "Copied" : "Copy for a ticket"}</button>
       {#if run.flows.length}
         <h3>Requests</h3>
@@ -106,7 +109,7 @@
           <thead><tr><th>After</th><th>Outcome</th><th>Method</th><th>Path</th><th>Status</th></tr></thead>
           <tbody>{#each run.flows.slice(0, ROWS) as f (f.id)}<tr><td>{since(f.at_ms)}</td><td><Outcome name={f.outcome} /></td><td>{f.method ?? "—"}</td><td>{path(f, run.rules)}</td><td>{f.status ?? "—"}</td></tr>{/each}</tbody>
         </table>
-        {#if run.header.total > Math.min(ROWS, run.flows.length)}<p class="quiet">{Math.min(ROWS, run.flows.length)} of {requests(run.header.total)}.</p>{/if}
+        {#if run.header.total > Math.min(ROWS, run.flows.length)}<p class="quiet">{Math.min(ROWS, run.flows.length)} of {run.header.total.toLocaleString("en")}.</p>{/if}
         <p class="quiet">“path 1” is a path that zesty didn’t keep: it writes down only which were the same.</p>
       {/if}
       <div class="more">{@render how()}</div>
@@ -135,7 +138,7 @@
   }
   nav button {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: minmax(50%, 1fr) auto;
     justify-items: start;
     gap: 4px 10px;
     width: 100%;
@@ -172,6 +175,11 @@
     color: var(--text);
     font-weight: 600;
     font-size: 13px;
+  }
+  /* On the orange that rises under the pointer. */
+  nav button:hover :is(small, .verdict, .verdict :global(svg)) {
+    color: inherit;
+    stroke: currentColor;
   }
   .yes :global(svg) {
     stroke: var(--teal);

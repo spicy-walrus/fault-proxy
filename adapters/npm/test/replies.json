@@ -3440,6 +3440,14 @@
             "type": "integer",
             "format": "uint64",
             "minimum": 0
+          },
+          "unread": {
+            "type": [
+              "integer"
+            ],
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Those of `total` that zesty read nothing of. Runs from before 0.5.2 don't say."
           }
         },
         "required": [
@@ -3549,6 +3557,14 @@
             "type": "integer",
             "format": "uint64",
             "minimum": 0
+          },
+          "unread": {
+            "type": [
+              "integer"
+            ],
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Those of `total` that zesty read nothing of. Runs from before 0.5.2 don't say."
           }
         },
         "required": [

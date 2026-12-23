@@ -703,7 +703,7 @@ struct About {
 #[derive(serde::Serialize, Debug, PartialEq)]
 #[serde(tag = "state", rename_all = "snake_case")]
 enum Read {
-    Done { targets: Vec<String>, rev: Option<u64>, hosts: Vec<String>, grants: bool },
+    Done { targets: Vec<String>, rev: Option<u64>, added: Vec<String> },
     /// Nothing was changed: a write may get out by it, and nobody was told.
     Ask { why: String },
     /// Nothing was changed: the hosts aren't those that the person saw, or the session is another one.
@@ -729,7 +729,7 @@ async fn read_in(client: &Client, session: &str, host: &str, stop: bool, rev: Op
         ask(client, "POST", &format!("{targets}?{guard}"), Some(&json!({ "host": host }).to_string())).await?
     };
     match done {
-        (200, s) => Ok(Read::Done { targets: texts(&s["targets"]), rev: s["targets_rev"].as_u64(), hosts: texts(&s["hosts"]), grants: s["note"].is_string() }),
+        (200, s) => Ok(Read::Done { targets: texts(&s["targets"]), rev: s["targets_rev"].as_u64(), added: texts(&s["added"]) }),
         (409, _) if rev.is_some() => Ok(Read::Changed),
         (409, refused) => Ok(Read::Ask { why: refused["detail"].as_str().unwrap_or(MAY).into() }),
         (404, _) if stop => Ok(Read::Changed),
@@ -737,6 +737,20 @@ async fn read_in(client: &Client, session: &str, host: &str, stop: bool, rev: Op
         (400..500, _) => Err(Problem::Refused),
         _ => Err(Problem::Unsure),
     }
+}
+
+/// What the end of `session` lets out, in the daemon's words. None: nothing, or it doesn't say.
+async fn ended_in(client: &Client, session: &str) -> Option<String> {
+    fault_proxy::sessions::check_name(session).ok()?;
+    match ask(client, "GET", &format!("/v1/sessions/{session}"), None).await {
+        Ok((404, s)) => s["detail"].as_str()?.strip_prefix(&format!("no session {session}. ")).map(str::to_string),
+        _ => None,
+    }
+}
+
+#[tauri::command]
+async fn ended(session: String) -> Option<String> {
+    ended_in(&client(), &session).await
 }
 
 #[tauri::command]
@@ -823,7 +837,7 @@ fn main() {
             app.manage(Faults { earlier: Mutex::new(earlier), journal: Mutex::new(journal), ..Default::default() });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![daemon, watch, agents, armed, disarm, held, check, arm, undo, tidy, left, own, read_host, earlier, close, stay, editing, about, answer::answer, answer::compare, answer::keep, answer::change])
+        .invoke_handler(tauri::generate_handler![daemon, watch, agents, armed, disarm, held, check, arm, undo, tidy, left, own, read_host, ended, earlier, close, stay, editing, about, answer::answer, answer::compare, answer::keep, answer::change])
         .build(tauri::generate_context!())
         .expect("zesty Studio could not start")
         .run(|app, event| {
@@ -1571,12 +1585,12 @@ pub(crate) mod tests {
     fn a_host_is_read_unasked_only_if_no_write_gets_out_and_a_yes_is_for_the_hosts_that_were_seen() {
         let read = |status: u16, body: Value, stop: bool, rev: Option<u64>| answered(vec![(status, body)], async |c| read_in(&c, "phone", "api.example.com", stop, rev).await);
         let (got, requests) = read(200, json!({"targets": ["api.example.com"], "targets_rev": 4, "hosts": ["api.example.com"], "added": ["api.example.com"]}), false, None);
-        let now = |grants| Ok(Read::Done { targets: vec!["api.example.com".into()], rev: Some(4), hosts: vec!["api.example.com".into()], grants });
-        assert_eq!((got, asked(&requests)), (now(false), vec!["POST /v1/sessions/phone/targets?if_safe=1"]));
+        let now = |added: &[&str]| Ok(Read::Done { targets: vec!["api.example.com".into()], rev: Some(4), added: added.iter().map(|h| h.to_string()).collect() });
+        assert_eq!((got, asked(&requests)), (now(&["api.example.com"]), vec!["POST /v1/sessions/phone/targets?if_safe=1"]));
         assert!(requests[0].ends_with(r#"{"host":"api.example.com"}"#), "{}", requests[0]);
         assert_eq!(read(409, json!({"detail": GONE}), false, None).0, Ok(Read::Ask { why: GONE.into() }));
         let (got, requests) = read(200, json!({"targets": ["api.example.com"], "targets_rev": 4, "hosts": ["api.example.com"], "note": GONE}), false, Some(3));
-        assert_eq!((got, asked(&requests)), (now(true), vec!["POST /v1/sessions/phone/targets?rev=3"]));
+        assert_eq!((got, asked(&requests)), (now(&[]), vec!["POST /v1/sessions/phone/targets?rev=3"]));
         assert_eq!(read(409, json!({}), false, Some(3)).0, Ok(Read::Changed));
         let (got, requests) = read(409, json!({}), true, Some(3));
         assert_eq!((got, asked(&requests)), (Ok(Read::Changed), vec!["DELETE /v1/sessions/phone/targets/api.example.com?rev=3"]));
@@ -1602,6 +1616,15 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn what_the_end_of_a_session_lets_out_is_told_in_the_daemons_words() {
+        let said = |status: u16, detail: &str| answered(vec![(status, json!({ "detail": detail }))], async |c| ended_in(&c, "phone").await).0;
+        assert_eq!(said(404, "no session phone. Ended, a write may reach the real API.").as_deref(), Some("Ended, a write may reach the real API."));
+        assert_eq!(said(404, "no session phone"), None);
+        assert_eq!(said(200, "no session phone. x"), None, "one of that name is there again");
+        assert_eq!(answered(vec![], async |c| ended_in(&c, "a/b").await).1.len(), 0);
     }
 
     #[test]

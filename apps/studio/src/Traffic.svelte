@@ -16,7 +16,7 @@
   import { KEEP, find, merge } from "./flows.ts";
   import { matches, unread, words, type Kind } from "./list.ts";
   import { story } from "./recover.ts";
-  import { and, keep, passedBy, readable, reading, remember, remembered, type Read } from "./reads.ts";
+  import { and, gone, keep, passedBy, readable, readsNow, remember, remembered, type Read } from "./reads.ts";
   import type { About } from "./setup.ts";
   import Rules from "./Rules.svelte";
   import { handled, isOwn, known, letsOut, listed, once, usedUp, waits, type Earlier, type Held, type Rule } from "./rules.ts";
@@ -75,14 +75,30 @@
   let started = $state(0);
   let about = $state.raw<About>();
   async function learn() {
-    const asked = session;
+    const [asked, turn] = [session, changes];
     const [ms, found] = await invoke<[number, About]>("about", { session }).catch(() => [0, undefined] as const);
-    if (asked === session && ms) [started, about] = [ms, found];
+    if (asked !== session || !ms || !found || turn !== changes) return; // an answer from before a change of ours is an old one
+    [started, about] = [ms, found];
+    seen(found.targets);
     reach();
   }
 
-  const missed = $derived(passedBy(rows, about?.targets ?? []));
-  // What came of the last host that zesty was asked to read, in words.
+  // What the session reads is asked for every second. Nothing that is said of it is kept: while zesty doesn't answer, nobody knows.
+  const targets = $derived(link === "open" ? (about?.targets ?? []) : []);
+  const named = $derived(counts.find(c => c.name === session)?.hosts ?? []);
+  const canRead = $derived(link === "open" && about?.rev != null);
+  let changes = 0;
+  // What the end of this session lets out, in zesty's words.
+  let ending = $state("");
+  // Every host that this window has seen read here, but for those that the person took away.
+  const wasIn = new SvelteMap<string, string[]>();
+  const was = $derived(wasIn.get(session) ?? []);
+  const lost = $derived(canRead ? gone(was, targets, named) : []);
+  // Hosts that the first one brought along, as rules name them.
+  let came = $state.raw<string[]>([]);
+  const along = $derived(came.filter(h => targets.includes(h)));
+  const missed = $derived(passedBy(rows, targets));
+  // What went wrong with the last host. Never what is read.
   let news = $state("");
   // This session allows some writes: then a host doesn't end the question.
   let grants = $state(false);
@@ -107,14 +123,25 @@
         return false;
       }
       keep(stop ? remembered().filter(h => h !== host) : remember(remembered(), host));
-      const already = !stop && got.targets.length === about!.targets.length;
+      changes += 1;
+      if (stop) wasIn.set(session, was.filter(h => h !== host));
+      else seen(got.targets);
+      came = got.added.filter(h => h !== host);
       about = { ...about!, targets: got.targets, rev: got.rev };
-      news = already ? `zesty reads ${host} already.` : !stop ? reading(host, got.grants) : got.hosts.includes(host) ? `A rule still names ${host}, so zesty goes on reading it until that rule is undone.` : `zesty doesn’t read ${host} in this session any more.`;
+      refresh();
       return true;
     } catch (why) {
       if (at === session) news = UNREAD[why as Problem];
       return false;
     }
+  }
+
+  function seen(hosts: string[]) {
+    if (hosts.some(h => !was.includes(h))) wasIn.set(session, [...new Set([...was, ...hosts])]);
+  }
+
+  async function readAgain() {
+    for (const host of lost) if (!(await readHost(host, false, null))) return;
   }
 
   /** `targets_rev` as it is now: a yes is for what stands on screen, and every rule armed or undone moves it. */
@@ -132,12 +159,12 @@
 
   /** The way out of the question at an Undo: a session that was told what to read keeps blocking its writes. */
   function forGood(then: () => void) {
-    const hosts = counts.find(c => c.name === session)?.hosts ?? [];
-    if (!about || about.rev === null || about.targets.length || !hosts.length || grants) return;
+    const hosts = named;
+    if (!about || about.rev === null || targets.length || !hosts.length || grants) return;
     const host = hosts.find(h => !h.includes("*")); // zesty takes in all that the rules name with the first, but none with a wildcard by itself
     if (!host) return;
     return {
-      text: `Or let zesty go on reading ${and(hosts)} in this session. Then ${hosts.length > 1 ? "their" : "its"} writes stay blocked, and no undo has to ask about them again.`,
+      text: `Or let zesty go on reading ${and(hosts)} in this session. Then ${hosts.length > 1 ? "their" : "its"} writes stay blocked, but for what this session allows, and no undo has to ask about them again.`,
       button: "Undo, and go on reading",
       then: () => void readHost(host, false, null).then(done => done && then()),
     };
@@ -198,6 +225,7 @@
   const waiting = $derived(counts.find(c => c.name === session)?.armed ?? 0);
   async function review() {
     const asked = session;
+    if (link === "open") void learn();
     if (link !== "open") {
       held = [];
       if (link !== "lost") rules = undefined; // they went with the session
@@ -280,7 +308,7 @@
     session = name;
     started = 0;
     about = undefined;
-    [news, grants] = ["", false];
+    [news, grants, came, ending] = ["", false, [], ""];
     link = "opening";
     follow = true;
     connecting = false;
@@ -316,6 +344,8 @@
       const editing = panel === "change" && dirty ? selected : undefined;
       clear("reset");
       forget();
+      void learn();
+      refresh();
       if (editing) [selected, panel, stale] = [editing, "change", true];
     } else if (message.event === "gap") note = "gap";
     else {
@@ -323,8 +353,13 @@
       if (link === "open") {
         void findLeft();
         void learn();
+        refresh();
       } else {
-        if (link !== "lost") forget();
+        if (link !== "lost") {
+          forget();
+          const at = session;
+          void invoke<string | null>("ended", { session: at }).then(said => at === session && (ending = said ?? ""));
+        }
         refresh();
       }
     }
@@ -521,13 +556,27 @@
   </div>
 {/if}
 
+{#if lost.length}
+  <div class="strip gone" role="alert">
+    <p><strong>zesty doesn’t read {and(lost)} any more, so a write there may reach the real API.</strong> It was started again, or somebody took {lost.length > 1 ? "them" : "it"} away.</p>
+    <button class="main" onclick={() => void readAgain()}>Read {lost.length > 1 ? "them" : "it"} again</button>
+    <button onclick={() => wasIn.set(session, was.filter(h => !lost.includes(h)))}>Leave it</button>
+  </div>
+{/if}
+{#if along.length}
+  <div class="strip" role="status">
+    <p>zesty reads {and(along)} as well now, because a rule names {along.length > 1 ? "them" : "it"}. {along.length > 1 ? "They stay" : "It stays"} when the rule is undone, until you stop {along.length > 1 ? "them" : "it"} under “Connect a device”.</p>
+    <button onclick={() => (came = [])}>All right</button>
+  </div>
+{/if}
+
 <div class="notes" role="status">
   {#if link === "lost"}
     <p>Lost the connection to zesty. Trying again… If it stopped, start it in a terminal: <code>fault-proxy serve</code></p>
   {:else if link === "end"}
-    <p>This session has ended. These were its last requests.</p>
+    <p>This session has ended. These were its last requests.{#if ending}{" "}<strong>{ending}</strong>{/if}</p>
   {:else if link === "missing"}
-    <p>There is no session called {session} any more.</p>
+    <p>There is no session called {session} any more.{#if ending}{" "}<strong>{ending}</strong>{/if}</p>
   {:else if note === "gap"}
     <p>Some requests are missing here: zesty had to drop them before this window could show them.</p>
   {:else if note === "reset"}
@@ -547,7 +596,7 @@
 {/if}
 
 <div class="split">
-  {#if about && (connecting || (!rows.length && link === "open" && note !== "reset"))}<div class={{ cover: true, beside: panel === "rules" }}><Setup {session} {proxy} {about} told={news} onread={host => void readHost(host, false, null)} onstop={stopHost} onback={rows.length ? () => { connecting = false; } : undefined} /></div>{/if}
+  {#if about && (connecting || (!rows.length && link === "open" && (note !== "reset" || (canRead && !targets.length))))}<div class={{ cover: true, beside: panel === "rules" }}><Setup {session} {proxy} about={{ ...about, targets, rev: canRead ? about.rev : null }} {named} told={news} onread={host => void readHost(host, false, null)} onstop={stopHost} onback={rows.length ? () => { connecting = false; } : undefined} /></div>{/if}
   <FlowList bind:this={list} rows={shown} bind:follow {selected} mine={mineHere} narrow={panel === "change"} tight={!!panel} {started} onselect={(flow, show) => leave(() => { selected = flow; news = ""; if (show || panel) panel = "detail"; })} />
   {#if sheet && last}
     <Panel title={told?.title ?? (last.wanted.fault.kind === "answer" ? "Change this answer" : "Fail this next time")} wide={panel === "change"} onclose={close}>
@@ -572,12 +621,12 @@
       <ChangeAnswer flow={selected} next={newer(rows, past ?? selected)} wait={!!past} {session} ended={link === "end" || link === "missing"} {stale} onarmed={armed} ondirty={d => (dirty = d)} onclose={close} />
     </Panel>
   {:else if panel && selected}
-    <Detail flow={selected} told={news} onread={readable(selected) && about?.rev != null && !about.targets.includes(selected.host) ? () => void readHost(selected!.host, false, null) : undefined} mine={!!selected.rule && mineHere.has(selected.rule)} onclose={close} onfail={() => open("fail")} onchange={() => open("change")} />
+    <Detail flow={selected} told={news || (readable(selected) && targets.includes(selected.host) ? readsNow([selected.host]) : "")} onread={readable(selected) && canRead && !targets.includes(selected.host) ? () => void readHost(selected!.host, false, null) : undefined} mine={!!selected.rule && mineHere.has(selected.rule)} onclose={close} onfail={() => open("fail")} onchange={() => open("change")} />
   {/if}
   {#if rows.length && !read.length && !panel}
     <div class="empty">
-      <p>zesty has read nothing yet: {[passed.length && `${plural(passed.length, "connection")} passed by unread`, rows.length > passed.length && `${plural(rows.length - passed.length, "connection")} refused`].filter(Boolean).join(", ")}.{about?.rev == null ? " It reads only the hosts that this session’s targets or rules name." : passed.length ? " What an app changed where it passed by really happened." : ""}</p>
-      {#if about?.rev != null}
+      <p>zesty has read nothing yet: {[passed.length && `${plural(passed.length, "connection")} passed by unread`, rows.length > passed.length && `${plural(rows.length - passed.length, "connection")} refused`].filter(Boolean).join(", ")}.{!canRead ? " It reads only the hosts that this session’s targets or rules name." : passed.length ? " What an app changed where it passed by really happened." : ""}</p>
+      {#if canRead}
         {#if missed.length}
           <h2>Which of these does your app talk to?</h2>
           <ul>
@@ -587,7 +636,8 @@
           </ul>
           <p>Pick only your own API: another service may refuse to work while zesty reads it.</p>
         {/if}
-        {#if news}<p role="status"><strong>{news}</strong> Do the same in your app again, and the request shows up here.</p>{/if}
+        {#if news}<p role="alert">{news}</p>{/if}
+        {#if targets.length}<p role="status"><strong>{readsNow(targets)}</strong> Do the same in your app again, and the request shows up here.</p>{/if}
       {/if}
     </div>
   {:else if read.length && !shown.length}
@@ -749,6 +799,24 @@
     border-top: 1px solid var(--line);
     padding: 8px 14px;
     background: var(--panel);
+  }
+  .strip:has(> p) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+  }
+  .strip > p {
+    flex: 1 1 320px;
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+  .strip > p + button {
+    margin: 0;
+  }
+  .gone {
+    border-left: 4px solid #ff7b7b;
+    background: #2a171a;
   }
   .split {
     position: relative;

@@ -1,26 +1,28 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
-  import { hostOf, remembered } from "./reads.ts";
+  import { and, hostOf, plain, readsNow, remembered } from "./reads.ts";
 
   interface Props {
     /** What the session was told to read. */
     targets: string[];
-    /** What came of the last one, in words. */
+    /** Read because rules name them. */
+    named: string[];
+    /** What went wrong with the last one, in words. */
     told: string;
     onread: (host: string) => void;
     onstop: (host: string) => void;
   }
-  let { targets, told, onread, onstop }: Props = $props();
+  let { targets, named, told, onread, onstop }: Props = $props();
 
   const before = $derived(remembered().filter(h => !targets.includes(h)));
   let text = $state("");
   const host = $derived(hostOf(text));
-  let wrong = $state(false);
+  let wrong = $state("");
 
   function send(e: SubmitEvent) {
     e.preventDefault();
-    wrong = !host;
-    if (!host) return;
+    wrong = plain(text) ? "zesty can read https only, and would refuse this address over plain http. If your app uses https there, give it without http://." : host ? "" : "That is no address. It looks like api.example.com.";
+    if (wrong || !host) return;
     onread(host);
     text = "";
   }
@@ -41,13 +43,13 @@
     <p class="before"><span>From before:</span>{#each before as host (host)}<button type="button" onclick={() => onread(host)}>Read {host}</button>{/each}</p>
   {/if}
   <div class="field">
-    <input type="text" bind:value={text} oninput={() => (wrong = false)} placeholder={targets.length ? "Another address" : "api.example.com"} aria-label="Address of the API" aria-invalid={wrong} spellcheck="false" autocomplete="off" autocapitalize="off" />
+    <input type="text" bind:value={text} oninput={() => (wrong = "")} placeholder={targets.length ? "Another address" : "api.example.com"} aria-label="Address of the API" aria-invalid={!!wrong} spellcheck="false" autocomplete="off" autocapitalize="off" />
     <button class={{ main: !targets.length }} type="submit">Read it</button>
   </div>
-  {#if wrong}
-    <p role="alert">That is no address. It looks like api.example.com.</p>
+  {#if wrong || told}
+    <p role="alert">{wrong || told}</p>
   {:else}
-    <p role="status">{#if told}<Icon name="check" />{told}{:else if !targets.length}You can skip this. If you don’t know the address, connect your app first: zesty then shows which ones it uses.{/if}</p>
+    <p role="status">{#if targets.length}<Icon name="check" />{readsNow(targets)}{:else if named.length}zesty reads {and(named)} only while a rule names {named.length > 1 ? "them" : "it"}.{:else}You can skip this. If you don’t know the address, connect your app first: zesty then shows which ones it uses.{/if}</p>
   {/if}
 </form>
 

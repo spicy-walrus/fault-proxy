@@ -282,7 +282,7 @@ enum Taken {
 async fn take_away(client: &Client, session: &str, id: &str, arm: Option<u64>, said: bool) -> Result<Taken, Problem> {
     if !said {
         let (_, health) = ask(client, "GET", "/v1/health", None).await?;
-        // One that doesn't know the question would pass over it, and undo.
+        // One that doesn't say that it knows the question is never asked it: nothing here has to rely on how it takes it (0.4 refuses with a 400).
         if !health["features"].as_array().is_some_and(|f| f.iter().any(|f| f == "disarm_if_safe")) {
             return match look_at(client, session, id, arm).await {
                 Look::Rule(rule) => Ok(Taken::Stays(why(&rule).unwrap_or_else(|| MAY.into()))),

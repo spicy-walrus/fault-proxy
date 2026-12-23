@@ -70,7 +70,7 @@ there any more, no rule is left, and the window just closes.
 moment. So wherever nobody was told that a write may get out, on quitting, tidying up or an Undo without a question, the app sends `if_safe=1`: refused
 if undoing it could let a write reach the real API, as far as the session shows, and looked at and undone in one step. A refused one stays armed and in the
 list; Undo in the window then asks with zesty's reason, otherwise closing or the next start does. The app first looks for `disarm_if_safe` in zesty's
-features, as one that doesn't know the question would pass over it; there the rule stays armed. What is done with goes one after another.
+features and never sends it without. There the rule stays armed. (0.4.0 and 0.4.1 would refuse it with a 400; the app doesn't rely on that.) What is done with goes one after another.
 **A rule is this window's only by session, id and arm together.** The same id in another session, or armed again by somebody else, is not its own: it is
 shown and undone as somebody's, and closing leaves it. A request tells only the rule's id, so "yours" in the list goes by session and id.
 If that isn't possible, because the app crashed or zesty didn't answer in time, the next opening shows what was left, with Undo. A fault still

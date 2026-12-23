@@ -12,6 +12,7 @@ Nothing so far.
   sees at once whether writes are blocked. Start it with `--target api.example.com` when an app may still be trying: a plain start lets its writes through.
 - **The app starts fault-proxy with a button,** with the hosts that were read before, so that nothing slips past while an app keeps trying. After a restart by
   somebody else it warns of each host that nobody reads any more.
+- The app says "beta" beside its name, until 1.0: commands, options and rule files can still change.
 - When nothing answers at the address you use, every command says if another fault-proxy answers at the usual one.
 - **The app's first screen says what fault-proxy has seen of your device,** and when an app hung up before anything could be read: which host, when, and the usual causes. Such a connection makes no row, so the app only went on waiting before.
 - **The app's steps are for somebody who has never done it:** where a command goes, WireGuard from its first step, and a Chrome of its own that has the proxy and takes the certificate.

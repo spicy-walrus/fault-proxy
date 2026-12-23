@@ -66,7 +66,7 @@
 </script>
 
 <main>
-  {#snippet name()}<h1><img src={mark} alt="" width="28" height="28" />zesty Studio</h1>{/snippet}
+  {#snippet name()}<h1 aria-label="zesty Studio, beta"><img src={mark} alt="" width="28" height="28" />zesty Studio<small>beta</small></h1>{/snippet}
   {#if !known}{@render name()}{/if}
   {#if daemon?.state === "missing"}
     <Begin address={daemon.address} begin={daemon.begin} hosts={[...new Set([...before, ...last])].sort()} refresh={check} told={words => (said = words)} />
@@ -149,6 +149,14 @@
     gap: 10px;
     margin: 0;
     font-size: 16px;
+  }
+  h1 small {
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 1px 7px;
+    color: var(--muted);
+    font-weight: 500;
+    font-size: 12px;
   }
   main > h1 {
     padding: 12px 14px;

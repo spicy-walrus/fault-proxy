@@ -115,6 +115,8 @@ Its requests must be in `fault-proxy --session demo flows`. In a test, wait for 
 
 ## What's to come
 
+Until 1.0 this is a beta: commands, options and rule files can still change. [Each release](https://github.com/spicy-walrus/zesty-fault-proxy/releases) says what did.
+
 - WebSockets on the hosts you name. Today they open and carry nothing.
 - A bad connection on purpose, for phones on WireGuard.
 - Record a session once and replay it without the API, with hidden values masked, and only if you switch it on.

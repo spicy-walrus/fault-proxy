@@ -735,8 +735,8 @@ fn what_is_armed_is_listed_with_who_did_it_and_one_arming_is_undone_not_the_next
         let guards = list()["rules"][1]["if_undone"].as_str().expect("a write that the session lets through").to_string();
         let said = out(&app(&["rules", "armed"]));
         assert_eq!(said.lines().collect::<Vec<_>>(), [
-            "The next GET /bills on api.example.test gets a 503 from fault-proxy.  (mine, by command line, not used yet)",
-            format!("{}  (pay, by rules file, not used yet)  {guards}", list()["rules"][1]["says"].as_str().expect("says")).as_str(),
+            format!("The next GET /bills on api.example.test gets a 503 from fault-proxy.  (mine, by command line, not used yet)  {guards}"),
+            format!("{}  (pay, by rules file, not used yet)  {guards}", list()["rules"][1]["says"].as_str().expect("says")),
         ]);
         let json = out(&app(&["rules", "armed", "--json"]));
         assert!(!json.contains("hush"), "{json}");
@@ -763,21 +763,18 @@ fn what_is_armed_is_listed_with_who_did_it_and_one_arming_is_undone_not_the_next
         let now = serde_json::from_str::<serde_json::Value>(&out(&app(&["rules", "armed", "--json"]))).expect("JSON")["rules"][0]["arm"].to_string();
         assert!(app(&["disarm", "mine", "--arm", &now]).status.success());
         assert!(!out(&app(&["rules", "armed"])).contains("mine"));
-        // Undoing what kept a write from the real API is told, one or all; undoing another isn't.
-        assert!(app(&["fail", "GET", "/bills", "503", "--id", "read"]).status.success());
-        let quiet = app(&["disarm", "read"]);
-        assert!(quiet.status.success() && quiet.stderr.is_empty(), "{quiet:?}");
-        let all = list()["if_all_undone"].as_str().expect("all of them guard one").to_string();
-        assert_eq!(stderr(&app(&["disarm", "--all"])).trim_end(), format!("WARNING: {all}"));
+        // A session that lets some writes through warns of every undo, one or all. One with targets that lets none through never does.
+        assert_eq!(list()["if_all_undone"], guards.as_str());
+        assert_eq!(stderr(&app(&["disarm", "--all"])).trim_end(), format!("WARNING: {guards}"));
         assert!(list().get("if_all_undone").is_none());
         assert!(app(&["arm", &file]).status.success());
         assert_eq!(stderr(&app(&["disarm", "pay"])).trim_end(), format!("WARNING: {guards}"));
-        // Without targets a rule makes its host read. Each of these two alone may go, not both at once.
-        std::fs::write(tmp.path().join("two.yaml"), "version: 1\nrules:\n  - { id: a, match: { host: h.example.test, method: GET, path: /a }, block: {} }\n  - { id: b, match: { host: h.example.test, method: GET, path: /b }, block: {} }\n").expect("write");
-        assert!(run(&["session", "new", "two", "--port", "0", "--rules", tmp.path().join("two.yaml").to_str().expect("utf-8")]).status.success());
-        let two = serde_json::from_str::<serde_json::Value>(&out(&run(&["--session", "two", "rules", "armed", "--json"]))).expect("JSON");
-        assert!(two["rules"].as_array().expect("rules").iter().all(|r| r.get("if_undone").is_none()), "{two}");
-        assert_eq!(stderr(&run(&["--session", "two", "disarm", "--all"])).trim_end(), format!("WARNING: {}", two["if_all_undone"].as_str().expect("both hold the host")));
+        std::fs::write(tmp.path().join("sure.yaml"), "version: 1\ntargets: [h.example.test]\nrules:\n  - { id: a, match: { method: POST, path: /a }, block: {} }\n  - { id: b, match: { path: /b }, block: {} }\n").expect("write");
+        assert!(run(&["session", "new", "sure", "--port", "0", "--rules", tmp.path().join("sure.yaml").to_str().expect("utf-8")]).status.success());
+        for undo in [&["--session", "sure", "disarm", "a"][..], &["--session", "sure", "disarm", "--all"]] {
+            let quiet = run(undo);
+            assert!(quiet.status.success() && quiet.stderr.is_empty() && out(&quiet).contains("still lets no write"), "{quiet:?}");
+        }
         for args in [&["disarm", "--arm", "5"][..], &["disarm", "--all", "--arm", "5"], &["disarm", "mine", "--arm", "x"]] {
             assert_eq!(run(args).status.code(), Some(2), "asked wrongly: {args:?}");
         }

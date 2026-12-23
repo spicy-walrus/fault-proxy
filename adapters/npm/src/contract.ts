@@ -683,7 +683,7 @@ export interface ArmedRule {
   hits: number;
   id: string;
   /**
-   * With `real_after`: why, in a sentence to ask with.
+   * With `real_after`: a sentence to ask with.
    */
   if_undone?: string;
   matches: number;
@@ -846,7 +846,7 @@ export interface RuleStatus {
   hits: number;
   id: string;
   /**
-   * With `real_after`: why, in a sentence to ask with.
+   * With `real_after`: a sentence to ask with.
    */
   if_undone?: string;
   matches: number;

@@ -5864,7 +5864,7 @@ async fn an_agent_sees_what_waits_what_came_and_what_is_armed() {
     // Checks go by name, rules by id, and one of them must be given.
     let added = agent.call("expect_add", json!({"expectations": [{"name": "twice, please", "match": {"path": "/x"}, "count": 2}]})).await.unwrap();
     assert_eq!(added, json!({"expectations": [{"name": "twice, please", "count": 0, "wanted": 2}]}), "neither passed nor failed yet");
-    assert_eq!(agent.call("rule_disarm_all", json!({})).await.unwrap(), json!({"disarmed": "all", "count": 1, "checks": 1, "now": "All undone, every read on localhost gets the real answer again, and a write a 403: this session blocks it."}));
+    assert_eq!(agent.call("rule_disarm_all", json!({})).await.unwrap(), json!({"disarmed": "all", "count": 1, "checks": 1, "now": "Undone, this session still lets no write to its targets through."}));
     assert_eq!(agent.call("rule_disarm", json!({"check": "twice, please"})).await.unwrap()["expectations"], json!([]));
     for wrong in [json!({}), json!({"id": "a", "check": "b"})] {
         assert!(agent.call("rule_disarm", wrong).await.unwrap_err().contains("either a rule's"));
@@ -5906,8 +5906,8 @@ async fn each_rule_says_what_it_does_who_armed_it_and_what_undoing_it_lets_out()
     for (id, by) in [("file", json!("rules file")), ("pay", json!("Zoe\u{e9}X-Evil: 1")), ("once", json!("x".repeat(40))), ("read", json!(null)), ("failed", json!("test")), ("scene", json!("test"))] {
         assert_eq!(of(id)["by"], by, "{id}");
     }
-    for (id, spent, real) in [("look", false, false), ("file", false, false), ("pay", false, true), ("once", true, false), ("read", true, false), ("failed", false, true), ("scene", false, false)] {
-        assert_eq!((of(id)["spent"] == true, of(id)["real_after"] == true), (spent, real), "{id}: {}", of(id));
+    for (id, spent) in [("look", false), ("file", false), ("pay", false), ("once", true), ("read", true), ("failed", false), ("scene", false)] {
+        assert_eq!((of(id)["spent"] == true, of(id)["real_after"] == true), (spent, true), "{id}, its session lets some writes through: {}", of(id));
     }
     assert!(of("once")["says"].as_str().unwrap().starts_with("Used up: ") && of("read")["says"].as_str().unwrap().starts_with("Its time is over: "));
     // A name may be a person's: it stays with the armed rule.
@@ -5940,72 +5940,50 @@ async fn a_wait_keeps_its_session_while_it_runs_and_no_longer() {
     assert_eq!(ended(), ["left"]);
 }
 
+const MAY: &str = "Undone, a write may reach the real API.";
+const PAY: &str = "POST /pay HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
 #[tokio::test]
-async fn undoing_a_rule_says_when_its_host_is_no_longer_read() {
+async fn undoing_a_rule_says_when_a_write_may_be_real() {
     use serde_json::json;
     let h = harness("version: 1\nrules:\n  - { id: a, match: { host: localhost, method: POST, path: /pay }, respond: { status: 402 } }\n  - { id: b, match: { host: localhost, method: GET, path: /b }, block: {} }\n", true).await;
-    let post = "POST /pay HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    assert!(https(&h, &h.proxy_ca, post).await.unwrap().starts_with("HTTP/1.1 402"));
     let state = async || h.control.ok("GET", "/v1/sessions/default", None).await.unwrap();
     let before = state().await;
-    const GONE: &str = "All undone, this session no longer reads localhost: unless another one does, writes to it can reach the real API.";
-    const ONE: &str = "Undone, this session no longer reads localhost: unless another one does, writes to it can reach the real API.";
-    // Each alone leaves the other to hold the host; both together don't.
-    assert!(before["rules"].as_array().unwrap().iter().all(|r| r.get("real_after").is_none()) && before["if_all_undone"] == GONE, "{before}");
-    let first = h.control.ok("DELETE", "/v1/sessions/default/rules/a", None).await.unwrap();
-    assert_eq!(first, json!({"disarmed": "a", "now": "Undone, every POST /pay on localhost gets a 403 again: this session blocks it."}), "still read");
-    assert!(https(&h, &h.proxy_ca, post).await.unwrap().starts_with("HTTP/1.1 403"));
-    assert_eq!(state().await["rules"][0]["if_undone"], ONE);
+    assert!(before["rules"].as_array().unwrap().iter().all(|r| r["real_after"] == true && r["if_undone"] == MAY) && before["if_all_undone"] == MAY, "{before}");
+    assert_eq!(h.control.ok("DELETE", "/v1/sessions/default/rules/a", None).await.unwrap(), json!({"disarmed": "a", "note": MAY}));
+    assert!(https(&h, &h.proxy_ca, PAY).await.unwrap().starts_with("HTTP/1.1 403"), "the other one still names the host");
     let mut agent = Agent::new(&h).await;
-    assert_eq!(agent.call("rule_disarm", json!({"id": "b"})).await.unwrap(), json!({"disarmed": "b", "note": ONE}));
-    assert!(https(&h, &h.upstream_ca, post).await.unwrap().starts_with("HTTP/1.1 200"), "as it said: past us, to the server's own certificate");
+    assert_eq!(agent.call("rule_disarm", json!({"id": "b"})).await.unwrap(), json!({"disarmed": "b", "note": MAY}));
+    assert!(https(&h, &h.upstream_ca, PAY).await.unwrap().starts_with("HTTP/1.1 200"), "past us, to the server's own certificate");
     h.control.ok("POST", "/v1/sessions/default/rules", Some(r#"{"match": {"host": "localhost"}, "block": {}}"#)).await.unwrap();
-    assert_eq!(agent.call("rule_disarm_all", json!({})).await.unwrap()["note"], GONE);
+    assert_eq!(agent.call("rule_disarm_all", json!({})).await.unwrap()["note"], MAY);
     assert!(state().await.get("if_all_undone").is_none(), "nothing is left to undo");
-    // Another session reads the host too: the same words are true, and the write stays in.
-    h.control.ok("POST", "/v1/sessions", Some(r#"{"name": "other", "document": "version: 1\ntargets: [localhost]\n"}"#)).await.unwrap();
-    h.control.ok("POST", "/v1/sessions/default/rules", Some(r#"{"id": "c", "match": {"host": "localhost"}, "block": {}}"#)).await.unwrap();
-    assert_eq!(h.control.ok("DELETE", "/v1/sessions/default/rules/c", None).await.unwrap()["note"], ONE);
-    assert!(https(&h, &h.proxy_ca, post).await.unwrap().starts_with("HTTP/1.1 403"), "the other one does");
+    assert_eq!(h.control.ok("DELETE", "/v1/sessions/default/rules", None).await.unwrap(), json!({"disarmed": "all", "count": 0, "checks": 0}));
+    // With targets and without a grant no write gets out, whatever is undone.
+    h.control.ok("POST", "/v1/sessions", Some(r#"{"name": "sure", "document": "version: 1\ntargets: [localhost]\nrules: [{ id: a, match: { method: POST }, block: {} }]\n"}"#)).await.unwrap();
+    assert_eq!(h.control.ok("DELETE", "/v1/sessions/sure/rules/a?if_safe=1", None).await.unwrap(), json!({"disarmed": "a", "now": "Undone, this session still lets no write to its targets through."}));
 }
 
-/// Two that each look first, see the other's rule and then undo: only the daemon can tell who is the last.
 #[tokio::test]
-async fn the_last_rule_that_keeps_writes_in_stays_when_it_is_undone_only_if_safe() {
-    use serde_json::json;
-    let h = harness("version: 1\nrules:\n  - { id: a, match: { host: localhost, method: GET, path: /a }, block: {}, limits: { times: 1 } }\n  - { id: b, match: { host: localhost, method: GET, path: /b }, block: {} }\n", true).await;
+async fn undone_only_if_safe_a_rule_stays_when_its_session_may_let_a_write_out() {
+    // One that is for a read, though the read then uses up the rule that the write needs; and one whose time is over, as an upload
+    // that began before is still judged by it.
+    let h = harness("version: 1\ntargets: [localhost]\nallow_writes: [{ method: POST, path: /pay }]\nrules:\n  - { id: read, match: { method: GET, path: /pay }, respond: { status: 503 } }\n  - { id: once, match: { path: /pay }, respond: { status: 503 }, limits: { times: 1 } }\n  - { id: over, match: { method: POST }, block: {}, limits: { window_ms: 1 } }\n", false).await;
     assert!(h.control.ok("GET", "/v1/health", None).await.unwrap()["features"].as_array().unwrap().contains(&"disarm_if_safe".into()));
-    let state = async || h.control.ok("GET", "/v1/sessions/default", None).await.unwrap();
-    https(&h, &h.proxy_ca, &get("/a")).await.unwrap(); // used up, and still the one that names the host
-    let seen = state().await;
-    let arm = |i: usize| seen["rules"][i]["arm"].as_u64().unwrap();
-    assert!(seen["rules"].as_array().unwrap().iter().all(|r| r.get("if_undone").is_none()), "each sees the other: {seen}");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let seen = h.control.ok("GET", "/v1/sessions/default", None).await.unwrap();
     let undo = async |id: &str, arm: u64, more: &str| h.control.call("DELETE", &format!("/v1/sessions/default/rules/{id}?arm={arm}{more}"), None).await.unwrap();
-    let (one, two) = tokio::join!(undo("a", arm(0), "&if_safe=1"), undo("b", arm(1), "&if_safe=1"));
-    let mut both = [one, two];
-    both.sort_by_key(|(status, _)| *status);
-    assert_eq!((both[0].0, both[1].0), (200, 409), "{both:?}");
-    let left = state().await;
-    let (id, token) = (left["rules"][0]["id"].as_str().unwrap().to_string(), left["rules"][0]["arm"].as_u64().unwrap());
-    assert!(left["rules"].as_array().unwrap().len() == 1 && both[1].1["detail"] == left["rules"][0]["if_undone"], "{left} {both:?}");
-    let post = "POST /pay HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    assert!(https(&h, &h.proxy_ca, post).await.unwrap().starts_with("HTTP/1.1 403"), "kept in");
     let rev = async || h.control.ok("GET", "/v1/sessions", None).await.unwrap()["sessions"][0]["rules_rev"].clone();
     let before = rev().await;
-    assert_eq!((undo(&id, token + 1000, "&if_safe=1").await.0, undo("gone", 1, "&if_safe=1").await.0, undo(&id, token, "&if_safe=1").await.0), (404, 404, 409));
-    assert_eq!(rev().await, before, "a refusal changes nothing");
-    assert_eq!(undo(&id, token, "").await.1, json!({"disarmed": id, "note": left["rules"][0]["if_undone"]}), "asked for, it goes");
-}
-
-#[tokio::test]
-async fn a_session_with_only_a_port_says_what_its_open_connections_can_do_next() {
-    let h = harness("version: 1\ntargets: [localhost]\nallow_writes: [{ method: POST, path: /pay }]\n", false).await;
-    h.control.ok("POST", "/v1/sessions", Some(r#"{"name": "lane", "client": {"port": 0}, "document": "version: 1\ntargets: [localhost]\n"}"#)).await.unwrap();
-    let post = "POST /pay HTTP/1.1\r\nHost: localhost\r\nX-Fault-Session: lane\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    assert!(https(&h, &h.proxy_ca, post).await.unwrap().starts_with("HTTP/1.1 403"));
-    let ended = h.control.ok("DELETE", "/v1/sessions/lane", None).await.unwrap();
-    assert_eq!(ended["note"], "Ended, its app may go on in session default, which can let writes to localhost through.");
-    assert!(https(&h, &h.proxy_ca, post).await.unwrap().starts_with("HTTP/1.1 200"), "as it said");
+    for r in seen["rules"].as_array().unwrap() {
+        let (id, arm) = (r["id"].as_str().unwrap(), r["arm"].as_u64().unwrap());
+        let (status, said) = undo(id, arm, "&if_safe=1").await;
+        assert_eq!((status, &said["detail"], undo(id, arm + 1000, "&if_safe=1").await.0), (409, &MAY.into(), 404), "{id}");
+    }
+    assert_eq!((undo("gone", 1, "&if_safe=1").await.0, rev().await), (404, before), "a refusal changes nothing");
+    assert_eq!(undo("read", seen["rules"][0]["arm"].as_u64().unwrap(), "").await.1["note"], MAY, "asked for, it goes");
+    assert!(https(&h, &h.proxy_ca, &get("/pay")).await.unwrap().starts_with("HTTP/1.1 503"));
+    assert!(https(&h, &h.proxy_ca, PAY).await.unwrap().starts_with("HTTP/1.1 200"), "real, by undoing a rule for a read");
 }
 
 #[tokio::test]
@@ -6084,27 +6062,30 @@ async fn the_list_of_sessions_tells_when_there_is_something_new() {
 }
 
 #[tokio::test]
-async fn ending_a_session_says_which_hosts_are_no_longer_read() {
-    let h = harness("version: 1\ntargets: []\n", true).await;
-    let post = "POST /pay HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    for name in ["one", "two"] {
-        h.control.ok("POST", "/v1/sessions", Some(&format!(r#"{{"name": "{name}", "document": "version: 1\ntargets: [localhost]\n"}}"#))).await.unwrap();
+async fn ending_a_session_says_when_a_write_may_be_real() {
+    const ENDED: &str = "Ended, a write may reach the real API.";
+    let by_header = PAY.replace("Content-Length", "X-Fault-Session: a\r\nContent-Length");
+    const ON: &str = r"targets: [localhost]\n";
+    const GRANT: &str = r"targets: [localhost]\nallow_writes: [{ method: POST, path: /pay }]\n";
+    // Nobody reads the host any more; or the app goes on in `default`; or in another one by its source, though it named this one,
+    // which has a source of its own or only a port.
+    for (default, client, other, unread) in [("", r#"{"source": "127.0.0.1"}"#, "", true), (GRANT, r#"{"source": "127.0.0.1"}"#, "", false), (GRANT, r#"{"port": 0}"#, ON, false), (ON, r#"{"source": "127.0.0.2"}"#, GRANT, false)] {
+        let h = harness(&format!("version: 1\n{}", default.replace(r"\n", "\n")), true).await;
+        let new = async |name: &str, client: &str, document: &str| h.control.ok("POST", "/v1/sessions", Some(&format!(r#"{{"name": "{name}", "client": {client}, "document": "version: 1\n{document}"}}"#))).await.unwrap();
+        new("a", client, ON).await;
+        if other == GRANT {
+            new("b", r#"{"source": "127.0.0.1"}"#, other).await;
+        } else {
+            new("b", "{}", other).await;
+        }
+        let case = format!("{default} {client} {other}");
+        assert!(https(&h, &h.proxy_ca, &by_header).await.unwrap().starts_with("HTTP/1.1 403"), "{case}");
+        assert_eq!(h.control.ok("DELETE", "/v1/sessions/a", None).await.unwrap()["note"], ENDED, "{case}");
+        assert!(https(&h, if unread { &h.upstream_ca } else { &h.proxy_ca }, &by_header).await.unwrap().starts_with("HTTP/1.1 200"), "{case}");
     }
-    assert!(h.control.ok("DELETE", "/v1/sessions/one", None).await.unwrap().get("note").is_none(), "the other still reads it");
-    assert!(https(&h, &h.proxy_ca, post).await.unwrap().starts_with("HTTP/1.1 403"));
-    assert_eq!(h.control.ok("DELETE", "/v1/sessions/two", None).await.unwrap()["note"], "Ended, localhost is no longer read, so its writes can reach the real API.");
-    assert!(https(&h, &h.upstream_ca, post).await.unwrap().starts_with("HTTP/1.1 200"), "as it said");
-}
-
-#[tokio::test]
-async fn ending_a_session_says_what_the_next_one_lets_through() {
-    let h = harness("version: 1\ntargets: [localhost]\nallow_writes: [{ method: POST, path: /pay }]\n", false).await;
-    let post = "POST /pay HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    h.control.ok("POST", "/v1/sessions", Some(r#"{"name": "phone", "client": {"source": "127.0.0.1"}, "document": "version: 1\ntargets: [localhost]\n"}"#)).await.unwrap();
-    assert!(https(&h, &h.proxy_ca, post).await.unwrap().starts_with("HTTP/1.1 403"));
-    let ended = h.control.ok("DELETE", "/v1/sessions/phone", None).await.unwrap();
-    assert_eq!(ended["note"], "Ended, its app goes on in session default, which can let writes to localhost through.");
-    assert!(https(&h, &h.proxy_ca, post).await.unwrap().starts_with("HTTP/1.1 200"), "as it said");
+    let h = harness("version: 1\ntargets: [localhost]\n", false).await;
+    h.control.ok("POST", "/v1/sessions", Some(&format!(r#"{{"name": "a", "document": "version: 1\n{ON}"}}"#))).await.unwrap();
+    assert!(h.control.ok("DELETE", "/v1/sessions/a", None).await.unwrap().get("note").is_none(), "still read, and no session lets a write through");
 }
 
 #[tokio::test]

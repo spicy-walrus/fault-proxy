@@ -185,14 +185,13 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
 87. A target, `match.host` or `allow_writes.host` that is no host name is refused, with the right form, in a document, a rule and an expectation.
     The daemon and the JSON Schema accept and refuse the same documents (`tests/rules-corpus/`).
 88. `verify` and `session end` give no pass without an expectation, and say how many requests they rest on.
-129. A session with only a port says too, when it ends, to which hosts the session after it lets writes through.
-128. Of two that undo with `if_safe` at once, each having seen the other's rule, the last is refused, and writes stay in.
-127. Two spellings of a host (`localhost`, `localhost.`, capitals) are one, when a session ends too.
-126. A rule with `to` says only where it goes. One behind another rule is named when undoing that one lets it send a write on.
-125. What the reply to undoing one or all rules says holds for every request, in sessions made at random (`tests/says.rs`).
+128. Undoing with `if_safe` is refused, and changes nothing, in a session that has `allow_writes` or no `targets`, for every rule: also one for a read, a used-up and an expired one.
+127. Ending a session, by hand or by its ttl, warns if a host of its own is read by no other session, in whatever spelling, or if any other session has `allow_writes`.
+126. A rule with `to` says only where it goes, not whose API is there.
+125. Undoing a rule warns by its session alone, and without a warning no undoing and no ending lets a write out, in sessions made at random (`tests/says.rs`).
 124. The list of sessions names the hosts that each one reads.
-123. An ended or expired session names the hosts that nothing reads any more, and those to which the app's next session lets writes through.
-122. In many sessions made at random, no sentence about a rule says something the engine doesn't do, and no undoing lets a write out without a warning
+123. An ended or expired session leaves a note when a write may be real from then on.
+122. In many sessions made at random, no sentence about a rule says something the engine doesn't do
      (`tests/says.rs`).
 121. `rules_rev` and `flows_rev` move with every change to rules and rows, and with nothing else. Another session of the same name has others.
 120. A wait keeps its session from ending when idle for as long as it runs, but not once its caller has gone.

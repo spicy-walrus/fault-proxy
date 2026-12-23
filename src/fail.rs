@@ -268,11 +268,8 @@ pub fn plan(ask: &Ask, s: &Session) -> Result<FailReply, String> {
         Some(_) if breaks && writes && method.is_none() => "After that, a read gets the real answer, and a write a 403: this session blocks it.".into(),
         Some(_) if breaks && writes => "The one after that gets a 403: this session blocks it.".into(),
         Some(_) => format!("The one after that {next}."),
-        None if breaks && writes && others => format!("This holds until you undo it. After that, such a request {next}."),
-        None if breaks && passes && method.is_none() => "This holds until you undo it. After that, a read gets the real answer, and a write can be real.".into(),
-        None if breaks && writes && !passes && method.is_none() => "This holds until you undo it. After that, a read gets the real answer, and a write a 403: this session blocks it.".into(),
-        None if breaks && passes => "This holds until you undo it. After that, the next write is real.".into(),
-        None if breaks && writes => "This holds until you undo it. After that, this session blocks writes with a 403.".into(),
+        None if breaks && writes && s.engine.if_undone().is_some() => "This holds until you undo it. After that, a write may reach the real API.".into(),
+        None if breaks && writes => "This holds until you undo it. After that, this session still blocks writes.".into(),
         None => "This holds until you undo it.".to_string(),
     };
     let rule = Rule { id: ask.id.clone(), description: None, matcher, action, limits: Limits { times, ..Default::default() } };
@@ -470,18 +467,18 @@ mod tests {
             (&reads, json!({"what": "error", "method": "GET", "path": "/v1/bills", "status": 503, "until_undone": true}), format!("Every GET /v1/bills on api.example.com gets a 503 from fault-proxy. {REAL} {HELD}"), None),
             (&reads, json!({"what": "error", "path": "/v1/bills", "status": 500}), format!("The next GET /v1/bills on api.example.com gets a 500 from fault-proxy. {REAL} The one after that gets the real answer. {GET}"), Some(1)),
             (&reads, json!({"what": "slow", "path": "/v1/bills", "seconds": 3}), format!("The next GET /v1/bills on api.example.com gets its real answer 3 s late. The one after that gets the real answer. {GET}"), Some(1)),
-            (&reads, json!({"what": "no-connection", "path": "/v1/bills"}), format!("Every request for /v1/bills on api.example.com is cut off without an answer. {REAL} {AGAIN} {HELD} After that, a read gets the real answer, and a write a 403: this session blocks it."), None),
-            (&reads, json!({"what": "payment", "path": "/v1/payments"}), format!("Every POST /v1/payments on api.example.com gets a 402 from fault-proxy. {REAL} {HELD} After that, this session blocks writes with a 403."), None),
-            (&pays, json!({"what": "payment", "path": "/v1/payments"}), format!("Every POST /v1/payments on api.example.com gets a 402 from fault-proxy. {REAL} {HELD} After that, the next write is real."), None),
+            (&reads, json!({"what": "no-connection", "path": "/v1/bills"}), format!("Every request for /v1/bills on api.example.com is cut off without an answer. {REAL} {AGAIN} {HELD} After that, this session still blocks writes."), None),
+            (&reads, json!({"what": "payment", "path": "/v1/payments"}), format!("Every POST /v1/payments on api.example.com gets a 402 from fault-proxy. {REAL} {HELD} After that, this session still blocks writes."), None),
+            (&pays, json!({"what": "payment", "path": "/v1/payments"}), format!("Every POST /v1/payments on api.example.com gets a 402 from fault-proxy. {REAL} {HELD} After that, a write may reach the real API."), None),
             (&pays, json!({"what": "payment", "path": "/v1/payments", "times": 1, "then_real": true}), format!("The next POST /v1/payments on api.example.com gets a 402 from fault-proxy. {REAL} The one after that is real."), Some(1)),
             (&reads, json!({"what": "payment", "path": "/v1/payments", "times": 1}), format!("The next POST /v1/payments on api.example.com gets a 402 from fault-proxy. {REAL} The one after that gets a 403: this session blocks it."), Some(1)),
-            (&pays, json!({"what": "login"}), format!("Every request to api.example.com gets a 401 from fault-proxy. {REAL} {HELD} After that, a read gets the real answer, and a write can be real."), None),
+            (&pays, json!({"what": "login"}), format!("Every request to api.example.com gets a 401 from fault-proxy. {REAL} {HELD} After that, a write may reach the real API."), None),
             (&reads, json!({"what": "login", "times": 1}), format!("The next request to api.example.com gets a 401 from fault-proxy. {REAL} After that, a read gets the real answer, and a write a 403: this session blocks it."), Some(1)),
             (&reads, json!({"what": "no-connection", "method": "GET", "path": "/v1/bills"}), format!("Every GET /v1/bills on api.example.com is cut off without an answer. {REAL} {AGAIN} {HELD}"), None),
             (&reads, json!({"what": "slow", "method": "GET", "path": "/v1/bills", "seconds": 3}), "The next GET /v1/bills on api.example.com gets its real answer 3 s late. The one after that gets the real answer.".into(), Some(1)),
             (&reads, json!({"what": "slow", "seconds": 0.5}), format!("Every request to api.example.com gets its real answer 0.5 s late. A write gets a 403 at once: this session blocks it. {HELD}"), None),
             (&pays, json!({"what": "slow", "method": "POST", "path": "/v1/payments", "seconds": 3}), "The next POST /v1/payments on api.example.com gets its real answer 3 s late. A write really happens there. The one after that gets the real answer.".into(), Some(1)),
-            (&reads, json!({"what": "payment", "method": "put", "path": "/v1/payments"}), format!("Every PUT /v1/payments on api.example.com gets a 402 from fault-proxy. {REAL} {HELD} After that, this session blocks writes with a 403."), None),
+            (&reads, json!({"what": "payment", "method": "put", "path": "/v1/payments"}), format!("Every PUT /v1/payments on api.example.com gets a 402 from fault-proxy. {REAL} {HELD} After that, this session still blocks writes."), None),
             (&reads, json!({"what": "empty-list", "method": "get", "path": "/v1/bills", "list": "bills"}), "The next GET /v1/bills on api.example.com gets the real answer with nothing in \"bills\", if that is a 200. A total beside it stays as it is. The one after that gets the real answer.".into(), Some(1)),
         ] {
             let p = ask(all, v.clone()).unwrap_or_else(|e| panic!("{v}: {e}"));
@@ -666,7 +663,7 @@ mod tests {
             assert_eq!(p.note.ends_with("The one after that is up to the other rules."), other, "{m}: {}", p.note);
         }
         // Nor the block, or a real write.
-        for (v, says) in [(json!({"what": "payment", "path": "/v1/bills"}), "After that, such a request is up to the other rules."), (json!({"what": "payment", "path": "/v1/bills", "times": 1}), "The one after that is up to the other rules.")] {
+        for (v, says) in [(json!({"what": "payment", "path": "/v1/bills"}), "After that, this session still blocks writes."), (json!({"what": "payment", "path": "/v1/bills", "times": 1}), "The one after that is up to the other rules.")] {
             let p = ask(&session(&rule("path: /v1/bills", ""), &[], None), v).unwrap();
             assert!(p.note.ends_with(says), "{}", p.note);
         }

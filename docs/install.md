@@ -13,6 +13,9 @@ the one that runs.
 
 End your sessions and stop the daemon first: a restart ends them. Then `brew upgrade fault-proxy`, or download the new version as below.
 
+**Stop your apps before that, or start with your hosts:** `fault-proxy start --target api.example.com`. After a restart fault-proxy has forgotten them, and the writes of an app that keeps trying
+are real from the moment it runs. `start` takes the options that you gave to `serve`.
+
 ## By hand
 
 ```sh

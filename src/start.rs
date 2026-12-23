@@ -158,8 +158,12 @@ async fn running(dir: &Path, control: SocketAddr, health: &Value, options: &[OsS
             (option, None) => asked.push(option.to_string()),
         }
     }
-    let warn = if asked.is_empty() { vec![] } else { vec![format!("It ran already, so this was NOT applied: {}", asked.join(" "))] };
-    Ok(Said { out, done: warn.is_empty(), warn })
+    let done = asked.is_empty();
+    let mut warn = if done { vec![] } else { vec![format!("It ran already, so this was NOT applied: {}", asked.join(" "))] };
+    if health["version"] != env!("CARGO_PKG_VERSION") {
+        warn.push(format!("This program is {}, the one that runs isn't. To change over, end it where it was started, then start it with --target and the hosts that it reads now", env!("CARGO_PKG_VERSION")));
+    }
+    Ok(Said { out, done, warn })
 }
 
 /// The hosts that `default` was told to read, not those that only a rule of it names.

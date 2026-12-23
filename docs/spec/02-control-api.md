@@ -188,7 +188,7 @@ Every rule in a reply (`GET /v1/sessions/{id}`, `.../rules`, the summary) has it
 | `by` | Who armed it: `command line`, `rules file`, `npm`, or what the program of an agent calls itself. A client says so in the header `Armed-By` (40 printable characters at most), or with `--by` on the command line. **It is a label, not proof,** and may be a person's name: it is in no flow, HAR or saved run. Absent when unknown |
 | `spent` | `true` when it does nothing any more: its `times` are used up, or its `window_ms` is over |
 | `real_after` | `true` when undoing this rule can let out a write that is kept in now. Absent for one that is real already, as with `pass`. **Ask before you undo it.** Either it answers a write that the session would let through, or it is the last that names its host in a session without `targets`: that host is then no longer read. That holds for a rule for reads and for a `spent` one too |
-| `if_undone` | With `real_after`: a whole sentence to ask with: "Undone, api.example.com is no longer read, so its writes can reach the real API." |
+| `if_undone` | With `real_after`: a whole sentence to ask with: "Undone, this session no longer reads api.example.com: unless another one does, writes to it can reach the real API." |
 
 The session's reply also has `if_all_undone`, the same for disarming all of them at once: each alone may leave a host read that all together do not. Disarming
 one or all gives the sentence as `note`.

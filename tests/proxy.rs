@@ -5944,8 +5944,8 @@ async fn undoing_a_rule_says_when_its_host_is_no_longer_read() {
     assert!(https(&h, &h.proxy_ca, post).await.unwrap().starts_with("HTTP/1.1 402"));
     let state = async || h.control.ok("GET", "/v1/sessions/default", None).await.unwrap();
     let before = state().await;
-    const GONE: &str = "All undone, localhost is no longer read, so its writes can reach the real API.";
-    const ONE: &str = "Undone, localhost is no longer read, so its writes can reach the real API.";
+    const GONE: &str = "All undone, this session no longer reads localhost: unless another one does, writes to it can reach the real API.";
+    const ONE: &str = "Undone, this session no longer reads localhost: unless another one does, writes to it can reach the real API.";
     // Each alone leaves the other to hold the host; both together don't.
     assert!(before["rules"].as_array().unwrap().iter().all(|r| r.get("real_after").is_none()) && before["if_all_undone"] == GONE, "{before}");
     let first = h.control.ok("DELETE", "/v1/sessions/default/rules/a", None).await.unwrap();
@@ -5958,6 +5958,11 @@ async fn undoing_a_rule_says_when_its_host_is_no_longer_read() {
     h.control.ok("POST", "/v1/sessions/default/rules", Some(r#"{"match": {"host": "localhost"}, "block": {}}"#)).await.unwrap();
     assert_eq!(agent.call("rule_disarm_all", json!({})).await.unwrap()["note"], GONE);
     assert!(state().await.get("if_all_undone").is_none(), "nothing is left to undo");
+    // Another session reads the host too: the same words are true, and the write stays in.
+    h.control.ok("POST", "/v1/sessions", Some(r#"{"name": "other", "document": "version: 1\ntargets: [localhost]\n"}"#)).await.unwrap();
+    h.control.ok("POST", "/v1/sessions/default/rules", Some(r#"{"id": "c", "match": {"host": "localhost"}, "block": {}}"#)).await.unwrap();
+    assert_eq!(h.control.ok("DELETE", "/v1/sessions/default/rules/c", None).await.unwrap()["note"], ONE);
+    assert!(https(&h, &h.proxy_ca, post).await.unwrap().starts_with("HTTP/1.1 403"), "the other one does");
 }
 
 #[tokio::test]
@@ -6163,7 +6168,7 @@ async fn an_edited_answer_says_that_its_text_looks_different() {
     let mut body = agent.call("flow_get", json!({"flow": id, "include_body": true})).await.unwrap()["answer"]["body"].clone();
     body["added"] = json!(1);
     let made = agent.call("change_answer", json!({"flow": id, "body": body})).await.unwrap();
-    assert!(made["note"].as_str().unwrap().ends_with("The JSON arrives on one line, its keys in another order."), "{made}");
+    assert!(made["note"].as_str().unwrap().ends_with("The JSON arrives on one line, its keys may come in another order."), "{made}");
     let status = agent.call("change_answer", json!({"flow": id, "status": 500})).await.unwrap();
     assert!(!status["note"].as_str().unwrap().contains("one line"), "{status}");
 }

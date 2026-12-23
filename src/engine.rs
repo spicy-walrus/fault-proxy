@@ -412,6 +412,12 @@ pub(crate) fn unread(done: &str, hosts: &[&str]) -> Option<String> {
     Some(format!("{done}, {first} and {last} are no longer read, so their writes can reach the real API."))
 }
 
+/// The same for one session, which doesn't know whether another still reads them.
+fn unread_here(done: &str, hosts: &[&str]) -> Option<String> {
+    let them = if hosts.len() == 1 { "it" } else { "them" };
+    (!hosts.is_empty()).then(|| format!("{done}, this session no longer reads {}: unless another one does, writes to {them} can reach the real API.", hosts.join(" and ")))
+}
+
 /// Whether two rules made from flows are for the same request. A trailing dot or capitals name the same host.
 fn same_request(a: &Match, b: &Match) -> bool {
     let rest = |m: &Match| Match { host: None, ..m.clone() };
@@ -706,14 +712,14 @@ impl Engine {
         let r = &self.rules[i].rule;
         let keeps = !contacts_backend(&r.action) || reroute(&r.action).is_some();
         let writes = r.matcher.method.as_ref().is_none_or(|ms| methods(ms).iter().any(|m| is_write(m)));
-        unread("Undone", &self.held_by(|j| j == i)).or_else(|| (!spent && keeps && writes && self.write_may_pass(&r.matcher)).then(|| "Undone, a write like it can reach the real API.".into()))
+        unread_here("Undone", &self.held_by(|j| j == i)).or_else(|| (!spent && keeps && writes && self.write_may_pass(&r.matcher)).then(|| "Undone, a write like it can reach the real API.".into()))
     }
 
     /// The same for all rules at once: each alone may leave a host read that all together do not.
     pub fn if_all_undone(&self) -> Option<String> {
         let now = Instant::now();
         let any = || (0..self.rules.len()).any(|i| self.if_undone(i, matches!(self.rules[i].skip(now), Some(Skip::UsedUp | Skip::Expired))).is_some());
-        unread("All undone", &self.held_by(|_| true)).or_else(|| any().then(|| "All undone, writes that they answer can reach the real API.".into()))
+        unread_here("All undone", &self.held_by(|_| true)).or_else(|| any().then(|| "All undone, writes that they answer can reach the real API.".into()))
     }
 
     /// The same for the rule `id`.

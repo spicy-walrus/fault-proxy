@@ -239,6 +239,8 @@ run summary aggregates these per rule and per session.
 
 **A request with a body over 8 MB is answered with 413** and `blocked`, with a `reason`, whatever the rules and `allow_writes` say: fault-proxy
 reads a request whole before it decides, and 8 MB is the most it reads. It counts for expectations and `wait`, except those that check its body.
+While 256 requests from one address are still sending their body, one more with a body gets a 503 in the same way. That bounds the memory for half-sent bodies of each address, and nothing else.
+This machine's own addresses have no such limit.
 
 **WebSockets don't work on a target yet.** The upgrade is passed on, but no message after it: the app may see `101`, then nothing, or
 a 502 from an API that speaks HTTP/2. The flow's `reason` says so. Leave a host out of `targets` if the app needs its WebSocket.

@@ -479,5 +479,6 @@ mod tests {
         assert_eq!(s.if_ended("a"), None);
         *s.get_mut(DEFAULT).unwrap() = Sessions::new(&doc(), 1, now).unwrap().map.remove(DEFAULT).unwrap();
         assert_eq!(s.expire(now + Duration::from_secs(2)), [("a".to_string(), Some("Ended, b.example is no longer read, so its writes can reach the real API.".to_string()))]);
+        assert_eq!(s.if_ended("c"), None, "one that reads all its subdomains still does");
     }
 }

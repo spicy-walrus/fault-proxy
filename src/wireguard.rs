@@ -639,6 +639,12 @@ mod tests {
     use super::*;
     use crate::sniff::tests::tls_hello;
 
+    #[test]
+    fn the_slowest_answer_a_rule_can_ask_for_is_not_cut_off() {
+        // Ten minutes before the request, ten after it, and one for the real API.
+        assert_eq!(QUIET, Duration::from_secs(21 * 60));
+    }
+
     #[tokio::test]
     async fn a_connect_to_a_target_is_never_passed_on_unread() {
         // Followed by plain HTTP, or by a TLS hello that names a host nobody targets.

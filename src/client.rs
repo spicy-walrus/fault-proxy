@@ -552,6 +552,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_usual_folder_is_the_one_in_the_home_folder() {
+        let home = std::env::var_os("HOME").expect("tests have a home");
+        assert_eq!(usual_dir(), Path::new(&home).join(".config/fault-proxy"));
+    }
+
+    #[test]
     fn body_files_are_inlined_relative_to_the_rules_file_and_kept_inside_it() {
         let dir = std::env::temp_dir().join(format!("fp-doc-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("fixtures")).unwrap();

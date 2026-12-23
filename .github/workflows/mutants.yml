@@ -14,12 +14,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     # On GitHub a mutant takes about a minute: 32 to 40 seconds of rebuilding, then tests until one fails. A large branch has 830,
-    # so 52 a shard: about an hour, the slowest shard 70 minutes. At most 20 jobs run at once, so sixteen leaves other checks
-    # room. Dealt out in turn: a Simulator mutant takes far longer than an engine one, and in blocks the slowest shards took over
+    # so 52 a shard: about an hour, the slowest shard 70 minutes. At most 8 shards at once: GitHub runs 20 jobs for us,
+    # and a release or a pull request must not wait behind these. So such a branch takes over 2 hours. Dealt out in turn: a Simulator mutant takes far longer than an engine one, and in blocks the slowest shards took over
     # 50 minutes, the middle one 31.
     env: { CARGO_PROFILE_DEV_DEBUG: 0, CARGO_PROFILE_TEST_DEBUG: 0 } # less to write and link
     strategy:
       fail-fast: false
+      max-parallel: 8
       matrix: { shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

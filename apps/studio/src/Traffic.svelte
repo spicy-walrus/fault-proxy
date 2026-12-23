@@ -18,7 +18,7 @@
   import { story } from "./recover.ts";
   import type { About } from "./setup.ts";
   import Rules from "./Rules.svelte";
-  import { handled, isOwn, known, waits, type Earlier, type Held, type Rule } from "./rules.ts";
+  import { handled, isOwn, known, listed, waits, type Earlier, type Held, type Rule } from "./rules.ts";
   import Sessions from "./Sessions.svelte";
   import Setup from "./Setup.svelte";
   import Story from "./Story.svelte";
@@ -133,10 +133,14 @@
   const waiting = $derived(counts.find(c => c.name === session)?.armed ?? 0);
   async function review() {
     const asked = session;
-    if (link !== "open") return void (held = []);
+    if (link !== "open") {
+      held = [];
+      if (link !== "lost") rules = undefined; // they went with the session
+      return;
+    }
     const [now, all] = await Promise.all([
       invoke<Held[] | null>("held", { session }).catch(() => null),
-      panel === "rules" ? invoke<Rule[]>("armed", { session }).catch(() => undefined) : undefined,
+      invoke<Rule[]>("armed", { session }).catch(() => undefined),
     ]);
     if (asked !== session) return;
     held = now ?? [];
@@ -377,7 +381,7 @@
   {@render name()}
   <p class="session"><b title={device || session}>{device || session}</b>{#if device}<small>{session}</small>{/if}</p>
   <input type="search" bind:value={query} placeholder="Find a path, status or outcome" aria-label="Find a request" spellcheck="false" autocomplete="off" autocapitalize="off" />
-  {#if waiting || panel === "rules"}
+  {#if listed(waiting, rules) || panel === "rules"}
     <button aria-pressed={panel === "rules"} onclick={() => leave(() => { panel = panel === "rules" ? "" : "rules"; void review(); })}><Icon name="bolt" />{waiting} armed</button>
   {/if}
   <button aria-pressed={!follow} onclick={() => (follow ? list.hold() : (follow = true))}><Icon name={follow ? "pause" : "play"} />{follow ? "Pause" : "Follow"}</button>

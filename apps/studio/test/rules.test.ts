@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Flow } from "../../../adapters/npm/src/contract.ts";
-import { OLDER, SILENT, before, isOwn, letsOut, handled, known, used, waits, who, type Rule } from "../src/rules.ts";
+import { OLDER, SILENT, before, isOwn, letsOut, listed, handled, known, used, waits, who, type Rule } from "../src/rules.ts";
 
 const rule = (more: Partial<Rule> = {}): Rule => ({ id: "r", arm: 1, hits: 0, matches: 0, remaining: 1, says: "The next GET /p gets a 503.", ...more });
 
@@ -60,6 +60,12 @@ test("a look that fails or takes too long leaves it unknown; a rule or session t
   assert.equal(await known(Promise.reject("ended"), there.id, there.arm), null);
   assert.equal(await known(Promise.reject("unsure"), there.id, there.arm), undefined);
   assert.equal(await known(new Promise(() => {}), there.id, there.arm, 5), undefined);
+});
+
+test("used-up rules can be looked at too: closing asks about them", () => {
+  assert.ok(listed(0, [rule({ remaining: 0, spent: true })]));
+  assert.ok(listed(1, undefined), "zesty counts one, and its rules aren't here yet");
+  assert.ok(!listed(0, []) && !listed(0, undefined));
 });
 
 test("how often it was used, and by which request last", () => {

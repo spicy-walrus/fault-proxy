@@ -31,7 +31,7 @@
   import UndoAsk from "./UndoAsk.svelte";
 
   /** `sessions` as last heard; `refresh` asks again. `dropped`: hosts that nobody reads since a restart, which the window says itself. */
-  let { sessions, devices, counts, proxy, refresh, name, version, dropped, agents = $bindable() }: { sessions: string[]; devices: Place[]; counts: Count[]; proxy: string; refresh: () => void; name: Snippet; version: string; dropped: string[]; agents: boolean } = $props();
+  let { sessions, devices, counts, proxy, refresh, name, version, dropped, address, agents = $bindable() }: { sessions: string[]; devices: Place[]; counts: Count[]; proxy: string; refresh: () => void; name: Snippet; version: string; dropped: string[]; address: string; agents: boolean } = $props();
 
   // `Event` in src-tauri/src/main.rs.
   type Message = FlowEvent | { event: "open" | "lost" | "missing" };
@@ -568,7 +568,8 @@
 {/if}
 {#if runs && ended && (link === "end" || link === "missing")}<div class="strip gone" role="alert"><p>The session {session} has ended. <strong>{ended}</strong></p></div>{/if}
 <!-- In the place of the requests: what stands above, such as a warning, stays. -->
-{#if runs}<Runs />{/if}
+<!-- Another zesty has other runs. -->
+{#if runs}{#key address}<Runs />{/key}{/if}
 <div class="body" hidden={runs}>
 <Sessions
   {sessions} {devices} {counts} open={session} {connecting} small={width < 760 || (!!panel && width < 1120)}

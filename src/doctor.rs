@@ -508,7 +508,7 @@ fn wireguard_endpoints(dir: &Path, lan: Option<IpAddr>, seen: &[Device]) -> Vec<
                 (Some(old), Some(ms)) => good(
                     Kind::WireguardEndpoint,
                     &name,
-                    format!("connected {} s ago, though the settings saved here say {}, which this machine doesn't have. If the phone's WireGuard app says that too, change its Endpoint to {}. With a VPN on, use this machine's Wi-Fi address instead", ms / 1000, old.was, old.now),
+                    format!("connected {} s ago, though the settings saved here say {}, which this machine doesn't have. If the phone's WireGuard app says that too, change its Endpoint to {}, or to the port of --wg-port if that is another one now. With a VPN on, use this machine's Wi-Fi address instead", ms / 1000, old.was, old.now),
                 ),
                 (Some(old), None) => bad(
                     Kind::WireguardEndpoint,
@@ -516,7 +516,7 @@ fn wireguard_endpoints(dir: &Path, lan: Option<IpAddr>, seen: &[Device]) -> Vec<
                     Status::Fail,
                     "The settings saved for this phone lead to an address this machine doesn't have.",
                     format!("they say {}, this machine is at {}, and nothing shows that the phone is connected", old.was, old.now),
-                    &format!("in the phone's WireGuard app, edit the tunnel and change only the Endpoint to {0}; no key has to be typed. With a VPN on, use this machine's Wi-Fi address instead, in both places. Then save it here too: fault-proxy wg peer config {1} --endpoint {0}", old.now, p.name),
+                    &format!("in the phone's WireGuard app, edit the tunnel and change only the Endpoint to {0}, or to the port of --wg-port if that is another one now; no key has to be typed. With a VPN on, use this machine's Wi-Fi address instead, in both places. Then save it here too: fault-proxy wg peer config {1} --endpoint {0}", old.now, p.name),
                 ),
             };
             // 0.3.0 made configs without it. On an iPhone, IPv6 then goes around the tunnel, and with it a target's traffic.

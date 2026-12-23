@@ -67,12 +67,12 @@ struct Cli {
 /// What `serve` and `start` take alike.
 #[derive(clap::Args)]
 struct ServeOptions {
-    /// Address the proxy listens on. With `0.0.0.0` anybody on the network can use it, without a password; the control API stays local.
-    #[arg(long, default_value = "127.0.0.1")]
-    bind: String,
-    /// The main proxy port, for traffic no session claims (0 = any free port).
-    #[arg(long, default_value_t = 8899)]
-    port: u16,
+    /// Address the proxy listens on. With `0.0.0.0` anybody on the network can use it, without a password; the control API stays local. [default: 127.0.0.1]
+    #[arg(long)]
+    bind: Option<String>,
+    /// The main proxy port, for traffic no session claims (0 = any free port). [default: 8899]
+    #[arg(long)]
+    port: Option<u16>,
     /// Rules document to start with (YAML or JSON).
     #[arg(long)]
     rules: Option<PathBuf>,
@@ -80,15 +80,15 @@ struct ServeOptions {
     /// blocked. A rules document has its own list, `targets`.
     #[arg(long = "target", value_name = "HOST", conflicts_with = "rules")]
     targets: Vec<String>,
-    /// Seed for probability limits (same seed, same pattern).
-    #[arg(long, default_value_t = 1)]
-    seed: u64,
+    /// Seed for probability limits (same seed, same pattern). [default: 1]
+    #[arg(long)]
+    seed: Option<u64>,
     /// Also accept phones over WireGuard (one peer per device: `fault-proxy wg peer add`).
     #[arg(long)]
     wireguard: bool,
-    /// UDP port the phones' tunnels connect to.
-    #[arg(long, default_value_t = 51820)]
-    wg_port: u16,
+    /// UDP port the phones' tunnels connect to. [default: 51820]
+    #[arg(long)]
+    wg_port: Option<u16>,
     /// Send everything on through this HTTP proxy (`host:port`), e.g. Proxyman, to watch the run there.
     #[arg(long)]
     upstream_proxy: Option<String>,
@@ -99,16 +99,16 @@ struct ServeOptions {
 }
 
 impl ServeOptions {
-    /// Those that aren't as they are by themselves, as they are typed.
+    /// Those that were given, as they are typed, also where that changes nothing: a daemon that runs may have another.
     fn given(self) -> Vec<std::ffi::OsString> {
         let mut out: Vec<std::ffi::OsString> = Vec::new();
         let mut add = |name: &str, value: std::ffi::OsString| out.extend([name.into(), value]);
-        if self.bind != "127.0.0.1" { add("--bind", self.bind.into()) }
-        if self.port != 8899 { add("--port", self.port.to_string().into()) }
+        if let Some(b) = self.bind { add("--bind", b.into()) }
+        if let Some(p) = self.port { add("--port", p.to_string().into()) }
         if let Some(f) = self.rules { add("--rules", f.into()) }
         for host in self.targets { add("--target", host.into()) }
-        if self.seed != 1 { add("--seed", self.seed.to_string().into()) }
-        if self.wg_port != 51820 { add("--wg-port", self.wg_port.to_string().into()) }
+        if let Some(s) = self.seed { add("--seed", s.to_string().into()) }
+        if let Some(p) = self.wg_port { add("--wg-port", p.to_string().into()) }
         if let Some(p) = self.upstream_proxy { add("--upstream-proxy", p.into()) }
         if let Some(f) = self.upstream_ca { add("--upstream-ca", f.into()) }
         if self.wireguard { out.push("--wireguard".into()) }
@@ -858,6 +858,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Serve { options, control_port, started_by, background } => {
             let ServeOptions { bind, port, rules: rules_file, targets, seed, wireguard, wg_port, upstream_proxy, upstream_ca } = options;
+            let (bind, port, seed, wg_port) = (bind.unwrap_or_else(|| "127.0.0.1".into()), port.unwrap_or(8899), seed.unwrap_or(1), wg_port.unwrap_or(51820));
             let files = dir.join(fault_proxy::start::FILES);
             if background {
                 std::fs::create_dir_all(&files).with_context(|| format!("create {}", files.display()))?;

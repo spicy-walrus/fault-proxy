@@ -75,6 +75,11 @@ fn start_puts_it_in_the_background_says_what_it_reads_and_stop_ends_it() {
     let (code, out, err) = h.run(&["start", "--target", "api.example.test", "--wireguard"]);
     assert_eq!(code, Some(3));
     assert!(out.contains("It reads: nothing yet") && err.contains("NOT applied: --target api.example.test --wireguard"), "{out}{err}");
+    // One that is as it is by itself was asked for all the same. The port it has is no news.
+    let (code, _, err) = h.run(&["start", "--port", "8899", "--seed", "1"]);
+    assert!(code == Some(3) && err.contains("NOT applied: --port 8899 --seed 1"), "{err}");
+    let port = health["proxy"].as_str().unwrap().rsplit(':').next().unwrap();
+    assert_eq!(h.run(&["start", "--port", port]).0, Some(0));
     assert_eq!(h.health().unwrap()["pid"], pid);
 
     let (code, out, err) = h.run(&["stop"]);
@@ -165,6 +170,33 @@ fn start_says_why_it_did_not() {
         assert!(std::fs::read_to_string(h.folder().join("start.log.old")).unwrap().contains("why it died"));
     }
 
+    // One that answers, and then not any more: it runs, and what it reads isn't known.
+    let stalls = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = stalls.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        let mut silent = Vec::new();
+        while let Ok((mut sock, _)) = stalls.accept() {
+            let mut request = [0; 1024];
+            let n = sock.read(&mut request).unwrap_or(0);
+            if String::from_utf8_lossy(&request[..n]).starts_with("GET /v1/health ") {
+                let body = r#"{"version":"9","proxy":"127.0.0.1:1","pid":1}"#;
+                let _ = write!(sock, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            } else {
+                silent.push(sock);
+            }
+        }
+    });
+    let from = std::time::Instant::now();
+    let (code, out, err) = said(h.command(&["start"]).env("FAULT_PROXY_CONTROL", &address).output().unwrap());
+    assert!(code == Some(3) && out.contains("runs already") && err.contains("What it reads isn't known"), "{out}{err}");
+    // And a start that waits for another one doesn't wait for ever.
+    let lock = std::fs::File::create(h.folder().join("start.lock")).unwrap();
+    lock.lock().unwrap();
+    let (code, _, err) = h.run(&["start", "--port", "0"]);
+    assert!(code == Some(3) && err.contains("Another start"), "{err}");
+    drop(lock);
+    assert!(from.elapsed().as_secs() < 25, "{:?}", from.elapsed());
+
     // The control address: another program, another machine, and one more word of `serve`.
     let elsewhere = |control: &str, args: &[&str]| said(h.command(args).env("FAULT_PROXY_CONTROL", control).output().unwrap());
     let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -237,5 +269,16 @@ async fn a_zesty_is_known_without_its_secret() {
     assert!(!fault_proxy::client::is_zesty(h.control.parse().unwrap()).await);
     assert_eq!(h.run(&["start", "--port", "0"]).0, Some(0));
     assert!(fault_proxy::client::is_zesty(h.control.parse().unwrap()).await);
+    // One that sends a byte now and then doesn't hold a command up.
+    let drips = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = drips.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (mut sock, _) = drips.accept().unwrap();
+        while sock.write_all(b"H").is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    });
+    let from = std::time::Instant::now();
+    assert!(!fault_proxy::client::is_zesty(address).await && from.elapsed().as_secs() < 3, "{:?}", from.elapsed());
     assert_eq!(fault_proxy::client::another(fault_proxy::client::DEFAULT_CONTROL.parse().unwrap()).await, None, "it is no other than itself");
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { before, came, dropped, lastRead, reads, startedAgain, stuck, typed } from "../src/start.ts";
+import { before, came, dropped, lastRead, reads, remember, startedAgain, stuck, typed } from "../src/start.ts";
 
 const count = (name: string, ...hosts: string[]) => ({ name, armed: 0, flows: 0, hosts });
 
@@ -17,6 +17,20 @@ test("zesty that dies between two questions doesn't make the window forget what 
   assert.deepEqual(lastRead(["a.test"], []), ["a.test"]);
   assert.deepEqual(lastRead(["a.test"], [count("default")]), [], "it said so itself");
   assert.deepEqual(lastRead([], [count("default", "b.test")]), ["b.test"]);
+});
+
+test("a host that somebody took away on purpose doesn't come back with a later start", () => {
+  const zesty = (pid: number, counts: ReturnType<typeof count>[], address = "a") => ({ address, pid, counts });
+  let was = remember({ before: [], last: [] }, undefined, zesty(1, [count("default", "a.test", "b.test")]), false);
+  assert.deepEqual(was, { before: [], last: ["a.test", "b.test"] });
+  // Started again without b.
+  was = remember(was, zesty(1, []), zesty(2, [count("default", "a.test")]), false);
+  assert.deepEqual(was, { before: ["b.test"], last: ["a.test"] }, "a is read again, so nothing is left to say of it");
+  // Now a is taken away, and that is no danger to warn of, nor anything to bring back.
+  was = remember(was, zesty(2, []), zesty(2, [count("default")]), false);
+  assert.deepEqual(was, { before: ["b.test"], last: [] });
+  assert.deepEqual(remember(was, zesty(2, []), zesty(2, []), false), was, "no counts are no answer");
+  assert.deepEqual(remember(was, zesty(2, []), zesty(3, [count("default", "c.test")], "other"), true), { before: [], last: ["c.test"] }, "another zesty: nothing of the first one's");
 });
 
 test("a restart is another process at the same address, seen or not", () => {

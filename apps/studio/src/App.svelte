@@ -6,7 +6,7 @@
   import Closing from "./Closing.svelte";
   import type { Count, Place } from "./devices.ts";
   import { and, type Read } from "./reads.ts";
-  import { dropped, lastRead, startedAgain, stuck, type Begin as Missing } from "./start.ts";
+  import { dropped, remember, stuck, type Begin as Missing, type Memory } from "./start.ts";
   import Traffic from "./Traffic.svelte";
 
   // `Daemon` in src-tauri/src/main.rs.
@@ -21,10 +21,9 @@
   // The last one connected to. The requests stay on screen while it is away.
   let known = $state.raw<Extract<Daemon, { state: "connected" }>>();
   let checking = false;
-  // Every host that was read before zesty was started again, and what isn't read of them now, by anybody.
-  let before = $state.raw<string[]>([]);
-  let last = $state.raw<string[]>([]);
-  const lost = $derived(known && daemon?.state === "connected" ? dropped(before, known.counts) : []);
+  // The hosts that it read, and what isn't read of them since it was started again.
+  let memory = $state.raw<Memory>({ before: [], last: [] });
+  const lost = $derived(known && daemon?.state === "connected" ? dropped(memory.before, known.counts) : []);
   // What the start had to say, and what "Read again" didn't do.
   let said = $state("");
 
@@ -39,9 +38,8 @@
     try {
       const now = await invoke<Daemon>("daemon");
       if (now.state === "connected") {
-        if (known && startedAgain(known, now, daemon?.state === "missing")) before = [...new Set([...before, ...last])];
+        memory = remember(memory, known, now, daemon?.state === "missing");
         known = now;
-        last = lastRead(last, now.counts);
       }
       daemon = now;
     } finally {
@@ -69,7 +67,7 @@
   {#snippet name()}<h1 aria-label="zesty Studio, beta"><img src={mark} alt="" width="28" height="28" />zesty Studio<small>beta</small></h1>{/snippet}
   {#if !known}{@render name()}{/if}
   {#if daemon?.state === "missing"}
-    <Begin address={daemon.address} begin={daemon.begin} hosts={[...new Set([...before, ...last])].sort()} refresh={check} told={words => (said = words)} />
+    <Begin address={daemon.address} begin={daemon.begin} hosts={[...new Set([...memory.before, ...memory.last])].sort()} refresh={check} told={words => (said = words)} />
   {:else if !known || daemon?.state !== "connected"}
     <div class="card" role="status">
       {#if !daemon || daemon.state === "connected"}
@@ -91,7 +89,7 @@
     <div class="strip gone" role="alert">
       <p><strong>zesty was started again and doesn’t read {and(lost)} any more, so a write there may reach the real API.</strong></p>
       <button class="main" onclick={() => void readAgain()}>Read {lost.length > 1 ? "them" : "it"} again</button>
-      <button onclick={() => (before = [])}>Leave it</button>
+      <button onclick={() => (memory = { ...memory, before: [] })}>Leave it</button>
     </div>
   {/if}
   {#if daemon?.state === "connected" && said}
@@ -102,7 +100,7 @@
   {/if}
   <!-- Once there, always there: it holds the only Undo for what was armed. -->
   {#if known}
-    <Traffic sessions={known.sessions} devices={known.devices} counts={known.counts} proxy={known.proxy} refresh={check} dropped={lost} {name} version={known.version} bind:agents />
+    <Traffic sessions={known.sessions} devices={known.devices} counts={known.counts} proxy={known.proxy} refresh={check} dropped={lost} address={known.address} {name} version={known.version} bind:agents />
     <footer>zesty {known.version} at {known.address} · proxy {known.proxy} <label><input type="checkbox" bind:checked={agents} /> Agents may show things here</label></footer>
   {/if}
 </main>

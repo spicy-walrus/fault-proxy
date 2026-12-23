@@ -25,6 +25,12 @@ export function verdict(h: RunHeader, flows?: SavedFlow[]): { word: string; sign
   return { word: "passed", sign: passed === undefined ? "none" : "yes" };
 }
 
+/** What an empty list says. `skipped`: files that zesty couldn't read. */
+export const none = (skipped: number) =>
+  skipped
+    ? { title: "No run could be read", why: `${skipped === 1 ? "One file" : `${skipped.toLocaleString("en")} files`} couldn’t be read. ${skipped === 1 ? "It" : "They"} may be damaged, or from a newer zesty.` }
+    : { title: "No saved runs yet", why: "" };
+
 /** "1 or more within 5 s" */
 export function wanted(count: Count, within: number | null): string {
   const words = typeof count === "number" ? String(count) : count.max === null ? `${count.min ?? 0} or more` : count.min === null ? `at most ${count.max}` : `${count.min} to ${count.max}`;

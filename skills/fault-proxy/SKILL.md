@@ -64,7 +64,7 @@ an error (`fail` with `what: error`), a cut connection (`what: no-connection`), 
 |---|---|
 | Android emulator | `fault-proxy device attach SERIAL --session S --ca`. Close Chrome fully if it was open. `fault-proxy device detach SERIAL` before the session ends |
 | Android phone on USB | The same without `--ca`: a person installs the CA |
-| Any phone, also apps that ignore a proxy | `fault-proxy wg peer add NAME --endpoint IP`, `fault-proxy serve --wireguard`, `fault-proxy session new S --peer NAME`. A config from before 0.4.0 must be imported again: `fault-proxy wg peer config NAME --endpoint IP` |
+| Any phone, also apps that ignore a proxy | `fault-proxy wg peer add NAME --endpoint IP`, `fault-proxy start --wireguard --target HOST` (after a restart the phone is back before its session is: without the host its writes are real), `fault-proxy session new S --peer NAME`. A config from before 0.4.0 must be imported again: `fault-proxy wg peer config NAME --endpoint IP` |
 | iOS Simulator | `fault-proxy --session S simulator attach --ca`, with the Simulator running. It changes a setting of the Mac: ask first |
 | Browser in a test | Its proxy set to the session's port |
 | Cloud devices, the CA per platform | `docs/testable-apps.md` in the repository |

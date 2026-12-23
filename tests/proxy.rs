@@ -4727,7 +4727,7 @@ async fn numbers_a_javascript_editor_rounds_are_not_edits() {
 
 #[tokio::test]
 async fn a_slowed_answer_can_be_changed_and_an_edit_keeps_the_order_of_its_keys() {
-    // [129]
+    // [131]
     let h = harness("version: 1\n", false).await;
     let text = |name: &str, end: &str| format!("{{\n  \"name\": \"{name}\",\n  \"id\": 7,\n  \"email\": \"a@example.com\",\n  \"city\": \"Here\"{end}\n}}");
     let e = Editing::new(&h, &text("Ann", "")).await;
@@ -4857,7 +4857,7 @@ async fn small_things_a_person_can_do_to_a_change() {
     assert!(e.ask("").await.ends_with("\r\n\r\nnull"));
     // A new field whose parent is gone or something else by now.
     for next in [r#"{"user":null,"n":1}"#, r#"{"user":[1,2],"n":1}"#, r#"{"n":1}"#] {
-        for edit in [(|b: &mut serde_json::Value| b["user"]["y"] = 2.into()) as fn(&mut serde_json::Value), |b| drop(b["user"].as_object_mut().unwrap().remove("a"))] {
+        for edit in [(|b: &mut serde_json::Value| b["user"]["y"] = 2.into()) as fn(&mut serde_json::Value), |b| drop(b["user"].as_object_mut().unwrap().shift_remove("a"))] {
             assert_eq!(e.edit(1, edit).await.0, 201);
             answers(&h, next);
             assert!(e.ask("").await.ends_with(next), "unchanged");

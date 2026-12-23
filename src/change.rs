@@ -328,13 +328,13 @@ mod tests {
         after(&|v| v["bills"] = json!([]));
         after(&|v| v["note"] = Value::Null);
         after(&|v| v["odd"] = json!("now set"));
-        after(&|v| drop(v.as_object_mut().unwrap().remove("bills")));
-        after(&|v| drop(v["user"].as_object_mut().unwrap().remove("name")));
+        after(&|v| drop(v.as_object_mut().unwrap().shift_remove("bills")));
+        after(&|v| drop(v["user"].as_object_mut().unwrap().shift_remove("name")));
         after(&|v| v["user"]["extra"] = json!({"a": null, "b": [null]}));
         after(&|v| *v = json!([1]));
         after(&|v| { v["bills"][0]["due"] = json!(11); v["bills"][1]["due"] = json!(10); });
         after(&|v| v["bills"][0]["due"] = json!(20));
-        after(&|v| { v["user"]["name"] = json!(7); v["bills"][0]["due"] = json!(0); v["new"] = Value::Null; v.as_object_mut().unwrap().remove("note"); });
+        after(&|v| { v["user"]["name"] = json!(7); v["bills"][0]["due"] = json!(0); v["new"] = Value::Null; v.as_object_mut().unwrap().shift_remove("note"); });
         // The rest of the next answer is the API's, not the kept copy's.
         let next = json!({"user": {"email": "new@example.test", "name": "Kim"}, "bills": [], "note": "later"});
         assert_eq!(next_answer(&real, &next, |v| v["note"] = json!("edited")).unwrap(), json!({"user": {"email": "new@example.test", "name": "Kim"}, "bills": [], "note": "edited"}));
@@ -346,10 +346,10 @@ mod tests {
         let real = json!({"bills": [{"id": 1, "card": "4111"}, {"id": 2, "card": "4222"}], "plain": [{"a": 1}, {"a": 2}]});
         let refused = next_answer(&real, &real, |v| drop(v["bills"].as_array_mut().unwrap().pop())).unwrap_err();
         assert!(refused.contains("fill in /bills/0/card"), "{refused}");
-        let refused = next_answer(&real, &real, |v| drop(v["bills"][1].as_object_mut().unwrap().remove("id"))).unwrap_err();
+        let refused = next_answer(&real, &real, |v| drop(v["bills"][1].as_object_mut().unwrap().shift_remove("id"))).unwrap_err();
         assert!(refused.contains("fill in /bills/1/card"), "{refused}");
         assert_eq!(next_answer(&real, &real, |v| drop(v["plain"].as_array_mut().unwrap().remove(0))).unwrap()["plain"], json!([{"a": 2}]), "nothing hidden in this one");
-        assert_eq!(next_answer(&real, &real, |v| drop(v["plain"][0].as_object_mut().unwrap().remove("a"))).unwrap()["plain"], json!([{}, {"a": 2}]));
+        assert_eq!(next_answer(&real, &real, |v| drop(v["plain"][0].as_object_mut().unwrap().shift_remove("a"))).unwrap()["plain"], json!([{}, {"a": 2}]));
         // The API's list has changed since: neither a new list nor an edited item goes over it.
         let grown = json!({"plain": [{"a": 0}, {"a": 1}, {"a": 2}]});
         let on_grown = |edit: &dyn Fn(&mut Value)| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| next_answer(&real, &grown, edit))).is_err();
@@ -440,8 +440,8 @@ mod tests {
         for (what, edit) in [
             ("one field more", (&|row: &mut Value| row["more"] = json!(1)) as &dyn Fn(&mut Value)),
             ("one more inside", &|row: &mut Value| row["sub"]["more"] = json!(1)),
-            ("a hidden one gone", &|row: &mut Value| drop(row.as_object_mut().unwrap().remove("card"))),
-            ("a hidden one gone and another there", &|row: &mut Value| { row.as_object_mut().unwrap().remove("card"); row["cards"] = json!("4111"); }),
+            ("a hidden one gone", &|row: &mut Value| drop(row.as_object_mut().unwrap().shift_remove("card"))),
+            ("a hidden one gone and another there", &|row: &mut Value| { row.as_object_mut().unwrap().shift_remove("card"); row["cards"] = json!("4111"); }),
             ("a null that has a value now", &|row: &mut Value| row["note"] = json!("late")),
         ] {
             assert!(!lands(edit), "{what}");

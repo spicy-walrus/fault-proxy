@@ -882,7 +882,7 @@ pub(crate) mod tests {
     fn one_that_cannot_is_old() {
         assert!(matches!(found(Some((200, health(&["har_share"])))).0, Daemon::Old { version, .. } if version == "9.9.9"));
         let mut before_features = health(&[]);
-        before_features.as_object_mut().unwrap().remove("features");
+        before_features.as_object_mut().unwrap().shift_remove("features");
         assert!(matches!(found(Some((200, before_features))).0, Daemon::Old { .. }));
     }
 

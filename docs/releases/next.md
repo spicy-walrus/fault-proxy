@@ -80,4 +80,4 @@ that uses `fault-proxy mcp`: [three of its tools have a new name](#what-changed)
 - **`flows --host`** no longer minds capitals and takes `*.example.com`, as in rules.
 - **`device detach` and `restore`** no longer change an emulator that only got the serial of the one you attached. They say how to undo the first one.
 - **`doctor`** accepts any address this machine has, such as Wi-Fi and a cable at once, and knows `localhost` as this machine.
-<!-- list B: one line for each branch as it is merged -->
+- **Uploads from a phone over WireGuard** are nearly three times as fast on a slow network: 1 MB in 1.1 seconds, not 2.9, with 20 ms each way. Downloads are as before.

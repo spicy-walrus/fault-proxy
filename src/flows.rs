@@ -25,7 +25,7 @@ pub struct Flow {
     pub path: Option<String>,
     pub status: Option<u16>,
     /// `served`, `forwarded` (to the real host), `rerouted` (to `to`), `rewritten`, `rewrite-skipped`, `failed:<kind>`,
-    /// `blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.
+    /// `blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A body still being sent slowly reads `throttled-pending` or `failed:slow_body-pending`.
     /// A tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.
     /// `abandoned`: the app left before it had an answer (its own time-out, or it cancelled), `duration_ms` after it asked.
     /// `dropped`: a fault on another request closed the connection the two shared.
@@ -83,6 +83,8 @@ pub struct FlowLog {
     kept: Kept,
     summary: Summary,
     faults_served: u64,
+    /// Requests of this run without an answer, by when they started, until they are recorded.
+    waiting: Vec<(Instant, Waiting)>,
     /// Wakes the streams reading this log. Holds nothing until the session ends, then the rows as they were, so a
     /// stream can still send what was recorded just before the end.
     changed: tokio::sync::watch::Sender<Option<Arc<Kept>>>,
@@ -152,8 +154,21 @@ impl Default for FlowLog {
         epoch();
         let started_unix_ms =
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-        Self { started: Instant::now(), started_unix_ms, next_id: 1, cleared_below: 1, kept: Kept::new(), summary: Summary::default(), faults_served: 0, changed: tokio::sync::watch::Sender::new(None) }
+        Self { started: Instant::now(), started_unix_ms, next_id: 1, cleared_below: 1, kept: Kept::new(), summary: Summary::default(), faults_served: 0, waiting: Vec::new(), changed: tokio::sync::watch::Sender::new(None) }
     }
+}
+
+/// A request that has no answer yet, and so no row.
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, PartialEq)]
+pub struct Waiting {
+    pub method: String,
+    pub host: String,
+    pub path: String,
+    /// The rule it met, which may be holding it back. Absent: the API has not answered yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    /// For how long it has been waiting.
+    pub waiting_ms: u64,
 }
 
 /// A flow being built: fill in what's known, then `record` it.
@@ -185,7 +200,24 @@ fn epoch() -> &'static Instant {
 }
 
 impl FlowLog {
+    /// A request was read, and its answer is still to come: `record` or `forget` ends that.
+    pub fn begin(&mut self, w: Waiting, started: Instant) {
+        self.waiting.push((started, w));
+    }
+
+    pub fn forget(&mut self, started: Instant) {
+        if let Some(i) = self.waiting.iter().position(|(t, _)| *t == started) {
+            self.waiting.remove(i);
+        }
+    }
+
+    /// The requests without an answer, oldest first, 100 at most.
+    pub fn waiting(&self) -> Vec<Waiting> {
+        self.waiting.iter().take(100).map(|(t, w)| Waiting { waiting_ms: t.elapsed().as_millis() as u64, ..w.clone() }).collect()
+    }
+
     pub fn record(&mut self, f: NewFlow, started: Instant) -> u64 {
+        self.forget(started);
         let id = self.next_id;
         self.next_id += 1;
         self.summary.total += 1;
@@ -252,6 +284,7 @@ impl FlowLog {
         self.kept = Kept { losses: self.kept.losses, ..Kept::new() };
         self.summary = Summary::default();
         self.faults_served = 0;
+        self.waiting.clear();
         self.cleared_below = self.next_id;
         self.changed.send_replace(None);
     }

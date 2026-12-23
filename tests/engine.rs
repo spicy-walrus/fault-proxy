@@ -1106,6 +1106,14 @@ fn a_method_list_is_named_whole_and_an_armed_id_says_what_to_do() {
 }
 
 #[test]
+fn an_unknown_key_in_an_answer_is_named_with_those_there_are() {
+    let of = |answer: &str| rules::parse(&format!("version: 1\nrules: [{{ match: {{ path: /x }}, respond: {{ {answer} }} }}]\n")).unwrap_err().to_string();
+    let said = of("status: 200, text: hi");
+    assert!(said.contains("rules[0].respond: unknown key \"text\"") && said.contains("body_text"), "{said}");
+    assert!(of("status: 200, boddy: hi").contains("did you mean \"body\"?"));
+}
+
+#[test]
 fn only_a_reset_starts_a_new_run() {
     let (mut e, t0) = engine("version: 1\ntargets: [api.example.com]\nexpect:\n  - { name: seen, match: { path: /a }, count: 1 }\n");
     let at = |ms| t0 + Duration::from_millis(ms);

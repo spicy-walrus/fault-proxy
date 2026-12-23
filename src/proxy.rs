@@ -630,7 +630,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     let (decision, no_cache, capture) = {
         let mut sessions = shared.sessions.lock().map_err(|_| anyhow!("sessions lock poisoned"))?;
         let req = engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: json.as_ref(), body_len: bytes.len() };
-        match sessions.by_instance_mut(session) {
+        let judged = match sessions.by_instance_mut(session) {
             // Reset while this request was arriving: it must not use up a fault of the new run, nor pass without one.
             Some(s) if s.engine.before_reset(started) => {
                 if write {
@@ -647,7 +647,15 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
             // policy it came in under, and never judge it by another session's rules.
             None if write => (Decision::Blocked, false, false),
             None => (Decision::Forward, false, false),
+        };
+        if let Some(s) = sessions.by_instance_mut(session).filter(|s| !s.engine.before_reset(started)) {
+            let rule = match &judged.0 {
+                Decision::Rule { rule_id, .. } => Some(rule_id.clone()),
+                _ => None,
+            };
+            s.flows.begin(crate::flows::Waiting { method: method.clone(), host: host.clone(), path: path.clone(), rule, waiting_ms: 0 }, started);
         }
+        judged
     };
     if no_cache {
         crate::nocache::request(&method, &mut parts.headers);
@@ -857,25 +865,14 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                     Err(e) => return upstream_error(e, Some(&rule_id)),
                 };
                 let bodyless = method == "HEAD" || matches!(resp.status().as_u16(), 100..=199 | 204 | 304);
-                let instance = session;
-                let paced = t.down_kbps.is_some() && !bodyless;
-                // A paced body is `throttled-pending` until it ends: `throttled` when complete, else `throttled-incomplete`.
-                let outcome = if paced { "throttled-pending" } else { "throttled" };
+                let paced = t.down_kbps.filter(|_| !bodyless);
+                // A transfer that did not complete says so.
+                let outcome = if paced.is_some() { "throttled-pending" } else { "throttled" };
                 let recorded = shared.record(session, flow(Some(resp.status().as_u16()), outcome, Some(&rule_id)), started);
-                match (t.down_kbps, recorded) {
-                    (Some(kbps), Some(id)) if paced => {
-                        // Paced as it streams (a never-ending stream still flows); the flow's time ends with the body,
-                        // and a transfer that did not complete says so.
-                        let (parts, body) = resp.into_parts();
-                        let expected = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse().ok());
-                        let shared = shared.clone();
-                        let done = move |complete: bool| {
-                            if let Ok(mut s) = shared.sessions.lock() {
-                                s.finish(instance, id, started, "throttled-pending", if complete { "throttled" } else { "throttled-incomplete" });
-                            }
-                        };
+                match (paced, recorded) {
+                    (Some(kbps), Some(id)) => {
                         let rate = crate::rules::kbps_to_bytes_per_sec(kbps);
-                        Ok(Response::from_parts(parts, pace(body, rate, Duration::ZERO, expected, done)))
+                        Ok(sent_slowly(resp, rate, Duration::ZERO, &shared, (session, id, started), ["throttled-pending", "throttled", "throttled-incomplete"]))
                     }
                     _ => Ok(resp),
                 }
@@ -909,10 +906,24 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
                 shared.record(session, NewFlow { delayed, reason: reason.or(flow.reason), ..flow }, started);
                 Ok(resp)
             }
+            Action::Fail(f) if f.kind == FailKind::SlowBody => {
+                let resp = match forward(None).await {
+                    Ok(r) => r,
+                    Err(e) => return upstream_error(e, Some(&rule_id)),
+                };
+                let bodyless = method == "HEAD" || matches!(resp.status().as_u16(), 100..=199 | 204 | 304);
+                let outcome = if bodyless { "failed:slow_body" } else { "failed:slow_body-pending" };
+                let recorded = shared.record(session, flow(Some(resp.status().as_u16()), outcome, Some(&rule_id)), started);
+                match recorded {
+                    // A drip, streamed: 100 ms before the first slice, then the rate (even below 10 bytes a second).
+                    Some(id) if !bodyless => Ok(sent_slowly(resp, f.bytes_per_sec.unwrap_or(1), Duration::from_millis(100), &shared, (session, id, started), ["failed:slow_body-pending", "failed:slow_body", "failed:slow_body"])),
+                    _ => Ok(resp),
+                }
+            }
             Action::Fail(f) => {
                 let outcome = format!("failed:{}", fail_name(f.kind));
-                // truncate and slow_body spoil a real response: fetch it first.
-                let real = if matches!(f.kind, FailKind::Truncate | FailKind::SlowBody) {
+                // truncate spoils a real response: fetch it first.
+                let real = if f.kind == FailKind::Truncate {
                     match forward(None).await {
                         Ok(r) => Some(r),
                         Err(e) => return upstream_error(e, Some(&rule_id)),
@@ -939,6 +950,9 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     }
     .await;
     unanswered.flow = None;
+    if result.is_err() && let Some(s) = shared.sessions.lock().ok().as_mut().and_then(|s| s.by_instance_mut(session)) {
+        s.flows.forget(started); // recorded or not, nothing more comes
+    }
     // Rule answers too: a cached fault would hide the next request from the rules.
     result.map(|mut resp| {
         if no_cache {
@@ -946,6 +960,20 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
         }
         resp
     })
+}
+
+/// `resp`, its body paced as it streams (a never-ending one still flows). Its row (session instance, id, start) reads `pending`
+/// until the body ends, then `whole` or `cut`, and its time ends with it.
+fn sent_slowly(resp: Response, rate: u64, lead: Duration, shared: &Arc<Shared>, (session, id, started): (u64, u64, Instant), [pending, whole, cut]: [&'static str; 3]) -> Response {
+    let (parts, body) = resp.into_parts();
+    let expected = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse().ok());
+    let shared = shared.clone();
+    let done = move |complete: bool| {
+        if let Ok(mut s) = shared.sessions.lock() {
+            s.finish(session, id, started, pending, if complete { whole } else { cut });
+        }
+    };
+    Response::from_parts(parts, pace(body, rate, lead, expected, done))
 }
 
 fn fail_name(kind: FailKind) -> &'static str {
@@ -961,7 +989,11 @@ fn fail_name(kind: FailKind) -> &'static str {
 
 /// Build a local answer. `body_file` is read from the rules folder and may not leave it.
 pub fn respond(answer: &Answer, rules_dir: &Path) -> Result<Response> {
-    let (body, default_type) = if let Some(v) = &answer.body {
+    // Text for a page or a script, not a JSON string in quotes.
+    let own_type = answer.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).is_some_and(|(_, v)| !v.to_ascii_lowercase().contains("json"));
+    let (body, default_type) = if let Some(Value::String(t)) = answer.body.as_ref().filter(|_| own_type) {
+        (Bytes::from(t.clone()), "text/plain; charset=utf-8")
+    } else if let Some(v) = &answer.body {
         (Bytes::from(serde_json::to_vec(v)?), "application/json")
     } else if let Some(t) = &answer.body_text {
         (Bytes::from(t.clone()), "text/plain; charset=utf-8")
@@ -1294,12 +1326,7 @@ async fn fail(f: &Fail, real: Option<Response>, head: bool) -> Result<(Response,
             resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
             Ok((resp, None))
         }
-        FailKind::SlowBody => {
-            // A drip, streamed: 100 ms before the first slice, then the rate (even below 10 bytes a second).
-            let resp = real.ok_or_else(|| anyhow!("slow_body needs the real response"))?;
-            let (parts, body) = resp.into_parts();
-            Ok((Response::from_parts(parts, pace(body, f.bytes_per_sec.unwrap_or(1), Duration::from_millis(100), None, |_| {})), None))
-        }
+        FailKind::SlowBody => unreachable!("paced by the caller"),
         FailKind::Truncate => {
             let resp = real.ok_or_else(|| anyhow!("truncate needs the real response"))?;
             if head {

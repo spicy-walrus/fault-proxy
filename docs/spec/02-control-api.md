@@ -76,7 +76,7 @@ read is a 500 with the reason, never an empty list. The list holds serials, name
 |---|---|---|
 | GET | `/v1/sessions` | List: `name`, `client`, `rules` (all of them, used-up ones too), `armed` (those that can still handle a request), `flows`, [`faults_served`](#counts-and-clocks), [`started_ms`](#counts-and-clocks), `ttl_secs`, `run_id` when recording. Reading it keeps no session alive |
 | POST | `/v1/sessions` | Create `{name, client?: {wireguard_peer?, source?, port?}, seed?, document?, ttl_secs?, save_run?, label?, capture_bodies?, no_cache?, redact?}`; `port` opens a proxy listener for the session (0 = any free port, returned), closed when it ends; `seed` is at most 2^53 - 1, so every JSON client sends it exactly; `ttl_secs` ends it after that long idle (0 = never; default 1800 for a session with only a `port`, which closes, else never), and a device or browser still connected then goes on in `default`, without its rules and write block; `capture_bodies` keeps masked JSON answers, `no_cache` stops the app from caching a target's answers, `redact` lists more names to mask; 409 if the name, client or port is taken. → `{name, port, run_id?, capture_turn?, warnings?}` (`warnings`: about the document, as in `scenarios`) |
-| GET | `/v1/sessions/{id}` | Rule counts, expectation status, `started_ms`, `run_id` when recording, `write_block`, `no_cache`, `capture_bodies` |
+| GET | `/v1/sessions/{id}` | Its `targets`, rule counts, expectation status, `started_ms`, `run_id` when recording, `write_block`, `no_cache`, `capture_bodies` |
 | DELETE | `/v1/sessions/{id}` | End: returns the session summary, with `passed` and `requests` as in [`verify`](#waiting-and-asserting), and disarms its rules. `?har=1` adds `har`, built in the same step from the same flow log: the summary counts every flow since the session was created or last reset, the HAR holds the request flows still kept (the newest 10,000; connection-only ones have no request line). `&share=1` makes it share-safe as for `/har`. A paced flow still streaming at the end shows as `throttled-pending` |
 | POST | `/v1/sessions/{id}/reset` | Clear counters and flows, keep rules. A request that began before it touches no rule and no count of the new run, and gets no row: a read goes on, a write that is still arriving, or held back by a rule, gets a 403 and is not sent |
 
@@ -158,10 +158,21 @@ saved to. Skipped files stay on disk outside these limits. Nothing can be pinned
 | POST | `/v1/sessions/{id}/rules` | Arm one rule (body = a rule from [01](01-rules.md)); `?position=first\|last` (absent: first, but behind a [`fail`](#one-fault-from-a-few-words) for such a request, if it would let that go on) → `{id, arm, warnings}` (`arm`: this arming's token, for `DELETE ...?arm=`; `warnings`: why it will never be served in this session, when it won't: its host is no target, or it needs the backend for a write that `allow_writes` doesn't cover) |
 | GET | `/v1/sessions/{id}/rules` | List with hit counts, remaining limits and [the rule itself](#reading-a-rule-back) |
 | DELETE | `/v1/sessions/{id}/rules/{rule}` | Disarm one. `?arm=N` (the token arming returned): only that arming, so a rule someone re-armed since under the same id is left alone (404) |
-| DELETE | `/v1/sessions/{id}/rules` | Disarm all |
+| DELETE | `/v1/sessions/{id}/rules` | Disarm all → `{disarmed: "all", count, checks}`: how many there were, and how many expectations stay |
 | POST | `/v1/sessions/{id}/fail` | Arm one fault from a few words, and say what will happen: see [One fault from a few words](#one-fault-from-a-few-words) |
 | POST | `/v1/sessions/{id}/scenarios` | Arm a rules document (its rules, expectations and redact keys) → `{armed: [ids], arms: [tokens], warnings: [...]}` (`arms[i]` is `armed[i]`'s token, for `DELETE ...?arm=`): what it won't do in a running session (its targets and allow_writes stay as the session was created; a rule that will never see a request) |
 | POST | `/v1/lint` | Validate a rules document without arming it |
+
+### What each rule does, and whose it is
+
+Every rule in a reply (`GET /v1/sessions/{id}`, `.../rules`, the summary) has its counts and:
+
+| Field | Meaning |
+|---|---|
+| `says` | What it still does, in one sentence for a person: "The next GET /v1/bills on api.example.com gets a 503 from fault-proxy." It names headers and query keys, never their values, and nothing of a body |
+| `by` | Who armed it: `command line`, `rules file`, `npm`, or what the program of an agent calls itself. A client says so in the header `Armed-By` (40 printable characters at most). **It is a label, not proof,** and may be a person's name: it is in no flow, HAR or saved run. Absent when unknown |
+| `spent` | `true` when it does nothing any more: its `times` are used up, or its `window_ms` is over |
+| `real_after` | `true` when it answers a write itself that the session would let through. Once it is undone, such a write may be real |
 
 ### Reading a rule back
 
@@ -202,7 +213,7 @@ A secret under any other name stays visible. So does one inside a longer string,
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/sessions/{id}/flows` | Newest first. `limit` (default 100, max 1000), `host` (as in rules, so `*.example.com` too), `outcome`, `path` (rules path syntax), `method`, `status`, `rule`, `since` (flow id, exclusive). With `since`, the page is the oldest `limit` matches after it, so polling with the newest id seen skips nothing among the flows still kept (the newest 10,000 per session). Values are percent-decoded, `+` as a space (send a literal plus as `%2B`); a bad value is a 400. A paced flow changes outcome in place (`throttled-pending` to `throttled` or `throttled-incomplete`): a `since` cursor passes it while pending, so re-read pending ids by id, or follow the stream below |
+| GET | `/v1/sessions/{id}/flows` | Newest first. `limit` (default 100, max 1000), `host` (as in rules, so `*.example.com` too), `outcome`, `path` (rules path syntax), `method`, `status`, `rule`, `since` (flow id, exclusive). With `since`, the page is the oldest `limit` matches after it, so polling with the newest id seen skips nothing among the flows still kept (the newest 10,000 per session). Values are percent-decoded, `+` as a space (send a literal plus as `%2B`); a bad value is a 400. `waiting`, when there are any: the requests that have no answer yet, whatever the filter (100 at most): `{method, host, path, rule?, waiting_ms}`. `rule` is the one a request met, which may hold it back; without one it waits for the API. A paced flow changes outcome in place (`throttled-pending` to `throttled` or `throttled-incomplete`, `failed:slow_body-pending` to `failed:slow_body`): a `since` cursor passes it while pending, so re-read pending ids by id, or follow the stream below |
 | GET | `/v1/sessions/{id}/flows/stream` | The same flows as they happen, including paced completions and tunnel closures, as server-sent events: see [Following flows](#following-flows) |
 | GET | `/v1/sessions/{id}/flows/{flow}` | One flow, plus `curl`: a cURL command for its method and URL (null for a connection-only flow) |
 | GET | `/v1/sessions/{id}/flows/{flow}/explain` | What the rules armed now would do with that request: see [Dry run of a flow](#dry-run-of-a-flow) |
@@ -326,14 +337,14 @@ the app all use it, so they do and say the same. Health lists it as `fail`.
 
 | `what` | The app gets | Needs | Holds |
 |---|---|---|---|
-| `error` | `status` | `path`, `status` (400 to 599) | A read once. A write, or no `method`: until undone |
+| `error` | `status` | `path`, `status` (400 to 599) | A read once, a write until undone. No `method`: GET, or a 422 that asks for it when the session lets some writes through |
 | `slow` | The real answer, `seconds` late | `seconds` (at most 600) | Once with a `path`, else until undone |
 | `no-connection` | Its connection cut | | Until undone |
 | `payment` | 402, or `status` | `path` | Until undone |
 | `login` | 401, or `status`, for every request, also the one that would refresh the login | | Until undone |
 | `empty-list` | The real answer with nothing in `list` | `path`, `list` | Once |
 
-- **Also:** `method` (absent: every one; `payment`: POST; `empty-list`: GET), `path` as in a rule (absent, where it isn't needed: the whole host), `host` (needed with more
+- **Also:** `method` (absent: every one; `error` and `slow` with a `path`: GET; `payment`: POST; `empty-list`: GET), `path` as in a rule (absent, where it isn't needed: the whole host), `host` (needed with more
   than one target), `times`, `until_undone: true`, `id`.
 - **`list`** is a name such as `bills`, or a JSON pointer, `""` when the answer itself is the list. It is checked against the newest kept answer to that path, if there is one.
 - **A write that fails stays failed until it is undone.** An app, a browser or a person tries again, and that would be real. For a write that `allow_writes` lets through,
@@ -379,9 +390,10 @@ each flow as it is recorded and again when a paced body finishes or a tunnel clo
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `/v1/sessions/{id}/mark` | `{mark, at_ms}`: a point in the session's time (`at_ms`: the same moment as a flow's `at_ms` counts it). Take it right before an action; `flows/wait?after=MARK` then counts only requests that started after it, so a request already in flight (a background refresh) can't stand in, however late it finishes. It shows a request started after the mark, not that the action sent it. A mark is daemon time, not tied to one session: hold the same session from the mark to the wait (a replacement started in between isn't refused until the wait begins). Arming tokens likewise hold for one daemon's life |
-| POST | `/v1/sessions/{id}/flows/wait` | Block until `count` (default 1, at least 1) flows with a final outcome ([`abandoned`](01-rules.md#identity-and-evidence) included: add `status` or `outcome` to tell it from an answered one) match the flow filters (`rule`, `status`, `outcome`, `path`, `method`, `host`; query string) → `{matched, flows: [ids]}`, or 408; `timeout_ms` (default 5000, max 120000). Only flows of this run: requests that started at or after the last arm or reset (exact times) and, with `since`, after that flow id too (a log position); with `after`, only requests started after that mark (see `mark`). 409 if the session ends, is replaced or is reset meanwhile. "The fault was served", where `wait` is "a request arrived" |
+| POST | `/v1/sessions/{id}/flows/wait` | Block until `count` (default 1, at least 1) flows with a final outcome ([`abandoned`](01-rules.md#identity-and-evidence) included: add `status` or `outcome` to tell it from an answered one) match the flow filters (`rule`, `status`, `outcome`, `path`, `method`, `host`; query string) → `{matched, flows: [ids], rows: [the newest 20 of them]}`, or 408, which says what came instead; `timeout_ms` (default 5000, max 120000). Only flows of this run: requests that started at or after the last arm or reset (exact times) and, with `since`, after that flow id too (a log position); with `after`, only requests started after that mark (see `mark`). 409 if the session ends, is replaced or is reset meanwhile. "The fault was served", where `wait` is "a request arrived" |
 | POST | `/v1/sessions/{id}/wait` | Block until `count` requests match: `{match, count?: 1, timeout_ms?: 5000}` (max 120000) → `{matched}`, or 408. Counts requests since the session's last arm or reset; `?since=<ms>` reaches that far back instead. A `count` of 0 is refused, as no wait can show that nothing came: use an expectation with `count: 0` |
 | POST | `/v1/sessions/{id}/expect` | Add expectations |
+| DELETE | `/v1/sessions/{id}/expect?name=NAME` | Take back those with that name → `{dropped, expectations}`. 404 without one; 409 in a session that records a saved run, whose verdict rests on them |
 | POST | `/v1/sessions/{id}/verify` | Check expectations now → `{passed, expectations: [{name, count, wanted, passed}], requests}`. `wanted` is the expectation's own `count`: a number, or `{min?, max?}`. `passed` is null without expectations. `requests`: how many the session's targets got since it began or was reset; with 0, a `count: 0` holds though the app may never have used the proxy |
 
 `wait` is how a test synchronises with the app ("wait until the app has called /bills, then check the UI"). A call the app

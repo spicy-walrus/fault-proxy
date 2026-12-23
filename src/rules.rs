@@ -357,6 +357,11 @@ pub fn raw_problems(rule: &Value, at: &str) -> Vec<String> {
     for key in rule.as_object().into_iter().flat_map(|r| r.keys()).filter(|k| !known.contains(&k.as_str())) {
         out.push(format!("{at}: unknown key {key:?}{}", meant(key, &known, "a rule has")));
     }
+    // Its keys come in two parts, so the types can't say which there are.
+    const ANSWER: [&str; 7] = ["status", "headers", "body", "body_text", "body_file", "delay_ms", "sequence"];
+    for key in rule.get("respond").and_then(Value::as_object).into_iter().flat_map(|r| r.keys()).filter(|k| !ANSWER.contains(&k.as_str())) {
+        out.push(format!("{at}.respond: unknown key {key:?}{}", meant(key, &ANSWER, "an answer has")));
+    }
     // Read as "not given", which matches everything.
     let matcher = rule.get("match").unwrap_or(&Value::Null);
     out.extend(empty_keys(matcher, &["host", "method", "path", "path_regex"]).map(|key| format!("{at}.match: {key} is empty: write it, or leave the line out to match any")));

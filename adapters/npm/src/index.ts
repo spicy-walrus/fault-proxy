@@ -101,7 +101,7 @@ export class FaultProxy {
       res = await fetch(this.base + path, {
         signal: AbortSignal.timeout(limitMs),
         method,
-        headers: { Authorization: `Bearer ${this.#secret}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+        headers: { Authorization: `Bearer ${this.#secret}`, "Armed-By": "npm", ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
         body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
       });
       text = await res.text(); // the deadline covers the body too

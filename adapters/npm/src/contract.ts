@@ -528,6 +528,11 @@ export interface FailMatching {
 }
 export interface FlowsReply {
   flows: Flow[];
+  /**
+   * Requests that have no answer yet, whatever the filter: a rule holds them back, or the API does. Absent without any, and in
+   * the stream.
+   */
+  waiting?: Waiting[];
 }
 export interface Flow {
   /**
@@ -540,7 +545,7 @@ export interface Flow {
   method: string | null;
   /**
    * `served`, `forwarded` (to the real host), `rerouted` (to `to`), `rewritten`, `rewrite-skipped`, `failed:<kind>`,
-   * `blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A paced body reads `throttled-pending` until it ends.
+   * `blocked`, `tunnelled`, `refused`, `upstream-error` or `throttled`. A body still being sent slowly reads `throttled-pending` or `failed:slow_body-pending`.
    * A tunnel closed because a session targeted its host changes to `tunnelled-closed` on the same row.
    * `abandoned`: the app left before it had an answer (its own time-out, or it cancelled), `duration_ms` after it asked.
    * `dropped`: a fault on another request closed the connection the two shared.
@@ -569,6 +574,22 @@ export interface Flow {
    * The server a rule sent this to instead of `host` (`forward.to`).
    */
   to?: string;
+}
+/**
+ * A request that has no answer yet, and so no row.
+ */
+export interface Waiting {
+  host: string;
+  method: string;
+  path: string;
+  /**
+   * The rule it met, which may be holding it back. Absent: the API has not answered yet.
+   */
+  rule?: string;
+  /**
+   * For how long it has been waiting.
+   */
+  waiting_ms: number;
 }
 /**
  * What the rules armed now would do with a flow's request (`flows/{flow}/explain`).
@@ -650,15 +671,31 @@ export interface RulesReply {
 }
 export interface ArmedRule {
   arm: number;
+  /**
+   * Who armed it, as they call themselves: only a label. Absent when unknown.
+   */
+  by?: string;
   hits: number;
   id: string;
   matches: number;
+  /**
+   * It answers a write itself that the session would let through: once it is disarmed, such a write may be real.
+   */
+  real_after?: boolean;
   remaining: number | null;
   /**
    * The rule as it was armed, except the values `withheld` points at. `body_file` is the path, never its contents.
    * Absent when it is too large for this reply (`withheld` is then `[""]`, the whole rule).
    */
   rule?: Rule | null;
+  /**
+   * What it still does, in one sentence, for a person. It names headers and query keys, never values.
+   */
+  says: string;
+  /**
+   * It does nothing any more: its `times` are used up, or its `window_ms` is over.
+   */
+  spent?: boolean;
   /**
    * JSON Pointers into `rule`: values replaced by a note, because they may be private, are text, or are too large.
    * Arm the rule again only when this is empty.
@@ -789,10 +826,26 @@ export interface Summary {
 }
 export interface RuleStatus {
   arm: number;
+  /**
+   * Who armed it, as they call themselves: only a label. Absent when unknown.
+   */
+  by?: string;
   hits: number;
   id: string;
   matches: number;
+  /**
+   * It answers a write itself that the session would let through: once it is disarmed, such a write may be real.
+   */
+  real_after?: boolean;
   remaining: number | null;
+  /**
+   * What it still does, in one sentence, for a person. It names headers and query keys, never values.
+   */
+  says: string;
+  /**
+   * It does nothing any more: its `times` are used up, or its `window_ms` is over.
+   */
+  spent?: boolean;
 }
 export interface RunReceipt {
   id: string;
@@ -811,6 +864,10 @@ export interface SessionReply {
    * When the session started, in milliseconds since the Unix epoch. A flow's or mark's `at_ms` counts from here.
    */
   started_ms: number;
+  /**
+   * The hosts it reads, as its document names them. Without any, a host counts while a rule that names it is armed.
+   */
+  targets: string[];
   write_block: boolean;
 }
 export interface SessionsReply {

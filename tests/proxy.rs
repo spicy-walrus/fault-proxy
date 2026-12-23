@@ -5578,3 +5578,195 @@ async fn a_client_with_a_session_of_its_own_cannot_pick_another() {
     assert!(https(&h, &h.proxy_ca, &pay("loose")).await.unwrap().starts_with("HTTP/1.1 200"));
     assert_eq!((flows("own").await.as_array().unwrap().len(), flows("loose").await.as_array().unwrap().len()), (3, 1));
 }
+
+/// Runs `request` while `look` looks on.
+async fn meanwhile<T>(h: &Harness, path: &str, look: impl Future<Output = T>) -> (String, T) {
+    let request = get(path);
+    let (reply, seen) = tokio::join!(https(h, &h.proxy_ca, &request), look);
+    (reply.unwrap(), seen)
+}
+
+#[tokio::test]
+async fn a_dripping_answer_counts_as_served_once_it_is_out() {
+    let h = harness(&format!("{TARGET}rules:\n  - {{ id: drip, match: {{ path: /v1/items }}, fail: {{ kind: slow_body, bytes_per_sec: 100 }} }}\n"), false).await;
+    let (_, early) = meanwhile(&h, "/v1/items", async {
+        while h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap()["flows"].as_array().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let row = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap()["flows"][0]["outcome"].clone();
+        (row, h.control.call("POST", "/v1/sessions/default/flows/wait?rule=drip&timeout_ms=50", None).await.unwrap().0)
+    })
+    .await;
+    assert_eq!(early, ("failed:slow_body-pending".into(), 408));
+    let done = h.control.ok("POST", "/v1/sessions/default/flows/wait?rule=drip&outcome=failed:slow_body", None).await.unwrap();
+    assert!(done["rows"][0]["duration_ms"].as_u64().unwrap() >= 250, "{done}");
+}
+
+#[tokio::test]
+async fn a_wait_gives_the_rows_and_says_what_came_instead() {
+    let h = harness(&format!("{TARGET}rules:\n  - {{ id: once, match: {{ path: /v1/bill }}, respond: {{ status: 503 }} }}\n"), false).await;
+    let wait = async |q: &str| h.control.call("POST", &format!("/v1/sessions/default/flows/wait?timeout_ms=20&{q}"), None).await.unwrap();
+    let (status, none) = wait("rule=once").await;
+    assert!(status == 408 && none["detail"].as_str().unwrap().contains("saw 0 of 1 matching flows. No request was read since the last arm or reset"), "{none}");
+    https(&h, &h.proxy_ca, &get("/v1/bills")).await.unwrap();
+    let (status, other) = wait("rule=once").await;
+    assert!(status == 408 && other["detail"].as_str().unwrap().contains("saw 0 of 1 matching flows. What came instead, newest first: GET /v1/bills got 200 (forwarded, flow 1)"), "{other}");
+    let arrival = h.control.call("POST", "/v1/sessions/default/wait", Some(r#"{"match": {"path": "/x"}, "timeout_ms": 20}"#)).await.unwrap().1;
+    assert!(arrival["detail"].as_str().unwrap().contains("GET /v1/bills got 200"), "{arrival}");
+    https(&h, &h.proxy_ca, &get("/v1/bill")).await.unwrap();
+    let (_, seen) = wait("rule=once").await;
+    assert_eq!((&seen["flows"], &seen["matched"], &seen["rows"][0]["status"], &seen["rows"][0]["outcome"]), (&serde_json::json!([2]), &1.into(), &503.into(), &"served".into()), "{seen}");
+}
+
+#[tokio::test]
+async fn a_request_that_has_no_answer_yet_is_listed_until_it_has() {
+    let h = harness(&format!("{TARGET}rules:\n  - {{ id: late, match: {{ path: /v1/late }}, throttle: {{ latency_ms: 600 }} }}\n"), false).await;
+    let list = async || h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap();
+    let held = async |path: &'static str| {
+        meanwhile(&h, path, async {
+            for _ in 0..100 {
+                let l = list().await;
+                if l["waiting"].is_array() {
+                    let told = h.control.call("POST", "/v1/sessions/default/flows/wait?timeout_ms=1&path=/nowhere", None).await.unwrap().1["detail"].clone();
+                    return (l, told);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("never listed");
+        })
+        .await
+        .1
+    };
+    let (seen, told) = held("/v1/late").await;
+    let w = &seen["waiting"][0];
+    assert_eq!((&w["method"], &w["host"], &w["path"], &w["rule"], seen["flows"].as_array().unwrap().len()), (&"GET".into(), &"localhost".into(), &"/v1/late".into(), &"late".into(), 0), "{seen}");
+    assert!(w["waiting_ms"].as_u64().unwrap() < 600 && told.as_str().unwrap().contains("GET /v1/late has no answer yet (rule late)"), "{told}");
+    assert!(list().await["waiting"].is_null(), "answered: its row is there instead");
+    // A reset starts another run: what waits is none of its own.
+    let (_, after) = meanwhile(&h, "/v1/late", async {
+        while list().await["waiting"].is_null() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        h.control.ok("POST", "/v1/sessions/default/reset", None).await.unwrap();
+        list().await
+    })
+    .await;
+    assert!(after["waiting"].is_null(), "{after}");
+    // One that a fault cuts off leaves nothing behind either.
+    h.control.ok("POST", "/v1/sessions/default/rules", Some(r#"{"match": {"path": "/cut"}, "fail": {"kind": "reset"}}"#)).await.unwrap();
+    https(&h, &h.proxy_ca, &get("/cut")).await.unwrap_err();
+    assert!(list().await["waiting"].is_null());
+}
+
+#[tokio::test]
+async fn a_check_can_be_taken_back_but_not_from_a_saved_run() {
+    let h = harness(TARGET, false).await;
+    let checks = r#"[{"name": "a b&c", "match": {"path": "/x"}, "count": 1}, {"name": "never", "match": {"path": "/x"}, "count": 0}]"#;
+    h.control.ok("POST", "/v1/sessions/default/expect", Some(checks)).await.unwrap();
+    let drop = async |s: &str, name: &str| h.control.call("DELETE", &format!("/v1/sessions/{s}/expect?name={name}"), None).await.unwrap();
+    let (status, no) = drop("default", "nope").await;
+    assert!(status == 404 && no["detail"].as_str().unwrap().contains("\"a b&c\", \"never\""), "{no}");
+    let (status, left) = drop("default", "a%20b%26c").await;
+    assert_eq!((status, &left["dropped"], &left["expectations"][0]["name"], left["expectations"].as_array().unwrap().len()), (200, &"a b&c".into(), &"never".into(), 1), "{left}");
+    assert_eq!(h.control.ok("POST", "/v1/sessions/default/verify", None).await.unwrap()["passed"], true);
+    assert_eq!(h.control.call("DELETE", "/v1/sessions/default/expect", None).await.unwrap().0, 400, "never all of them by a slip");
+    // Its verdict rests on them.
+    let doc = serde_json::json!({"name": "kept", "save_run": true, "document": "version: 1\ntargets: [localhost]\nexpect: [{ name: never, match: { path: /x }, count: 1 }]\n"});
+    h.control.ok("POST", "/v1/sessions", Some(&doc.to_string())).await.unwrap();
+    assert_eq!(drop("kept", "never").await.0, 409);
+    let all = h.control.ok("DELETE", "/v1/sessions/default/rules", None).await.unwrap();
+    assert_eq!(all, serde_json::json!({"disarmed": "all", "count": 0, "checks": 1}));
+    assert_eq!(h.control.ok("GET", "/v1/sessions/default", None).await.unwrap()["targets"], serde_json::json!(["localhost"]));
+}
+
+#[tokio::test]
+async fn text_with_a_type_of_its_own_is_sent_as_it_is() {
+    let rule = |id: &str, more: &str| format!("  - {{ id: {id}, match: {{ path: /{id} }}, respond: {{ status: 200, body: '<a href=\"x\">'{more} }} }}\n");
+    let h = harness(&format!("{TARGET}rules:\n{}{}{}", rule("html", ", headers: { Content-Type: text/html }"), rule("json", ""), rule("problem", ", headers: { content-type: application/problem+json }")), false).await;
+    let body = async |path: &str| https(&h, &h.proxy_ca, &get(path)).await.unwrap().split_once("\r\n\r\n").unwrap().1.to_string();
+    assert_eq!(body("/html").await, "<a href=\"x\">");
+    for json in ["/json", "/problem"] {
+        assert_eq!(body(json).await, r#""<a href=\"x\">""#, "{json}");
+    }
+}
+
+#[tokio::test]
+async fn an_agent_sees_what_waits_what_came_and_what_is_armed() {
+    use serde_json::json;
+    let h = harness(TARGET, false).await;
+    let mut agent = Agent::new(&h).await;
+    assert_eq!(agent.call("session_use", json!({"name": "default"})).await.unwrap()["targets"], json!(["localhost"]));
+    let made = agent.call("fail", json!({"what": "slow", "path": "/v1/bills", "seconds": 0.6, "id": "late"})).await.unwrap();
+    assert!(made["note"].as_str().unwrap().ends_with("Only a GET: name the method if you mean another."), "{made}");
+    let list = agent.call("rule_list", json!({})).await.unwrap();
+    assert_eq!(list, json!({"rules": [{"id": "late", "matches": 0, "hits": 0, "remaining": 1, "by": "test", "says": "The next GET /v1/bills on localhost gets its real answer 0.6 s late."}]}));
+    // Held: listed as waiting; `match` answers now, the rule only later.
+    let (_, seen) = meanwhile(&h, "/v1/bills", async {
+        agent.call("wait_for_flow", json!({"match": {"path": "/v1/bills"}})).await.unwrap();
+        let seen = agent.call("flows_list", json!({})).await.unwrap();
+        (seen, agent.call("wait_for_flow", json!({"rule": "late"})).await.unwrap())
+    })
+    .await;
+    assert_eq!((&seen.0["flows"], &seen.0["waiting"][0]["rule"]), (&json!([]), &json!("late")), "{}", seen.0);
+    let row = &seen.1["flows"][0];
+    assert_eq!((&row["status"], &row["outcome"], &row["rule"], &row["path"]), (&json!(200), &json!("throttled"), &json!("late"), &json!("/v1/bills")), "{row}");
+    assert!(row["duration_ms"].as_u64().unwrap() >= 600 && row.get("host").is_none() && seen.1.get("rows").is_none(), "{}", seen.1);
+    let late = agent.call("wait_for_flow", json!({"rule": "nobody", "timeout_ms": 10})).await.unwrap_err();
+    assert!(late.contains("GET /v1/bills got 200 (throttled"), "{late}");
+    // What a rule holds stays out of an agent's context: fixtures, and the values of headers.
+    agent.call("rule_arm", json!({"rule": {"id": "private", "match": {"path": "/p", "headers": {"x-key": "hush-1"}}, "respond": {"status": 200, "body": {"a": "hush-2"}, "headers": {"x-b": "hush-3"}}}})).await.unwrap();
+    let list = agent.ask("tools/call", json!({"name": "rule_list", "arguments": {}})).await.to_string();
+    assert!(list.contains("if the header x-key fits, gets a 200") && !list.contains("hush"), "{list}");
+    agent.call("rule_disarm", json!({"id": "private"})).await.unwrap();
+    // Checks go by name, rules by id, and one of them must be given.
+    agent.call("expect_add", json!({"expectations": [{"name": "twice, please", "match": {"path": "/x"}, "count": 2}]})).await.unwrap();
+    assert_eq!(agent.call("rule_disarm_all", json!({})).await.unwrap(), json!({"disarmed": "all", "count": 1, "checks": 1}));
+    assert_eq!(agent.call("rule_disarm", json!({"check": "twice, please"})).await.unwrap()["expectations"], json!([]));
+    for wrong in [json!({}), json!({"id": "a", "check": "b"})] {
+        assert!(agent.call("rule_disarm", wrong).await.unwrap_err().contains("either a rule's"));
+    }
+    // The format of a document, where there is no page to read.
+    assert!(agent.call("rules_lint", json!({"document": " "})).await.unwrap()["format"].as_str().unwrap().contains("expect:"));
+    let bad = agent.call("rules_lint", json!({"document": "version: 1\nrule: []\n"})).await.unwrap();
+    assert!(bad["valid"] == false && bad["format"].is_string());
+    assert!(agent.call("rules_lint", json!({"document": "version: 1\n"})).await.unwrap().get("format").is_none(), "nothing to learn");
+    // What passed by unread stays out, but not without a word.
+    h.control.ok("POST", "/v1/sessions", Some(r#"{"name": "lane"}"#)).await.unwrap();
+    record(&h, "lane", 3, "tunnelled");
+    agent.call("session_use", json!({"name": "lane"})).await.unwrap();
+    let none = agent.call("flows_list", json!({})).await.unwrap();
+    assert!(none["flows"] == json!([]) && none["unread"].as_str().unwrap().starts_with("3 connections"), "{none}");
+    assert_eq!(agent.call("flows_list", json!({"all": true})).await.unwrap()["flows"].as_array().unwrap().len(), 3);
+    h.control.ok("DELETE", "/v1/sessions/lane", None).await.unwrap();
+    assert!(agent.call("verify", json!({})).await.unwrap_err().contains("the session lane has ended: choose another with session_use"));
+}
+
+#[tokio::test]
+async fn each_rule_says_what_it_does_who_armed_it_and_what_undoing_it_lets_out() {
+    use serde_json::json;
+    let doc = "version: 1\ntargets: [localhost]\nallow_writes: [{ method: [GET, POST], path: /v1/pay }]\nrules:\n  - { id: look, match: { path: /v1/pay, method: GET }, block: {} }\n  - { id: file, match: { path: /f }, block: {} }\n";
+    let h = harness("version: 1\n", false).await;
+    let as_ = |by: &str| h.control.clone().named(by);
+    as_("rules file").ok("POST", "/v1/sessions", Some(&json!({"name": "lane", "client": {"port": 0}, "document": doc}).to_string())).await.unwrap();
+    let port = h.control.ok("GET", "/v1/sessions/lane", None).await.unwrap()["client"]["port"].as_u64().unwrap() as u16;
+    let arm = async |by: &str, rule: serde_json::Value| as_(by).ok("POST", "/v1/sessions/lane/rules", Some(&rule.to_string())).await.unwrap();
+    arm("Zoe\u{e9}\r\nX-Evil: 1", json!({"id": "pay", "match": {"path": "/v1/pay", "method": "POST"}, "respond": {"status": 402}})).await;
+    arm(&"x".repeat(60), json!({"id": "once", "match": {"path": "/v1/once"}, "respond": {"status": 503}, "limits": {"times": 1}})).await;
+    arm("  ", json!({"id": "read", "match": {"path": "/v1/pay", "method": "GET"}, "respond": {"status": 503}, "limits": {"window_ms": 1}})).await;
+    as_("test").ok("POST", "/v1/sessions/lane/fail", Some(r#"{"what": "payment", "path": "/v1/pay", "id": "failed"}"#)).await.unwrap();
+    as_("test").ok("POST", "/v1/sessions/lane/scenarios", Some("version: 1\nrules: [{ id: scene, match: { path: /s }, pass: true }]\n")).await.unwrap();
+    https_via(&h, ([127, 0, 0, 1], port).into(), &h.proxy_ca, &get("/v1/once")).await.unwrap();
+    let rules = h.control.ok("GET", "/v1/sessions/lane", None).await.unwrap()["rules"].clone();
+    let of = |id: &str| rules.as_array().unwrap().iter().find(|r| r["id"] == id).unwrap().clone();
+    assert_eq!(of("pay")["says"], "Every POST /v1/pay gets a 402 from fault-proxy.");
+    for (id, by) in [("file", json!("rules file")), ("pay", json!("Zoe\u{e9}X-Evil: 1")), ("once", json!("x".repeat(40))), ("read", json!(null)), ("failed", json!("test")), ("scene", json!("test"))] {
+        assert_eq!(of(id)["by"], by, "{id}");
+    }
+    for (id, spent, real) in [("look", false, false), ("file", false, false), ("pay", false, true), ("once", true, false), ("read", true, false), ("failed", false, true), ("scene", false, false)] {
+        assert_eq!((of(id)["spent"] == true, of(id)["real_after"] == true), (spent, real), "{id}: {}", of(id));
+    }
+    assert!(of("once")["says"].as_str().unwrap().starts_with("Used up: ") && of("read")["says"].as_str().unwrap().starts_with("Its time is over: "));
+    // A name may be a person's: it stays with the armed rule.
+    let kept = [h.control.ok("GET", "/v1/sessions/lane/har", None).await.unwrap(), h.control.ok("GET", "/v1/sessions/lane/flows", None).await.unwrap()].map(|v| v.to_string()).concat();
+    assert!(!kept.contains("xxxx") && !kept.contains("\"by\""), "{kept}");
+}

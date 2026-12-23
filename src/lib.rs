@@ -24,6 +24,7 @@ pub mod private;
 pub mod proxy;
 pub mod rules;
 pub mod runs;
+pub mod says;
 pub mod sessions;
 pub mod simulator;
 pub mod shown;

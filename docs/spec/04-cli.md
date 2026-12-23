@@ -10,11 +10,11 @@ One binary, `fault-proxy`. Every command that talks to a running daemon uses the
 | `fault-proxy session new NAME [--save-run [--label LABEL]] [--port 0] [--peer P] [--source IP] [--rules file] [--seed N] [--ttl SECS] [--capture-bodies] [--no-cache] / list / end NAME... [--run-id ID] [--har file [--share]]` | Sessions: one per device or test. `--ttl` ends an idle session (default 1800 s with only `--port`, which closes, else never): a device or browser still connected then carries on without its rules and write block. `end` saves the HAR from the same step, staged so an existing file is never left half-written; exits 1 if an expectation failed, 3 if a session could not be ended or the HAR not written |
 | `fault-proxy runs list` / `runs show ID` / `runs delete ID` | Manage [private runs](02-control-api.md#saved-runs). Use the ID from `session new --save-run` with `session end NAME --run-id ID`. An unconfirmed save exits 3 after printing the summary. |
 | `fault-proxy fail [METHOD] [PATH] FAULT [--host H] [--times N \| --until-undone] [--then-real] [--id NAME] [--print \| --json]` | Make a request [fail or be slow](#fail) without a file |
-| `fault-proxy arm FILE` / `disarm ID \| --all` | Arm a rules document into the session (warnings say what it won't do in a running session); disarm |
+| `fault-proxy arm FILE` / `disarm ID \| --all \| --check NAME` | Arm a rules document into the session (warnings say what it won't do in a running session); disarm. `--check` takes back an expectation |
 | `fault-proxy lint FILE` | Validate a rules document, fixtures included (no daemon). A mistake in its form is shown with its place in the file (inside a rule often the rule's first line), here and in `arm`, `session new` and `rules explain` |
 | `fault-proxy rules explain FILE METHOD URL [--header 'Name: value']... [--body JSON]` | Which rule would handle that request, and why the others don't (no daemon, no counters) |
 | `fault-proxy rules explain --flow ID` | What the session's armed rules would do now with a request already seen. [Nothing is sent or counted](02-control-api.md#dry-run-of-a-flow) |
-| `fault-proxy flows [--path P] [--method M] [--status N] [--rule R] [--outcome O] [--since ID] [--limit N] [--json]` / `flow ID [--curl]` | Flows, newest first (redacted), a line each as [below](#flows---follow), or JSON with `--json`; stderr says when the limit was reached; with `--since`, the oldest page after that id, so polling skips nothing still kept (the newest 10,000 per session; a paced flow changes in place, re-read it by id) |
+| `fault-proxy flows [--path P] [--method M] [--status N] [--rule R] [--outcome O] [--since ID] [--limit N] [--json]` / `flow ID [--curl]` | Flows, newest first (redacted), a line each as [below](#flows---follow), or JSON with `--json`; stderr says when the limit was reached, and which requests have no answer yet; with `--since`, the oldest page after that id, so polling skips nothing still kept (the newest 10,000 per session; a paced flow changes in place, re-read it by id) |
 | `fault-proxy flows --follow [filters] [--since ID] [--json]` | A line per request as it happens, after those still kept: see [Following](#flows---follow) |
 | `fault-proxy wait --path P [--method M] [--count n] [--timeout-ms 30000]` | Until requests matching arrive (from the last arm or reset) |
 | `fault-proxy reset` | Start a new run in the session: its [requests and counts](02-control-api.md#sessions) go, its rules stay |
@@ -62,7 +62,7 @@ exit gets what the pipe held, and if that was full (about 64 KB), those are its 
 
 ```
 $ fault-proxy --session app fail GET /v1/bills 503
-The next GET /v1/bills on api.example.com gets a 503 from zesty. The real API is not called. The one after that gets the real answer.
+The next GET /v1/bills on api.example.com gets a 503 from fault-proxy. The real API is not called. The one after that gets the real answer.
 Undo: fault-proxy --session app disarm fail-1
 ```
 
@@ -75,7 +75,7 @@ Undo: fault-proxy --session app disarm fail-1
 | `fail login` | 401 for everything, also the request that would refresh the login |
 | `fail empty-list /v1/bills bills` | The real answer with nothing in `bills` |
 
-- **A read with a path fails once.** A write, no connection and a whole host hold until you undo it: the next try would be real. `--times` and `--until-undone` change that. For a write the
+- **A read with a path fails once,** and a path alone means a GET. If the session lets some writes through, it asks which method, as the app's own request could be a real one. A write, no connection and a whole host hold until you undo it: the next try would be real. `--times` and `--until-undone` change that. For a write the
   session lets through, `--times` needs `--then-real`.
 - **A path or list that is missing** is guessed from the newest requests only when you are at a terminal, and armed only when you say yes. In a script it is an error.
 - `--print` prints a rules document to keep, for `arm`. `--json` prints [the daemon's reply](02-control-api.md#one-fault-from-a-few-words).

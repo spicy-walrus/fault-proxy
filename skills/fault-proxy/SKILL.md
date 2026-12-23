@@ -29,7 +29,7 @@ The MCP tool first, then the command. Commands act on `--session S`, MCP tools o
 | What did the app ask? | `flows_list` | `fault-proxy flows`, or live: `fault-proxy flows --follow` |
 | Was my fault served? | `wait_for_flow` with the `id` and `outcome` that `fail` gave | `fault-proxy wait-flow --rule ID --status 503` |
 | Why did a rule (not) match? | `rules_explain` with `flow` | `fault-proxy rules explain --flow ID` |
-| Undo one, or all | `rule_disarm`, `rule_disarm_all` | `fault-proxy disarm ID`, `fault-proxy disarm --all` |
+| Undo one, or all (a check: `rule_disarm` with `check`, `fault-proxy disarm --check NAME`) | `rule_disarm`, `rule_disarm_all` | `fault-proxy disarm ID`, `fault-proxy disarm --all` |
 | Is a device getting through? | `devices_list` | `fault-proxy device list` |
 | Finish | `verify`, `session_end` | `fault-proxy verify`, `fault-proxy session end S` |
 | Keep a record of the run | `session_create` with `save_run`, `session_end` with its `run_id`; `runs_list`, `run_get` | `fault-proxy session new S --save-run`, `fault-proxy session end S --run-id ID`; `fault-proxy runs list` |
@@ -37,10 +37,10 @@ The MCP tool first, then the command. Commands act on `--session S`, MCP tools o
 ## The loop
 
 1. **`doctor` first** (the daemon is `fault-proxy serve`). Fix every `fail` before driving a device: a stale proxy setting looks just like a broken app.
-2. **Make the session with its targets. No target, no fault:** `session_create` with `document: "version: 1\ntargets: [api.example.com]"`. When you
+2. **Has the device a session already?** `devices_list` says so: `session_use` it, which names its targets. **Else make one with its targets. No target, no fault:** `session_create` with `document: "version: 1\ntargets: [api.example.com]"`. When you
    arm something, read the `warnings`: a rule can be armed and never be served. Slow, cut short or rewritten needs the real answer: for a write, only with `allow_writes`.
-3. **Arm the smallest fault,** with `fail` if one of its words fits: one method, and the path exactly as the app asks it (with a wrong one, a write that is allowed goes through for real). It says in `note` what will happen and how long it holds: pass that on. **A read fails
-   once. A write, or a fault for the whole host, holds until you undo it,** because the app's next try would be real. Something missing? `guess: true` with `arm: false`
+3. **Arm the smallest fault,** with `fail` if one of its words fits: one method, and the path exactly as the app asks it (with a wrong one, a write that is allowed goes through for real). It says in `note` what will happen and how long it holds: pass that on. **A read by its path fails
+   once, and a path alone means a GET. A write, or a fault for the whole host, holds until you undo it,** because the app's next try would be real. Something missing? `guess: true` with `arm: false`
    shows what it would be: check it, then arm it with every value named. For a rule of your own: `times: 1`, and to correct it, disarm the old id first.
    **If you want a count, add it now, before the app runs:** `expect_add`, or `expect:` in the document. It counts only what comes after it.
    Then drive the app to the screen that makes the call.

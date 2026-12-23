@@ -10,6 +10,7 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::says::Spent;
 use crate::rules::{
     Action, Answer, BodyCheck, Count, Destination, Document, Expectation, Forward, HeaderMatch, Match, PathPattern, QueryMatch, Rule, WriteAllowance, climbs, host_matches,
 };
@@ -112,6 +113,8 @@ struct Armed {
     from_flow: bool,
     /// Made by `fail`, whose words say what will happen: nothing goes ahead of it unasked that would let its request through.
     by_fail: bool,
+    /// Who armed it, as they say.
+    by: Option<String>,
     compiled: Compiled,
     armed_at: Instant,
     matches: u64,
@@ -304,6 +307,17 @@ pub struct RuleStatus {
     pub matches: u64,
     pub hits: u64,
     pub remaining: Option<u64>,
+    /// What it still does, in one sentence, for a person. It names headers and query keys, never values.
+    pub says: String,
+    /// Who armed it, as they call themselves: only a label. Absent when unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// It does nothing any more: its `times` are used up, or its `window_ms` is over.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub spent: bool,
+    /// It answers a write itself that the session would let through: once it is disarmed, such a write may be real.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub real_after: bool,
 }
 
 /// A new arming token: unique for the daemon's life (across sessions), so it names one arming of one rule.
@@ -512,7 +526,7 @@ impl Engine {
                 }
             };
             ids.push(id.clone());
-            armed.push(Armed { id, arm: next_arm(), rule, from_flow: false, by_fail: false, compiled, armed_at: now, matches: 0, hits: 0 });
+            armed.push(Armed { id, arm: next_arm(), rule, from_flow: false, by_fail: false, by: None, compiled, armed_at: now, matches: 0, hits: 0 });
         }
         let expect = expect.into_iter().map(|e| Compiled::new(&e.matcher).map(|compiled| ArmedExpectation { e, compiled, since: now, count: 0 })).collect::<Result<Vec<_>, _>>()?;
         // Everything checked: now change the engine.
@@ -566,16 +580,37 @@ impl Engine {
     }
 
     pub fn rules(&self) -> Vec<RuleStatus> {
-        self.rules
-            .iter()
-            .map(|r| RuleStatus {
+        let now = Instant::now();
+        let status = |r: &Armed| {
+            let remaining = r.rule.limits.times.map(|t| t.saturating_sub(r.hits));
+            let spent = match r.skip(now) {
+                Some(Skip::UsedUp) => Some(Spent::UsedUp),
+                Some(Skip::Expired) => Some(Spent::Expired),
+                _ => None,
+            };
+            let m = &r.rule.matcher;
+            let instead = !contacts_backend(&r.rule.action) || reroute(&r.rule.action).is_some();
+            let writes = m.method.as_ref().is_none_or(|ms| methods(ms).iter().any(|m| is_write(m)));
+            RuleStatus {
                 id: r.id.clone(),
                 arm: r.arm,
                 matches: r.matches,
                 hits: r.hits,
-                remaining: r.rule.limits.times.map(|t| t.saturating_sub(r.hits)),
-            })
-            .collect()
+                remaining,
+                says: crate::says::says(&r.rule, remaining, spent),
+                by: r.by.clone(),
+                spent: spent.is_some(),
+                real_after: spent.is_none() && instead && writes && self.write_may_pass(m),
+            }
+        };
+        self.rules.iter().map(status).collect()
+    }
+
+    /// Say who armed these.
+    pub fn armed_by(&mut self, ids: &[String], by: Option<&str>) {
+        for r in self.rules.iter_mut().filter(|r| ids.contains(&r.id)) {
+            r.by = by.map(str::to_string);
+        }
     }
 
     /// The rules as armed, with where each stands.
@@ -989,6 +1024,13 @@ impl Engine {
     /// Every expectation, with its count since it was armed (or the last reset).
     pub(crate) fn checks(&self) -> impl Iterator<Item = (&Expectation, u64)> {
         self.expectations.iter().map(|x| (&x.e, x.count))
+    }
+
+    /// Take back the expectations with this name: how many there were.
+    pub fn drop_expectations(&mut self, name: &str) -> usize {
+        let before = self.expectations.len();
+        self.expectations.retain(|x| x.e.name != name);
+        before - self.expectations.len()
     }
 
     /// Every expectation's count, and whether it passes.

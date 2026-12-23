@@ -503,6 +503,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_request_without_an_answer_says_how_long_it_has_waited() {
+        let (mut log, now) = (FlowLog::default(), Instant::now());
+        let started = now.checked_sub(std::time::Duration::from_millis(1500)).unwrap();
+        log.begin(Waiting { method: "GET".into(), host: "h".into(), path: "/a".into(), rule: None, waiting_ms: 0 }, started);
+        assert!((1500..60_000).contains(&log.waiting()[0].waiting_ms), "{:?}", log.waiting());
+        log.forget(started);
+        assert!(log.waiting().is_empty());
+    }
+
+    #[test]
     fn a_fault_is_a_request_a_rule_changed_not_one_it_let_through() {
         let mut log = FlowLog::default();
         let mut record = |outcome: &str, rule: Option<&str>, delayed| {

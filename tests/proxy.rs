@@ -5951,3 +5951,49 @@ async fn the_list_of_sessions_tells_when_there_is_something_new() {
     }
     assert!(seen[0].0 != seen[1].0 && seen[0].1 != seen[1].1, "{seen:?}");
 }
+
+#[tokio::test]
+async fn a_wait_that_ran_out_tells_only_of_requests_read_since() {
+    let h = harness(TARGET, false).await;
+    https(&h, &h.proxy_ca, &get("/before")).await.unwrap();
+    h.control.ok("POST", "/v1/sessions/default/rules", Some(r#"{"match": {"path": "/x"}, "pass": true}"#)).await.unwrap();
+    record(&h, "default", 1, "tunnelled");
+    for (path, body) in [("flows/wait?rule=nobody&timeout_ms=20", None), ("wait", Some(r#"{"match": {"path": "/x"}, "timeout_ms": 20}"#))] {
+        let said = h.control.call("POST", &format!("/v1/sessions/default/{path}"), body).await.unwrap().1["detail"].to_string();
+        assert!(said.contains("No request was read since the last arm or reset"), "{path}: {said}");
+    }
+}
+
+#[tokio::test]
+async fn a_name_that_is_too_long_or_no_text_stands_beside_no_rule() {
+    let h = harness(TARGET, false).await;
+    for (n, (by, shown)) in [("me", Some("me")), (" \u{e9}t\u{e9} ", Some("\u{e9}t\u{e9}")), (&"x".repeat(40), Some(&*"x".repeat(40))), (&"x".repeat(41), None), ("a\tb", None), ("  ", None)].into_iter().enumerate() {
+        let rule = format!(r#"{{"id": "r{n}", "match": {{"path": "/x"}}, "pass": true}}"#);
+        let mut sock = TcpStream::connect(h.control_addr).await.unwrap();
+        // Not through our client, which would shorten it.
+        sock.write_all(format!("POST /v1/sessions/default/rules HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer test-secret\r\nArmed-By: {by}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rule}", h.control_addr, rule.len()).as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        sock.read_to_string(&mut reply).await.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 201"), "armed all the same: {reply}");
+        let rules = h.control.ok("GET", "/v1/sessions/default", None).await.unwrap()["rules"].clone();
+        let armed = rules.as_array().unwrap().iter().find(|r| r["id"] == format!("r{n}")).unwrap();
+        assert_eq!(armed["by"].as_str(), shown, "{by:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_answer_without_a_body_is_not_sent_slowly() {
+    // Its row is final at once: nothing to pace, and nothing that could be cut short.
+    for (action, outcome) in [("throttle: { down_kbps: 8 }", "throttled"), ("fail: { kind: slow_body, bytes_per_sec: 100 }", "failed:slow_body")] {
+        for request in ["HEAD /a HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "GET /a HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: x\r\nConnection: close\r\n\r\n"] {
+            let h = harness(&format!("{TARGET}rules:\n  - {{ id: slow, match: {{ path: /a }}, {action} }}\n"), false).await;
+            answers(&h, "{}"); // a 304 to who asks whether it is still fresh
+            let reply = https(&h, &h.proxy_ca, request).await.unwrap();
+            assert!(reply.starts_with(if request.starts_with("HEAD") { "HTTP/1.1 200" } else { "HTTP/1.1 304" }), "{reply}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let row = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap()["flows"][0].clone();
+            assert!(row["outcome"] == outcome && row["receive_ms"].is_null(), "{action}, {request}: {row}");
+            assert_eq!(default_summary(&h).by_outcome, [(outcome.to_string(), 1)].into(), "{action}, {request}: counted once");
+        }
+    }
+}

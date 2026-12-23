@@ -334,7 +334,7 @@ export interface ControlReplies {
   SessionEnded?: SessionEnded;
   SessionReply?: SessionReply;
   SessionsReply?: SessionsReply;
-  Show?: Show;
+  ShowEvent?: ShowEvent;
   ShowReply?: ShowReply;
   SimulatorDetached?: SimulatorDetached;
   SimulatorReply?: SimulatorReply;
@@ -845,25 +845,29 @@ export interface SessionInfo {
   ttl_secs?: number;
 }
 /**
- * A session, and in it one request or a search. The `show` event of `/v1/show/stream` is the same.
+ * The `show` event of `/v1/show/stream`.
  */
-export interface Show {
+export interface ShowEvent {
   flow?: number;
   /**
    * Words to find in a path, method, status or outcome.
    */
   search?: string;
   session: string;
+  /**
+   * When that session started, as its own `started_ms`: one made later under the same name counts its flows from 1 again.
+   */
+  started_ms: number;
 }
 export interface ShowReply {
+  /**
+   * How many listened to the stream and were sent it.
+   */
+  listening: number;
   /**
    * What that means, in words.
    */
   note: string;
-  /**
-   * The open windows it was sent to.
-   */
-  windows: number;
 }
 /**
  * What undoing did: the service, and what a person should know (a setting left as it is, or an address that stays).

@@ -513,7 +513,7 @@ impl FaultProxyMcp {
         Ok(CallToolResult::structured(crate::doctor::as_json(checks)))
     }
 
-    #[tool(description = "Show the person this session in zesty Studio, the app beside you: one flow, or a search. For what they should look at themselves, not for each step. `windows` 0: nobody got it.", annotations(open_world_hint = false))]
+    #[tool(description = "Show the person this session in zesty Studio, the app beside you: one flow, or a search. For what they should look at themselves, not for each step. `listening` 0: nobody got it.", annotations(open_world_hint = false))]
     async fn show(&self, Parameters(p): Parameters<ShowPerson>) -> Result<CallToolResult, McpError> {
         self.api("POST", "/v1/show", Some(json!(crate::show::Show { session: self.current(), flow: p.flow, search: p.search }).to_string())).await
     }

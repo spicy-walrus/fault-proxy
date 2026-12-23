@@ -76,10 +76,10 @@ An agent beside a person can bring a session, one request or a search up in the 
 
 | Method | Path | Does |
 |---|---|---|
-| POST | `/v1/show` | `{session, flow? or search?}` → `{windows, note}`. `search` is 1 to 100 characters on one line. 404 for a session or flow that isn't there, 429 within 3 seconds of the last one that was sent |
-| GET | `/v1/show/stream` | Server-sent events, `show`, with the same `{session, flow?, search?}`, from now on. A window listens only while its person lets agents show things |
+| POST | `/v1/show` | `{session, flow? or search?}` → `{listening, note}`. `search` is 1 to 100 characters on one line. 404 for a session or flow that isn't there, 429 within 3 seconds of the last one that was sent |
+| GET | `/v1/show/stream` | Server-sent events, `show`, with `{session, started_ms, flow?, search?}`, from now on. `started_ms` tells the session from a later one of the same name, whose flows count from 1 again. A window listens only while its person lets agents show things |
 
-`windows` is how many listened. **It never says that anybody looked:** a window in use only offers what is shown. Nothing is kept for a window that opens later. A daemon that has
+`listening` is how many read that stream, which any client with the secret can. **It never says that anybody looked:** a window in use only offers what is shown. Nothing is kept for a window that opens later. A daemon that has
 this lists `show` in `/v1/health`'s `features`.
 
 ## Sessions

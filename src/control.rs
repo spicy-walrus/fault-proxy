@@ -445,14 +445,15 @@ async fn route(req: Request, c: &Control) -> Response {
             if let Err(e) = show.check() {
                 return problem(StatusCode::BAD_REQUEST, e);
             }
-            {
+            let started_ms = {
                 let mut g = sessions!();
                 let s = session!(g, &show.session);
                 if let Some(id) = show.flow.filter(|id| s.flows.get(*id).is_none()) {
                     return problem(StatusCode::NOT_FOUND, format!("no flow {id} in session {} (the newest 10000 are kept)", show.session));
                 }
-            }
-            match shared.show.send(show, now) {
+                s.flows.started_unix_ms()
+            };
+            match shared.show.send(crate::show::ShowEvent { show, started_ms }, now) {
                 Some(sent) => reply(StatusCode::OK, json!(sent)),
                 None => problem(StatusCode::TOO_MANY_REQUESTS, "something was shown less than 3 seconds ago: a person can't follow faster. Show only what matters"),
             }

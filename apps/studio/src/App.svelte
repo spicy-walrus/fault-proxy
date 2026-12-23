@@ -64,7 +64,7 @@
   {/if}
   <!-- Once there, always there: it holds the only Undo for what was armed. -->
   {#if known}
-    <Traffic sessions={known.sessions} devices={known.devices} counts={known.counts} proxy={known.proxy} refresh={check} {name} bind:agents />
+    <Traffic sessions={known.sessions} devices={known.devices} counts={known.counts} proxy={known.proxy} refresh={check} {name} version={known.version} bind:agents />
     <footer>zesty {known.version} · proxy {known.proxy} <label><input type="checkbox" bind:checked={agents} /> Agents may show things here</label></footer>
   {/if}
 </main>

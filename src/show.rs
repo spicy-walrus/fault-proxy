@@ -13,7 +13,7 @@ const APART: Duration = Duration::from_secs(3);
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
 const SEARCH: usize = 100;
 
-/// A session, and in it one request or a search. The `show` event of `/v1/show/stream` is the same.
+/// A session, and in it one request or a search.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Show {
@@ -29,30 +29,39 @@ impl Show {
     pub fn check(&self) -> Result<(), String> {
         match (&self.flow, &self.search) {
             (Some(_), Some(_)) => Err("show a flow or a search, not both".into()),
-            (_, Some(s)) if s.trim().is_empty() || s.chars().count() > SEARCH || s.chars().any(char::is_control) => Err(format!("search is 1 to {SEARCH} characters on one line")),
+            (_, Some(s)) if s.trim().is_empty() || s.chars().count() > SEARCH || s.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) => Err(format!("search is 1 to {SEARCH} characters on one line")),
             _ => Ok(()),
         }
     }
 }
 
+/// The `show` event of `/v1/show/stream`.
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
+pub struct ShowEvent {
+    #[serde(flatten)]
+    pub show: Show,
+    /// When that session started, as its own `started_ms`: one made later under the same name counts its flows from 1 again.
+    pub started_ms: u64,
+}
+
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct ShowReply {
-    /// The open windows it was sent to.
-    pub windows: usize,
+    /// How many listened to the stream and were sent it.
+    pub listening: usize,
     /// What that means, in words.
     pub note: String,
 }
 
-/// The newest thing shown, and the windows that listen.
+/// The newest thing shown, and those who listen.
 #[derive(Default)]
-pub struct Shown(watch::Sender<Option<(Instant, Show)>>);
+pub struct Shown(watch::Sender<Option<(Instant, ShowEvent)>>);
 
 impl Shown {
     /// Pass `show` on. None: too soon after the last one.
-    pub fn send(&self, show: Show, now: Instant) -> Option<ShowReply> {
-        let windows = self.0.receiver_count();
-        if windows == 0 {
-            return Some(ShowReply { windows, note: "nothing was shown: no zesty Studio window is open, or its person doesn't want agents to show things. Say it in your own words".into() });
+    pub fn send(&self, show: ShowEvent, now: Instant) -> Option<ShowReply> {
+        let listening = self.0.receiver_count();
+        if listening == 0 {
+            return Some(ShowReply { listening, note: "nothing was shown: no zesty Studio window listens. None is open, its person doesn't want agents to show things, or it is an older one. Say it in your own words".into() });
         }
         let sent = self.0.send_if_modified(|last| {
             let soon = last.as_ref().is_some_and(|(at, _)| now.saturating_duration_since(*at) < APART);
@@ -61,7 +70,7 @@ impl Shown {
             }
             !soon
         });
-        sent.then(|| ShowReply { windows, note: "sent. A window that is in use only offers it, so this doesn't mean that anybody saw it: tell the person too".into() })
+        sent.then(|| ShowReply { listening, note: "sent. A window that is in use only offers it, so this doesn't mean that anybody saw it: tell the person too".into() })
     }
 
     /// Everything shown from now on, as events. Dropping the body (a window that closed) ends it.

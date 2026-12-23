@@ -2833,25 +2833,27 @@ async fn what_an_agent_shows_reaches_the_windows_that_listen_and_the_agent_hears
     https(&h, &h.proxy_ca, &get("/v1/json")).await.unwrap();
     let id = agent.call("flows_list", json!({"path": "/v1/json"})).await.unwrap()["flows"][0]["id"].clone();
     let nobody = agent.call("show", json!({"flow": id})).await.unwrap();
-    assert!(nobody["windows"] == 0 && nobody["note"].as_str().unwrap().starts_with("nothing was shown"), "{nobody}");
+    assert!(nobody["listening"] == 0 && nobody["note"].as_str().unwrap().starts_with("nothing was shown"), "{nobody}");
 
     // A window that opens later hears nothing of it, and nobody's show doesn't make the next one wait.
     let mut first = window(&h).await;
     let second = window(&h).await;
     let sent = agent.call("show", json!({"flow": id})).await.unwrap();
-    assert!(sent["windows"] == 2 && sent["note"].as_str().unwrap().contains("doesn't mean that anybody saw it"), "{sent}");
+    assert!(sent["listening"] == 2 && sent["note"].as_str().unwrap().contains("doesn't mean that anybody saw it"), "{sent}");
     let (mut event, mut data) = (String::new(), String::new());
     first.read_line(&mut event).await.unwrap();
     first.read_line(&mut data).await.unwrap();
-    assert_eq!((event.trim(), serde_json::from_str::<serde_json::Value>(data.strip_prefix("data: ").unwrap()).unwrap()), ("event: show", json!({"session": "default", "flow": id})));
+    let started = h.control.ok("GET", "/v1/sessions/default", None).await.unwrap()["started_ms"].clone();
+    assert!(started.is_u64());
+    assert_eq!((event.trim(), serde_json::from_str::<serde_json::Value>(data.strip_prefix("data: ").unwrap()).unwrap()), ("event: show", json!({"session": "default", "started_ms": started, "flow": id})));
 
     let soon = agent.call("show", json!({"search": "json"})).await.unwrap_err();
     assert!(soon.contains("less than 3 seconds ago"), "{soon}");
     drop(second);
     tokio::time::sleep(Duration::from_millis(3100)).await;
-    assert_eq!(agent.call("show", json!({"search": "json"})).await.unwrap()["windows"], 1, "a window that closed doesn't count");
+    assert_eq!(agent.call("show", json!({"search": "json"})).await.unwrap()["listening"], 1, "a window that closed doesn't count");
 
-    for (args, why) in [(json!({"flow": 999}), "no flow 999"), (json!({"flow": id, "search": "x"}), "not both"), (json!({"search": " "}), "1 to 100"), (json!({"search": "a\nb"}), "one line"), (json!({"search": "x".repeat(101)}), "1 to 100"), (json!({"text": "<b>"}), "has no argument `text`")] {
+    for (args, why) in [(json!({"flow": 999}), "no flow 999"), (json!({"flow": id, "search": "x"}), "not both"), (json!({"search": " "}), "1 to 100"), (json!({"search": "a\nb"}), "one line"), (json!({"search": "a\u{2028}b"}), "one line"), (json!({"search": "a\u{2029}b"}), "one line"), (json!({"search": "x".repeat(101)}), "1 to 100"), (json!({"text": "<b>"}), "has no argument `text`")] {
         let no = agent.call("show", args.clone()).await.unwrap_err();
         assert!(no.contains(why), "{args}: {no}");
     }

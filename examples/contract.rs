@@ -5,7 +5,7 @@ use fault_proxy::{
     doctor::DoctorReply,
     fail::{Ask, FailReply},
     rules::Rule,
-    show::{Show, ShowReply},
+    show::{ShowEvent, ShowReply},
     simulator::{SimulatorReply, Undone},
 };
 use schemars::{JsonSchema, generate::SchemaSettings};
@@ -50,7 +50,7 @@ fn main() {
                 "SessionCreated": output::<SessionCreated>(), "SessionEnded": output::<SessionEnded>(), "VerifyReply": output::<VerifyReply>(),
                 "DeletedRun": output::<DeletedRun>(), "RunsReply": output::<RunsReply>(), "SavedRun": output::<SavedRun>(),
                 "DevicesReply": output::<DevicesReply>(),
-                "Show": output::<Show>(), "ShowReply": output::<ShowReply>(),
+                "ShowEvent": output::<ShowEvent>(), "ShowReply": output::<ShowReply>(),
                 "DoctorReply": output::<DoctorReply>(),
                 "SimulatorReply": output::<SimulatorReply>(),
                 "SimulatorDetached": output::<Undone>(),

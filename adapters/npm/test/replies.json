@@ -3813,10 +3813,9 @@
     "title": "SessionsReply",
     "type": "object"
   },
-  "Show": {
+  "ShowEvent": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "additionalProperties": false,
-    "description": "A session, and in it one request or a search. The `show` event of `/v1/show/stream` is the same.",
+    "description": "The `show` event of `/v1/show/stream`.",
     "properties": {
       "flow": {
         "format": "uint64",
@@ -3833,30 +3832,37 @@
       },
       "session": {
         "type": "string"
-      }
-    },
-    "required": [
-      "session"
-    ],
-    "title": "Show",
-    "type": "object"
-  },
-  "ShowReply": {
-    "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "properties": {
-      "note": {
-        "description": "What that means, in words.",
-        "type": "string"
       },
-      "windows": {
-        "description": "The open windows it was sent to.",
-        "format": "uint",
+      "started_ms": {
+        "description": "When that session started, as its own `started_ms`: one made later under the same name counts its flows from 1 again.",
+        "format": "uint64",
         "minimum": 0,
         "type": "integer"
       }
     },
     "required": [
-      "windows",
+      "session",
+      "started_ms"
+    ],
+    "title": "ShowEvent",
+    "type": "object"
+  },
+  "ShowReply": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "listening": {
+        "description": "How many listened to the stream and were sent it.",
+        "format": "uint",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "note": {
+        "description": "What that means, in words.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "listening",
       "note"
     ],
     "title": "ShowReply",

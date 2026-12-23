@@ -82,8 +82,10 @@ pub struct HealthReply {
     orphaned_flows: u64,
     /// What this daemon can do, for a client that must check first: an older one lacks some of it.
     features: Vec<String>,
-    /// The label `serve --started-by` was given; `cli` without one.
+    /// The label `serve --started-by` was given; `cli` without one, `start` for one that `fault-proxy start` started.
     started_by: String,
+    /// The daemon's process id, on the machine or in the container it runs in.
+    pid: u32,
     /// Proxy connections open now, including any whose session has ended.
     open_connections: usize,
     /// The sessions used within their ttl (30 minutes for `default`), by anyone: proxied traffic, or an API call that
@@ -474,6 +476,7 @@ async fn route(req: Request, c: &Control) -> Response {
                 orphaned_flows,
                 features: vec!["har_share".into(), "flow_stream".into(), "saved_runs_v1".into(), "devices".into(), "change_answer".into(), "fail".into(), "show".into(), "disarm_if_safe".into(), "targets_change".into()],
                 started_by: shared.config.started_by.clone(),
+                pid: std::process::id(),
                 open_connections,
                 active_sessions,
             }))

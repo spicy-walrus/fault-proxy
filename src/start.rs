@@ -1,0 +1,220 @@
+//! `fault-proxy start` and `stop`: the daemon in the background, for the app, a script or an agent as for a person (docs/spec/04-cli.md).
+//! What is said of it is asked from it: never what was wanted, or what it read before.
+
+use std::ffi::OsString;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::process::CommandExt as _;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use rustix::process::{Pid, Signal, kill_process, test_kill_process};
+use serde_json::Value;
+
+use crate::client::Client;
+use crate::{sessions, simulator};
+
+/// What a daemon that `start` started says in `started_by`.
+pub const LABEL: &str = "start";
+/// Where such a daemon looks for a `body_file` without a rules file, in the config folder. A window starts it in `/`: from there
+/// a rule could serve any file of the user.
+pub const FILES: &str = "files";
+
+/// How long a new daemon may take to answer. It waits up to 3 s for a Simulator route that another one holds.
+const WAIT: Duration = Duration::from_secs(10);
+/// How long to stop: it puts the Mac's proxy settings back first.
+const STOPPING: Duration = Duration::from_secs(30);
+const PAUSE: Duration = Duration::from_millis(50);
+
+enum There {
+    Nobody,
+    /// It takes our folder's secret: its health.
+    Ours(Value),
+    /// A fault-proxy with another folder.
+    Another,
+    Other,
+}
+
+async fn look(client: &Client) -> There {
+    match tokio::time::timeout(Duration::from_secs(2), client.call("GET", "/v1/health", None)).await {
+        Ok(Ok((200, health))) if health["version"].is_string() && health["proxy"].is_string() => There::Ours(health),
+        Ok(Err(e)) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) => There::Nobody,
+        _ if crate::client::is_zesty(client.addr).await => There::Another,
+        _ => There::Other,
+    }
+}
+
+/// What to say, and whether it is as it was asked for.
+pub struct Said {
+    pub out: String,
+    /// What a person has to know.
+    pub warn: Vec<String>,
+    pub done: bool,
+}
+
+/// Start the daemon with these options of `serve`, unless it runs.
+pub async fn start(dir: &Path, control: SocketAddr, options: &[OsString]) -> Result<Said> {
+    ensure!(control.ip() == Ipv4Addr::LOCALHOST && control.port() != 0, "FAULT_PROXY_CONTROL is {control}: fault-proxy can be started at an address of this machine only, 127.0.0.1 and a port");
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    // One at a time, from before it looks until it is done: another one would move this one's log away.
+    let held = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("start.lock")).context("open start.lock")?;
+    held.lock().context("lock start.lock")?;
+
+    match look(&Client::of_folder(control, dir)).await {
+        There::Ours(health) => return running(dir, control, &health, options).await,
+        There::Another => bail!("another fault-proxy runs at {control}, with a settings folder of its own: this one is {}. Nothing was started", dir.display()),
+        There::Other => bail!("another program answers at {control}. Nothing was started. Choose another address with FAULT_PROXY_CONTROL=127.0.0.1:PORT"),
+        There::Nobody => {}
+    }
+
+    // A route that nobody holds is a dead daemon's. The new one undoes it before anything else, also if it then fails.
+    let left = left(dir);
+    let log = dir.join("start.log");
+    let _ = std::fs::rename(&log, dir.join("start.log.old")); // it may say why the last one died
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&log).with_context(|| format!("create {}", log.display()))?;
+    let mut child = Command::new(std::env::current_exe()?)
+        .args(["serve", "--background", "--control-port", &control.port().to_string()])
+        .args(options)
+        .stdin(Stdio::null())
+        .stdout(file.try_clone()?)
+        .stderr(file)
+        .process_group(0) // it goes on when the terminal closes, and when whoever called this ends what it started
+        .spawn()
+        .context("start fault-proxy serve")?;
+    let came = came_up(dir, control, &mut child).await;
+    let said = std::fs::read_to_string(&log).unwrap_or_default();
+    let mut warn: Vec<String> = left.then(|| route(dir)).flatten().into_iter().collect();
+    match came {
+        Came::Up(health) => {
+            warn.extend(said.lines().filter(|l| l.starts_with("WARNING")).map(str::to_string));
+            let text = |key: &str| health[key].as_str().unwrap_or_default().to_string();
+            let out = format!(
+                "fault-proxy {} started: proxy {}, control {control}, process {}\nIt goes on in the background. To end it: fault-proxy stop\nIts log: {}\n{}",
+                text("version"), text("proxy"), child.id(), log.display(), reads(dir, control).await?
+            );
+            Ok(Said { out, warn, done: true })
+        }
+        Came::Before(health) => {
+            let mut said = running(dir, control, &health, options).await?;
+            said.warn.splice(0..0, warn);
+            Ok(said)
+        }
+        Came::Died => {
+            let lines: Vec<&str> = said.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+            warn.push(format!("fault-proxy didn't start: {}", lines[lines.len().saturating_sub(6)..].join(" ")));
+            if said.contains("in use") {
+                warn.push(format!("Another program, perhaps another fault-proxy, has that port. Choose another with {}", if said.contains("bind WireGuard") { "--wg-port" } else { "--port" }));
+            }
+            Ok(Said { out: String::new(), warn, done: false })
+        }
+        Came::Silent => {
+            warn.push(format!("It may still be starting: process {} runs, and doesn't answer at {control} yet. Its log: {}", child.id(), log.display()));
+            Ok(Said { out: String::new(), warn, done: false })
+        }
+    }
+}
+
+enum Came {
+    Up(Value),
+    /// Somebody typed `serve` in the same moment, and that one won.
+    Before(Value),
+    Died,
+    Silent,
+}
+
+async fn came_up(dir: &Path, control: SocketAddr, child: &mut Child) -> Came {
+    let mut until = Instant::now() + WAIT;
+    let mut died = false;
+    while Instant::now() < until {
+        // The first start makes the secret, so it is read again each time.
+        if let There::Ours(health) = look(&Client::of_folder(control, dir)).await {
+            return if !died && health["pid"] == child.id() { Came::Up(health) } else { Came::Before(health) };
+        }
+        if !died && !matches!(child.try_wait(), Ok(None)) {
+            died = true;
+            until = Instant::now() + Duration::from_secs(1); // the one that has the port may not answer yet
+        }
+        tokio::time::sleep(PAUSE).await;
+    }
+    if died { Came::Died } else { Came::Silent }
+}
+
+async fn running(dir: &Path, control: SocketAddr, health: &Value, options: &[OsString]) -> Result<Said> {
+    let out = format!("fault-proxy {} runs already: proxy {}, control {control}\n{}", health["version"].as_str().unwrap_or_default(), health["proxy"].as_str().unwrap_or_default(), reads(dir, control).await?);
+    let asked: Vec<String> = options.iter().map(|o| o.to_string_lossy().into_owned()).collect();
+    let warn = if asked.is_empty() { vec![] } else { vec![format!("It ran already, so this was NOT applied: {}", asked.join(" "))] };
+    Ok(Said { out, done: warn.is_empty(), warn })
+}
+
+/// What the session `default` reads now.
+async fn reads(dir: &Path, control: SocketAddr) -> Result<String> {
+    let default = Client::of_folder(control, dir).ok("GET", &format!("/v1/sessions/{}", sessions::DEFAULT), None).await?;
+    let hosts: Vec<&str> = default["targets"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    Ok(if hosts.is_empty() {
+        "It reads: nothing yet. What your apps send through it is real, until you name your API: fault-proxy read HOST".into()
+    } else {
+        format!("It reads: {}. Everything else passes unread", hosts.join(", "))
+    })
+}
+
+/// Whether a daemon that is gone left a Simulator route behind. One that can't be read counts.
+pub fn left(dir: &Path) -> bool {
+    !matches!(simulator::journal(dir), Ok(None)) && matches!(simulator::lock(dir), Ok(Some(_)))
+}
+
+/// What became of the route that was left behind.
+fn route(dir: &Path) -> Option<String> {
+    Some(match simulator::journal(dir) {
+        Ok(None) => "The iOS Simulator went through a fault-proxy that is gone. That route is undone and NOT set again: the Simulator's apps go straight to the real API, until fault-proxy simulator attach".into(),
+        Ok(Some(_)) => "The iOS Simulator went through a fault-proxy that is gone. That route is NOT undone: fault-proxy restore".into(),
+        Err(e) => format!("Whether the iOS Simulator's route is undone can't be told: {e:#}"),
+    })
+}
+
+/// End the daemon that `start` started. `anyway`: also while something would be lost by it, or let out.
+pub async fn stop(dir: &Path, control: SocketAddr, anyway: bool) -> Result<String> {
+    let client = Client::of_folder(control, dir);
+    let health = match look(&client).await {
+        There::Ours(health) => health,
+        There::Nobody => return Ok(format!("fault-proxy isn't running at {control}")),
+        There::Another => bail!("the fault-proxy at {control} has a settings folder of its own, so it isn't this one. Nothing was stopped"),
+        There::Other => bail!("what answers at {control} isn't fault-proxy, or it hangs. Nothing was stopped"),
+    };
+    ensure!(health["started_by"] == LABEL, "this fault-proxy wasn't started with fault-proxy start. End it where it was started. Nothing was stopped");
+    let pid = health["pid"].as_i64().and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 1).and_then(Pid::from_raw).context("fault-proxy doesn't say which process it is. Nothing was stopped")?;
+    let lost = in_use(dir, &client).await;
+    ensure!(anyway || lost.is_empty(), "nothing was stopped, as it is in use:\n  {}\nTo stop it all the same: fault-proxy stop --anyway", lost.join("\n  "));
+    kill_process(pid, Signal::TERM).context("stop fault-proxy")?;
+    let until = Instant::now() + STOPPING;
+    while test_kill_process(pid).is_ok() {
+        ensure!(Instant::now() < until, "fault-proxy was told to stop, and still runs as process {}", pid.as_raw_nonzero());
+        tokio::time::sleep(PAUSE).await;
+    }
+    match simulator::journal(dir) {
+        Ok(Some(j)) if j.goes_by(control) => bail!("fault-proxy has stopped, but the Simulator's route is NOT undone: fault-proxy restore"),
+        Ok(_) => Ok("Stopped. Its sessions, rules and hosts are forgotten".into()),
+        Err(e) => Err(e.context("fault-proxy has stopped. Whether the Simulator's route is undone can't be told")),
+    }
+}
+
+/// What ends with it, or is real after it. What can't be told counts.
+async fn in_use(dir: &Path, client: &Client) -> Vec<String> {
+    let mut lost = Vec::new();
+    match client.ok("GET", "/v1/sessions", None).await {
+        Ok(all) => {
+            for s in all["sessions"].as_array().into_iter().flatten() {
+                let (name, armed) = (s["name"].as_str().unwrap_or("?"), s["armed"].as_u64().unwrap_or(0));
+                if name != sessions::DEFAULT || armed > 0 {
+                    lost.push(format!("session {name} ends, with {armed} {} armed", if armed == 1 { "rule" } else { "rules" }));
+                }
+            }
+        }
+        Err(e) => lost.push(format!("which sessions there are can't be told: {e:#}")),
+    }
+    if simulator::journal(dir).map_or(true, |j| j.is_some_and(|j| j.goes_by(client.addr))) {
+        lost.push("the iOS Simulator loses its route: its apps go straight to the real API then, and their writes are real".into());
+    }
+    lost
+}

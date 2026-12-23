@@ -8,6 +8,9 @@ Nothing so far.
 
 ## New
 
+- **`fault-proxy start` and `stop`: the daemon in the background,** without a terminal kept open. `start` ends with what is read now, so a script or an agent
+  sees at once whether writes are blocked. Start it with `--target api.example.com` when an app may still be trying: a plain start lets its writes through.
+- When nothing answers at the address you use, every command says if another fault-proxy answers at the usual one.
 - **The app's first screen says what fault-proxy has seen of your device,** and when an app hung up before anything could be read: which host, when, and the usual causes. Such a connection makes no row, so the app only went on waiting before.
 - **The app's steps are for somebody who has never done it:** where a command goes, WireGuard from its first step, and a Chrome of its own that has the proxy and takes the certificate.
 

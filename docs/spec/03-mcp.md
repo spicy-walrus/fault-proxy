@@ -10,7 +10,7 @@ Built with [rmcp](https://docs.rs/rmcp) (`#[tool_router]`, `#[tool]` with annota
 
 | Transport | Command | Notes |
 |---|---|---|
-| stdio | `fault-proxy mcp` | Connects to the running daemon (start it first: `fault-proxy serve`). Reads the control secret itself |
+| stdio | `fault-proxy mcp` | Connects to the running daemon (start it first: `fault-proxy start`). Reads the control secret itself |
 
 Client config example (Claude Code / Codex):
 

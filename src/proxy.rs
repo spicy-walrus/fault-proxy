@@ -62,6 +62,8 @@ pub struct ProxyConfig {
     pub head_wait: Duration,
     /// How long nothing may come of a request's body.
     pub upload_wait: Duration,
+    /// How long nothing may move, in either direction, on a connection that is passed on unread, or on a phone's.
+    pub silence: Duration,
     /// Verify upstream certificates. Only tests with a self-signed upstream turn this off.
     pub verify_upstream: bool,
     /// Address session listeners (`client.port`) bind to: the same as the main proxy.
@@ -86,6 +88,8 @@ impl Default for ProxyConfig {
             head_wait: Duration::from_secs(60),
             // A phone whose line stopped for a minute may wait another before it sends again.
             upload_wait: Duration::from_secs(180),
+            // A mail app may wait 29 minutes for new mail without a word (IMAP IDLE, RFC 2177).
+            silence: Duration::from_secs(30 * 60),
             verify_upstream: true,
             bind: std::net::Ipv4Addr::LOCALHOST.into(),
             upstream_proxy: None,
@@ -108,6 +112,8 @@ pub struct Shared {
     /// Each open proxy connection holds a clone from its first byte to its last, even after its session has ended.
     open: Arc<()>,
     upstream: Mutex<Option<Upstream>>,
+    /// How many requests of an address are still sending their body, and whether the log has said that they were too many.
+    uploads: Mutex<std::collections::HashMap<IpAddr, (usize, bool)>>,
     /// Told whenever a session may have a new target, for the tunnels that are open (`until_targeted`).
     retargeted: tokio::sync::watch::Sender<()>,
     /// The iOS Simulator's route.
@@ -120,7 +126,7 @@ pub struct Shared {
 
 impl Shared {
     pub fn new(sessions: Sessions, ca: Arc<Ca>, config: ProxyConfig, scope: WeakScope) -> Self {
-        Self { sessions: Mutex::new(sessions), ca, config, scope, open: Arc::default(), upstream: Mutex::default(), retargeted: Default::default(), simulator: Default::default(), devices: Default::default(), show: Default::default() }
+        Self { sessions: Mutex::new(sessions), ca, config, scope, open: Arc::default(), upstream: Mutex::default(), uploads: Mutex::default(), retargeted: Default::default(), simulator: Default::default(), devices: Default::default(), show: Default::default() }
     }
 
     /// Record a flow in the session instance it arrived under (None if that instance has gone).
@@ -310,6 +316,7 @@ impl Tunnel {
         let started = self.started;
         let mut relayed = None;
         let mut dialled = None;
+        let moved = Mutex::new(tokio::time::Instant::now());
         let target = loop {
             if dst.is_some() {
                 self = self.named_by(&head);
@@ -347,6 +354,11 @@ impl Tunnel {
                     }
                     break Some(name);
                 }
+                () = silent(&moved, shared.config.silence) => {
+                    relayed.get_or_insert_with(|| record("tunnelled"));
+                    crate::log::err(format!("connection to {}: closed, as nothing moved on it for {} minutes", self.host, shared.config.silence.as_secs() / 60));
+                    return Ok(());
+                }
                 result = async {
                     if let Some(host) = watch.as_mut().and_then(|w| w.find(&head, |h| shared.any_targets(h))) {
                         named = Some(host);
@@ -362,9 +374,10 @@ impl Tunnel {
                             }
                         },
                     };
+                    let mut server = Heard { io: &mut upstream, moved: &moved };
                     // CONNECT can arrive alone. Wait for either peer, including a server greeting.
                     if head.is_empty() {
-                        first_bytes(&mut io, &mut head, &mut upstream, || { relayed.get_or_insert_with(|| record("tunnelled")); }).await?;
+                        first_bytes(&mut io, &mut head, &mut server, || { relayed.get_or_insert_with(|| record("tunnelled")); }).await?;
                         if dst.is_some() && !head.is_empty() {
                             spoke = true;
                             dialled = Some(upstream);
@@ -372,11 +385,11 @@ impl Tunnel {
                         }
                     }
                     // A cancelled write_all could already have sent part of the hello. Track the first write.
-                    let sent = if head.is_empty() { 0 } else { upstream.write(&head).await? };
+                    let sent = if head.is_empty() { 0 } else { server.write(&head).await? };
                     relayed.get_or_insert_with(|| record("tunnelled"));
-                    upstream.write_all(&head[sent..]).await?;
+                    server.write_all(&head[sent..]).await?;
                     let mut io = Watched { io: &mut io, watch: watch.as_mut(), wanted: |h: &str| shared.any_targets(h), named: &mut named };
-                    let _ = tokio::io::copy_bidirectional(&mut io, &mut upstream).await;
+                    let _ = tokio::io::copy_bidirectional(&mut io, &mut server).await;
                     Ok(())
                 } => match named {
                     Some(host) => {
@@ -416,7 +429,7 @@ async fn dial(host: &str, port: u16, dst: Option<SocketAddr>, shared: &Shared) -
 }
 
 /// Reads the client's first bytes onto `head` (none: it has finished). A server that speaks before is heard, and `heard` told.
-async fn first_bytes(io: &mut (impl AsyncRead + AsyncWrite + Unpin), head: &mut Vec<u8>, upstream: &mut TcpStream, mut heard: impl FnMut()) -> std::io::Result<()> {
+async fn first_bytes(io: &mut (impl AsyncRead + AsyncWrite + Unpin), head: &mut Vec<u8>, upstream: &mut (impl AsyncRead + Unpin), mut heard: impl FnMut()) -> std::io::Result<()> {
     let mut buf = [0; 8 * 1024];
     let mut open = true;
     loop {
@@ -429,6 +442,52 @@ async fn first_bytes(io: &mut (impl AsyncRead + AsyncWrite + Unpin), head: &mut 
                 if open { io.write_all(&buf[..n]).await? } else { io.shutdown().await? }
             }
         }
+    }
+}
+
+/// Waits until nothing has `moved` for `limit`.
+async fn silent(moved: &Mutex<tokio::time::Instant>, limit: Duration) {
+    loop {
+        let until = *moved.lock().unwrap_or_else(std::sync::PoisonError::into_inner) + limit;
+        if until <= tokio::time::Instant::now() {
+            return;
+        }
+        tokio::time::sleep_until(until).await;
+    }
+}
+
+/// The server's side of a connection being passed on. All of it goes through here, both ways, so this notes when something last `moved`.
+struct Heard<'a, S> {
+    io: &'a mut S,
+    moved: &'a Mutex<tokio::time::Instant>,
+}
+
+impl<S> Heard<'_, S> {
+    fn note<T>(&self, done: Poll<T>) -> Poll<T> {
+        if done.is_ready() {
+            *self.moved.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = tokio::time::Instant::now();
+        }
+        done
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Heard<'_, S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let done = Pin::new(&mut *self.io).poll_read(cx, buf);
+        self.note(done)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Heard<'_, S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        let done = Pin::new(&mut *self.io).poll_write(cx, buf);
+        self.note(done)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.io).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.io).poll_shutdown(cx)
     }
 }
 
@@ -600,6 +659,44 @@ fn as_json(status: StatusCode, mut resp: Response) -> Response {
     resp
 }
 
+/// The most requests of one address that may be sending their body at a time. Each can hold up to `MAX_BODY` in memory.
+const MAX_UPLOADS: usize = 256;
+const TOO_MANY: &str = "256 requests from this address are still sending their body, the most fault-proxy holds: this one was not sent on";
+
+/// A request that is still sending its body, counted until this is dropped.
+struct Upload<'a> {
+    shared: &'a Shared,
+    from: IpAddr,
+}
+
+impl<'a> Upload<'a> {
+    /// None: there are too many already.
+    fn begin(shared: &'a Shared, from: IpAddr) -> Option<Self> {
+        let mut uploads = shared.uploads.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (count, told) = uploads.entry(from).or_default();
+        if *count >= MAX_UPLOADS {
+            if !std::mem::replace(told, true) {
+                crate::log::err(format!("{from}: {MAX_UPLOADS} requests are still sending their body, so more get a 503 until one is done"));
+            }
+            return None;
+        }
+        *count += 1;
+        Some(Self { shared, from })
+    }
+}
+
+impl Drop for Upload<'_> {
+    fn drop(&mut self) {
+        let mut uploads = self.shared.uploads.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((count, _)) = uploads.get_mut(&self.from) {
+            *count -= 1;
+            if *count == 0 {
+                uploads.remove(&self.from);
+            }
+        }
+    }
+}
+
 const TOO_BIG: &str = "the request's body is over 8 MB, the most fault-proxy reads: it was not sent on";
 
 /// Refuses a request that no rule gets to judge. It counts all the same: the app did send it.
@@ -640,6 +737,16 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     let header = parts.headers.remove(HEADER).and_then(|v| v.to_str().ok().map(str::to_string)); // ours: never forwarded
     let session = shared.pick(&client, header.as_deref());
     let barred = shared.sessions.lock().ok().and_then(|s| s.barred(&client, header.as_deref()));
+    // On one's own computer the limit would protect from nobody, and refuse a request of somebody's parallel tests.
+    let upload = if rama::http::StreamingBody::is_end_stream(&body) || is_ours(client.source) {
+        None
+    } else {
+        let upload = Upload::begin(&shared, client.source);
+        if upload.is_none() {
+            return Ok(turn_away(&shared, session, engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: None, body_len: 0 }, port, started, StatusCode::SERVICE_UNAVAILABLE, TOO_MANY));
+        }
+        upload
+    };
     // An app that leaves before all of it is here ends this, over HTTP/2 without a word.
     let mut uploading = Unanswered {
         flow: Some(NewFlow { host: host.clone(), port: (port != 443).then_some(port), method: Some(method.clone()), path: Some(path.clone()), outcome: "abandoned".into(), ..Default::default() }),
@@ -647,6 +754,7 @@ async fn handle(req: Request, host: String, port: u16, shared: Arc<Shared>, clie
     };
     let quiet = shared.config.upload_wait;
     let read = read_up_to(body, MAX_BODY, UPLOAD_LIMIT, quiet).await;
+    drop(upload);
     if read.rest.is_some() && read.data.len() <= MAX_BODY {
         return Err(anyhow!("nothing came of an upload to {host} for {} seconds", quiet.as_secs()).into());
     }
@@ -1512,6 +1620,43 @@ impl<S: AsyncWrite + Linger + Unpin> AsyncWrite for PrefixedIo<S> {
     }
 }
 
+/// Closed on one side only, it still waits for a late answer, and each byte, whichever way it goes, starts the time again.
+#[tokio::test(start_paused = true)]
+#[allow(clippy::unwrap_used)]
+async fn a_connection_passed_on_may_be_silent_for_so_long_in_both_directions_together() {
+    let limit = ProxyConfig::default().silence;
+    assert_eq!(limit, Duration::from_secs(30 * 60));
+    let nearly = limit - Duration::from_secs(60);
+    let ((mut app, mut near), (mut far, mut server)) = (tokio::io::duplex(1024), tokio::io::duplex(1024));
+    let relay = async {
+        let moved = Mutex::new(tokio::time::Instant::now());
+        let mut far = Heard { io: &mut far, moved: &moved };
+        tokio::select! {
+            () = silent(&moved, limit) => tokio::time::Instant::now(),
+            _ = tokio::io::copy_bidirectional(&mut near, &mut far) => panic!("neither side has ended it"),
+        }
+    };
+    let talk = async {
+        let mut one = [0];
+        for _ in 0..2 {
+            tokio::time::sleep(nearly).await;
+            app.write_all(b"?").await.unwrap();
+            server.read_exact(&mut one).await.unwrap();
+        }
+        app.shutdown().await.unwrap();
+        assert_eq!(server.read(&mut one).await.unwrap(), 0);
+        for _ in 0..2 {
+            tokio::time::sleep(nearly).await;
+            server.write_all(b"!").await.unwrap();
+            app.read_exact(&mut one).await.unwrap();
+        }
+        tokio::time::Instant::now()
+    };
+    let both = async { tokio::join!(relay, talk) };
+    let (closed, last) = tokio::time::timeout(limit * 10, both).await.expect("closed though something had moved");
+    assert_eq!((closed - last).as_secs(), limit.as_secs());
+}
+
 #[tokio::test(start_paused = true)]
 #[allow(clippy::unwrap_used)]
 async fn a_client_that_sends_no_whole_head_is_let_go() {
@@ -1564,6 +1709,7 @@ fn reuse_requires_the_same_origin_and_protocol() {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -1574,5 +1720,49 @@ mod tests {
         assert_eq!(let_go("h.test", false, wait - Duration::from_millis(1), wait), None);
         assert_eq!(let_go("h.test", true, wait, wait), None, "it had its answer");
         assert_eq!(let_go("h.test", false, wait, wait).as_deref(), Some("connection to h.test: closed, as no whole request came in 60 seconds"));
+    }
+
+    /// Only what is half sent counts, for each address, and nothing of this machine's own.
+    #[tokio::test]
+    async fn one_address_holds_only_so_many_half_sent_uploads() {
+        let doc = crate::rules::parse("version: 1\ntargets: [h.test]\nrules: [{ match: { method: PUT }, fail: { kind: hang } }, { match: {}, respond: { status: 200 } }]\n").unwrap();
+        let ca = Arc::new(Ca::from_pem(&crate::ca::generate_pem("uploads CA").unwrap()).unwrap());
+        let shared = Arc::new(Shared::new(Sessions::new(&doc, 1, Instant::now()).unwrap(), ca, ProxyConfig::default(), rama::graceful::Scope::new().clone_weak()));
+        let ask = |from: &str, method: &str, body: Body| {
+            let client = Client { source: from.parse().unwrap(), wireguard_peer: None, port: None };
+            let req = Request::builder().method(method).uri("/x").body(body).unwrap();
+            Box::pin(handle(req, "h.test".into(), 443, shared.clone(), client, Arc::default()))
+        };
+        let endless = || Body::from_stream(futures_util::stream::pending::<Result<rama::bytes::Bytes, BoxError>>());
+        let (one, two, three) = ("203.0.113.1", "203.0.113.2", "203.0.113.3");
+        let mut held = Vec::new();
+        for from in [one, "127.0.0.1"] {
+            for _ in 0..MAX_UPLOADS {
+                let mut upload = ask(from, "POST", endless());
+                assert!(futures_util::poll!(&mut upload).is_pending());
+                held.push((from, upload));
+            }
+        }
+        let status = async |from, method, body| ask(from, method, body).await.unwrap().status().as_u16();
+        assert_eq!(status(one, "POST", Body::from("a")).await, 503);
+        assert_eq!(status(one, "POST", endless()).await, 503);
+        assert_eq!(status(one, "GET", Body::empty()).await, 200, "it holds nothing");
+        assert_eq!(status(two, "POST", Body::from("a")).await, 200, "another address");
+        assert_eq!(status("127.0.0.1", "POST", Body::from("a")).await, 200, "this machine");
+        let at = held.iter().position(|(from, _)| *from == one).unwrap();
+        drop(held.swap_remove(at));
+        for _ in 0..2 {
+            assert_eq!(status(one, "POST", Body::from("a")).await, 200, "one has gone, and one that is done counts no more");
+        }
+        let blocked = shared.sessions.lock().unwrap().by_instance_mut(0).unwrap().flows.summary().by_outcome.get("blocked").copied();
+        assert_eq!(blocked, Some(2));
+        for _ in 0..MAX_UPLOADS {
+            let mut waits = ask(three, "PUT", Body::from("a"));
+            assert!(futures_util::poll!(&mut waits).is_pending());
+            held.push((three, waits));
+        }
+        assert_eq!(status(three, "POST", Body::from("a")).await, 200, "those wait for an answer, but their bodies are here");
+        held.clear();
+        assert!(shared.uploads.lock().unwrap().is_empty());
     }
 }

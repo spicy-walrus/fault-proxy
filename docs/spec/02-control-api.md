@@ -271,8 +271,11 @@ A connection to a proxy port that hasn't sent its whole `CONNECT` within 30 seco
 whole request head must come within 60 seconds: a browser may keep a spare connection open unused, which [isn't a failed handshake](#devices) once it has lasted 5 seconds,
 and a phone may lose its Wi-Fi in the middle. A connection closed for that is a line in the daemon's log, not a flow. Between two requests one may rest for
 90 seconds. The TLS handshake must be done in 60 seconds too. The body of a request may take its time, but when nothing comes of it for
-3 minutes, the connection is closed: a line in the log, and an `abandoned` flow. Over WireGuard, a connection on which nothing moves for 21 minutes is reset,
-as long as both sides are open. Once the phone has closed its side of one to a host that isn't read, nothing limits it: it stays until the server closes the other side.
+3 minutes, the connection is closed: a line in the log, and an `abandoned` flow.
+
+**Silence:** a connection that is passed on unread is closed when nothing has moved on it for 30 minutes, in either direction, and so is every connection of a phone over WireGuard.
+A late answer starts the time again, also when the app has closed its side. TCP keep-alives don't: nothing moves with them. On a proxy port the app sees an ordinary end, not an error.
+The reason is only in the daemon's log, as the row stays `tunnelled`.
 
 Ordinary GET, HEAD and OPTIONS requests, including pass-through matches and `forward: {}`, can reuse an
 upstream HTTP/1.1 or HTTP/2 connection within the same session instance, origin, route and HTTP version.

@@ -3554,7 +3554,11 @@ async fn retarget_during_connect_decrypts_the_first_request() {
 }
 
 async fn silent_tunnel() -> (Harness, TcpStream, TcpStream) {
-    let h = harness("version: 1\n", true).await;
+    silent_tunnel_for(ProxyConfig::default().silence).await
+}
+
+async fn silent_tunnel_for(silence: Duration) -> (Harness, TcpStream, TcpStream) {
+    let h = harness_with("version: 1\n", ProxyConfig { silence, allow_private_tunnels: true, ..Default::default() }, Verify::Off).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let mut client = TcpStream::connect(h.proxy).await.unwrap();
@@ -3573,6 +3577,22 @@ async fn silent_tunnel_delivers_the_answer_after_a_client_half_close() {
     let mut reply = [0; 6];
     tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut reply)).await.unwrap().unwrap();
     assert_eq!(&reply, b"answer");
+}
+
+/// Nobody closes it, or only the app its own side: it ends all the same, and leaves its row.
+#[tokio::test]
+async fn silent_tunnel_is_not_held_for_ever() {
+    let ends = async |half_closed: bool| {
+        let (h, mut client, mut upstream) = silent_tunnel_for(Duration::from_secs(2)).await;
+        if half_closed {
+            client.shutdown().await.unwrap();
+        }
+        let both = async { (client.read(&mut [0]).await.unwrap(), upstream.read_to_end(&mut Vec::new()).await.unwrap()) };
+        assert_eq!(tokio::time::timeout(Duration::from_secs(30), both).await.expect("still open"), (0, 0), "half closed: {half_closed}");
+        let flows = h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap();
+        assert_eq!(flows["flows"][0]["outcome"], "tunnelled", "half closed: {half_closed}");
+    };
+    tokio::join!(ends(false), ends(true));
 }
 
 #[tokio::test]

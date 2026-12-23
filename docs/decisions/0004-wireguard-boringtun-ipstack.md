@@ -14,6 +14,8 @@ an in-memory device, which yields ordinary async TCP and UDP streams. No `mitmpr
 WireGuard apps, ran normally through the relay (DNS, IPv4 and IPv6, several MB); an app known to ignore the
 Wi-Fi proxy sent its traffic through the tunnel; connection resets and HTTP-level rules were served to it.
 
+**Since 23 Dec 2026** ipstack is [our own copy](../../vendor/README.md), with two faults mended.
+
 **Consequences.**
 - One WireGuard peer (key) per device: the replay check (`WrongTai64nTimestamp`) rejects a second phone that
   shares a key with one whose clock runs ahead.

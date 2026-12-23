@@ -35,6 +35,9 @@ that uses `fault-proxy mcp`: [three of its tools have a new name](#what-changed)
 - **`simulator attach --ca`** also trusts the certificate in every running Simulator, so one command is enough. `detach` leaves it there.
 - **The app** (built from source) has a list at the side to switch devices, also with Command-1 to Command-9. Its first screen asks what you are testing, an iOS Simulator,
   an Android emulator, an iPhone, an Android phone, a browser or BrowserStack, and gives the steps. The buttons are new, and a session is called after its device.
+- **Phones over WireGuard are much faster.** Measured on two real phones: 2 MB down in 0.11 instead of 1.3 seconds on an iPhone 12 Pro, and in 0.18 instead of 1.7 on a Galaxy S21 Ultra. 1 MB up in
+  about 0.3 and 0.4 seconds, without the odd one that took over a second. And a download goes on when the Wi-Fi was gone for 5 seconds; it used to hang.
+  For this, fault-proxy brings its own copy of a library, with [two faults mended](https://github.com/spicy-walrus/zesty-fault-proxy/blob/main/vendor/README.md).
 
 ## What changed
 
@@ -87,4 +90,3 @@ that uses `fault-proxy mcp`: [three of its tools have a new name](#what-changed)
 - **`flows --host`** no longer minds capitals and takes `*.example.com`, as in rules.
 - **`device detach` and `restore`** no longer change an emulator that only got the serial of the one you attached. They say how to undo the first one.
 - **`doctor`** accepts any address this machine has, such as Wi-Fi and a cable at once, and knows `localhost` as this machine.
-- **Uploads from a phone over WireGuard** are nearly three times as fast on a slow network: 1 MB in 1.1 seconds, not 2.9, with 20 ms each way. Downloads are as before.

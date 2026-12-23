@@ -454,7 +454,7 @@ fn a_daemon_starts_and_stops_when_its_output_is_stuck_or_closed() {
                 let mut child = serve(&port).stdout(stdout.try_clone().unwrap()).stderr(Stdio::null()).spawn().unwrap();
                 let answers = (0..200).any(|_| {
                     std::thread::sleep(std::time::Duration::from_millis(50));
-                    child.try_wait().unwrap().is_none() && b.run(&format!("127.0.0.1:{port}"), &["device", "list"]).status.success()
+                    child.try_wait().unwrap().is_none() && b.run(&format!("127.0.0.1:{port}"), &["status"]).status.success() // not `device list`: that answers without a daemon too
                 });
                 (answers || attempt == 5 || child.try_wait().unwrap().is_none()).then_some((child, answers))
             })

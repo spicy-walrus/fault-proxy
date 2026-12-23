@@ -79,16 +79,17 @@
     const [asked, turn] = [session, changes];
     const [ms, found] = await invoke<[number, About]>("about", { session }).catch(() => [0, undefined] as const);
     if (asked !== session || !ms || !found || turn !== changes) return; // an answer from before a change of ours is an old one
-    [started, about] = [ms, found];
+    [started, about, fresh] = [ms, found, true];
     seen(found.targets);
     lastRead = found.targets.length ? found.targets : named;
     reach();
   }
 
   // What the session reads is asked for every second. Nothing that is said of it is kept: while zesty doesn't answer, nobody knows.
-  const targets = $derived(link === "open" ? (about?.targets ?? []) : []);
+  let fresh = $state(false); // asked since the connection was made
+  const targets = $derived(link === "open" && fresh ? (about?.targets ?? []) : []);
   const named = $derived(counts.find(c => c.name === session)?.hosts ?? []);
-  const canRead = $derived(link === "open" && about?.rev != null);
+  const canRead = $derived(link === "open" && fresh && about?.rev != null);
   let changes = 0;
   // What the end of this session lets out, in zesty's words.
   let ending = $state("");
@@ -148,7 +149,8 @@
   }
 
   async function readAgain() {
-    for (const host of lost) if (!(await readHost(host, false, null))) return;
+    const at = session;
+    for (const host of lost) if (at !== session || !(await readHost(host, false, null))) return;
   }
 
   /** `targets_rev` as it is now: a yes is for what stands on screen, and every rule armed or undone moves it. */
@@ -350,6 +352,7 @@
       // Somebody else may have done it: an edit stays, though the answer it was made from is gone.
       const editing = panel === "change" && dirty ? selected : undefined;
       clear("reset");
+      fresh = false;
       forget();
       void learn();
       refresh();
@@ -357,6 +360,7 @@
     } else if (message.event === "gap") note = "gap";
     else {
       link = message.event;
+      fresh = false;
       if (link === "open") {
         void findLeft();
         void learn();

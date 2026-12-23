@@ -215,7 +215,7 @@ pub async fn stop(dir: &Path, control: SocketAddr, anyway: bool) -> Result<Strin
     ensure!(anyway || lost.is_empty(), "nothing was stopped, as it is in use:\n  {}\nTo stop it all the same: fault-proxy stop --anyway", lost.join("\n  "));
     kill_process(pid, Signal::TERM).context("stop fault-proxy")?;
     let until = Instant::now() + STOPPING;
-    while test_kill_process(pid).is_ok() {
+    while !ended(pid) {
         ensure!(Instant::now() < until, "fault-proxy was told to stop, and still runs as process {}", pid.as_raw_nonzero());
         tokio::time::sleep(PAUSE).await;
     }
@@ -224,6 +224,12 @@ pub async fn stop(dir: &Path, control: SocketAddr, anyway: bool) -> Result<Strin
         Ok(_) => Ok("Stopped. Its sessions, rules and hosts are forgotten".into()),
         Err(e) => Err(e.context("fault-proxy has stopped. Whether the Simulator's route is undone can't be told")),
     }
+}
+
+/// In a container without an init process nobody collects one that has ended: it keeps its number, as a zombie.
+fn ended(pid: Pid) -> bool {
+    let zombie = |stat: String| stat.rsplit_once(") ").is_some_and(|(_, state)| state.starts_with('Z'));
+    test_kill_process(pid).is_err() || std::fs::read_to_string(format!("/proc/{}/stat", pid.as_raw_nonzero())).is_ok_and(zombie)
 }
 
 /// What ends with it, or is real after it. What can't be told counts.

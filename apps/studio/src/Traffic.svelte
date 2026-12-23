@@ -97,13 +97,13 @@
       if (at !== session) return got.state === "done";
       if (got.state === "ask") {
         grants = true;
-        const seen = about!.rev;
+        const seen = await latest();
         askUndo.ask(`zesty would read ${host} in this session as well.`, [got.why], () => void readHost(host, false, seen), { title: `Read ${host}?`, no: "Leave it", yes: "Read it" });
         return false;
       }
       if (got.state === "changed") {
         await learn();
-        news = "The hosts of this session have changed in the meantime. Look again.";
+        news = "The hosts or rules of this session have changed in the meantime. Look again.";
         return false;
       }
       keep(stop ? remembered().filter(h => h !== host) : remember(remembered(), host));
@@ -117,8 +117,16 @@
     }
   }
 
-  function stopHost(host: string) {
-    const seen = about!.rev;
+  /** `targets_rev` as it is now: a yes is for what stands on screen, and every rule armed or undone moves it. */
+  async function latest(): Promise<number | null> {
+    await learn();
+    return about?.rev ?? null;
+  }
+
+  async function stopHost(host: string) {
+    const at = session;
+    const seen = await latest();
+    if (at !== session || seen === null) return;
     askUndo.ask(`zesty no longer reads ${host} for this session, and its rules don’t touch it any more.`, ["Stopped, a write may reach the real API."], () => void readHost(host, true, seen), { title: `Stop reading ${host}?`, no: "Go on reading", yes: "Stop reading" });
   }
 
@@ -126,7 +134,8 @@
   function forGood(then: () => void) {
     const hosts = counts.find(c => c.name === session)?.hosts ?? [];
     if (!about || about.rev === null || about.targets.length || !hosts.length || grants) return;
-    const host = hosts[0]!; // zesty takes in all that the rules name with the first
+    const host = hosts.find(h => !h.includes("*")); // zesty takes in all that the rules name with the first, but none with a wildcard by itself
+    if (!host) return;
     return {
       text: `Or let zesty go on reading ${and(hosts)} in this session. Then ${hosts.length > 1 ? "their" : "its"} writes stay blocked, and no undo has to ask about them again.`,
       button: "Undo, and go on reading",

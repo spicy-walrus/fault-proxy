@@ -508,7 +508,7 @@ fn wireguard_endpoints(dir: &Path, lan: Option<IpAddr>, seen: &[Device]) -> Vec<
                 (Some(old), Some(ms)) => good(
                     Kind::WireguardEndpoint,
                     &name,
-                    format!("connected {} s ago, though the settings saved here say {}, which this machine doesn't have. If the phone's WireGuard app says that too, change its Endpoint to {}", ms / 1000, old.was, old.now),
+                    format!("connected {} s ago, though the settings saved here say {}, which this machine doesn't have. If the phone's WireGuard app says that too, change its Endpoint to {}. With a VPN on, use this machine's Wi-Fi address instead", ms / 1000, old.was, old.now),
                 ),
                 (Some(old), None) => bad(
                     Kind::WireguardEndpoint,
@@ -516,7 +516,7 @@ fn wireguard_endpoints(dir: &Path, lan: Option<IpAddr>, seen: &[Device]) -> Vec<
                     Status::Fail,
                     "The settings saved for this phone lead to an address this machine doesn't have.",
                     format!("they say {}, this machine is at {}, and nothing shows that the phone is connected", old.was, old.now),
-                    &format!("in the phone's WireGuard app, edit the tunnel and change only the Endpoint to {0}; no key has to be typed. Then save it here too: fault-proxy wg peer config {1} --endpoint {0}", old.now, p.name),
+                    &format!("in the phone's WireGuard app, edit the tunnel and change only the Endpoint to {0}; no key has to be typed. With a VPN on, use this machine's Wi-Fi address instead, in both places. Then save it here too: fault-proxy wg peer config {1} --endpoint {0}", old.now, p.name),
                 ),
             };
             // 0.3.0 made configs without it. On an iPhone, IPv6 then goes around the tunnel, and with it a target's traffic.
@@ -744,6 +744,7 @@ mod tests {
         assert_eq!(here[0].status, Status::Ok);
         assert_eq!((moved.len(), moved[0].status), (1, Status::Fail));
         let fix = moved[0].fix.as_deref().unwrap();
+        assert!(fix.find("With a VPN on, use this machine's Wi-Fi address instead").unwrap() < fix.find("fault-proxy wg").unwrap(), "before the step that would save the VPN's: {fix}");
         assert!(fix.contains("change only the Endpoint to 192.168.1.9:51821") && fix.contains("wg peer config phone --endpoint 192.168.1.9:51821"), "with the port it had: {fix}");
         assert!(second.is_none_or(|s| s == Status::Ok), "a tunnel that works");
         assert_eq!(loopback, Status::Fail);
@@ -751,7 +752,7 @@ mod tests {
         assert!(old[1].problem.as_deref().unwrap().contains("IPv6") && old[1].fix.as_deref().unwrap().contains("wg peer config phone --endpoint 192.168.1.5:51820 "));
         assert_eq!(named, Status::Ok);
         assert_eq!((connected.len(), connected[0].status, long_ago), (1, Status::Ok, Status::Fail));
-        assert!(connected[0].detail.starts_with("connected 12 s ago") && connected[0].detail.contains("192.168.1.5:51820"), "{}", connected[0].detail);
+        assert!(connected[0].detail.starts_with("connected 12 s ago") && connected[0].detail.contains("192.168.1.5:51820") && connected[0].detail.contains("With a VPN on"), "{}", connected[0].detail);
     }
 
     #[test]

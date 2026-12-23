@@ -68,7 +68,7 @@ For a real phone that should send everything (even apps that ignore the Wi-Fi pr
 5. When done: turn the tunnel off first, then `fault-proxy session end pixel`. Without the session, the phone's writes reach the real API.
 
 **No internet on the phone, and nothing in `flows`?** This Mac may have a new address, for example after a restart: the tunnel still leads to the old one. `fault-proxy doctor` says so, and names the new one.
-In the phone's WireGuard app, edit the tunnel and change only the `Endpoint`, port included. No key has to be typed. With a VPN on, use this Mac's Wi-Fi address, not the one that `doctor` names.
+In the phone's WireGuard app, edit the tunnel and change only the `Endpoint`, port included. No key has to be typed. With a VPN on, use this Mac's Wi-Fi address: `doctor` names the VPN's then.
 To end it for good, give this Mac a fixed address in your router (often called a DHCP reservation).
 
 What is different for the phone while the tunnel is on:

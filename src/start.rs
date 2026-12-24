@@ -100,15 +100,15 @@ pub async fn start(dir: &Path, control: SocketAddr, options: &[OsString]) -> Res
     let left = left(dir);
     let log = dir.join("start.log");
     // It may say why the last one died, also if it can't be read. One that never came up has told its reason already.
-    let may_say = match std::fs::read(&log) {
+    let may_say = match crate::private::patiently(|| std::fs::read(&log)) {
         Ok(t) => String::from_utf8_lossy(&t).contains("\n  control  "),
         Err(e) => e.kind() != std::io::ErrorKind::NotFound,
     };
     if may_say {
         let old = dir.join("start.log.old");
-        std::fs::rename(&log, &old).with_context(|| format!("the last log, {}, may say why the last one died, and can't be put away as {}. Nothing was started. Move one of them", log.display(), old.display()))?;
+        crate::private::patiently(|| std::fs::rename(&log, &old)).with_context(|| format!("the last log, {}, may say why the last one died, and can't be put away as {}. Nothing was started. Move one of them", log.display(), old.display()))?;
     }
-    let _ = std::fs::remove_file(&log);
+    let _ = crate::private::patiently(|| std::fs::remove_file(&log));
     let file = crate::private::new_file(&log).with_context(|| format!("create {}", log.display()))?;
     let mut command = Command::new(std::env::current_exe()?);
     #[cfg(unix)]

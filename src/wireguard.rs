@@ -197,7 +197,7 @@ pub fn remove_peer(config: &Path, name: &str) -> Result<bool> {
     if std::fs::read_dir(wg_dir(config).join("peers")).is_ok_and(|all| all.flatten().any(|e| Some(e.file_name().as_os_str()) == path.file_name())) {
         let _held = crate::private::hold(&wg_dir(config).join("peers")); // or a phone added meanwhile is not in that note
         let last = list_peers(config).map(|peers| last_address(config, &peers));
-        std::fs::remove_file(path)?;
+        crate::private::patiently(|| std::fs::remove_file(&path))?;
         // Only a note: nothing about it may keep the phone in.
         if let Ok(last) = last {
             let _ = crate::private::write(&wg_dir(config).join("last-address"), &last.to_string());

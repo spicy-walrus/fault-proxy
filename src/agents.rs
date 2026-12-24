@@ -39,7 +39,7 @@ impl May {
             crate::private::folder(dir).with_context(|| format!("create {}", dir.display()))?;
             return crate::private::write(&path, "on\n");
         }
-        match std::fs::remove_file(&path) {
+        match crate::private::patiently(|| std::fs::remove_file(&path)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).with_context(|| format!("remove {}", path.display())),
             _ => Ok(()),
         }

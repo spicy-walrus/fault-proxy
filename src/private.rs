@@ -88,6 +88,20 @@ pub fn only_mine(path: &Path) -> std::io::Result<()> {
     )))
 }
 
+/// Does it, and on Windows again for a second if another program has the file: one that reads it, such as a virus scanner, may keep others from replacing it.
+pub fn patiently<T>(act: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
+    #[cfg(windows)]
+    for _ in 0..20 {
+        const DENIED: i32 = 5; // what replacing one that is open says
+        const IN_USE: i32 = 32;
+        match act() {
+            Err(e) if matches!(e.raw_os_error(), Some(DENIED | IN_USE)) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            done => return done,
+        }
+    }
+    act()
+}
+
 /// A new file for this user alone, open to write. One that is there is an error.
 pub fn new_file(path: &Path) -> std::io::Result<File> {
     #[cfg(unix)]
@@ -112,7 +126,7 @@ pub fn write(path: &Path, text: &str) -> Result<()> {
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp); // what a crash left: in a container, every process has the same id
     let written = new_file(&tmp).and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()));
-    written.and_then(|()| std::fs::rename(&tmp, path)).map_err(|e| {
+    written.and_then(|()| patiently(|| std::fs::rename(&tmp, path))).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         failed("write", path, e)
     })
@@ -120,7 +134,7 @@ pub fn write(path: &Path, text: &str) -> Result<()> {
 
 /// The text at `path`. If there is none, or only an empty file that a start cut short has left, `make` says what it becomes.
 pub fn read_or_make(path: &Path, make: impl FnOnce() -> Result<String>) -> Result<String> {
-    let read = || match std::fs::read_to_string(path) {
+    let read = || match patiently(|| std::fs::read_to_string(path)) {
         // Somebody else may know it, or have put it there.
         #[cfg(windows)]
         Ok(text) if !text.trim().is_empty() => only_mine(path).map(|()| Some(text)).map_err(|e| failed("use", path, e)),

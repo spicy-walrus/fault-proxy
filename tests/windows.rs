@@ -222,3 +222,42 @@ fn a_settings_folder_may_have_a_long_path() {
         assert!(code != Some(0) && said.contains("others may get at"), "{len}: {said}");
     }
 }
+
+/// A virus scanner or a backup may have a file for a moment, and not every one lets others write meanwhile.
+#[test]
+fn a_file_that_another_program_has_for_a_moment_is_waited_for() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let h = Home::new();
+    assert_eq!(h.run(&["agents", "allow-writes", "on"]).0, Some(0));
+    assert_eq!(h.run(&["wg", "peer", "add", "a", "--endpoint", "192.0.2.1"]).0, Some(0));
+    assert_eq!(h.run(&["start", "--port", "0"]).0, Some(0));
+    assert_eq!(h.run(&["stop"]).0, Some(0));
+    const READ_AND_WRITE: u32 = 3; // but not take away or replace
+    let hold = |file: &str, others_may: u32| std::fs::OpenOptions::new().read(true).share_mode(others_may).open(h.folder().join(file)).unwrap();
+    for (file, others_may, args) in [
+        ("agents-may-let-writes-through", READ_AND_WRITE, &["agents", "allow-writes", "on"][..]),
+        ("agents-may-let-writes-through", READ_AND_WRITE, &["agents", "allow-writes", "off"]),
+        ("wireguard/last-address", READ_AND_WRITE, &["wg", "peer", "add", "b", "--endpoint", "192.0.2.1"]),
+        ("wireguard/peers/a.json", READ_AND_WRITE, &["wg", "peer", "rm", "a"]),
+        ("start.log", READ_AND_WRITE, &["start", "--port", "0"]),
+        ("ca.pem", 0, &["start", "--port", "0"]),
+    ] {
+        let _ = h.run(&["stop"]);
+        let held = hold(file, others_may);
+        let (code, said) = std::thread::scope(|all| {
+            all.spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                drop(held);
+            });
+            h.run(args)
+        });
+        assert_eq!(code, Some(0), "{file}, {args:?}: {said}");
+    }
+    assert!(!h.folder().join("agents-may-let-writes-through").exists());
+    // Not for ever, and then it isn't said to be done.
+    assert_eq!(h.run(&["agents", "allow-writes", "on"]).0, Some(0));
+    let held = hold("agents-may-let-writes-through", READ_AND_WRITE);
+    let (code, said) = h.run(&["agents", "allow-writes", "off"]);
+    assert!(code == Some(3) && said.contains("agents-may-let-writes-through"), "{said}");
+    drop(held);
+}

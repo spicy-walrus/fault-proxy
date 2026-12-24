@@ -37,7 +37,8 @@ jobs:
     # Mac's tests would first run on a release tag. The app is checked here too, all in one job, as Macs are scarce: of 50 jobs in
     # December 2026, 30 were broken off after 15 minutes without one. A red step doesn't hide what comes after it.
     if: github.event_name == 'pull_request'
-    runs-on: macos-latest
+    strategy: { fail-fast: false, matrix: { os: [macos-15-intel, macos-26-intel] } }
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -1,0 +1,2 @@
+# Also on Windows with Git's usual setting: scripts and a test need these line ends.
+* text=auto eol=lf

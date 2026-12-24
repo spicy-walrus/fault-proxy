@@ -223,6 +223,23 @@ fn a_settings_folder_may_have_a_long_path() {
     }
 }
 
+/// Windows says no for a program that is too busy to let anybody in, as if nobody were there. What it holds as long as it lives knows better.
+#[test]
+fn one_that_lives_and_lets_nobody_in_is_not_taken_for_gone() {
+    let h = Home::new();
+    std::fs::create_dir(h.folder()).unwrap();
+    std::fs::write(h.folder().join("start.log"), "x\n  control  x\n").unwrap();
+    let held = fault_proxy::start::running_lock(&h.folder(), h.control.parse().unwrap()).unwrap().unwrap();
+    for (args, not) in [(&["stop"][..], "Nothing was stopped"), (&["stop", "--anyway"], "Nothing was stopped"), (&["start", "--port", "0"], "Nothing was started")] {
+        let (code, said) = h.run(args);
+        assert!(code == Some(3) && said.contains("or it hangs") && said.contains(not), "{args:?}: {code:?} {said}");
+    }
+    assert!(!h.folder().join("start.log.old").exists(), "its log is left alone");
+    drop(held);
+    let (code, said) = h.run(&["stop"]);
+    assert!(code == Some(0) && said.contains("isn't running"), "{said}");
+}
+
 /// A virus scanner or a backup may have a file for a moment, and not every one lets others write meanwhile.
 #[test]
 fn a_file_that_another_program_has_for_a_moment_is_waited_for() {

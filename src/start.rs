@@ -54,6 +54,19 @@ async fn look(client: &Client) -> There {
     }
 }
 
+/// As `look`, before anything is done or said for good. Windows refuses a connection too when a program is too busy to let one in: what this folder's daemon
+/// there holds as long as it lives knows better.
+async fn look_well(client: &Client, dir: &Path) -> There {
+    let there = look(client).await;
+    #[cfg(windows)]
+    if matches!(there, There::Nobody) && matches!(running_lock(dir, client.addr), Ok(None)) {
+        return There::Other;
+    }
+    #[cfg(not(windows))]
+    let _ = dir;
+    there
+}
+
 /// What to say, and whether it is as it was asked for.
 pub struct Said {
     pub out: String,
@@ -89,7 +102,7 @@ pub async fn start(dir: &Path, control: SocketAddr, options: &[OsString]) -> Res
         tokio::time::sleep(PAUSE).await;
     }
 
-    match look(&Client::of_folder(control, dir)).await {
+    match look_well(&Client::of_folder(control, dir), dir).await {
         There::Ours(health) => return running(dir, control, &health, options).await,
         There::Another => bail!("another zesty-fault-proxy runs at {control}, with a settings folder of its own: this one is {}. Nothing was started", dir.display()),
         There::Other => bail!("what answers at {control} isn't zesty-fault-proxy, or it hangs. Nothing was started. Choose another address with FAULT_PROXY_CONTROL=127.0.0.1:PORT"),
@@ -303,7 +316,7 @@ fn route(dir: &Path) -> Option<String> {
 /// End the daemon that `start` started. `anyway`: also while something would be lost by it, or let out.
 pub async fn stop(dir: &Path, control: SocketAddr, anyway: bool) -> Result<String> {
     let client = Client::of_folder(control, dir);
-    let health = match look(&client).await {
+    let health = match look_well(&client, dir).await {
         There::Ours(health) => health,
         There::Nobody => return Ok(format!("zesty-fault-proxy isn't running at {control}")),
         There::Another => bail!("the zesty-fault-proxy at {control} has a settings folder of its own, so it isn't this one. Nothing was stopped"),

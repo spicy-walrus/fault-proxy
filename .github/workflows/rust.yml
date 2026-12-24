@@ -3,6 +3,8 @@ on:
   push: { branches: [main] }
   pull_request:
 permissions: { contents: read }
+# Less to write, to link and to keep. A red test says its file and line all the same; only a backtrace loses its lines.
+env: { CARGO_PROFILE_DEV_DEBUG: 0, CARGO_PROFILE_TEST_DEBUG: 0, CARGO_INCREMENTAL: 0 }
 jobs:
   clippy:
     # Beside the tests: they need none of what this builds.

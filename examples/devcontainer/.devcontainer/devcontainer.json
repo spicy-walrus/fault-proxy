@@ -1,0 +1,10 @@
+// A dev container with zesty-fault-proxy beside it. Explained in docs/containers.md of zesty-fault-proxy.
+{
+  "name": "app beside zesty-fault-proxy",
+  "dockerComposeFile": "compose.yaml",
+  "service": "app",
+  "workspaceFolder": "/workspace",
+  "postCreateCommand": "sh .devcontainer/setup.sh",
+  // For terminals and tasks. Hosts other than --target pass through unread, so npm, git and curl go on as before.
+  "remoteEnv": { "HTTPS_PROXY": "http://127.0.0.1:8899", "NODE_USE_ENV_PROXY": "1", "NODE_USE_SYSTEM_CA": "1" }
+}

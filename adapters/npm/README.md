@@ -1,21 +1,23 @@
-# @spicy-walrus/fault-proxy (TypeScript)
+# @spicy-walrus/zesty-fault-proxy (TypeScript)
 
-A client for the fault-proxy control API, and a fixture for Playwright-style runners: one session and proxy port
+A client for the zesty-fault-proxy control API, and a fixture for Playwright-style runners: one session and proxy port
 per test, ended after it, failing the test on unmet expectations.
 
 ```sh
-npm install --save-dev @spicy-walrus/fault-proxy
+npm install --save-dev @spicy-walrus/zesty-fault-proxy
 ```
 
+Or with `pnpm add -D`, `yarn add -D` or `bun add -d`. Yarn 4 takes a new version only a day after its release; until then it says "quarantined".
+
 It runs on Node 22.12 and later, from JavaScript or TypeScript, and has no dependencies. It is the client only: the
-[fault-proxy daemon](https://github.com/spicy-walrus/zesty-fault-proxy#readme) is a program of its own. Use the same version of both.
+[zesty-fault-proxy daemon](https://github.com/spicy-walrus/zesty-fault-proxy#readme) is a program of its own. Use the same version of both.
 
 It is an ES module. In a TypeScript project without `"type": "module"`, use `module: nodenext` with TypeScript 5.9, or `moduleResolution: bundler`:
 TypeScript 5.5, and `module: node16`, refuse the import.
 
 ```ts
 import { test as base } from "@playwright/test";
-import { faultProxyFixtures } from "@spicy-walrus/fault-proxy";
+import { faultProxyFixtures } from "@spicy-walrus/zesty-fault-proxy";
 
 const test = base.extend(faultProxyFixtures);
 
@@ -32,9 +34,11 @@ test("bills fail once, then recover", async ({ browser, faultSession }) => {
 });
 ```
 
+What an app sent over a WebSocket you allowed is in no expectation. The test passes all the same, and gets an annotation `zesty-fault-proxy` in the report that says so. In a session that you share (`FAULT_PROXY_SESSION`) it gets none: whoever ends that session finds it in `unchecked`.
+
 If a wait runs out, look at `session.warnings`: it says which rule can never be served there, and why.
 
-The daemon must be running (`fault-proxy start`); the client reads its secret from the config folder, or
+The daemon must be running (`zesty-fault-proxy start`); the client reads its secret from the config folder, or
 `FAULT_PROXY_SECRET`.
 
 **In a lane a runner set up** (`FAULT_PROXY_SESSION`), tests share the lane's session. Each test's own armings are removed after it, by arming token: a

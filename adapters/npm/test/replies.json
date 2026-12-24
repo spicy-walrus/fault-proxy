@@ -107,6 +107,23 @@
             "format": "uint64",
             "minimum": 0
           },
+          "websocket": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WebSocketTalk"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a WebSocket that is over: what went through it, and who ended it. Never what was said."
+          },
+          "to_allow": {
+            "type": [
+              "string"
+            ],
+            "description": "For a write or a WebSocket that was blocked: the line of a rules file that lets the app send there, for a new session. Absent when none can."
+          },
           "receive_ms": {
             "type": [
               "integer"
@@ -147,6 +164,63 @@
           }
         ],
         "description": "How far a request with no answer got."
+      },
+      "WebSocketTalk": {
+        "type": "object",
+        "properties": {
+          "up": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Messages of the app that were sent on to the server."
+          },
+          "down": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Messages of the server that were sent on to the app."
+          },
+          "closed_by": {
+            "$ref": "#/$defs/WebSocketClosedBy"
+          },
+          "code": {
+            "type": [
+              "integer"
+            ],
+            "format": "uint16",
+            "minimum": 0,
+            "maximum": 65535,
+            "description": "The code it was closed with. Absent when it broke off, or was closed without one."
+          },
+          "tries": {
+            "type": [
+              "integer"
+            ],
+            "format": "uint64",
+            "minimum": 0,
+            "description": "How often the app opened it and was blocked, when that was more than once. The rest of the row is of the latest."
+          }
+        },
+        "required": [
+          "up",
+          "down",
+          "closed_by"
+        ],
+        "description": "What is known of a WebSocket that is over."
+      },
+      "WebSocketClosedBy": {
+        "type": "string",
+        "enum": [
+          "app",
+          "server",
+          "rule",
+          "hand",
+          "block",
+          "session",
+          "silence",
+          "daemon"
+        ],
+        "description": "Who closed it, or broke it off."
       },
       "Waiting": {
         "type": "object",
@@ -698,6 +772,23 @@
             "type": [
               "string"
             ]
+          },
+          "after_ms": {
+            "type": [
+              "integer"
+            ],
+            "format": "uint64",
+            "minimum": 0,
+            "description": "For `cut`: this long after the WebSocket opened. Absent: at once."
+          },
+          "code": {
+            "type": [
+              "integer"
+            ],
+            "format": "uint16",
+            "minimum": 0,
+            "maximum": 65535,
+            "description": "For `cut`: close it properly, with this code. Absent: it breaks off, as when a network is lost."
           }
         },
         "required": [
@@ -712,7 +803,8 @@
           "hang",
           "truncate",
           "slow_body",
-          "malformed"
+          "malformed",
+          "cut"
         ]
       },
       "Throttle": {
@@ -1361,6 +1453,23 @@
             "type": [
               "string"
             ]
+          },
+          "after_ms": {
+            "type": [
+              "integer"
+            ],
+            "format": "uint64",
+            "minimum": 0,
+            "description": "For `cut`: this long after the WebSocket opened. Absent: at once."
+          },
+          "code": {
+            "type": [
+              "integer"
+            ],
+            "format": "uint16",
+            "minimum": 0,
+            "maximum": 65535,
+            "description": "For `cut`: close it properly, with this code. Absent: it breaks off, as when a network is lost."
           }
         },
         "required": [
@@ -1375,7 +1484,8 @@
           "hang",
           "truncate",
           "slow_body",
-          "malformed"
+          "malformed",
+          "cut"
         ]
       },
       "Throttle": {
@@ -1500,6 +1610,12 @@
             "format": "uint64",
             "minimum": 0
           },
+          "unread": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Those of `flows` that zesty read nothing of: they passed by, or were refused."
+          },
           "faults_served": {
             "type": "integer",
             "format": "uint64",
@@ -1512,6 +1628,19 @@
               "type": "string"
             },
             "description": "The hosts it reads, `*.example.com` for all below one: its targets, or without any those that its rules name."
+          },
+          "allow_writes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The writes that may reach the real API, such as `POST /v1/login on api.example.com`. Every other one to its hosts is blocked. It never\nchanges while the session runs."
+          },
+          "allowed_by": {
+            "type": [
+              "string"
+            ],
+            "description": "Who made a session that lets writes through, as they call themselves: a label, no proof. Absent: nobody said."
           },
           "rules_rev": {
             "type": "integer",
@@ -1551,8 +1680,10 @@
           "rules",
           "armed",
           "flows",
+          "unread",
           "faults_served",
           "hosts",
+          "allow_writes",
           "rules_rev",
           "flows_rev",
           "started_ms"
@@ -2384,6 +2515,23 @@
             "type": [
               "string"
             ]
+          },
+          "after_ms": {
+            "type": [
+              "integer"
+            ],
+            "format": "uint64",
+            "minimum": 0,
+            "description": "For `cut`: this long after the WebSocket opened. Absent: at once."
+          },
+          "code": {
+            "type": [
+              "integer"
+            ],
+            "format": "uint16",
+            "minimum": 0,
+            "maximum": 65535,
+            "description": "For `cut`: close it properly, with this code. Absent: it breaks off, as when a network is lost."
           }
         },
         "required": [
@@ -2398,7 +2546,8 @@
           "hang",
           "truncate",
           "slow_body",
-          "malformed"
+          "malformed",
+          "cut"
         ]
       },
       "Throttle": {
@@ -2616,15 +2765,38 @@
         },
         "description": "What this daemon can do, for a client that must check first: an older one lacks some of it."
       },
+      "agents_allow_writes": {
+        "type": "boolean",
+        "description": "Whether agents may start sessions that let writes through: a person's choice (`POST /v1/agents`), off at first. Over MCP it is asked each time."
+      },
+      "agents_read_answers": {
+        "type": "boolean",
+        "description": "Whether agents may read the values in the app's answers: the same way."
+      },
       "started_by": {
         "type": "string",
-        "description": "The label `serve --started-by` was given; `cli` without one, `start` for one that `fault-proxy start` started."
+        "description": "The label `serve --started-by` was given; `cli` without one, `start` for one that `zesty-fault-proxy start` started."
       },
       "pid": {
         "type": "integer",
         "format": "uint32",
         "minimum": 0,
         "description": "The daemon's process id, on the machine or in the container it runs in."
+      },
+      "wireguard_port": {
+        "type": [
+          "integer"
+        ],
+        "format": "uint16",
+        "minimum": 0,
+        "maximum": 65535,
+        "description": "The UDP port that phones reach over WireGuard. It is open to the network, whatever address `proxy` has. Absent: no tunnel."
+      },
+      "upstream_proxy": {
+        "type": [
+          "string"
+        ],
+        "description": "The other proxy that everything goes on through, as `host:port`. Absent: straight to the API."
       },
       "open_connections": {
         "type": "integer",
@@ -2647,6 +2819,8 @@
       "sessions",
       "orphaned_flows",
       "features",
+      "agents_allow_writes",
+      "agents_read_answers",
       "started_by",
       "pid",
       "open_connections",
@@ -2836,6 +3010,23 @@
             "format": "uint64",
             "minimum": 0
           },
+          "websocket": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WebSocketTalk"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a WebSocket that is over: what went through it, and who ended it. Never what was said."
+          },
+          "to_allow": {
+            "type": [
+              "string"
+            ],
+            "description": "For a write or a WebSocket that was blocked: the line of a rules file that lets the app send there, for a new session. Absent when none can."
+          },
           "receive_ms": {
             "type": [
               "integer"
@@ -2876,6 +3067,63 @@
           }
         ],
         "description": "How far a request with no answer got."
+      },
+      "WebSocketTalk": {
+        "type": "object",
+        "properties": {
+          "up": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Messages of the app that were sent on to the server."
+          },
+          "down": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Messages of the server that were sent on to the app."
+          },
+          "closed_by": {
+            "$ref": "#/$defs/WebSocketClosedBy"
+          },
+          "code": {
+            "type": [
+              "integer"
+            ],
+            "format": "uint16",
+            "minimum": 0,
+            "maximum": 65535,
+            "description": "The code it was closed with. Absent when it broke off, or was closed without one."
+          },
+          "tries": {
+            "type": [
+              "integer"
+            ],
+            "format": "uint64",
+            "minimum": 0,
+            "description": "How often the app opened it and was blocked, when that was more than once. The rest of the row is of the latest."
+          }
+        },
+        "required": [
+          "up",
+          "down",
+          "closed_by"
+        ],
+        "description": "What is known of a WebSocket that is over."
+      },
+      "WebSocketClosedBy": {
+        "type": "string",
+        "enum": [
+          "app",
+          "server",
+          "rule",
+          "hand",
+          "block",
+          "session",
+          "silence",
+          "daemon"
+        ],
+        "description": "Who closed it, or broke it off."
       },
       "Waiting": {
         "type": "object",
@@ -2974,6 +3222,10 @@
       "name": {
         "type": "string"
       },
+      "instance": {
+        "type": "string",
+        "description": "This very session, for `DELETE ...?instance=`: one of the same name made later has another."
+      },
       "port": {
         "type": [
           "integer",
@@ -3006,6 +3258,7 @@
     },
     "required": [
       "name",
+      "instance",
       "port"
     ],
     "title": "SessionCreated",
@@ -3022,12 +3275,17 @@
           "boolean",
           "null"
         ],
-        "description": "As in a `VerifyReply`, and so is `requests`."
+        "description": "As in a `VerifyReply`, and so are `requests` and `unchecked`."
       },
       "requests": {
         "type": "integer",
         "format": "uint64",
         "minimum": 0
+      },
+      "unchecked": {
+        "type": [
+          "string"
+        ]
       },
       "flows": {
         "$ref": "#/$defs/Summary"
@@ -3286,7 +3544,13 @@
         "type": "integer",
         "format": "uint64",
         "minimum": 0,
-        "description": "Requests to this session's targets since it began or was last reset. With 0, a `count: 0` passes though the app\nmay never have reached the proxy."
+        "description": "Requests to this session's targets since it began or was last reset. With 0, a `count: 0` passes though the app\nmay never have reached the proxy. A WebSocket's opening counts only for an expectation that names `WEBSOCKET`; with several\nexpectations, this is the number for the one that has the fewest."
+      },
+      "unchecked": {
+        "type": [
+          "string"
+        ],
+        "description": "What the verdict says nothing of: messages that the app sent over WebSockets it was allowed."
       }
     },
     "required": [
@@ -3455,6 +3719,14 @@
             "format": "uint64",
             "minimum": 0,
             "description": "Those of `total` that zesty read nothing of. Runs from before 0.5.2 don't say."
+          },
+          "talked": {
+            "type": [
+              "integer"
+            ],
+            "format": "uint64",
+            "minimum": 0,
+            "description": "WebSockets over which the app sent something it was allowed to. No check sees that, so a `pass` says nothing of it."
           }
         },
         "required": [
@@ -3572,6 +3844,14 @@
             "format": "uint64",
             "minimum": 0,
             "description": "Those of `total` that zesty read nothing of. Runs from before 0.5.2 don't say."
+          },
+          "talked": {
+            "type": [
+              "integer"
+            ],
+            "format": "uint64",
+            "minimum": 0,
+            "description": "WebSockets over which the app sent something it was allowed to. No check sees that, so a `pass` says nothing of it."
           }
         },
         "required": [
@@ -3865,6 +4145,17 @@
             "type": "integer",
             "format": "uint64",
             "minimum": 0
+          },
+          "websocket": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WebSocketTalk"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a WebSocket that is over. No check sees its messages, so this alone shows that the app sent any."
           }
         },
         "required": [
@@ -3899,6 +4190,63 @@
           }
         ],
         "description": "How far a request with no answer got."
+      },
+      "WebSocketTalk": {
+        "type": "object",
+        "properties": {
+          "up": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Messages of the app that were sent on to the server."
+          },
+          "down": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Messages of the server that were sent on to the app."
+          },
+          "closed_by": {
+            "$ref": "#/$defs/WebSocketClosedBy"
+          },
+          "code": {
+            "type": [
+              "integer"
+            ],
+            "format": "uint16",
+            "minimum": 0,
+            "maximum": 65535,
+            "description": "The code it was closed with. Absent when it broke off, or was closed without one."
+          },
+          "tries": {
+            "type": [
+              "integer"
+            ],
+            "format": "uint64",
+            "minimum": 0,
+            "description": "How often the app opened it and was blocked, when that was more than once. The rest of the row is of the latest."
+          }
+        },
+        "required": [
+          "up",
+          "down",
+          "closed_by"
+        ],
+        "description": "What is known of a WebSocket that is over."
+      },
+      "WebSocketClosedBy": {
+        "type": "string",
+        "enum": [
+          "app",
+          "server",
+          "rule",
+          "hand",
+          "block",
+          "session",
+          "silence",
+          "daemon"
+        ],
+        "description": "Who closed it, or broke it off."
       }
     }
   },
@@ -4212,6 +4560,10 @@
           "status": {
             "$ref": "#/$defs/CheckStatus"
           },
+          "unknown": {
+            "type": "boolean",
+            "description": "It couldn't be looked at, or not judged: `status` is `warn`, and means neither yes nor no."
+          },
           "problem": {
             "type": [
               "string"
@@ -4235,7 +4587,7 @@
             "items": {
               "type": "string"
             },
-            "description": "The fix as a program's arguments, when it only undoes a change of fault-proxy's own. Run it without a shell, and\nonly when a person asks."
+            "description": "The fix as a program's arguments, when it only undoes a change of zesty-fault-proxy's own. Run it without a shell, and\nonly when a person asks."
           },
           "undo": {
             "type": [

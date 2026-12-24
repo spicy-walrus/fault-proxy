@@ -25,6 +25,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -1370,9 +1371,9 @@ dependencies = [
 
 [[package]]
 name = "etherparse"
-version = "0.21.1"
+version = "0.21.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c78ea1640fbca18d7d2c7459be6db63705ca8cce8a18be4045f4ad7a1e7c4311"
+checksum = "26244ada7c3f66bddb519091de2284702c65b0d7c847e52e56d36bdc272014ed"
 dependencies = [
  "arrayvec",
 ]
@@ -1420,7 +1421,7 @@ dependencies = [
 
 [[package]]
 name = "fault-proxy"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3676,7 +3677,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
 dependencies = [
  "memchr",
- "tokio",
 ]
 
 [[package]]
@@ -3730,10 +3730,8 @@ dependencies = [
  "rama-http-core",
  "rama-icap",
  "rama-json",
- "rama-masque",
  "rama-net",
  "rama-quic",
- "rama-quic-proto",
  "rama-socks5",
  "rama-tcp",
  "rama-tls",
@@ -3741,7 +3739,6 @@ dependencies = [
  "rama-tls-rustls",
  "rama-tower",
  "rama-ua",
- "rama-udp",
  "rama-utils",
  "rama-ws",
  "rustversion",
@@ -3917,7 +3914,6 @@ dependencies = [
  "rama-grpc-build",
  "rama-grpc-macros",
  "rama-http",
- "rama-http-core",
  "rama-http-types",
  "rama-net",
  "rama-utils",
@@ -3976,16 +3972,12 @@ dependencies = [
  "iri-string",
  "jiff",
  "memchr",
- "mime_guess",
  "moka",
  "parking_lot 0.13.0",
  "percent-encoding",
  "pin-project-lite",
- "quick-xml",
  "rama-core",
- "rama-dns",
  "rama-http-headers",
- "rama-http-macros",
  "rama-http-types",
  "rama-json",
  "rama-net",
@@ -4014,8 +4006,6 @@ dependencies = [
  "rama-http-headers",
  "rama-http-types",
  "rama-net",
- "rama-quic",
- "rama-quic-proto",
  "rama-tcp",
  "rama-tls",
  "rama-unix",
@@ -4043,8 +4033,6 @@ dependencies = [
  "rama-http",
  "rama-http-types",
  "rama-net",
- "rama-quic",
- "rama-quic-proto",
  "rama-utils",
  "serde",
  "slab",
@@ -4084,18 +4072,6 @@ dependencies = [
  "rama-core",
  "rama-http-types",
  "rama-net",
-]
-
-[[package]]
-name = "rama-http-macros"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "44368ada0a421bb952d217d28f8fde0a1a9dc3619ed2d9477589cb868ed7ced2"
-dependencies = [
- "proc-macro-crate",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
 ]
 
 [[package]]
@@ -4173,27 +4149,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "rama-masque"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e9579983a9fc7f4863717aa63061d072bfc8da22ceec6dda8d224bcbbb5e105e"
-dependencies = [
- "ahash",
- "arc-swap",
- "parking_lot 0.13.0",
- "rama-core",
- "rama-dns",
- "rama-http",
- "rama-net",
- "rama-quic-proto",
- "rama-tls",
- "rama-udp",
- "rama-utils",
- "tokio",
- "tokio-util",
 ]
 
 [[package]]
@@ -4949,7 +4904,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5587fbafefea75483aab6909a20bb990d235b20b98e9d021e41c761cc9b38d02"
 dependencies = [
  "annotate-snippets",
- "base64 0.23.1",
+ "base64 0.21.7",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -7082,6 +7037,8 @@ name = "zesty-studio"
 version = "0.1.0"
 dependencies = [
  "fault-proxy",
+ "objc2",
+ "objc2-app-kit",
  "serde",
  "serde_json",
  "tauri",

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/spicy-walrus/zesty-fault-proxy/schema/rules.schema.json",
-  "title": "fault-proxy rules document",
+  "title": "zesty-fault-proxy rules document",
   "type": "object",
   "required": [
     "version"
@@ -444,7 +444,17 @@
             "hang",
             "truncate",
             "slow_body",
-            "malformed"
+            "malformed",
+            "cut"
+          ]
+        },
+        "after_ms": { "type": "integer", "minimum": 0, "maximum": 3600000 },
+        "code": {
+          "type": "integer",
+          "anyOf": [
+            { "minimum": 1000, "maximum": 1003 },
+            { "minimum": 1007, "maximum": 1014 },
+            { "minimum": 3000, "maximum": 4999 }
           ]
         },
         "after_bytes": {
@@ -466,6 +476,8 @@
         }
       },
       "allOf": [
+        { "if": { "required": ["after_ms"] }, "then": { "properties": { "kind": { "const": "cut" } } } },
+        { "if": { "required": ["code"] }, "then": { "properties": { "kind": { "const": "cut" } } } },
         {
           "if": {
             "properties": {
@@ -648,6 +660,16 @@
           "$ref": "#/$defs/limits"
         }
       },
+      "allOf": [
+        {
+          "if": { "required": ["fail"], "properties": { "fail": { "required": ["kind"], "properties": { "kind": { "const": "cut" } } } } },
+          "then": {
+            "properties": {
+              "match": { "properties": { "method": { "anyOf": [{ "type": "string", "pattern": "^[Ww][Ee][Bb][Ss][Oo][Cc][Kk][Ee][Tt]$" }, { "type": "array", "items": { "pattern": "^[Ww][Ee][Bb][Ss][Oo][Cc][Kk][Ee][Tt]$" } }] } } }
+            }
+          }
+        }
+      ],
       "oneOf": [
         {
           "required": [

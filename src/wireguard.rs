@@ -2,13 +2,14 @@
 //! turns packets into TCP/UDP streams, and TCP goes through the same interception and engine as explicit mode.
 //! One peer (key, tunnel address) per device.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 use std::task::{Context as TaskCx, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use base64::Engine as _;
@@ -24,11 +25,65 @@ use tokio::time::timeout;
 
 use crate::proxy::{self, Linger, Shared, Tunnel, parse_connect};
 use crate::sessions::Client;
-use crate::sniff::{PlainHttp, dns_own_answer, dns_truncated, plain_http, read_head, tls_sni};
+use crate::sniff::{PlainHttp, dns_address, dns_found, dns_own_answer, dns_truncated, plain_http, read_head, tls_sni};
 
 /// The server's own address inside the tunnel: the phones' DNS server, and where they download the CA.
 pub const SERVER_IP: Ipv4Addr = Ipv4Addr::new(10, 66, 0, 1);
 const MTU: u16 = 1420;
+
+/// The addresses that phones get for hosts: 198.18.0.0/15, which nobody has on the internet (RFC 2544), and browsers don't take for a local one.
+const NAMES: u32 = 0xc612_0000;
+const NAMES_MAX: u32 = 1 << 17;
+/// For how many seconds a phone keeps one: what it still has after a restart leads nowhere.
+const NAMES_KEPT: u8 = 10;
+
+/// An address of its own for each host that phones look up. An app may send requests for one host on its connection to another, if
+/// both have the same address (HTTP/2, RFC 9113 9.1.1): those for a target would go out unread. All hosts, not only targets: a host
+/// may become one while the app still has its address, or has already begun to share.
+pub struct Names(Mutex<Given>);
+
+struct Given {
+    addresses: HashMap<String, u32>,
+    hosts: HashMap<u32, String>,
+    next: u32,
+}
+
+impl Default for Names {
+    fn default() -> Self {
+        // Not the same ones after a restart: a phone may still have those, for other hosts.
+        let next = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |t| t.subsec_micros() % NAMES_MAX);
+        Self(Mutex::new(Given { addresses: HashMap::new(), hosts: HashMap::new(), next }))
+    }
+}
+
+impl Names {
+    fn address(&self, host: String) -> Ipv4Addr {
+        let mut given = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = given.addresses.get(&host).copied().unwrap_or_else(|| {
+            let at = given.next;
+            given.next = (at + 1) % NAMES_MAX;
+            // All given out: the one given first has a new host.
+            if let Some(old) = given.hosts.insert(at, host.clone()) {
+                given.addresses.remove(&old);
+            }
+            given.addresses.insert(host, at);
+            at
+        });
+        Ipv4Addr::from(NAMES + at)
+    }
+
+    /// None: not one of these addresses. Some(None): one that isn't given out.
+    fn host(&self, address: IpAddr) -> Option<Option<String>> {
+        let IpAddr::V4(v4) = address else { return None };
+        let at = u32::from(v4).checked_sub(NAMES).filter(|at| *at < NAMES_MAX)?;
+        Some(self.0.lock().unwrap_or_else(PoisonError::into_inner).hosts.get(&at).cloned())
+    }
+
+    /// The resolver's `answer` as it goes to the phone.
+    fn answer(&self, query: &[u8], answer: Vec<u8>) -> Vec<u8> {
+        dns_found(query, &answer).and_then(|host| dns_address(query, self.address(host), NAMES_KEPT)).unwrap_or(answer)
+    }
+}
 
 thread_local! {
     /// Decrypt/encrypt scratch space, reused for every datagram on this thread.
@@ -40,7 +95,7 @@ pub fn dns_upstream(resolv_conf: &str) -> SocketAddr {
     resolv_conf
         .lines()
         .filter_map(|l| l.trim().strip_prefix("nameserver"))
-        .find_map(|ip| ip.trim().parse::<std::net::IpAddr>().ok())
+        .find_map(|ip| ip.trim().parse::<IpAddr>().ok())
         .map_or_else(|| SocketAddr::from(([1, 1, 1, 1], 53)), |ip| SocketAddr::new(ip, 53))
 }
 
@@ -334,8 +389,8 @@ impl WgCore {
     }
 
     /// The peer that owns a tunnel address, and what tells when it is removed.
-    fn owner(&self, address: std::net::IpAddr) -> Option<(String, watch::Receiver<()>)> {
-        self.peers().iter().find(|p| std::net::IpAddr::V4(p.address) == address).map(|p| (p.name.clone(), p.here.subscribe()))
+    fn owner(&self, address: IpAddr) -> Option<(String, watch::Receiver<()>)> {
+        self.peers().iter().find(|p| IpAddr::V4(p.address) == address).map(|p| (p.name.clone(), p.here.subscribe()))
     }
 
     /// Since when a peer has been served, and its last handshake, if there was one. None: this daemon doesn't serve it, under
@@ -459,7 +514,7 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
                     crate::log::out(format!("  wireguard now serves {} peer(s)", core.peers().len()));
                 }
                 if followed.is_err() && readable {
-                    crate::log::err("wireguard: a peer file can't be read, so a new phone may not get in: fault-proxy wg peer list".to_string());
+                    crate::log::err("wireguard: a peer file can't be read, so a new phone may not get in: zesty-fault-proxy wg peer list".to_string());
                 }
                 readable = followed.is_ok();
                 for (to, d) in core.tick() {
@@ -474,7 +529,7 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
             IpStackStream::Tcp(tcp) => {
                 let Some((peer, removed)) = core.owner(tcp.local_addr().ip()) else { continue };
                 if tcp.peer_addr().port() == 53 {
-                    tokio::spawn(until_removed(removed, dns_tcp(tcp, resolver())));
+                    tokio::spawn(until_removed(removed, dns_tcp(tcp, resolver(), shared.clone())));
                     continue;
                 }
                 let client = Client { source: tcp.local_addr().ip(), wireguard_peer: Some(peer), port: None };
@@ -487,7 +542,7 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
             }
             IpStackStream::Udp(udp) if udp.peer_addr().port() == 53 => {
                 let Some((_, removed)) = core.owner(udp.local_addr().ip()) else { continue };
-                tokio::spawn(until_removed(removed, dns(udp, resolver)));
+                tokio::spawn(until_removed(removed, dns(udp, resolver, shared.clone())));
             }
             _ => {} // other UDP (QUIC) and ICMP are dropped: apps fall back to TCP
         }
@@ -508,7 +563,7 @@ fn resolver() -> SocketAddr {
     dns_upstream(&std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default())
 }
 
-async fn dns(mut udp: impl AsyncRead + AsyncWrite + Unpin, resolver: impl Fn() -> SocketAddr) {
+async fn dns(mut udp: impl AsyncRead + AsyncWrite + Unpin, resolver: impl Fn() -> SocketAddr, shared: Arc<Shared>) {
     let mut buf = vec![0u8; 4096];
     while let Ok(Ok(n)) = timeout(Duration::from_secs(10), udp.read(&mut buf)).await {
         if n == 0 {
@@ -516,7 +571,7 @@ async fn dns(mut udp: impl AsyncRead + AsyncWrite + Unpin, resolver: impl Fn() -
         }
         let query = &buf[..n];
         let answer = match dns_own_answer(query) {
-            None => ask(query, resolver()).await,
+            None => ask(query, resolver()).await.map(|a| shared.names.answer(query, a)),
             own => own,
         };
         if let Some(a) = answer.and_then(|a| fits(query, a)) {
@@ -541,7 +596,7 @@ fn fits(query: &[u8], answer: Vec<u8>) -> Option<Vec<u8>> {
 }
 
 /// DNS over TCP, for the long answers: every message has its length in front.
-async fn dns_tcp(mut phone: impl AsyncRead + AsyncWrite + Unpin, resolver: SocketAddr) -> std::io::Result<()> {
+async fn dns_tcp(mut phone: impl AsyncRead + AsyncWrite + Unpin, resolver: SocketAddr, shared: Arc<Shared>) -> std::io::Result<()> {
     async fn message(io: &mut (impl AsyncRead + Unpin)) -> std::io::Result<Vec<u8>> {
         timeout(Duration::from_secs(10), async {
             let mut m = vec![0; usize::from(io.read_u16().await?)];
@@ -562,7 +617,7 @@ async fn dns_tcp(mut phone: impl AsyncRead + AsyncWrite + Unpin, resolver: Socke
                     none => none.insert(timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(resolver)).await??),
                 };
                 resolver.write_all(&framed(&query)).await?;
-                message(resolver).await?
+                shared.names.answer(&query, message(resolver).await?)
             }
         };
         phone.write_all(&framed(&answer)).await?;
@@ -603,7 +658,7 @@ async fn tcp_stream(mut phone: ipstack::IpStackTcpStream, shared: Arc<Shared>, c
 
 /// Where a phone's TCP connection to `dst` goes: decrypted (a target's TLS, or a CONNECT to one) or tunnelled
 /// unread. Generic over the stream so it can be tested without a tunnel.
-async fn route_stream<S>(mut phone: S, mut dst: SocketAddr, shared: Arc<Shared>, client: Client, started: Instant) -> Result<()>
+async fn route_stream<S>(mut phone: S, dst: SocketAddr, shared: Arc<Shared>, client: Client, started: Instant) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + proxy::Linger + Unpin + Send + 'static,
 {
@@ -612,15 +667,27 @@ where
     // Peek: a CONNECT (a Wi-Fi HTTP proxy still set on the phone) and/or a TLS ClientHello, read until either is
     // whole (a hello split across packets is still read for its name), within a size and time bound.
     let mut head = read_head(&mut phone, Vec::new()).await?;
-    let mut host: Option<String> = None;
-    if let Some((target, port, used)) = parse_connect(&head) {
+    let mut port = dst.port();
+    let mut host = None;
+    if let Some((target, to, used)) = parse_connect(&head) {
         phone.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
-        dst = tokio::net::lookup_host((target.as_str(), port)).await?.next().context("CONNECT target did not resolve")?;
-        host = Some(target);
+        port = to;
         head.drain(..used);
         head = read_head(&mut phone, head).await?;
+        host = Some(target);
     }
-    let tunnel = Tunnel { host: host.clone().unwrap_or_else(|| dst.ip().to_string()), connect: host, plain: false, port: dst.port(), started };
+    let dialled = host.as_ref().map_or(Ok(dst.ip()), |h| h.parse());
+    if let Some(given) = dialled.ok().and_then(|ip| shared.names.host(ip)) {
+        // Not given out by this run: nobody knows any more where the app pointed. Its hello may say one name for another server.
+        let Some(known) = given else {
+            let reason = "it goes to an address that the phone got before zesty-fault-proxy was restarted: the app has to look the host up again";
+            let flow = crate::flows::NewFlow { host: dst.ip().to_string(), port: (port != 443).then_some(port), outcome: "refused".into(), reason: Some(reason.into()), ..Default::default() };
+            shared.record(shared.pick(&client, None), flow, started);
+            return Ok(());
+        };
+        host = Some(known);
+    }
+    let tunnel = Tunnel { host: host.clone().unwrap_or_else(|| dst.ip().to_string()), connect: host, plain: false, port, started };
     tunnel.route(phone, head, Some(dst), shared, client, visit).await
 }
 
@@ -672,14 +739,272 @@ mod tests {
 
     /// A phone's connection to `dst`, with `doc` in the default session.
     fn phone_to(dst: SocketAddr, doc: &str) -> (tokio::io::DuplexStream, Arc<Shared>, tokio::task::JoinHandle<Result<()>>) {
+        let shared = shared(doc);
+        let (client, routed) = phone_on(&shared, dst);
+        (client, shared, routed)
+    }
+
+    fn shared(doc: &str) -> Arc<Shared> {
         let ca = Arc::new(crate::ca::Ca::from_pem(&crate::ca::generate_pem("wg plain test CA").unwrap()).unwrap());
         let config = proxy::ProxyConfig { allow_private_tunnels: true, ..Default::default() };
+        shared_by(doc, ca, config, &rama::graceful::Scope::new())
+    }
+
+    fn shared_by(doc: &str, ca: Arc<crate::ca::Ca>, config: proxy::ProxyConfig, scope: &rama::graceful::Scope) -> Arc<Shared> {
         let sessions = crate::sessions::Sessions::new(&crate::rules::parse(doc).unwrap(), 1, Instant::now()).unwrap();
-        let shared = Arc::new(Shared::new(sessions, ca, config, rama::graceful::Scope::new().clone_weak()));
+        Arc::new(Shared::new(sessions, ca, config, scope.clone_weak()))
+    }
+
+    fn phone_on(shared: &Arc<Shared>, dst: SocketAddr) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<Result<()>>) {
         let (client, phone_io) = tokio::io::duplex(64 * 1024);
         let phone = Client { source: "10.66.0.2".parse().unwrap(), wireguard_peer: Some("pixel".into()), port: None };
-        let routed = tokio::spawn(route_stream(phone_io, dst, shared.clone(), phone, Instant::now()));
-        (client, shared, routed)
+        (client, tokio::spawn(route_stream(phone_io, dst, shared.clone(), phone, Instant::now())))
+    }
+
+    fn a_query(host: &str) -> Vec<u8> {
+        let labels = host.split('.').flat_map(|l| [&[l.len() as u8], l.as_bytes()].concat());
+        [7, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0].into_iter().chain(labels).chain([0, 0, 1, 0, 1]).collect()
+    }
+
+    /// What a phone gets for `host` when the resolver says `real`.
+    async fn look_up(shared: &Arc<Shared>, host: &str, real: [u8; 4]) -> Ipv4Addr {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let to = server.local_addr().unwrap();
+        let (mut phone, io) = tokio::io::duplex(4096);
+        tokio::spawn(dns(io, move || to, shared.clone()));
+        let query = a_query(host);
+        phone.write_all(&query).await.unwrap();
+        let mut buf = [0; 512];
+        let (n, from) = timeout(Duration::from_secs(5), server.recv_from(&mut buf)).await.expect("asked").unwrap();
+        assert_eq!(buf[..n], query);
+        server.send_to(&dns_address(&query, real.into(), 200).unwrap(), from).await.unwrap();
+        let n = timeout(Duration::from_secs(5), phone.read(&mut buf)).await.expect("answered").unwrap();
+        Ipv4Addr::from(<[u8; 4]>::try_from(&buf[n - 4..n]).unwrap())
+    }
+
+    fn target(shared: &Shared, host: &str) {
+        let lane = crate::rules::parse(&format!("version: 1\ntargets: [{host}]\n")).unwrap();
+        shared.sessions.lock().unwrap().create("lane", Default::default(), &lane, None, Instant::now()).unwrap();
+        shared.retarget();
+    }
+
+    /// The first line of the answer to a write sent to `host` over TLS that zesty-fault-proxy ends.
+    async fn write_to(shared: &Shared, client: tokio::io::DuplexStream, host: &'static str) -> String {
+        let mut tls = timeout(Duration::from_secs(5), handshake_as(&shared.ca, client, host)).await.unwrap().expect("decrypted");
+        tls.write_all(format!("POST /pay HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+        let mut reply = [0; 12];
+        tls.read_exact(&mut reply).await.unwrap();
+        String::from_utf8_lossy(&reply).into()
+    }
+
+    #[tokio::test]
+    async fn a_write_to_a_target_does_not_travel_on_the_connection_to_a_host_with_the_same_address() {
+        // 127.0.0.1 stays as it is, so there both hosts have one address: what an app does then is what this is about.
+        for (real, shares) in [([127, 0, 0, 1], true), ([203, 0, 113, 5], false)] {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = backend.local_addr().unwrap().port();
+            let shared = shared(TARGET);
+            let (img, api) = (look_up(&shared, "localhost", real).await, look_up(&shared, "api.example.com", real).await);
+            assert_eq!((look_up(&shared, "LOCALHOST", real).await, look_up(&shared, "api.example.com", real).await), (img, api), "each keeps its own");
+            let (mut open, _) = phone_on(&shared, (img, port).into());
+            let mut sent = tls_hello("localhost");
+            open.write_all(&sent).await.unwrap();
+            let (mut server, _) = timeout(Duration::from_secs(5), backend.accept()).await.expect("passed on").unwrap();
+            // As OkHttp does it: on the connection that is there, if it goes to the same address.
+            if img == api {
+                open.write_all(b"POST /pay").await.unwrap();
+                sent.extend(b"POST /pay");
+            } else {
+                let (client, _) = phone_on(&shared, (api, port).into());
+                assert_eq!(write_to(&shared, client, "api.example.com").await, "HTTP/1.1 403");
+            }
+            drop(open);
+            let mut got = Vec::new();
+            timeout(Duration::from_secs(5), server.read_to_end(&mut got)).await.unwrap().unwrap();
+            assert_eq!((got, img == api), (sent, shares));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_keeps_its_address_when_it_becomes_a_target_and_when_the_session_ends() {
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = backend.local_addr().unwrap().port();
+        let shared = shared("version: 1\n");
+        let (host, other) = (look_up(&shared, "localhost", [203, 0, 113, 5]).await, look_up(&shared, "other.example", [203, 0, 113, 5]).await);
+        assert_ne!(host, other, "before anybody targets it, so nothing is shared when somebody does");
+        // Its connection doesn't say whose it is: the address does.
+        let (mut before, routed) = phone_on(&shared, (host, port).into());
+        before.write_all(b"NICK someone\r\n").await.unwrap();
+        timeout(Duration::from_secs(5), backend.accept()).await.expect("passed on").unwrap();
+        // Its row comes a moment after the server has accepted.
+        let row = async { while shared.sessions.lock().unwrap().get("default").unwrap().flows.list().is_empty() { tokio::time::sleep(Duration::from_millis(5)).await } };
+        timeout(Duration::from_secs(5), row).await.expect("a row");
+        assert_eq!(only_flow(&shared).host, "localhost");
+        target(&shared, "localhost");
+        timeout(Duration::from_secs(2), routed).await.expect("closed").unwrap().unwrap();
+        // The app still has the address.
+        let (client, _) = phone_on(&shared, (host, port).into());
+        assert_eq!(write_to(&shared, client, "localhost").await, "HTTP/1.1 403");
+        shared.sessions.lock().unwrap().end("lane").unwrap();
+        let (mut after, _) = phone_on(&shared, (host, port).into());
+        after.write_all(&tls_hello("localhost")).await.unwrap();
+        drop(after);
+        assert_eq!(received(&backend).await, Some(tls_hello("localhost")), "the real host, unread");
+        // The same through a proxy that is still set on the phone.
+        let (mut proxied, _) = phone_on(&shared, "192.0.2.1:8080".parse().unwrap());
+        proxied.write_all(format!("CONNECT {host}:{port} HTTP/1.1\r\n\r\nNICK someone\r\n").as_bytes()).await.unwrap();
+        proxied.read_exact(&mut [0; 39]).await.unwrap();
+        drop(proxied);
+        assert_eq!(received(&backend).await.as_deref(), Some(&b"NICK someone\r\n"[..]));
+    }
+
+    /// An app that tests a staging server under the real name: by an address of its own choice, or by looking up the one and saying the other.
+    #[tokio::test]
+    async fn a_connection_that_is_read_goes_where_the_app_pointed_and_never_to_the_real_host_instead() {
+        const REAL: &str = "version: 1\ntargets: [real.invalid]\nallow_writes: [{ method: POST, path: /pay }]\n";
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = backend.local_addr().unwrap().port();
+        let ca = Arc::new(crate::ca::Ca::from_pem(&crate::ca::generate_pem("wg staging test CA").unwrap()).unwrap());
+        let scope = rama::graceful::Scope::new();
+        let open = shared_by(REAL, ca.clone(), proxy::ProxyConfig { allow_private_tunnels: true, ..Default::default() }, &scope);
+        let (staging, real) = (look_up(&open, "localhost", [203, 0, 113, 5]).await, look_up(&open, "real.invalid", [203, 0, 113, 6]).await);
+        for (dialled, arrives) in [(Ipv4Addr::LOCALHOST, true), (staging, true), (real, false)] {
+            let (client, _) = phone_on(&open, (dialled, port).into());
+            let ca = ca.clone();
+            let app = tokio::spawn(async move {
+                let mut tls = handshake_as(&ca, client, "real.invalid").await.expect("read: our certificate");
+                tls.write_all(b"POST /pay HTTP/1.1\r\nHost: real.invalid\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+                let mut reply = [0; 12];
+                let _ = tls.read_exact(&mut reply).await;
+                String::from_utf8_lossy(&reply).into_owned()
+            });
+            if arrives {
+                let (mut server, _) = timeout(Duration::from_secs(5), backend.accept()).await.expect("it arrives where the app pointed").unwrap();
+                let head = read_head(&mut server, Vec::new()).await.unwrap();
+                assert_eq!(tls_sni(&head).as_deref(), Some("real.invalid"), "{dialled}: its certificate is asked for by the real name");
+            } else {
+                assert_eq!(timeout(Duration::from_secs(20), app).await.unwrap().unwrap(), "HTTP/1.1 502", "the name itself: nobody has it");
+                assert_eq!(received(&backend).await, None);
+            }
+        }
+        // A private address that the app chose is none that a tunnel may reach, before any rule is asked.
+        let rule = "rules: [{ match: { path: /** }, forward: { to: 'http://127.0.0.1:1' } }]\n";
+        let shut = shared_by(&format!("{REAL}{rule}"), ca, proxy::ProxyConfig::default(), &scope);
+        let (mut client, routed) = phone_on(&shut, (Ipv4Addr::LOCALHOST, port).into());
+        client.write_all(&tls_hello("real.invalid")).await.unwrap();
+        timeout(Duration::from_secs(5), routed).await.expect("closed").unwrap().unwrap();
+        let row = only_flow(&shut);
+        assert!(row.outcome == "refused" && row.reason.as_deref().is_some_and(|r| r.contains("names real.invalid, but it goes to 127.0.0.1")), "{row:?}");
+        assert_eq!(received(&backend).await, None);
+        // Unless a person names it.
+        let named = shared_by(&REAL.replace("[real.invalid]", "[real.invalid, 127.0.0.1]"), shut.ca.clone(), proxy::ProxyConfig::default(), &scope);
+        let (client, _) = phone_on(&named, (Ipv4Addr::LOCALHOST, port).into());
+        let its = named.clone();
+        let app = tokio::spawn(async move { write_to(&its, client, "real.invalid").await });
+        let (mut server, _) = timeout(Duration::from_secs(5), backend.accept()).await.expect("it arrives").unwrap();
+        assert_eq!(tls_sni(&read_head(&mut server, Vec::new()).await.unwrap()).as_deref(), Some("real.invalid"));
+        app.abort();
+        // That one, and no other private address.
+        let (mut client, routed) = phone_on(&named, "192.168.255.254:443".parse().unwrap());
+        client.write_all(&tls_hello("real.invalid")).await.unwrap();
+        timeout(Duration::from_secs(5), routed).await.expect("closed").unwrap().unwrap();
+        let rows = named.sessions.lock().unwrap().get("default").unwrap().flows.list();
+        assert!(rows.iter().any(|r| r.outcome == "refused" && r.host == "real.invalid" && r.reason.as_deref().is_some_and(|r| r.contains("192.168.255.254"))), "{rows:?}");
+    }
+
+    /// A company's own DNS: the target's name has a private address. The phone got one of ours for it, or still has the real one.
+    #[tokio::test]
+    async fn a_target_whose_name_has_a_private_address_is_reached() {
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = backend.local_addr().unwrap().port();
+        let ca = Arc::new(crate::ca::Ca::from_pem(&crate::ca::generate_pem("wg own DNS test CA").unwrap()).unwrap());
+        let scope = rama::graceful::Scope::new();
+        let shared = shared_by("version: 1\ntargets: [localhost]\nallow_writes: [{ method: POST, path: /pay }]\n", ca, proxy::ProxyConfig::default(), &scope);
+        let ours = look_up(&shared, "localhost", [192, 168, 1, 20]).await;
+        assert_eq!(ours.octets()[0], 198);
+        for dialled in [ours, Ipv4Addr::LOCALHOST] {
+            let (client, _) = phone_on(&shared, (dialled, port).into());
+            let its = shared.clone();
+            let app = tokio::spawn(async move { write_to(&its, client, "localhost").await });
+            let (mut server, _) = timeout(Duration::from_secs(5), backend.accept()).await.unwrap_or_else(|_| panic!("{dialled}: it doesn't arrive")).unwrap();
+            assert_eq!(tls_sni(&read_head(&mut server, Vec::new()).await.unwrap()).as_deref(), Some("localhost"));
+            app.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_address_from_before_a_restart_leads_nowhere_whatever_the_connection_names() {
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = SocketAddr::from((Ipv4Addr::new(198, 19, 255, 255), backend.local_addr().unwrap().port()));
+        // A host that nobody reads, one that is read (it may have been a staging server's address), and none.
+        for sent in [tls_hello("localhost"), tls_hello("api.example.com"), b"NICK someone\r\n".to_vec()] {
+            let (mut client, shared, routed) = phone_to(to, TARGET);
+            client.write_all(&sent).await.unwrap();
+            timeout(Duration::from_secs(2), routed).await.expect("closed").unwrap().unwrap();
+            let row = only_flow(&shared);
+            assert!(row.outcome == "refused" && row.reason.as_deref().is_some_and(|r| r.contains("before zesty-fault-proxy was restarted")), "{row:?}");
+        }
+        assert_eq!(received(&backend).await, None);
+    }
+
+    #[test]
+    fn addresses_run_out_only_for_the_host_that_had_its_first() {
+        let names = Names::default();
+        for (address, ours) in [("198.17.255.255", false), ("198.18.0.0", true), ("198.19.255.255", true), ("198.20.0.0", false), ("::1", false)] {
+            assert_eq!(names.host(address.parse().unwrap()).is_some(), ours, "{address}");
+        }
+        names.0.lock().unwrap().next = NAMES_MAX - 1;
+        let (last, first) = (names.address("a".into()), names.address("b".into()));
+        assert_eq!((last, first), (Ipv4Addr::new(198, 19, 255, 255), Ipv4Addr::new(198, 18, 0, 0)));
+        names.0.lock().unwrap().next = NAMES_MAX - 1;
+        assert_eq!(names.address("c".into()), last);
+        assert_eq!((names.host(last.into()), names.host(first.into())), (Some(Some("c".into())), Some(Some("b".into()))));
+        assert_eq!(names.address("b".into()), first);
+        assert_ne!(names.address("a".into()), last, "a new one: that is somebody else's now");
+    }
+
+    #[test]
+    fn only_an_answer_with_an_address_elsewhere_gets_one_of_ours() {
+        let query = a_query("api.example.com");
+        // Each record: its name as a pointer to the question, its type, and its data.
+        let answer = |code: u8, records: &[(u8, &[u8])]| {
+            let mut a = query.clone();
+            (a[2], a[3], a[7]) = (0x81, 0x80 + code, records.len() as u8);
+            for (kind, data) in records {
+                a.extend([0xc0, 12, 0, *kind, 0, 1, 0, 0, 1, 0, 0, data.len() as u8]);
+                a.extend(*data);
+            }
+            a
+        };
+        let cname = (5, &[3, b'c', b'd', b'n', 0xc0, 16][..]);
+        let names = Names::default();
+        for (code, records, ours) in [
+            (0, &[(1, &[203, 0, 113, 5][..])][..], true),
+            (0, &[cname, (1, &[203, 0, 113, 5])], true),
+            (0, &[(1, &[0, 0, 0, 0]), (1, &[10, 0, 0, 5])], true),
+            (0, &[(1, &[0, 0, 0, 0])], false),
+            (0, &[(1, &[127, 0, 0, 1])], false),
+            (0, &[cname], false),
+            (0, &[], false),
+            (3, &[], false),
+        ] {
+            let real = answer(code, records);
+            let got = names.answer(&query, real.clone());
+            if ours {
+                assert_eq!(got, dns_address(&query, names.address("api.example.com".into()), NAMES_KEPT).unwrap());
+            } else {
+                assert_eq!(got, real);
+            }
+        }
+        // Cut short anywhere: as it came. And a question for something else is not about an address.
+        let whole = answer(0, &[cname, (1, &[203, 0, 113, 5])]);
+        for n in 0..whole.len() {
+            assert_eq!(names.answer(&query, whole[..n].to_vec()), whole[..n], "{n}");
+        }
+        let mut text = query.clone();
+        let kind = text.len() - 3;
+        text[kind] = 16;
+        assert_eq!(names.answer(&text, whole.clone()), whole);
     }
 
     fn only_flow(shared: &Shared) -> crate::flows::Flow {
@@ -1004,6 +1329,10 @@ mod tests {
     }
 
     async fn handshake(ca: &crate::ca::Ca, client_io: tokio::io::DuplexStream) -> std::io::Result<tokio_rustls::client::TlsStream<tokio::io::DuplexStream>> {
+        handshake_as(ca, client_io, "api.example.com").await
+    }
+
+    async fn handshake_as(ca: &crate::ca::Ca, client_io: tokio::io::DuplexStream, host: &'static str) -> std::io::Result<tokio_rustls::client::TlsStream<tokio::io::DuplexStream>> {
         use tokio_rustls::rustls::{self, pki_types::ServerName};
         let mut roots = rustls::RootCertStore::empty();
         roots.add(ca.cert_der().to_vec().into()).unwrap();
@@ -1012,7 +1341,7 @@ mod tests {
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        tokio_rustls::TlsConnector::from(Arc::new(config)).connect(ServerName::try_from("api.example.com").unwrap(), client_io).await
+        tokio_rustls::TlsConnector::from(Arc::new(config)).connect(ServerName::try_from(host).unwrap(), client_io).await
     }
 
     /// A real TLS client whose bytes reach the router in 20-byte pieces, 10 ms apart, as a phone's split packets
@@ -1046,7 +1375,7 @@ mod tests {
             let down = tokio::io::copy(&mut b_read, &mut a_write);
             let _ = tokio::join!(up, down);
         });
-        let dst: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let dst: SocketAddr = "203.0.113.5:443".parse().unwrap();
         let phone = Client { source: "10.66.0.2".parse().unwrap(), wireguard_peer: Some("pixel".into()), port: None };
         tokio::spawn(route_stream(phone_io, dst, shared.clone(), phone, Instant::now()));
         let handshake = handshake(&ca, client_io);
@@ -1062,7 +1391,7 @@ mod tests {
         let now = Arc::new(Mutex::new(home.local_addr().unwrap()));
         let (mut phone, io) = tokio::io::duplex(4096);
         let set = now.clone();
-        tokio::spawn(dns(io, move || *set.lock().unwrap()));
+        tokio::spawn(dns(io, move || *set.lock().unwrap(), shared("version: 1\n")));
         // Asked over the same socket all along, as a phone may.
         for (server, answer) in [(&home, 1), (&office, 2)] {
             *now.lock().unwrap() = server.local_addr().unwrap();
@@ -1086,9 +1415,10 @@ mod tests {
         let cut = fits(&query(16), vec![1; most + 1]).unwrap();
         assert_eq!((&cut[..12], &cut[12..]), (&[7, 7, 0x83, 0x80, 0, 1, 0, 0, 0, 0, 0, 0][..], &query(16)[12..]), "truncated, and nothing else");
 
+        let shared = shared("version: 1\n");
         let resolver = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (mut phone, io) = tokio::io::duplex(64 * 1024);
-        tokio::spawn(dns_tcp(io, resolver.local_addr().unwrap()));
+        tokio::spawn(dns_tcp(io, resolver.local_addr().unwrap(), shared.clone()));
         let ask = async |phone: &mut tokio::io::DuplexStream, kind: u8| {
             let q = query(kind);
             phone.write_all(&[&(q.len() as u16).to_be_bytes()[..], &q].concat()).await.unwrap();
@@ -1108,11 +1438,16 @@ mod tests {
                 assert_eq!(q, query(16));
                 sock.write_all(&[&3000u16.to_be_bytes()[..], &[9; 3000]].concat()).await.unwrap();
             }
+            let mut q = vec![0; usize::from(sock.read_u16().await.unwrap())];
+            sock.read_exact(&mut q).await.unwrap();
+            let a = dns_address(&q, Ipv4Addr::new(203, 0, 113, 5), 200).unwrap();
+            sock.write_all(&[&(a.len() as u16).to_be_bytes()[..], &a].concat()).await.unwrap();
         };
         let asks = async {
             for _ in 0..2 {
                 assert_eq!(ask(&mut phone, 16).await, [9; 3000]);
             }
+            assert_eq!(ask(&mut phone, 1).await, dns_address(&query(1), shared.names.address("long.test".into()), NAMES_KEPT).unwrap(), "ours here too");
         };
         timeout(Duration::from_secs(5), async { tokio::join!(answers, asks) }).await.unwrap();
     }

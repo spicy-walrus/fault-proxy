@@ -358,7 +358,7 @@ pub async fn list(shared: &Shared, main: SocketAddr, now: Instant) -> Result<Vec
 
     let sessions = shared.sessions.lock().map_err(|_| anyhow::anyhow!("sessions lock poisoned"))?;
     // Once, not for every row: requests wait for this lock.
-    let live: BTreeSet<u16> = sessions.list(now).iter().filter_map(|s| s.client.port).chain([main.port()]).collect();
+    let live: BTreeSet<u16> = sessions.iter().filter_map(|s| s.client.port).chain([main.port()]).collect();
     let by_port = |source: IpAddr, port: u16| live.contains(&port).then(|| sessions.pick(&Client { source, wireguard_peer: None, port: Some(port) }, None));
 
     let mut out: Vec<Device> = Vec::new();

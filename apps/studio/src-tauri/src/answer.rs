@@ -275,6 +275,7 @@ pub async fn stop_keeping(client: &Client, faults: &Faults) {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
@@ -392,7 +393,7 @@ mod tests {
             (json!({"method": "DELETE", "was": 403}), false, true),
             (json!({"method": "POST", "was": 403, "status": 200}), true, true),
         ] {
-            let (made, requests) = answered(vec![flow(change["method"].as_str().unwrap_or("GET"), "/v1/bills"), (404, json!({})), (200, json!({})), (201, json!({"arm": 7}))], async |c| change_in(&c, &Faults::default(), "phone", 3, wanted(change.clone())).await);
+            let (made, requests) = answered(vec![flow(change["method"].as_str().unwrap_or("GET"), "/v1/bills"), (404, json!({})), (200, json!({"capture_bodies": false})), (201, json!({"arm": 7}))], async |c| change_in(&c, &Faults::default(), "phone", 3, wanted(change.clone())).await);
             let made = made.unwrap();
             assert_eq!((made.wanted.once, matches!(made.wanted.fault, Fault::Answer { edits: 0, instead: i, .. } if i == instead)), (once, true), "{change}");
             assert!(!requests[3].contains("\"body\""), "{}", requests[3]);
@@ -417,7 +418,7 @@ mod tests {
     /// The daemon's own words, so that a change to them fails here.
     #[test]
     fn the_daemons_refusals_are_understood() {
-        use fault_proxy::{capture::Captured, change::rule, engine::Engine, flows, rules::Document};
+        use fault_proxy::{capture::{Captured, redact_json}, change::rule, engine::Engine, flows, rules::Document};
         let start = std::time::Instant::now();
         let mut log = flows::FlowLog::default();
         let mut flow = |method: &str| {
@@ -425,7 +426,8 @@ mod tests {
             log.get(id).unwrap()
         };
         let (get, post) = (flow("GET"), flow("POST"));
-        let kept = |body: Value| Captured { flow: 1, host: "h".into(), method: "GET".into(), path: "/p".into(), status: 200, body, redacted: vec![] };
+        // Kept as the daemon keeps it: only its masking makes such a body.
+        let kept = |body: Value| Captured { flow: 1, host: "h".into(), method: "GET".into(), path: "/p".into(), status: 200, body: redact_json(body.to_string().as_bytes(), &[]).unwrap().0, redacted: vec![] };
 
         let body = json!({"a/b": ["x", {"card": "[redacted]"}], "mail": "[redacted]"});
         let refused = rule(&post, Some(&kept(body.clone())), Some(body), None, true).unwrap_err();
@@ -480,7 +482,7 @@ mod tests {
         // 404: the session is gone.
         for (status, turn, sent, left) in [(200, Some(5), 1, 0), (404, Some(5), 1, 0), (500, Some(5), 1, 1), (200, None, 0, 0)] {
             let faults = Faults::default();
-            let (kept, requests) = answered(vec![(status, json!({}))], async |c| {
+            let (kept, requests) = answered(vec![(status, json!({"capture_bodies": false}))], async |c| {
                 faults.journal().keeping(Kept { control: c.addr, session: "phone".into(), turn });
                 faults.journal().keeping(Kept { control: "127.0.0.1:1".parse().unwrap(), session: "phone".into(), turn: Some(4) });
                 crate::undo_all(&c, &faults, Duration::from_secs(5), &Default::default()).await;

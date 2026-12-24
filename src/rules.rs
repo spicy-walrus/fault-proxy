@@ -58,6 +58,24 @@ pub enum Methods {
     Many(Vec<String>),
 }
 
+impl Document {
+    /// What its `allow_writes` gives leave for, in words. A file may be somebody else's.
+    pub fn lets_through(&self) -> Option<String> {
+        let one = |a: &WriteAllowance| {
+            let method = match &a.method {
+                Methods::One(m) => m.clone(),
+                Methods::Many(all) => all.join(", "),
+            };
+            format!("{method} {}{}", a.host.as_deref().unwrap_or("any host it reads"), a.path)
+        };
+        const SHOWN: usize = 5;
+        let first: Vec<String> = self.allow_writes.iter().take(SHOWN).map(one).collect();
+        let more = self.allow_writes.len().saturating_sub(SHOWN);
+        let more = if more > 0 { format!(", and {more} more") } else { String::new() };
+        (!first.is_empty()).then(|| crate::log::tame(&format!("lets these writes reach the real API (allow_writes): {}{more}", first.join("; "))))
+    }
+}
+
 impl Methods {
     pub fn contains(&self, method: &str) -> bool {
         match self {
@@ -258,6 +276,7 @@ pub enum FailKind {
     Truncate,
     SlowBody,
     Malformed,
+    Cut, // only for a WebSocket: it opens, and is cut `after_ms` later
 }
 
 #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -272,6 +291,12 @@ pub struct Fail {
     pub bytes_per_sec: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_text: Option<String>,
+    /// For `cut`: this long after the WebSocket opened. Absent: at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_ms: Option<u64>,
+    /// For `cut`: close it properly, with this code. Absent: it breaks off, as when a network is lost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<u16>,
 }
 
 #[derive(schemars::JsonSchema, Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -505,7 +530,12 @@ fn check_rule(rule: &Rule, place: &str) -> Vec<String> {
             }
             std::iter::once(&r.answer).chain(&r.sequence).flat_map(check_answer).for_each(&mut say);
         }
-        Action::Fail(f) => check_fail(f).into_iter().for_each(&mut say),
+        Action::Fail(f) => {
+            check_fail(f).into_iter().for_each(&mut say);
+            if f.kind == FailKind::Cut && rule.matcher.method.as_ref().is_some_and(|ms| !crate::engine::methods(ms).iter().all(|m| m.eq_ignore_ascii_case(crate::engine::WEBSOCKET))) {
+                say("cut takes only WebSockets: leave method out".into());
+            }
+        }
         Action::Forward(fw) => check_forward(fw).into_iter().for_each(&mut say),
         Action::Block(b) if b.status.is_some_and(|s| !(400..=599).contains(&s)) => say("block.status is 400 to 599".into()),
         Action::Pass(false) => say("pass must be true".into()),
@@ -531,6 +561,9 @@ fn check_rule(rule: &Rule, place: &str) -> Vec<String> {
 /// The longest wait a rule can ask for: 10 minutes.
 pub const MAX_WAIT_MS: u64 = 600_000;
 
+/// The longest that a WebSocket is open before a rule cuts it.
+const MAX_CUT_MS: u64 = 3_600_000;
+
 fn check_fail(f: &Fail) -> Vec<String> {
     let mut out = Vec::new();
     if f.kind == FailKind::Truncate && f.after_bytes.is_none() {
@@ -545,11 +578,19 @@ fn check_fail(f: &Fail) -> Vec<String> {
     if f.for_ms.is_some_and(|ms| !(1..=MAX_WAIT_MS).contains(&ms)) {
         out.push(format!("fail.for_ms is 1 to {MAX_WAIT_MS} (10 minutes)"));
     }
+    if f.after_ms.is_some_and(|ms| ms > MAX_CUT_MS) {
+        out.push(format!("fail.after_ms is at most {MAX_CUT_MS} (an hour)"));
+    }
+    if let Some(code) = f.code.filter(|c| !matches!(c, 1000..=1003 | 1007..=1014 | 3000..=4999)) {
+        out.push(format!("fail.code: no close can carry {code}. Leave code out: the connection then just breaks, which apps see as 1006"));
+    }
     for (name, given, kind, word) in [
         ("after_bytes", f.after_bytes.is_some(), FailKind::Truncate, "truncate"),
         ("for_ms", f.for_ms.is_some(), FailKind::Hang, "hang"),
         ("bytes_per_sec", f.bytes_per_sec.is_some(), FailKind::SlowBody, "slow_body"),
         ("body_text", f.body_text.is_some(), FailKind::Malformed, "malformed"),
+        ("after_ms", f.after_ms.is_some(), FailKind::Cut, "cut"),
+        ("code", f.code.is_some(), FailKind::Cut, "cut"),
     ] {
         if given && f.kind != kind {
             out.push(format!("fail.{name} is only for kind {word}: take it out"));

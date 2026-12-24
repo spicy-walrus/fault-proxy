@@ -1,5 +1,5 @@
 //! A session's `no_cache` option (Charles calls it "No Caching"): the app can't answer a request from its cache
-//! or turn it into a `304`, so every request reaches fault-proxy and a rule meant for it can match.
+//! or turn it into a `304`, so every request reaches zesty-fault-proxy and a rule meant for it can match.
 
 use rama::http::{HeaderMap, HeaderValue, header};
 

@@ -3,7 +3,8 @@
   import type { RunHeader, RunsReply, SavedFlow, SavedRun } from "../../../adapters/npm/src/contract.ts";
   import Icon from "./Icon.svelte";
   import Outcome from "./Outcome.svelte";
-  import { armed, counted, none, path, since, ticket, title, verdict, wanted } from "./runs.ts";
+  import { settled } from "./socket.ts";
+  import { armed, counted, none, path, since, talked, ticket, title, verdict, wanted } from "./runs.ts";
 
   let all = $state.raw<RunsReply>();
   let run = $state.raw<SavedRun>();
@@ -58,8 +59,8 @@
   <h3>Where runs come from</h3>
   <p>A test, an agent or the command line saves them, not this window: a run is a session of its own, from its start to its end.</p>
   <ul class="how">
-    <li><strong>In the Terminal app:</strong> <code>fault-proxy session new my-run --save-run --label "Payment is declined" --port 0 --rules faults.yaml</code>
-      Send your app through the port that it shows, then end it with the run_id that it shows: <code>fault-proxy session end my-run --run-id RUN_ID</code></li>
+    <li><strong>In the Terminal app:</strong> <code>zesty-fault-proxy session new my-run --save-run --label "Payment is declined" --port 0 --rules faults.yaml</code>
+      Send your app through the port that it shows, then end it with the run_id that it shows: <code>zesty-fault-proxy session end my-run --run-id RUN_ID</code></li>
     <li><strong>In a test:</strong> <code>await fp.createSession("my-run", &#123; port: 0, saveRun: true, label: "Payment is declined" &#125;)</code></li>
     <li><strong>An agent</strong> does it when you ask it to save the run.</li>
   </ul>
@@ -95,6 +96,7 @@
             <li class={{ bad: !c.passed }}><Icon name={c.passed ? "check" : "x"} /><span>{c.name}<span class="sr">: {c.passed ? "passed" : "failed"}</span></span><small>wanted {wanted(c.expected, c.within_ms)}, was {c.count}</small></li>
           {/each}
         </ul>
+        {#if talked(run.header)}<p>{talked(run.header)}</p>{/if}
       {/if}
       {#if run.rules.length}
         <h3>What was armed</h3>
@@ -108,10 +110,10 @@
         <h3>Requests</h3>
         <table>
           <thead><tr><th>After</th><th>Outcome</th><th>Method</th><th>Path</th><th>Status</th></tr></thead>
-          <tbody>{#each run.flows.slice(0, ROWS) as f (f.id)}<tr><td>{since(f.at_ms)}</td><td><Outcome name={f.outcome} /></td><td>{f.method ?? "—"}</td><td>{path(f, run.rules)}</td><td>{f.status ?? "—"}</td></tr>{/each}</tbody>
+          <tbody>{#each run.flows.slice(0, ROWS) as f (f.id)}<tr><td>{since(f.at_ms)}</td><td><Outcome name={settled(f).outcome} /></td><td>{f.method ?? "—"}</td><td>{path(f, run.rules, run.flows)}</td><td>{f.status ?? "—"}</td></tr>{/each}</tbody>
         </table>
         {#if run.header.total > Math.min(ROWS, run.flows.length)}<p class="quiet">{Math.min(ROWS, run.flows.length)} of {run.header.total.toLocaleString("en")}.</p>{/if}
-        <p class="quiet">“path 1” is a path that zesty didn’t keep: it writes down only which were the same.</p>
+        <p class="quiet">A path with only a number is one that zesty didn’t keep. The same number is the same path.</p>
       {/if}
       <div class="more">{@render how()}</div>
     {/if}

@@ -6,7 +6,7 @@
 > results: [`spikes/wg-hello`](https://github.com/spicy-walrus/zesty-fault-proxy/tree/435a442/spikes/wg-hello), [`spikes/wg-relay`](https://github.com/spicy-walrus/zesty-fault-proxy/tree/435a442/spikes/wg-relay), no longer
 > kept in the repository.
 
-**Question:** can fault-proxy terminate WireGuard itself, so real phones send all their traffic through it
+**Question:** can zesty-fault-proxy terminate WireGuard itself, so real phones send all their traffic through it
 with no proxy settings — including apps that ignore the system proxy?
 
 **Timebox:** 3 focused days. **Output:** a throwaway binary, a short report, and a decision record.

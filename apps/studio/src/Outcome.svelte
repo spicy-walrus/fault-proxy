@@ -1,7 +1,7 @@
 <script lang="ts">
   import { outcome } from "./flows.ts";
 
-  let { name, pop = false, bare = false }: { name: string; pop?: boolean; bare?: boolean } = $props();
+  let { name, pop = false, bare = false, times = "" }: { name: string; pop?: boolean; bare?: boolean; /** How often, when one row stands for many. */ times?: string } = $props();
   const shown = $derived(outcome(name));
 </script>
 
@@ -41,12 +41,16 @@
         <path class="solid slowed" d="M12 1.800c2.600 3.400 4.600 5.900 5.500 8.200H6.500c.900-2.300 2.900-4.800 5.500-8.200Z" /><path class="line dripped" d="M6 14.500a6 6 0 0 0 12 0" />
       {:else if shown.shape === "halved"}
         <path class="solid served" d="M10.800 5.500v13a6.500 6.500 0 0 1 0-13Z" /><path class="line unchanged" d="M14.500 8.500l6 7M20.500 8.500l-6 7" />
+      {:else if shown.shape === "socket"}
+        <path class="line forwarded" d="M2 8h19M17 4l4 4-4 4M22 16H3M7 12l-4 4 4 4" />
+      {:else if shown.shape === "parted"}
+        <path class="line" d="M2 8h6M16 8h5M17.500 4.500 21 8l-3.500 3.500M22 16h-6M8 16H3M6.500 12.500 3 16l3.500 3.500" />
       {:else if shown.shape === "page"}
         <path class="solid served" d="M4.500 1.500h10L19.500 6.500v16h-15Z" /><path class="cut" d="M8.800 10.500l6.400 6.400M15.200 10.500l-6.400 6.400" />
       {/if}
     </svg>
   {/key}
-  {#if !bare}{shown.word}{/if}
+  {#if !bare}{shown.word}{times && ` · ${times}`}{/if}
 </span>
 
 <style>

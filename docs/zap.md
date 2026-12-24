@@ -1,19 +1,19 @@
 # Passive security checks with ZAP
 
 [ZAP](https://www.zaproxy.org) reads the traffic of a test run and reports weaknesses in it, such as a cookie without `HttpOnly` or a missing security header. It
-sits behind fault-proxy, so your app and your tests don't change:
+sits behind zesty-fault-proxy, so your app and your tests don't change:
 
 ```mermaid
 flowchart LR
-  A[Your app] --> Z[fault-proxy] --> P[ZAP] --> S[Your API]
+  A[Your app] --> Z[zesty-fault-proxy] --> P[ZAP] --> S[Your API]
 ```
 
-**Only use this against systems you have approval to test.** This setup only reads: it sends no attack. fault-proxy is not a scanner and won't become one.
-**Don't run active scans through this setup.** ZAP sits behind fault-proxy, so a request ZAP makes itself never meets the write block.
+**Only use this against systems you have approval to test.** This setup only reads: it sends no attack. zesty-fault-proxy is not a scanner and won't become one.
+**Don't run active scans through this setup.** ZAP sits behind zesty-fault-proxy, so a request ZAP makes itself never meets the write block.
 
 ## Set it up
 
-You need Docker. Use test accounts: [ZAP stores what fault-proxy doesn't](#what-zap-keeps). Work in an empty folder.
+You need Docker. Use test accounts: [ZAP stores what zesty-fault-proxy doesn't](#what-zap-keeps). Work in an empty folder.
 
 **1. Start ZAP,** in safe mode, without the add-ons that attack or crawl:
 
@@ -41,11 +41,11 @@ zap 'JSON/network/action/addPassThrough/?enabled=true&authority=%5E(%3F!api%5C.e
 
 That is `^(?!api\.example\.com(:\d+)?$).*$`, encoded: every host except `api.example.com`. Put your own host in it.
 
-**3. Start fault-proxy in front of it,** trusting ZAP's certificate:
+**3. Start zesty-fault-proxy in front of it,** trusting ZAP's certificate:
 
 ```sh
 zap OTHER/network/other/rootCaCert/ > zap-ca.pem
-fault-proxy serve --upstream-proxy 127.0.0.1:8080 --upstream-ca zap-ca.pem
+zesty-fault-proxy serve --upstream-proxy 127.0.0.1:8080 --upstream-ca zap-ca.pem
 ```
 
 **4. In a second terminal,** start a session as usual, with your API in `targets`, and run your app or tests through it.
@@ -70,13 +70,13 @@ Each finding is a hint to check, not proof of a hole.
 
 So a run full of faults checks little. For the best coverage, add a run without rules.
 
-**ZAP hides a bad server certificate.** It accepts any certificate from the API, even one that fault-proxy alone would refuse with a 502. Check certificates without ZAP.
+**ZAP hides a bad server certificate.** It accepts any certificate from the API, even one that zesty-fault-proxy alone would refuse with a 502. Check certificates without ZAP.
 
 If ZAP stops, forwarded requests get a 502 and the outcome `upstream-error`. Rules still answer. The chain is for the whole daemon, so every session goes through ZAP.
 
 ## What ZAP keeps
 
-ZAP writes whole requests and replies to its volume: `Authorization` and `Cookie` values, query strings, passwords in bodies and tokens in replies. fault-proxy keeps none of these on disk.
+ZAP writes whole requests and replies to its volume: `Authorization` and `Cookie` values, query strings, passwords in bodies and tokens in replies. zesty-fault-proxy keeps none of these on disk.
 Its HAR, saved runs and redaction change nothing in ZAP. Treat the volume, and any ZAP report, as secret.
 
 Between runs, start a new ZAP session. When you finish, delete the container and its volume:

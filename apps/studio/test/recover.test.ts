@@ -72,7 +72,7 @@ test("no story while it can still be served, or when it did nothing", () => {
   every.wanted.once = false;
   every.check!.rule!.remaining = null;
   assert.equal(story(every, start), undefined);
-  assert.equal(titles({ ...every, undone: true })![0], "Your app got a 503");
+  assert.deepEqual(titles({ ...every, undone: true }), ["Last, your app got a 503", "It hasn’t asked again since"]);
   assert.equal(story(armed(flow("rewrite-skipped", { status: 200 }), null, { kind: "answer", edits: 1, status: null, instead: false }), start), undefined);
 });
 
@@ -103,4 +103,19 @@ Request: GET /v1/accounts/{id}/bills
   literal.wanted.path = "/v1/accounts/1234567/bills";
   assert.ok(!ticket(literal, start)!.includes("1234567"));
   assert.equal(ticket(armed(null), start), undefined);
+});
+
+test("after a cut the question is whether the app came back, and the real server was there", () => {
+  const socket = (outcome: string, more: Partial<Flow> = {}) => flow(outcome, { method: "WEBSOCKET", path: "/live", status: 101, ...more });
+  const cut = (next: Flow | null) => armed(socket("failed:cut", { duration_ms: 3000, websocket: { up: 0, down: 2, closed_by: "rule" } }), next, { kind: "cut", ms: 3000 });
+  const back = story(cut(socket("websocket-open", { id: 10, rule: null, at_ms: 15_200 })), start)!;
+  assert.equal(back.title, "Did your app come back?");
+  assert.deepEqual(back.steps.map(s => s.title), ["Your app’s WebSocket was cut 3.0 s after it opened", "It came back after 1.2 s"]);
+  assert.ok(!JSON.stringify(back).includes("real API was not called"), "it opened at the real server");
+  assert.match(back.steps[1]!.detail, /This WebSocket is open/);
+  assert.match(story(cut(socket("blocked", { id: 10, rule: null, at_ms: 15_200, websocket: { up: 0, down: 0, closed_by: "block" } })), start)!.steps[1]!.detail, /a message that this session doesn’t allow/);
+  const refused = story(cut(socket("forwarded", { id: 10, rule: null, at_ms: 15_200, status: 503 })), start)!;
+  assert.deepEqual([refused.steps[1]!.title, refused.note], ["It tried again after 1.2 s, and got a 503", "It isn’t back yet, as far as zesty sees. A later try shows here once it opens."]);
+  assert.match(ticket(cut(socket("upstream-error", { id: 10, rule: null, at_ms: 15_200, status: 502 })), start)!, /It tried again after 1\.2 s, and got a 502/);
+  assert.deepEqual(titles(cut(null)), ["Your app’s WebSocket was cut 3.0 s after it opened", "It hasn’t come back yet"]);
 });

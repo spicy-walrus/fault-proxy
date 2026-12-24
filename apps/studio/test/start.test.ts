@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { before, came, dropped, lastRead, reads, remember, startedAgain, stuck, typed } from "../src/start.ts";
+import { before, came, dropped, lastRead, notUsed, reads, remember, saysHosts, startedAgain, stuck, typed } from "../src/start.ts";
 
 const count = (name: string, ...hosts: string[]) => ({ name, armed: 0, flows: 0, hosts });
+// One session of a zesty that doesn't list its hosts.
+const old = [count("phone", "a.test"), { name: "default", armed: 1, flows: 3 }];
 
 test("after a start only a host that no session reads is a danger", () => {
   const was = reads([count("default", "b.test"), count("phone", "a.test", "b.test")]);
@@ -11,10 +13,14 @@ test("after a start only a host that no session reads is a danger", () => {
   assert.deepEqual(dropped(was, [count("default"), count("phone", "a.test")]), ["b.test"]);
   assert.deepEqual(dropped(["x.a.test", "a.test", "*.a.test"], [count("default", "*.a.test")]), ["a.test"], "the bare name isn't in it");
   assert.deepEqual(dropped(was, []), [], "nobody knows, so nothing is said");
+  assert.deepEqual(dropped(was, old), [], "nor does one that lists no hosts");
 });
 
 test("zesty that dies between two questions doesn't make the window forget what it read", () => {
   assert.deepEqual(lastRead(["a.test"], []), ["a.test"]);
+  assert.deepEqual(lastRead(["a.test"], old), ["a.test"]);
+  assert.deepEqual([saysHosts([]), saysHosts(old), saysHosts([count("default")])], [false, false, true]);
+  assert.deepEqual(reads(old), ["a.test"], "what it did say");
   assert.deepEqual(lastRead(["a.test"], [count("default")]), [], "it said so itself");
   assert.deepEqual(lastRead([], [count("default", "b.test")]), ["b.test"]);
 });
@@ -48,10 +54,10 @@ test("the card says before the start what it lets out", () => {
 });
 
 test("the line for a terminal reads what the button would", () => {
-  assert.equal(typed("fault-proxy start", []), "fault-proxy start");
-  assert.equal(typed("fault-proxy start", ["a.test", "*.b.test"]), "fault-proxy start --target a.test --target '*.b.test'");
-  assert.equal(typed("fault-proxy start", ["a.test"], true), "fault-proxy start --wireguard --target a.test");
-  assert.equal(typed("fault-proxy start", [], true), "fault-proxy start --wireguard --target YOUR.API", "nobody can just paste it");
+  assert.equal(typed("zesty-fault-proxy start", []), "zesty-fault-proxy start");
+  assert.equal(typed("zesty-fault-proxy start", ["a.test", "*.b.test"]), "zesty-fault-proxy start --target a.test --target '*.b.test'");
+  assert.equal(typed("zesty-fault-proxy start", ["a.test"], true), "zesty-fault-proxy start --wireguard --target a.test");
+  assert.equal(typed("zesty-fault-proxy start", [], true), "zesty-fault-proxy start --wireguard --target YOUR.API", "nobody can just paste it");
 });
 
 test("what Read again didn't bring back", () => {
@@ -65,4 +71,9 @@ test("what came of the button never claims that it runs", () => {
   assert.equal(came({ state: "done", said: "port 1" }), "port 1");
   assert.match(came({ state: "unsure" }), /may still be starting/);
   assert.match(came({ state: "old" }), /before 0\.5\.2/);
+});
+
+test("a zesty that gave no clear answer isn't said to have refused", () => {
+  assert.match(notUsed("refused", "a:1"), /doesn’t take the secret .* stays with its own\.$/);
+  assert.match(notUsed("silent", "a:1"), /^The one at a:1 gave no clear answer, .* Try it once more\.$/);
 });

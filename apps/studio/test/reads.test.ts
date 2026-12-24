@@ -60,9 +60,14 @@ test("doing the same again is asked for only when the host is read: else the wri
 });
 
 test("a session that is gone: what this window knew is said, where the new zesty can't know", () => {
-  assert.equal(over("Ended, a write may reach the real API.", ["a"]), "Ended, a write may reach the real API.");
-  assert.equal(over("", ["a", "b"]), "zesty read a and b for it. Now a write there may reach the real API.");
-  assert.equal(over("", []), "");
+  assert.equal(over("Ended, a write may reach the real API.", ["a"], []), "Ended, a write may reach the real API.");
+  assert.equal(over("", ["a", "b"], []), "zesty read a and b for it. Now a write there may reach the real API.");
+  assert.equal(over("", [], []), "");
+  // Where another session still reads the host, a write there is blocked as before.
+  const other = { hosts: ["a"], allow_writes: [] };
+  assert.equal(over("", ["a"], [other]), "");
+  assert.match(over("", ["a", "b"], [other]), /^zesty read b for it\. Now a write there may/);
+  for (const allow_writes of [["POST /v1/pay on a"], undefined]) assert.match(over("", ["a"], [{ ...other, allow_writes }]), /^zesty read a for it/);
 });
 
 test("an IPv6 address is one", () => {

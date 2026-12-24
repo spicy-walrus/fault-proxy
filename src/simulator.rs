@@ -183,7 +183,7 @@ fn save(dir: &Path, j: &Journal) -> Result<()> {
 
 /// The route's lock, or None while a running daemon holds it.
 pub fn lock(dir: &Path) -> Result<Option<File>> {
-    std::fs::create_dir_all(dir)?;
+    crate::private::folder(dir)?;
     let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("simulator.lock"))?;
     match f.try_lock() {
         Ok(()) => Ok(Some(f)),
@@ -255,12 +255,12 @@ fn location() -> Result<String> {
 /// The journaled service's name now: it may have been renamed since, and others may use the same device.
 fn service_now(dir: &Path, j: &Journal) -> Result<String> {
     let here = location()?;
-    ensure!(here == j.location, "the Simulator was attached in the network location {:?}, and this Mac is now in {here:?}: switch back to {:?}, then fault-proxy restore. If that location was renamed or removed, switch the automatic proxy off by hand in the one that has it on, then delete {}", j.location, j.location, journal_path(dir).display());
+    ensure!(here == j.location, "the Simulator was attached in the network location {:?}, and this Mac is now in {here:?}: switch back to {:?}, then zesty-fault-proxy restore. If that location was renamed or removed, switch the automatic proxy off by hand in the one that has it on, then delete {}", j.location, j.location, journal_path(dir).display());
     let same_device = services()?.into_iter().filter(|(_, d)| *d == j.device).map(|(n, _)| n);
     if let Some(ours) = std::iter::once(j.service.clone()).chain(same_device).find(|n| pac(n).is_ok_and(|p| same_pac(&p, j))) {
         return Ok(ours);
     }
-    ensure!(pac(&j.service).is_ok(), "this Mac has no network service {:?} now, and no other on its device has fault-proxy's PAC. If you removed it, there is nothing left to put back: delete {}", j.service, journal_path(dir).display());
+    ensure!(pac(&j.service).is_ok(), "this Mac has no network service {:?} now, and no other on its device has zesty-fault-proxy's PAC. If you removed it, there is nothing left to put back: delete {}", j.service, journal_path(dir).display());
     Ok(j.service.clone())
 }
 
@@ -337,7 +337,7 @@ fn switch_back(held: &File, service: &str, was: &Manual) -> Result<Option<String
     Ok(None)
 }
 
-/// Whether a PAC address is fault-proxy's, from any daemon.
+/// Whether a PAC address is zesty-fault-proxy's, from any daemon.
 pub fn is_ours(url: &str) -> bool {
     url.strip_prefix("http://127.0.0.1:").and_then(|r| r.split_once('/')).is_some_and(|(_, path)| path.split('?').next() == PAC_PATH.strip_prefix('/'))
 }
@@ -345,16 +345,16 @@ pub fn is_ours(url: &str) -> bool {
 /// Journal, then point the primary service at `pac`. A failure part way is undone before it is reported.
 fn change(dir: &Path, held: &File, pac_url: &str, (session, hosts, newest_flow): (String, Vec<String>, u64), replace: bool) -> Result<String> {
     if let Some(j) = journal(dir)? {
-        bail!("an earlier Simulator route on {} was not undone: fault-proxy restore", j.service);
+        bail!("an earlier Simulator route on {} was not undone: zesty-fault-proxy restore", j.service);
     }
     let (service, device) = primary_service()?;
     let mut previous = pac(&service)?;
     if previous.url.as_deref().is_some_and(is_ours) {
-        ensure!(!previous.on, "{service} already has a fault-proxy PAC on, from another daemon or one that is gone: detach it there, or networksetup -setautoproxystate \"{service}\" off");
+        ensure!(!previous.on, "{service} already has a zesty-fault-proxy PAC on, from another daemon or one that is gone: detach it there, or networksetup -setautoproxystate \"{service}\" off");
         previous.url = None; // left behind by an earlier run: nothing of anyone's to put back
     }
     previous.on &= previous.url.is_some(); // on, with no address: that does nothing
-    ensure!(!parse_on(&read(&["-getproxyautodiscovery", &service])?)?, "{service} has proxy auto-discovery on, which fault-proxy doesn't change: switch it off first, in the Mac's proxy settings");
+    ensure!(!parse_on(&read(&["-getproxyautodiscovery", &service])?)?, "{service} has proxy auto-discovery on, which zesty-fault-proxy doesn't change: switch it off first, in the Mac's proxy settings");
     let mut switched_off = Vec::new();
     for kind in [Kind::Http, Kind::Https, Kind::Socks] {
         let (on, proxy) = manual(&service, kind)?;
@@ -372,7 +372,7 @@ fn change(dir: &Path, held: &File, pac_url: &str, (session, hosts, newest_flow):
     if let Err(e) = changed {
         return Err(match undo(dir, held) {
             Ok(_) => e.context("not attached; the Mac's settings are back as they were"),
-            Err(u) => e.context(format!("not attached, and the Mac's settings are NOT back as they were ({u:#}): fault-proxy restore")),
+            Err(u) => e.context(format!("not attached, and the Mac's settings are NOT back as they were ({u:#}): zesty-fault-proxy restore")),
         });
     }
     Ok(service)
@@ -428,7 +428,7 @@ fn undo_pac(dir: &Path, held: &File, service: &str, j: &mut Journal) -> Result<O
     save(dir, j)?;
     match &j.previous.url {
         Some(url) => set_pac_url(held, service, url)?,
-        None => note = Some("the automatic proxy is off, but macOS can't clear its address: fault-proxy's stays, unused".into()),
+        None => note = Some("the automatic proxy is off, but macOS can't clear its address: zesty-fault-proxy's stays, unused".into()),
     }
     set_pac_on(held, service, j.previous.on)?;
     Ok(note)
@@ -454,7 +454,7 @@ pub fn recover(dir: &Path, wait: Duration) -> Result<Option<Undone>> {
 /// the PAC named a proxy, and HTTP/3 can't go through ours; a program using URLSession there was caught. Only a sign:
 /// such an app may still obey the PAC, and one without it may not. shortcut: only WebKit's usual file is looked at.
 pub fn remembered(hosts: &[String]) -> Vec<String> {
-    look(hosts).unwrap_or_else(|e| vec![format!("could not check the running Simulators for web pages that remember an HTTP/3 route, which may skip fault-proxy ({e:#})")])
+    look(hosts).unwrap_or_else(|e| vec![format!("could not check the running Simulators for web pages that remember an HTTP/3 route, which may skip zesty-fault-proxy ({e:#})")])
 }
 
 /// The running Simulators, as simctl lists them.
@@ -483,7 +483,7 @@ pub fn trust(pem: &str) -> Result<(Vec<String>, Vec<String>)> {
     Ok((trusted, refused))
 }
 
-fn look(hosts: &[String]) -> Result<Vec<String>> {
+pub(crate) fn look(hosts: &[String]) -> Result<Vec<String>> {
     let mut out = std::collections::BTreeSet::new();
     for device in booted()? {
         let (Some(name), Some(data)) = (device["name"].as_str(), device["dataPath"].as_str()) else { continue };
@@ -497,7 +497,7 @@ fn look(hosts: &[String]) -> Result<Vec<String>> {
                 let known = match http3_hosts(&store) {
                     Ok(known) => known,
                     Err(e) => {
-                        out.insert(format!("{app} in {name}: could not read whether its web pages remember an HTTP/3 route to a target, which may skip fault-proxy ({e:#})"));
+                        out.insert(format!("{app} in {name}: could not read whether its web pages remember an HTTP/3 route to a target, which may skip zesty-fault-proxy ({e:#})"));
                         continue;
                     }
                 };
@@ -573,7 +573,7 @@ pub async fn attach(shared: &Shared, main: SocketAddr, control: SocketAddr, sess
         let g = shared.sessions.lock().map_err(|_| anyhow::anyhow!("sessions lock poisoned"))?;
         let s = g.get(&session).with_context(|| format!("no session {session}"))?;
         let port = s.client.port.or((session == crate::sessions::DEFAULT).then_some(main.port()));
-        (s.instance, s.engine.hosts(), s.flows.iter().next_back().map_or(0, |f| f.id), port.with_context(|| format!("session {session} has no port of its own: fault-proxy session new {session} --port 0"))?)
+        (s.instance, s.engine.hosts(), s.flows.iter().next_back().map_or(0, |f| f.id), port.with_context(|| format!("session {session} has no port of its own: zesty-fault-proxy session new {session} --port 0"))?)
     };
     ensure!(!hosts.is_empty(), "session {session} targets no hosts, so there is nothing to route: create it with a rules file that lists targets");
     let ip = if main.ip().is_unspecified() { std::net::Ipv4Addr::LOCALHOST.into() } else { main.ip() };
@@ -583,7 +583,7 @@ pub async fn attach(shared: &Shared, main: SocketAddr, control: SocketAddr, sess
     shared.simulator.serve(Some(script)); // before the change: macOS may ask at once
     let (dir, wanted, targets) = (shared.config.config_dir.clone(), url.clone(), (session.clone(), hosts.clone(), newest_flow));
     let changed = blocking(move || {
-        let lock = lock(&dir)?.context("another running fault-proxy daemon has the Simulator route")?;
+        let lock = lock(&dir)?.context("another running zesty-fault-proxy daemon has the Simulator route")?;
         let service = change(&dir, &lock, &wanted, targets, replace)?;
         Ok((Arc::new(lock), service))
     });
@@ -627,7 +627,7 @@ pub async fn sync(shared: &Shared) {
         drop(slot);
         match detach(shared).await {
             Ok(u) => crate::log::err(format!("Simulator detached: session {session} ended{}", u.map_or(String::new(), |u| u.notes.iter().map(|n| format!("; {n}")).collect()))),
-            Err(e) => crate::log::err(format!("Simulator NOT detached after session {session} ended ({e:#}): fault-proxy simulator detach")),
+            Err(e) => crate::log::err(format!("Simulator NOT detached after session {session} ended ({e:#}): zesty-fault-proxy simulator detach")),
         }
         return;
     };
@@ -675,7 +675,7 @@ pub async fn tick(shared: &Shared) {
     match blocking(move || recover(&dir, Duration::ZERO)).await {
         Ok(None) => {}
         Ok(Some(u)) => crate::log::err(format!("a Simulator route was left behind on {}: settings put back", u.service)),
-        Err(e) => crate::log::err(format!("a Simulator route may have been left behind, and is NOT undone ({e:#}): fault-proxy restore")),
+        Err(e) => crate::log::err(format!("a Simulator route may have been left behind, and is NOT undone ({e:#}): zesty-fault-proxy restore")),
     }
 }
 
@@ -719,6 +719,16 @@ mod tests {
         for no in ["http://127.0.0.1:8790/other.pac", "http://127.0.0.1:8790/x/fault-proxy.pac", "http://pac.corp.test/fault-proxy.pac", "http://127.0.0.1:8790", ""] {
             assert!(!is_ours(no), "{no}");
         }
+    }
+
+    #[test]
+    fn a_route_is_known_by_its_daemon_whatever_its_targets_are_now() {
+        let at = |pac: &str| Pac { url: Some(pac.into()), on: true };
+        let j = Journal { location: "Automatic".into(), service: "Wi-Fi".into(), device: "en0".into(), pac: "http://127.0.0.1:879/fault-proxy.pac?v=1".into(), session: "sim".into(), hosts: vec![], newest_flow: 0, previous: at("http://pac.corp.test/"), switched_off: vec![], restoring: false };
+        assert!(j.goes_by("127.0.0.1:879".parse().unwrap()));
+        assert!(!j.goes_by("127.0.0.1:8790".parse().unwrap()) && !j.goes_by("127.0.0.1:87".parse().unwrap()), "a longer or shorter port is another daemon");
+        assert!(same_pac(&at("http://127.0.0.1:879/fault-proxy.pac?v=2"), &j));
+        assert!(!same_pac(&at("http://127.0.0.1:8790/fault-proxy.pac?v=1"), &j) && !same_pac(&j.previous, &j) && !same_pac(&Pac { url: None, on: false }, &j));
     }
 
     #[tokio::test]

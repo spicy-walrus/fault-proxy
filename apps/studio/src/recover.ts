@@ -2,6 +2,7 @@ import type { Flow } from "../../../adapters/npm/src/contract.ts";
 import { fromStudio, isWrite, plan, served, standing, template, worked, type Armed, type Fault } from "./fault.ts";
 import { took, unreachable } from "./flows.ts";
 import { clock } from "./list.ts";
+import { ended, isSocket } from "./socket.ts";
 
 export interface Step {
   title: string;
@@ -16,7 +17,7 @@ export interface Story {
   note: string;
 }
 
-const called = (f: Flow, fault: Fault) => (f.outcome === "throttled" || f.outcome === "rewritten" || (f.outcome === "abandoned" && fault.kind === "slow") ? "" : " The real API was not called.");
+const called = (f: Flow, fault: Fault) => (fault.kind === "cut" || f.outcome === "throttled" || f.outcome === "rewritten" || (f.outcome === "abandoned" && fault.kind === "slow") ? "" : " The real API was not called.");
 
 /** What became of the fault `a` and what the app did next, at `now` (Unix ms). None while it can still be served, or when
  * it did nothing. */
@@ -26,31 +27,36 @@ export function story(a: Armed, now: number, names = true): Story | undefined {
   if (!check || !first || !worked(a) || standing(a).live) return;
   const at = (ms: number) => clock(check.started_ms, ms);
   const end = first.at_ms + first.duration_ms;
-  const error = wanted.fault.kind === "error" || wanted.fault.kind === "no_connection" || (first.status ?? 0) >= 400;
-  const steps: Step[] = [{ title: served(names || !first.to ? first : { ...first, to: "another server" }, wanted.fault).replace(/^Served: y/, "Y").replace(/\.$/, ""), detail: `${at(first.at_ms)}.${called(first, wanted.fault)}`, flow: first }];
+  const error = wanted.fault.kind === "error" || wanted.fault.kind === "no_connection" || wanted.fault.kind === "cut" || (first.status ?? 0) >= 400;
+  // Of a fault that goes on, `first` is the last that it handled, and nobody here knows how many came before.
+  const many = !wanted.once;
+  const steps: Step[] = [{ title: (many ? "Last, y" : "Y") + served(names || !first.to ? first : { ...first, to: "another server" }, wanted.fault).replace(/^(Served: )?y/i, "").replace(/\.$/, ""), detail: `${at(first.at_ms)}.${called(first, wanted.fault)}`, flow: first }];
+  const socket = wanted.fault.kind === "cut";
   const next = check.next;
   if (next) {
     const after = took(Math.max(0, next.at_ms - end));
     const [got, detail] = answered(next, names);
-    steps.push({ title: `It asked again after ${after}, and ${got}`, detail: `${at(next.at_ms)}. ${detail}`, flow: next });
+    const back = next.status === 101; // any other answer opened nothing
+    steps.push({ title: socket ? (back ? `It came back after ${after}` : `It tried again after ${after}, and ${got}`) : `It asked again after ${after}, and ${got}`, detail: `${at(next.at_ms)}. ${detail}`, flow: next });
   } else if (a.problem === "ended") {
-    steps.push({ title: "It hadn’t asked again", detail: "The session has ended, so nothing more can be seen." });
+    steps.push({ title: socket ? "It hadn’t come back" : "It hadn’t asked again", detail: "The session has ended, so nothing more can be seen." });
   } else {
     const waited = Math.max(0, now - check.started_ms - end);
-    steps.push({ title: "It hasn’t asked again yet", detail: `${long(waited)} so far.${error ? " If the app has a Try again button, tap it now." : ""} A request that is still under way shows once it has an answer.` });
+    steps.push({ title: `It hasn’t ${socket ? "come back" : "asked again"} ${many ? "since" : "yet"}`, detail: `${long(waited)} so far.${error ? " If the app has a Try again button, tap it now." : ""}${socket ? "" : " A request that is still under way shows once it has an answer."}` });
   }
   const again = next || a.problem === "ended";
   return {
-    title: error ? "Did your app recover?" : "What did your app do next?",
+    title: socket ? "Did your app come back?" : error ? "Did your app recover?" : "What did your app do next?",
     steps,
     note: again
-      ? error ? "zesty sees the requests, not the screen. Check that the error showed, and that it went away." : "zesty sees the requests, not the screen. Check what it showed."
+      ? socket ? (next && next.status !== 101 ? `It isn’t back yet, as far as zesty sees.${a.problem === "ended" ? "" : " A later try shows here once it opens."}` : "zesty sees the connections, not the screen. Check that it shows what is new again.") : error ? "zesty sees the requests, not the screen. Check that the error showed, and that it went away." : "zesty sees the requests, not the screen. Check what it showed."
       : isWrite(wanted.method) ? "Nothing of yours is armed any more. Whether the next one reaches the real API is up to the session." : "Nothing of yours is armed any more, so the next one gets what it usually gets.",
   };
 }
 
 /** What the next request got, and whose answer it was. `names`: with the name of a rule that somebody wrote. */
 function answered(f: Flow, names: boolean): [string, string] {
+  if (isSocket(f) && f.status === 101) return ["opened a new WebSocket", ended(f) ?? ""];
   if (f.outcome === "abandoned") return [`gave up after ${took(f.duration_ms)}`, "It had no answer by then."];
   if (f.outcome === "dropped") return ["lost its connection", "A fault on another request closed the connection they shared."];
   if (f.outcome === "upstream-error") return [`got a ${f.status}`, unreachable(f, names)];

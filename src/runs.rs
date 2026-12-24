@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
-use std::path::{Component, Path};
+use std::path::{Component, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags};
@@ -100,6 +100,9 @@ struct SavedFlow {
     /// One-based position in rules, distinguishing re-armed IDs.
     rule: Option<usize>,
     duration_ms: u64,
+    /// For a WebSocket that is over. No check sees its messages, so this alone shows that the app sent any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    websocket: Option<crate::flows::Talk>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq)]
@@ -123,6 +126,9 @@ struct RunHeader {
     /// Those of `total` that zesty read nothing of. Runs from before 0.5.2 don't say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unread: Option<u64>,
+    /// WebSockets over which the app sent something it was allowed to. No check sees that, so a `pass` says nothing of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    talked: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -170,8 +176,8 @@ fn random_id() -> io::Result<String> {
 }
 
 impl Recording {
-    pub fn start(home: &Path, label: Option<String>) -> io::Result<Self> {
-        Store::open(home, true, WAIT)?;
+    pub fn start(place: &Place, label: Option<String>) -> io::Result<Self> {
+        Store::open(place, true, WAIT)?;
         Ok(Self { id: random_id()?, label, rules: vec![] })
     }
 
@@ -239,7 +245,7 @@ impl Recording {
                     *path = format!("/p{}", paths.entry(std::mem::take(path)).or_insert(next));
                 }
                 if let Some(method) = &mut f.method
-                    && !matches!(method.as_str(), "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "CONNECT" | "TRACE")
+                    && !matches!(method.as_str(), "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "CONNECT" | "TRACE" | crate::engine::WEBSOCKET)
                 {
                     *method = "OTHER".into();
                 }
@@ -254,6 +260,7 @@ impl Recording {
                     outcome: f.outcome,
                     reached: f.reached,
                     duration_ms: f.duration_ms,
+                    websocket: f.websocket,
                     rule: f.arm.and_then(|a| positions.get(&a).copied()),
                 }
             })
@@ -270,6 +277,7 @@ impl Recording {
                 verdict,
                 total: session.flows.summary().total,
                 unread: Some(session.flows.unread()),
+                talked: Some(session.engine.talked),
             },
             rules: self.rules,
             checks,
@@ -279,14 +287,40 @@ impl Recording {
 }
 
 impl SavedRun {
-    pub(crate) fn save(mut self, home: &Path) -> RunReceipt {
-        let state = Store::open(home, true, END_WAIT)
+    pub(crate) fn save(mut self, place: &Place) -> RunReceipt {
+        let state = Store::open(place, true, END_WAIT)
             .and_then(|store| {
                 let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_millis() as u64;
                 store.publish(&mut self, now, LIMIT)
             })
             .unwrap_or(SaveState::Failed);
         RunReceipt { id: self.header.id, state, verdict: self.header.verdict }
+    }
+}
+
+/// The folders below the user's home that lead to the runs.
+const USUAL: [&str; 4] = if cfg!(target_os = "macos") { ["Library", "Application Support", "zesty", "runs"] } else { [".local", "share", "zesty", "runs"] };
+
+/// Where the runs are kept.
+#[derive(Debug, Clone)]
+pub struct Place {
+    root: PathBuf,
+    below: &'static [&'static str],
+}
+
+impl Place {
+    /// In the user's home, where the system keeps such things. All daemons without a folder of their own share it.
+    pub fn usual(home: impl Into<PathBuf>) -> Self {
+        Self { root: home.into(), below: &USUAL }
+    }
+
+    /// In a daemon's own folder (`FAULT_PROXY_HOME`).
+    pub fn of_folder(folder: impl Into<PathBuf>) -> Self {
+        Self { root: folder.into(), below: &["runs"] }
+    }
+
+    pub fn path(&self) -> PathBuf {
+        self.root.join(self.below.iter().collect::<PathBuf>())
     }
 }
 
@@ -298,20 +332,20 @@ fn invalid() -> io::Error {
 }
 
 impl Store {
-    pub fn open(home: &Path, create: bool, wait: Duration) -> io::Result<Self> {
-        Self::open_pausing(home, create, wait, || std::thread::sleep(Duration::from_millis(20)))
+    pub fn open(place: &Place, create: bool, wait: Duration) -> io::Result<Self> {
+        Self::open_pausing(place, create, wait, || std::thread::sleep(Duration::from_millis(20)))
     }
 
-    fn open_pausing(home: &Path, create: bool, wait: Duration, mut pause: impl FnMut()) -> io::Result<Self> {
+    fn open_pausing(place: &Place, create: bool, wait: Duration, mut pause: impl FnMut()) -> io::Result<Self> {
         let start = Instant::now();
-        let mut dir = Self::locate(home, create)?;
+        let mut dir = Self::locate(place, create)?;
         loop {
             match dir.try_lock() {
                 Ok(()) => {
                     // Moved away while we waited: a run written there would not be in the history. Start over.
-                    let current = Self::locate(home, create)?;
-                    let place = |d: &File| d.metadata().map(|m| (m.dev(), m.ino()));
-                    if place(&dir)? == place(&current)? {
+                    let current = Self::locate(place, create)?;
+                    let same = |d: &File| d.metadata().map(|m| (m.dev(), m.ino()));
+                    if same(&dir)? == same(&current)? {
                         return Ok(Self(dir));
                     }
                     dir = current;
@@ -323,16 +357,16 @@ impl Store {
         }
     }
 
-    fn locate(home: &Path, create: bool) -> io::Result<File> {
+    fn locate(place: &Place, create: bool) -> io::Result<File> {
+        let root = &place.root;
         let flags = OFlags::from_iter([OFlags::CLOEXEC, OFlags::DIRECTORY, OFlags::NOFOLLOW]);
-        if !home.is_absolute() || home.components().skip(1).any(|part| !matches!(part, Component::Normal(_))) {
+        if !root.is_absolute() || root.components().skip(1).any(|part| !matches!(part, Component::Normal(_))) {
             return Err(invalid());
         }
-        // The home folder itself may be behind a link, as the system made it. Below it, none is followed.
-        let mut dir = File::open(home)?;
+        // The folder itself may be behind a link, as the system or its owner made it. Below it, none is followed.
+        let mut dir = File::open(root)?;
         let uid = rustix::process::geteuid().as_raw();
-        let base = if cfg!(target_os = "macos") { ["Library", "Application Support"] } else { [".local", "share"] };
-        for name in base.into_iter().chain(["zesty", "runs"]) {
+        for &name in place.below {
             if create {
                 match fs::mkdirat(&dir, name, Mode::RWXU) {
                     Ok(()) => dir.sync_all()?,
@@ -467,7 +501,7 @@ mod tests {
     use super::*;
     use std::fs as disk;
     use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::path::PathBuf;
+    use std::path::Path;
 
     fn run() -> SavedRun {
         let mut sessions = crate::sessions::Sessions::new(&Default::default(), 1, Instant::now()).unwrap();
@@ -502,7 +536,7 @@ mod tests {
     fn store() -> (tempfile::TempDir, PathBuf, Store, PathBuf) {
         let t = tempfile::tempdir().unwrap();
         let home = t.path().canonicalize().unwrap();
-        let store = Store::open(&home, true, WAIT).unwrap();
+        let store = Store::open(&Place::usual(&home), true, WAIT).unwrap();
         let dir = home.join(if cfg!(target_os = "macos") { "Library/Application Support/zesty/runs" } else { ".local/share/zesty/runs" });
         (t, home, store, dir)
     }
@@ -607,7 +641,7 @@ mod tests {
             assert!(outside.is_file());
         }
         drop(store);
-        let open = |home: &Path| Store::open(home, true, WAIT).err().map(|e| e.kind());
+        let open = |home: &Path| Store::open(&Place::usual(home), true, WAIT).err().map(|e| e.kind());
         shared(&home.join("outside"));
         for folder in [dir.as_path(), dir.parent().unwrap()] {
             disk::set_permissions(folder, disk::Permissions::from_mode(0o750)).unwrap();
@@ -626,6 +660,15 @@ mod tests {
         disk::rename(&dir, &runs).unwrap();
         symlink(&runs, &dir).unwrap();
         assert_eq!(open(&home), Some(io::ErrorKind::NotADirectory));
+        // The same in a daemon's own folder.
+        let own = |create| Store::open(&Place::of_folder(&home), create, WAIT).err().map(|e| e.kind());
+        assert_eq!((own(false), own(true)), (Some(io::ErrorKind::NotFound), None));
+        let there = home.join("runs");
+        disk::set_permissions(&there, disk::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(own(true), Some(io::ErrorKind::InvalidData));
+        disk::remove_dir(&there).unwrap();
+        symlink(&runs, &there).unwrap();
+        assert_eq!(own(true), Some(io::ErrorKind::NotADirectory));
     }
 
     #[test]
@@ -660,7 +703,7 @@ mod tests {
         let old = save(&held, 1, LIMIT);
         let mut held = Some(held);
         let away = home.join("away");
-        let moved = Store::open_pausing(&home, true, END_WAIT, || {
+        let moved = Store::open_pausing(&Place::usual(&home), true, END_WAIT, || {
             // Once only: a process another test starts can hold a copy of the lock a moment longer.
             if let Some(held) = held.take() {
                 disk::rename(&dir, &away).unwrap();
@@ -682,15 +725,15 @@ mod tests {
             pauses += 1;
             std::thread::sleep(short / 2);
         };
-        assert_eq!(Store::open_pausing(&home, true, short, slow).err().map(|e| e.kind()), Some(io::ErrorKind::TimedOut));
+        assert_eq!(Store::open_pausing(&Place::usual(&home), true, short, slow).err().map(|e| e.kind()), Some(io::ErrorKind::TimedOut));
         assert!(start.elapsed() >= short && pauses <= 2, "by the clock, however long each pause takes: {pauses}");
         std::thread::scope(|scope| {
-            let waiting: Vec<_> = (0..2).map(|_| scope.spawn(|| save(&Store::open(&home, true, END_WAIT).unwrap(), 1, LIMIT))).collect();
+            let waiting: Vec<_> = (0..2).map(|_| scope.spawn(|| save(&Store::open(&Place::usual(&home), true, END_WAIT).unwrap(), 1, LIMIT))).collect();
             std::thread::sleep(short);
             drop(store);
             waiting.into_iter().for_each(|w| drop(w.join().unwrap()));
         });
-        let runs = Store::open(&home, false, WAIT).unwrap().list().unwrap().runs;
+        let runs = Store::open(&Place::usual(&home), false, WAIT).unwrap().list().unwrap().runs;
         assert_eq!(runs.iter().map(|h| h.ordinal).collect::<Vec<_>>(), [2, 1]);
     }
 }

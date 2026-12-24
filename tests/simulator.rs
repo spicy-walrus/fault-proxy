@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+mod common;
+
 const WIFI: &str = "Home Wi-Fi (5 GHz)";
 const OTHER: &str = "USB LAN";
 const CORP: &str = "http://pac.corp.test/proxy.pac";
@@ -41,6 +43,13 @@ struct Daemon {
 }
 
 impl Daemon {
+    /// One that was just started, with its output in a pipe: waits until it has said where it is.
+    fn of(mut child: Child) -> Self {
+        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok);
+        let control = lines.find_map(|l| l.trim().strip_prefix("control ").and_then(|r| r.split_whitespace().next().map(str::to_string))).unwrap();
+        Self { child, _stdout: Box::new(lines), control }
+    }
+
     /// Its exit, soon: a daemon that should have stopped and didn't is a failure, not a hang.
     fn exited(&mut self) -> std::process::ExitStatus {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -101,17 +110,15 @@ impl Mac {
         for folder in ["/usr/bin", "/bin"] {
             assert!(!Path::new(folder).join("networksetup").exists(), "the real networksetup must be out of reach");
         }
-        let mut c = Command::new(env!("CARGO_BIN_EXE_fault-proxy"));
+        let mut c = Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy"));
         c.args(args).env_clear().env("PATH", format!("{}:/usr/bin:/bin", self.bin().display())).env("HOME", &self.dir).env("XDG_CONFIG_HOME", self.dir.join("config")).env("FAULT_PROXY_HOME", self.dir.join("home")).envs(self.waits.iter().copied());
         c
     }
 
     fn serve(&self) -> Daemon {
         let log = std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join("log")).unwrap();
-        let mut child = self.command(&["serve", "--port", "0", "--control-port", "0"]).stdout(Stdio::piped()).stderr(log).spawn().unwrap();
-        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok);
-        let control = lines.find_map(|l| l.trim().strip_prefix("control ").and_then(|r| r.split_whitespace().next().map(str::to_string))).unwrap();
-        Daemon { child, _stdout: Box::new(lines), control }
+        let child = self.command(&["serve", "--port", "0", "--control-port", "0"]).stdout(Stdio::piped()).stderr(log).spawn().unwrap();
+        Daemon::of(child)
     }
 
     /// A daemon with session `sim`, on a port of its own.
@@ -157,7 +164,7 @@ impl Mac {
         file.to_str().unwrap().to_string()
     }
 
-    /// Both services' settings: what is stored or on. An address left behind by fault-proxy, switched off, is nothing.
+    /// Both services' settings: what is stored or on. An address left behind by zesty-fault-proxy, switched off, is nothing.
     fn settings(&self) -> String {
         let mut out = String::new();
         for service in [WIFI, OTHER] {
@@ -343,7 +350,8 @@ fn an_undo_that_fails_at_the_start_is_tried_again_by_itself() {
         assert!(Instant::now() < deadline, "left behind: {}", mac.log());
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(mac.log().contains("is NOT undone"), "the first try failed: {}", mac.log());
+    // Elsewhere there is no Simulator, and the start says nothing of a route.
+    assert_eq!(mac.log().contains("is NOT undone"), cfg!(target_os = "macos"), "the first try failed: {}", mac.log());
     mac.assert_as_before("the second one, by the daemon alone");
 }
 
@@ -402,7 +410,7 @@ fn new_targets_get_a_new_address_and_a_setting_changed_meanwhile_is_left() {
     let journal = std::fs::read_to_string(mac.dir.join("home/simulator-journal.json")).unwrap();
     let hosts = serde_json::from_str::<serde_json::Value>(&journal).unwrap()["hosts"].clone();
     assert_eq!(hosts, serde_json::json!(["one.test", "two.test"]), "`doctor` looks for these");
-    mac.ok(&d, &["--session", "sim", "disarm", "two-test"]);
+    mac.ok(&d, &["--session", "sim", "disarm", "two-test", "--anyway"]);
     assert_eq!(mac.get("url"), first, "the same targets, the same address");
 
     let wifi = mac.bin().join("state").join(WIFI);
@@ -454,7 +462,7 @@ fn one_session_at_a_time_across_daemons() {
     // A second daemon of the same home: starting it must not undo a route in use, nor may it take it over.
     let second = mac.ready();
     assert_eq!(mac.settings(), attached, "a live route is not a crash");
-    assert!(mac.refused(&second, REPLACE).contains("another running fault-proxy"));
+    assert!(mac.refused(&second, REPLACE).contains("another running zesty-fault-proxy"));
     drop(second);
     assert_eq!(mac.settings(), attached);
     mac.ok(&first, DETACH);
@@ -463,7 +471,7 @@ fn one_session_at_a_time_across_daemons() {
     // Another home's PAC, on: refused even with --replace (it would be put back pointing at a daemon that may be gone).
     std::fs::write(mac.bin().join("state").join(WIFI).join("url"), "http://127.0.0.1:1/fault-proxy.pac?v=1").unwrap();
     std::fs::write(mac.bin().join("state").join(WIFI).join("pac"), "Yes").unwrap();
-    assert!(mac.refused(&first, REPLACE).contains("already has a fault-proxy PAC on"));
+    assert!(mac.refused(&first, REPLACE).contains("already has a zesty-fault-proxy PAC on"));
 }
 
 #[test]
@@ -544,7 +552,7 @@ fn doctor_reports_a_route_in_use_one_with_no_daemon_and_an_address_left_behind()
     d.child.kill().unwrap();
     d.child.wait().unwrap();
     let report = mac.doctor(&d);
-    assert!(report[0].0 == "fail" && report[0].1.contains("no write block") && report[0].1.contains("fault-proxy simulator detach"), "{report:?}");
+    assert!(report[0].0 == "fail" && report[0].1.contains("no write block") && report[0].1.contains("zesty-fault-proxy simulator detach"), "{report:?}");
     mac.ok(&d, &["restore"]);
     let report = mac.doctor(&d);
     assert!(report.len() == 1 && report[0].0 == "ok" && report[0].1.contains("still stored"), "{report:?}");
@@ -681,7 +689,7 @@ fn new_targets_macos_refused_are_tried_again_and_doctor_knows() {
 
     for id in ["one-test", "two-test"] {
         assert!(!mac.log().contains("targets no hosts"));
-        mac.ok(&d, &["--session", "sim", "disarm", id]);
+        mac.ok(&d, &["--session", "sim", "disarm", id, "--anyway"]);
     }
     assert!(mac.log().contains("session sim targets no hosts any more"), "{}", mac.log());
 }
@@ -762,7 +770,7 @@ fn detach_finds_the_daemon_without_being_told_its_port() {
 fn closing_the_terminal_puts_the_settings_back_and_nohup_lives_on() {
     let mac = Mac::new(PAC_ON);
     // In a terminal of its own; `script` is spelt differently on Linux.
-    let serve = format!("echo pid $$; exec '{}' serve --port 0 --control-port 0", env!("CARGO_BIN_EXE_fault-proxy"));
+    let serve = format!("echo pid $$; exec '{}' serve --port 0 --control-port 0", env!("CARGO_BIN_EXE_zesty-fault-proxy"));
     let c = mac.command(&[]);
     let mut terminal = Command::new("script");
     if cfg!(target_os = "macos") { terminal.args(["-q", "/dev/null", "/bin/sh", "-c", &serve]) } else { terminal.args(["-qec", &serve, "/dev/null"]) };
@@ -802,7 +810,9 @@ fn another_network_location_is_left_alone_until_the_mac_is_back() {
     let (state, home) = (mac.bin().join("state"), mac.dir.join("home-location"));
     // Its own "Wi-Fi", with nothing set: that looks like "already back".
     std::fs::rename(&state, &home).unwrap();
-    std::fs::create_dir_all(state.join(WIFI)).unwrap();
+    for service in [WIFI, OTHER] {
+        std::fs::create_dir_all(state.join(service)).unwrap();
+    }
     std::fs::write(mac.bin().join("location"), "Office\n").unwrap();
     mac.plan("");
     let report = mac.doctor(&d);
@@ -831,10 +841,8 @@ fn a_second_ctrl_c_does_not_stop_the_undo() {
         let mac = Mac::new(PAC_ON);
         let mut c = mac.command(&["serve", "--port", "0", "--control-port", "0"]);
         // As in a terminal: a signal goes to the whole group.
-        let mut child = c.process_group(0).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
-        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok);
-        let control = lines.find_map(|l| l.trim().strip_prefix("control ").and_then(|r| r.split_whitespace().next().map(str::to_string))).unwrap();
-        let mut d = Daemon { child, _stdout: Box::new(lines), control };
+        let child = c.process_group(0).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        let mut d = Daemon::of(child);
         mac.ok(&d, &["session", "new", "sim", "--port", "0", "--rules", mac.dir.join("rules.yaml").to_str().unwrap()]);
         mac.ok(&d, REPLACE);
         mac.plan("slow 1");
@@ -855,10 +863,8 @@ fn a_second_ctrl_c_does_not_stop_the_undo() {
 #[test]
 fn a_closed_terminal_is_no_panic() {
     let mac = Mac::new(PAC_ON);
-    let mut child = mac.command(&["serve", "--port", "0", "--control-port", "0"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok);
-    let control = lines.find_map(|l| l.trim().strip_prefix("control ").and_then(|r| r.split_whitespace().next().map(str::to_string))).unwrap();
-    let mut d = Daemon { child, _stdout: Box::new(lines), control };
+    let child = mac.command(&["serve", "--port", "0", "--control-port", "0"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut d = Daemon::of(child);
     mac.ok(&d, &["session", "new", "sim", "--port", "0", "--rules", mac.dir.join("rules.yaml").to_str().unwrap()]);
     mac.ok(&d, REPLACE);
     drop(d.child.stderr.take()); // nobody reads what it prints any more
@@ -1066,7 +1072,7 @@ struct Background<'a>(&'a Mac, String);
 
 impl<'a> Background<'a> {
     fn new(mac: &'a Mac) -> Self {
-        Self(mac, std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string())
+        Self(mac, format!("127.0.0.1:{}", common::free_port()))
     }
 
     /// Exit code, what was said, and what a person has to know.
@@ -1075,8 +1081,15 @@ impl<'a> Background<'a> {
         (out.status.code(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
     }
 
+    /// Starts it, or says why not. Gives what a person has to know.
+    fn started(&self) -> String {
+        let (code, out, err) = self.run(&["start", "--port", "0"]);
+        assert_eq!(code, Some(0), "start: {out}{err}");
+        err
+    }
+
     fn attached(&self) {
-        assert_eq!(self.run(&["start", "--port", "0"]).0, Some(0));
+        self.started();
         assert_eq!(self.run(&["session", "new", "sim", "--port", "0", "--rules", self.0.dir.join("rules.yaml").to_str().unwrap()]).0, Some(0));
         let (code, _, err) = self.run(&["--session", "sim", "simulator", "attach"]);
         assert_eq!(code, Some(0), "{err}");
@@ -1095,14 +1108,14 @@ fn start_says_what_became_of_a_route_that_a_dead_daemon_left_also_when_it_fails(
         ("", &["start", "--port", "0"][..], Some(0), "undone and NOT set again"),
         ("", &["start", "--port", "0", "--target", "not a host"], Some(3), "undone and NOT set again"),
         // All of them: the new daemon tries it again by itself at once, and may be done before `start` looks.
-        ("fail all", &["start", "--port", "0"], Some(0), "NOT undone: fault-proxy restore"),
+        ("fail all", &["start", "--port", "0"], Some(0), "NOT undone: zesty-fault-proxy restore"),
     ] {
         let mac = Mac::new(NOTHING);
         let mut d = mac.ready();
         mac.ok(&d, &["--session", "sim", "simulator", "attach"]);
         // The route is a living one's: not a word, and it stays.
         let b = Background::new(&mac);
-        let (_, _, err) = b.run(&["start", "--port", "0"]);
+        let err = b.started();
         assert!(!err.contains("Simulator") && mac.journaled(), "{err}");
         let (code, out, err) = b.run(&["stop"]);
         assert!(code == Some(0) && out.starts_with("Stopped.") && mac.journaled(), "nor to undo it: {out}{err}");
@@ -1121,7 +1134,7 @@ fn start_says_what_became_of_a_route_that_a_dead_daemon_left_also_when_it_fails(
 fn stop_names_the_simulator_and_says_when_its_route_stays() {
     let mac = Mac::new(PAC_ON);
     let b = Background::new(&mac);
-    assert_eq!(b.run(&["start", "--port", "0"]).0, Some(0));
+    b.started();
     assert_eq!(b.run(&["session", "new", "sim", "--port", "0", "--rules", mac.dir.join("rules.yaml").to_str().unwrap()]).0, Some(0));
     assert_eq!(b.run(&["--session", "sim", "simulator", "attach", "--replace"]).0, Some(0));
     let (code, _, err) = b.run(&["stop"]);
@@ -1135,5 +1148,5 @@ fn stop_names_the_simulator_and_says_when_its_route_stays() {
     b.attached();
     mac.plan("fail 1");
     let (code, out, err) = b.run(&["stop", "--anyway"]);
-    assert!(code == Some(3) && out.is_empty() && err.contains("has stopped, but the Simulator's route is NOT undone: fault-proxy restore"), "{out}{err}");
+    assert!(code == Some(3) && out.is_empty() && err.contains("has stopped, but the Simulator's route is NOT undone: zesty-fault-proxy restore"), "{out}{err}");
 }

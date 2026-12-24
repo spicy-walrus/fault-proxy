@@ -74,7 +74,7 @@ export type HeaderMatch =
   | {
       regex: string;
     };
-export type FailKind = "reset" | "close" | "hang" | "truncate" | "slow_body" | "malformed";
+export type FailKind = "reset" | "close" | "hang" | "truncate" | "slow_body" | "malformed" | "cut";
 
 export interface Match {
   host?: string | null;
@@ -164,6 +164,14 @@ export interface Fail {
   for_ms?: number | null;
   bytes_per_sec?: number | null;
   body_text?: string | null;
+  /**
+   * For `cut`: this long after the WebSocket opened. Absent: at once.
+   */
+  after_ms?: number | null;
+  /**
+   * For `cut`: close it properly, with this code. Absent: it breaks off, as when a network is lost.
+   */
+  code?: number | null;
 }
 export interface Throttle {
   down_kbps?: number | null;
@@ -218,7 +226,7 @@ export interface ClientMatch {
   port?: number | null;
 }
 
-export type Fault = "error" | "slow" | "no-connection" | "payment" | "login" | "empty-list";
+export type Fault = "error" | "slow" | "no-connection" | "cut" | "payment" | "login" | "empty-list";
 
 export interface FailRequest {
   what: Fault;
@@ -227,7 +235,7 @@ export interface FailRequest {
    */
   method?: string | null;
   /**
-   * As in a rule. Absent: the whole host, for `slow`, `no-connection` and `login`.
+   * As in a rule. Absent: the whole host, for `slow`, `no-connection`, `cut` and `login`.
    */
   path?: string | null;
   /**
@@ -267,6 +275,10 @@ export interface FailRequest {
  * How far a request with no answer got.
  */
 export type Reached = "not_sent" | "sent" | "answered";
+/**
+ * Who closed it, or broke it off.
+ */
+export type WebSocketClosedBy = "app" | "server" | "rule" | "hand" | "block" | "session" | "silence" | "daemon";
 /**
  * One event of `flows/stream`: `event` is the SSE event name and `data` its JSON.
  */
@@ -389,9 +401,39 @@ export interface Flow {
   reached?: Reached | null;
   duration_ms: number;
   /**
+   * For a WebSocket that is over: what went through it, and who ended it. Never what was said.
+   */
+  websocket?: WebSocketTalk | null;
+  /**
+   * For a write or a WebSocket that was blocked: the line of a rules file that lets the app send there, for a new session. Absent when none can.
+   */
+  to_allow?: string;
+  /**
    * For a streamed body: the milliseconds spent sending it, after the headers (the rest of `duration_ms`).
    */
   receive_ms?: number;
+}
+/**
+ * What is known of a WebSocket that is over.
+ */
+export interface WebSocketTalk {
+  /**
+   * Messages of the app that were sent on to the server.
+   */
+  up: number;
+  /**
+   * Messages of the server that were sent on to the app.
+   */
+  down: number;
+  closed_by: WebSocketClosedBy;
+  /**
+   * The code it was closed with. Absent when it broke off, or was closed without one.
+   */
+  code?: number;
+  /**
+   * How often the app opened it and was blocked, when that was more than once. The rest of the row is of the latest.
+   */
+  tries?: number;
 }
 /**
  * A request that has no answer yet, and so no row.
@@ -495,6 +537,10 @@ export interface SessionInfo {
   armed: number;
   flows: number;
   /**
+   * Those of `flows` that zesty read nothing of: they passed by, or were refused.
+   */
+  unread: number;
+  /**
    * Requests a rule answered, changed, slowed or failed since the session was created or last reset.
    */
   faults_served: number;
@@ -502,6 +548,15 @@ export interface SessionInfo {
    * The hosts it reads, `*.example.com` for all below one: its targets, or without any those that its rules name.
    */
   hosts: string[];
+  /**
+   * The writes that may reach the real API, such as `POST /v1/login on api.example.com`. Every other one to its hosts is blocked. It never
+   * changes while the session runs.
+   */
+  allow_writes: string[];
+  /**
+   * Who made a session that lets writes through, as they call themselves: a label, no proof. Absent: nobody said.
+   */
+  allowed_by?: string;
   /**
    * Another number than before: its rules or their counts have changed. Not for one whose `window_ms` runs out.
    */
@@ -688,13 +743,29 @@ export interface HealthReply {
    */
   features: string[];
   /**
-   * The label `serve --started-by` was given; `cli` without one, `start` for one that `fault-proxy start` started.
+   * Whether agents may start sessions that let writes through: a person's choice (`POST /v1/agents`), off at first. Over MCP it is asked each time.
+   */
+  agents_allow_writes: boolean;
+  /**
+   * Whether agents may read the values in the app's answers: the same way.
+   */
+  agents_read_answers: boolean;
+  /**
+   * The label `serve --started-by` was given; `cli` without one, `start` for one that `zesty-fault-proxy start` started.
    */
   started_by: string;
   /**
    * The daemon's process id, on the machine or in the container it runs in.
    */
   pid: number;
+  /**
+   * The UDP port that phones reach over WireGuard. It is open to the network, whatever address `proxy` has. Absent: no tunnel.
+   */
+  wireguard_port?: number;
+  /**
+   * The other proxy that everything goes on through, as `host:port`. Absent: straight to the API.
+   */
+  upstream_proxy?: string;
   /**
    * Proxy connections open now, including any whose session has ended.
    */
@@ -734,6 +805,10 @@ export interface RuleVerdict {
 }
 export interface SessionCreated {
   name: string;
+  /**
+   * This very session, for `DELETE ...?instance=`: one of the same name made later has another.
+   */
+  instance: string;
   port: number | null;
   run_id?: string;
   /**
@@ -748,10 +823,11 @@ export interface SessionCreated {
 export interface SessionEnded {
   ended: string;
   /**
-   * As in a `VerifyReply`, and so is `requests`.
+   * As in a `VerifyReply`, and so are `requests` and `unchecked`.
    */
   passed: boolean | null;
   requests: number;
+  unchecked?: string;
   flows: Summary;
   rules: RuleStatus[];
   expectations: ExpectationResult[];
@@ -784,9 +860,14 @@ export interface VerifyReply {
   expectations: ExpectationResult[];
   /**
    * Requests to this session's targets since it began or was last reset. With 0, a `count: 0` passes though the app
-   * may never have reached the proxy.
+   * may never have reached the proxy. A WebSocket's opening counts only for an expectation that names `WEBSOCKET`; with several
+   * expectations, this is the number for the one that has the fewest.
    */
   requests: number;
+  /**
+   * What the verdict says nothing of: messages that the app sent over WebSockets it was allowed.
+   */
+  unchecked?: string;
 }
 export interface DeletedRun {
   deleted: string;
@@ -809,6 +890,10 @@ export interface RunHeader {
    * Those of `total` that zesty read nothing of. Runs from before 0.5.2 don't say.
    */
   unread?: number;
+  /**
+   * WebSockets over which the app sent something it was allowed to. No check sees that, so a `pass` says nothing of it.
+   */
+  talked?: number;
 }
 export interface SavedRun {
   header: RunHeader;
@@ -867,6 +952,10 @@ export interface SavedFlow {
    */
   rule: number | null;
   duration_ms: number;
+  /**
+   * For a WebSocket that is over. No check sees its messages, so this alone shows that the app sent any.
+   */
+  websocket?: WebSocketTalk | null;
 }
 export interface DevicesReply {
   devices: Device[];
@@ -1001,6 +1090,10 @@ export interface DoctorCheck {
   device?: string;
   status: CheckStatus;
   /**
+   * It couldn't be looked at, or not judged: `status` is `warn`, and means neither yes nor no.
+   */
+  unknown?: boolean;
+  /**
    * What is wrong, in a sentence; absent when `status` is `ok`.
    */
   problem?: string;
@@ -1013,7 +1106,7 @@ export interface DoctorCheck {
    */
   fix?: string;
   /**
-   * The fix as a program's arguments, when it only undoes a change of fault-proxy's own. Run it without a shell, and
+   * The fix as a program's arguments, when it only undoes a change of zesty-fault-proxy's own. Run it without a shell, and
    * only when a person asks.
    */
   run?: string[];

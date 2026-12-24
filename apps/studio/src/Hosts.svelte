@@ -36,7 +36,7 @@
         <li><code>{target}</code><button type="button" onclick={() => onstop(target)} aria-label="Stop reading {target}">Stop reading</button></li>
       {/each}
     </ul>
-  {:else}
+  {:else if !named.length}
     <p class="quiet">Until zesty knows it, it lets everything pass by unread, and you can’t fail or change anything here.</p>
   {/if}
   {#if before.length}
@@ -49,7 +49,7 @@
   {#if wrong || told}
     <p role="alert">{wrong || told}</p>
   {:else}
-    <p role="status">{#if targets.length}<Icon name="check" />{readsNow(targets)} {FOR_ALL}{:else if named.length}zesty reads {and(named)} only while a rule names {named.length > 1 ? "them" : "it"}.{:else}You can skip this. If you don’t know the address, connect your app first: zesty then shows which ones it uses.{/if}</p>
+    <p role="status">{#if targets.length}<Icon name="check" />{readsNow(targets)} {FOR_ALL}{:else if named.length}zesty reads {and(named)} only while a rule names {named.length > 1 ? "them" : "it"}, also a used-up one, and blocks every write there that this session doesn’t allow. You find the rules under “armed”, at the top.{:else}You can skip this. If you don’t know the address, connect your app first: zesty then shows which ones it uses.{/if}</p>
   {/if}
 </form>
 

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Flow, FlowExplained, RuleStatus } from "../../../adapters/npm/src/contract.ts";
-import { checked, fromStudio, holds, join, promise, served, settle, standing, template, worked, type Armed, type Check, type Wanted } from "../src/fault.ts";
+import { checked, fromStudio, holds, join, plan, promise, served, settle, standing, template, worked, type Armed, type Check, type Wanted } from "../src/fault.ts";
 
 const wanted = (more: Partial<Wanted> = {}): Wanted => ({ host: "api.example.com", method: "GET", path: "/v1/bills/{id}", fault: { kind: "error", status: 503 }, once: true, ...more });
 const slow = { kind: "slow", ms: 5000 } as const;
@@ -151,4 +151,11 @@ test("what was served stays known when its row has gone, until a reset", () => {
   assert.equal(settle(then, check(1, flow("served"))).next?.id, 10);
   assert.equal(settle(then, check(1, flow("served", { id: 12 }))).next, null);
   assert.equal(settle(then, check(0)).next, null);
+});
+
+test("a WebSocket may be cut just once: nothing gets out by the next one that this one held back", () => {
+  const cut = (ms: number, once = true) => wanted({ method: "WEBSOCKET", path: "/live", fault: { kind: "cut", ms }, once });
+  assert.equal(holds(cut(3000)), false);
+  assert.match(plan({ wanted: cut(3000) }), /^the next WebSocket to \/live on .* is cut 3 seconds after it opens, once$/);
+  assert.match(plan({ wanted: cut(0, false) }), /^every WebSocket .* is cut as soon as it opens, until you undo it$/);
 });

@@ -23,5 +23,8 @@ Wi-Fi proxy sent its traffic through the tunnel; connection resets and HTTP-leve
   on plain DNS through the tunnel; QUIC (UDP 443) is dropped so apps fall back to TCP.
 - A Wi-Fi HTTP proxy configured on the phone still applies inside the tunnel: connections to it must be
   handled as explicit-proxy traffic (`CONNECT` and absolute-URI requests), and `doctor` flags stale ones.
+- An app may send requests for a target on its HTTP/2 connection to another host, if both have the same address and certificate (tried with OkHttp 4.12 and 5.5). So the
+  resolver gives each host an address of its own and fault-proxy dials by name, as proxy apps do with a "fake IP". All hosts, not only targets: a host can become one while the app still has its real address, and
+  Chromium goes on sharing a connection without looking the name up again.
 - macOS's application firewall must allow the binary (it asks again for each new unsigned build, and
   the releases aren't signed either); `doctor` checks the firewall entry.

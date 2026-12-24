@@ -64,3 +64,23 @@ test("one rule can be taken back by its id, and a refused one never was ours", (
   assert.deepEqual(f.left(), ["a"]);
   assert.throws(() => f.run({ ACTION: "disarm", RULE_ID: ".." }), /not a rule id/);
 });
+
+test("a check that passes says what it doesn't check", () => {
+  const run = (answer: object) => {
+    const output: Record<string, unknown> = { faultUnchecked: "of an earlier step" };
+    const log: string[] = [];
+    const request = () => ({ ok: true, status: 200, body: JSON.stringify(answer) });
+    const go = () => void runInNewContext(SCRIPT, { http: { request }, json: JSON.parse, output, console: { log: (s: string) => log.push(s) }, FAULT_PROXY_SECRET: "x", SESSION: "maestro", ACTION: "verify" });
+    return { go, output, log };
+  };
+  const met = { expectations: [{ name: "no payment", passed: true }], passed: true };
+  const told = run({ ...met, unchecked: "The app sent messages." });
+  told.go();
+  assert.deepEqual([told.output.faultUnchecked, told.log], ["The app sent messages.", ["zesty-fault-proxy: The app sent messages."]]);
+  const plain = run(met);
+  plain.go();
+  assert.deepEqual([plain.output.faultUnchecked, plain.log], [undefined, []]);
+  const unmet = run({ ...met, passed: false, unchecked: "The app sent messages." });
+  assert.throws(unmet.go, /expectations failed/);
+  assert.equal(unmet.log.length, 1);
+});

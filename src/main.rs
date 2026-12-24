@@ -1,12 +1,13 @@
-//! `fault-proxy` — the CLI (docs/spec/04-cli.md). `serve` runs the daemon; most other commands call its control API.
+//! `zesty-fault-proxy` — the CLI (docs/spec/04-cli.md). `serve` runs the daemon; most other commands call its control API.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
+use fault_proxy::agents::May;
 use fault_proxy::ca::Ca;
 use fault_proxy::client::{self, Client};
 use fault_proxy::control::{self, Control, SESSION};
@@ -45,6 +46,9 @@ const COULD_NOT: i32 = 3;
 #[error("{0}")]
 struct Usage(String);
 
+/// What it was called before 0.6 (old name). A link of that name goes on working until 0.8.
+const OLD_NAME: &str = "fault-proxy"; // old name
+
 const ENVIRONMENT: &str = "Exit codes:
   1  A check said no: an expectation failed (or there was none), a wait ran out, lint or doctor found something
   2  The command line is wrong
@@ -55,7 +59,7 @@ Environment:
   FAULT_PROXY_HOME     Folder of the CA, the control secret and saved runs, if not ~/.config/fault-proxy. The same for serve and the others";
 
 #[derive(Parser)]
-#[command(name = "fault-proxy", version, about = "Programmable HTTPS fault proxy for mobile and web tests", after_help = ENVIRONMENT)]
+#[command(name = "zesty-fault-proxy", version, about = "Programmable HTTPS fault proxy for mobile and web tests", after_help = ENVIRONMENT)]
 struct Cli {
     /// Session the client commands act on (one per device or test).
     #[arg(long, global = true, env = "FAULT_PROXY_SESSION", default_value = SESSION)]
@@ -83,7 +87,7 @@ struct ServeOptions {
     /// Seed for probability limits (same seed, same pattern). [default: 1]
     #[arg(long)]
     seed: Option<u64>,
-    /// Also accept phones over WireGuard (one peer per device: `fault-proxy wg peer add`).
+    /// Also accept phones over WireGuard (one peer per device: `zesty-fault-proxy wg peer add`).
     #[arg(long)]
     wireguard: bool,
     /// UDP port the phones' tunnels connect to. [default: 51820]
@@ -190,9 +194,9 @@ enum Command {
     },
     /// Make one request fail, or be slow, without a file. It says what will happen and how to undo it.
     /// `fail GET /v1/bills 503`, `fail GET /v1/bills slow 3`, `fail GET /v1/bills no-connection`, `fail payment /v1/payments`,
-    /// `fail login`, `fail empty-list /v1/bills bills`. A read fails once. A write, or a whole host, until you undo it.
+    /// `fail login`, `fail empty-list /v1/bills bills`, `fail /live cut 3` for a WebSocket. A read fails once. A write, or a whole host, until you undo it.
     Fail {
-        /// Method, path and fault, in any order. Without a path, `slow`, `no-connection` and `login` are for the whole host.
+        /// Method, path and fault, in any order. Without a path, `slow`, `no-connection`, `cut` and `login` are for the whole host.
         #[arg(required = true)]
         words: Vec<String>,
         /// The method, for a program: among the words, a method called `login` or `slow` would be the fault of that name.
@@ -234,6 +238,9 @@ enum Command {
         /// Every rule in the session. Expectations stay.
         #[arg(long)]
         all: bool,
+        /// Also where a write may reach the real API afterwards.
+        #[arg(long, conflicts_with = "check")]
+        anyway: bool,
         /// Take back an expectation instead, by its name.
         #[arg(long, value_name = "NAME", conflicts_with_all = ["id", "all"])]
         check: Option<String>,
@@ -288,6 +295,11 @@ enum Command {
         /// Print the cURL command.
         #[arg(long)]
         curl: bool,
+    },
+    /// Cut an open WebSocket now, without a word, as when a network is lost. `flows --outcome websocket-open` lists them.
+    Cut {
+        /// The flow's id, from `flows`.
+        id: u64,
     },
     /// Change a flow's answer, for the app's next request: edit the copy `fixture from-flow` wrote and give it here.
     /// Hidden values you leave alone stay real. A write is answered with the edited copy and not sent; changed to an error,
@@ -370,7 +382,7 @@ enum Command {
         /// Only flows after this flow id (a log position).
         #[arg(long)]
         since: Option<u64>,
-        /// Only requests that started after this mark (`fault-proxy mark`, taken right before the action you're
+        /// Only requests that started after this mark (`zesty-fault-proxy mark`, taken right before the action you're
         /// checking): a background request already in flight can't stand in for it. The number, or all that `mark` printed.
         #[arg(long, value_parser = mark)]
         after: Option<u64>,
@@ -386,9 +398,12 @@ enum Command {
     Read {
         /// Such as `api.example.com`.
         host: String,
-        /// Stop reading it instead: a write may reach the real API then.
+        /// Stop reading it instead: a write may reach the real API then, so it wants `--anyway` too.
         #[arg(long)]
         stop: bool,
+        /// With `--stop`: yes, all the same.
+        #[arg(long, requires = "stop")]
+        anyway: bool,
     },
     /// Start a new run in the session: forget its requests and counts, keep its rules. A request still on its way counts for
     /// nothing afterwards, and a write that is still arriving or held back is not sent. A session with a saved run can't: end it.
@@ -397,14 +412,19 @@ enum Command {
     /// requests that started after it.
     Mark,
     /// Pre-flight checks: daemon, CA, this Mac's proxy and firewall, Android proxies, WireGuard endpoints.
-    /// Exits 1 on any fail. Reads only.
+    /// Exits 1 on any fail, and 3 when something couldn't be looked at. Reads only.
     Doctor {
         /// The checks as JSON, for a program.
         #[arg(long)]
         json: bool,
     },
-    /// MCP server on stdio for AI agents (needs `fault-proxy serve` running).
+    /// MCP server on stdio for AI agents (needs `zesty-fault-proxy serve` running).
     Mcp,
+    /// What agents may do over MCP. Only for you to decide: they are never asked to run this.
+    Agents {
+        #[command(subcommand)]
+        action: AgentsAction,
+    },
     /// The CA: fingerprint, or export the certificate for a device.
     Ca {
         #[command(subcommand)]
@@ -476,7 +496,14 @@ enum SessionAction {
         no_cache: bool,
     },
     /// The sessions there are now, each with its port, rules and flow count.
-    List,
+    List {
+        /// Wait until the list is another than the one that gave MARK, then print it with its new `mark`. With any other word: at once.
+        #[arg(long, value_name = "MARK")]
+        news: Option<String>,
+        /// With `--news`: for so many seconds at most.
+        #[arg(long, value_name = "SECONDS", default_value_t = 30, requires = "news", value_parser = clap::value_parser!(u64).range(0..=3600))]
+        wait: u64,
+    },
     /// End sessions and print each one's final summary. Exits 1 if any expectation failed, whatever else went wrong, and 3 if a session couldn't be ended.
     End {
         /// The session's name, or several.
@@ -586,15 +613,15 @@ fn label(s: &str) -> Result<String, String> {
         return Err("use 1 to 32 letters, digits, - or _".into());
     }
     if s == fault_proxy::start::LABEL {
-        return Err("that one is for fault-proxy start: fault-proxy stop goes by it".into());
+        return Err("that one is for zesty-fault-proxy start: zesty-fault-proxy stop goes by it".into());
     }
     Ok(s.into())
 }
 
-/// A mark: its number, or the JSON `fault-proxy mark` prints.
+/// A mark: its number, or the JSON `zesty-fault-proxy mark` prints.
 fn mark(s: &str) -> Result<u64, String> {
     let v: Value = serde_json::from_str(s).unwrap_or_default();
-    v.as_u64().or_else(|| v["mark"].as_u64()).ok_or_else(|| "use what `fault-proxy mark` printed, or the number in it".into())
+    v.as_u64().or_else(|| v["mark"].as_u64()).ok_or_else(|| "use what `zesty-fault-proxy mark` printed, or the number in it".into())
 }
 
 fn run_id(s: &str) -> Result<String, String> {
@@ -626,14 +653,14 @@ The QR code and file hold this phone's private key; don't share them.", peer.nam
 #[derive(Subcommand)]
 enum RulesAction {
     /// What is armed in the session, in the order it is tried: what each rule still does, who armed it and how often it was used.
-    /// Undo one with `fault-proxy disarm ID`.
+    /// Undo one with `zesty-fault-proxy disarm ID`.
     Armed {
         /// As JSON: `{rules: [{id, says, by?, hits, spent?, if_undone?, ...}], if_all_undone?}`, as `GET /v1/sessions/S` has them.
         #[arg(long)]
         json: bool,
     },
     /// Which rule would handle a request, and why the others don't: target, write policy, each rule's verdict.
-    /// e.g. `fault-proxy rules explain app.yaml GET https://api.example.com/v2/bills/42`
+    /// e.g. `zesty-fault-proxy rules explain app.yaml GET https://api.example.com/v2/bills/42`
     /// With a daemon: `rules explain --flow 42` asks what the rules armed now would do with a request already seen.
     Explain {
         /// Rules document (YAML or JSON).
@@ -658,6 +685,24 @@ enum RulesAction {
 }
 
 #[derive(Subcommand)]
+enum AgentsAction {
+    /// Whether agents may start sessions whose writes reach the real API: a payment in such a test is real. Off until you turn it on.
+    /// Sessions that run keep what they have.
+    AllowWrites {
+        /// Without it: how it stands.
+        #[arg(value_parser = ["on", "off"])]
+        to: Option<String>,
+    },
+    /// Whether agents may read the values in the app's answers. They leave this computer with it, for whoever runs the agent. Off until you
+    /// turn it on: then agents see the names of the fields and how long each is.
+    ReadAnswers {
+        /// Without it: how it stands.
+        #[arg(value_parser = ["on", "off"])]
+        to: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum CaAction {
     /// Print the CA certificate's SHA-256 fingerprint and file location.
     Show,
@@ -669,6 +714,26 @@ enum CaAction {
         #[arg(long)]
         pem: bool,
     },
+}
+
+/// Takes something away that may keep a write in. Unless it was allowed with `--anyway`, the daemon refuses that before it does anything.
+async fn undo(c: &Client, path: &str, mut query: Vec<String>, anyway: bool) -> Result<()> {
+    if !anyway {
+        query.push("if_safe=1".into());
+    }
+    let q = if query.is_empty() { String::new() } else { format!("?{}", query.join("&")) };
+    let undone = c.ok("DELETE", &format!("{path}{q}"), None).await.map_err(|e| {
+        let said = if e.is::<client::Refused>() { e.to_string() } else { String::new() };
+        if said.ends_with(fault_proxy::engine::UNDONE) {
+            anyhow::anyhow!("nothing was undone: a write may reach the real API then. To do it all the same, add --anyway")
+        } else if said.starts_with("400") && said.contains("if_safe") {
+            anyhow::anyhow!("nothing was undone: the daemon is older than this command and can't tell beforehand whether a write may reach the real API then. Restart it, or do it all the same with --anyway")
+        } else {
+            e
+        }
+    })?;
+    disarmed(&undone);
+    client::says_what_gets_out(&undone)
 }
 
 /// The reply of a disarm, or of a host added or taken away. What it lets out, and what else to know, is said beside it, where a person looks.
@@ -703,7 +768,7 @@ async fn undo_simulator(dir: &std::path::Path) -> Result<Option<simulator::Undon
     let mut c = Client::from_env(dir)?;
     // The daemon that holds it, whatever port it listens on: the PAC is served from there.
     c.addr = j.pac.strip_prefix("http://").and_then(|r| r.split('/').next()).context("the journal's PAC address")?.parse()?;
-    match c.call("DELETE", "/v1/simulator", None).await {
+    match c.read("DELETE", "/v1/simulator", None).await {
         Ok((200, v)) => Ok(Some(serde_json::from_value(v)?)),
         Ok((status, v)) => anyhow::bail!("{status}: {}", text(&v["detail"])),
         // Nobody there: the lock was only taken for a moment (a new daemon checking it, or a killed one's last command).
@@ -752,8 +817,8 @@ async fn end_session(c: &Client, name: &str, har: Option<&std::path::Path>, shar
         }
     }
     print(&summary);
-    if let Some(note) = v["note"].as_str() {
-        eprintln!("{}", fault_proxy::says::plain(note));
+    for said in [&v["note"], &v["unchecked"]].into_iter().filter_map(Value::as_str) {
+        eprintln!("{}", fault_proxy::says::plain(said));
     }
     client::nothing_seen(&summary).iter().for_each(|w| eprintln!("{w}"));
     if let (Some(path), Some(staged)) = (har, staged) {
@@ -816,7 +881,13 @@ fn print(v: &Value) {
 
 #[tokio::main]
 async fn main() {
-    if let Err(e) = run(Cli::parse()).await {
+    let mut command = Cli::command();
+    if std::env::args_os().next().is_some_and(|called| std::path::Path::new(&called).file_name() == Some(OLD_NAME.as_ref())) {
+        eprintln!("{OLD_NAME} is called zesty-fault-proxy now. This name works until 0.8");
+        command = command.name(OLD_NAME); // for --version: scripts compare what it prints
+    }
+    let cli = Cli::from_arg_matches(&command.get_matches()).unwrap_or_else(|e| e.exit());
+    if let Err(e) = run(cli).await {
         eprintln!("Error: {e:?}");
         std::process::exit(match e.downcast_ref::<client::Refused>().map(|r| r.status) {
             Some(408) => SAID_NO, // a wait ran out
@@ -861,7 +932,7 @@ async fn run(cli: Cli) -> Result<()> {
             let (bind, port, seed, wg_port) = (bind.unwrap_or_else(|| "127.0.0.1".into()), port.unwrap_or(8899), seed.unwrap_or(1), wg_port.unwrap_or(51820));
             let files = dir.join(fault_proxy::start::FILES);
             if background {
-                std::fs::create_dir_all(&files).with_context(|| format!("create {}", files.display()))?;
+                fault_proxy::private::folder(&files).with_context(|| format!("create {}", files.display()))?;
             }
             let upstream_ca = match upstream_ca {
                 Some(f) => {
@@ -877,6 +948,7 @@ async fn run(cli: Cli) -> Result<()> {
                 bind: bind.parse().map_err(|_| Usage(format!("--bind {bind}: not an IP address")))?,
                 upstream_proxy,
                 upstream_ca,
+                wireguard_port: wireguard.then_some(wg_port),
                 started_by: if background { fault_proxy::start::LABEL.into() } else { started_by },
                 rules_dir: if background { files } else { PathBuf::from(".") },
                 config_dir: dir.clone(),
@@ -904,6 +976,7 @@ async fn run(cli: Cli) -> Result<()> {
             } else {
                 for c in &checks {
                     let mark = match c.status {
+                        _ if c.unknown => "?   ",
                         fault_proxy::doctor::Status::Ok => "ok  ",
                         fault_proxy::doctor::Status::Warn => "warn",
                         fault_proxy::doctor::Status::Fail => "FAIL",
@@ -918,7 +991,11 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
             if fault_proxy::doctor::worst(&checks) == fault_proxy::doctor::Status::Fail {
-                std::process::exit(1);
+                std::process::exit(SAID_NO);
+            }
+            // Not "all is well" either.
+            if checks.iter().any(|c| c.unknown) {
+                std::process::exit(COULD_NOT);
             }
             Ok(())
         }
@@ -930,13 +1007,14 @@ async fn run(cli: Cli) -> Result<()> {
                     // `default` has no port of its own: it is the main proxy port (the global --session flag fills
                     // this one with `default` when it is left out).
                     let port = match name.as_deref().filter(|s| *s != fault_proxy::sessions::DEFAULT) {
-                        Some(s) => c.ok("GET", "/v1/sessions", None).await?["sessions"]
-                            .as_array()
-                            .and_then(|l| l.iter().find(|x| x["name"] == s))
-                            .ok_or_else(|| anyhow::anyhow!("no session {s}"))?["client"]["port"]
-                            .as_u64()
-                            .ok_or_else(|| anyhow::anyhow!("session {s} has no port of its own: fault-proxy session new {s} --port 0"))?
-                            as u16,
+                        Some(s) => {
+                            let all = c.ok("GET", "/v1/sessions", None).await?;
+                            let one = client::list(&all, "sessions", "which sessions there are")?.iter().find(|x| x["name"] == s).with_context(|| format!("no session {s}"))?;
+                            let unknown = || format!("which port session {s} has isn't known: the daemon doesn't say");
+                            // Without one, zesty leaves it out.
+                            let port = one["client"].as_object().with_context(unknown)?.get("port").with_context(|| format!("session {s} has no port of its own: zesty-fault-proxy session new {s} --port 0"))?;
+                            port.as_u64().and_then(|p| u16::try_from(p).ok()).with_context(unknown)?
+                        }
                         None => c.ok("GET", "/v1/health", None).await?["proxy"]
                             .as_str()
                             .and_then(|p| p.rsplit(':').next())
@@ -947,7 +1025,7 @@ async fn run(cli: Cli) -> Result<()> {
                     let e = device::attach(&dir, &serial, port, pem.as_deref())?;
                     let named = if fault_proxy::doctor::pasteable(&serial) { serial.clone() } else { fault_proxy::flows::for_shell(&serial) };
                     let dashes = if serial.starts_with('-') { "-- " } else { "" };
-                    println!("{serial}: proxy {} (was {:?}){}{}  — undo: fault-proxy device detach {dashes}{named}", e.proxy, e.previous_proxy,
+                    println!("{serial}: proxy {} (was {:?}){}{}  — undo: zesty-fault-proxy device detach {dashes}{named}", e.proxy, e.previous_proxy,
                         e.reverse_port.map_or(String::new(), |p| format!(", adb reverse tcp:{p}")),
                         if e.ca_file.is_some() { ", CA in the user store" } else { "" });
                 }
@@ -962,8 +1040,11 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 DeviceAction::List => print(&match Client::from_env(&dir) {
                     // No daemon: what is attached is still known.
-                    Ok(c) if tokio::net::TcpStream::connect(c.addr).await.is_ok() => c.ok("GET", "/v1/devices", None).await?,
-                    _ => json!(devices::DevicesReply { devices: devices::attached(&dir)? }),
+                    Ok(c) => match c.ok("GET", "/v1/devices", None).await {
+                        Err(e) if client::nobody_there(&e) => json!(devices::DevicesReply { devices: devices::attached(&dir)? }),
+                        said => said?,
+                    },
+                    Err(_) => json!(devices::DevicesReply { devices: devices::attached(&dir)? }),
                 }),
             }
             Ok(())
@@ -979,10 +1060,11 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
             let r = c.ok("POST", "/v1/simulator", Some(&json!({"session": cli.session, "replace": replace}).to_string())).await?;
-            let hosts: Vec<&str> = r["hosts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-            println!("{}: PAC on, {} → {} (session {})  — undo: fault-proxy simulator detach", text(&r["service"]), hosts.join(", "), text(&r["proxy"]), cli.session);
-            println!("This Mac's own apps follow it too. If the daemon dies, macOS sends these hosts straight to the real API: no faults, and NO WRITE BLOCK. Stop the app under test if that happens. It stays on {}: after a network change, detach and attach again.", text(&r["service"]));
-            println!("Before you trust a test, see one request of the app in `fault-proxy --session {} flows`: Safari, and perhaps web views, can skip the PAC over HTTP/3.", cli.session);
+            let hosts: Vec<&str> = client::list(&r, "hosts", "which hosts go through the PAC")?.iter().filter_map(Value::as_str).collect();
+            let (Some(service), Some(proxy)) = (r["service"].as_str(), r["proxy"].as_str()) else { anyhow::bail!("where the PAC is on isn't known: the daemon doesn't say. zesty-fault-proxy doctor looks") };
+            println!("{}: PAC on, {} → {} (session {})  — undo: zesty-fault-proxy simulator detach", service, hosts.join(", "), proxy, cli.session);
+            println!("This Mac's own apps follow it too. If the daemon dies, macOS sends these hosts straight to the real API: no faults, and NO WRITE BLOCK. Stop the app under test if that happens. It stays on {service}: after a network change, detach and attach again.");
+            println!("Before you trust a test, see one request of the app in `zesty-fault-proxy --session {} flows`: Safari, and perhaps web views, can skip the PAC over HTTP/3.", cli.session);
             for w in r["warnings"].as_array().into_iter().flatten() {
                 eprintln!("WARNING: {}", text(w));
             }
@@ -1000,8 +1082,10 @@ async fn run(cli: Cli) -> Result<()> {
             // Staged first: a file already there may hold an edit.
             let staged = client::Staged::stage(&out, false).with_context(|| format!("{}", out.display()))?;
             let cap = c.ok("GET", &format!("{session}/flows/{id}/body"), None).await?;
+            anyhow::ensure!(cap.get("body").is_some(), "the daemon's answer has no body for flow {id}");
+            let redacted = client::list(&cap, "redacted", "what was hidden in it")?;
             staged.publish(&(serde_json::to_string_pretty(&cap["body"])? + "\n")).with_context(|| format!("write {}", out.display()))?;
-            let redacted: Vec<&str> = cap["redacted"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect();
+            let redacted: Vec<&str> = redacted.iter().filter_map(Value::as_str).collect();
             // A rules file finds its fixtures under its own folder only.
             let below = out.components().all(|c| matches!(c, std::path::Component::Normal(_)));
             let (folder, fixture) = if below { ("this folder".into(), out.clone()) } else {
@@ -1062,11 +1146,37 @@ async fn run(cli: Cli) -> Result<()> {
             match action {
                 SessionAction::New { name, peer, source, port, rules: file, targets, seed, ttl, capture_bodies, no_cache, save_run, label } => {
                     anyhow::ensure!(!save_run || client::supports(&c, "saved_runs_v1").await?, "daemon does not support saved runs");
-                    let document = file.map_or_else(|| Ok(reading(&targets)), |f| read_rules(&f))?;
+                    let document = match file {
+                        Some(f) => {
+                            let document = read_rules(&f)?;
+                            if let Some(w) = rules::parse(&document).ok().and_then(|d| d.lets_through()) {
+                                eprintln!("WARNING: {} {w}", f.display());
+                            }
+                            document
+                        }
+                        None => reading(&targets),
+                    };
                     let body = json!({"name": name, "save_run": save_run, "label": label, "client": {"wireguard_peer": peer, "source": source, "port": port}, "seed": seed, "document": document, "ttl_secs": ttl, "capture_bodies": capture_bodies, "no_cache": no_cache});
-                    print(&c.ok("POST", "/v1/sessions", Some(&body.to_string())).await?);
+                    let v = c.ok("POST", "/v1/sessions", Some(&body.to_string())).await?;
+                    anyhow::ensure!(v["name"].is_string(), "whether the session was made isn't known: the daemon doesn't say. session list shows it");
+                    print(&v);
                 }
-                SessionAction::List => print(&c.ok("GET", "/v1/sessions", None).await?),
+                SessionAction::List { news: None, .. } => print(&c.ok("GET", "/v1/sessions", None).await?),
+                SessionAction::List { news: Some(seen), wait } => {
+                    let until = Instant::now() + Duration::from_secs(wait);
+                    loop {
+                        // Each look has a limit of its own: a zesty that hangs must not pass for one without news.
+                        let mut list = tokio::time::timeout(Duration::from_secs(2), c.ok("GET", "/v1/sessions", None)).await.context("zesty-fault-proxy gave no answer for 2 seconds")??;
+                        client::list(&list, "sessions", "which sessions there are")?;
+                        let mark = client::mark_of(&list);
+                        if mark != seen || Instant::now() >= until {
+                            list["mark"] = mark.into();
+                            print(&list);
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(500).min(until.saturating_duration_since(Instant::now()))).await;
+                    }
+                }
                 SessionAction::End { names, har, share, run_id } => {
                     if names.len() > 1 && (har.is_some() || run_id.is_some()) {
                         use clap::CommandFactory as _;
@@ -1108,13 +1218,14 @@ async fn run(cli: Cli) -> Result<()> {
                 PeerAction::Rm { name } if wireguard::remove_peer(&dir, &name)? => {
                     println!("removed: a running daemon puts it out within a second");
                     // Without a daemon there is no session.
-                    let sessions = match Client::from_env(&dir) {
-                        Ok(c) => c.ok("GET", "/v1/sessions", None).await.unwrap_or_default(),
-                        Err(_) => Value::Null,
+                    let Ok(c) = Client::from_env(&dir) else { return Ok(()) };
+                    let sessions = match c.ok("GET", "/v1/sessions", None).await {
+                        Err(e) if client::nobody_there(&e) => return Ok(()),
+                        said => said.with_context(|| format!("whether a session stays, whose allow_writes a new phone called {name} would get, isn't known"))?,
                     };
-                    for s in sessions["sessions"].as_array().into_iter().flatten().filter(|s| s["client"]["wireguard_peer"] == name.as_str()) {
+                    for s in client::list(&sessions, "sessions", &format!("whether a session stays, whose allow_writes a new phone called {name} would get,"))?.iter().filter(|s| s["client"]["wireguard_peer"] == name.as_str()) {
                         let s = text(&s["name"]);
-                        println!("Session {s} stays, and so do its allow_writes: a new phone called {name} gets them. End it with: fault-proxy session end {s}");
+                        println!("Session {s} stays, and so do its allow_writes: a new phone called {name} gets them. End it with: zesty-fault-proxy session end {s}");
                     }
                 }
                 PeerAction::Rm { .. } => println!("no such peer"),
@@ -1122,8 +1233,8 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Rules { action: RulesAction::Armed { json } } => {
-            let mut s = Client::from_env(&dir)?.ok("GET", &session, None).await?;
-            let rules = s["rules"].take();
+            let s = Client::from_env(&dir)?.ok("GET", &session, None).await?;
+            let rules = client::list(&s, "rules", "which rules are armed")?;
             if json {
                 let mut all = json!({"rules": rules});
                 if let Some(why) = s.get("if_all_undone") {
@@ -1132,7 +1243,6 @@ async fn run(cli: Cli) -> Result<()> {
                 print(&all);
                 return Ok(());
             }
-            let rules = rules.as_array().map(Vec::as_slice).unwrap_or_default();
             rules.iter().for_each(|r| println!("{}", armed_line(r)));
             if rules.is_empty() {
                 eprintln!("nothing is armed in session {}", cli.session);
@@ -1168,6 +1278,17 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
+        Command::Agents { action } => {
+            let (may, to, what) = match action {
+                AgentsAction::AllowWrites { to } => (May::AllowWrites, to, "let writes through to the real API"),
+                AgentsAction::ReadAnswers { to } => (May::ReadAnswers, to, "read the values in the app's answers"),
+            };
+            if let Some(to) = to {
+                may.set(&dir, to == "on")?;
+            }
+            println!("Agents may {}{what}.", if may.is_on(&dir)? { "" } else { "not " });
+            Ok(())
+        }
         Command::Ca { action } => {
             let ca = Ca::load_or_create(&dir.join("ca.pem"))?;
             match action {
@@ -1189,7 +1310,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Mcp => {
             use rmcp::ServiceExt as _;
-            let server = fault_proxy::mcp::FaultProxyMcp::new(Client::from_env(&dir)?, &cli.session);
+            let server = fault_proxy::mcp::FaultProxyMcp::of_folder(dir, &cli.session)?;
             server.serve(rmcp::transport::stdio()).await?.waiting().await?;
             Ok(())
         }
@@ -1215,12 +1336,12 @@ async fn run(cli: Cli) -> Result<()> {
                     if let Some(m) = method {
                         anyhow::ensure!(ask.insert("method".into(), json!(m)).is_none(), Usage(format!("{m}: a second method")));
                     }
-                    anyhow::ensure!(client::supports(&c, "fail").await?, "the running daemon doesn't know fail (it is older than this command): restart fault-proxy serve");
+                    anyhow::ensure!(client::supports(&c, "fail").await?, "the running daemon doesn't know fail (it is older than this command): restart zesty-fault-proxy serve");
                     for (key, value) in [("host", json!(host)), ("times", json!(times)), ("until_undone", json!(until_undone)), ("then_real", json!(then_real)), ("id", json!(id)), ("arm", json!(!only_print))] {
                         ask.insert(key.into(), value);
                     }
                     let path = format!("{session}/fail");
-                    let send = async |ask: &serde_json::Map<String, Value>| c.call("POST", &path, Some(&json!(ask).to_string())).await;
+                    let send = async |ask: &serde_json::Map<String, Value>| c.read("POST", &path, Some(&json!(ask).to_string())).await;
                     let (mut status, mut v) = send(&ask).await?;
                     // What is missing may be guessed, but only a person can say yes to that.
                     let mut told = false;
@@ -1247,24 +1368,26 @@ async fn run(cli: Cli) -> Result<()> {
                     }
                     if only_print {
                         print(&json!({"version": 1, "targets": [v["rule"]["match"]["host"]], "rules": [v["rule"]]}));
-                    } else if as_json {
+                        return Ok(());
+                    }
+                    let (Some(armed), Some(_)) = (v["id"].as_str(), v["note"].as_str()) else { anyhow::bail!("what was armed isn't known: the daemon doesn't say. zesty-fault-proxy rules armed shows it") };
+                    if as_json {
                         print(&v);
                     } else {
                         if !told {
                             tell(&v);
                         }
                         let own = if cli.session == SESSION { String::new() } else { format!("--session {} ", cli.session) };
-                        println!("Undo: fault-proxy {own}disarm {}", v["id"].as_str().unwrap_or_default());
+                        println!("Undo: zesty-fault-proxy {own}disarm {armed}");
                     }
                 }
-                Command::Disarm { id: Some(id), arm, .. } => {
+                Command::Disarm { id: Some(id), arm, anyway, .. } => {
                     anyhow::ensure!(rules::valid_id(&id), Usage(format!("{id:?} is not a rule id")));
-                    let only = arm.map(|n| format!("?arm={n}")).unwrap_or_default();
-                    disarmed(&c.ok("DELETE", &format!("{session}/rules/{id}{only}"), None).await?);
+                    undo(&c, &format!("{session}/rules/{id}"), arm.iter().map(|n| format!("arm={n}")).collect(), anyway).await?;
                 }
                 Command::Disarm { check: Some(name), .. } => print(&c.ok("DELETE", &format!("{session}/expect?{}", client::query(&[("name", Some(name))])), None).await?),
-                Command::Disarm { .. } => disarmed(&c.ok("DELETE", &format!("{session}/rules"), None).await?),
-                Command::Read { host, stop: true } => disarmed(&c.ok("DELETE", &format!("{session}/targets/{}", client::encode(&host)), None).await?),
+                Command::Disarm { anyway, .. } => undo(&c, &format!("{session}/rules"), vec![], anyway).await?,
+                Command::Read { host, stop: true, anyway } => undo(&c, &format!("{session}/targets/{}", client::encode(&host)), vec![], anyway).await?,
                 Command::Read { host, .. } => disarmed(&c.ok("POST", &format!("{session}/targets"), Some(&json!({"host": host}).to_string())).await?),
                 Command::Flows { limit, host, outcome, path, method, status, rule, since, follow, json } => {
                     let q = fault_proxy::client::query(&[
@@ -1309,9 +1432,10 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 Command::Flow { id, curl } => {
                     let v = c.ok("GET", &format!("{session}/flows/{id}"), None).await?;
-                    match (curl, v["curl"].as_str()) {
-                        (true, Some(cmd)) => println!("{cmd}"),
-                        (true, None) => anyhow::bail!("flow {id} has no request line (a tunnelled or refused connection)"),
+                    match (curl, v.get("curl")) {
+                        (true, Some(Value::String(cmd))) => println!("{cmd}"),
+                        (true, Some(Value::Null)) => anyhow::bail!("flow {id} has no request line (a tunnelled or refused connection)"),
+                        (true, _) => anyhow::bail!("the daemon's answer has no cURL command for flow {id}, nor does it say that there is none"),
                         (false, _) => print(&v["flow"]),
                     }
                 }
@@ -1346,18 +1470,21 @@ async fn run(cli: Cli) -> Result<()> {
                         }
                     }
                 }
+                Command::Cut { id } => print(&c.ok("POST", &format!("{session}/flows/{id}/cut"), None).await?),
                 Command::Summary => print(&c.ok("GET", &format!("{session}/summary"), None).await?),
                 Command::Verify => {
                     let v = c.ok("POST", &format!("{session}/verify"), None).await?;
+                    let checks = client::list(&v, "expectations", "what was checked")?;
                     print(&v);
                     client::nothing_seen(&v).iter().for_each(|w| eprintln!("{w}"));
+                    v["unchecked"].as_str().iter().for_each(|said| eprintln!("{}", fault_proxy::says::plain(said)));
                     // Asked of the list: an older daemon calls none a pass.
-                    if v["expectations"].as_array().is_none_or(Vec::is_empty) {
+                    if checks.is_empty() {
                         eprintln!("Error: session {} has no expectations, so nothing was checked: add one, or name the session with --session", cli.session);
                         std::process::exit(SAID_NO);
                     }
-                    if v.get("passed") != Some(&Value::Bool(true)) {
-                        std::process::exit(1);
+                    if !v["passed"].as_bool().context("whether they passed isn't known: the daemon doesn't say")? {
+                        std::process::exit(SAID_NO);
                     }
                 }
                 Command::Wait { path, method, count, timeout_ms } => {
@@ -1368,7 +1495,9 @@ async fn run(cli: Cli) -> Result<()> {
                     let problems = rules::check_match(&serde_json::from_value(matcher.clone())?);
                     anyhow::ensure!(problems.is_empty(), Usage(problems.join("; ")));
                     let body = json!({"match": matcher, "count": count, "timeout_ms": timeout_ms}).to_string();
-                    print(&c.ok("POST", &format!("{session}/wait"), Some(&body)).await?);
+                    let v = c.ok("POST", &format!("{session}/wait"), Some(&body)).await?;
+                    anyhow::ensure!(v["matched"].is_u64(), "whether they came isn't known: the daemon doesn't say");
+                    print(&v);
                 }
                 Command::Reset => print(&c.ok("POST", &format!("{session}/reset"), None).await?),
                 Command::Mark => print(&c.ok("POST", &format!("{session}/mark"), None).await?),
@@ -1385,7 +1514,9 @@ async fn run(cli: Cli) -> Result<()> {
                         ("count", Some(count.to_string())),
                         ("timeout_ms", Some(timeout_ms.to_string())),
                     ]);
-                    print(&c.ok("POST", &format!("{session}/flows/wait?{q}"), None).await?);
+                    let v = c.ok("POST", &format!("{session}/flows/wait?{q}"), None).await?;
+                    client::list(&v, "flows", "whether they came")?;
+                    print(&v);
                 }
                 _ => unreachable!("handled above"),
             }
@@ -1414,7 +1545,8 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, (port, control_port): (
     match simulator::recover(dir, std::time::Duration::from_secs(3)) {
         Ok(None) => {}
         Ok(Some(u)) => log::err(format!("a Simulator route was left behind. {}", undone(&u))),
-        Err(e) => log::err(format!("a Simulator route was left behind and is NOT undone ({e:#}): fault-proxy restore")),
+        Err(e) if cfg!(target_os = "macos") => log::err(format!("a Simulator route may have been left behind, and is NOT undone ({e:#}): zesty-fault-proxy restore")),
+        Err(_) => {} // no Simulator here: the folder's own trouble is told below
     }
     let ca = Arc::new(Ca::load_or_create(&dir.join("ca.pem"))?);
     let secret = control::load_or_create_secret(&dir.join("control-secret"))?;
@@ -1424,7 +1556,11 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, (port, control_port): (
             for w in fault_proxy::yaml::warnings(&text) {
                 log::err(format!("WARNING: {}: {w}", f.display()));
             }
-            (rules::parse(&text).map_err(|e| anyhow::anyhow!("{}:\n{e}", f.display()))?, f.parent().map(PathBuf::from).unwrap_or_default())
+            let doc = rules::parse(&text).map_err(|e| anyhow::anyhow!("{}:\n{e}", f.display()))?;
+            if let Some(w) = doc.lets_through() {
+                log::err(format!("WARNING: {} {w}", f.display()));
+            }
+            (doc, f.parent().map(PathBuf::from).unwrap_or_default())
         }
         None => (rules::parse(&reading(targets)).map_err(|e| anyhow::anyhow!("--target:\n{e}"))?, base.rules_dir.clone()),
     };
@@ -1433,6 +1569,7 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, (port, control_port): (
     if let (Some(f), Some(s)) = (&rules_file, sessions.get_mut("default")) {
         let ids: Vec<String> = s.engine.rules().into_iter().map(|r| r.id).collect();
         s.engine.armed_by(&ids, Some("rules file"));
+        s.by = Some("rules file".into());
         for w in s.engine.rule_warnings(&doc.rules) {
             log::err(format!("WARNING: {}: {w}", f.display()));
         }
@@ -1444,7 +1581,12 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, (port, control_port): (
             }
         }
     }
-    let shared = Arc::new(Shared::new(sessions, ca.clone(), ProxyConfig { rules_dir, ..base }, scope.clone_weak()));
+    // Whoever names a folder for the daemon finds its runs there too.
+    let runs = match client::named_dir() {
+        Some(_) => fault_proxy::runs::Place::of_folder(std::fs::canonicalize(dir).with_context(|| format!("find {}", dir.display()))?),
+        None => base.runs.clone(),
+    };
+    let shared = Arc::new(Shared::new(sessions, ca.clone(), ProxyConfig { rules_dir, runs, ..base }, scope.clone_weak()));
     {
         // End idle sessions so a crashed runner's sessions and ports don't linger.
         let shared = shared.clone();
@@ -1476,14 +1618,14 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, (port, control_port): (
     let control_listener = TcpListener::bind(("127.0.0.1", control_port)).await.with_context(|| format!("bind control 127.0.0.1:{control_port}"))?;
     let control = Arc::new(Control { shared: shared.clone(), secret, proxy_addr, control_addr: control_listener.local_addr()? });
     log::out(format!(
-        "fault-proxy {}\n  proxy    {}\n  control  {} (bearer secret in {})\n  CA       {} (sha256 {})\n  rules    {}",
+        "zesty-fault-proxy {}\n  proxy    {}\n  control  {} (bearer secret in {})\n  CA       {} (sha256 {})\n  rules    {}",
         env!("CARGO_PKG_VERSION"),
         listens(proxy_addr),
         control_listener.local_addr()?,
         dir.join("control-secret").display(),
         dir.join("ca.pem").display(),
         control::fingerprint(ca.cert_der()),
-        rules_file.map(|f| f.display().to_string()).unwrap_or_else(|| "none (arm some with `fault-proxy arm`)".into()),
+        rules_file.map(|f| f.display().to_string()).unwrap_or_else(|| "none (arm some with `zesty-fault-proxy arm`)".into()),
     ));
     let wireguard = async {
         let Some((wg_port, peers, core, socket)) = wireguard else { return std::future::pending::<Result<()>>().await };
@@ -1502,10 +1644,16 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, (port, control_port): (
         _ = terminate.recv() => Ok(()),
         _ = async { match &mut hangup { Some(h) => h.recv().await, None => std::future::pending().await } } => Ok(()),
     };
+    // Before anything that takes a while: Docker waits 10 seconds, and then kills.
+    let left = shared.sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner).list(Instant::now());
+    let lost: Vec<String> = left.into_iter().filter_map(|s| Some(format!("{} (run {})", s.name, s.run_id?))).collect();
+    if !lost.is_empty() {
+        log::err(format!("A run is saved when its session ends. These hadn't ended, so they are NOT saved: {}", lost.join(", ")));
+    }
     match simulator::detach(&shared).await {
         Ok(None) => {}
         Ok(Some(u)) => log::err(format!("Simulator detached. {}", undone(&u))),
-        Err(e) => log::err(format!("the Simulator's route is NOT undone ({e:#}): fault-proxy restore")),
+        Err(e) => log::err(format!("the Simulator's route is NOT undone ({e:#}): zesty-fault-proxy restore")),
     }
     ended
 }
@@ -1514,7 +1662,6 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, (port, control_port): (
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use clap::CommandFactory as _;
 
     #[test]
     fn an_armed_rule_is_one_line_that_says_what_who_and_how_often() {
@@ -1548,7 +1695,7 @@ mod tests {
             c.get_subcommands().for_each(|s| silent(s, &format!("{name} {}", s.get_name()), out));
         }
         let mut out = Vec::new();
-        silent(&Cli::command(), "fault-proxy", &mut out);
+        silent(&Cli::command(), "zesty-fault-proxy", &mut out);
         assert!(out.is_empty(), "no help for: {out:#?}");
     }
 
@@ -1558,11 +1705,11 @@ mod tests {
         blocks.flat_map(|(i, t)| if i % 2 == 1 { t.lines().skip(1).map(str::to_string).collect::<Vec<_>>() } else { t.split('`').skip(1).step_by(2).map(|s| s.replace('\n', " ")).collect() }).collect()
     }
 
-    /// Why a line of code that is a command of ours would not run. A command is written with `fault-proxy` in front.
+    /// Why a line of code that is a command of ours would not run. A command is written with `zesty-fault-proxy` in front.
     fn wrong(line: &str) -> Option<String> {
         let mut root = Cli::command();
         root.build(); // adds --help and --version
-        let mut words = line.split_whitespace().skip_while(|w| *w != "fault-proxy").skip(1).peekable();
+        let mut words = line.split_whitespace().skip_while(|w| *w != "zesty-fault-proxy").skip(1).peekable();
         words.peek()?;
         let (mut at, mut value) = (&root, false);
         for word in words.take_while(|w| !w.starts_with('#') && !["|", "&&", "||", ";"].contains(w)) {
@@ -1585,13 +1732,13 @@ mod tests {
 
     #[test]
     fn the_skill_the_readme_and_the_mcp_page_name_only_what_exists() {
-        let skill = include_str!("../skills/fault-proxy/SKILL.md");
+        let skill = include_str!("../skills/zesty-fault-proxy/SKILL.md");
         let page = include_str!("../docs/spec/03-mcp.md");
         let (readme, install) = (include_str!("../README.md"), include_str!("../docs/install.md"));
         assert!(skill.contains(concat!("**", env!("CARGO_PKG_VERSION"), "**")), "the skill says which version it describes: check it against this one");
         assert!(readme.contains(concat!("zesty-fault-proxy:", env!("CARGO_PKG_VERSION"), " ")) && install.contains(concat!("v=v", env!("CARGO_PKG_VERSION"), ";")), "the README's image and the download in docs/install.md are of another version");
-        assert_eq!([wrong("fault-proxy flows --follow"), wrong("x"), wrong("fault-proxy --session S mark  # now")], [None, None, None]);
-        assert!(wrong("fault-proxy flow --follow").is_some() && wrong("fault-proxy session begin x").is_some() && wrong("fault-proxy --session S marks").is_some());
+        assert_eq!([wrong("zesty-fault-proxy flows --follow"), wrong("x"), wrong("zesty-fault-proxy --session S mark  # now")], [None, None, None]);
+        assert!(wrong("zesty-fault-proxy flow --follow").is_some() && wrong("zesty-fault-proxy session begin x").is_some() && wrong("zesty-fault-proxy --session S marks").is_some());
 
         let tools = fault_proxy::mcp::FaultProxyMcp::tools();
         // Rule fields, what the API replies, and what the tools take: the other words written like a tool's name.
@@ -1604,13 +1751,13 @@ mod tests {
         assert!(broken.is_empty(), "{broken:#?}");
         // `fail` reads its words itself: every line that shows it, here and elsewhere.
         let shown = [skill, include_str!("../README.md"), include_str!("../docs/spec/04-cli.md"), &Cli::command().find_subcommand("fail").unwrap().get_about().unwrap().to_string()].map(code).concat();
-        let lines: Vec<Vec<String>> = shown.iter().filter_map(|l| l.split_once("fail ").filter(|(before, _)| before.is_empty() || before.contains("fault-proxy") && before.ends_with(' '))).map(|(_, l)| {
+        let lines: Vec<Vec<String>> = shown.iter().filter_map(|l| l.split_once("fail ").filter(|(before, _)| before.is_empty() || before.contains("zesty-fault-proxy") && before.ends_with(' '))).map(|(_, l)| {
             l.split_whitespace().take_while(|w| !w.starts_with("--") && !w.starts_with('#')).map(str::to_string).collect()
         }).filter(|w: &Vec<String>| !w.iter().any(|w| w.contains('['))).collect();
         assert!(lines.len() > 20, "{lines:?}");
         let refused: Vec<_> = lines.iter().filter_map(|w| fault_proxy::fail::words(w).err()).collect();
         assert!(refused.is_empty(), "{refused:#?}");
-        // A command without `fault-proxy` in front wouldn't be checked.
+        // A command without `zesty-fault-proxy` in front wouldn't be checked.
         let bare: Vec<_> = code(skill).into_iter().filter(|l| l.split_once(' ').is_some_and(|(first, rest)| Cli::command().get_subcommands().any(|c| c.get_name() == first) && (rest.contains("--") || rest.split(' ').next().is_some_and(|w| w.chars().all(char::is_alphabetic))))).collect();
         assert!(bare.is_empty(), "write the whole command: {bare:?}");
 

@@ -4,16 +4,21 @@
   import mark from "../../../docs/assets/mark.svg";
   import Begin from "./Begin.svelte";
   import Closing from "./Closing.svelte";
+  import GoesOn from "./GoesOn.svelte";
+  import type { Agents } from "./leave.ts";
+  import type { Setting } from "./Now.svelte";
+  import type { Seen, Ways } from "./now.ts";
   import type { Count, Place } from "./devices.ts";
   import { and, type Read } from "./reads.ts";
-  import { dropped, remember, stuck, type Begin as Missing, type Memory } from "./start.ts";
+  import { came, dropped, remember, stuck, type Begin as Missing, type Memory, type Pressed } from "./start.ts";
   import Traffic from "./Traffic.svelte";
 
   // `Daemon` in src-tauri/src/main.rs.
   type Daemon = { address: string } & (
-    | ({ state: "connected"; pid: number | null; devices: Place[]; counts: Count[] } & Pick<HealthReply, "version" | "proxy" | "sessions">)
+    | ({ state: "connected"; pid: number | null; devices: Place[]; counts: Count[]; agents: Agents[] } & Ways & Pick<HealthReply, "version" | "proxy" | "sessions">)
     | { state: "missing"; begin: Missing }
     | { state: "refused"; secret: boolean }
+    | { state: "silent" }
     | ({ state: "old" } & Pick<HealthReply, "version">)
   );
 
@@ -27,20 +32,24 @@
   // What the start had to say, and what "Read again" didn't do.
   let said = $state("");
 
-  // Whether agents may show things in this window. Off stays off.
+  // What can be switched, as the Rust half has it: the menu bar has the same list.
+  let settings = $state.raw<Setting[]>([]);
+  let seen = $state.raw<Seen | null>();
+  const set = async (id: string, on: boolean) => (settings = await invoke<Setting[]>("set", { id, on }));
+  // Until 0.5 the page kept it. Off stays off.
   const NO = "no-agents";
-  let agents = $state(localStorage.getItem(NO) === null);
-  $effect(() => (agents ? localStorage.removeItem(NO) : localStorage.setItem(NO, "1")));
+  if (localStorage.getItem(NO) !== null) void set("agents", false).then(() => localStorage.removeItem(NO));
 
   async function check() {
     if (checking) return;
     checking = true;
     try {
+      [settings, seen] = await Promise.all([invoke<Setting[]>("settings"), invoke<Seen | null>("look")]);
       const now = await invoke<Daemon>("daemon");
       if (now.state === "connected") {
         memory = remember(memory, known, now, daemon?.state === "missing");
         known = now;
-      }
+      } else if (now.state === "missing" && daemon?.state === "connected") said = ""; // it was about an earlier start
       daemon = now;
     } finally {
       checking = false;
@@ -58,27 +67,36 @@
     await check();
   }
 
+  // zesty was started from the menu bar, and there is something to say (icon.rs).
+  window.addEventListener("zesty-began", e => {
+    said = came((e as CustomEvent<Pressed>).detail);
+    void check();
+  });
+
   check();
   // Sessions come and go, and so does the daemon. Asking this doesn't count as using it.
   setInterval(check, 2000);
 </script>
 
 <main>
-  {#snippet name()}<h1 aria-label="zesty Studio, beta"><img src={mark} alt="" width="28" height="28" />zesty Studio<small>beta</small></h1>{/snippet}
+  {#snippet name()}<h1 aria-label="zesty Studio, beta"><img src={mark} alt="" width="28" height="28" /><span>zesty Studio</span><small>beta</small></h1>{/snippet}
   {#if !known}{@render name()}{/if}
   {#if daemon?.state === "missing"}
-    <Begin address={daemon.address} begin={daemon.begin} hosts={[...new Set([...memory.before, ...memory.last])].sort()} refresh={check} told={words => (said = words)} />
+    <Begin address={daemon.address} begin={daemon.begin} hosts={[...new Set([...memory.before, ...memory.last])].sort()} refresh={check} {said} told={words => (said = words)} />
   {:else if !known || daemon?.state !== "connected"}
     <div class="card" role="status">
       {#if !daemon || daemon.state === "connected"}
         <p>Looking for zesty…</p>
       {:else if daemon.state === "old"}
         <h2>This zesty is too old for the app</h2>
-        <p>Version {daemon.version} at <code>{daemon.address}</code> can’t show requests as they happen. The app needs <code>fault-proxy</code> 0.4.0 or newer.</p>
+        <p>Version {daemon.version} at <code>{daemon.address}</code> can’t show requests as they happen. The app needs <code>zesty-fault-proxy</code> 0.4.0 or newer.</p>
+      {:else if daemon.state === "silent"}
+        <h2>zesty doesn’t answer</h2>
+        <p>Something listens at <code>{daemon.address}</code>, and gave no answer. This window goes on asking. If it stays so, zesty hangs, or another program has that port.</p>
       {:else if daemon.secret}
         <h2>Another copy of zesty is running</h2>
         <p>The one at <code>{daemon.address}</code> has its own settings, and another test may be using it.</p>
-        <p>To use it too, put its settings folder in <code>FAULT_PROXY_HOME</code>, then open this app or run <code>fault-proxy</code> from that terminal.</p>
+        <p>To use it too, put its settings folder in <code>FAULT_PROXY_HOME</code>, then open this app or run <code>zesty-fault-proxy</code> from that terminal.</p>
       {:else}
         <h2>Something else is using zesty’s address</h2>
         <p>What answers at <code>{daemon.address}</code> doesn’t look like zesty. Another program may be using that port.</p>
@@ -98,13 +116,14 @@
       <button onclick={() => (said = "")}>All right</button>
     </div>
   {/if}
+  <!-- Nothing is armed in a zesty that is gone. -->
   <!-- Once there, always there: it holds the only Undo for what was armed. -->
   {#if known}
-    <Traffic sessions={known.sessions} devices={known.devices} counts={known.counts} proxy={known.proxy} refresh={check} dropped={lost} address={known.address} {name} version={known.version} bind:agents />
-    <footer>zesty {known.version} at {known.address} · proxy {known.proxy} <label><input type="checkbox" bind:checked={agents} /> Agents may show things here</label></footer>
+    <Traffic sessions={known.sessions} devices={known.devices} counts={daemon?.state === "missing" ? known.counts.map(c => ({ ...c, armed: 0 })) : known.counts} proxy={known.proxy} refresh={check} dropped={lost} {name} version={known.version} {settings} set={(id, on) => void set(id, on)} agentsMay={known.agents} state={daemon?.state} {seen} ways={known} address={known.address} />
   {/if}
 </main>
 <Closing />
+<GoesOn />
 <!-- Its one entry is Reload. A field keeps its own, for cut and paste. -->
 <svelte:document oncontextmenu={e => (e.target as Element).closest("input") || e.preventDefault()} />
 
@@ -192,19 +211,6 @@
     border-radius: 12px;
     padding: 16px 20px;
     background: var(--panel);
-  }
-  footer label {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    float: right;
-  }
-  footer {
-    border-top: 1px solid var(--line);
-    padding: 6px 14px;
-    background: var(--side);
-    color: var(--muted);
-    font-size: 12px;
   }
   :global(h2) {
     margin: 0 0 8px;

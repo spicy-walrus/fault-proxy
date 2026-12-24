@@ -30,7 +30,7 @@
   }
   const strip = $derived(small || folded);
 
-  const used = $derived(devices.some(d => d.session === "default") || counts.some(c => c.name === "default" && (c.flows > 0 || c.armed > 0 || c.hosts.length > 0)) || !sessions.some(s => s !== "default"));
+  const used = $derived(devices.some(d => d.session === "default") || counts.some(c => c.name === "default" && (c.flows > 0 || c.armed > 0 || c.hosts?.length)) || !sessions.some(s => s !== "default"));
   let list = $state.raw<string[]>([]);
   let seen = $state.raw<Record<string, number>>({});
   $effect.pre(() => {
@@ -76,7 +76,7 @@
         <span class="side">
           {#if r.armed}<span class="armed" title="{r.armed} {r.armed === 1 ? 'rule waits' : 'rules wait'}"><Icon name="bolt" />{r.armed}<span class="hidden"> waiting</span></span>{/if}
           <i class={{ dot: true, on: r.on }}></i>
-          <span class="hidden">{r.on ? "Connected" : "Not connected"}{fresh.has(r.session) ? ", new requests" : ""}</span>
+          <span class="hidden">{r.on ? "Connected" : ""}{fresh.has(r.session) ? ", new requests" : ""}</span>
         </span>
       </div>
     {/each}

@@ -1,4 +1,4 @@
-//! `fault-proxy start` and `stop`, through the real binary. Each test has a home and ports of its own.
+//! `zesty-fault-proxy start` and `stop`, through the real binary. Each test has a home and ports of its own.
 #![allow(clippy::unwrap_used)]
 
 use std::io::{Read as _, Write as _};
@@ -8,19 +8,16 @@ use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
 
+mod common;
+
 struct Home {
     dir: tempfile::TempDir,
     control: String,
 }
 
-/// A port that nobody has now.
-fn free() -> String {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string()
-}
-
 impl Home {
     fn new() -> Self {
-        Self { dir: tempfile::tempdir().unwrap(), control: free() }
+        Self { dir: tempfile::tempdir().unwrap(), control: format!("127.0.0.1:{}", common::free_port()) }
     }
 
     fn folder(&self) -> PathBuf {
@@ -28,9 +25,15 @@ impl Home {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_fault-proxy"));
+        let mut c = Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy"));
         c.args(args).env("HOME", self.dir.path()).env("FAULT_PROXY_HOME", self.folder()).env("FAULT_PROXY_CONTROL", &self.control).env_remove("FAULT_PROXY_SECRET").stdin(Stdio::null());
         c
+    }
+
+    /// Starts it, or says why not.
+    fn started(&self) {
+        let (code, out, err) = self.run(&["start", "--port", "0"]);
+        assert_eq!(code, Some(0), "start: {out}{err}");
     }
 
     fn run(&self, args: &[&str]) -> (Option<i32>, String, String) {
@@ -60,7 +63,7 @@ fn start_puts_it_in_the_background_says_what_it_reads_and_stop_ends_it() {
     // `output()` waits until nobody holds its pipes any more: the daemon must not.
     let (code, out, err) = h.run(&["start", "--port", "0"]);
     assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
-    assert!(out.contains(" started: ") && out.contains(&h.control) && out.contains("It reads: nothing yet. What your apps send through it is real"), "{out}");
+    assert!(out.contains(" started: ") && out.contains(&h.control) && out.contains("It reads: nothing yet. What gets through it is real"), "{out}");
     let health = h.health().unwrap();
     assert_eq!(health["started_by"], "start");
     let pid = health["pid"].as_u64().unwrap();
@@ -164,7 +167,7 @@ fn start_says_why_it_did_not() {
         assert!(h.health().is_none(), "{args:?}: nothing is left running");
     }
     // None of these came up. The words of one that did, and died, outlive any number of them.
-    std::fs::write(h.folder().join("start.log"), "fault-proxy 0\n  proxy    x\n  control  x\nwhy it died\n").unwrap();
+    std::fs::write(h.folder().join("start.log"), "zesty-fault-proxy 0\n  proxy    x\n  control  x\nwhy it died\n").unwrap();
     for _ in 0..2 {
         assert_eq!(h.run(&["start", "--port", &port]).0, Some(3));
         assert!(std::fs::read_to_string(h.folder().join("start.log.old")).unwrap().contains("why it died"));
@@ -209,7 +212,7 @@ fn start_says_why_it_did_not() {
     });
     for args in [["start"], ["stop"]] {
         let (code, _, err) = elsewhere(&address, &args);
-        assert!(code == Some(3) && err.contains("isn't fault-proxy, or it hangs. Nothing was st"), "{args:?}: {err}");
+        assert!(code == Some(3) && err.contains("isn't zesty-fault-proxy, or it hangs. Nothing was st"), "{args:?}: {err}");
     }
     for control in ["192.0.2.1:8790", "127.0.0.1:0", "[::1]:8790"] {
         let (code, _, err) = elsewhere(control, &["start"]);
@@ -228,11 +231,11 @@ fn stop_ends_only_what_start_started_and_nothing_that_is_in_use_unasked() {
     assert!(up());
     for args in [&["stop"][..], &["stop", "--anyway"]] {
         let (code, _, err) = h.run(args);
-        assert!(code == Some(3) && err.contains("wasn't started with fault-proxy start"), "{err}");
+        assert!(code == Some(3) && err.contains("wasn't started with zesty-fault-proxy start"), "{err}");
     }
     // Another folder: neither is touched, nor asked with the other's secret.
     let theirs = Home { dir: tempfile::tempdir().unwrap(), control: h.control.clone() };
-    for (args, why) in [(["start"], "another fault-proxy runs"), (["stop"], "folder of its own")] {
+    for (args, why) in [(["start"], "another zesty-fault-proxy runs"), (["stop"], "folder of its own")] {
         let (code, _, err) = theirs.run(&args);
         assert!(code == Some(3) && err.contains(why), "{err}");
     }
@@ -240,7 +243,7 @@ fn stop_ends_only_what_start_started_and_nothing_that_is_in_use_unasked() {
     typed.kill().unwrap();
     typed.wait().unwrap();
 
-    assert_eq!(h.run(&["start", "--port", "0"]).0, Some(0));
+    h.started();
     let pid = h.health().unwrap()["pid"].clone();
     assert_eq!(h.run(&["session", "new", "lane", "--port", "0", "--target", "api.example.test"]).0, Some(0));
     // What any session reads is read, whoever asks.
@@ -263,11 +266,53 @@ fn stop_ends_only_what_start_started_and_nothing_that_is_in_use_unasked() {
     assert!(code == Some(0) && out.starts_with("Stopped."), "{out}");
 }
 
+#[test]
+fn stop_ends_no_process_that_only_the_answer_calls_ours() {
+    let h = Home::new();
+    let (code, _, err) = h.run(&["start", "--port", "0"]);
+    assert_eq!(code, Some(0), "{err}");
+    let mut other = Command::new("sleep").arg("60").spawn().unwrap();
+    let mut gone = Command::new("true").spawn().unwrap();
+    gone.wait().unwrap();
+    // One that isn't ours, one of ours at another address, and one that nobody can look at.
+    let theirs = h.health().unwrap()["pid"].as_u64().unwrap();
+    for (pid, why) in [(u64::from(other.id()), "is no zesty-fault-proxy that start started there"), (theirs, "is no zesty-fault-proxy that start started there"), (gone.id().into(), "can't be looked at")] {
+        let control = stand_in(move |path| if path == "/v1/health" { format!(r#"{{"version": "1", "proxy": "127.0.0.1:1", "started_by": "start", "pid": {pid}}}"#) } else { r#"{"sessions": [{"name": "default", "armed": 0}]}"#.into() });
+        for args in [&["stop"][..], &["stop", "--anyway"]] {
+            let (code, out, err) = said(h.command(args).env("FAULT_PROXY_CONTROL", &control).output().unwrap());
+            assert!(code == Some(3) && out.is_empty() && err.contains(why) && err.contains("Nothing was stopped"), "{pid}: {out}{err}");
+        }
+    }
+    assert!(other.try_wait().unwrap().is_none() && h.health().is_some(), "both still run");
+    other.kill().unwrap();
+    other.wait().unwrap();
+}
+
+#[test]
+fn the_settings_folder_is_for_its_user_alone() {
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let new = Home::new();
+    assert_eq!(new.run(&["start", "--port", "0"]).0, Some(0));
+    assert_eq!(mode(&new.folder()), 0o700);
+    // The usual one, as an older version made it. The folder above it is not ours, nor is one that somebody named.
+    let (old, named) = (Home::new(), Home::new());
+    let config = old.dir.path().join(".config");
+    for dir in [&config, &config.join("fault-proxy"), &named.folder()] {
+        std::fs::create_dir(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert!(old.command(&["start", "--port", "0"]).env_remove("FAULT_PROXY_HOME").output().unwrap().status.success());
+    let stopped = old.command(&["stop"]).env_remove("FAULT_PROXY_HOME").output().unwrap();
+    assert!(stopped.status.success(), "{}", String::from_utf8_lossy(&stopped.stderr));
+    assert_eq!(named.run(&["start", "--port", "0"]).0, Some(0));
+    assert_eq!([mode(&config), mode(&config.join("fault-proxy")), mode(&named.folder())], [0o755, 0o700, 0o755]);
+}
+
 #[tokio::test]
 async fn a_zesty_is_known_without_its_secret() {
     let h = Home::new();
     assert!(!fault_proxy::client::is_zesty(h.control.parse().unwrap()).await);
-    assert_eq!(h.run(&["start", "--port", "0"]).0, Some(0));
+    h.started();
     assert!(fault_proxy::client::is_zesty(h.control.parse().unwrap()).await);
     // One that sends a byte now and then doesn't hold a command up.
     let drips = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -281,4 +326,59 @@ async fn a_zesty_is_known_without_its_secret() {
     let from = std::time::Instant::now();
     assert!(!fault_proxy::client::is_zesty(address).await && from.elapsed().as_secs() < 3, "{:?}", from.elapsed());
     assert_eq!(fault_proxy::client::another(fault_proxy::client::DEFAULT_CONTROL.parse().unwrap()).await, None, "it is no other than itself");
+}
+
+/// What the last one said may tell why it died. If it can't be put away, it is kept, and nothing is started over it.
+#[test]
+fn a_log_that_cannot_be_put_away_is_not_lost() {
+    let h = Home::new();
+    let log = h.folder().join("start.log");
+    std::fs::create_dir_all(h.folder().join("start.log.old/something")).unwrap();
+    // Not all of it is text: a panic can print what an app sent.
+    let last = b"zesty-fault-proxy 0\n  proxy    x\n  control  x\nwhy it died \xff\n";
+    std::fs::write(&log, last).unwrap();
+    let (code, out, err) = h.run(&["start", "--port", "0"]);
+    assert!(code == Some(3) && out.is_empty() && err.contains("start.log.old") && err.contains("Nothing was started"), "{code:?} {out}{err}");
+    assert_eq!(std::fs::read(&log).unwrap(), last);
+    assert!(h.health().is_none());
+    // Out of the way, it goes on, and the last words are where they belong.
+    std::fs::remove_dir_all(h.folder().join("start.log.old")).unwrap();
+    assert_eq!(h.run(&["start", "--port", "0"]).0, Some(0));
+    assert_eq!(std::fs::read(h.folder().join("start.log.old")).unwrap(), last);
+    // One that can't be read, as after `sudo`, may say it too.
+    assert_eq!(h.run(&["stop", "--anyway"]).0, Some(0));
+    std::fs::write(&log, "not to be read\n  control  x\n").unwrap();
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(h.run(&["start", "--port", "0"]).0, Some(0));
+    let old = h.folder().join("start.log.old");
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(std::fs::read_to_string(&old).unwrap().starts_with("not to be read"));
+}
+
+/// Stands where zesty would, and answers each path with what `reply` has for it.
+fn stand_in(reply: impl Fn(&str) -> String + Send + 'static) -> String {
+    let there = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = there.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        while let Ok((mut sock, _)) = there.accept() {
+            let mut request = [0; 1024];
+            let n = sock.read(&mut request).unwrap_or(0);
+            let body = reply(String::from_utf8_lossy(&request[..n]).split(' ').nth(1).unwrap_or_default());
+            let _ = write!(sock, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    address
+}
+
+/// The file may be somebody else's.
+#[test]
+fn a_rules_file_that_lets_writes_through_says_so_at_the_start() {
+    let h = Home::new();
+    let file = h.dir.path().join("theirs.yaml");
+    std::fs::write(&file, "version: 1\ntargets: [api.example.test]\nallow_writes: [{ method: POST, path: '/pay/**' }]\n").unwrap();
+    let (code, _, err) = h.run(&["start", "--port", "0", "--rules", file.to_str().unwrap()]);
+    assert!(code == Some(0) && err.contains("theirs.yaml lets these writes reach the real API (allow_writes): POST any host it reads/pay/**\n"), "{err}");
+    let many: String = (1..=200).map(|n| format!("  - {{ method: POST, path: /p{n} }}\n")).collect();
+    let many = fault_proxy::rules::parse(&format!("version: 1\nallow_writes:\n{many}")).unwrap().lets_through().unwrap();
+    assert!(many.contains("/p5, and 195 more") && !many.contains("/p6"), "{many}");
 }

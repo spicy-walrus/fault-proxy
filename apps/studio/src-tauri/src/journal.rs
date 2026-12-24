@@ -138,13 +138,17 @@ impl Journal {
 
 impl Drop for Journal {
     fn drop(&mut self) {
-        if let Some((_, path)) = self.file.take().filter(|_| self.entries.is_empty() && self.kept.is_empty()) {
+        let Some((file, path)) = self.file.take() else { return };
+        if self.entries.is_empty() && self.kept.is_empty() {
             let _ = std::fs::remove_file(path);
         }
+        // A program that is being started right now has the file too, for a moment, and closing it here wouldn't free it.
+        let _ = file.unlock();
     }
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::Fault;
@@ -212,6 +216,8 @@ mod tests {
         assert_eq!(second.entries, []);
         assert_eq!(dir.files().len(), 2);
         drop(second);
+        // As a program has it that is being started at that moment.
+        let _child = first.file.as_ref().unwrap().0.try_clone().unwrap();
         drop(first);
         assert_eq!(Journal::open(&dir.0).unwrap().entries.len(), 1);
     }

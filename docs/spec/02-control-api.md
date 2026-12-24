@@ -2,7 +2,7 @@
 
 A JSON HTTP API on `127.0.0.1:<control-port>` (default `8790`), versioned under `/v1`. Every request but the PAC below needs
 `Authorization: Bearer <secret>`; the secret is generated at first start into
-`~/.config/fault-proxy/control-secret` (mode `0600`). Clients read it from that file or from
+`~/.config/fault-proxy/control-secret` (mode `0600`; a folder that zesty-fault-proxy makes is `0700`, and the usual one always). Clients read it from that file or from
 `FAULT_PROXY_SECRET`. Errors use `application/problem+json` (RFC 9457).
 
 The CLI and the MCP server are clients of this API. They cover most of it, with their own names and defaults
@@ -12,7 +12,8 @@ The CLI and the MCP server are clients of this API. They cover most of it, with 
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/health` | `version`, `proxy` (its address), `ca_sha256`, `sessions` (names), `orphaned_flows` (requests and stream completions whose session had ended, and writes that were held back when it was reset; recorded nowhere), `features` (what this daemon can do, for clients that must check first: `har_share`, before ending a session with a share-safe HAR; `flow_stream`, the [flow stream](#following-flows); `saved_runs_v1`, [saved runs](#saved-runs); `devices`, the [devices](#devices); `change_answer`, [changing an answer](#changing-an-answer); `fail`, [one fault from a few words](#one-fault-from-a-few-words); `disarm_if_safe`, `?if_safe=1` when [undoing a rule](#rules-and-scenarios); `targets_change`, [changing the targets](#changing-the-targets)), `started_by` (the `serve --started-by` label, `cli` without one, `start` for a daemon that `fault-proxy start` started), `pid` (its process, on the machine or in the container it runs in), `open_connections` (proxy connections open now), `active_sessions` (names of the sessions used lately) |
+| GET | `/v1/health` | `version`, `proxy` (its address), `ca_sha256`, `sessions` (names), `orphaned_flows` (requests and stream completions whose session had ended, and writes that were held back when it was reset; recorded nowhere), `features` (what this daemon can do, for clients that must check first: `har_share`, before ending a session with a share-safe HAR; `flow_stream`, the [flow stream](#following-flows); `saved_runs_v1`, [saved runs](#saved-runs); `devices`, the [devices](#devices); `change_answer`, [changing an answer](#changing-an-answer); `fail`, [one fault from a few words](#one-fault-from-a-few-words); `disarm_if_safe`, `?if_safe=1` when [undoing a rule](#rules-and-scenarios); `targets_change`, [changing the targets](#changing-the-targets)), `started_by` (the `serve --started-by` label, `cli` without one, `start` for a daemon that `zesty-fault-proxy start` started), `pid` (its process, on the machine or in the container it runs in), `wireguard_port` (open to the network for phones with a key; absent without a tunnel), `upstream_proxy` (the other proxy that everything goes on through; absent without one), `open_connections` (proxy connections open now), `active_sessions` (names of the sessions used lately) |
+| POST | `/v1/agents` | What agents may do over MCP: `{allow_writes: true}` or `{read_answers: true}`, or `false`; one at a time (400 for both) → `{allow_writes, read_answers}`, as they are now. [Only for a person](03-mcp.md#what-only-a-person-can-allow) |
 
 `active_sessions` lists the sessions used within their ttl (30 minutes for `default`; with ttl 0, until ended). Use is
 creating the session, any API call on it that isn't a GET, or a recorded request, timed from when the request began.
@@ -83,14 +84,20 @@ An agent beside a person can bring a session, one request or a search up in the 
 `listening` is how many read that stream, which any client with the secret can. **It never says that anybody looked:** a window in use only offers what is shown. Nothing is kept for a window that opens later. A daemon that has
 this lists `show` in `/v1/health`'s `features`.
 
+## What agents may do
+
+`GET /v1/health` has `agents_allow_writes` and `agents_read_answers`, both false until a person turns them on ([what they mean](03-mcp.md#what-only-a-person-can-allow)). `POST /v1/agents`
+with `{allow_writes}` or `{read_answers}`, one at a time, changes it and answers how both are then. They are kept in the settings folder. For a program that a person
+operates: the MCP server has no tool for it. One that can't be read is off.
+
 ## Sessions
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/sessions` | List: `name`, `client`, `rules` (all of them, used-up ones too), `armed` (those that can still handle a request), `flows`, [`faults_served`](#counts-and-clocks), `hosts` (those it reads: its targets, or without any those that its rules name; `[]` while it reads none), [`rules_rev`, `flows_rev`](#counts-and-clocks), [`started_ms`](#counts-and-clocks), `ttl_secs`, `run_id` when recording. Reading it keeps no session alive |
+| GET | `/v1/sessions` | List: `name`, `client`, `rules` (all of them, used-up ones too), `armed` (those that can still handle a request), `flows`, `unread` (those of them that nothing was read of), [`faults_served`](#counts-and-clocks), `hosts` (those it reads: its targets, or without any those that its rules name; `[]` while it reads none), `allow_writes` (what it lets through to the real API, as `POST /v1/login on api.example.com`; `[]`: nothing) and `allowed_by` (who made one that does, as they call themselves: a label, no proof), [`rules_rev`, `flows_rev`](#counts-and-clocks), [`started_ms`](#counts-and-clocks), `ttl_secs`, `run_id` when recording. Reading it keeps no session alive |
 | POST | `/v1/sessions` | Create `{name, client?: {wireguard_peer?, source?, port?}, seed?, document?, ttl_secs?, save_run?, label?, capture_bodies?, no_cache?, redact?}`; `port` opens a proxy listener for the session (0 = any free port, returned), closed when it ends; `seed` is at most 2^53 - 1, so every JSON client sends it exactly; `ttl_secs` ends it after that long idle: no traffic, and no call to `/v1/sessions/{id}` or below, a GET included; a wait and an open [stream](#following-flows) count for as long as they run (0 = never; default 1800 for a session with only a `port`, which closes, else never), and a device or browser still connected then goes on in `default`, without its rules and write block; `capture_bodies` keeps masked JSON answers, `no_cache` stops the app from caching a target's answers, `redact` lists more names to mask; 409 if the name, client or port is taken. → `{name, port, run_id?, capture_turn?, warnings?}` (`warnings`: about the document, as in `scenarios`) |
 | GET | `/v1/sessions/{id}` | Its `targets` and `targets_rev`, rule counts, expectation status, `started_ms`, `run_id` when recording, `write_block`, `no_cache`, `capture_bodies` |
-| DELETE | `/v1/sessions/{id}` | End: returns the session summary, with `passed` and `requests` as in [`verify`](#waiting-and-asserting), and disarms its rules. `note`: "Ended, a write may reach the real API.", if a host of its own is read by no other session, or any other session has `allow_writes`: its app may go on there. The 404 of every route for a session that ended so, by its ttl or by hand, says it too: "no session S. Ended, a write may reach the real API." The daemon remembers the last 100 names, until one is used again. `?har=1` adds `har`, built in the same step from the same flow log: the summary counts every flow since the session was created or last reset, the HAR holds the request flows still kept (the newest 10,000; connection-only ones have no request line). `&share=1` makes it share-safe as for `/har`. A paced flow still streaming at the end shows as `throttled-pending` |
+| DELETE | `/v1/sessions/{id}` | `?if_safe=1`: refused (409) where there would be a `note`. `?instance=`: only the very session that creating it gave this for. End: returns the session summary, with `passed`, `requests` and `unchecked` as in [`verify`](#waiting-and-asserting), and disarms its rules. `note`: "Ended, a write may reach the real API.", if a host of its own is read by no other session, or any other session has `allow_writes`: its app may go on there. The 404 of every route for a session that ended so, by its ttl or by hand, says it too: "no session S. Ended, a write may reach the real API." The daemon remembers the last 100 names, until one is used again. `?har=1` adds `har`, built in the same step from the same flow log: the summary counts every flow since the session was created or last reset, the HAR holds the request flows still kept (the newest 10,000; connection-only ones have no request line). `&share=1` makes it share-safe as for `/har`. A paced flow still streaming at the end shows as `throttled-pending` |
 | POST | `/v1/sessions/{id}/targets` | Read one host more from now on, `default` included: `{host}`, no wildcard (422) → `{targets, targets_rev, hosts, added, warnings, note?}`. See [changing the targets](#changing-the-targets) |
 | DELETE | `/v1/sessions/{id}/targets/{host}` | Stop reading one of `targets` → the same without `added`, always with a `note`. 404 if it isn't one: only the list counts, not a wildcard that covers it |
 | POST | `/v1/sessions/{id}/reset` | Clear counters and flows, keep rules. A request that began before it touches no rule and no count of the new run, and gets no row: a read goes on, a write that is still arriving, or held back by a rule, gets a 403 and is not sent |
@@ -136,7 +143,8 @@ Check health for `saved_runs_v1` before opting in. Set `save_run: true` at creat
 `DELETE /v1/sessions/{id}?run_id=ID`. The ID is 32 lowercase hexadecimal digits. A missing or
 mismatched ID on a recording session, or an ID for an ordinary session, returns 409 before ending. A missing session returns 404.
 Recording sessions cannot reset. End and create another instead. The default session cannot
-record. A session that never ends explicitly is never saved, including on idle expiry or shutdown.
+record. A session that never ends explicitly is never saved, including on idle expiry or shutdown. The
+daemon's log then names the run that is lost.
 
 The usual end summary includes `run` with `id`, `state` and `verdict` for recording sessions.
 States are `saved`, `failed` before publication and `uncertain` when durability cannot be confirmed. In each case the session ended.
@@ -151,10 +159,10 @@ retain their existing behavior and may contain more detail than a saved run.
 | DELETE | `/v1/runs/{run_id}` | Remove that one record and return `{deleted: run_id}` |
 
 The daemon stores one private JSON file per run under `~/Library/Application Support/zesty/runs`
-on macOS or `~/.local/share/zesty/runs` on Linux, independent of the configuration directory.
-All daemons of the same OS user share this history. A control bearer grants read and delete
-access. Keep it private. Directories for zesty and runs are 0700, files 0600. Linked paths are
-refused. If you version your home directory, exclude this folder. Publication is atomic. One request
+on macOS or `~/.local/share/zesty/runs` on Linux, or, when it was started with `FAULT_PROXY_HOME`, in `runs` in that folder.
+All daemons with the same folder share this history, and so do all of one OS user that have no folder of their own. A control bearer grants read and delete
+access. Keep it private. Directories for zesty and runs are 0700, files 0600. Linked paths below
+your home or the named folder are refused. If you version your home directory, exclude this folder. Publication is atomic. One request
 uses the store at a time. While it is busy, creating a recording session or reading history waits two
 seconds, then returns 503. Ending a recording session waits up to 30 seconds, since the session is
 already gone, then returns `failed` alongside its summary.
@@ -168,10 +176,10 @@ Header, query and body conditions are flags only. Their keys and values stay out
 
 The header includes daemon version, session start and save times in Unix milliseconds, commit
 order, verdict, flow total and `unread`: how many of these zesty read nothing of, as they passed by or were refused. A write in one
-is in no check. Runs from before 0.5.2 don't have it. A rule with a `sequence` has no `status`. Active rules appear in final priority order, followed by disarmed
+is in no check. Runs from before 0.5.2 don't have it. `talked`: over how many WebSockets the app sent something it was allowed to, which no check sees either. A rule with a `sequence` has no `status`. Active rules appear in final priority order, followed by disarmed
 rules. Each flow's `rule` is a one-based position in that list, so reused IDs remain distinct.
 Checks record expected and observed counts, the time limit if given, and the result.
-The newest 10,000 flows include unfinished streams and connections. The header's `total` counts earlier
+The newest 10,000 flows include unfinished streams and connections. A WebSocket's flow keeps its message counts, as no check sees what is sent over one. The header's `total` counts earlier
 ones too. `at_ms` is relative to session start. Traffic hosts and paths use aliases within this run.
 No headers, queries, bodies, screenshots, marks or HAR copy are saved. Explicit HAR export is separate.
 
@@ -188,10 +196,10 @@ saved to. Skipped files stay on disk outside these limits. Nothing can be pinned
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/v1/sessions/{id}/rules` | Arm one rule (body = a rule from [01](01-rules.md)); `?position=first\|last` (absent: first, but behind a [`fail`](#one-fault-from-a-few-words) for such a request, if it would let that go on) → `{id, arm, warnings}` (`arm`: this arming's token, for `DELETE ...?arm=`; `warnings`: why it will never be served in this session, when it won't: its host is no target, or it needs the backend for a write that `allow_writes` doesn't cover) |
+| POST | `/v1/sessions/{id}/rules` | Arm one rule (body = a rule from [01](01-rules.md)); `?position=first\|last` (absent: first, but behind a [`fail`](#one-fault-from-a-few-words) for such a request, if it would let that go on; with `?behind_answers=1` such a rule goes behind every rule that holds a write back, also when asked to be first) → `{id, arm, warnings}` (`arm`: this arming's token, for `DELETE ...?arm=`; `warnings`: why it will never be served in this session, when it won't: its host is no target, or it needs the backend for a write that `allow_writes` doesn't cover) |
 | GET | `/v1/sessions/{id}/rules` | List with hit counts, remaining limits and [the rule itself](#reading-a-rule-back) |
 | DELETE | `/v1/sessions/{id}/rules/{rule}` | Disarm one. `?arm=N` (the token arming returned): only that arming, so a rule someone re-armed since under the same id is left alone (404). `?if_safe=1`: refused if undoing it could let a write reach the real API, as far as this session shows (`real_after`): a 409 with the sentence of [`if_undone`](#what-each-rule-does-and-whose-it-is) as its `detail`, and nothing changes. Looked at and removed in one step, for a program that undoes without asking. A daemon that can do it lists `disarm_if_safe` in `/v1/health`; 0.4 refuses the parameter with a 400 and undoes nothing. → `{disarmed, note}` or `{disarmed, now}`: `note` is a warning, a write can reach the real API now; without one, `now` says: "Undone, this session still lets no write to its targets through." |
-| DELETE | `/v1/sessions/{id}/rules` | Disarm all → `{disarmed: "all", count, checks}`: how many there were, and how many expectations stay; `note` or `now` as for one, unless nothing was armed |
+| DELETE | `/v1/sessions/{id}/rules` | Disarm all; `?if_safe=1` as for one; `?checks=1` takes the expectations along, in one step → `{disarmed: "all", count, checks}`: how many there were, and how many expectations stay; `note` or `now` as for one, unless nothing was armed |
 | POST | `/v1/sessions/{id}/fail` | Arm one fault from a few words, and say what will happen: see [One fault from a few words](#one-fault-from-a-few-words) |
 | POST | `/v1/sessions/{id}/scenarios` | Arm a rules document (its rules, expectations and redact keys) → `{armed: [ids], arms: [tokens], warnings: [...]}` (`arms[i]` is `armed[i]`'s token, for `DELETE ...?arm=`): what it won't do in a running session (its targets and allow_writes stay as the session was created; a rule that will never see a request) |
 | POST | `/v1/lint` | Validate a rules document without arming it. `warnings`: rules that never see a request, or act on fewer hosts than they name (only for a document with `targets`) |
@@ -202,7 +210,7 @@ Every rule in a reply (`GET /v1/sessions/{id}`, `.../rules`, the summary) has it
 
 | Field | Meaning |
 |---|---|
-| `says` | What it still does, in one sentence for a person: "The next GET /v1/bills on api.example.com gets a 503 from fault-proxy." It names headers and query keys, never their values, and nothing of a body. What the rule's author wrote is in quotes, unless it is plainly a path. It promises no more than is certain: "Unless pay takes it first, ..." when another rule comes before it, the hosts that are really read when the rule means more, "if allow_writes lets it" when an entry might, and "Does nothing: ..." when the session blocks all it is for |
+| `says` | What it still does, in one sentence for a person: "The next GET /v1/bills on api.example.com gets a 503 from zesty-fault-proxy." It names headers and query keys, never their values, and nothing of a body. What the rule's author wrote is in quotes, unless it is plainly a path. It promises no more than is certain: "Unless pay takes it first, ..." when another rule comes before it, the hosts that are really read when the rule means more, "if allow_writes lets it" when an entry might, and "Does nothing: ..." when the session blocks all it is for |
 | `by` | Who armed it: `command line`, `rules file`, `npm`, or what the program of an agent calls itself. A client says so in the header `Armed-By` (40 printable characters at most), or with `--by` on the command line. **It is a label, not proof,** and may be a person's name: it is in no flow, HAR or saved run. Absent when unknown |
 | `spent` | `true` when it does nothing any more: its `times` are used up, or its `window_ms` is over |
 | `real_after` | `true` when a write may reach the real API once this rule is undone. **Ask before you undo it.** It rests on the session alone, so it is the same for all its rules, for reads, used-up and expired ones too: `true` if the session has any `allow_writes`, or no `targets` of its own (its rules then name the hosts it reads). With `targets` and without `allow_writes` it is never there: that session lets no write to its targets through, whatever is undone. It warns more often than needed, on purpose: rules share their counts among methods, and an upload is judged by the time it began |
@@ -254,11 +262,16 @@ A secret under any other name stays visible. So does one inside a longer string,
 | GET | `/v1/sessions/{id}/flows/{flow}` | One flow, plus `curl`: a cURL command for its method and URL (null for a connection-only flow) |
 | GET | `/v1/sessions/{id}/flows/{flow}/explain` | What the rules armed now would do with that request: see [Dry run of a flow](#dry-run-of-a-flow) |
 | GET | `/v1/sessions/{id}/flows/{flow}/body` | The captured JSON body of an answer the API gave, also of one that came late by `latency_ms` or a `forward` delay, [masked by name](#what-is-masked) (sessions with `capture_bodies` on, optional `redact` key list). The body streams to the client unchanged while a copy is kept: JSON up to 256 KB, the last 50 per session. An answer asked for before capture was turned off is not kept, also when it was turned on again. Nor is one of another server (`to`), or one slowed by `down_kbps`: uncompressed it would be longer, and later than at that speed. The backend is asked for an uncompressed reply (`Accept-Encoding: identity`), whatever the app asked for: a compressed one can't be kept. A HEAD or a request for a range is left as it is |
-| POST | `/v1/sessions/{id}/flows/{flow}/change` | Give the app a changed answer to its next request like this one: see [Changing an answer](#changing-an-answer) |
+| POST | `/v1/sessions/{id}/flows/{flow}/change` | `?if_safe=1`: refused (409, with the `rule`) where it would replace a rule that holds back a write the session lets through. Give the app a changed answer to its next request like this one: see [Changing an answer](#changing-an-answer) |
 | POST | `/v1/sessions/{id}/capture` | `{on: true}` keeps answers from now on, `{on: false, turn?}` stops and drops the kept ones → `{capture_bodies, turn?}`. Each time it is turned on gives a `turn`. Give it back when you turn it off: answers are kept until everyone who asked is done, and `capture_bodies` says whether they still are. Without a `turn` they stop for all. Creating a session with `capture_bodies: true` gives one too, `capture_turn` |
-| — | `http://fault-proxy.test/` through the proxy | The CA certificate as a download, for a device whose proxy is set to fault-proxy (`.test` never resolves elsewhere). Over WireGuard, `http://<gateway>/` or `/ca.crt` (GET or HEAD; anything else there is a 404) |
-| GET | `/v1/sessions/{id}/har` | HAR 1.2 export: method, URL (path only, never the query), status, timing (a throttled flow's time runs to the end of its paced body), `_outcome`, `_rule` and, where there was no answer, `_reached` per request, and `_to` when a rule sent it to another server (connection-only flows left out); response content only for captured bodies (already redacted); no header values or request bodies. `?share=1`: id-like path segments (all digits, a UUID, or 16+ letters-and-digits with a digit) become `{id}`, and no bodies or `_to` are included |
-| GET | `/v1/sessions/{id}/summary` | Counts per rule and outcome, expectation results |
+| — | `http://fault-proxy.test/` through the proxy | The CA certificate as a download, for a device whose proxy is set to zesty-fault-proxy (`.test` never resolves elsewhere). Over WireGuard, `http://<gateway>/` or `/ca.crt` (GET or HEAD; anything else there is a 404) |
+| POST | `/v1/sessions/{id}/flows/{flow}/cut` | Cut an open WebSocket now, without a word → `{flow}`, as it reads once it is cut: `failed:cut`, `closed_by: hand`. No rule is used up, and it is no served fault. 409 if the flow is no open WebSocket |
+| GET | `/v1/sessions/{id}/har` | HAR 1.2 export: method, URL (path only, never the query), status, timing (a throttled flow's time runs to the end of its paced body), `_outcome`, `_rule`, `_websocket` for a WebSocket that is over and, where there was no answer, `_reached` per request, and `_to` when a rule sent it to another server (connection-only flows left out); response content only for captured bodies (already redacted); no header values or request bodies. `?share=1`: id-like path segments (all digits, a UUID, or 16+ letters-and-digits with a digit) become `{id}`, and no bodies or `_to` are included |
+| GET | `/v1/sessions/{id}/summary` | Counts per rule and outcome, expectation results, and `unchecked` as in [`verify`](#waiting-and-asserting) |
+
+A WebSocket's flow has the method `WEBSOCKET` and changes when it is over: `websocket: {up, down, closed_by, code?, tries?}` (`up` and `down`: messages sent on), with `closed_by` one of `app`, `server`,
+`rule`, `hand` (somebody cut it), `block`, `silence`, `session` and `daemon`. [One that is blocked and comes back](01-rules.md#identity-and-evidence) stays one flow: a listing has its `tries` at once, a stream within 5 seconds.
+A blocked one has `to_allow`, if an entry can allow it: the `allow_writes` line for the rules file of a new session. So has a blocked write. When a session ends, its last rows say so of the sockets it closes.
 
 When a session targets a host, the proxy closes existing unread tunnels to it. On WireGuard either
 the CONNECT name or the TLS name can trigger this. The original session’s row changes from `tunnelled`
@@ -387,6 +400,7 @@ the app all use it, so they do and say the same. Health lists it as `fail`.
 | `error` | `status` | `path`, `status` (400 to 599) | A read once, a write until undone. No `method`: GET, or a 422 that asks for it when the session lets some writes through |
 | `slow` | The real answer, `seconds` late | `seconds` (at most 600) | Once with a `path`, else until undone |
 | `no-connection` | Its connection cut | | Until undone |
+| `cut` | Its WebSocket cut off, `seconds` after it opens (at most 3600; absent: at once). Only sockets that open from now on | | Once with a `path`, else until undone |
 | `payment` | 402, or `status` | `path` | Until undone |
 | `login` | 401, or `status`, for every request, also the one that would refresh the login | | Until undone |
 | `empty-list` | The real answer with nothing in `list` | `path`, `list` | Once |
@@ -396,7 +410,7 @@ the app all use it, so they do and say the same. Health lists it as `fail`.
 - **`list`** is a name such as `bills`, or a JSON pointer, `""` when the answer itself is the list. It is checked against the newest kept answer to that path, if there is one.
 - **A write that fails stays failed until it is undone.** An app, a browser or a person tries again, and that would be real. For a write that `allow_writes` lets through,
   `times` is refused unless `then_real: true` says that this is meant.
-- **What it says holds.** A `slow` goes behind any other fault that `fail` made, and behind a rule armed by hand that answers such a write itself. `note` names it: "fail-1 still answers POST /v1/payments itself." A rule
+- **What it says holds.** A `slow` or a `cut` goes behind any other fault that `fail` made, and behind a rule armed by hand that answers such a write, or such a socket's opening, itself. `note` names it: "fail-1 still answers POST /v1/payments itself." If that rule takes every such request, `note` begins with "Nothing is cut" or "Nothing is slowed". A rule
   armed by hand later goes behind a `fail` too if it would let the request go on, with a warning; `?position=first` puts it ahead, with another.
 - **`guess: true`** fills in a missing payment path or list from the newest requests, and says so in `guessed`. It only works with `arm: false`: look at it, then arm it with every value named.
   Without `guess`, a missing value is a 422 that names what it could be.
@@ -441,11 +455,11 @@ each flow as it is recorded and again when a paced body finishes or a tunnel clo
 | POST | `/v1/sessions/{id}/wait` | Block until `count` requests match: `{match, count?: 1, timeout_ms?: 5000}` (max 120000) → `{matched}`, or 408. Counts requests since the session's last arm or reset; `?since=<ms>` reaches that far back instead. A `count` of 0 is refused, as no wait can show that nothing came: use an expectation with `count: 0` |
 | POST | `/v1/sessions/{id}/expect` | Add expectations |
 | DELETE | `/v1/sessions/{id}/expect?name=NAME` | Take back those with that name → `{dropped, count, expectations}`: every one of that name goes, and `count` says how many. 404 without one; 409 in a session that records a saved run, whose verdict rests on them |
-| POST | `/v1/sessions/{id}/verify` | Check expectations now → `{passed, expectations: [{name, count, wanted, passed}], requests}`. `wanted` is the expectation's own `count`: a number, or `{min?, max?}`. `passed` is null without expectations. `requests`: how many the session's targets got since it began or was reset; with 0, a `count: 0` holds though the app may never have used the proxy |
+| POST | `/v1/sessions/{id}/verify` | Check expectations now → `{passed, expectations: [{name, count, wanted, passed}], requests}`. `wanted` is the expectation's own `count`: a number, or `{min?, max?}`. `passed` is null without expectations. `requests`: how many the session's targets got since it began or was reset; with 0, a `count: 0` holds though the app may never have used the proxy. A WebSocket's opening is among them only for an expectation that names `WEBSOCKET`; with several expectations it is the number for the one that has the fewest. `unchecked`, only when the app sent something over an allowed WebSocket: a sentence that no expectation checks that |
 
 `wait` is how a test synchronises with the app ("wait until the app has called /bills, then check the UI"). A call the app
 made before the test armed its fault doesn't count, so arm first, then drive the app, then wait. `wait` reads the
-request history (the newest 10,000 requests, about 8 MB); expectations don't, they count each request as it is
+request history (the newest 10,000 requests, about 8 MB, and the newest 1,000 openings of WebSockets); expectations don't, they count each request as it is
 decided, from when they were armed or last reset (a request that started before then doesn't count). A `wait` on
 the value of a credential header, by value or by pattern, is refused (those values are never kept): ask only that
 it was sent, `{ regex: ".+" }`.
@@ -466,7 +480,7 @@ const res = http.post(`http://127.0.0.1:8790/v1/sessions/${SESSION}/rules`, {
   headers: { Authorization: `Bearer ${FAULT_PROXY_SECRET}`, "Content-Type": "application/json" },
   body: RULE,
 });
-if (!res.ok) throw new Error(`fault-proxy refused the rule: ${res.status} ${res.body}`);
+if (!res.ok) throw new Error(`zesty-fault-proxy refused the rule: ${res.status} ${res.body}`);
 ```
 
 **TypeScript** ([npm adapter](../../adapters/npm/)):

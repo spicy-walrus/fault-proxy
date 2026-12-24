@@ -1,25 +1,26 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import Icon from "./Icon.svelte";
-  import { before, came, typed, type Begin, type Pressed } from "./start.ts";
+  import { before, came, notUsed, typed, type Begin, type Pressed } from "./start.ts";
 
-  /** `hosts`: what was read when zesty was last seen. `told`: what came of the button, for after this card too. */
-  let { address, begin, hosts, refresh, told }: { address: string; begin: Begin; hosts: string[]; refresh: () => void; told: (said: string) => void } = $props();
+  /** `hosts`: what was read when zesty was last seen. `said`: what came of the button here or in the menu bar. `told` keeps it, for after this card too. */
+  let { address, begin, hosts, refresh, said, told }: { address: string; begin: Begin; hosts: string[]; refresh: () => void; said: string; told: (said: string) => void } = $props();
 
   let busy = $state(false);
   let news = $state("");
 
   async function start() {
     [busy, news] = [true, ""];
-    news = came(await invoke<Pressed>("start", { hosts }).catch(() => ({ state: "unsure" }) as const));
-    told(news);
+    told("");
+    told(came(await invoke<Pressed>("start", { hosts }).catch(() => ({ state: "unsure" }) as const)));
     busy = false;
     refresh();
   }
 
   async function useOther() {
-    if (await invoke<boolean>("use_other").catch(() => false)) refresh();
-    else news = `The one at ${begin.another} doesn’t take the secret in ~/.config/fault-proxy, so this window stays with its own.`;
+    const turned = await invoke<"yes" | "refused" | "silent">("use_other").catch(() => "silent" as const);
+    if (turned === "yes") refresh();
+    else news = notUsed(turned, begin.another!);
   }
 </script>
 
@@ -35,10 +36,10 @@
   {:else if begin.named}
     <p><code>FAULT_PROXY_BIN</code> names <code>{begin.named}</code>, and there is no program that can be run.</p>
   {:else}
-    <p><code>fault-proxy</code> isn’t installed, or not where this app looks. Install it in a terminal: <code>brew install spicy-walrus/tap/fault-proxy</code></p>
+    <p><code>zesty-fault-proxy</code> isn’t installed, or not where this app looks. Install it in a terminal: <code>brew install spicy-walrus/tap/zesty-fault-proxy</code></p>
   {/if}
   {#if begin.another}<p>Another zesty runs at <code>{begin.another}</code>. <button disabled={busy} onclick={() => void useOther()}>Use that one</button></p>{/if}
-  {#if news}<p role="alert" class="news">{news}</p>{/if}
+  {#if news || said}<p role="alert" class="news">{news || said}</p>{/if}
 </div>
 
 <style>

@@ -1,52 +1,73 @@
 name: Release
-# Push a tag like v0.2.0: builds fault-proxy for macOS (Apple silicon) and Linux (x86_64) and attaches the archives
+# Push a tag like v0.2.0: builds zesty-fault-proxy for macOS (Apple silicon) and Linux (x86_64) and attaches the archives
 # and their SHA-256 sums to a GitHub release, then a Docker image for both kinds of Linux to ghcr.io, and puts the npm client in
-# npm's waiting area. Only GitHub's own actions. Each job's token can do one thing: the release job writes releases, the image jobs
-# write packages, the npm job proves to npm which workflow it is, the build only reads.
+# npm's waiting area. Only GitHub's own actions. Each job's token can do one thing: the release job writes releases, image-tags
+# writes packages, the npm job proves to npm which workflow it is, those that build only read.
 # Before the tag, when the version in Cargo.toml goes up: run `cargo update fault-proxy` in apps/studio/src-tauri too, or the
 # app's check refuses its old Cargo.lock.
 on:
   push:
     tags: ["v*"]
 permissions: { contents: read }
+cache-mode: none # what is published is built from nothing: no job here can read or write GitHub's cache
 jobs:
   build:
     strategy:
       matrix:
         include:
-          - { os: macos-latest, target: aarch64-apple-darwin }
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { os: macos-latest, target: aarch64-apple-darwin, auditable: 1bbebe331e6e3f97e9dbfdf9394b2604c725b80aafa66c5c991b89478f92f3c7 }
+          # Not ubuntu-latest: built on 24.04 it can't need a newer glibc than docs/install.md says.
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, auditable: b45933cd4e6ad7be0b70bf62de81efd7ff33c6d254bfba059137aa0a6a9b6783 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - run: rustup toolchain install # the version in rust-toolchain.toml
       - run: cargo test --locked
-      - run: cargo build --release --locked
+        env: { CARGO_PROFILE_DEV_DEBUG: 0, CARGO_PROFILE_TEST_DEBUG: 0, CARGO_INCREMENTAL: 0 } # as in rust.yml
+      # The program carries the list of its crates, so that `cargo audit bin zesty-fault-proxy` can ask years later what is known of them.
+      # Its finished file. After a new version: compare the checksums above with those at its release.
+      - run: |
+          curl -sSfL --retry 3 -o auditable.tar.xz https://github.com/rust-secure-code/cargo-auditable/releases/download/v0.7.8/cargo-auditable-${{ matrix.target }}.tar.xz
+          echo "${{ matrix.auditable }}  auditable.tar.xz" | shasum -a 256 --check
+          mkdir -p ~/.cargo/bin # GitHub's Mac has none; cargo looks there by itself
+          tar -xf auditable.tar.xz -C ~/.cargo/bin --strip-components 1 cargo-auditable-${{ matrix.target }}/cargo-auditable
+      - run: cargo auditable build --release --locked
       - name: Package
         run: |
-          name="fault-proxy-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          mkdir "$name"
-          # The README links into these: ship them, so its links work from the tarball too.
-          cp -R target/release/fault-proxy README.md LICENSE-MIT LICENSE-APACHE SECURITY.md docs examples schema adapters skills "$name/"
-          tar czf "$name.tar.gz" "$name"
-          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          # Until 0.8 also as fault-proxy-..., its old name, for whoever builds that address by hand.
+          for prefix in zesty-fault-proxy fault-proxy; do # old name
+            name="$prefix-${GITHUB_REF_NAME}-${{ matrix.target }}"
+            mkdir "$name"
+            # The README links into these: ship them, so its links work from the tarball too.
+            cp -R target/release/zesty-fault-proxy README.md LICENSE-MIT LICENSE-APACHE SECURITY.md docs examples schema adapters skills "$name/"
+            ln "$name/zesty-fault-proxy" "$name/fault-proxy" # old name; a hard link: each goes on working when the other is left behind
+            tar czf "$name.tar.gz" "$name"
+            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.target }}
-          path: fault-proxy-*.tar.gz*
+          path: "*fault-proxy-*.tar.gz*" # both names
   release:
     needs: build
     runs-on: ubuntu-latest
     permissions: { contents: write }
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with: { merge-multiple: true }
-      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes fault-proxy-*
+        with: { pattern: "{aarch64,x86_64}-*", merge-multiple: true, path: archives }
+      # Its text is docs/releases/VERSION.md, with links that also lead somewhere from there. Without that file there is no release: a test looks for it
+      # before the tag. One with a dash (v0.7.0-beta) is a trial: GitHub doesn't call it the latest.
+      - run: |
+          at="https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME"
+          sed -E -e "s#\]\(\.\./\.\./#]($at/#g" -e "s#\]\(\.\./#]($at/docs/#g" -e "s#\]\(([0-9.]+\.md)#]($at/docs/releases/\1#g" "docs/releases/${GITHUB_REF_NAME#v}.md" > text.md
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes-file text.md ${{ contains(github.ref_name, '-') && '--prerelease' || '' }} archives/*fault-proxy-*
         env: { GH_TOKEN: "${{ github.token }}" }
-  # The Docker image, after the release: if it fails, the release stands, and these jobs can be run again on their own.
+  # The Docker image, built and tried beside the rest. This job can't publish anything: image-tags does, once the release stands. If it
+  # fails, the release stands all the same, and the two can be run again on their own.
   image:
-    needs: release # no image of a version whose tests or release failed
     strategy:
       fail-fast: false
       matrix:
@@ -54,7 +75,6 @@ jobs:
           - { os: ubuntu-latest, arch: amd64 }
           - { os: ubuntu-24.04-arm, arch: arm64 } # a native build: emulated, the crypto library takes far longer
     runs-on: ${{ matrix.os }}
-    permissions: { contents: read, packages: write }
     env: { IMAGE: "ghcr.io/${{ github.repository }}", ARCH: "${{ matrix.arch }}" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -69,28 +89,32 @@ jobs:
       - name: It starts, is healthy and has the tag's version
         run: |
           image="$IMAGE:${GITHUB_REF_NAME#v}-$ARCH"
-          test "$(docker run --rm "$image" --version)" = "fault-proxy ${GITHUB_REF_NAME#v}"
+          test "$(docker run --rm "$image" --version)" = "zesty-fault-proxy ${GITHUB_REF_NAME#v}"
           docker run -d --name try "$image"
           for _ in $(seq 30); do
             [ "$(docker inspect -f '{{.State.Health.Status}}' try)" = healthy ] && exit 0
             sleep 1
           done
           docker logs try; exit 1
-      - name: Push
-        run: |
-          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker push "$IMAGE:${GITHUB_REF_NAME#v}-$ARCH"
-        env: { GH_TOKEN: "${{ github.token }}" }
+      - run: docker save -o "image-$ARCH.tar" "$IMAGE:${GITHUB_REF_NAME#v}-$ARCH"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: "image-${{ matrix.arch }}", path: "image-${{ matrix.arch }}.tar" }
   image-tags:
-    # One name for both: `docker pull` then takes the right one.
-    needs: image
+    # Both are pushed, then one name for the two: `docker pull` takes the right one. `latest` moves only to the highest version, and never to a trial.
+    needs: [release, image] # no image of a version whose tests or release failed
     runs-on: ubuntu-latest
     permissions: { packages: write }
     steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { pattern: "image-*", merge-multiple: true }
       - run: |
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           image="ghcr.io/$GITHUB_REPOSITORY"; v="${GITHUB_REF_NAME#v}"
-          docker buildx imagetools create -t "$image:$v" -t "$image:latest" "$image:$v-amd64" "$image:$v-arm64"
+          for arch in amd64 arm64; do docker load -i "image-$arch.tar"; docker push "$image:$v-$arch"; done
+          highest=$(git ls-remote --tags --refs "https://github.com/$GITHUB_REPOSITORY" 'v*' | sed 's#.*/v##' | grep -E '^[0-9]+(\.[0-9]+){2}$' | sort -V | tail -1)
+          [ -n "$highest" ] || { echo "::error::No version among the tags, so nobody can say which is the latest"; exit 1; }
+          names=(-t "$image:$v"); [ "$v" != "$highest" ] || names+=(-t "$image:latest")
+          docker buildx imagetools create "${names[@]}" "$image:$v-amd64" "$image:$v-arm64"
           docker buildx imagetools inspect "$image:$v"
         env: { GH_TOKEN: "${{ github.token }}" }
   # The npm client. Nobody can install it until its owner approves it on npmjs.com, or with `npm stage approve ID`. No token is
@@ -105,5 +129,8 @@ jobs:
         with: { persist-credentials: false }
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with: { node-version: 24.24.0, registry-url: "https://registry.npmjs.org", package-manager-cache: false } # its npm can stage (11.15 or later)
-      - run: npm ci --ignore-scripts && npm run build && npm stage publish ./dist
+      # Until 0.8 under the old name as well, and that first: the new package may not have been set up on npmjs.com.
+      - run: npm ci --ignore-scripts && npm run build && npm stage publish ./dist-old
+        working-directory: adapters/npm
+      - run: npm stage publish ./dist
         working-directory: adapters/npm

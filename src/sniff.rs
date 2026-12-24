@@ -96,6 +96,44 @@ pub fn dns_own_answer(query: &[u8]) -> Option<Vec<u8>> {
     Some(dns_no_records(query, end, 0, code))
 }
 
+/// The host whose IPv4 address `query` asks for, if `answer` has one that isn't on the phone itself (a block list's 0.0.0.0, an app's own
+/// server at 127.0.0.1).
+pub fn dns_found(query: &[u8], answer: &[u8]) -> Option<String> {
+    let (name, end) = dns_question(query)?;
+    let count = u16::from_be_bytes([*answer.get(6)?, *answer.get(7)?]);
+    if query.get(end..end + 4)? != [0, 1, 0, 1] {
+        return None;
+    }
+    let mut at = dns_question(answer)?.1 + 4;
+    for _ in 0..count {
+        loop {
+            let len = usize::from(*answer.get(at)?);
+            at += if len & 0xc0 != 0 { 2 } else { 1 + len }; // a pointer ends a name, and so does an empty label
+            if len == 0 || len & 0xc0 != 0 {
+                break;
+            }
+        }
+        let len = usize::from(u16::from_be_bytes([*answer.get(at + 8)?, *answer.get(at + 9)?]));
+        let data = answer.get(at + 10..at + 10 + len)?;
+        if answer[at..at + 2] == [0, 1] && len == 4 && !matches!(data[0], 0 | 127) {
+            return Some(name);
+        }
+        at += 10 + len;
+    }
+    None
+}
+
+/// An answer to `query` with one address, which the phone keeps for `secs`.
+pub fn dns_address(query: &[u8], address: std::net::Ipv4Addr, secs: u8) -> Option<Vec<u8>> {
+    let (_, end) = dns_question(query)?;
+    query.get(end..end + 4)?;
+    let mut answer = dns_no_records(query, end, 0, 0);
+    answer[7] = 1;
+    answer.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, secs, 0, 4]); // the name in the question, its address
+    answer.extend(address.octets());
+    Some(answer)
+}
+
 /// "Too long for one datagram: ask again over TCP."
 pub fn dns_truncated(query: &[u8]) -> Option<Vec<u8>> {
     let (_, end) = dns_question(query)?;

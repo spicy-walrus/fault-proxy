@@ -1,6 +1,6 @@
-//! Upstream forwarding (spec 00, Modes): send everything fault-proxy lets through to another proxy, such as
+//! Upstream forwarding (spec 00, Modes): send everything zesty-fault-proxy lets through to another proxy, such as
 //! Proxyman, so a person can watch a run there. Forwarded requests go through it as an HTTP proxy; tunnels to
-//! other hosts go through it with CONNECT to the address fault-proxy already checked (so the private-address
+//! other hosts go through it with CONNECT to the address zesty-fault-proxy already checked (so the private-address
 //! guard still holds and the upstream can't re-resolve the name to somewhere else).
 
 use std::net::SocketAddr;

@@ -1,10 +1,10 @@
 # Fail the status call once, check the app's error state, then check it recovers.
 # Before (on the host): a session of this flow's own, with the app's API host as a target, and the device on it:
-#   fault-proxy session new maestro --port 0 --rules app.yaml      # app.yaml: version: 1, targets: [api.example.com]
-#   fault-proxy device attach emulator-5554 --session maestro --ca
+#   zesty-fault-proxy session new maestro --port 0 --rules app.yaml      # app.yaml: version: 1, targets: [api.example.com]
+#   zesty-fault-proxy device attach emulator-5554 --session maestro --ca
 #   export MAESTRO_FAULT_PROXY_SECRET="$(cat ~/.config/fault-proxy/control-secret)"   # not on the command line
 #   maestro test example-flow.yaml
-# After: fault-proxy device detach emulator-5554 && fault-proxy session end maestro
+# After: zesty-fault-proxy device detach emulator-5554 && zesty-fault-proxy session end maestro
 appId: com.example.app
 env:
   SECRET: ${MAESTRO_FAULT_PROXY_SECRET}

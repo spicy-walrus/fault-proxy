@@ -1,0 +1,20 @@
+name: The finished libraries
+description: Takes what an earlier run built from Cargo.lock, never our own code, and keeps it for the next run if the lock file is new
+# Whatever a pull request keeps, a stranger's too, only that same pull request can read: GitHub gives each branch a cache of its own, and
+# main reads only main's. A release reads and writes none: cache-mode in release.yml.
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        # Cargo has a folder for each package here. Ours stay out, so they are always built from what was checked out.
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          target/debug/build/*
+          !target/debug/build/fault-proxy
+          !target/debug/build/ipstack
+          !target/debug/build/zesty-studio
+        key: libraries-${{ runner.os }}-${{ github.job }}-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+        # A pull request with a new Cargo.lock starts from what main has. Main itself doesn't, or the old libraries would pile up.
+        restore-keys: ${{ github.event_name == 'pull_request' && format('libraries-{0}-{1}-', runner.os, github.job) || '' }}

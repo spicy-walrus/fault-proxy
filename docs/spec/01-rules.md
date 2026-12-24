@@ -1,7 +1,7 @@
 # 01 · Rules
 
 A rules file is YAML or JSON, validated by [`schema/rules.schema.json`](../../schema/rules.schema.json)
-(JSON Schema 2020-12); the daemon and `lint` refuse the same files. `fault-proxy lint <file>` validates it, fixtures included; `fault-proxy rules explain <file>
+(JSON Schema 2020-12); the daemon and `lint` refuse the same files. `zesty-fault-proxy lint <file>` validates it, fixtures included; `zesty-fault-proxy rules explain <file>
 <METHOD> <url>` says which rule would handle a request (overlap and unreachable-rule warnings are planned).
 Examples live in [`examples/`](../../examples/).
 
@@ -11,7 +11,7 @@ Examples live in [`examples/`](../../examples/).
 version: 1
 name: billing-errors            # scenario name, used to arm it as a whole
 targets: [api.example.com]      # hosts to decrypt, without https:// or a port; everything else is tunnelled unread
-allow_writes: []                # host + method + path patterns of writes allowed to leave (an empty host: is refused; without the line: every target)
+allow_writes: []                # host + method + path patterns of writes allowed to leave (an entry without host is for every target; an empty host: is refused)
 redact: [accountNumber, email]  # extra names to mask in captured bodies and in rules read back
 rules: [...]
 expect: [...]                   # optional expectations, checked at session end or on demand
@@ -27,7 +27,7 @@ or an answer pasted into it with its quoted keys. **One exception:** beside or b
 **In a mock file** (`body_file`), `serve --rules` sends every number as written. `arm` and `session new` send the file's JSON along, where `12.50` becomes
 `12.5` and an id of more than 19 digits may become another one: they warn, and so does `lint`.
 
-**List the hosts in `targets`,** or without a file: `--target HOST` on `serve` and `session new`, `fault-proxy read HOST` while it runs. In a session without any, a host counts as a target only while a rule that names it is armed: before and after that its
+**List the hosts in `targets`,** or without a file: `--target HOST` on `serve` and `session new`, `zesty-fault-proxy read HOST` while it runs. In a session without any, a host counts as a target only while a rule that names it is armed: before and after that its
 requests go by unread, past the write block too. A rule that will never see a request is armed all the same, with a warning in the reply.
 
 ## Evaluation
@@ -43,6 +43,7 @@ requests go by unread, past the write block too. A rule that will never see a re
   `session new` or `serve --rules`: neither `arm` nor `fail` adds one. A `forward` with [`to`](#to--another-server) is the exception: it stops the
   write there. Rules that answer locally (`respond`, `block`, other `fail` kinds)
   apply to writes as usual.
+- **Leave is for a path, not for what is sent there.** `POST /graphql` lets every mutation through, `POST /batch` every call inside it, a `DELETE` too.
 
 ## Match
 
@@ -84,7 +85,7 @@ A missing `body_file` is an error when the rules are read: `serve --rules`, `arm
 can't be made later, because its file was moved, the app gets a 500 with the outcome `answer-failed`, and the flow's `reason` says why.
 
 **In a web page.** A browser hides an answer from a page of another address unless the answer allows that page; the page then sees only a
-network error. So fault-proxy's own answers (`respond`, `block`, `malformed`, the write block, a 413) allow the page that asked,
+network error. So zesty-fault-proxy's own answers (`respond`, `block`, `malformed`, the write block, a 413) allow the page that asked,
 cookies included, when the request has an `Origin`. A rule that sets `Access-Control-Allow-Origin` itself is left as it is, and real answers are
 never touched, also when a rule changed them. Nor is the 502 for a server that can't be reached: that is a network error to a page, so it stays one.
 
@@ -95,9 +96,9 @@ error where it reads our answer here. To test that, let the rule allow nobody: `
 page may send it. That is no request of the app's, so it uses up no rule and no `times`, and counts for no expectation or `wait`, except those that name
 `OPTIONS`.
 
-- **If the request itself would be answered here** (by `respond`, `block`, a connection fault or the write block), fault-proxy answers the question too,
+- **If the request itself would be answered here** (by `respond`, `block`, a connection fault or the write block), zesty-fault-proxy answers the question too,
   with a yes. No server is asked. The flow reads `served`, 204, without a rule and with a `reason`.
-- **If it would go to a server, that server is asked**, without the rule's delay or change. Also when fault-proxy can't know: the question doesn't show
+- **If it would go to a server, that server is asked**, without the rule's delay or change. Also when zesty-fault-proxy can't know: the question doesn't show
   the request's headers and body, so a rule that matches on them, or has a `probability`, leaves it open. So does one with `times` or `window_ms`, which
   may have run out when the request comes. Nothing changes for a page whose API allows it. If the API says no, the page sees a network error: arm the
   fault until undone, without `times`. For an API that doesn't exist yet, leave all of these out, or add a rule for `OPTIONS`.
@@ -114,7 +115,7 @@ forward:
     status: 500                  # replace status
     merge: { data: { balance: 0 } }      # JSON merge patch (RFC 7386) on the body
     set: [{ pointer: /data/items, value: [] }]
-    headers: { x-debug: fault-proxy }
+    headers: { x-debug: zesty-fault-proxy }
     only_status: [200]           # only rewrite when upstream returned one of these (default: 200)
     only_if: [{ pointer: /data/id, equals: 7 }]   # only when the real body passes these checks, as in match.body
 ```
@@ -146,10 +147,10 @@ rules:
 Sends matching requests to that address, such as a server you are developing. `to` is a scheme, a host and a port; the path and
 query stay as the app sent them. `delay_ms`, `response_delay_ms` and `rewrite` work as usual.
 
-**Whose API is at that address, fault-proxy can't know.** With the API's own address there, or another name for it, an allowed write is real.
+**Whose API is at that address, zesty-fault-proxy can't know.** With the API's own address there, or another name for it, an allowed write is real.
 
 - **`http` only goes to `localhost` or a loopback or private IP address.** Any other host needs `https`, and its certificate is
-  checked. `localhost` is the machine fault-proxy runs on, not the phone. With `--upstream-proxy` these requests go through that
+  checked. `localhost` is the machine zesty-fault-proxy runs on, not the phone. With `--upstream-proxy` these requests go through that
   proxy too, so `localhost` is then the proxy's machine.
 - **A write needs an `allow_writes` entry whose `host` names this server.** One for the real host, without a `host`, or
   with a wildcard doesn't count: it may be older than the rule and meant for another server. Without it the write gets a 403 at this rule: later rules are not tried, since one could send it to the real API. An
@@ -172,9 +173,10 @@ query stay as the app sent them. `delay_ms`, `response_delay_ms` and `rewrite` w
 | `truncate` | Send headers and `after_bytes` (at most 8 MB) of the real or fixture body, then close. Reads only up to the cut, so a large or endless body is cut at once; promises the upstream's length, or one byte past the cut. The app has the headers and those bytes before the reply breaks off (over HTTP/2, a stream error). The backend is asked for an uncompressed reply, so `after_bytes` counts bytes of the text (not for a `Range`). A reply that ends before the cut, or to a HEAD, arrives whole: the outcome is `forwarded`, with a `reason`. If the real API breaks off before the cut, that is no fault of yours: a 502 and `upstream-error` |
 | `slow_body` | Drip the body at `bytes_per_sec`. Its flow reads `failed:slow_body-pending` until the body has ended, and `failed:slow_body-incomplete` if it was broken off |
 | `malformed` | Valid headers, body replaced with invalid JSON (or `body_text`) |
+| `cut` | Only for a [WebSocket](#identity-and-evidence): it opens, and `after_ms` later (at most an hour; without it at once) it breaks off without a word, as when a network is lost. With `code: 1011` it is closed properly instead, which some apps never come back from. It takes no other request, so `method` can be left out. **It is used up when it cuts, not when a socket opens:** one that ends by itself first uses up nothing, and `times: 1` never cuts two. Undone while it waits, it doesn't cut. Ahead of a rule that answers the socket itself, such as with a 503, it lets the opening go to the real server: arm it behind that one, as `fail … cut` does. It takes sockets that open after it was armed; [one that is open](02-control-api.md#flows-and-evidence) can be cut at once. The outcome is `failed:cut` |
 
 An option that its `kind` doesn't use is refused: `for_ms` is only for `hang`, `after_bytes` for `truncate`, `bytes_per_sec` for `slow_body`, `body_text` for
-`malformed`.
+`malformed`, `after_ms` and `code` for `cut`.
 
 ### `throttle`
 
@@ -192,7 +194,7 @@ not packets. For a share of failed requests use `fail` with `limits.probability`
 
 ### `block`
 
-`block: { status: 403 }` — answer locally with a fixed body naming fault-proxy. Used for explicit denies.
+`block: { status: 403 }` — answer locally with a fixed body naming zesty-fault-proxy. Used for explicit denies.
 
 ### `pass`
 
@@ -227,8 +229,9 @@ expect:
     count: { max: 5 }
 ```
 
-Without expectations nothing was checked: `passed` is `null`, and `fault-proxy verify` fails. A `count: 0` also holds when the app never
-reached the proxy, so results carry `requests`, how many the session saw, and the CLI warns when that is 0.
+Without expectations nothing was checked: `passed` is `null`, and `zesty-fault-proxy verify` fails. A `count: 0` also holds when the app never
+reached the proxy, so results carry `requests`, how many the session saw, and the CLI warns when that is 0. A WebSocket's opening is in that number only
+when an expectation names `WEBSOCKET`.
 
 Expectation results report counts and pass/fail only. Values never appear in results or logs.
 
@@ -236,16 +239,38 @@ Expectation results report counts and pass/fail only. Values never appear in res
 
 Each rule may have an `id` (generated if absent), used once in a document. Every flow records the rule `id` that handled it and the
 outcome: `served`, `answer-failed` (a `respond` whose answer could not be made), `forwarded` (to the real host, also for `pass`), `rerouted` (to a rule's `to`), `rewritten`, `rewrite-skipped`, `rewrite-failed`, `throttled-pending`, `throttled`, `throttled-incomplete`,
-`failed:<kind>`, `blocked`, `tunnelled`, `refused`, `upstream-error`, `abandoned`, `dropped`. Flows keep the path, never the query. The
+`failed:<kind>`, `blocked`, `tunnelled`, `refused`, `upstream-error`, `abandoned`, `dropped`, `websocket-open`, `websocket-closed`. Flows keep the path, never the query. The
 run summary aggregates these per rule and per session.
 
-**A request with a body over 8 MB is answered with 413** and `blocked`, with a `reason`, whatever the rules and `allow_writes` say: fault-proxy
+**A request with a body over 8 MB is answered with 413** and `blocked`, with a `reason`, whatever the rules and `allow_writes` say: zesty-fault-proxy
 reads a request whole before it decides, and 8 MB is the most it reads. It counts for expectations and `wait`, except those that check its body.
 While 256 requests from one address are still sending their body, one more with a body gets a 503 in the same way. That bounds the memory for half-sent bodies of each address, and nothing else.
 This machine's own addresses have no such limit. To a daemon in a container, everything on the machine it runs on is one address, and not its own.
 
-**WebSockets don't work on a target yet.** The upgrade is passed on, but no message after it: the app may see `101`, then nothing, or
-a 502 from an API that speaks HTTP/2. The flow's `reason` says so. Leave a host out of `targets` if the app needs its WebSocket.
+**A WebSocket is one flow, from open to close.** What the server sends arrives. What the app sends is blocked until `allow_writes` names it: its first
+message closes the socket with code 1008, and never reaches the server. Leave is for all that the app sends over that path, whatever it says:
+
+```yaml
+allow_writes:
+  - { host: api.example.com, method: WEBSOCKET, path: /live }
+```
+
+- **Its opening is a request of its own kind,** with the method `WEBSOCKET` in flows, `match`, filters and `allow_writes`, though it is a `GET` on the wire. It
+  is a read, and reaches the server. An entry for `GET` or `POST` gives a socket no leave, and a rule with `method: GET` passes one by.
+- **What counts leaves it alone, unless it names `method: WEBSOCKET`:** a rule with `times`, `after`, a `probability` or a `sequence`, an expectation, a
+  `wait`. A socket that comes back every second would use them up. A rule that counts nothing and names no method takes sockets too.
+- **No expectation sees what is sent over a socket.** `POST /pay`, `count: 0` holds, whatever an allowed socket carried. The
+  verdict then has a sentence of its own, `unchecked`, and the socket's flow says how many messages.
+- A rule that sends it elsewhere (`forward: { to }`) needs an entry with that host, as for other writes. The socket keeps its server when the rule is undone. Another
+  machine gets no `Authorization` or cookie of the app's, **but `Sec-WebSocket-Protocol` goes along, and some apps put a token there**: `reason` says so. A
+  rule that would change, cut or slow the answer doesn't: the socket opens unchanged, and `reason` says so.
+- The outcome is `websocket-open`, then `websocket-closed`, `failed:cut` or `blocked`. A blocked one has status 101, as its opening did reach the server.
+  `websocket` holds `up` and `down` (messages carried), `closed_by` and the `code`; never what was said.
+- **One that is blocked and comes back stays one flow,** with `tries` and the time of the latest. One that then only listens gets a flow of its own after 5 seconds.
+- Socket.IO starts with `POST`, so it needs an entry for `POST` too.
+- One message holds at most 8 MB, either way. When nothing has moved for 30 minutes, not even a ping, the socket closes. It also closes when its session
+  ends or is reset, with code 1001. **An app then comes back at once, and no session of its own protects it: stop the app first.**
+- A server that speaks only HTTP/2 isn't supported (`upstream-error`). A request that itself has the method `WEBSOCKET` is no opening but a write, and reads `WEBSOCKET?`.
 
 **`abandoned`: the app left before it had an answer.** Its own time-out ran out, it cancelled, it closed its sending side, or the device cut it off, during a delay, a `hang` or
 while the server was still answering. `duration_ms` is how long it waited, and `status` is null. This row answers "did my slow fault make the

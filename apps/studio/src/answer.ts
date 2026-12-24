@@ -1,3 +1,4 @@
+import { isSocket } from "./socket.ts";
 import type { Flow, FlowExplained } from "../../../adapters/npm/src/contract.ts";
 import { MAYBE, after, isWrite, short } from "./fault.ts";
 
@@ -28,7 +29,7 @@ export type NotChanged = { why: "ended" | "gone" | "rows" | "refused" | "unsure"
 export const begun = (edits: number, notJson: boolean, status: number | null) => edits > 0 || notJson || status !== null;
 
 /** Whether the daemon can change the next answer to a request like this one: a read needs one that the API gave. */
-export const changeable = (f: Flow) => !!f.method && !!f.path && f.status !== null && (isWrite(f.method) || ["forwarded", "rerouted", "throttled"].includes(f.outcome));
+export const changeable = (f: Flow) => !!f.method && !isSocket(f) && !!f.path && f.status !== null && (isWrite(f.method) || ["forwarded", "rerouted", "throttled"].includes(f.outcome));
 
 /** The newest answer to the same request after `flow`, if there is one that can be changed. */
 export const newer = (rows: Flow[], flow: Flow) => rows.findLast(f => f.id > flow.id && f.method === flow.method && f.host === flow.host && f.path === flow.path && changeable(f));

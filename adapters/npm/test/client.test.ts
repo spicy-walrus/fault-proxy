@@ -1,7 +1,7 @@
 // End to end against the real daemon: build it first (`cargo build`), or set FAULT_PROXY_BIN.
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { mkdtempSync, readFileSync, realpathSync, readdirSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { connect as netConnect, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -23,7 +23,7 @@ const isDoctor = ajv.compile<DoctorReply>(replies.DoctorReply);
 const isExplained = ajv.compile<FlowExplained>(replies.FlowExplained);
 const isFlowEvent = ajv.compile<FlowEvent>(replies.FlowEvent);
 
-const BIN = process.env.FAULT_PROXY_BIN ?? resolve(import.meta.dirname, "../../../target/debug/fault-proxy");
+const BIN = process.env.FAULT_PROXY_BIN ?? resolve(import.meta.dirname, "../../../target/debug/zesty-fault-proxy");
 const HOME = mkdtempSync(join(tmpdir(), "fp-npm-"));
 let daemon: ChildProcess;
 let control = "";
@@ -374,7 +374,20 @@ test("the list, the session, its rules and a mark match their schemas", async ()
   await s.end();
 });
 
-const runs = join(HOME, process.platform === "darwin" ? "Library/Application Support" : ".local/share", "zesty/runs");
+test("an empty FAULT_PROXY_HOME is none, as for the program", async () => {
+  const home = mkdtempSync(join(tmpdir(), "fp-npm-usual-"));
+  mkdirSync(join(home, ".config/fault-proxy"), { recursive: true });
+  writeFileSync(join(home, ".config/fault-proxy/control-secret"), readFileSync(join(HOME, "control-secret")));
+  const was = process.env.HOME;
+  try {
+    Object.assign(process.env, { HOME: home, FAULT_PROXY_HOME: "" });
+    await (await FaultProxy.connect()).call("GET", "/v1/sessions");
+  } finally {
+    Object.assign(process.env, { HOME: was, FAULT_PROXY_HOME: HOME });
+  }
+});
+
+const runs = join(HOME, "runs");
 
 test("saved runs require opt-in, the original id and explicit end", async () => {
   const fp = await FaultProxy.connect();
@@ -497,7 +510,7 @@ test("one word makes a payment or a login fail, until it is disarmed", async () 
   assert.equal(await ask("/v1/me"), "HTTP/1.1 204 No Content");
   const made = await s.fail("login");
   assert.ok(ajv.validate(replies.FailReply, made), ajv.errorsText());
-  assert.match(made.note, /^Every request to api\.example\.test gets a 401 from fault-proxy\./);
+  assert.match(made.note, /^Every request to api\.example\.test gets a 401 from zesty-fault-proxy\./);
   for (let i = 0; i < 2; i++) assert.equal(await ask("/v1/me"), "HTTP/1.1 401 Unauthorized");
   assert.equal((await s.waitForFlow({ rule: made.id, outcome: made.outcome }, { count: 2, timeoutMs: 2000 })).length, 2);
   await s.disarm(made.id!);
@@ -548,4 +561,25 @@ test("a number that loses its last zero is said, for a session and for a documen
   const plain = await fp.createSession("no-zeros", { document: yaml('"1.10"') });
   assert.deepEqual(plain.warnings, []);
   await plain.end();
+});
+
+test("a test whose app sent something that no expectation checks says so in the report, and passes", async () => {
+  const run = async (ended: object, own?: Error) => {
+    const stub = createServer((req, res) => void res.end(JSON.stringify(req.method === "DELETE" ? { ended: "x", expectations: [], passed: null, ...ended } : { port: 1, warnings: [] })));
+    await new Promise<void>((r) => stub.listen(0, "127.0.0.1", r));
+    const before = process.env.FAULT_PROXY_CONTROL;
+    process.env.FAULT_PROXY_CONTROL = `127.0.0.1:${(stub.address() as AddressInfo).port}`;
+    const annotations: { type: string; description?: string }[] = [];
+    try {
+      await faultProxyFixtures.faultSession({}, async () => { if (own) throw own; }, { testId: "t", annotations }).catch((e) => assert.equal(e, own));
+    } finally {
+      process.env.FAULT_PROXY_CONTROL = before;
+      stub.close();
+    }
+    return annotations;
+  };
+  const unchecked = "The app sent messages over 1 allowed WebSocket, and no expectation checks those.";
+  assert.deepEqual(await run({ unchecked }), [{ type: "zesty-fault-proxy", description: unchecked }]);
+  assert.deepEqual(await run({ unchecked }, new Error("the test's own")), [{ type: "zesty-fault-proxy", description: unchecked }]);
+  assert.deepEqual(await run({}), []);
 });

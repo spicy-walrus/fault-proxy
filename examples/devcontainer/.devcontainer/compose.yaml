@@ -1,0 +1,17 @@
+services:
+  app:
+    build: .
+    command: sleep infinity
+    network_mode: service:zesty # 127.0.0.1 is zesty's: its proxy and its control API
+    volumes:
+      - ..:/workspace
+      # Only the control secret: the volume also holds the CA's private key.
+      - { type: volume, source: zesty, target: /zesty/control-secret, read_only: true, volume: { subpath: control-secret } }
+    depends_on: { zesty: { condition: service_healthy } }
+
+  zesty:
+    image: ghcr.io/spicy-walrus/zesty-fault-proxy:0.6.0
+    command: serve --target api.example.com # your API's host
+    volumes: ["zesty:/data"]
+
+volumes: { zesty: }

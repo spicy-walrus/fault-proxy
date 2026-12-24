@@ -3,11 +3,11 @@
 #[test]
 fn serve_refuses_a_bad_upstream_proxy_before_listening_and_never_echoes_it() {
     let home = std::env::temp_dir().join(format!("fp-cli-{}", std::process::id()));
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy"))
         .args(["serve", "--port", "0", "--control-port", "0", "--upstream-proxy", "user:secret@proxy.test:9090"])
         .env("FAULT_PROXY_HOME", &home)
         .output()
-        .expect("run fault-proxy");
+        .expect("run zesty-fault-proxy");
     let _ = std::fs::remove_dir_all(&home);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "refused: {err}");
@@ -49,7 +49,7 @@ fn session_end_share_against_an_older_daemon_refuses_before_ending() {
     let (addr, seen) = stub_daemon(|_, path| if path == "/v1/health" { r#"{"version":"0.2.0"}"#.into() } else { r#"{"ended":"s","flows":{"total":1},"expectations":[],"har":{"log":{"entries":[]}}}"#.into() });
     let dir = std::env::temp_dir().join(format!("fp-cli-share-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("dir");
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy"))
         .args(["session", "end", "s", "--har"])
         .arg(dir.join("run.har"))
         .arg("--share")
@@ -57,7 +57,7 @@ fn session_end_share_against_an_older_daemon_refuses_before_ending() {
         .env("FAULT_PROXY_CONTROL", &addr)
         .env("FAULT_PROXY_SECRET", "x")
         .output()
-        .expect("run fault-proxy");
+        .expect("run zesty-fault-proxy");
     let err = String::from_utf8_lossy(&out.stderr);
     let files: Vec<_> = std::fs::read_dir(&dir).expect("read").flatten().map(|e| e.file_name()).collect();
     let _ = std::fs::remove_dir_all(&dir);
@@ -71,14 +71,14 @@ fn har_share_refuses_an_unmarked_har_and_writes_nothing() {
     let (addr, _) = stub_daemon(|_, _| r#"{"log":{"entries":[{"request":{"method":"GET","url":"https://h/accounts/123"},"response":{"status":200}}]}}"#.into());
     let dir = std::env::temp_dir().join(format!("fp-cli-har-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("dir");
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy"))
         .args(["har", "--share", "--out"])
         .arg(dir.join("run.har"))
         .env("FAULT_PROXY_HOME", &dir)
         .env("FAULT_PROXY_CONTROL", &addr)
         .env("FAULT_PROXY_SECRET", "x")
         .output()
-        .expect("run fault-proxy");
+        .expect("run zesty-fault-proxy");
     let err = String::from_utf8_lossy(&out.stderr);
     let files: Vec<_> = std::fs::read_dir(&dir).expect("read").flatten().map(|e| e.file_name()).collect();
     let _ = std::fs::remove_dir_all(&dir);
@@ -87,7 +87,7 @@ fn har_share_refuses_an_unmarked_har_and_writes_nothing() {
 }
 
 fn run(home: &std::path::Path, args: &[&str]) -> std::process::Output {
-    std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy")).args(args).env("FAULT_PROXY_HOME", home).output().expect("run fault-proxy")
+    std::process::Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy")).args(args).env("FAULT_PROXY_HOME", home).output().expect("run zesty-fault-proxy")
 }
 
 #[test]
@@ -163,7 +163,7 @@ fn session_end_share_against_a_current_daemon_writes_the_shared_har() {
     });
     let dir = std::env::temp_dir().join(format!("fp-cli-share-ok-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("dir");
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy"))
         .args(["session", "end", "s", "--har"])
         .arg(dir.join("run.har"))
         .arg("--share")
@@ -171,7 +171,7 @@ fn session_end_share_against_a_current_daemon_writes_the_shared_har() {
         .env("FAULT_PROXY_CONTROL", &addr)
         .env("FAULT_PROXY_SECRET", "x")
         .output()
-        .expect("run fault-proxy");
+        .expect("run zesty-fault-proxy");
     let har = std::fs::read_to_string(dir.join("run.har")).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&dir);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -183,9 +183,16 @@ fn session_end_share_against_a_current_daemon_writes_the_shared_har() {
 fn lint_finds_fixtures_next_to_a_rules_file_named_without_a_folder() {
     let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
     for name in ["empty-state-and-safe-submit.yaml", "./empty-state-and-safe-submit.yaml"] {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy")).args(["lint", name]).current_dir(&examples).output().expect("run");
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy")).args(["lint", name]).current_dir(&examples).output().expect("run");
         assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
     }
+}
+
+/// Where a daemon that was just started is, once it has said so. The rest of its output comes along: dropped, the daemon could not write it.
+fn address(daemon: &mut std::process::Child) -> (String, impl Iterator<Item = String> + use<>) {
+    use std::io::BufRead as _;
+    let mut lines = std::io::BufReader::new(daemon.stdout.take().expect("stdout")).lines().map_while(Result::ok);
+    (lines.find_map(|l| l.trim().strip_prefix("control ").and_then(|r| r.split_whitespace().next().map(str::to_string))).expect("its address"), lines)
 }
 
 /// Runs `f` against the real daemon started with `args`, handing it a way to run the CLI, then stops the daemon.
@@ -195,16 +202,14 @@ fn with_daemon<T>(home: &std::path::Path, args: &[&str], f: impl FnOnce(&dyn Fn(
 
 /// The same, with the address of its control API.
 fn with_daemon_at<T>(home: &std::path::Path, args: &[&str], f: impl FnOnce(&dyn Fn(&[&str]) -> std::process::Output, &str) -> T) -> T {
-    use std::io::BufRead as _;
     let command = || {
-        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"));
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy"));
         c.env("FAULT_PROXY_HOME", home).env("HOME", home).env_remove("FAULT_PROXY_SECRET").env_remove("FAULT_PROXY_SESSION");
         c
     };
     let mut daemon = command().args(["serve", "--port", "0", "--control-port", "0"]).args(args).stdout(std::process::Stdio::piped()).spawn().expect("start the daemon");
-    let mut lines = std::io::BufReader::new(daemon.stdout.take().expect("stdout")).lines().map_while(Result::ok);
-    let addr = lines.find_map(|l| l.trim().strip_prefix("control ").and_then(|r| r.split_whitespace().next().map(str::to_string))).unwrap_or_default();
-    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&|args| command().args(args).env("FAULT_PROXY_CONTROL", &addr).output().expect("run fault-proxy"), &addr)));
+    let (addr, _output) = address(&mut daemon);
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&|args| command().args(args).env("FAULT_PROXY_CONTROL", &addr).output().expect("run zesty-fault-proxy"), &addr)));
     let _ = daemon.kill();
     let _ = daemon.wait();
     out.unwrap_or_else(|e| std::panic::resume_unwind(e))
@@ -230,7 +235,7 @@ fn hosts_to_read_are_named_in_the_command() {
         let more = run(&["--session", "lane", "read", "b.example.test"]);
         assert!(printed(&more)["targets"].as_array().expect("targets").len() == 3 && more.stderr.is_empty(), "{more:?}");
         assert_eq!(run(&["--session", "lane", "read", "c.example.test", "d.example.test"]).status.code(), Some(2), "one at a time: each has its own answer");
-        let less = run(&["--session", "lane", "read", "--stop", "b.example.test"]);
+        let less = run(&["--session", "lane", "read", "--stop", "--anyway", "b.example.test"]);
         assert!(printed(&less)["targets"].as_array().expect("targets").len() == 2 && stderr(&less).trim_end() == "WARNING: Undone, a write may reach the real API.", "{less:?}");
         assert_eq!(run(&["read", "--stop", "b.example.test"]).status.code(), Some(3), "never a target of default");
         // What a rule had brought in stays with the first target, and is said.
@@ -275,8 +280,9 @@ fn a_saved_run_from_the_command_line() {
         assert!(!run(&["runs", "show", &id]).status.success());
 
         let id = new();
-        let data = home.join(if cfg!(target_os = "macos") { "Library/Application Support/zesty" } else { ".local/share/zesty" });
-        std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::fs::set_permissions(home.join("runs"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let refused = stderr(&run(&["runs", "list"]));
+        assert!(refused.contains("unsafe permissions") && refused.contains(home.join("runs").to_str().expect("utf-8")), "it names the folder: {refused}");
         let out = run(&["session", "end", "s", "--run-id", &id]);
         assert_eq!(out.status.code(), Some(3), "the run was asked for and is not there");
         assert!(String::from_utf8_lossy(&out.stdout).contains("\"state\": \"failed\""), "after the summary");
@@ -286,14 +292,25 @@ fn a_saved_run_from_the_command_line() {
 #[test]
 fn an_older_daemon_is_not_asked_to_save_a_run_it_would_silently_drop() {
     let (addr, seen) = stub_daemon(|_, _| r#"{"version":"0.3.0","features":["har_share"]}"#.into());
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy"))
         .args(["session", "new", "s", "--save-run"])
         .env("FAULT_PROXY_CONTROL", &addr)
         .env("FAULT_PROXY_SECRET", "x")
         .output()
-        .expect("run fault-proxy");
+        .expect("run zesty-fault-proxy");
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("does not support"));
     assert_eq!(*seen.lock().expect("log"), ["GET /v1/health"]);
+}
+
+#[test]
+fn health_says_who_can_come_in_and_which_way_out() {
+    let home = std::env::temp_dir().join(format!("fp-cli-ways-{}", std::process::id()));
+    let plain = health_of(&home, &[]);
+    assert!(plain.get("wireguard_port").is_none() && plain.get("upstream_proxy").is_none(), "{plain}");
+    let port = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind").local_addr().expect("addr").port();
+    let both = health_of(&home, &["--wireguard", "--wg-port", &port.to_string(), "--upstream-proxy", "127.0.0.1:9"]);
+    assert_eq!((both["wireguard_port"].as_u64(), both["upstream_proxy"].as_str()), (Some(port.into()), Some("127.0.0.1:9")), "{both}");
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
@@ -309,11 +326,11 @@ fn serve_reports_who_started_it_and_refuses_a_bad_label() {
         // A taken control port, so a label let through by mistake still ends instead of serving forever.
         let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = taken.local_addr().expect("addr").port().to_string();
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy"))
             .args(["serve", "--port", "0", "--control-port", &port, "--started-by", bad])
             .env("FAULT_PROXY_HOME", &home)
             .output()
-            .expect("run fault-proxy");
+            .expect("run zesty-fault-proxy");
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success() && err.contains("1 to 32 letters"), "{bad:?}: {err}");
     }
@@ -324,13 +341,13 @@ fn serve_reports_who_started_it_and_refuses_a_bad_label() {
 fn a_rule_made_from_a_flow_warns_that_it_holds_the_real_path() {
     let (addr, _) = stub_daemon(|_, _| r#"{"host":"api.example.com","method":"GET","path":"/accounts/123456","status":200,"body":{},"redacted":[]}"#.into());
     let dir = tempfile::tempdir().expect("dir");
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy"))
         .args(["fixture", "from-flow", "1", "--out"])
         .arg(dir.path().join("f.json"))
         .env("FAULT_PROXY_CONTROL", &addr)
         .env("FAULT_PROXY_SECRET", "x")
         .output()
-        .expect("run fault-proxy");
+        .expect("run zesty-fault-proxy");
     let text = String::from_utf8_lossy(&out.stdout);
     let warning = text.lines().find(|l| l.contains("real host and path")).expect(&text);
     assert!(warning.starts_with("# ") && warning.contains("{id}"), "still YAML: {text}");
@@ -346,12 +363,12 @@ fn a_daemon_stopped_before_it_answers_is_named_as_the_reason() {
             let _ = conn.read(&mut [0; 4096]);
         }
     });
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy"))
         .args(["session", "end", "s", "--run-id", &"a".repeat(32)])
         .env("FAULT_PROXY_CONTROL", &addr)
         .env("FAULT_PROXY_SECRET", "x")
         .output()
-        .expect("run fault-proxy");
+        .expect("run zesty-fault-proxy");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && err.contains("the daemon stopped") && err.contains("runs list"), "{err}");
 }
@@ -360,14 +377,14 @@ fn a_daemon_stopped_before_it_answers_is_named_as_the_reason() {
 fn rules_explain_asks_the_daemon_about_a_flow_or_reads_a_file_never_both() {
     let (addr, seen) = stub_daemon(|_, _| r#"{"flow":42,"result":"handled by down"}"#.into());
     let run = |args: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
+        std::process::Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy"))
             .args(args)
             .env_remove("FAULT_PROXY_SESSION")
             .env("FAULT_PROXY_HOME", std::env::temp_dir())
             .env("FAULT_PROXY_CONTROL", &addr)
             .env("FAULT_PROXY_SECRET", "x")
             .output()
-            .expect("run fault-proxy")
+            .expect("run zesty-fault-proxy")
     };
     let out = run(&["--session", "lane", "rules", "explain", "--flow", "42"]);
     assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("handled by down"), "{out:?}");
@@ -402,7 +419,7 @@ fn a_flows_answer_is_changed_from_the_command_line() {
     let (addr, seen) = stub_daemon(|_, _| r#"{"how":"next_answer","rule":{"id":"from-flow-1"}}"#.into());
     std::fs::write(&edited, "{}").expect("write");
     let change = |more: &[&str]| {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy")).args(["change", "1", "--body"]).arg(&edited).args(more).env("FAULT_PROXY_CONTROL", &addr).env("FAULT_PROXY_SECRET", "x").env_remove("FAULT_PROXY_SESSION").output().expect("run fault-proxy");
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy")).args(["change", "1", "--body"]).arg(&edited).args(more).env("FAULT_PROXY_CONTROL", &addr).env("FAULT_PROXY_SECRET", "x").env_remove("FAULT_PROXY_SESSION").output().expect("run zesty-fault-proxy");
         printed(&out)
     };
     assert_eq!(change(&[])["how"], "next_answer");
@@ -414,7 +431,7 @@ fn a_flows_answer_is_changed_from_the_command_line() {
 fn following_an_older_daemon_is_refused_and_a_page_size_makes_no_sense() {
     let (addr, seen) = stub_daemon(|_, _| r#"{"version":"0.3.0","features":["har_share"]}"#.into());
     let run = |args: &[&str]| {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy")).arg("flows").args(args).env("FAULT_PROXY_CONTROL", &addr).env("FAULT_PROXY_SECRET", "x").output().expect("run fault-proxy");
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy")).arg("flows").args(args).env("FAULT_PROXY_CONTROL", &addr).env("FAULT_PROXY_SECRET", "x").output().expect("run zesty-fault-proxy");
         assert!(!out.status.success() && out.stdout.is_empty());
         String::from_utf8_lossy(&out.stderr).into_owned()
     };
@@ -436,10 +453,10 @@ fn verify_fails_when_nothing_was_expected_and_warns_when_nothing_was_seen() {
         assert!(code == Some(1) && err.contains("session default has no expectations, so nothing was checked") && err.contains("--session"), "{code:?} {err}");
         run(&["session", "new", "lane", "--rules", rules.to_str().expect("utf-8")]);
         let (code, err) = said(&run(&["--session", "lane", "verify"]));
-        assert!(code == Some(0) && err.contains("no request was decrypted"), "{code:?} {err}");
+        assert!(code == Some(0) && err.contains("nothing that an expectation here could count"), "{code:?} {err}");
         let out = run(&["session", "end", "lane"]);
         let (code, err) = said(&out);
-        assert!(code == Some(0) && err.contains("no request was decrypted"), "{code:?} {err}");
+        assert!(code == Some(0) && err.contains("nothing that an expectation here could count"), "{code:?} {err}");
         let summary: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
         assert_eq!((&summary["passed"], &summary["requests"]), (&true.into(), &0.into()), "{summary}");
         run(&["session", "new", "plain"]);
@@ -450,14 +467,20 @@ fn verify_fails_when_nothing_was_expected_and_warns_when_nothing_was_seen() {
     });
     // An older daemon calls no expectations a pass, and counts no requests.
     let (addr, _) = stub_daemon(|_, _| r#"{"passed":true,"expectations":[]}"#.into());
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy")).arg("verify").env("FAULT_PROXY_CONTROL", &addr).env("FAULT_PROXY_SECRET", "x").output().expect("run");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy")).arg("verify").env("FAULT_PROXY_CONTROL", &addr).env("FAULT_PROXY_SECRET", "x").output().expect("run");
     let (code, err) = said(&out);
-    assert!(code == Some(1) && err.contains("no expectations") && !err.contains("no request was decrypted"), "{code:?} {err}");
+    assert!(code == Some(1) && err.contains("no expectations") && !err.contains("nothing that an expectation here could count"), "{code:?} {err}");
+    // What no expectation checks is said to a person too, with the pass.
+    let (addr, _) = stub_daemon(|_, _| r#"{"ended":"lane","passed":true,"requests":1,"flows":{"total":1},"expectations":[{"name":"a","count":0,"wanted":0,"passed":true}],"unchecked":"Not checked."}"#.into());
+    for args in [&["verify"][..], &["session", "end", "lane"]] {
+        let (code, err) = said(&against(&addr, &home, args));
+        assert!(code == Some(0) && err.contains("Not checked."), "{args:?}: {code:?} {err}");
+    }
 }
 
 /// The command line against a stand-in daemon, in `dir`.
 fn against(addr: &str, dir: &std::path::Path, args: &[&str]) -> std::process::Output {
-    std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
+    std::process::Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy"))
         .args(args)
         .current_dir(dir)
         .env("FAULT_PROXY_HOME", dir)
@@ -465,7 +488,7 @@ fn against(addr: &str, dir: &std::path::Path, args: &[&str]) -> std::process::Ou
         .env("FAULT_PROXY_SECRET", "x")
         .env_remove("FAULT_PROXY_SESSION")
         .output()
-        .expect("run fault-proxy")
+        .expect("run zesty-fault-proxy")
 }
 
 fn stderr(out: &std::process::Output) -> String {
@@ -488,7 +511,7 @@ fn a_fixture_never_replaces_an_edited_file() {
     assert_eq!(std::fs::read_to_string(&file).expect("read"), "my edit");
     assert_eq!(seen.lock().expect("log").len(), 1, "refused before the daemon is asked");
     // Nothing is left behind when the daemon has no such body.
-    let gone = std::net::TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr").to_string();
+    let gone = "127.0.0.1:1".to_string();
     assert!(!against(&gone, dir.path(), &["fixture", "from-flow", "1", "--out", "other.json"]).status.success());
     let files: Vec<_> = std::fs::read_dir(dir.path()).expect("read").flatten().map(|e| e.file_name()).collect();
     assert_eq!(files, ["bills.json"]);
@@ -599,7 +622,7 @@ fn a_reader_that_goes_away_is_no_crash() {
     let home = tempfile::tempdir().expect("home");
     // A check that failed still says so.
     for (command, code) in [("har", 0), ("verify", 1)] {
-        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy"))
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy"))
             .arg(command)
             .env("FAULT_PROXY_HOME", home.path())
             .env("FAULT_PROXY_CONTROL", &addr)
@@ -607,7 +630,7 @@ fn a_reader_that_goes_away_is_no_crash() {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
-            .expect("run fault-proxy");
+            .expect("run zesty-fault-proxy");
         drop(child.stdout.take());
         let out = child.wait_with_output().expect("wait");
         assert_eq!((out.status.code(), stderr(&out).as_str()), (Some(code), ""), "{command}");
@@ -693,7 +716,7 @@ fn a_wait_takes_a_mark_as_it_was_printed() {
     }
     for bad in ["", "soon", "1.5", "{}", r#"{"at_ms": 1473}"#, r#"{"mark": "1"}"#] {
         let out = wait(bad);
-        assert!(out.status.code() == Some(2) && stderr(&out).contains("what `fault-proxy mark` printed"), "{bad:?}: {out:?}");
+        assert!(out.status.code() == Some(2) && stderr(&out).contains("what `zesty-fault-proxy mark` printed"), "{bad:?}: {out:?}");
     }
     assert!(seen.lock().expect("log").is_empty());
     with_daemon(dir.path(), &[], |run| {
@@ -701,7 +724,7 @@ fn a_wait_takes_a_mark_as_it_was_printed() {
         let out = run(&["wait-flow", "--after", &mark, "--timeout-ms", "50"]);
         assert!(stderr(&out).contains("saw 0 of 1"), "a real mark is understood: {out:?}");
         let out = run(&["session", "end", "default"]);
-        assert!(!out.status.success() && stderr(&out).contains("fault-proxy disarm --all") && !stderr(&out).contains("reset"), "{out:?}");
+        assert!(!out.status.success() && stderr(&out).contains("zesty-fault-proxy disarm --all") && !stderr(&out).contains("reset"), "{out:?}");
         assert!(run(&["disarm", "--all"]).status.success());
     });
 }
@@ -723,13 +746,41 @@ fn a_program_can_name_a_method_that_is_also_a_fault() {
 #[test]
 fn a_check_is_taken_back_and_a_request_without_an_answer_is_told() {
     const WAITS: &str = r#"{"flows":[],"waiting":[{"method":"GET","host":"api.example.com","path":"/v1/b\\u001b[2J","rule":"late","waiting_ms":2100}]}"#;
-    let (addr, seen) = stub_daemon(|method, _| if method == "GET" { WAITS } else { "{}" }.into());
+    let (addr, seen) = stub_daemon(|method, _| if method == "GET" { WAITS } else { r#"{"count":1}"# }.into());
     let dir = tempfile::tempdir().expect("dir");
     assert!(against(&addr, dir.path(), &["disarm", "--check", "paid & once"]).status.success());
     assert_eq!(seen.lock().expect("log").as_slice(), ["DELETE /v1/sessions/default/expect?name=paid%20%26%20once"]);
     assert_eq!(against(&addr, dir.path(), &["disarm", "a", "--check", "b"]).status.code(), Some(2));
+    seen.lock().expect("log").clear();
+    assert!(against(&addr, dir.path(), &["cut", "7"]).status.success());
+    assert_eq!(seen.lock().expect("log").as_slice(), ["POST /v1/sessions/default/flows/7/cut"]);
     let said = stderr(&against(&addr, dir.path(), &["flows"]));
     assert!(said.contains("no answer yet for 2.1 s, rule late: GET api.example.com/v1/b") && !said.contains('\u{1b}'), "{said:?}");
+}
+
+#[test]
+fn whoever_waits_for_news_of_the_sessions_gets_them_and_never_takes_a_hang_for_calm() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static LOOKS: AtomicUsize = AtomicUsize::new(0);
+    // The list changes at the fifth look.
+    let (addr, seen) = stub_daemon(|_, _| format!(r#"{{"sessions":[{{"name":"s","flows_rev":{}}}]}}"#, if LOOKS.fetch_add(1, Ordering::SeqCst) < 4 { 1 } else { 2 }));
+    let dir = tempfile::tempdir().expect("dir");
+    let list = |more: &[&str]| -> serde_json::Value { serde_json::from_slice(&against(&addr, dir.path(), &[&["session", "list"], more].concat()).stdout).expect("JSON") };
+    let looks = || seen.lock().expect("log").len();
+    let first = list(&["--news", "none"]);
+    let mark = first["mark"].as_str().expect("a mark");
+    assert_eq!((&first["sessions"][0]["flows_rev"], looks()), (&1.into(), 1), "without a mark that fits: at once");
+    let same = list(&["--news", mark, "--wait", "0"]);
+    assert_eq!((&same["mark"], looks()), (&mark.into(), 2), "time is up, and nothing is new");
+    let news = list(&["--news", mark]);
+    assert_eq!((&news["sessions"][0]["flows_rev"], looks()), (&2.into(), 5), "at the first look that finds some");
+    assert!(news["mark"] != mark && list(&[]).get("mark").is_none(), "without --news the list is as it was");
+    // One that takes the question and never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let asked = std::time::Instant::now();
+    let out = against(&silent.local_addr().expect("addr").to_string(), dir.path(), &["session", "list", "--news", mark, "--wait", "60"]);
+    assert!(out.status.code() == Some(3) && stderr(&out).contains("no answer for 2 seconds"), "{out:?}");
+    assert!(asked.elapsed().as_secs() < 15, "long before the wait is over, also on a busy machine: {:?}", asked.elapsed());
 }
 
 #[test]
@@ -765,7 +816,7 @@ fn what_is_armed_is_listed_with_who_did_it_and_one_arming_is_undone_not_the_next
         let guards = list()["rules"][1]["if_undone"].as_str().expect("a write that the session lets through").to_string();
         let said = out(&app(&["rules", "armed"]));
         assert_eq!(said.lines().collect::<Vec<_>>(), [
-            format!("The next GET /bills on api.example.test gets a 503 from fault-proxy.  (mine, by command line, not used yet)  {guards}"),
+            format!("The next GET /bills on api.example.test gets a 503 from zesty-fault-proxy.  (mine, by command line, not used yet)  {guards}"),
             format!("{}  (pay, by rules file, not used yet)  {guards}", list()["rules"][1]["says"].as_str().expect("says")),
         ]);
         let json = out(&app(&["rules", "armed", "--json"]));
@@ -782,23 +833,23 @@ fn what_is_armed_is_listed_with_who_did_it_and_one_arming_is_undone_not_the_next
         assert!(filed.status.success(), "{filed:?}");
         let by = |id: &str| list()["rules"].as_array().expect("rules").iter().find(|r| r["id"] == id).expect("armed")["by"].clone();
         assert_eq!((by("theirs"), by("filed"), by("pay"), by("mine")), ("A panel".into(), "A panel".into(), "rules file".into(), "command line".into()));
-        assert!(app(&["disarm", "theirs"]).status.success() && app(&["disarm", "filed"]).status.success());
+        assert!(app(&["disarm", "theirs", "--anyway"]).status.success() && app(&["disarm", "filed", "--anyway"]).status.success());
 
         // Somebody undoes it and arms another under the same id: an Undo of the first leaves that alone.
-        assert!(app(&["disarm", "mine"]).status.success());
+        assert!(app(&["disarm", "mine", "--anyway"]).status.success());
         assert!(app(&["fail", "GET", "/usage", "500", "--id", "mine"]).status.success());
         let late = app(&["disarm", "mine", "--arm", &arm]);
         assert!(late.status.code() == Some(3) && stderr(&late).contains("no armed rule mine from that arming"), "{late:?}");
         assert!(out(&app(&["rules", "armed"])).contains("/usage"));
         let now = serde_json::from_str::<serde_json::Value>(&out(&app(&["rules", "armed", "--json"]))).expect("JSON")["rules"][0]["arm"].to_string();
-        assert!(app(&["disarm", "mine", "--arm", &now]).status.success());
+        assert!(app(&["disarm", "mine", "--anyway", "--arm", &now]).status.success());
         assert!(!out(&app(&["rules", "armed"])).contains("mine"));
         // A session that lets some writes through warns of every undo, one or all. One with targets that lets none through never does.
         assert_eq!(list()["if_all_undone"], guards.as_str());
-        assert_eq!(stderr(&app(&["disarm", "--all"])).trim_end(), format!("WARNING: {guards}"));
+        assert_eq!(stderr(&app(&["disarm", "--all", "--anyway"])).trim_end(), format!("WARNING: {guards}"));
         assert!(list().get("if_all_undone").is_none());
         assert!(app(&["arm", &file]).status.success());
-        assert_eq!(stderr(&app(&["disarm", "pay"])).trim_end(), format!("WARNING: {guards}"));
+        assert_eq!(stderr(&app(&["disarm", "pay", "--anyway"])).trim_end(), format!("WARNING: {guards}"));
         std::fs::write(tmp.path().join("sure.yaml"), "version: 1\ntargets: [h.example.test]\nrules:\n  - { id: a, match: { method: POST, path: /a }, block: {} }\n  - { id: b, match: { path: /b }, block: {} }\n").expect("write");
         assert!(run(&["session", "new", "sure", "--port", "0", "--rules", tmp.path().join("sure.yaml").to_str().expect("utf-8")]).status.success());
         for undo in [&["--session", "sure", "disarm", "a"][..], &["--session", "sure", "disarm", "--all"]] {
@@ -819,7 +870,7 @@ fn a_script_can_tell_a_failed_check_from_one_that_could_not_be_made() {
     std::fs::write(home.join("typo.yaml"), "version: 1\nrulez: []\n").expect("write");
     std::fs::write(home.join("strict.yaml"), "version: 1\ntargets: [api.example.test]\nexpect: [{ name: once, match: { path: /a }, count: 1 }]\n").expect("write");
     let path = |name: &str| home.join(name).to_str().expect("utf-8").to_string();
-    let gone = std::net::TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr").to_string();
+    let gone = "127.0.0.1:1".to_string();
     for args in [&["flows"][..], &["verify"], &["wait", "--path", "/a"], &["session", "end", "s"], &["arm", "strict.yaml"]] {
         assert_eq!(against(&gone, home, args).status.code(), Some(3), "no daemon: {args:?}");
     }
@@ -892,8 +943,8 @@ fn serve_checks_its_rules_file_as_arm_does() {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = taken.local_addr().expect("address").port().to_string();
     let serve = |rules: &str| {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy")).env("FAULT_PROXY_HOME", &home).env("HOME", &home)
-            .args(["serve", "--port", "0", "--control-port", &port, "--rules", rules]).output().expect("run fault-proxy");
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy")).env("FAULT_PROXY_HOME", &home).env("HOME", &home)
+            .args(["serve", "--port", "0", "--control-port", &port, "--rules", rules]).output().expect("run zesty-fault-proxy");
         assert_eq!(out.status.code(), Some(3), "{out:?}");
         stderr(&out)
     };
@@ -903,6 +954,19 @@ fn serve_checks_its_rules_file_as_arm_does() {
     }
     assert!(gone.contains("gone.yaml: mock") && gone.contains("read fixture gone.json") && !gone.contains("bind control"), "it doesn't start: {gone}");
     assert!(there.contains("bind control"), "a file that is no text is fine here: {there}");
+}
+
+#[test]
+fn a_folder_that_cant_be_read_doesnt_claim_a_simulator_route() {
+    let tmp = tempfile::tempdir().expect("home");
+    for unreadable in ["simulator-journal.json", "ca.pem"] {
+        std::fs::create_dir(tmp.path().join(unreadable)).expect("folder");
+    }
+    let out = run(tmp.path(), &["serve", "--port", "0", "--control-port", "0"]);
+    let said = stderr(&out);
+    assert!(out.status.code() == Some(3) && said.contains("ca.pem"), "it ends by its own folder: {said}");
+    assert!(!said.contains("route was left behind"), "nobody knows that: {said}");
+    assert_eq!(said.contains("may have been left behind"), cfg!(target_os = "macos"), "{said}");
 }
 
 #[test]
@@ -963,7 +1027,7 @@ fn one_line_makes_one_request_fail_and_says_how_to_undo_it() {
         let armed = || printed(&run(&["session", "list"]))["sessions"].as_array().expect("sessions").iter().find(|s| s["name"] == "app").expect("app")["armed"].clone();
 
         let (code, said, warned) = app(&["fail", "GET", "/v1/bills", "503"]);
-        assert_eq!((code, said.as_str(), warned.as_str()), (Some(0), "The next GET /v1/bills on api.example.com gets a 503 from fault-proxy. The real API is not called. The one after that gets the real answer.\nUndo: fault-proxy --session app disarm fail-1\n", ""));
+        assert_eq!((code, said.as_str(), warned.as_str()), (Some(0), "The next GET /v1/bills on api.example.com gets a 503 from zesty-fault-proxy. The real API is not called. The one after that gets the real answer.\nUndo: zesty-fault-proxy --session app disarm fail-1\n", ""));
         assert_eq!(armed(), 1);
         // The line it printed, as it stands.
         let undo: Vec<&str> = said.lines().last().expect("undo").split(' ').skip(2).collect();
@@ -1005,8 +1069,8 @@ fn one_line_makes_one_request_fail_and_says_how_to_undo_it() {
 #[test]
 fn an_older_daemon_is_not_asked_to_fail_anything() {
     let (addr, seen) = stub_daemon(|_, _| r#"{"version": "0.4.0", "features": ["change_answer"]}"#.into());
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fault-proxy")).args(["fail", "login"]).env("FAULT_PROXY_CONTROL", &addr).env("FAULT_PROXY_SECRET", "x").output().expect("run");
-    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("restart fault-proxy serve"), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy")).args(["fail", "login"]).env("FAULT_PROXY_CONTROL", &addr).env("FAULT_PROXY_SECRET", "x").output().expect("run");
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("restart zesty-fault-proxy serve"), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(seen.lock().expect("seen").iter().all(|l| !l.contains("/fail")), "never sent");
 }
 
@@ -1028,7 +1092,7 @@ fn at_a_terminal_a_guess_is_armed_only_after_a_yes() {
 
         for (answer, arms) in [("n\n", false), ("\n", false), ("y\n", true)] {
             // In a terminal of its own; `script` is spelt differently on Linux.
-            let command = [env!("CARGO_BIN_EXE_fault-proxy"), "--session", "app", "fail", "payment"];
+            let command = [env!("CARGO_BIN_EXE_zesty-fault-proxy"), "--session", "app", "fail", "payment"];
             let mut terminal = std::process::Command::new("script");
             if cfg!(target_os = "macos") { terminal.args(["-q", "/dev/null"]).args(command) } else { terminal.args(["-qec", &command.join(" "), "/dev/null"]) };
             terminal.env("FAULT_PROXY_HOME", &home).env("HOME", &home).env("FAULT_PROXY_CONTROL", control).env_remove("FAULT_PROXY_SECRET");
@@ -1046,7 +1110,7 @@ fn at_a_terminal_a_guess_is_armed_only_after_a_yes() {
             screen.read_to_string(&mut after).expect("the rest");
             drop(keys);
             assert_eq!((child.wait().expect("ended").success(), rules()), (arms, if arms { 2 } else { 1 }), "{answer:?}: {after}");
-            assert_eq!((after.contains("Undo: fault-proxy --session app disarm fail-1"), after.contains("nothing was armed")), (arms, !arms), "{after}");
+            assert_eq!((after.contains("Undo: zesty-fault-proxy --session app disarm fail-1"), after.contains("nothing was armed")), (arms, !arms), "{after}");
         }
     });
 }
@@ -1064,7 +1128,7 @@ fn removing_a_phone_names_the_session_that_stays_for_the_next_one_of_that_name()
         };
         assert!(run(&["session", "new", "checkout", "--peer", "pixel"]).status.success());
         let said = rm("pixel");
-        assert!(said.contains("Session checkout stays, and so do its allow_writes: a new phone called pixel gets them. End it with: fault-proxy session end checkout"), "{said}");
+        assert!(said.contains("Session checkout stays, and so do its allow_writes: a new phone called pixel gets them. End it with: zesty-fault-proxy session end checkout"), "{said}");
         assert!(!rm("other").contains("stays"));
         assert!(!String::from_utf8_lossy(&run(&["wg", "peer", "rm", "pixel"]).stdout).contains("stays"), "nothing was removed");
     });
@@ -1072,4 +1136,146 @@ fn removing_a_phone_names_the_session_that_stays_for_the_next_one_of_that_name()
     assert!(run(&home, &["wg", "peer", "add", "pixel", "--endpoint", "192.0.2.1"]).status.success());
     let out = run(&home, &["wg", "peer", "rm", "pixel"]);
     assert!(out.status.success() && out.stderr.is_empty() && String::from_utf8_lossy(&out.stdout).starts_with("removed"), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// "Nothing is armed" is only said of a list that is there and empty.
+#[test]
+fn an_answer_without_a_list_of_rules_does_not_say_that_nothing_is_armed() {
+    let dir = tempfile::tempdir().expect("dir");
+    let ask = |reply: fn(&str, &str) -> String, more: &[&str]| against(&stub_daemon(reply).0, dir.path(), &[&["rules", "armed"], more].concat());
+    for more in [&[][..], &["--json"]] {
+        for reply in [(|_, _| r#"{"name":"default"}"#.into()) as fn(&str, &str) -> String, |_, _| r#"{"rules":{"r1":{}}}"#.into(), |_, _| r#"{"rules":null}"#.into()] {
+            let out = ask(reply, more);
+            assert!(!out.status.success() && out.stdout.is_empty() && stderr(&out).contains("which rules are armed isn't known") && !stderr(&out).contains("nothing is armed"), "{more:?}: {out:?}");
+        }
+        let empty = ask(|_, _| r#"{"rules":[]}"#.into(), more);
+        assert!(empty.status.success(), "{empty:?}");
+    }
+}
+
+/// `docker stop`, a CI job that is broken off, Ctrl+C: a run is saved when its session ends, and here it doesn't.
+#[test]
+fn a_daemon_that_is_stopped_names_the_runs_that_are_lost() {
+    use std::io::Read as _;
+    for signal in ["-TERM", "-INT"] {
+        for recorded in [&["one", "two"][..], &[]] {
+            let tmp = tempfile::tempdir().expect("home");
+            let command = || {
+                let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy"));
+                c.env("FAULT_PROXY_HOME", tmp.path()).env("HOME", tmp.path()).env_remove("FAULT_PROXY_SECRET").env_remove("FAULT_PROXY_SESSION");
+                c
+            };
+            let mut daemon = command().args(["serve", "--port", "0", "--control-port", "0"]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().expect("start the daemon");
+            let (addr, _output) = address(&mut daemon);
+            let new = |args: &[&str]| printed(&command().args(["session", "new"]).args(args).env("FAULT_PROXY_CONTROL", &addr).output().expect("run zesty-fault-proxy"));
+            new(&["plain", "--port", "0"]);
+            let runs: Vec<String> = recorded.iter().map(|name| new(&[name, "--port", "0", "--save-run"])["run_id"].as_str().expect("a run").to_string()).collect();
+            assert!(std::process::Command::new("kill").args([signal, &daemon.id().to_string()]).status().expect("kill").success());
+            let mut log = String::new();
+            daemon.stderr.take().expect("stderr").read_to_string(&mut log).expect("its log");
+            assert!(daemon.wait().expect("its end").success(), "{log}");
+            let lost: Vec<&str> = log.lines().filter(|l| l.contains("NOT saved")).collect();
+            if recorded.is_empty() {
+                assert!(lost.is_empty(), "{log}");
+            } else {
+                assert!(lost.len() == 1 && !log.contains("plain"), "one line for all: {log}");
+                assert!(recorded.iter().zip(&runs).all(|(name, run)| lost[0].contains(&format!("{name} (run {run})"))), "{log}");
+            }
+        }
+    }
+}
+
+/// With a folder of its own a daemon keeps its runs there, and leaves those of the person's other one alone.
+#[test]
+fn saved_runs_are_kept_in_the_folder_that_was_named_and_else_in_the_usual_place() {
+    let tmp = tempfile::tempdir().expect("home");
+    let usual = tmp.path().join(if cfg!(target_os = "macos") { "Library/Application Support/zesty/runs" } else { ".local/share/zesty/runs" });
+    let files = |dir: &std::path::Path| -> std::collections::BTreeMap<String, Vec<u8>> { std::fs::read_dir(dir).into_iter().flatten().map(|f| f.expect("file").path()).map(|p| (p.file_name().expect("name").to_string_lossy().into_owned(), std::fs::read(p).expect("read"))).collect() };
+    // Saves a run with such a daemon. Gives the run's id, and all that its list has.
+    let save = |folder: Option<&str>| {
+        let command = || {
+            let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy"));
+            c.current_dir(tmp.path()).env("HOME", tmp.path()).env_remove("FAULT_PROXY_HOME").env_remove("FAULT_PROXY_SECRET").env_remove("FAULT_PROXY_SESSION").envs(folder.map(|f| ("FAULT_PROXY_HOME", f)));
+            c
+        };
+        let mut daemon = command().args(["serve", "--port", "0", "--control-port", "0"]).stdout(std::process::Stdio::piped()).spawn().expect("start the daemon");
+        let (addr, _output) = address(&mut daemon);
+        let run = |args: &[&str]| printed(&command().args(args).env("FAULT_PROXY_CONTROL", &addr).output().expect("run zesty-fault-proxy"));
+        let id = run(&["session", "new", "s", "--save-run"])["run_id"].as_str().expect("an id").to_string();
+        assert_eq!(run(&["session", "end", "s", "--run-id", &id])["run"]["state"], "saved", "{folder:?}");
+        let listed: Vec<String> = run(&["runs", "list"])["runs"].as_array().expect("runs").iter().map(|r| r["id"].as_str().expect("id").to_string()).collect();
+        let _ = daemon.kill();
+        let _ = daemon.wait();
+        (id, listed)
+    };
+    let (first, listed) = save(None);
+    assert_eq!(listed, [first.as_str()]);
+    let before = files(&usual);
+    assert!(before.contains_key(&format!("{first}.json")), "{:?}", before.keys());
+    // Named whole, or from where it is started, or behind a link, as a temporary folder is on a Mac.
+    std::fs::create_dir(tmp.path().join("real")).expect("folder");
+    std::os::unix::fs::symlink("real", tmp.path().join("linked")).expect("link");
+    let whole = tmp.path().join("own").to_str().expect("utf-8").to_string();
+    for (folder, there) in [(whole.as_str(), "own"), ("from-here", "from-here"), ("linked", "real")] {
+        let (id, listed) = save(Some(folder));
+        assert_eq!(listed, [id.as_str()], "{folder}: only its own");
+        assert_eq!(files(&tmp.path().join(there).join("runs")).into_keys().collect::<Vec<_>>(), [format!("{id}.json")], "{folder}");
+        assert_eq!(files(&usual), before, "{folder}: nothing moved, nothing deleted");
+    }
+    // Set to nothing, as a script does with a variable that it doesn't have: as if it weren't set.
+    let (second, listed) = save(Some(""));
+    assert_eq!(listed, [second.as_str(), &first]);
+}
+
+/// The release takes its text from there. Missed only after the tag, which nobody can move, the version would be lost.
+#[test]
+fn this_version_has_a_text_for_its_release() {
+    let text = concat!("docs/releases/", env!("CARGO_PKG_VERSION"), ".md");
+    assert!(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(text).is_file(), "write {text}, from docs/releases/next.md");
+}
+
+/// The fifth promise: a warning after the deed is no guard.
+#[test]
+fn nothing_that_holds_a_write_back_is_undone_without_a_yes() {
+    let tmp = tempfile::tempdir().expect("home");
+    let file = tmp.path().join("pays.yaml");
+    std::fs::write(&file, "version: 1\ntargets: [api.example.test]\nallow_writes: [{ host: api.example.test, method: [POST, PUT], path: /pay }]\nrules:\n  - { id: held, match: { path: /pay }, respond: { status: 402 } }\n  - { id: other, match: { path: /pay }, respond: { status: 402 } }\n").expect("write");
+    with_daemon(tmp.path(), &["--target", "api.example.test"], |run| {
+        let made = run(&["session", "new", "pays", "--rules", file.to_str().expect("utf-8")]);
+        assert!(made.status.success() && stderr(&made).contains("pays.yaml lets these writes reach the real API (allow_writes): POST, PUT api.example.test/pay"), "{made:?}");
+        let pays = |args: &[&str]| run(&[&["--session", "pays"], args].concat());
+        let there = || printed(&pays(&["rules", "armed", "--json"]))["rules"].as_array().map(Vec::len);
+        for args in [&["disarm", "held"][..], &["disarm", "--all"], &["read", "--stop", "api.example.test"]] {
+            let out = pays(args);
+            assert!(out.status.code() == Some(3) && out.stdout.is_empty() && stderr(&out).contains("nothing was undone") && stderr(&out).contains("--anyway"), "{args:?}: {out:?}");
+            assert_eq!(there(), Some(2), "{args:?}");
+        }
+        assert_eq!(pays(&["disarm", "gone"]).status.code(), Some(3));
+        for (args, left) in [(&["disarm", "held", "--anyway"][..], 1), (&["disarm", "--all", "--anyway"], 0), (&["read", "--stop", "api.example.test", "--anyway"], 0)] {
+            let out = pays(args);
+            assert!(out.status.success() && stderr(&out).contains("a write may reach the real API"), "{args:?}: {out:?}");
+            assert_eq!(there(), Some(left), "{args:?}");
+        }
+        // Where none can follow, no more is asked than before.
+        for args in [&["fail", "GET", "/a", "503", "--id", "mine"][..], &["disarm", "mine"], &["fail", "GET", "/a", "503"], &["disarm", "--all"], &["disarm", "--all"]] {
+            assert!(run(args).status.success(), "{args:?}");
+        }
+    });
+}
+
+#[test]
+fn an_older_daemon_that_cannot_tell_beforehand_undoes_nothing() {
+    let dir = tempfile::tempdir().expect("dir");
+    let old = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = old.local_addr().expect("address").to_string();
+    std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        for mut sock in old.incoming().flatten() {
+            let _ = sock.read(&mut [0; 4096]);
+            let body = r#"{"detail":"this route takes no query (got \"if_safe\")"}"#;
+            let _ = write!(sock, "HTTP/1.1 400 X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    let out = against(&addr, dir.path(), &["disarm", "--all"]);
+    assert!(out.status.code() == Some(3) && stderr(&out).contains("nothing was undone: the daemon is older") && stderr(&out).contains("--anyway"), "{out:?}");
 }

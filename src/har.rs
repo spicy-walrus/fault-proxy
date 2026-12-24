@@ -1,6 +1,6 @@
 //! HAR 1.2 export of a session's flows, for evidence and for opening a run in any HAR viewer.
 //!
-//! Built only from what fault-proxy keeps (spec 00, safety model §5): method, URL, status, outcome, rule and
+//! Built only from what zesty-fault-proxy keeps (spec 00, safety model §5): method, URL, status, outcome, rule and
 //! timing per flow, and the redacted JSON body of a captured response. No header values and no request bodies,
 //! so nothing in the file was not already redacted. Connection-only flows (tunnelled, refused) have no request
 //! line and are left out.
@@ -29,6 +29,7 @@ pub fn build(flows: &[Flow], started_unix_ms: u64, captures: &Captures, redact: 
 
 fn entry(f: &Flow, started_unix_ms: u64, captures: &Captures, redact: &[String], share: bool) -> Option<Value> {
     let method = f.method.as_deref()?;
+    let method = if method == crate::engine::WEBSOCKET { "GET" } else { method }; // as browsers write it
     let shared_flow;
     let f = if share {
         shared_flow = Flow { path: f.path.as_deref().map(share_path), to: None, ..f.clone() };
@@ -38,7 +39,7 @@ fn entry(f: &Flow, started_unix_ms: u64, captures: &Captures, redact: &[String],
     };
     let content = match captures.get(f.id).filter(|_| !share) {
         Some(c) => {
-            let text = c.redacted_again(redact).body.to_string();
+            let text = c.redacted_again(redact).body.text().to_string();
             json!({"size": text.len(), "mimeType": "application/json", "text": text})
         }
         None => json!({"size": -1, "mimeType": ""}),
@@ -69,6 +70,9 @@ fn entry(f: &Flow, started_unix_ms: u64, captures: &Captures, redact: &[String],
         "_outcome": f.outcome,
         "_rule": f.rule,
     });
+    if let Some(talk) = &f.websocket {
+        entry["_websocket"] = json!(talk);
+    }
     if let Some(to) = &f.to {
         entry["_to"] = json!(to);
     }
@@ -132,6 +136,8 @@ mod tests {
             arm: None,
             reason: None,
             started: None,
+            to_allow: None,
+            websocket: None,
             receive_ms: None,
             change: 0,
         }
@@ -159,7 +165,7 @@ mod tests {
     fn a_captured_body_becomes_the_response_content() {
         let mut captures = Captures::default();
         let body = json!({"amount": 12, "email": "[redacted]"});
-        captures.push(Captured { flow: 1, host: "h".into(), method: "GET".into(), path: "/".into(), status: 200, body: body.clone(), redacted: vec!["email".into()] });
+        captures.push(Captured { flow: 1, host: "h".into(), method: "GET".into(), path: "/".into(), status: 200, body: body.clone().into(), redacted: vec!["email".into()] });
         let content = &build(&[flow(1)], 0, &captures, &[], false)["log"]["entries"][0]["response"]["content"];
         assert_eq!(content["mimeType"], "application/json");
         assert_eq!(content["text"], body.to_string());
@@ -169,7 +175,7 @@ mod tests {
     #[test]
     fn a_key_added_after_capture_is_still_masked_on_export() {
         let mut captures = Captures::default();
-        captures.push(Captured { flow: 1, host: "h".into(), method: "GET".into(), path: "/".into(), status: 200, body: json!({"customerRef": "C-123", "ok": true}), redacted: vec![] });
+        captures.push(Captured { flow: 1, host: "h".into(), method: "GET".into(), path: "/".into(), status: 200, body: json!({"customerRef": "C-123", "ok": true}).into(), redacted: vec![] });
         let text = |keys: &[String]| build(&[flow(1)], 0, &captures, keys, false)["log"]["entries"][0]["response"]["content"]["text"].as_str().unwrap().to_string();
         assert!(text(&[]).contains("C-123"), "nothing asked: the stored body as it is");
         let masked = text(&["CustomerRef".to_string()]);
@@ -192,7 +198,7 @@ mod tests {
         assert_eq!(share_path("/v2/private/usage/electricity/basic/usageDetailsV2"), "/v2/private/usage/electricity/basic/usageDetailsV2", "words stay");
         assert_eq!(share_path("/"), "/");
         let mut captures = Captures::default();
-        captures.push(Captured { flow: 1, host: "h".into(), method: "GET".into(), path: "/".into(), status: 200, body: json!({"ok": true}), redacted: vec![] });
+        captures.push(Captured { flow: 1, host: "h".into(), method: "GET".into(), path: "/".into(), status: 200, body: json!({"ok": true}).into(), redacted: vec![] });
         let with_id = Flow { path: Some("/v1/accounts/987654".into()), ..flow(1) };
         let shared = build(std::slice::from_ref(&with_id), 0, &captures, &[], true);
         assert_eq!(shared["log"]["_shared"], true, "marked, so a client can tell");

@@ -879,8 +879,23 @@ fn print(v: &Value) {
     println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
 }
 
+#[cfg(not(windows))]
+fn main() {
+    begin();
+}
+
+/// Windows gives the first thread 1 MB of stack, and that is too little to read the command line in a debug build. So it all happens on one with 8 MB,
+/// as macOS and Linux give the first.
+#[cfg(windows)]
+fn main() {
+    let all = std::thread::Builder::new().name("main".into()).stack_size(8 << 20).spawn(begin);
+    if all.map_or(true, |t| t.join().is_err()) {
+        std::process::exit(101); // it has said why: as a panic on the first thread ends
+    }
+}
+
 #[tokio::main]
-async fn main() {
+async fn begin() {
     let mut command = Cli::command();
     if std::env::args_os().next().is_some_and(|called| std::path::Path::new(&called).file_name() == Some(OLD_NAME.as_ref())) {
         eprintln!("{OLD_NAME} is called zesty-fault-proxy now. This name works until 0.8");

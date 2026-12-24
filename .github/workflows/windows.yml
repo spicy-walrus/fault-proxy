@@ -13,5 +13,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - run: rustup toolchain install # the version in rust-toolchain.toml
+      # Neither Windows' curl nor Git's knows HTTP/2, and some tests need one that does.
+      - name: a curl with HTTP/2
+        shell: pwsh
+        env:
+          URL: https://curl.se/windows/dl-8.24.0_4/curl-8.24.0_4-win64-mingw.zip
+          SHA256: 0dde57adcdb805c3eb0a1200d944527c19c16bddc84c5465ce3efdad7b4e4064
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'curl.zip'
+          Invoke-WebRequest $env:URL -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:SHA256) { throw 'this is not the curl that was looked at' }
+          Expand-Archive $zip (Join-Path $env:RUNNER_TEMP 'curl')
+          $curl = Join-Path $env:RUNNER_TEMP 'curl\curl-8.24.0_4-win64-mingw\bin\curl.exe'
+          & $curl --version
+          if ($LASTEXITCODE) { throw 'it does not run' }
+          "ZESTY_TEST_CURL=$curl" | Add-Content $env:GITHUB_ENV
       - run: cargo build --locked
       - run: cargo test --locked --no-fail-fast

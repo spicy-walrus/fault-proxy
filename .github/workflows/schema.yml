@@ -11,3 +11,4 @@ jobs:
         with: { persist-credentials: false }
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: uvx --with jsonschema --with pyyaml python scripts/check_schema.py
+      - run: uvx zizmor@1.33.1 --offline .github # what a stranger could make our workflows do

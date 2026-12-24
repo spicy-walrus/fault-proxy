@@ -15,6 +15,11 @@ test("a proxy that Node is told to use never sees a call to the daemon", async (
       seen[who].push(req.headers.authorization);
       res.end(JSON.stringify({ version: "9", proxy: "127.0.0.1:1", ca_sha256: "x", sessions: [] }));
     }).listen(0, "127.0.0.1");
+    // Node 24 asks a proxy for a tunnel, for http too. Node 26 sends it the request itself.
+    server.on("connect", (req, socket) => {
+      seen[who].push(req.headers.authorization);
+      socket.end("HTTP/1.1 502 No tunnel\r\ncontent-length: 0\r\n\r\n");
+    });
     await once(server, "listening");
     return { server, at: `127.0.0.1:${(server.address() as AddressInfo).port}` };
   };

@@ -174,3 +174,25 @@ fn stop_says_nothing_was_stopped_of_a_program_that_only_calls_itself_ours() {
     assert!(asked.try_iter().all(|line| !line.contains("/v1/stop")), "it isn't told either");
     assert_eq!(h.run(&["status"]).0, Some(0), "ours runs on");
 }
+
+/// A script waits for the end of what it reads. PowerShell and cmd hand on more than what is written to: a daemon that kept any of it would keep the script waiting.
+#[test]
+fn whoever_reads_what_start_says_through_another_shell_isnt_kept_waiting() {
+    let exe = env!("CARGO_BIN_EXE_zesty-fault-proxy");
+    for shell in ["powershell", "cmd"] {
+        let h = Home::new();
+        let mut c = Command::new(shell);
+        if shell == "cmd" {
+            std::os::windows::process::CommandExt::raw_arg(&mut c, format!("/d /s /c \"\"{exe}\" start --port 0 | findstr proxy\""));
+        } else {
+            c.args(["-NoProfile", "-Command", &format!("$said = & '{exe}' start --port 0; $said")]);
+        }
+        c.env("FAULT_PROXY_HOME", h.folder()).env("FAULT_PROXY_CONTROL", &h.control).env_remove("FAULT_PROXY_SECRET").stdin(Stdio::null());
+        let (done, said) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(c.output()));
+        let said = said.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("{shell} still waits")).unwrap();
+        let said = String::from_utf8_lossy(&said.stdout).into_owned();
+        assert!(said.contains(" started: proxy "), "{shell}: {said}");
+        assert_eq!(h.run(&["status"]).0, Some(0), "{shell}: it runs on");
+    }
+}

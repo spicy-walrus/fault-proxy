@@ -122,7 +122,7 @@ pub async fn start(dir: &Path, control: SocketAddr, options: &[OsString]) -> Res
         const NEW_PROCESS_GROUP: u32 = 0x200;
         const NO_WINDOW: u32 = 0x0800_0000; // a console of its own that nobody sees, so it goes on when this one closes
         std::os::windows::process::CommandExt::creation_flags(&mut command, NEW_PROCESS_GROUP | NO_WINDOW);
-        zesty_windows::keep_own_streams();
+        zesty_windows::hand_on_nothing();
     }
     let mut child = command
         .args(["serve", "--background", "--control-port", &control.port().to_string()])

@@ -41,7 +41,7 @@ mod os {
     use std::path::Path;
     use std::ptr::null_mut;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation};
     use windows_sys::Win32::NetworkManagement::IpHelper::{FIXED_INFO_W2KSP1, GetNetworkParams};
     use windows_sys::Win32::Networking::WinSock::{SIO_TCP_INITIAL_RTO, SOCKET, TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS, TCP_INITIAL_RTO_PARAMETERS, WSAIoctl};
     use windows_sys::Win32::Security::Authorization::{
@@ -51,8 +51,7 @@ mod os {
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
     };
-    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount, OpenProcessToken};
 
     const WHAT: u32 = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
 
@@ -189,12 +188,30 @@ mod os {
         }
     }
 
-    /// From now on a program started by this one doesn't get this one's own stdin, stdout and stderr as well. A daemon would keep them open, and
-    /// whoever reads what `start` says would wait until the daemon ends.
-    pub fn keep_own_streams() {
-        for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-            // SAFETY: no memory is touched; without a stream the handle is null or invalid, and the call says no.
-            unsafe { SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0) };
+    /// From now on a program started by this one gets nothing of what this one was given: neither its stdin, stdout and stderr, nor what the shell handed on
+    /// beside them, perhaps without knowing. A daemon would keep it open, and whoever reads what `start` says would wait until the daemon ends.
+    pub fn hand_on_nothing() {
+        const END: usize = 1 << 22; // a million of them; only if one is closed meanwhile is it looked for so far
+        let mut left = 0;
+        // SAFETY: this process itself, and a place for a number.
+        if unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut left) } == 0 {
+            left = u32::MAX;
+        }
+        // Windows gives no list of them, but says how many there are, and numbers them in fours.
+        for h in (4..END).step_by(4) {
+            if left == 0 {
+                break;
+            }
+            let (h, mut flags) = (h as HANDLE, 0);
+            // SAFETY: no memory is touched but the place for the flags; of a number that is none of ours, the call says so. None is closed.
+            unsafe {
+                if GetHandleInformation(h, &mut flags) != 0 {
+                    left -= 1;
+                    if flags & HANDLE_FLAG_INHERIT != 0 {
+                        SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+                    }
+                }
+            }
         }
     }
 

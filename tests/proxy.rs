@@ -5659,7 +5659,9 @@ async fn a_request_the_app_gives_up_on_leaves_a_flow_that_says_how_far_it_got() 
             assert_eq!((f["outcome"].as_str(), f["reached"].as_str(), f["rule"].as_str(), f["path"].as_str(), f["method"].as_str()), (Some("abandoned"), Some(reached), rule, Some(path), Some(method)), "{version}");
             assert!(f["status"].is_null(), "the app got none: {f}");
             let ms = f["duration_ms"].as_u64().unwrap();
-            assert!((200..20_000).contains(&ms), "how long the app waited, and not the delay of the rule: {f}");
+            // curl left a second and a half after it was started, however much of that went by before its request was read.
+            let left = f["at_ms"].as_u64().unwrap() + ms;
+            assert!(left >= 1_450 && ms < 20_000, "how long the app waited, and not the delay of the rule: {f}");
             assert_eq!(h.upstream_hits.load(Ordering::SeqCst), hits, "{version} {path}");
             let served = h.shared.sessions.lock().unwrap().get(fault_proxy::sessions::DEFAULT).unwrap().flows.faults_served();
             assert_eq!(served, fault, "{version} {path}");

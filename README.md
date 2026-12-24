@@ -1,3 +1,5 @@
+> **This branch is a trial, not a release:** `zesty-fault-proxy` 0.6.0 made to run on Windows, to find out what that takes. Don't use it for a real app or account. It will be deleted.
+
 # zesty-fault-proxy
 
 <picture>

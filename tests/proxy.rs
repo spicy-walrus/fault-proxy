@@ -3908,23 +3908,34 @@ async fn one_reply(h: &Harness) -> u16 {
 async fn stale_socket_retries_bodyless_reads_once_on_fresh_tls() {
     let h = harness(TARGET, false).await;
     let port = one_reply(&h).await;
-    let send = async |req: &str| https_to(h.proxy, port, &h.proxy_ca, req).await.unwrap();
+    // How often the server got it: once on a new connection; twice if the first try went to a used one, which then closes. Either way it cost
+    // one new connection, its own or that of its one retry.
+    let sent = async |method: &str, path: &str, status: u16| {
+        let count = || (h.connections.load(Ordering::SeqCst), h.upstream_hits.load(Ordering::SeqCst));
+        let before = count();
+        let reply = https_to(h.proxy, port, &h.proxy_ca, &get(path).replace("GET", method)).await.unwrap();
+        let (connections, hits) = (count().0 - before.0, count().1 - before.1);
+        assert!(reply.starts_with(&format!("HTTP/1.1 {status}")) && connections == 1 && [1, 2].contains(&hits), "{method} {path}: {connections} new connections, {hits} requests, {reply}");
+        hits
+    };
+    // Until it met a used one: that may be back in the pool only a moment after the app has its answer.
     for method in std::iter::repeat_n("GET", 200).chain(["HEAD", "OPTIONS"]) {
-        assert!(send(&get("/warm")).await.starts_with("HTTP/1.1 204"));
-        assert!(send(&get("/next").replace("GET", method)).await.starts_with("HTTP/1.1 204"), "{method}");
+        let mut tries = 1;
+        while sent(method, "/next", 204).await != 2 {
+            tries += 1;
+            assert!(tries <= 10, "{method} never met a used connection");
+        }
     }
-    assert_eq!(h.connections.load(Ordering::SeqCst), 404);
-    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 606, "every second request hit a stale connection");
-    assert!(send(&get("/warm")).await.starts_with("HTTP/1.1 204"));
-    assert!(send(&get("/die")).await.starts_with("HTTP/1.1 502"));
-    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 609, "one retry only");
-    assert!(send(&get("/die")).await.starts_with("HTTP/1.1 502"));
-    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 610, "no retry on fresh TLS");
+    sent("GET", "/warm", 204).await;
+    let mut dies = vec![];
+    while !dies.ends_with(&[2, 1]) {
+        assert!(dies.len() < 10, "one retry after a used connection, none after a new one: {dies:?}");
+        dies.push(sent("GET", "/die", 502).await);
+    }
     // Also exercise real EOF immediately after the reply, without synchronizing the close.
     for _ in 0..200 {
-        assert!(send(&get("/fin")).await.starts_with("HTTP/1.1 204"));
+        assert_eq!(sent("GET", "/fin", 204).await, 1);
     }
-    assert_eq!(h.upstream_hits.load(Ordering::SeqCst), 810);
 }
 
 #[tokio::test]
@@ -5649,19 +5660,33 @@ async fn a_request_the_app_gives_up_on_leaves_a_flow_that_says_how_far_it_got() 
         ("/never-as-is", "GET", api, Some("as-is"), "sent", 1, 0),
         ("/after", "POST", api, Some("after"), "answered", 1, 1),
     ];
+    // The app leaves half a second after zesty has its request, and the API so many: counted from its own start, a slow machine could still be greeting it.
+    let leaves = async |h: &Harness, (session, proxy): (&str, SocketAddr), version: &str, method: &str, url: String, hits: usize| {
+        let mut app = tokio::process::Command::new(common::curl())
+            .args(["-sk", "-m", "60", version, "-X", method, "--noproxy", "", "--proxy", &format!("http://{proxy}"), &url])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let waits = async || h.control.ok("GET", &format!("/v1/sessions/{session}/flows"), None).await.unwrap()["waiting"].as_array().is_some_and(|w| !w.is_empty());
+        while h.upstream_hits.load(Ordering::SeqCst) < hits || !waits().await {
+            assert_eq!(app.try_wait().unwrap(), None, "{version} {url}: the app waits");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(app.try_wait().unwrap(), None, "{version} {url}: the app got no answer");
+        app.kill().await.unwrap();
+    };
     // Side by side, each with a proxy of its own: every app waits for real.
     let mut last = None;
     for version in ["--http1.1", "--http2"] {
         let gives_up = async |(path, method, port, rule, reached, hits, fault): (&str, &str, Option<u16>, Option<&str>, &str, usize, u64)| {
             let h = harness(&format!("{TARGET}{rules}"), true).await;
-            impatient(&h, version, method, port.unwrap_or(h.upstream_port), path).await;
+            leaves(&h, ("default", h.proxy), version, method, format!("https://localhost:{}{path}", port.unwrap_or(h.upstream_port)), hits).await;
             let f = flow_number(&h, 1).await;
             assert_eq!((f["outcome"].as_str(), f["reached"].as_str(), f["rule"].as_str(), f["path"].as_str(), f["method"].as_str()), (Some("abandoned"), Some(reached), rule, Some(path), Some(method)), "{version}");
             assert!(f["status"].is_null(), "the app got none: {f}");
             let ms = f["duration_ms"].as_u64().unwrap();
-            // curl left a second and a half after it was started, however much of that went by before its request was read.
-            let left = f["at_ms"].as_u64().unwrap() + ms;
-            assert!(left >= 1_450 && ms < 20_000, "how long the app waited, and not the delay of the rule: {f}");
+            assert!((500..20_000).contains(&ms), "how long the app waited, and not the delay of the rule: {f}");
             assert_eq!(h.upstream_hits.load(Ordering::SeqCst), hits, "{version} {path}");
             let served = h.shared.sessions.lock().unwrap().get(fault_proxy::sessions::DEFAULT).unwrap().flows.faults_served();
             assert_eq!(served, fault, "{version} {path}");
@@ -5679,7 +5704,7 @@ async fn a_request_the_app_gives_up_on_leaves_a_flow_that_says_how_far_it_got() 
         let create = serde_json::json!({"name": "pay", "client": {"port": 0}, "save_run": true, "document": format!("{TARGET}{rules}")}).to_string();
         let made = h.control.ok("POST", "/v1/sessions", Some(&create)).await.unwrap();
         let (port, id) = (made["port"].as_u64().unwrap() as u16, made["run_id"].as_str().unwrap().to_string());
-        impatient_at(SocketAddr::from(([127, 0, 0, 1], port)), "--http2", "POST", h.upstream_port, "/never").await;
+        leaves(&h, ("pay", SocketAddr::from(([127, 0, 0, 1], port))), "--http2", "POST", format!("https://localhost:{}/never", h.upstream_port), 2).await;
         while h.control.ok("GET", "/v1/sessions/pay/flows", None).await.unwrap()["flows"].as_array().unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

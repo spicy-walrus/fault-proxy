@@ -786,6 +786,7 @@ fn whoever_waits_for_news_of_the_sessions_gets_them_and_never_takes_a_hang_for_c
     assert!(asked.elapsed().as_secs() < 15, "long before the wait is over, also on a busy machine: {:?}", asked.elapsed());
 }
 
+#[cfg(not(windows))] // it saves a run, which Windows can't yet: tests/windows.rs has what is said there
 #[test]
 fn a_session_can_be_reset_from_the_command_line() {
     let (addr, seen) = stub_daemon(|_, _| r#"{"reset":true}"#.into());
@@ -1077,6 +1078,7 @@ fn an_older_daemon_is_not_asked_to_fail_anything() {
     assert!(seen.lock().expect("seen").iter().all(|l| !l.contains("/fail")), "never sent");
 }
 
+#[cfg(unix)] // `script`, which plays the terminal, isn't part of Windows
 #[test]
 fn at_a_terminal_a_guess_is_armed_only_after_a_yes() {
     use std::io::{Read as _, Write as _};
@@ -1157,6 +1159,7 @@ fn an_answer_without_a_list_of_rules_does_not_say_that_nothing_is_armed() {
 }
 
 /// `docker stop`, a CI job that is broken off, Ctrl+C: a run is saved when its session ends, and here it doesn't.
+#[cfg(not(windows))] // it saves a run, which Windows can't yet: tests/windows.rs has what is said there
 #[test]
 fn a_daemon_that_is_stopped_names_the_runs_that_are_lost() {
     use std::io::Read as _;

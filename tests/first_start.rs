@@ -63,7 +63,8 @@ fn starts_at_the_same_moment_end_up_with_the_same_files() {
             assert_eq!(make(&dir).unwrap(), all[0], "{file}: and it is the one on disk");
         }
         let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
-        assert_eq!(names.len(), 3, "nothing else is left: {names:?}");
+        // Windows can't hold a folder, so a file is held. It stays: removed, two could each hold one of their own.
+        assert_eq!(names.len(), if cfg!(windows) { 4 } else { 3 }, "nothing else is left: {names:?}");
     }
 }
 
@@ -101,7 +102,7 @@ fn a_damaged_file_is_named() {
         }
         std::fs::write(dir.join(file), "-----BEGIN PRIV").unwrap();
         let why = format!("{:#}", make(&dir).unwrap_err());
-        assert!(why.contains(file), "{why}");
+        assert!(why.replace('\\', "/").contains(file), "{why}");
         assert_eq!(std::fs::read_to_string(dir.join(file)).unwrap(), "-----BEGIN PRIV", "never overwritten: a key may be in it");
     }
 }

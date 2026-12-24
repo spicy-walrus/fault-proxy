@@ -697,7 +697,7 @@ mod tests {
     #[test]
     fn no_hard_links_is_read_from_the_kind_or_the_raw_code() {
         assert!(no_hard_links(&std::io::Error::from(std::io::ErrorKind::Unsupported)), "a kind alone");
-        let code = if cfg!(target_os = "macos") { 45 } else { 95 };
+        let code = if cfg!(target_os = "macos") { 45 } else if cfg!(windows) { 50 } else { 95 };
         assert!(no_hard_links(&std::io::Error::from_raw_os_error(code)), "a raw code alone");
         assert!(!no_hard_links(&std::io::Error::from(std::io::ErrorKind::NotFound)));
     }

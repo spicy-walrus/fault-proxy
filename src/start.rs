@@ -427,6 +427,7 @@ mod tests {
         assert!(matches!(look(&Client::new(answers(String::new(), usize::MAX), "x".into())).await, There::Other), "it hangs up");
     }
 
+    #[cfg(unix)] // Windows says no for a full queue, as if nobody were there. `start` finds the port taken all the same, when it wants it itself
     #[tokio::test]
     async fn a_program_that_lets_nobody_in_is_not_waited_for() {
         let full = tokio::net::TcpSocket::new_v4().unwrap();
@@ -489,6 +490,7 @@ mod tests {
         assert!(matches!(came_up(dir.path(), at, &mut child, Instant::now() + WAIT).await, Came::Before(_)), "it is asked once more");
     }
 
+    #[cfg(unix)] // on Windows nobody else is told of a child's end, so asking doesn't fail for that
     #[test]
     fn a_process_is_gone_when_it_is_and_not_when_nobody_can_say() {
         let mut child = Command::new("true").spawn().unwrap();

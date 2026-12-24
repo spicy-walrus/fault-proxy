@@ -127,7 +127,7 @@ fn start_reads_the_hosts_it_is_given_from_the_first_moment_and_finds_no_file_of_
         curl(&["-k", "--noproxy", "", "--proxy", &format!("http://{proxy}"), "https://api.example.test/a"])
     };
     assert_eq!(served("here"), "of its own folder");
-    for file in [private.strip_prefix("/").unwrap(), &private, std::path::Path::new("../../private")] {
+    for file in [private.strip_prefix(private.ancestors().last().unwrap()).unwrap(), &private, std::path::Path::new("../../private")] {
         assert!(!served(file.to_str().unwrap()).contains("mine"), "{file:?}");
     }
 }
@@ -257,10 +257,13 @@ fn stop_ends_only_what_start_started_and_nothing_that_is_in_use_unasked() {
     assert!(code == Some(0) && out.contains("It reads: nothing in the session default, and api.example.test in others. Everything else passes unread"), "{out}");
     let (code, out, err) = h.run(&["stop"]);
     assert!(code == Some(3) && out.is_empty() && err.contains("session lane ends, with 0 rules armed\n") && err.contains("--anyway"), "{out}{err}");
-    assert_eq!(h.run(&["session", "new", "rec", "--port", "0", "--save-run"]).0, Some(0));
-    assert!(h.run(&["stop"]).2.contains("session rec ends, with 0 rules armed, and its run is NOT saved"));
-    let run = serde_json::from_str::<Value>(&h.run(&["session", "list"]).1).unwrap()["sessions"].as_array().unwrap().iter().find_map(|s| s["run_id"].as_str().map(str::to_string)).unwrap();
-    assert_eq!(h.run(&["session", "end", "rec", "--run-id", &run]).0, Some(0));
+    #[cfg(not(windows))] // no saved runs there yet
+    {
+        assert_eq!(h.run(&["session", "new", "rec", "--port", "0", "--save-run"]).0, Some(0));
+        assert!(h.run(&["stop"]).2.contains("session rec ends, with 0 rules armed, and its run is NOT saved"));
+        let run = serde_json::from_str::<Value>(&h.run(&["session", "list"]).1).unwrap()["sessions"].as_array().unwrap().iter().find_map(|s| s["run_id"].as_str().map(str::to_string)).unwrap();
+        assert_eq!(h.run(&["session", "end", "rec", "--run-id", &run]).0, Some(0));
+    }
     assert_eq!(h.health().unwrap()["pid"], pid);
     assert_eq!(h.run(&["session", "end", "lane"]).0, Some(0));
     let rules = h.dir.path().join("rules.yaml");
@@ -272,6 +275,7 @@ fn stop_ends_only_what_start_started_and_nothing_that_is_in_use_unasked() {
     assert!(code == Some(0) && out.starts_with("Stopped."), "{out}");
 }
 
+#[cfg(unix)] // Windows ends no process by its number: tests/windows.rs has what stands in for this
 #[test]
 fn stop_ends_no_process_that_only_the_answer_calls_ours() {
     let h = Home::new();

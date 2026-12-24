@@ -832,6 +832,7 @@ mod tests {
         assert!(r.is_err(), "can't tell whose it is: {r:?}");
     }
 
+    #[cfg(not(windows))] // it drops a space at the end of a name: both are the same folder there
     #[test]
     fn an_owner_record_keeps_a_home_name_exactly() {
         let root = scratch("owner-bytes");
@@ -892,6 +893,7 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    #[cfg(not(windows))] // openssl, which reads the name, isn't part of Windows: without it, no CA is put on a device
     #[test]
     fn two_new_cas_get_different_android_file_names() {
         let dir = std::env::temp_dir().join(format!("fp-ca-names-{}", std::process::id()));

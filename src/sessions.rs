@@ -470,6 +470,7 @@ mod tests {
         assert!(s.get(DEFAULT).is_some(), "default never expires");
     }
 
+    #[cfg(not(windows))] // it saves a run, which Windows can't yet: tests/windows.rs has what is said there
     #[test]
     fn a_session_that_runs_out_says_that_its_run_is_lost() {
         let t0 = Instant::now();

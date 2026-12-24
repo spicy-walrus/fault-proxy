@@ -275,7 +275,7 @@ mod tests {
                 .args(["--exact", "log::tests::a_panic_is_said_through_the_queue_before_the_end"])
                 .env("LOG_TEST_PANICS", "1").env("RUST_BACKTRACE", trace).output().unwrap();
             let said = String::from_utf8(out.stderr).unwrap();
-            assert!(said.contains("panicked at src/log.rs") && said.contains("oh no"), "{said}");
+            assert!(said.contains(concat!("panicked at ", file!())) && said.contains("oh no"), "{said}");
             assert_eq!(said.contains("begin_unwind") || said.contains("panic_fmt"), trace == "1", "{said}");
         }
     }

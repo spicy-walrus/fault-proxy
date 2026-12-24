@@ -485,7 +485,7 @@ Space Grotesk for titles, Inter for reading, and JetBrains Mono for paths, ids a
 | The daemon's types are generated from Rust, the same ones the npm client uses | A changed reply fails the type check instead of the window |
 | Flows arrive as server-sent events, relayed by the app's Rust side | About 9 ms typical delay against 125 ms for polling four times a second, close to no work when idle, and the secret stays out of the page |
 | Attach to a running daemon, or start the bundled one | Tests and agents may already be using one. Starting it for a new user saves a step |
-| The code lives in `apps/studio` in this repository, and CI runs for it only when its files or the API change | One commit can change the API, the types and the app, and daemon work doesn't wait for app checks |
+| The code lives in `apps/studio` in this repository, and every pull request checks it, on the same Mac as the program | One commit can change the API, the types and the app, and there is one Mac to wait for, not two |
 | It opens on Traffic | It is useful from the first request. A dashboard is empty until devices and runs exist |
 | "What would the rules do now?" sends nothing | Sign-in values are never kept, so a request sent again would rarely be the same one, and a write could happen twice |
 | Forwarding to another host never falls back to the real API, and a write needs an `allow_writes` entry naming the new host | A test must not pass against the wrong server, and one rule must not redirect a permission |

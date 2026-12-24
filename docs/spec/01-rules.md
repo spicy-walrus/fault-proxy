@@ -54,7 +54,7 @@ All present fields must match (AND). A key that doesn't exist is refused, here a
 |---|---|
 | `host` | Exact host, `*.example.com` (its subdomains) or an IP address. A URL or a port is refused: no host would ever equal it |
 | `method` | One method or a list, in any case. Any word is allowed, but a slip such as `GETT` is refused. Default: any |
-| `path` | Exact path, as it is sent: `/a%20b`. `{name}` matches one whole segment, `**` matches the rest (only at the end). A path no request can have is refused: a space or `ü` as such, or `{id}.json`, for which there is `path_regex` |
+| `path` | Exact path, as it is sent: `/a%20b`. `{name}` matches one whole segment (as it is sent: `7%2Frefund` and `7%5Crefund` are one too, which some servers read as `7/refund`), `**` matches the rest (only at the end). A path no request can have is refused: a space or `ü` as such, or `{id}.json`, for which there is `path_regex` |
 | `path_regex` | Alternative to `path`; anchored |
 | `query` | Map of name → exact value, as you read it (`hello world` matches `hello%20world` and `hello+world`) or as it is sent, or `{present: true}` / `{absent: true}` |
 | `headers` | Map of lowercase name → exact value or `{regex: ...}` |

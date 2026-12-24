@@ -11,7 +11,7 @@ the one that runs.
 
 ## Updating
 
-End your sessions and stop the daemon first: a restart ends them. Then `brew upgrade zesty-fault-proxy`, or download the new version as below.
+End your sessions and stop the daemon first: a restart ends them. Then `brew update && brew upgrade`, or download the new version as below.
 
 **Stop your apps before that, or start with your hosts:** `zesty-fault-proxy start --target api.example.com`. After a restart zesty-fault-proxy has forgotten them, and the writes of an app that keeps trying
 are real from the moment it runs. `start` takes the options that you gave to `serve`.
@@ -62,7 +62,7 @@ is known. [deny.toml](../deny.toml) has each one that we let stand, with its rea
 ```sh
 zesty-fault-proxy restore           # with your devices still connected: puts back their proxy, and the Simulator's
 zesty-fault-proxy stop
-brew uninstall zesty-fault-proxy    # or delete the program, if you installed it by hand
+brew uninstall zesty-fault-proxy    # or fault-proxy, its old name, if you installed that; or delete the program, if you installed it by hand
 ```
 
 Without `restore` an emulator or phone that you attached goes on asking a proxy that isn't there any more, and has no network.

@@ -128,7 +128,7 @@ about how one app behaves, not how much a server can take.
 
 Use test accounts. These are the ways a write can still reach it:
 
-- **A host you didn't name,** or an app that connects to an IP address: it passes unread. See your app's requests in `flows` before you trust a test.
+- **A host you didn't name,** or an app that connects to an IP address and doesn't name the host in its TLS hello: it passes unread. See your app's requests in `flows` before you trust a test.
 - **Another host of the same company, over WireGuard, if your app looks names up by itself** (DNS over HTTPS, or addresses written into it). It may then send requests for `api.example.com` on its connection to `img.example.com`,
   which isn't read. With such an app, name them all: `*.example.com`.
 - **The app started before the session.** Naming a host closes its open connections, but a write on one may already have arrived, and the app may send it again.

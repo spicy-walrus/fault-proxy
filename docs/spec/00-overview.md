@@ -91,7 +91,10 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 
 1. **Write block.** Every method but GET, HEAD and OPTIONS to target hosts gets `403 blocked-by-fault-proxy`
    unless a rule answers them locally or an `allow_writes` entry permits it. GET, HEAD and OPTIONS pass, also with a body, and so does a WebSocket's opening: an API that changes something
-   on a GET isn't held back, such as GraphQL that takes a mutation over `GET` (its specification forbids that). What an app sends over a WebSocket is a write. While any session targets a host, that
+   on a GET isn't held back, such as GraphQL that takes a mutation over `GET` (its specification forbids that).
+   A method that a header names (`X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override`) counts as well: a `GET` that names `DELETE` needs an entry for `DELETE`. So does `_method=DELETE` in the query. In a body it isn't looked at:
+   `POST` has to be allowed there anyway. Nor is a header that names another path (`X-Original-URL`, `X-Rewrite-URL`), which some old servers follow: a write that you allowed can then be one to that path.
+   What an app sends over a WebSocket is a write. While any session targets a host, that
    holds in every session, each with its own `allow_writes`. An entry never matches a path with a `.` or `..` segment,
    encoded or not, nor a request whose `Host` names another host. There is no switch to turn the block off, and a
    blocked write is in the flow log as `blocked`.
@@ -100,7 +103,7 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
    **Start the session before the app when you can.** Targeting a host closes existing unread tunnels to it.
    A request under way fails, but a write may already have reached the API and the app may send it again.
    A later 403 only describes that attempt. If no data has passed yet, the proxy decrypts the connection instead.
-   A new connection can still carry writes unread if no session targets its host or the app uses an untargeted IP address.
+   A new connection can still carry writes unread if no session targets its host or the app connects to an IP address and its TLS hello names no target.
    Over HTTP/2 an app may send requests for several hosts on one connection, if they share an address and a certificate. Over WireGuard no two hosts share one, so a target's requests come on a connection of their own.
    That doesn't hold for an app that has its addresses from elsewhere (DNS over HTTPS, written into the app), nor for one that lets a server name further hosts for a connection (HTTP/2's ORIGIN frame; Firefox does).
    Over WireGuard, a target's plain `http` is closed (`refused`, with the reason), also when a later request on the same connection names it, and DNS gives phones no IPv6 addresses and

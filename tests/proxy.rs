@@ -7359,7 +7359,8 @@ async fn a_saved_run_says_that_an_app_sent_something_over_a_websocket() {
 /// [141] What opened under a session ends with it, or with its run. Nothing that was sent afterwards arrives.
 #[tokio::test]
 async fn a_session_that_ends_or_is_reset_closes_its_websockets() {
-    for reset in [false, true] {
+    // One on which the app only listens is closed as well: it would go on getting the news of the run before.
+    for (reset, sends) in [(false, true), (true, true), (true, false)] {
         let h = harness("version: 1\ntargets: [localhost]\nallow_writes: [{ method: WEBSOCKET, path: '/**' }]\n", true).await;
         let server = live().await;
         let lane = serde_json::json!({"name": "lane", "client": {"port": 0}, "document": "version: 1\ntargets: [localhost]\nallow_writes: [{ method: WEBSOCKET, path: '/**' }]\n"}).to_string();
@@ -7377,7 +7378,9 @@ async fn a_session_that_ends_or_is_reset_closes_its_websockets() {
             assert_eq!((&row["_outcome"], &row["_websocket"]), (&"websocket-closed".into(), &serde_json::json!({"up": 1, "down": 2, "closed_by": "session", "code": 1001})), "{ended}");
             assert_eq!(ended["flows"]["by_outcome"], serde_json::json!({"websocket-closed": 1}));
         }
-        let _ = app.send(Message::text("after")).await; // it may be closed already
+        if sends {
+            let _ = app.send(Message::text("after")).await; // it may be closed already
+        }
         assert_eq!(heard(&mut app).await, goodbye(1001, "zesty: this session is over"));
         assert_eq!(server.told(2).await, ["before", r#"close Some((1001, ""))"#], "`default` would have let it through");
     }

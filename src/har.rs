@@ -159,6 +159,10 @@ mod tests {
         assert_eq!(e["response"]["content"], json!({"size": -1, "mimeType": ""}), "no body without a capture");
         let no_status = Flow { status: None, ..flow(3) };
         assert_eq!(build(&[no_status], 0, &Captures::default(), &[], false)["log"]["entries"][0]["response"]["status"], 0);
+        for (method, written) in [("POST", "POST"), (crate::engine::WEBSOCKET, "GET")] {
+            let har = build(&[Flow { method: Some(method.into()), ..flow(4) }], 0, &Captures::default(), &[], false);
+            assert_eq!(har["log"]["entries"][0]["request"]["method"], written, "{method}: as the app sent it, and an opening as browsers write it");
+        }
     }
 
     #[test]

@@ -18,3 +18,10 @@ pub fn free_port() -> u16 {
     };
     ports.find(given).expect("a free port")
 }
+
+/// curl. Windows' own, and the one that comes with Git there, can't speak HTTP/2, and take no certificate that names no list of revoked ones: one from
+/// curl.se can, and `ZESTY_TEST_CURL` says where it is. It has to be named: Windows looks among its own programs before it looks in PATH.
+#[allow(dead_code)] // not every test program asks for anything
+pub fn curl() -> std::ffi::OsString {
+    std::env::var_os("ZESTY_TEST_CURL").unwrap_or_else(|| "curl".into())
+}

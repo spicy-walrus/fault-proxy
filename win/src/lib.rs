@@ -37,11 +37,12 @@ mod os {
     use std::fs::File;
     use std::io::{Error, Result};
     use std::os::windows::ffi::OsStrExt as _;
-    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _};
+    use std::os::windows::io::{AsRawHandle as _, AsRawSocket, FromRawHandle as _};
     use std::path::Path;
     use std::ptr::null_mut;
 
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation};
+    use windows_sys::Win32::Networking::WinSock::{SIO_TCP_INITIAL_RTO, SOCKET, TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS, TCP_INITIAL_RTO_PARAMETERS, WSAIoctl};
     use windows_sys::Win32::Security::Authorization::{
         ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
     };
@@ -194,6 +195,16 @@ mod os {
             // SAFETY: no memory is touched; without a stream the handle is null or invalid, and the call says no.
             unsafe { SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0) };
         }
+    }
+
+    /// `connect` on this socket hears at once that nobody listens there. Windows asks three times otherwise, which takes two seconds. Only for an address of
+    /// this machine: from anywhere else, one lost packet would count as a no.
+    pub fn ask_once(socket: &impl AsRawSocket) -> Result<()> {
+        let once = TCP_INITIAL_RTO_PARAMETERS { Rtt: u16::MAX, MaxSynRetransmissions: TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS as u8 }; // the time as it is
+        let mut len = 0;
+        // SAFETY: an open socket, a struct that lives until the call is over and its size, a place for a number; nothing goes on after the call.
+        let r = unsafe { WSAIoctl(socket.as_raw_socket() as SOCKET, SIO_TCP_INITIAL_RTO, (&raw const once).cast(), size_of_val(&once) as u32, null_mut(), 0, &mut len, null_mut(), None) };
+        if r == 0 { Ok(()) } else { Err(Error::last_os_error()) }
     }
 
     /// From the system: for keys and secrets.

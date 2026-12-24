@@ -467,13 +467,16 @@ impl Tunnel {
 /// A connection to `host`, resolved once. Only a checked address is dialled. An error is why it was refused, or None: nobody answered there.
 async fn dial(host: &str, port: u16, shared: &Shared) -> Result<TcpStream, Option<&'static str>> {
     let mut failure = Some("no address is known for this name on this computer. Is it written as the app means it?");
-    for addr in tokio::net::lookup_host((host, port)).await.into_iter().flatten() {
+    let mut there = tokio::net::lookup_host((host, port)).await.into_iter().flatten().peekable();
+    while let Some(addr) = there.next() {
         if !shared.may_reach(addr.ip()) {
             failure = failure.and(Some("its address is private or this computer's own, and zesty connects there only for a host that it was told to read"));
             continue;
         }
         failure = None;
-        if let Ok(upstream) = crate::upstream::dial(shared.config.upstream_proxy.as_deref(), addr).await { return Ok(upstream) }
+        let through = shared.config.upstream_proxy.as_deref();
+        let reached = if there.peek().is_some() { crate::upstream::dial_one_of_several(through, addr).await } else { crate::upstream::dial(through, addr).await };
+        if let Ok(upstream) = reached { return Ok(upstream) }
     }
     Err(failure)
 }
@@ -1902,6 +1905,7 @@ mod tests {
     }
 
     /// A file on a slow disk keeps no other request waiting. A pipe plays that disk: whoever reads it waits until somebody writes.
+    #[cfg(unix)] // Windows has no pipe with a place in a folder
     #[tokio::test]
     async fn a_file_that_takes_long_to_read_holds_nobody_else_up() {
         let dir = tempfile::tempdir().unwrap();

@@ -543,11 +543,15 @@ const LOST_PATCH: &str = "is vendor/ipstack still the one that is built? See ven
 /// The Wi-Fi is gone for a moment in the middle of a download.
 #[tokio::test]
 async fn what_a_stop_lost_comes_back_at_once_and_not_one_packet_for_each_timer() {
-    use tokio::io::AsyncWriteExt as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let mut c = Opened::new("stop").await;
     c.send(101, c.first, b"hey there\r\n").await; // no request: nothing to wait for
     let (mut api, _) = tokio::time::timeout(Duration::from_secs(10), c.backend.accept()).await.expect("reached the server").unwrap();
-    tokio::spawn(async move { api.write_all(&[b'x'; 200_000]).await });
+    tokio::spawn(async move {
+        // It reads what it was sent: closed with that unread, Windows resets the connection, and the answer is lost.
+        api.read_exact(&mut [0; 11]).await?;
+        api.write_all(&[b'x'; 200_000]).await
+    });
     // The phone hears none of the first packets, until the library's timer sends the first one again.
     let (mut sent, mut again) = (0, None);
     while again.is_none() || sent < 32 * 1024 {

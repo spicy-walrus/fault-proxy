@@ -1,0 +1,15 @@
+name: Which Macs come
+# A trial, to be taken out before the merge: which of the Mac names that are free for public repositories gets a Mac, and how soon.
+on: pull_request
+permissions: {}
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix: { name: [macos-latest, macos-15, macos-26, xcode-27, macos-15-intel, macos-26-intel] }
+    runs-on: ${{ matrix.name }}
+    continue-on-error: true
+    timeout-minutes: 15
+    steps:
+      - run: echo "$NAME, macOS $(sw_vers -productVersion), $(uname -m)"
+        env: { NAME: "${{ matrix.name }}" }

@@ -285,7 +285,8 @@ fn what_is_held_only_for_a_moment_fools_nobody() {
     let h = Home::new();
     std::fs::create_dir(h.folder()).unwrap();
     let for_a_moment = || {
-        let held = fault_proxy::start::running_lock(&h.folder(), h.control.parse().unwrap()).unwrap().unwrap();
+        // Windows may free that of a process a little after its end.
+        let held = tokio::runtime::Runtime::new().unwrap().block_on(fault_proxy::start::keep_running_lock(&h.folder(), h.control.parse().unwrap())).unwrap().unwrap();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(500));
             drop(held);

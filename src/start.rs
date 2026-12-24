@@ -318,6 +318,9 @@ pub async fn stop(dir: &Path, control: SocketAddr, anyway: bool) -> Result<Strin
     ensure!(line.contains(&format!(" serve --background --control-port {} ", control.port())), "process {}, which the answer at {control} names, is no zesty-fault-proxy that start started there. Nothing was stopped", pid.as_raw_nonzero());
     pid
     };
+    // No process is looked at there. One that `start` started holds its lock as long as it lives: without that, whatever answers is something else.
+    #[cfg(windows)]
+    ensure!(running_lock(dir, control).context("look whether zesty-fault-proxy runs")?.is_none(), "what answers at {control} is no zesty-fault-proxy that start started there. Nothing was stopped");
     let lost = in_use(dir, &client).await;
     ensure!(anyway || lost.is_empty(), "nothing was stopped, as it is in use:\n  {}\nTo stop it all the same: zesty-fault-proxy stop --anyway", lost.join("\n  "));
     #[cfg(unix)]

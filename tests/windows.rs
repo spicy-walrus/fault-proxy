@@ -146,3 +146,31 @@ fn what_isnt_done_yet_says_so_and_refuses() {
     assert!(code != Some(0) && said.contains("don't work on Windows yet"), "{said}");
     assert_ne!(h.run(&["simulator", "attach"]).0, Some(0));
 }
+
+/// No process is looked at there before it is told to stop. So what isn't running with this folder and address isn't told, and "Stopped" is never said of it.
+#[test]
+fn stop_says_nothing_was_stopped_of_a_program_that_only_calls_itself_ours() {
+    use std::io::{Read as _, Write as _};
+    let h = Home::new();
+    assert_eq!(h.run(&["start", "--port", "0"]).0, Some(0));
+    let there = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = there.local_addr().unwrap().to_string();
+    let (told, asked) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        while let Ok((mut sock, _)) = there.accept() {
+            let mut request = [0; 1024];
+            let n = sock.read(&mut request).unwrap_or(0);
+            let line = String::from_utf8_lossy(&request[..n]).lines().next().unwrap_or_default().to_string();
+            let body = if line.contains("/v1/health") { r#"{"version": "1", "proxy": "127.0.0.1:1", "started_by": "start", "pid": 4321}"# } else { r#"{"sessions": [{"name": "default", "armed": 0}]}"# };
+            let _ = told.send(line);
+            let _ = write!(sock, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    for args in [&["stop"][..], &["stop", "--anyway"]] {
+        let out = h.command(args).env("FAULT_PROXY_CONTROL", &address).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.code() == Some(3) && said.contains("Nothing was stopped"), "{args:?}: {:?} {said}", out.status);
+    }
+    assert!(asked.try_iter().all(|line| !line.contains("/v1/stop")), "it isn't told either");
+    assert_eq!(h.run(&["status"]).0, Some(0), "ours runs on");
+}

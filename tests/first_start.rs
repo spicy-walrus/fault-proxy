@@ -35,7 +35,6 @@ fn at_once<T: Send>(make: impl Fn(usize) -> T + Sync) -> Vec<T> {
 
 #[test]
 fn a_file_that_a_cut_short_start_left_empty_is_made_anew() {
-    use std::os::unix::fs::PermissionsExt as _;
     let dir = dir("empty");
     for (file, make) in FILES {
         let path = dir.join(file);
@@ -47,7 +46,10 @@ fn a_file_that_a_cut_short_start_left_empty_is_made_anew() {
         assert!(!made.is_empty(), "{file}");
         assert_eq!(make(&dir).unwrap(), made, "{file} stays the same");
         assert!(!unfinished.exists(), "{file}");
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600, "{file}");
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions()) & 0o777, 0o600, "{file}");
+        #[cfg(windows)]
+        fault_proxy::private::only_mine(&path).unwrap();
     }
 }
 

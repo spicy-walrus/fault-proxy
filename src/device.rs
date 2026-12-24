@@ -2,7 +2,6 @@
 //! left on devices were the most common real failure; this sets and clears them deliberately.
 
 use std::path::{Path, PathBuf};
-use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -80,8 +79,7 @@ const DEVICES: &str = ".local/state/fault-proxy/devices";
 /// Where every config home of this user keeps per-device locks and owner records: `$HOME/.local/state/fault-proxy/
 /// devices`. shortcut: per user, not machine-wide; two users driving one device need one account.
 fn devices_dir() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").context("HOME is not set")?;
-    let dir = PathBuf::from(home).join(DEVICES);
+    let dir = crate::client::home().context("HOME is not set")?.join(DEVICES);
     crate::private::folder(&dir).with_context(|| format!("create {}", dir.display()))?;
     Ok(dir)
 }
@@ -109,14 +107,14 @@ fn owner_path(devices: &Path, serial: &str) -> PathBuf {
 
 /// The other home that has `serial` attached, for `doctor`: it only looks, so no folder is made.
 pub fn attached_elsewhere(dir: &Path, serial: &str) -> Option<PathBuf> {
-    let devices = PathBuf::from(std::env::var_os("HOME")?).join(DEVICES);
+    let devices = crate::client::home()?.join(DEVICES);
     other_owner(&devices, &std::fs::canonicalize(dir).unwrap_or_else(|_| dir.into()), serial).ok().flatten()
 }
 
 /// The other home that has `serial` attached, if any. A record whose home no longer journals the device is stale.
 fn other_owner(devices: &Path, dir: &Path, serial: &str) -> Result<Option<PathBuf>> {
     let owner = match std::fs::read(owner_path(devices, serial)) {
-        Ok(bytes) => PathBuf::from(std::ffi::OsString::from_vec(bytes)),
+        Ok(bytes) => path_of(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).context("read the device's owner record"),
     };
@@ -136,13 +134,34 @@ fn other_owner(devices: &Path, dir: &Path, serial: &str) -> Result<Option<PathBu
     Ok(journal(&owner).map_or(true, |j| j.iter().any(|e| e.serial == serial)).then_some(owner))
 }
 
+#[cfg(unix)]
+fn bytes_of(path: &Path) -> Result<&[u8]> {
+    Ok(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()))
+}
+
+#[cfg(unix)]
+fn path_of(bytes: Vec<u8>) -> PathBuf {
+    <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(bytes).into()
+}
+
+/// A path that is no text is refused there: it wouldn't read back as itself.
+#[cfg(windows)]
+fn bytes_of(path: &Path) -> Result<&[u8]> {
+    path.to_str().map(str::as_bytes).with_context(|| format!("the folder {} has a name that can't be written down", path.display()))
+}
+
+#[cfg(windows)]
+fn path_of(bytes: Vec<u8>) -> PathBuf {
+    String::from_utf8_lossy(&bytes).into_owned().into()
+}
+
 fn set_owner(devices: &Path, dir: &Path, serial: &str, ours: bool) -> Result<()> {
     let path = owner_path(devices, serial);
     if ours {
         // The path's exact bytes: a folder name with a trailing space or non-UTF-8 bytes must read back as itself.
-        write_atomically(&path, dir.as_os_str().as_bytes())
+        write_atomically(&path, bytes_of(dir)?)
     } else {
-        let recorded = std::fs::read(&path).ok().map(|b| PathBuf::from(std::ffi::OsString::from_vec(b)));
+        let recorded = std::fs::read(&path).ok().map(path_of);
         if recorded.is_some_and(|o| o == dir || std::fs::canonicalize(&o).is_ok_and(|c| c == dir)) {
             std::fs::remove_file(&path).context("remove the device's owner record")?;
         }
@@ -712,6 +731,7 @@ mod tests {
         std::fs::remove_dir_all(&devices).unwrap();
     }
 
+    #[cfg(unix)]
     /// Run `slot_command` in a local POSIX shell (with a `base64 FILE` shim, as toybox takes it).
     fn run_slot(root: &Path, file: &Path) -> (Option<i32>, String) {
         use std::os::unix::fs::PermissionsExt as _;
@@ -724,6 +744,7 @@ mod tests {
         (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_slot_read_says_present_or_absent_only_from_a_listing_it_could_read() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -755,6 +776,7 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_same_home_through_a_symlink_is_never_another_owner() {
         let root = scratch("alias");
@@ -792,6 +814,7 @@ mod tests {
         assert!(owner_path(&devices, "emulator-5554").exists(), "releasing ours never removes another home's record");
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_owner_home_that_cannot_be_resolved_is_an_error_not_another_owner() {
         use std::os::unix::fs::PermissionsExt as _;

@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::io::{Read as _, Write as _};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -68,8 +69,10 @@ fn start_puts_it_in_the_background_says_what_it_reads_and_stop_ends_it() {
     assert_eq!(health["started_by"], "start");
     let pid = health["pid"].as_u64().unwrap();
     assert!(out.contains(&format!("process {pid}")), "{out}");
-    let log = std::fs::metadata(h.folder().join("start.log")).unwrap();
-    assert_eq!(log.permissions().mode() & 0o777, 0o600);
+    #[cfg(unix)]
+    assert_eq!(std::fs::metadata(h.folder().join("start.log")).unwrap().permissions().mode() & 0o777, 0o600);
+    #[cfg(windows)]
+    fault_proxy::private::only_mine(&h.folder().join("start.log")).unwrap();
 
     let (code, out, err) = h.run(&["start"]);
     assert_eq!((code, err.as_str()), (Some(0), ""));
@@ -88,9 +91,12 @@ fn start_puts_it_in_the_background_says_what_it_reads_and_stop_ends_it() {
     let (code, out, err) = h.run(&["stop"]);
     assert_eq!((code, err.as_str()), (Some(0), ""));
     assert!(out.starts_with("Stopped."), "{out}");
+    #[cfg(unix)]
+    {
     // Z: it has ended, and nobody has collected it, as in a container without an init process.
     let state = Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap().stdout;
     assert!(state.trim_ascii().is_empty() || state.trim_ascii().starts_with(b"Z"), "it still runs: {}", String::from_utf8_lossy(&state));
+    }
     let (code, out, _) = h.run(&["stop"]);
     assert!(code == Some(0) && out.contains("isn't running"), "{out}");
 }
@@ -288,6 +294,7 @@ fn stop_ends_no_process_that_only_the_answer_calls_ours() {
     other.wait().unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn the_settings_folder_is_for_its_user_alone() {
     let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
@@ -328,6 +335,7 @@ async fn a_zesty_is_known_without_its_secret() {
     assert_eq!(fault_proxy::client::another(fault_proxy::client::DEFAULT_CONTROL.parse().unwrap()).await, None, "it is no other than itself");
 }
 
+#[cfg(unix)]
 /// What the last one said may tell why it died. If it can't be put away, it is kept, and nothing is started over it.
 #[test]
 fn a_log_that_cannot_be_put_away_is_not_lost() {

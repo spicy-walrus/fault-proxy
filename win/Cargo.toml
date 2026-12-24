@@ -1,0 +1,16 @@
+[package]
+name = "zesty-windows"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "The few calls to Windows that Rust's standard library doesn't offer, so that the program itself stays without unsafe code"
+
+[target.'cfg(windows)'.dependencies]
+getrandom = "0.4.4"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Threading"] }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "warn"

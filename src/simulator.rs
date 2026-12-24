@@ -6,7 +6,6 @@
 
 use std::fs::File;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs as _};
-use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -201,7 +200,10 @@ fn run(program: &str, args: &[&str], held: Option<&File>) -> Result<String> {
     }
     let stdin = held.map_or(Ok(Stdio::null()), |f| f.try_clone().map(Stdio::from))?;
     let limit = crate::device::wait(LIMIT, "FAULT_PROXY_TEST_NETWORKSETUP_MS");
-    let out = crate::device::output_within(Command::new(program).args(args).process_group(0).stdin(stdin), limit).with_context(|| format!("run {program} (macOS only)"))?;
+    let mut command = Command::new(program);
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let out = crate::device::output_within(command.args(args).stdin(stdin), limit).with_context(|| format!("run {program} (macOS only)"))?;
     let what = args.first().unwrap_or(&"");
     let out = out.with_context(|| format!("{program} {what} did not finish in {} seconds and was stopped", limit.as_secs()))?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -519,10 +521,13 @@ pub(crate) fn look(hosts: &[String]) -> Result<Vec<String>> {
 /// The hosts a store holds a current HTTP/3 route to. From a copy, for the owner's eyes only and gone at once: the rows
 /// are often still in the log beside the file, and reading that in place needs to write there.
 fn http3_hosts(store: &Path) -> Result<String> {
-    use std::os::unix::fs::DirBuilderExt as _;
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!("fault-proxy-http3-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)] // there is no Simulator anywhere else
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&dir)?;
     let read = || {
         let (copy, log) = (dir.join("store"), store.with_extension("sqlite-wal"));
         std::fs::copy(store, &copy)?;

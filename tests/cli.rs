@@ -103,6 +103,7 @@ fn ca_export_writes_der_or_pem_of_the_same_certificate_and_never_the_key() {
     assert_eq!(fault_proxy::ca::pem_certificate_der(&pem).expect("parses"), der, "the same certificate");
 }
 
+#[cfg(unix)]
 #[test]
 fn ca_export_never_overwrites_a_file_least_of_all_the_ca_itself() {
     let home = std::env::temp_dir().join(format!("fp-cli-ca-keep-{}", std::process::id()));
@@ -135,6 +136,7 @@ fn a_wireguard_peer_with_a_bad_endpoint_is_not_written() {
     assert!(retry.status.success(), "the corrected retry works: {}", String::from_utf8_lossy(&retry.stderr));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_peer_config_is_never_reachable_at_port_0_and_is_always_written_private() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -255,6 +257,7 @@ fn health_of(home: &std::path::Path, args: &[&str]) -> serde_json::Value {
     with_daemon(home, args, |run| printed(&run(&["status"]))["health"].clone())
 }
 
+#[cfg(unix)]
 #[test]
 fn a_saved_run_from_the_command_line() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1185,6 +1188,7 @@ fn a_daemon_that_is_stopped_names_the_runs_that_are_lost() {
     }
 }
 
+#[cfg(unix)]
 /// With a folder of its own a daemon keeps its runs there, and leaves those of the person's other one alone.
 #[test]
 fn saved_runs_are_kept_in_the_folder_that_was_named_and_else_in_the_usual_place() {

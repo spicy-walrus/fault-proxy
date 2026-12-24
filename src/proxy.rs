@@ -96,7 +96,7 @@ impl Default for ProxyConfig {
             bind: std::net::Ipv4Addr::LOCALHOST.into(),
             upstream_proxy: None,
             upstream_ca: None,
-            runs: crate::runs::Place::usual(std::env::var_os("HOME").unwrap_or_default()),
+            runs: crate::runs::Place::usual(crate::client::home().unwrap_or_default()),
             started_by: "cli".into(),
             wireguard_port: None,
             config_dir: PathBuf::from("."),

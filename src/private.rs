@@ -1,8 +1,7 @@
 //! Files that only this user may read, such as keys. Each is in place whole or not at all: a full disk or a crash leaves no half of one.
 
-use std::fs::{File, OpenOptions};
-use std::io::{Error, ErrorKind, Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::fs::File;
+use std::io::{Error, ErrorKind, Write as _};
 use std::path::Path;
 
 use anyhow::Result;
@@ -10,16 +9,21 @@ use anyhow::Result;
 /// From the system: for keys, secrets and ids that nobody may guess.
 pub fn random<const N: usize>() -> std::io::Result<[u8; N]> {
     let mut bytes = [0; N];
-    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    #[cfg(unix)]
+    std::io::Read::read_exact(&mut File::open("/dev/urandom")?, &mut bytes)?;
+    #[cfg(windows)]
+    zesty_windows::random(&mut bytes)?;
     Ok(bytes)
 }
 
 /// "write /data/ca.pem", and what to do about it where the system's own words don't say: whoever starts a container sees nothing but this.
 fn plainly(what: &str, path: &Path, e: &Error) -> String {
-    let way = match e.kind() {
+    let way: String = match e.kind() {
         ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "there is no room left. Make some, then try again".into(),
         ErrorKind::ReadOnlyFilesystem => "this folder is read-only. It must be writable at the first start, which makes the CA and the secret, and to add a phone".into(),
+        #[cfg(unix)]
         ErrorKind::PermissionDenied => {
+            use std::os::unix::fs::MetadataExt as _;
             let me = rustix::process::geteuid().as_raw();
             match path.ancestors().find_map(|at| Some((at, std::fs::metadata(at).ok()?.uid()))) {
                 Some((at, owner)) if owner != me => format!(
@@ -42,7 +46,9 @@ fn failed(what: &str, path: &Path, e: Error) -> anyhow::Error {
 
 /// Makes `dir`, and what is missing above it, for this user alone: whoever can read a lock file can hold it. The usual folder is
 /// ours, so it is closed as well if an older version left it open.
+#[cfg(unix)]
 pub fn folder(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     if dir == crate::client::usual_dir() && std::fs::metadata(dir)?.mode() & 0o077 != 0 {
         let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)); // the keys in it are 0600 all the same
@@ -50,10 +56,48 @@ pub fn folder(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// On Windows a new file gets its rights from its folder, and in a new folder on C:\ everybody who is signed in may change what is there. So one that
+/// somebody else may get at is refused: closing it could lock out whoever it is for.
+#[cfg(windows)]
+pub fn folder(dir: &Path) -> std::io::Result<()> {
+    let missing: Vec<&Path> = dir.ancestors().take_while(|d| !d.as_os_str().is_empty() && !d.exists()).collect();
+    for d in missing.into_iter().rev() {
+        match zesty_windows::create_dir(d) {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+    }
+    only_mine(if dir.as_os_str().is_empty() { Path::new(".") } else { dir })
+}
+
+/// An error, unless only this user, the system and administrators may get at `path`.
+#[cfg(windows)]
+pub fn only_mine(path: &Path) -> std::io::Result<()> {
+    let who = zesty_windows::strangers_at(path)?;
+    if who.is_empty() {
+        return Ok(());
+    }
+    Err(Error::new(ErrorKind::PermissionDenied, format!(
+        "others may get at {}: {}. Whoever does can read what your apps send, and allow writes. Give zesty-fault-proxy a folder that isn't there yet, or one below your own user folder: FAULT_PROXY_HOME",
+        path.display(), who.join(", ")
+    )))
+}
+
+/// A new file for this user alone, open to write. One that is there is an error.
+pub fn new_file(path: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    return std::os::unix::fs::OpenOptionsExt::mode(std::fs::OpenOptions::new().write(true).create_new(true), 0o600).open(path);
+    #[cfg(windows)]
+    zesty_windows::create_new(path)
+}
+
 /// Holds `dir`, made if it is missing, until the file returned is dropped: what two processes make at once is made once.
 pub fn hold(dir: &Path) -> Result<File> {
     folder(dir).map_err(|e| failed("create", dir, e))?;
+    #[cfg(unix)]
     let held = File::open(dir).map_err(|e| failed("open", dir, e))?;
+    #[cfg(windows)] // a folder itself can't be held there
+    let held = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("held.lock")).map_err(|e| failed("open", dir, e))?;
     held.lock().map_err(|e| failed("lock", dir, e))?;
     Ok(held)
 }
@@ -62,7 +106,7 @@ pub fn hold(dir: &Path) -> Result<File> {
 pub fn write(path: &Path, text: &str) -> Result<()> {
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp); // what a crash left: in a container, every process has the same id
-    let written = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()));
+    let written = new_file(&tmp).and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()));
     written.and_then(|()| std::fs::rename(&tmp, path)).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         failed("write", path, e)
@@ -72,6 +116,9 @@ pub fn write(path: &Path, text: &str) -> Result<()> {
 /// The text at `path`. If there is none, or only an empty file that a start cut short has left, `make` says what it becomes.
 pub fn read_or_make(path: &Path, make: impl FnOnce() -> Result<String>) -> Result<String> {
     let read = || match std::fs::read_to_string(path) {
+        // Somebody else may know it, or have put it there.
+        #[cfg(windows)]
+        Ok(text) if !text.trim().is_empty() => only_mine(path).map(|()| Some(text)).map_err(|e| failed("use", path, e)),
         Err(e) if e.kind() != ErrorKind::NotFound => Err(failed("read", path, e)),
         found => Ok(found.ok().filter(|text| !text.trim().is_empty())),
     };
@@ -90,8 +137,10 @@ pub fn read_or_make(path: &Path, make: impl FnOnce() -> Result<String>) -> Resul
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn says_what_to_do_about_a_folder_that_is_full_or_somebody_elses() {
         let said = |path: &str, kind: ErrorKind| plainly("write", Path::new(path), &kind.into());

@@ -2,6 +2,7 @@
 //!
 //! A real zesty answers each of them once, and that is kept. Then each is asked again, by a stand-in that gives the same answers:
 //! all of them good, which has to say the same, and one of them bad, in every way below. A command that isn't in `ROWS` is red.
+#![cfg(unix)] // its stand-ins are shell scripts and links
 #![allow(clippy::unwrap_used)]
 
 use std::collections::BTreeSet;

@@ -307,7 +307,7 @@ async fn harness_with(yaml: &str, config: ProxyConfig, verify: Verify) -> Harnes
     let control_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let control_addr = control_listener.local_addr().unwrap();
     let secret = "test-secret".to_string();
-    tokio::spawn(control::serve(control_listener, Arc::new(Control { shared: shared.clone(), secret: secret.clone(), proxy_addr: proxy, control_addr })));
+    tokio::spawn(control::serve(control_listener, Arc::new(Control { shared: shared.clone(), secret: secret.clone(), proxy_addr: proxy, control_addr, stop: Arc::default() })));
     Harness { proxy, control: Client::new(control_addr, secret), control_addr, upstream_port, upstream_hits, connections, proxy_ca, upstream_ca, shared, home, _scope: scope }
 }
 
@@ -3690,6 +3690,7 @@ async fn saving_is_asked_for_and_the_verdict_comes_from_the_expectations_alone()
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn an_unusable_store_says_why_and_never_hides_the_end_of_a_session() {
     // [37] [38]
@@ -6048,6 +6049,7 @@ impl Follow {
         tokio::time::timeout(Duration::from_secs(20), self.child.wait()).await.expect("it ends within 20 s").unwrap().code()
     }
 
+    #[cfg(unix)]
     fn interrupt(&self) {
         let pid = rustix::process::Pid::from_raw(self.child.id().unwrap() as i32).unwrap();
         rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
@@ -6103,6 +6105,7 @@ async fn followed_flows_are_filtered_and_say_what_is_missing() {
     assert_eq!(f.json().await, serde_json::json!({"event": "reset"}));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn following_stops_on_ctrl_c_even_when_its_reader_stalled_and_when_the_reader_left() {
     // [85]
@@ -6293,6 +6296,7 @@ async fn a_number_that_loses_its_last_zero_is_armed_with_a_warning() {
     assert!(plain.get("warnings").is_none(), "{plain}");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn an_answer_that_cannot_be_made_is_a_500_that_says_why() {
     let h = harness(&format!("{TARGET}rules:\n  - {{ id: mock, match: {{ path: /a }}, respond: {{ status: 200, body_file: gone.json }} }}\n"), false).await;

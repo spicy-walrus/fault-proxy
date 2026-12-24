@@ -1,5 +1,6 @@
 //! The Simulator's route, through the real binary and a stand-in `networksetup` (`fake-networksetup.sh`). The binary's
 //! PATH leaves out /usr/sbin, where the real one lives: no test can change this Mac's settings.
+#![cfg(unix)] // its stand-ins are shell scripts and links
 #![allow(clippy::unwrap_used)]
 
 use std::io::{BufRead as _, Read as _, Write as _};

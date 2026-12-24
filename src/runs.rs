@@ -1,11 +1,18 @@
 //! An explicit end can publish one private, projected snapshot. Only authored fields and projected traffic reach the writer.
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io;
+#[cfg(unix)]
+use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{FileExt, MetadataExt};
-use std::path::{Component, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::path::PathBuf;
+#[cfg(unix)]
+use std::time::Instant;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
 use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -14,8 +21,10 @@ use crate::rules::{Action, Count, Match, Methods, Rule};
 use crate::sessions::Session;
 
 const LIMIT: u64 = 2_000_000_000;
+#[cfg(unix)]
 /// 30 days, in milliseconds.
 const AGE: u64 = 2_592_000_000;
+#[cfg(unix)]
 const MAX_RUNS: usize = 1000;
 /// How long a request waits for the store. An end waits longer: its session is gone, so giving up loses the run.
 pub(crate) const WAIT: Duration = Duration::from_secs(2);
@@ -324,13 +333,43 @@ impl Place {
     }
 }
 
+#[cfg(unix)]
 // Lock the opened directory itself. Every operation below uses that same descriptor and a single basename.
 pub(crate) struct Store(File);
 
+#[cfg(unix)]
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 
+/// Not on Windows yet: every step above goes by calls that it doesn't have. So there is none, and a session that is to save its run is refused.
+#[cfg(windows)]
+pub(crate) enum Store {}
+
+#[cfg(windows)]
+impl Store {
+    pub fn open(_: &Place, _: bool, _: Duration) -> io::Result<Self> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub fn list(&self) -> io::Result<RunsReply> {
+        match *self {}
+    }
+
+    pub fn show(&self, _: &str) -> io::Result<SavedRun> {
+        match *self {}
+    }
+
+    pub fn delete(&self, _: &str) -> io::Result<DeletedRun> {
+        match *self {}
+    }
+
+    fn publish(&self, _: &mut SavedRun, _: u64, _: u64) -> io::Result<SaveState> {
+        match *self {}
+    }
+}
+
+#[cfg(unix)]
 impl Store {
     pub fn open(place: &Place, create: bool, wait: Duration) -> io::Result<Self> {
         Self::open_pausing(place, create, wait, || std::thread::sleep(Duration::from_millis(20)))
@@ -360,7 +399,7 @@ impl Store {
     fn locate(place: &Place, create: bool) -> io::Result<File> {
         let root = &place.root;
         let flags = OFlags::from_iter([OFlags::CLOEXEC, OFlags::DIRECTORY, OFlags::NOFOLLOW]);
-        if !root.is_absolute() || root.components().skip(1).any(|part| !matches!(part, Component::Normal(_))) {
+        if !root.is_absolute() || root.components().skip(1).any(|part| !matches!(part, std::path::Component::Normal(_))) {
             return Err(invalid());
         }
         // The folder itself may be behind a link, as the system or its owner made it. Below it, none is followed.
@@ -495,7 +534,7 @@ impl Store {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;

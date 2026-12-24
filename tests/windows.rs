@@ -1,0 +1,148 @@
+//! What is another thing on Windows: who may get at the keys, `start` and `stop`, and what isn't done yet.
+#![cfg(windows)]
+#![allow(clippy::unwrap_used)]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+mod common;
+
+struct Home {
+    dir: tempfile::TempDir,
+    control: String,
+}
+
+impl Home {
+    fn new() -> Self {
+        Self { dir: tempfile::tempdir().unwrap(), control: format!("127.0.0.1:{}", common::free_port()) }
+    }
+
+    fn folder(&self) -> PathBuf {
+        self.dir.path().join("cfg")
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy"));
+        c.args(args).env("FAULT_PROXY_HOME", self.folder()).env("FAULT_PROXY_CONTROL", &self.control).env_remove("FAULT_PROXY_SECRET").env_remove("HOME").stdin(Stdio::null());
+        c
+    }
+
+    fn run(&self, args: &[&str]) -> (Option<i32>, String) {
+        let out = self.command(args).output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = self.command(&["stop", "--anyway"]).output();
+    }
+}
+
+/// Gives everybody who is signed in leave to change it: Windows' own number for them is the same in each language.
+fn open_to_others(path: &Path, inherit: &str) {
+    let out = Command::new("icacls").arg(path).arg("/grant").arg(format!("*S-1-5-11:{inherit}M")).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+}
+
+#[test]
+fn every_file_with_a_secret_is_for_its_user_alone() {
+    let h = Home::new();
+    assert_eq!(h.run(&["start", "--port", "0"]).0, Some(0));
+    assert_eq!(h.run(&["wg", "peer", "add", "phone", "--endpoint", "192.0.2.1"]).0, Some(0));
+    assert_eq!(h.run(&["agents", "allow-writes", "on"]).0, Some(0));
+    for file in ["", "ca.pem", "control-secret", "start.log", "agents-may-let-writes-through", "wireguard", "wireguard/server.key", "wireguard/peers/phone.json", "wireguard/phone.conf"] {
+        let path = h.folder().join(file);
+        assert!(path.exists() || file.ends_with(".key"), "{file}");
+        if path.exists() {
+            fault_proxy::private::only_mine(&path).unwrap_or_else(|e| panic!("{file}: {e}"));
+        }
+    }
+}
+
+#[test]
+fn a_folder_that_others_may_change_is_refused_and_nothing_is_put_there() {
+    let h = Home::new();
+    std::fs::create_dir(h.folder()).unwrap();
+    open_to_others(&h.folder(), "(OI)(CI)");
+    for args in [&["start", "--port", "0"][..], &["serve", "--port", "0", "--control-port", "0"], &["wg", "peer", "add", "phone", "--endpoint", "192.0.2.1"]] {
+        let (code, said) = h.run(args);
+        assert!(code != Some(0) && said.contains("others may get at") && said.contains("AU"), "{args:?}: {said}");
+    }
+    for file in ["ca.pem", "control-secret", "wireguard/peers/phone.json"] {
+        assert!(!h.folder().join(file).exists(), "{file}");
+    }
+}
+
+#[test]
+fn a_secret_that_others_may_read_is_not_used() {
+    let h = Home::new();
+    assert_eq!(h.run(&["start", "--port", "0"]).0, Some(0));
+    assert_eq!(h.run(&["stop"]).0, Some(0));
+    for file in ["control-secret", "ca.pem"] {
+        let path = h.folder().join(file);
+        let kept = std::fs::read(&path).unwrap();
+        open_to_others(&path, "");
+        let (code, said) = h.run(&["start", "--port", "0"]);
+        assert!(code != Some(0) && said.contains("others may get at") && said.contains(file), "{file}: {said}");
+        assert_eq!(std::fs::read(&path).unwrap(), kept, "{file}");
+        assert!(Command::new("icacls").arg(&path).args(["/remove", "*S-1-5-11"]).output().unwrap().status.success());
+    }
+    assert_eq!(h.run(&["start", "--port", "0"]).0, Some(0));
+}
+
+/// Windows needs two seconds to say that nobody listens, and `start` once took that for a program that hangs.
+#[test]
+fn it_starts_again_right_after_it_was_stopped_on_the_same_ports() {
+    let h = Home::new();
+    let port = common::free_port().to_string();
+    for _ in 0..3 {
+        let began = Instant::now();
+        let (code, said) = h.run(&["start", "--port", &port]);
+        assert!(code == Some(0) && said.contains(" started: "), "{said}");
+        println!("start took {:?}", began.elapsed());
+        let began = Instant::now();
+        let (code, said) = h.run(&["stop"]);
+        assert!(code == Some(0) && said.starts_with("Stopped."), "{said}");
+        println!("stop took {:?}", began.elapsed());
+        // It is over, and not only about to be: its port is free.
+        std::net::TcpListener::bind(("127.0.0.1", port.parse().unwrap())).unwrap();
+    }
+}
+
+#[test]
+fn stop_leaves_one_alone_that_start_did_not_start() {
+    let h = Home::new();
+    let port = h.control.rsplit(':').next().unwrap();
+    let mut serve = h.command(&["serve", "--port", "0", "--control-port", port]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    while h.run(&["status"]).0 != Some(0) {
+        assert!(Instant::now() < until, "it never came");
+    }
+    let (code, said) = h.run(&["stop", "--anyway"]);
+    assert!(code != Some(0) && said.contains("wasn't started with zesty-fault-proxy start"), "{said}");
+    // Nor by the API alone.
+    let secret = std::fs::read_to_string(h.folder().join("control-secret")).unwrap();
+    let asked = std::thread::scope(|_| {
+        let client = fault_proxy::client::Client::new(h.control.parse().unwrap(), secret.trim().into());
+        tokio::runtime::Runtime::new().unwrap().block_on(async { client.call("POST", "/v1/stop", None).await.unwrap().0 })
+    });
+    assert_eq!(asked, 409);
+    assert!(serve.try_wait().unwrap().is_none(), "it runs on");
+    serve.kill().unwrap();
+    serve.wait().unwrap();
+}
+
+#[test]
+fn what_isnt_done_yet_says_so_and_refuses() {
+    let h = Home::new();
+    assert_eq!(h.run(&["start", "--port", "0"]).0, Some(0));
+    let (code, said) = h.run(&["session", "new", "s", "--save-run"]);
+    assert!(code != Some(0) && said.contains("don't work on Windows yet"), "{said}");
+    let (_, there) = h.run(&["session", "list"]);
+    assert!(!there.contains("\"s\""), "no session that seems to save: {there}");
+    let (code, said) = h.run(&["runs", "list"]);
+    assert!(code != Some(0) && said.contains("don't work on Windows yet"), "{said}");
+    assert_ne!(h.run(&["simulator", "attach"]).0, Some(0));
+}

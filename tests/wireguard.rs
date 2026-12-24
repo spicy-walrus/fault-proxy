@@ -203,9 +203,10 @@ fn peers_get_their_own_keys_and_addresses() {
     assert!(wireguard::add_peer(&dir, "iPhone").is_err(), "on a Mac that is the same file");
     assert_eq!(wireguard::list_peers(&dir).unwrap(), [a.clone(), b.clone()], "both as they were");
     assert!(wireguard::add_peer(&dir, "../evil").is_err(), "names can't escape the folder");
-    use std::os::unix::fs::PermissionsExt as _;
-    let mode = std::fs::metadata(dir.join("wireguard/peers/iphone.json")).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
+    #[cfg(unix)]
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(dir.join("wireguard/peers/iphone.json")).unwrap().permissions()) & 0o777, 0o600);
+    #[cfg(windows)]
+    fault_proxy::private::only_mine(&dir.join("wireguard/peers/iphone.json")).unwrap();
     assert!(wireguard::remove_peer(&dir, "iphone").unwrap());
     assert_eq!(wireguard::list_peers(&dir).unwrap().len(), 1);
     let c = wireguard::add_peer(&dir, "pixel").unwrap();
@@ -412,6 +413,7 @@ fn a_removed_phones_address_is_not_the_next_ones() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_running_daemon_lets_a_new_phone_in_and_a_removed_one_out() {
     use tokio::io::AsyncReadExt as _;

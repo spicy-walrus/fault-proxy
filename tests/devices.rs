@@ -1,5 +1,6 @@
 //! Devices and doctor, through the real binary with a stand-in `adb` (`fake-adb.sh`) and `networksetup`. The binary's
 //! PATH holds neither real one: no test can reach a device or this machine's settings.
+#![cfg(unix)] // its stand-ins are shell scripts and links
 #![allow(clippy::unwrap_used)]
 
 use std::io::{BufRead as _, Read as _, Write as _};

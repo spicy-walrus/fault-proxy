@@ -1,4 +1,5 @@
 //! The program's old name goes on working until 0.8: the same program, the same daemon, and one line more on stderr.
+#![cfg(unix)] // its stand-ins are shell scripts and links
 #![allow(clippy::unwrap_used)]
 
 use std::io::Write as _;

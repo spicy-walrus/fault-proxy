@@ -1042,6 +1042,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "x509-parser",
+ "zesty-windows",
 ]
 
 [[package]]
@@ -4548,6 +4549,14 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "zesty-windows"
+version = "0.0.0"
+dependencies = [
+ "getrandom 0.4.4",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -20,9 +20,14 @@ pub fn named_dir() -> Option<PathBuf> {
     std::env::var_os("FAULT_PROXY_HOME").filter(|d| !d.is_empty()).map(PathBuf::from)
 }
 
+/// The user's own folder. Windows sets no `HOME`: without this the keys would land in whatever folder zesty is started from.
+pub fn home() -> Option<PathBuf> {
+    if cfg!(windows) { std::env::home_dir().filter(|h| h.is_absolute()) } else { std::env::var_os("HOME").map(PathBuf::from) }
+}
+
 /// `~/.config/fault-proxy`, whatever `$FAULT_PROXY_HOME` says.
 pub fn usual_dir() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config/fault-proxy")
+    home().unwrap_or_default().join(".config/fault-proxy")
 }
 
 /// Where the daemon is: `$FAULT_PROXY_CONTROL`, or the usual address.
@@ -398,18 +403,35 @@ pub struct Staged {
 /// Whether a hard-link error means "this drive has no hard links". Rust has no kind for ENOTSUP on macOS (it
 /// reads as Uncategorized), so the raw codes are checked too: ENOTSUP/EOPNOTSUPP, and EPERM (Linux FAT).
 fn no_hard_links(e: &std::io::Error) -> bool {
-    const NOT_SUPPORTED: &[i32] = if cfg!(target_os = "macos") { &[45, 102] } else { &[95] };
+    const NOT_SUPPORTED: &[i32] = if cfg!(target_os = "macos") { &[45, 102] } else if cfg!(windows) { &[1, 50] } else { &[95] };
     matches!(e.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied) || e.raw_os_error().is_some_and(|c| NOT_SUPPORTED.contains(&c))
 }
 
-fn file_id(m: &std::fs::Metadata) -> (u64, u64) {
+#[cfg(unix)]
+fn file_id(f: &std::fs::File) -> std::io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt as _;
-    (m.dev(), m.ino())
+    f.metadata().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(windows)]
+use zesty_windows::id as file_id;
+
+/// Which file has this name now, a link itself and not what it leads to.
+fn id_at(path: &Path) -> std::io::Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::symlink_metadata(path).map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(windows)]
+    {
+        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        file_id(&std::os::windows::fs::OpenOptionsExt::custom_flags(std::fs::OpenOptions::new().read(true), OPEN_REPARSE_POINT).open(path)?)
+    }
 }
 
 impl Staged {
     pub fn stage(path: &Path, replace: bool) -> std::io::Result<Staged> {
-        use std::os::unix::fs::OpenOptionsExt as _;
         match std::fs::symlink_metadata(path) {
             Ok(_) if !replace => return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a file is already there (choose a new name)")),
             Ok(m) if !m.is_file() => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "something other than a file is there")),
@@ -417,8 +439,8 @@ impl Staged {
         }
         let name = path.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file path"))?;
         let tmp = path.with_file_name(format!(".{}.partial-{}", name.to_string_lossy(), std::process::id()));
-        let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-        let by_handle = file_id(&file.metadata()?);
+        let file = crate::private::new_file(&tmp)?;
+        let by_handle = file_id(&file)?;
         // Does this drive have hard links (and so stable inodes)? A probe link says, and is removed at once.
         let probe = tmp.with_file_name(format!("{}.probe", tmp.file_name().map_or_else(Default::default, |n| n.to_string_lossy().into_owned())));
         let id = match std::fs::hard_link(&tmp, &probe) {
@@ -444,7 +466,10 @@ impl Staged {
 
     /// Whether the temporary name still holds the file made at stage time.
     fn still_ours(&self) -> bool {
-        std::fs::symlink_metadata(&self.tmp).is_ok_and(|m| self.id.is_none_or(|id| file_id(&m) == id))
+        match self.id {
+            None => std::fs::symlink_metadata(&self.tmp).is_ok(),
+            Some(id) => id_at(&self.tmp).is_ok_and(|now| now == id),
+        }
     }
 
     pub fn publish(mut self, text: &str) -> std::io::Result<()> {
@@ -463,8 +488,7 @@ impl Staged {
             let linked = if self.id.is_some() { std::fs::hard_link(&self.tmp, &self.path) } else { Err(std::io::ErrorKind::Unsupported.into()) };
             match linked {
                 Err(e) if no_hard_links(&e) => {
-                    use std::os::unix::fs::OpenOptionsExt as _;
-                    let mut out = match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&self.path) {
+                    let mut out = match crate::private::new_file(&self.path) {
                         Ok(f) => f,
                         // No final file at all (no room for it, say): the complete copy stays, and is named.
                         Err(e) => return Err(self.kept(e)),
@@ -632,6 +656,7 @@ mod tests {
         assert_eq!((elsewhere(Some(usual)), elsewhere(None)), (format!(". Another zesty answers at {usual}"), String::new()));
     }
 
+    #[cfg(unix)]
     #[test]
     fn body_files_are_inlined_relative_to_the_rules_file_and_kept_inside_it() {
         let dir = std::env::temp_dir().join(format!("fp-doc-{}", std::process::id()));
@@ -701,6 +726,7 @@ mod tests {
         assert!(f.path.is_some(), "the flow filter decodes what the client encodes");
     }
 
+    #[cfg(unix)]
     #[test]
     fn staged_evidence_never_touches_an_existing_file_until_it_is_complete() {
         use std::os::unix::fs::PermissionsExt as _;

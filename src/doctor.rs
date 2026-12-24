@@ -218,7 +218,7 @@ async fn known<'a>(ports: Option<&'a [u16]>, proxy: &str, ours: bool) -> Option<
     if ports.is_some() || !(host == "10.0.2.2" || ours && host == "127.0.0.1") {
         return ports;
     }
-    let looked = tokio::time::timeout(Duration::from_secs(1), tokio::net::TcpStream::connect(("127.0.0.1", port.parse::<u16>().ok()?))).await;
+    let looked = tokio::time::timeout(crate::start::REFUSED + Duration::from_secs(1), tokio::net::TcpStream::connect(("127.0.0.1", port.parse::<u16>().ok()?))).await;
     matches!(looked, Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused).then_some(&[])
 }
 
@@ -297,19 +297,31 @@ fn traffic(d: &Device) -> Vec<Check> {
     out.into_iter().map(|c| c.on(d.id.clone())).collect()
 }
 
+/// Who else may read it, and how to end that. None: nobody.
+#[cfg(unix)]
+fn others_read(_: &Path, m: &std::fs::Metadata) -> std::io::Result<Option<(String, String)>> {
+    let open = std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o077 != 0;
+    Ok(open.then(|| ("is readable by others".into(), "chmod 600 ".into())))
+}
+
+#[cfg(windows)]
+fn others_read(path: &Path, _: &std::fs::Metadata) -> std::io::Result<Option<(String, String)>> {
+    let who = zesty_windows::strangers_at(path)?;
+    Ok((!who.is_empty()).then(|| (format!("is open to {}", who.join(", ")), "move it into a folder of your own, and take the rights of others away: ".into())))
+}
+
 fn files(dir: &Path) -> Vec<Check> {
-    use std::os::unix::fs::PermissionsExt as _;
     let mut out = Vec::new();
     for (kind, name, file) in [(Kind::Ca, "ca", "ca.pem"), (Kind::ControlSecret, "control secret", "control-secret")] {
         let path = dir.join(file);
-        out.push(match std::fs::metadata(&path) {
+        out.push(match std::fs::metadata(&path).and_then(|m| Ok((others_read(&path, &m)?, m))) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => unseen(kind, name, "A file zesty-fault-proxy needs couldn't be looked at.", format!("{}: {e}", path.display()), "check who may read that folder"),
             Err(_) => bad(kind, name, Status::Warn, "A file zesty-fault-proxy needs isn't there yet.", format!("{} missing", path.display()), "zesty-fault-proxy serve creates it"),
-            Ok(m) if m.permissions().mode() & 0o077 != 0 => {
-                bad(kind, name, Status::Fail, "Other users of this machine can read a secret.", format!("{} is readable by others", path.display()), &format!("chmod 600 {}", path.display()))
+            Ok((Some((how, fix)), _)) => {
+                bad(kind, name, Status::Fail, "Other users of this machine can read a secret.", format!("{} {how}", path.display()), &format!("{fix}{}", path.display()))
             }
-            Ok(m) if m.len() == 0 => bad(kind, name, Status::Fail, "A file zesty-fault-proxy needs is empty: the start that made it was cut short.", format!("{} is empty", path.display()), "start zesty-fault-proxy serve again: it makes a new one"),
-            Ok(_) => good(kind, name, format!("{} (0600)", path.display())),
+            Ok((None, m)) if m.len() == 0 => bad(kind, name, Status::Fail, "A file zesty-fault-proxy needs is empty: the start that made it was cut short.", format!("{} is empty", path.display()), "start zesty-fault-proxy serve again: it makes a new one"),
+            Ok(_) => good(kind, name, format!("{} ({})", path.display(), if cfg!(windows) { "yours alone" } else { "0600" })),
         });
     }
     // Missing or empty, it is told above.
@@ -816,6 +828,7 @@ mod tests {
         assert_eq!(ca_expiry(30, "fp").status, Status::Ok);
     }
 
+    #[cfg(unix)]
     #[test]
     fn files_flag_loose_permissions_and_count_ca_days() {
         use std::os::unix::fs::PermissionsExt as _;

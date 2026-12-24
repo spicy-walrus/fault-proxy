@@ -996,6 +996,14 @@ mod tests {
                 assert_eq!(got, real);
             }
         }
+        // A server may write the name out instead of pointing at the question, also behind another record.
+        let name = &query[12..query.len() - 4];
+        for before in [&[][..], &[&[0xc0, 12, 0, 5, 0, 1, 0, 0, 1, 0, 0, 2][..], &[0xc0, 16]].concat()] {
+            let mut out = answer(0, &[]);
+            out[7] = if before.is_empty() { 1 } else { 2 };
+            out.extend([before, name, &[0, 1, 0, 1, 0, 0, 1, 0, 0, 4, 203, 0, 113, 5]].concat());
+            assert_eq!(names.answer(&query, out), dns_address(&query, names.address("api.example.com".into()), NAMES_KEPT).unwrap());
+        }
         // Cut short anywhere: as it came. And a question for something else is not about an address.
         let whole = answer(0, &[cname, (1, &[203, 0, 113, 5])]);
         for n in 0..whole.len() {

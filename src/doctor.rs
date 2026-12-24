@@ -821,7 +821,13 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = std::env::temp_dir().join(format!("fp-doctor-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(files(&dir).iter().all(|c| c.status == Status::Warn), "missing files warn");
+        assert!(files(&dir).iter().all(|c| c.status == Status::Warn && !c.unknown), "missing files warn, and are known to be missing");
+        let shut = dir.join("shut");
+        std::fs::create_dir(&shut).unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unseen = files(&shut);
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(unseen.len() >= 2 && unseen.iter().all(|c| c.unknown), "in a folder that nobody may read, nothing is known");
         std::fs::write(dir.join("ca.pem"), crate::ca::generate_pem("doctor test").unwrap()).unwrap();
         std::fs::write(dir.join("control-secret"), "s").unwrap();
         std::fs::set_permissions(dir.join("ca.pem"), std::fs::Permissions::from_mode(0o600)).unwrap();

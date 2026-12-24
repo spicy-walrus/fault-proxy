@@ -38,7 +38,7 @@ mod os {
     use std::io::{Error, Result};
     use std::os::windows::ffi::OsStrExt as _;
     use std::os::windows::io::{AsRawHandle as _, AsRawSocket, FromRawHandle as _};
-    use std::path::Path;
+    use std::path::{Component, Path, Prefix};
     use std::ptr::null_mut;
 
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation};
@@ -62,6 +62,34 @@ mod os {
         }
         w.push(0);
         Ok(w)
+    }
+
+    /// A path for a call to Windows. They take a long one only when it is whole and has `\\?\` in front, as Rust writes it for its own calls.
+    pub(super) fn wide_path(path: &Path) -> Result<Vec<u16>> {
+        const SHORT: usize = 240; // 247 for a folder, and it is in units of Windows
+        let whole = std::path::absolute(path)?;
+        let units = wide(&whole)?;
+        if units.len() <= SHORT {
+            return wide(path);
+        }
+        let mut out = std::ffi::OsString::new();
+        match whole.components().next() {
+            Some(Component::Prefix(p)) => match p.kind() {
+                Prefix::Disk(_) => out.push(r"\\?\"),
+                Prefix::UNC(..) => {
+                    out.push(r"\\?\UNC");
+                    return wide(out).map(|mut w| {
+                        w.pop();
+                        w.extend_from_slice(&units[1..]); // one of the two in front of the server's name goes
+                        w
+                    });
+                }
+                _ => {} // it is written so already, or names a device
+            },
+            _ => return Err(std::io::ErrorKind::InvalidInput.into()),
+        }
+        out.push(whole);
+        wide(out)
     }
 
     /// Memory that Windows gave with LocalAlloc, given back at the end.
@@ -137,7 +165,7 @@ mod os {
         if me.is_empty() {
             return Err(Error::other(format!("who this user is can't be read in {mine}")));
         }
-        let (path, mut sd) = (wide(path)?, null_mut());
+        let (path, mut sd) = (wide_path(path)?, null_mut());
         // SAFETY: a text that ends with a zero; what isn't wanted may be null; the descriptor is freed by Local.
         let code = unsafe { GetNamedSecurityInfoW(path.as_ptr(), SE_FILE_OBJECT, WHAT, null_mut(), null_mut(), null_mut(), null_mut(), &mut sd) };
         if code != ERROR_SUCCESS {
@@ -156,14 +184,14 @@ mod os {
 
     /// Makes the folder `path`, for this user alone.
     pub fn create_dir(path: &Path) -> Result<()> {
-        let path = wide(path)?;
+        let path = wide_path(path)?;
         // SAFETY: a text that ends with a zero, and rights that live until the call is over.
         mine_alone("OICI", |sa| if unsafe { CreateDirectoryW(path.as_ptr(), sa) } == 0 { Err(Error::last_os_error()) } else { Ok(()) })
     }
 
     /// Makes the file `path` for this user alone, open to write and read. One that is there is an error.
     pub fn create_new(path: &Path) -> Result<File> {
-        let path = wide(path)?;
+        let path = wide_path(path)?;
         mine_alone("", |sa| {
             // Shared as Rust's own files are.
             // SAFETY: a text that ends with a zero, and rights that live until the call is over.
@@ -296,5 +324,24 @@ mod tests {
         for owner in ["SY", "BA", ME] {
             assert!(strangers(&format!("O:{owner}D:P(A;;FA;;;SY)"), ME).is_empty(), "{owner}");
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[allow(clippy::unwrap_used)]
+mod long {
+    #[test]
+    fn a_long_path_is_written_as_windows_wants_it_and_a_short_one_is_left_alone() {
+        let long = "d".repeat(250);
+        let as_text = |p: &str| String::from_utf16(&super::os::wide_path(p.as_ref()).unwrap()).unwrap();
+        for (path, written) in [
+            (r"C:\a/b".to_string(), r"C:\a/b".to_string()),
+            (format!(r"C:\a/{long}\..\{long}"), format!(r"\\?\C:\a\{long}")),
+            (format!(r"\\server\share\{long}"), format!(r"\\?\UNC\server\share\{long}")),
+            (format!(r"\\?\C:\{long}"), format!(r"\\?\C:\{long}")),
+        ] {
+            assert_eq!(as_text(&path), written + "\0", "{path}");
+        }
+        assert!(as_text(&long).starts_with(r"\\?\"), "one that isn't whole is made so");
     }
 }

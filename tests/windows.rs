@@ -10,16 +10,18 @@ mod common;
 
 struct Home {
     dir: tempfile::TempDir,
+    /// Where in it the settings are.
+    below: PathBuf,
     control: String,
 }
 
 impl Home {
     fn new() -> Self {
-        Self { dir: tempfile::tempdir().unwrap(), control: format!("127.0.0.1:{}", common::free_port()) }
+        Self { dir: tempfile::tempdir().unwrap(), below: "cfg".into(), control: format!("127.0.0.1:{}", common::free_port()) }
     }
 
     fn folder(&self) -> PathBuf {
-        self.dir.path().join("cfg")
+        self.dir.path().join(&self.below)
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -194,5 +196,29 @@ fn whoever_reads_what_start_says_through_another_shell_isnt_kept_waiting() {
         let said = String::from_utf8_lossy(&said.stdout).into_owned();
         assert!(said.contains(" started: proxy "), "{shell}: {said}");
         assert_eq!(h.run(&["status"]).0, Some(0), "{shell}: it runs on");
+    }
+}
+
+/// Rust's own calls take a path of any length. Windows' take 247 characters for a folder and 259 for a file, unless it is written in another way.
+#[test]
+fn a_settings_folder_may_have_a_long_path() {
+    for len in [230, 250, 262, 400] {
+        let mut h = Home::new();
+        while h.folder().as_os_str().len() < len {
+            let more = (len - h.folder().as_os_str().len()).clamp(2, 60);
+            h.below.push("d".repeat(more - 1));
+        }
+        let (code, said) = h.run(&["start", "--port", "0"]);
+        assert!(code == Some(0) && said.contains(" started: "), "{len}: {said}");
+        let (code, said) = h.run(&["wg", "peer", "add", "phone", "--endpoint", "192.0.2.1"]);
+        assert!(code == Some(0), "{len}: {said}");
+        fault_proxy::private::only_mine(&h.folder().join("wireguard/peers/phone.json")).unwrap();
+        assert_eq!(h.run(&["agents", "allow-writes", "on"]).0, Some(0), "{len}");
+        let (code, said) = h.run(&["stop"]);
+        assert!(code == Some(0) && said.starts_with("Stopped."), "{len}: {said}");
+        // One that is open to others is found out there too.
+        open_to_others(&h.folder(), "(OI)(CI)");
+        let (code, said) = h.run(&["start", "--port", "0"]);
+        assert!(code != Some(0) && said.contains("others may get at"), "{len}: {said}");
     }
 }

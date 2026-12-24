@@ -41,7 +41,8 @@ mod os {
     use std::path::Path;
     use std::ptr::null_mut;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{FIXED_INFO_W2KSP1, GetNetworkParams};
     use windows_sys::Win32::Networking::WinSock::{SIO_TCP_INITIAL_RTO, SOCKET, TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS, TCP_INITIAL_RTO_PARAMETERS, WSAIoctl};
     use windows_sys::Win32::Security::Authorization::{
         ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
@@ -205,6 +206,28 @@ mod os {
         // SAFETY: an open socket, a struct that lives until the call is over and its size, a place for a number; nothing goes on after the call.
         let r = unsafe { WSAIoctl(socket.as_raw_socket() as SOCKET, SIO_TCP_INITIAL_RTO, (&raw const once).cast(), size_of_val(&once) as u32, null_mut(), 0, &mut len, null_mut(), None) };
         if r == 0 { Ok(()) } else { Err(Error::last_os_error()) }
+    }
+
+    /// The first DNS server that Windows asks itself. It names those with an IPv4 address only.
+    pub fn dns_server() -> Result<Option<std::net::Ipv4Addr>> {
+        let mut len = 0u32;
+        for _ in 0..5 {
+            let mut buf = vec![0u64; (len as usize).max(size_of::<FIXED_INFO_W2KSP1>()).div_ceil(8)]; // aligned for its pointers
+            len = (buf.len() * 8) as u32;
+            // SAFETY: as much room as said. What comes back holds a text that ends with a zero, in a field of 16 bytes.
+            let code = unsafe { GetNetworkParams(buf.as_mut_ptr().cast(), &mut len) };
+            if code == ERROR_BUFFER_OVERFLOW {
+                continue; // it said how much it needs, and a network may come meanwhile
+            }
+            if code != ERROR_SUCCESS {
+                return Err(Error::from_raw_os_error(code as i32));
+            }
+            // SAFETY: filled in by the call, which said that it went well.
+            let first = unsafe { (*buf.as_ptr().cast::<FIXED_INFO_W2KSP1>()).DnsServerList.IpAddress.String };
+            let text: String = first.iter().take_while(|&&c| c != 0).map(|&c| char::from(c as u8)).collect();
+            return Ok(text.parse().ok().filter(|ip: &std::net::Ipv4Addr| !ip.is_unspecified()));
+        }
+        Err(Error::other("the list of DNS servers grows faster than it is read"))
     }
 
     /// From the system: for keys and secrets.

@@ -9,7 +9,7 @@ description = "The few calls to Windows that Rust's standard library doesn't off
 
 [target.'cfg(windows)'.dependencies]
 getrandom = "0.4.4"
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Threading"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Threading"] }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"

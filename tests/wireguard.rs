@@ -538,6 +538,36 @@ impl Drop for Opened {
     }
 }
 
+/// All phones share one socket. Windows tells it at its next read that an answer found nobody, and that must hold up nobody else.
+#[tokio::test]
+async fn phones_that_are_gone_hold_up_no_other() {
+    let dir = temp_config("gone");
+    let public = PublicKey::from(&wireguard::server_secret(&dir).unwrap());
+    let peers: Vec<_> = (0..41).map(|i| wireguard::add_peer(&dir, &format!("phone{i}")).unwrap()).collect();
+    let core = Arc::new(WgCore::new(wireguard::server_secret(&dir).unwrap(), &peers).unwrap());
+    let scope = rama::graceful::Scope::new();
+    let sessions = Sessions::new(&rules::parse("version: 1\n").unwrap(), 1, Instant::now()).unwrap();
+    let ca = Arc::new(Ca::from_pem(&ca::generate_pem("wg gone CA").unwrap()).unwrap());
+    let shared = Arc::new(Shared::new(sessions, ca, ProxyConfig { config_dir: dir.clone(), allow_private_tunnels: true, ..Default::default() }, scope.clone_weak()));
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server = socket.local_addr().unwrap();
+    tokio::spawn(wireguard::serve(socket, core, shared));
+    let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut here = Phone::new(&peers[40], public, server).await;
+    // Each says hello and is gone before it can be answered: nothing else runs meanwhile.
+    for me in &peers[..40] {
+        let mut buf = vec![0u8; 2048];
+        let TunnResult::WriteToNetwork(hello) = Tunn::new(secret_of(me), public, None, None, 7, None).encapsulate(&[], &mut buf) else { panic!("a hello") };
+        std::net::UdpSocket::bind("127.0.0.1:0").unwrap().send_to(hello, server).unwrap();
+    }
+    let began = Instant::now();
+    here.send(&tcp_packet(peers[40].address, backend.local_addr().unwrap(), 0x02, 100, 0, b"")).await;
+    here.next(Duration::from_secs(20)).await.expect("SYN-ACK");
+    let took = began.elapsed();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(took < Duration::from_secs(1), "{took:?}");
+}
+
 const LOST_PATCH: &str = "is vendor/ipstack still the one that is built? See vendor/README.md";
 
 /// The Wi-Fi is gone for a moment in the middle of a download.

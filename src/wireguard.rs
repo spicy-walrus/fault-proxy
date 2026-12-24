@@ -471,16 +471,21 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
     tcp.timeout = shared.config.silence;
     config.with_tcp_config(tcp);
     let mut stack = IpStack::new(config, TunnelDevice { inbound: in_rx, outbound: out_tx });
-    crate::log::out(format!("  wireguard dns -> {}", resolver()));
+    crate::log::out(format!("  wireguard dns -> {}", resolver().map_or_else(|| "nowhere: this computer names no DNS server, so a phone finds no host by its name".into(), |at| at.to_string())));
 
     {
         let (core, socket) = (core.clone(), socket.clone());
         tokio::spawn(async move {
             let mut buf = vec![0u8; 65_535];
             loop {
-                let Ok((n, from)) = socket.recv_from(&mut buf).await else {
-                    tokio::time::sleep(Duration::from_millis(50)).await; // passing trouble must not end every phone's tunnel
-                    continue;
+                let (n, from) = match socket.recv_from(&mut buf).await {
+                    Ok(got) => got,
+                    // Windows' word that an answer found nobody: that phone is gone, and the others wait for theirs.
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await; // passing trouble must not end every phone's tunnel
+                        continue;
+                    }
                 };
                 let r = core.receive(from, &buf[..n]);
                 for (to, d) in r.replies {
@@ -529,7 +534,8 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
             IpStackStream::Tcp(tcp) => {
                 let Some((peer, removed)) = core.owner(tcp.local_addr().ip()) else { continue };
                 if tcp.peer_addr().port() == 53 {
-                    tokio::spawn(until_removed(removed, dns_tcp(tcp, resolver(), shared.clone())));
+                    let Some(resolver) = resolver() else { continue };
+                    tokio::spawn(until_removed(removed, dns_tcp(tcp, resolver, shared.clone())));
                     continue;
                 }
                 let client = Client { source: tcp.local_addr().ip(), wireguard_peer: Some(peer), port: None };
@@ -559,11 +565,18 @@ async fn until_removed<T>(mut removed: watch::Receiver<()>, work: impl Future<Ou
 }
 
 /// The one in use now: it changes with the network, and a phone's questions must follow.
-fn resolver() -> SocketAddr {
-    dns_upstream(&std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default())
+#[cfg(unix)]
+fn resolver() -> Option<SocketAddr> {
+    Some(dns_upstream(&std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default()))
 }
 
-async fn dns(mut udp: impl AsyncRead + AsyncWrite + Unpin, resolver: impl Fn() -> SocketAddr, shared: Arc<Shared>) {
+/// None: Windows names none. No public one is taken instead: whoever runs it would see what the phone asks for, and nobody chose that.
+#[cfg(windows)]
+fn resolver() -> Option<SocketAddr> {
+    zesty_windows::dns_server().ok().flatten().map(|ip| SocketAddr::new(ip.into(), 53))
+}
+
+async fn dns(mut udp: impl AsyncRead + AsyncWrite + Unpin, resolver: impl Fn() -> Option<SocketAddr>, shared: Arc<Shared>) {
     let mut buf = vec![0u8; 4096];
     while let Ok(Ok(n)) = timeout(Duration::from_secs(10), udp.read(&mut buf)).await {
         if n == 0 {
@@ -571,7 +584,10 @@ async fn dns(mut udp: impl AsyncRead + AsyncWrite + Unpin, resolver: impl Fn() -
         }
         let query = &buf[..n];
         let answer = match dns_own_answer(query) {
-            None => ask(query, resolver()).await.map(|a| shared.names.answer(query, a)),
+            None => match resolver() {
+                Some(at) => ask(query, at).await.map(|a| shared.names.answer(query, a)),
+                None => None,
+            },
             own => own,
         };
         if let Some(a) = answer.and_then(|a| fits(query, a)) {
@@ -771,7 +787,7 @@ mod tests {
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let to = server.local_addr().unwrap();
         let (mut phone, io) = tokio::io::duplex(4096);
-        tokio::spawn(dns(io, move || to, shared.clone()));
+        tokio::spawn(dns(io, move || Some(to), shared.clone()));
         let query = a_query(host);
         phone.write_all(&query).await.unwrap();
         let mut buf = [0; 512];
@@ -1391,7 +1407,7 @@ mod tests {
         let now = Arc::new(Mutex::new(home.local_addr().unwrap()));
         let (mut phone, io) = tokio::io::duplex(4096);
         let set = now.clone();
-        tokio::spawn(dns(io, move || *set.lock().unwrap(), shared("version: 1\n")));
+        tokio::spawn(dns(io, move || Some(*set.lock().unwrap()), shared("version: 1\n")));
         // Asked over the same socket all along, as a phone may.
         for (server, answer) in [(&home, 1), (&office, 2)] {
             *now.lock().unwrap() = server.local_addr().unwrap();
@@ -1450,6 +1466,15 @@ mod tests {
             assert_eq!(ask(&mut phone, 1).await, dns_address(&query(1), shared.names.address("long.test".into()), NAMES_KEPT).unwrap(), "ours here too");
         };
         timeout(Duration::from_secs(5), async { tokio::join!(answers, asks) }).await.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dns_goes_to_a_server_that_windows_names() {
+        let out = std::process::Command::new("powershell").args(["-NoProfile", "-Command", "(Get-DnsClientServerAddress -AddressFamily IPv4).ServerAddresses"]).output().unwrap();
+        let named: Vec<String> = String::from_utf8(out.stdout).unwrap().lines().map(|l| l.trim().to_string()).collect();
+        let ours = format!("{:?}", resolver());
+        assert!(named.iter().any(|ip| ours.contains(&format!("{ip}:53"))), "not one of the {} that Windows names", named.len()); // no address of the network in a log
     }
 
     #[test]

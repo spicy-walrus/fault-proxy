@@ -60,6 +60,11 @@ pub fn folder(dir: &Path) -> std::io::Result<()> {
 /// somebody else may get at is refused: closing it could lock out whoever it is for.
 #[cfg(windows)]
 pub fn folder(dir: &Path) -> std::io::Result<()> {
+    // Before anything is made in it: one inside the settings folder is no better than that one.
+    let settings = crate::client::config_dir();
+    if dir != settings && dir.starts_with(&settings) && settings.exists() {
+        only_mine(&settings)?;
+    }
     let missing: Vec<&Path> = dir.ancestors().take_while(|d| !d.as_os_str().is_empty() && !d.exists()).collect();
     for d in missing.into_iter().rev() {
         match zesty_windows::create_dir(d) {

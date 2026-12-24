@@ -884,8 +884,8 @@ fn main() {
     begin();
 }
 
-/// Windows gives the first thread 1 MB of stack, and that is too little to read the command line in a debug build. So it all happens on one with 8 MB,
-/// as macOS and Linux give the first.
+/// Windows gives the first thread 1 MB of stack, and that is too little to read the command line in a debug build; a release build was seen to
+/// do with it. So it all happens on one with 8 MB, as macOS and Linux give the first.
 #[cfg(windows)]
 fn main() {
     let all = std::thread::Builder::new().name("main".into()).stack_size(8 << 20).spawn(begin);

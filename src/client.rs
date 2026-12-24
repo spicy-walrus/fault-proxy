@@ -618,7 +618,7 @@ mod tests {
 
     #[test]
     fn the_usual_folder_is_the_one_in_the_home_folder() {
-        let home = std::env::var_os("HOME").expect("tests have a home");
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).expect("tests have a home");
         assert_eq!(usual_dir(), Path::new(&home).join(".config/fault-proxy"));
     }
 

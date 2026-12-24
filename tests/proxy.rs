@@ -5745,7 +5745,9 @@ async fn an_unused_connection_and_one_closed_by_a_fault_are_not_abandoned() {
     let url = |path: &str| format!("https://localhost:{}{path}", h.upstream_port);
     tokio::process::Command::new(common::curl()).args(["-sk", "-m", "4", "--http2", "--parallel", "--noproxy", "", "--proxy", &format!("http://{}", h.proxy), &url("/held"), &url("/cut")]).output().await.unwrap();
     let summary = default_summary(&h);
-    assert_eq!((summary.by_outcome.get("dropped"), summary.by_outcome.get("abandoned")), (Some(&1), None), "{summary:?}"); // curl may ask again
+    // curl asks again, newer ones five times: each time both are cut.
+    assert!(summary.by_outcome.contains_key("dropped") && !summary.by_outcome.contains_key("abandoned"), "{summary:?}");
+    assert!(summary.by_outcome["dropped"] <= summary.by_outcome["failed:reset"], "one row for each: {summary:?}");
 }
 
 // ---- a changed answer, and an app that leaves [79-81] ----
@@ -6805,17 +6807,20 @@ async fn a_drip_the_app_broke_off_is_told_from_a_whole_one() {
 async fn what_came_before_the_mark_is_not_named_as_come_instead() {
     let h = harness(&format!("{TARGET}rules:\n  - {{ match: {{ path: \"/slow/{{n}}\" }}, throttle: {{ latency_ms: 500 }} }}\n"), false).await;
     let (old, new) = (get("/slow/old"), get("/slow/new"));
-    let waiting = async |n: usize| while h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap()["waiting"].as_array().map_or(0, Vec::len) < n { tokio::time::sleep(Duration::from_millis(5)).await };
+    let waiting = async |path: &str| while !h.control.ok("GET", "/v1/sessions/default/flows", None).await.unwrap()["waiting"].as_array().is_some_and(|w| w.iter().any(|w| w["path"] == path)) { tokio::time::sleep(Duration::from_millis(5)).await };
+    // The new one goes out when that was asked, not after a time: a slow machine isn't done with it by then.
+    let (go, gone) = tokio::sync::oneshot::channel();
     let look = async {
-        waiting(1).await;
+        waiting("/slow/old").await;
         let mark = h.control.ok("POST", "/v1/sessions/default/mark", None).await.unwrap()["mark"].clone();
         let ask = async || h.control.call("POST", &format!("/v1/sessions/default/flows/wait?after={mark}&timeout_ms=1"), None).await.unwrap().1["detail"].as_str().unwrap().to_string();
         let none = ask().await;
-        waiting(2).await;
+        go.send(()).unwrap();
+        waiting("/slow/new").await;
         (none, ask().await)
     };
     let later = async {
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        gone.await.unwrap();
         https(&h, &h.proxy_ca, &new).await
     };
     let (_, _, (none, some)) = tokio::join!(https(&h, &h.proxy_ca, &old), later, look);

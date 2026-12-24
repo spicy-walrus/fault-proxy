@@ -7,6 +7,7 @@
   "scripts": {
     "check": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
     "test": "node --test test/*.test.ts",
+    "page": "playwright test",
     "build": "vite build",
     "app": "tauri build --bundles app"
   },
@@ -14,6 +15,7 @@
     "@tauri-apps/api": "2.13.0"
   },
   "devDependencies": {
+    "@playwright/test": "1.66.1",
     "@sveltejs/ts-content-mapper": "0.2.1",
     "@sveltejs/vite-plugin-svelte": "7.3.3",
     "@tauri-apps/cli": "2.13.1",

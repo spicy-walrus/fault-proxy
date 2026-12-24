@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use serde::Deserialize as _;
 use serde_json::{Value, json};
-use tokio::io::AsyncBufReadExt as _;
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
 
 use crate::client::Client;
 use crate::flows::{Flow, FlowFilter};
@@ -36,9 +36,14 @@ pub async fn relay(client: impl Fn() -> Client, path: &str, mut send: impl FnMut
     let mut last = None;
     loop {
         match tokio::time::timeout(silence, client().stream(path, last)).await {
-            Ok(Ok((404, _))) => {
-                send(own("missing"));
-                return;
+            Ok(Ok((404, body))) => {
+                // Only in zesty's own words: another program may have its address by now. An older one has no such route.
+                let mut said = String::new();
+                let _ = tokio::time::timeout(silence, body.take(4096).read_to_string(&mut said)).await;
+                if ["no session ", "no route "].iter().any(|own| said.contains(own)) {
+                    send(own("missing"));
+                    return;
+                }
             }
             Ok(Ok((401, _))) => {
                 if !send(own("refused")) {
@@ -160,13 +165,13 @@ pub fn line(f: &Flow) -> String {
     let port = f.port.map(|p| format!(":{p}")).unwrap_or_default();
     let text = format!("{:>5}  {:<20} {:<7} {status:>3} {:>7} ms  {}{port}{}", f.id, f.outcome, f.method.as_deref().unwrap_or("-"), f.duration_ms, f.host, f.path.as_deref().unwrap_or_default());
     // What an app sent must not steer the terminal.
-    text.chars().map(|c| if c.is_control() { c.escape_unicode().to_string() } else { c.to_string() }).collect()
+    crate::log::tame(&text)
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::io::AsyncWriteExt as _;
 
     use super::*;
 
@@ -213,7 +218,7 @@ mod tests {
                 "HTTP/1.0 200 OK\r\n\r\nevent: flows\nid: 7\ndata: 1\n\nevent: gap\ndata: {}\n\nevent: flows\nid: 8\ndata: 2",
                 "HTTP/1.0 503 Busy\r\n\r\n",
                 "HTTP/1.0 200 OK\r\n\r\n: silent\n\n",
-                "HTTP/1.0 404 Not Found\r\n\r\n",
+                "HTTP/1.0 404 Not Found\r\n\r\n{\"detail\":\"no session phone\"}",
             ],
             99,
         )
@@ -226,8 +231,8 @@ mod tests {
     async fn whoever_reads_decides_whether_a_refused_secret_is_the_end() {
         let (told, asked) = relayed(vec!["HTTP/1.0 200 OK\r\n\r\nevent: gap\ndata: {}\n\n", "HTTP/1.0 401 Unauthorized\r\n\r\n"], 4).await;
         assert_eq!((told, asked.len()), (vec!["open".into(), "gap {}".into(), "lost".into(), "refused".into()], 2));
-        let (told, _) = relayed(vec!["HTTP/1.0 401 Unauthorized\r\n\r\n", "HTTP/1.0 404 Not Found\r\n\r\n"], 99).await;
-        assert_eq!(told, ["refused", "lost", "missing"]);
+        let (told, _) = relayed(vec!["HTTP/1.0 401 Unauthorized\r\n\r\n", "HTTP/1.0 404 Not Found\r\n\r\nsomebody else's", "HTTP/1.0 404 Not Found\r\n\r\n{\"detail\":\"no session phone\"}"], 99).await;
+        assert_eq!(told, ["refused", "lost", "lost", "missing"]);
     }
 
     #[tokio::test]

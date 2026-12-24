@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::says::{Now, Spent, Writes, says};
 use crate::rules::{
-    Action, Answer, BodyCheck, Count, Destination, Document, Expectation, Forward, HeaderMatch, Match, PathPattern, QueryMatch, Rule, WriteAllowance, climbs, host_matches,
+    Action, BodyCheck, Count, Destination, Document, Expectation, FailKind, Forward, HeaderMatch, Match, PathPattern, QueryMatch, Respond, Rule, WriteAllowance, climbs, host_matches,
 };
 
 /// What the proxy knows about a request when it asks the engine.
@@ -43,13 +43,24 @@ fn meant_for(m: &Match, req: &Request<'_>) -> bool {
     req.asks_for().is_none() || m.method.as_ref().is_some_and(|ms| ms.contains("OPTIONS"))
 }
 
+/// Whether what counts by `m` counts `req`. An app opens a WebSocket again by itself, once a second if need be: only what names one means it.
+fn counted_by(m: &Match, req: &Request<'_>) -> bool {
+    meant_for(m, req) && (req.method != WEBSOCKET || m.method.as_ref().is_some_and(|ms| ms.contains(WEBSOCKET)))
+}
+
+/// The same for a rule. One that counts nothing takes an opening like any other request.
+fn rule_for(r: &Rule, req: &Request<'_>) -> bool {
+    let counts = r.limits.times.is_some() || r.limits.after > 0 || r.limits.probability.is_some() || matches!(&r.action, Action::Respond(a) if !a.sequence.is_empty());
+    if counts { counted_by(&r.matcher, req) } else { meant_for(&r.matcher, req) }
+}
+
 /// The engine's answer.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)] // one per request, never stored in bulk
 pub enum Decision {
-    /// A rule handles it. For `respond`, `answer` is the one to send (sequences already advanced).
+    /// A rule handles it. A `respond` has only the answer to send, the next one of a `sequence`.
     /// `from_flow`: it was made from an answer, to change the next one.
-    Rule { arm: u64, rule_id: String, action: Action, answer: Option<Answer>, from_flow: bool },
+    Rule { arm: u64, rule_id: String, action: Action, from_flow: bool },
     /// No rule: forward unchanged.
     Forward,
     /// A write that a rule would send to another server (`forward.to`), which no `allow_writes` entry names. It stops
@@ -119,6 +130,8 @@ struct Armed {
     armed_at: Instant,
     matches: u64,
     hits: u64,
+    /// For `cut`: open WebSockets that it will cut, unless they end before. It is used up by those it did cut.
+    waiting: u64,
 }
 
 /// Why an armed rule passes over a request that matches it.
@@ -135,11 +148,17 @@ impl Armed {
         let host = o.host.as_deref().zip(m.host.as_deref()).is_none_or(|(a, b)| host_matches(a, b) || host_matches(b, a));
         let method = o.method.as_ref().zip(m.method.as_ref()).is_none_or(|(a, b)| methods(a).iter().any(|x| b.contains(x)));
         let path = m.path.as_deref().and_then(|p| PathPattern::parse(p).ok());
+        // Of WebSockets alone, one that counts takes none unless it names them.
+        let only_openings = m.method.as_ref().is_some_and(|ms| methods(ms).iter().all(|x| x.eq_ignore_ascii_case(WEBSOCKET)));
+        if only_openings && !rule_for(&self.rule, &Request { method: WEBSOCKET, ..Default::default() }) {
+            return false;
+        }
         matches!(self.skip(now), None | Some(Skip::After)) && host && method && self.compiled.path.as_ref().zip(path.as_ref()).is_none_or(|(a, b)| a.overlaps(b))
     }
 
-    /// Whether it keeps a write from its real backend that both it and `m` match.
+    /// Whether it keeps a write, or a WebSocket's opening, from its real backend that both it and `m` match.
     fn keeps_a_write(&self, m: &Match) -> bool {
+        let is_write = |x: &str| is_write(x) || x.eq_ignore_ascii_case(WEBSOCKET);
         let write = match (&self.rule.matcher.method, &m.method) {
             (None, None) => true,
             (Some(one), None) | (None, Some(one)) => methods(one).iter().any(|x| is_write(x)),
@@ -150,7 +169,7 @@ impl Armed {
 
     /// Whether `fail` made it, and it does more than wait: its words are false once another rule gets its requests.
     fn is_a_fault(&self) -> bool {
-        self.by_fail && (!lets_go_on(&self.rule.action) || matches!(&self.rule.action, Action::Forward(f) if f.rewrite.is_some()))
+        self.by_fail && (!lets_go_on(&self.rule.action) || is_cut(&self.rule.action) || matches!(&self.rule.action, Action::Forward(f) if f.rewrite.is_some()))
     }
 
     /// "fail-1 still answers POST /v1/payments itself."
@@ -220,6 +239,41 @@ fn parsed(body: Option<&[u8]>) -> Option<Value> {
     body.and_then(|b| serde_json::from_slice(b).ok())
 }
 
+/// The newest requests, oldest first.
+#[derive(Default)]
+struct History {
+    seen: VecDeque<Seen>,
+    /// How many it was given, those dropped since included.
+    recorded: u64,
+    /// Bytes held (approximate).
+    bytes: usize,
+}
+
+impl History {
+    /// Keeps `new` and the newest before it: at most `most`, in about `budget` bytes.
+    fn push(&mut self, new: Seen, most: usize, budget: usize) {
+        while self.seen.len() >= most || (!self.seen.is_empty() && self.bytes + new.size > budget) {
+            if let Some(old) = self.seen.pop_front() {
+                self.bytes -= old.size;
+            }
+        }
+        self.bytes += new.size;
+        self.recorded += 1;
+        self.seen.push_back(new);
+    }
+
+    /// Those given after the first `n`, as far as they are kept.
+    fn after(&self, n: u64) -> impl Iterator<Item = &Seen> {
+        let dropped = self.recorded - self.seen.len() as u64;
+        self.seen.iter().skip(n.saturating_sub(dropped) as usize)
+    }
+
+    fn clear(&mut self) {
+        self.seen.clear();
+        self.bytes = 0;
+    }
+}
+
 /// Counts the recorded requests that match, looking at each one once: `wait` asks again and again.
 pub struct Counter {
     /// The match without its body checks, which come after.
@@ -227,8 +281,8 @@ pub struct Counter {
     compiled: Compiled,
     body: Vec<BodyCheck>,
     since: Instant,
-    /// The first request not looked at yet.
-    next: u64,
+    /// How many requests were looked at, and how many WebSockets' openings.
+    looked: [u64; 2],
     /// Bodies still to check, of requests that match otherwise.
     unread: Vec<Option<Arc<[u8]>>>,
     matched: u64,
@@ -241,20 +295,20 @@ impl Counter {
         }
         let mut matcher = m.clone();
         let body = std::mem::take(&mut matcher.body);
-        Ok(Self { compiled: Compiled::new(&matcher)?, matcher, body, since, next: 0, unread: Vec::new(), matched: 0 })
+        Ok(Self { compiled: Compiled::new(&matcher)?, matcher, body, since, looked: [0; 2], unread: Vec::new(), matched: 0 })
     }
 
     /// Take in what `engine` has recorded since the last look. Quick: the engine is locked meanwhile.
     pub fn look(&mut self, engine: &Engine) {
-        let first = engine.recorded - engine.seen.len() as u64;
-        for s in engine.seen.iter().skip(self.next.saturating_sub(first) as usize).filter(|s| s.at >= self.since && meant_for(&self.matcher, &s.request()) && matches(&self.matcher, &self.compiled, &s.request())) {
+        let new = engine.seen.after(self.looked[0]).chain(engine.openings.after(self.looked[1]));
+        for s in new.filter(|s| s.at >= self.since && counted_by(&self.matcher, &s.request()) && matches(&self.matcher, &self.compiled, &s.request())) {
             if self.body.is_empty() {
                 self.matched += 1;
             } else if !s.body_dropped {
                 self.unread.push(s.body.clone());
             }
         }
-        self.next = engine.recorded;
+        self.looked = [engine.seen.recorded, engine.openings.recorded];
     }
 
     /// How many match so far. Parses the bodies taken in, so not while the engine is locked.
@@ -343,11 +397,9 @@ pub struct Engine {
     /// Each expectation with its count, kept as requests are decided (never recounted from the history, which
     /// drops old requests: a violation must not vanish because newer traffic pushed it out).
     expectations: Vec<ArmedExpectation>,
-    seen: VecDeque<Seen>,
-    /// How many requests `seen` was given, those dropped since included.
-    recorded: u64,
-    /// Bytes held by `seen` (approximate), kept under SEEN_BUDGET.
-    seen_bytes: usize,
+    seen: History,
+    /// The openings of WebSockets, apart: one that comes back every second would push out all the others within hours.
+    openings: History,
     seed: u64,
     rng: SplitMix64,
     pub write_block: bool,
@@ -363,13 +415,17 @@ pub struct Engine {
     pub rules_rev: u64,
     /// The last reset: a request that began before it is none of this run's.
     reset_at: Option<Instant>,
-    /// Requests of this session's targets since it began or was last reset: what a verdict rests on.
-    pub requests: u64,
+    /// Requests of this session's targets since it began or was last reset, and openings of WebSockets, which are not among them.
+    came: [u64; 2],
+    /// WebSockets over which the app sent something in this run: no expectation sees that.
+    pub(crate) talked: u64,
 }
 
 /// Requests kept for `wait`.
 /// shortcut: counts only see the newest SEEN_KEEP requests, within SEEN_BUDGET bytes; raise them if a test needs more.
 const SEEN_KEEP: usize = 10_000;
+/// And openings of WebSockets, within an eighth of the bytes.
+const OPENINGS_KEEP: usize = 1_000;
 /// The request history for wait and verify holds at most this many bytes per session (oldest dropped first).
 pub const SEEN_BUDGET: usize = 8 * 1024 * 1024;
 /// A request body bigger than this is kept in the history without its body (a wait on its fields won't match).
@@ -414,12 +470,35 @@ fn same_request(a: &Match, b: &Match) -> bool {
     a.host.as_deref().zip(b.host.as_deref()).is_some_and(|(a, b)| host_matches(a, b)) && rest(a) == rest(b)
 }
 
+/// The method of a WebSocket's opening. On the wire it is a `GET`, and it is judged as a read. What the app sends over the socket is a
+/// write, and has a question of its own: `Engine::may_talk`, never `may_send`.
+pub const WEBSOCKET: &str = "WEBSOCKET";
+
 /// Methods that only read: everything else is a write, for the write block and the proxy's late-write checks.
 pub const SAFE_METHODS: [&str; 3] = ["GET", "HEAD", "OPTIONS"];
 
-/// Whether `method` writes (anything but GET, HEAD and OPTIONS, in any case).
+/// Whether `method` writes (anything but GET, HEAD, OPTIONS and a WebSocket's opening, in any case).
 pub fn is_write(method: &str) -> bool {
-    !SAFE_METHODS.iter().any(|m| m.eq_ignore_ascii_case(method))
+    !SAFE_METHODS.iter().chain(&[WEBSOCKET]).any(|m| m.eq_ignore_ascii_case(method))
+}
+
+/// Headers whose method many servers take in place of the request's own, some also with `_` for `-`.
+const METHOD_HEADERS: [&str; 3] = ["x-http-method-override", "x-http-method", "x-method-override"];
+
+/// The writes that `req` names beside its own method, each with the place: in such a header, or as `_method` in its query. Whatever isn't known
+/// to only read is one.
+pub fn writes_named(req: &Request<'_>) -> Vec<(String, String)> {
+    let headers = req.headers.iter().filter(|(k, _)| METHOD_HEADERS.contains(&k.replace('_', "-").as_str()));
+    let headers = headers.flat_map(|(k, v)| v.split(',').map(move |m| (format!("header {k}"), m.trim().to_string())));
+    let text = |s: &str| crate::flows::percent_decode(s).unwrap_or_else(|_| s.into());
+    let query = req.query.unwrap_or_default().split(['&', ';']).filter_map(|p| p.split_once('=')).filter(|(k, _)| text(k).eq_ignore_ascii_case("_method"));
+    let query = query.map(|(_, m)| ("query (_method)".to_string(), text(m).trim().to_string()));
+    headers.chain(query).filter(|(_, m)| !m.is_empty() && !SAFE_METHODS.iter().any(|safe| safe.eq_ignore_ascii_case(m))).collect()
+}
+
+/// Whether a server may take `req` for a write.
+pub fn writes(req: &Request<'_>) -> bool {
+    is_write(req.method) || !writes_named(req).is_empty()
 }
 
 /// Whether a `Host` header names a host other than the one the connection was made to: a server may route by it.
@@ -434,14 +513,23 @@ fn names_another_host(req: &Request<'_>) -> bool {
 fn contacts_backend(action: &Action) -> bool {
     match action {
         Action::Respond(_) | Action::Block(_) => false,
-        Action::Fail(f) => matches!(f.kind, crate::rules::FailKind::Truncate | crate::rules::FailKind::SlowBody),
+        Action::Fail(f) => matches!(f.kind, FailKind::Truncate | FailKind::SlowBody | FailKind::Cut),
         Action::Forward(_) | Action::Throttle(_) | Action::Pass(_) => true,
     }
+}
+
+fn is_cut(action: &Action) -> bool {
+    matches!(action, Action::Fail(f) if f.kind == FailKind::Cut)
 }
 
 /// Whether a write it gets may reach its real backend.
 pub fn lets_go_on(action: &Action) -> bool {
     contacts_backend(action) && reroute(action).is_none()
+}
+
+/// `POST /v1/login on api.example.com`
+pub fn allowance(a: &crate::rules::WriteAllowance) -> String {
+    format!("{} {} on {}", methods(&a.method).join(", "), a.path, a.host.as_deref().unwrap_or("every address it reads"))
 }
 
 pub(crate) fn methods(m: &crate::rules::Methods) -> &[String] {
@@ -474,14 +562,14 @@ impl Engine {
             targets: doc.targets.clone(),
             allow_writes: Vec::new(),
             expectations: Vec::new(),
-            seen: VecDeque::new(),
-            recorded: 0,
-            seen_bytes: 0,
+            seen: History::default(),
+            openings: History::default(),
             resets: 0,
             targets_rev: crate::flows::next_change(),
             rules_rev: crate::flows::next_change(),
             reset_at: None,
-            requests: 0,
+            came: [0; 2],
+            talked: 0,
             seed,
             rng: SplitMix64(seed),
             write_block: true,
@@ -508,6 +596,18 @@ impl Engine {
     /// Whether a rule for `host` would see its requests here. Without a list of targets, the rule makes it one.
     pub fn can_target(&self, host: &str) -> bool {
         self.targets.is_empty() || self.is_target(host)
+    }
+
+    /// The rule that holds a write back, and wouldn't any more once `rule`, made from a flow, is armed: it would be replaced. Or overtaken by one
+    /// that lets the request go on: a write is always answered here, but not a WebSocket's opening that the server had refused.
+    pub fn held_by(&self, rule: &Rule, now: Instant) -> Option<&str> {
+        self.if_undone()?;
+        let unnamed = |id: Option<&str>| id.is_some_and(|id| id.starts_with(crate::change::UNNAMED));
+        let holds = |r: &&Armed| {
+            let replaced = r.from_flow && same_request(&r.rule.matcher, &rule.matcher) && (rule.id.as_deref() == Some(&r.id) || unnamed(Some(&r.id)) && unnamed(rule.id.as_deref()));
+            r.skip(now).is_none() && r.keeps_a_write(&rule.matcher) && (replaced || lets_go_on(&rule.action) && r.may_share(&rule.matcher, now))
+        };
+        self.rules.iter().find(holds).map(|r| r.id.as_str())
     }
 
     /// Arm `rule`, made from a flow, ahead of everything. It takes the place of an earlier one for the same request that has
@@ -543,7 +643,10 @@ impl Engine {
         let mut ids: Vec<String> = self.rules.iter().map(|r| r.id.clone()).collect();
         let mut next = self.next_id;
         let mut armed = Vec::new();
-        for rule in rules {
+        for mut rule in rules {
+            if is_cut(&rule.action) {
+                rule.matcher.method = Some(crate::rules::Methods::One(WEBSOCKET.into())); // it takes no others, so it needs to name none
+            }
             let compiled = Compiled::new(&rule.matcher)?;
             let id = match &rule.id {
                 Some(id) if ids.contains(id) => return Err(format!("a rule with id {id} is already armed: disarm it first")),
@@ -557,7 +660,7 @@ impl Engine {
                 }
             };
             ids.push(id.clone());
-            armed.push(Armed { id, arm: next_arm(), rule, from_flow: false, by_fail: false, by: None, compiled, armed_at: now, matches: 0, hits: 0 });
+            armed.push(Armed { id, arm: next_arm(), rule, from_flow: false, by_fail: false, by: None, compiled, armed_at: now, matches: 0, hits: 0, waiting: 0 });
         }
         let expect = expect.into_iter().map(|e| Compiled::new(&e.matcher).map(|compiled| ArmedExpectation { e, compiled, since: now, count: 0 })).collect::<Result<Vec<_>, _>>()?;
         // Everything checked: now change the engine.
@@ -608,6 +711,22 @@ impl Engine {
         }
     }
 
+    /// A WebSocket has opened that arming `arm` is to cut, or one of those is over.
+    pub fn waits(&mut self, arm: u64, open: bool) {
+        if let Some(r) = self.rules.iter_mut().find(|r| r.arm == arm) {
+            r.waiting = if open { r.waiting + 1 } else { r.waiting.saturating_sub(1) };
+            self.rules_rev = crate::flows::next_change();
+        }
+    }
+
+    /// Whether arming `arm` cuts a WebSocket now: not if it was undone, or used up by another meanwhile.
+    pub fn cuts(&mut self, arm: u64) -> bool {
+        let Some(r) = self.rules.iter_mut().find(|r| r.arm == arm && r.rule.limits.times.is_none_or(|t| r.hits < t)) else { return false };
+        r.hits += 1;
+        self.rules_rev = crate::flows::next_change();
+        true
+    }
+
     /// The arming token of armed rule `id`.
     pub fn arm_of(&self, id: &str) -> Option<u64> {
         self.rules.iter().find(|r| r.id == id).map(|r| r.arm)
@@ -627,7 +746,7 @@ impl Engine {
             let remaining = r.rule.limits.times.map(|t| t.saturating_sub(r.hits));
             let spent = match r.skip(now) {
                 _ if remaining == Some(0) => Some(Spent::UsedUp),
-                Some(Skip::Expired) => Some(Spent::Expired),
+                Some(Skip::Expired) if r.waiting == 0 => Some(Spent::Expired),
                 _ => None,
             };
             let before = if spent.is_some() { Vec::new() } else { self.rules[..i].iter().filter(|o| o.may_share(&r.rule.matcher, now)).map(|o| o.id.as_str()).collect() };
@@ -637,7 +756,7 @@ impl Engine {
                 matches: r.matches,
                 hits: r.hits,
                 remaining,
-                says: says(&r.rule, Now { left: remaining, hits: r.hits, spent, writes: self.writes(&r.rule), matches: r.matches, hosts: self.acts_on(&r.rule.matcher), before, unseen: self.unseen(&r.rule.matcher) }),
+                says: says(&r.rule, Now { left: remaining, hits: r.hits, spent, waiting: r.waiting, writes: self.writes(&r.rule), matches: r.matches, hosts: self.acts_on(&r.rule.matcher), before, unseen: self.unseen(&r.rule.matcher) }),
                 by: r.by.clone(),
                 spent: spent.is_some(),
                 real_after: if_undone.is_some(),
@@ -702,6 +821,14 @@ impl Engine {
         !self.write_block || !self.allow_writes.is_empty()
     }
 
+    /// Which writes it lets through, in words and in the document's order.
+    pub fn allowed_writes(&self) -> Vec<String> {
+        if !self.write_block {
+            return vec!["every write".into()];
+        }
+        self.allow_writes.iter().map(|(a, _)| allowance(a)).collect()
+    }
+
     /// Say who armed these.
     pub fn armed_by(&mut self, ids: &[String], by: Option<&str>) {
         for r in self.rules.iter_mut().filter(|r| ids.contains(&r.id)) {
@@ -712,6 +839,11 @@ impl Engine {
     /// The rules as armed, with where each stands.
     pub fn armed_rules(&self) -> Vec<(RuleStatus, Rule)> {
         self.rules().into_iter().zip(self.rules.iter().map(|r| r.rule.clone())).collect()
+    }
+
+    /// How many rules there are, used-up ones included. `rules` compares each with all before it: not for somebody who asks every second.
+    pub fn rule_count(&self) -> usize {
+        self.rules.len()
     }
 
     /// How many rules can still handle a request.
@@ -726,7 +858,7 @@ impl Engine {
         let mut out = Vec::new();
         let new_targets: Vec<&String> = doc.targets.iter().filter(|t| !self.targets.iter().any(|x| x.eq_ignore_ascii_case(t))).collect();
         if !new_targets.is_empty() {
-            out.push(format!("targets not applied: {new_targets:?} (a running session keeps its own: add one with `fault-proxy --session={name} read HOST`)"));
+            out.push(format!("targets not applied: {new_targets:?} (a running session keeps its own: add one with `zesty-fault-proxy --session={name} read HOST`)"));
         }
         if !doc.allow_writes.is_empty() {
             out.push("allow_writes not applied (a running session keeps its write allowances; create the session with this document to use them)".into());
@@ -794,15 +926,27 @@ impl Engine {
         self.rules.iter().rposition(|r| (r.is_a_fault() || any && r.keeps_a_write(m)) && r.may_share(m, now)).map_or(0, |i| i + 1)
     }
 
-    /// The rules before `place` that may get a request `m` matches, in words, and whether one of them gets them all.
+    /// The rules before `place` that may get a request `m` matches, in words, and whether the last of them gets all that are left: whatever
+    /// stands behind that one gets none.
     pub fn ahead(&self, m: &Match, place: usize, now: Instant) -> (Vec<String>, bool) {
-        let ahead: Vec<&Armed> = self.rules[..place.min(self.rules.len())].iter().filter(|r| r.may_share(m, now)).collect();
-        let all = |r: &&Armed| {
+        let reads = m.method.as_ref().is_some_and(|ms| methods(ms).iter().all(|x| !is_write(x)));
+        let all = |r: &Armed| {
             let o = &r.rule.matcher;
-            *o == Match { host: o.host.clone(), path: Some("/**".into()), ..Default::default() } && r.rule.limits == Default::default()
+            *o == Match { host: o.host.clone(), path: o.path.clone(), method: o.method.clone(), ..Default::default() }
+                && r.rule.limits == Default::default()
+                && (reads || !lets_go_on(&r.rule.action)) // else a write that the session blocks passes it by
+                && o.path.as_deref().is_none_or(|p| p == "/**" || Some(p) == m.path.as_deref())
+                && o.method.as_ref().is_none_or(|ours| m.method.as_ref().is_some_and(|ms| methods(ms).iter().all(|x| ours.contains(x))))
                 && o.host.as_deref().is_none_or(|h| m.host.as_deref().is_some_and(|x| host_matches(h, x)))
         };
-        (ahead.iter().map(|r| r.stays()).collect(), ahead.iter().any(all))
+        let mut words = Vec::new();
+        for r in self.rules[..place.min(self.rules.len())].iter().filter(|r| r.may_share(m, now)) {
+            words.push(r.stays());
+            if all(r) {
+                return (words, true);
+            }
+        }
+        (words, false)
     }
 
     /// Arm `rule` as the `place`th. `by_fail`: `fail` made it, and has said how long it holds.
@@ -879,7 +1023,7 @@ impl Engine {
     /// Whether `req` may go on to its real backend: anything but a write, or a write an `allow_writes` entry lets
     /// through. The host needn't be a target of this session: another one may have had it decrypted.
     pub fn may_send(&self, req: &Request<'_>) -> bool {
-        !self.write_block || !is_write(req.method) || self.granted(req, |host| host.is_none_or(|h| host_matches(h, req.host))) && !names_another_host(req)
+        !self.write_block || !writes(req) || self.each_granted(req, |host| host.is_none_or(|h| host_matches(h, req.host))) && !names_another_host(req)
     }
 
     /// Why no `allow_writes` entry covers `req`, whatever it names.
@@ -891,10 +1035,40 @@ impl Engine {
         }
     }
 
+    /// The line of a rules file that lets `req` go to `host`, and nothing to another path. `Err`: why there is none.
+    pub fn to_allow(req: &Request<'_>, host: &str) -> Result<String, &'static str> {
+        if let Some(why) = Self::never_granted(req) {
+            return Err(why);
+        }
+        if req.path.contains(['*', '{', '}']) {
+            return Err("No entry can name this path alone, as it holds a sign that stands for other paths there.");
+        }
+        let quoted = |text: &str| serde_json::Value::from(text).to_string(); // as YAML reads it too, whatever is in it
+        let method = if req.method.bytes().all(|b| b.is_ascii_uppercase()) { req.method.into() } else { quoted(req.method) };
+        Ok(format!("allow_writes: [{{ host: {}, method: {method}, path: {} }}]", quoted(host), quoted(req.path)))
+    }
+
     /// Whether a rule may send `req` to `to` instead: a write needs an entry with that host written out. One for the real
     /// host, for any, or with a wildcard was not written with this server in mind, and a rule can be armed long after the entry.
     fn may_send_to(&self, req: &Request<'_>, to: &Destination) -> bool {
-        !self.write_block || !is_write(req.method) || self.granted(req, |host| names_server(host, to))
+        !self.write_block || !writes(req) || self.each_granted(req, |host| names_server(host, to))
+    }
+
+    /// Whether an entry covers each write that a server may take `req` for.
+    fn each_granted(&self, req: &Request<'_>, host: impl Fn(Option<&str>) -> bool) -> bool {
+        let named = writes_named(req);
+        let mut each = Some(req.method).filter(|m| is_write(m)).into_iter().chain(named.iter().map(|(_, m)| m.as_str()));
+        each.all(|method| self.granted(&Request { method, ..req.clone() }, &host))
+    }
+
+    /// Whether the app may send over the WebSocket that `opening` opened. Always a write, so an entry must name `WEBSOCKET`. `to`: the
+    /// server that a rule sent it to.
+    pub fn may_talk(&self, opening: &Request<'_>, to: Option<&Destination>) -> bool {
+        !self.write_block
+            || match to {
+                Some(to) => self.granted(opening, |host| names_server(host, to)),
+                None => self.granted(opening, |host| host.is_none_or(|h| host_matches(h, opening.host))) && !names_another_host(opening),
+            }
     }
 
     fn granted(&self, req: &Request<'_>, host: impl Fn(Option<&str>) -> bool) -> bool {
@@ -927,14 +1101,14 @@ impl Engine {
         if self.before_reset(now) {
             return;
         }
-        self.requests += 1;
+        self.came[usize::from(req.method == WEBSOCKET)] += 1;
         for x in &mut self.expectations {
             // A request that started before the expectation was armed (or last reset) is not its to count, even if
             // its upload finished after: the same lower bound `wait` uses.
             let Some(after) = now.checked_duration_since(x.since) else { continue };
             let in_window = x.e.within_ms.is_none_or(|w| after <= Duration::from_millis(w));
             let has_keys = x.e.body_keys.is_empty() || req.body.and_then(Value::as_object).is_some_and(|o| x.e.body_keys.iter().all(|k| o.contains_key(k)));
-            if in_window && has_keys && meant_for(&x.e.matcher, req) && matches(&x.e.matcher, &x.compiled, req) {
+            if in_window && has_keys && counted_by(&x.e.matcher, req) && matches(&x.e.matcher, &x.compiled, req) {
                 x.count += 1;
             }
         }
@@ -947,14 +1121,7 @@ impl Engine {
             + req.query.map_or(0, str::len)
             + headers.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
             + body.as_ref().map_or(0, |b| b.len().max(req.body_len));
-        while self.seen.len() >= SEEN_KEEP || (!self.seen.is_empty() && self.seen_bytes + size > SEEN_BUDGET) {
-            if let Some(old) = self.seen.pop_front() {
-                self.seen_bytes -= old.size;
-            }
-        }
-        self.seen_bytes += size;
-        self.recorded += 1;
-        self.seen.push_back(Seen {
+        let new = Seen {
             size,
             host: req.host.to_ascii_lowercase(),
             method: req.method.to_ascii_uppercase(),
@@ -965,7 +1132,12 @@ impl Engine {
             body_dropped: body.is_none() && (req.body.is_some() || req.body_len as u64 > crate::rules::MAX_TRUNCATE_AFTER),
             body,
             at: now,
-        });
+        };
+        if req.method == WEBSOCKET {
+            self.openings.push(new, OPENINGS_KEEP, SEEN_BUDGET / 8);
+        } else {
+            self.seen.push(new, SEEN_KEEP, SEEN_BUDGET);
+        }
     }
 
     /// Decide what happens to `req`, and record it.
@@ -977,7 +1149,7 @@ impl Engine {
         for i in 0..self.rules.len() {
             let r = &self.rules[i];
             let to = reroute(&r.rule.action);
-            if !meant_for(&r.rule.matcher, req) || !matches(&r.rule.matcher, &r.compiled, req) || (write_blocked && to.is_none() && contacts_backend(&r.rule.action)) {
+            if !rule_for(&r.rule, req) || !matches(&r.rule.matcher, &r.compiled, req) || (write_blocked && to.is_none() && contacts_backend(&r.rule.action)) {
                 continue;
             }
             let probability = r.rule.limits.probability;
@@ -1001,21 +1173,21 @@ impl Engine {
                 return Decision::NotAllowedThere { arm: r.arm, rule_id: r.id.clone(), host: to.host };
             }
             let r = &mut self.rules[i];
-            r.hits += 1;
-            let answer = match &r.rule.action {
+            r.hits += u64::from(!is_cut(&r.rule.action)); // that counts when it cuts: `cuts`
+            let action = match &r.rule.action {
                 Action::Respond(resp) if !resp.sequence.is_empty() => {
                     let idx = (r.hits as usize - 1).min(resp.sequence.len() - 1); // the last entry repeats
-                    Some(resp.sequence[idx].clone())
+                    Action::Respond(Respond { answer: resp.sequence[idx].clone(), sequence: Vec::new() })
                 }
-                Action::Respond(resp) => Some(resp.answer.clone()),
-                _ => None,
+                action => action.clone(),
             };
-            return Decision::Rule { arm: r.arm, rule_id: r.id.clone(), action: r.rule.action.clone(), answer, from_flow: r.from_flow };
+            return Decision::Rule { arm: r.arm, rule_id: r.id.clone(), action, from_flow: r.from_flow };
         }
-        if write_blocked {
-            return Decision::Blocked;
+        // A browser's question before a write that its address names (`_method`) can still be answered here.
+        match req.asks_for().map_or(Decision::Forward, |method| self.answer_question(req, method, now)) {
+            Decision::Forward if write_blocked => Decision::Blocked,
+            decision => decision,
         }
-        req.asks_for().map_or(Decision::Forward, |method| self.answer_question(req, method, now))
     }
 
     /// What happens to a request that this session's rules don't judge, as another session had its host decrypted.
@@ -1047,7 +1219,7 @@ impl Engine {
             let sure = seen == r.rule.matcher && limits.probability.is_none_or(|p| p >= 1.0) && limits.times.is_none() && limits.window_ms.is_none();
             if sure && !here && !ends_here && let Some(to) = to {
                 let action = Action::Forward(Forward { to: Some(to.to_string()), ..Default::default() });
-                return Decision::Rule { arm: r.arm, rule_id: r.id.clone(), action, answer: None, from_flow: false };
+                return Decision::Rule { arm: r.arm, rule_id: r.id.clone(), action, from_flow: false };
             }
             (ends_here, may_go) = (ends_here || here, may_go || !here);
             if sure {
@@ -1079,7 +1251,7 @@ impl Engine {
             });
         };
         // The history and the flow row share the request's exact start.
-        let mut kept = self.seen.iter().filter(|s| Some(s.at) == f.started && s.host.eq_ignore_ascii_case(&f.host) && s.method.eq_ignore_ascii_case(method) && s.path == *path);
+        let mut kept = self.seen.after(0).chain(self.openings.after(0)).filter(|s| Some(s.at) == f.started && s.host.eq_ignore_ascii_case(&f.host) && s.method.eq_ignore_ascii_case(method) && s.path == *path);
         let (Some(s), None) = (kept.next(), kept.next()) else {
             return Err(format!("the request of flow {} is not kept: it is too old (the newest 10,000 or about 8 MB stay), or this session didn't target its host then", f.id));
         };
@@ -1109,6 +1281,8 @@ impl Engine {
             let to = reroute(&r.rule.action);
             let verdict = if !meant_for(&r.rule.matcher, req) {
                 "not asked: a browser's question meets only rules that name OPTIONS".into()
+            } else if !rule_for(&r.rule, req) {
+                format!("not asked: it counts, and only a rule that names method {WEBSOCKET} counts one")
             } else if !failed.is_empty() {
                 format!("no match: {}", failed.iter().map(|field| mismatch(field, &r.rule.matcher, req)).collect::<Vec<_>>().join(", "))
             } else if write_blocked && to.is_none() && contacts_backend(&r.rule.action) {
@@ -1183,9 +1357,29 @@ impl Engine {
         before - self.expectations.len()
     }
 
+    pub fn drop_all_expectations(&mut self) {
+        self.expectations.clear();
+    }
+
     /// Every expectation's count, and whether it passes.
     pub fn verify(&self) -> Vec<ExpectationResult> {
         self.checks().map(|(e, count)| ExpectationResult { name: e.name.clone(), count, wanted: e.count, passed: e.count.accepts(count) }).collect()
+    }
+
+    /// What the verdict rests on: how many requests came since the session began or was last reset. A WebSocket's opening counts only
+    /// for an expectation that names one. With several expectations, the number for the one that has the fewest.
+    pub fn requests(&self) -> u64 {
+        let [requests, openings] = self.came;
+        let could_count = |(e, _): (&Expectation, _)| match &e.matcher.method {
+            Some(ms) if ms.contains(WEBSOCKET) => openings + if methods(ms).len() > 1 { requests } else { 0 },
+            _ => requests,
+        };
+        self.checks().map(could_count).min().unwrap_or(requests)
+    }
+
+    /// What a verdict says nothing of, though the app may have written something: a check for no payment passes all the same.
+    pub fn unchecked(&self) -> Option<String> {
+        (self.talked > 0).then(|| format!("The app sent messages over {} allowed WebSocket{}, and no expectation checks those.", self.talked, if self.talked == 1 { "" } else { "s" }))
     }
 
     /// How many recorded requests match `m` now.
@@ -1200,14 +1394,16 @@ impl Engine {
         self.resets += 1;
         self.reset_at = Some(now);
         self.rules_rev = crate::flows::next_change();
-        self.requests = 0;
+        self.came = [0; 2];
+        self.talked = 0;
         self.rng = SplitMix64(self.seed);
         self.seen.clear();
-        self.seen_bytes = 0;
+        self.openings.clear();
         self.last_armed = now;
         for r in &mut self.rules {
             r.matches = 0;
             r.hits = 0;
+            r.waiting = 0;
             r.armed_at = now;
         }
         for x in &mut self.expectations {

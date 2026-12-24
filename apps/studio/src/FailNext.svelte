@@ -4,6 +4,7 @@
   import { MAYBE, holds, promise, template, type Armed, type Check, type Fault, type Problem, type Wanted } from "./fault.ts";
   import Icon from "./Icon.svelte";
   import { STATUSES } from "./flows.ts";
+  import { isSocket } from "./socket.ts";
 
   interface Props {
     /** One with a method and a path. */
@@ -24,7 +25,10 @@
 
   // svelte-ignore state_referenced_locally (the sheet is made anew for each request)
   const { id, host, method, path: seen } = flow;
-  let kind = $state<Exclude<Fault["kind"], "answer">>("error");
+  // svelte-ignore state_referenced_locally
+  const socket = isSocket(flow);
+  let kind = $state<Exclude<Fault["kind"], "answer">>(socket ? "cut" : "error");
+  let cut = $state(3000);
   let status = $state(503);
   let ms = $state(5000);
   let path = $state(template(seen!));
@@ -34,15 +38,24 @@
   let problem = $state<Problem>();
   let busy = $state(false);
 
-  const fault = $derived<Fault>(kind === "error" ? { kind, status } : kind === "slow" ? { kind, ms } : { kind });
+  const fault = $derived<Fault>(kind === "error" ? { kind, status } : kind === "slow" ? { kind, ms } : kind === "cut" ? { kind, ms: cut } : { kind });
   const edited = $derived(path.trim() !== template(seen!));
   const held = $derived(holds({ method: method!, fault }));
   const wanted = $derived<Wanted>({ host, method: method!, path: path.trim(), once: once && !held, fault });
   const over = $derived(ended || problem === "ended");
-  const will = $derived(now === undefined ? undefined : promise(wanted, now, edited));
+  // What a cut does, or why it can't be armed, zesty says itself (`Preview` in main.rs). null: it didn't.
+  let said = $state.raw<{ says: string; possible: boolean } | null>();
+  $effect(() => {
+    if (!socket) return;
+    let last = true;
+    said = undefined; // what stands there is always of the choice that "Arm it" would arm
+    invoke<{ says: string; possible: boolean }>("preview", { session, wanted }).then(note => last && ([said, problem] = [note, undefined]), (why: Problem) => last && ([said, problem] = [null, why]));
+    return () => (last = false);
+  });
+  const will = $derived(socket ? (said === undefined ? undefined : { text: said?.says ?? "zesty can’t say what this would do.", after: "", write: undefined, possible: !!said?.possible }) : now === undefined ? undefined : promise(wanted, now, edited));
 
   // svelte-ignore state_referenced_locally
-  invoke<Check>("check", { session, flow: id, rule: null }).then(
+  if (!socket) invoke<Check>("check", { session, flow: id, rule: null }).then(
     check => (now = check.explained),
     (why: Problem) => ((now = null), why === "ended" && (problem = why)),
   );
@@ -64,6 +77,15 @@
 </script>
 
 <form onsubmit={arm}>
+  {#if socket}
+    <label class="often">
+      It is cut
+      <select bind:value={cut} {@attach (first: HTMLSelectElement) => first.focus()}>
+        <option value={0}>as soon as it opens</option>
+        {#each [3, 10, 60] as s (s)}<option value={s * 1000}>{s} seconds after it opens</option>{/each}
+      </select>
+    </label>
+  {:else}
   <fieldset>
     <legend>What goes wrong</legend>
     <label><input type="radio" bind:group={kind} value="error" {@attach (first: HTMLInputElement) => first.focus()} /> An error</label>
@@ -80,6 +102,7 @@
     {/if}
     <label><input type="radio" bind:group={kind} value="no_connection" /> No connection</label>
   </fieldset>
+  {/if}
 
   <label class="stack">
     Path on {host}
@@ -107,7 +130,8 @@
       <p>{WHY.ended}</p>
     {:else if will}
       <p>{will.text}</p>
-      <p>{will.after}</p>
+      {#if will.after}<p>{will.after}</p>{/if}
+      {#if flow.outcome === "blocked" && socket}<p>This session blocks what your app sends. If it sends something before the cut, its WebSocket ends there, and nothing is cut. Allow it first.</p>{/if}
     {:else}
       <p>Asking zesty…</p>
     {/if}

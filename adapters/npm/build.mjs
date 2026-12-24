@@ -1,7 +1,7 @@
 // Makes dist/, the folder that goes to npm: JavaScript and types, as Node runs no TypeScript from node_modules. This folder's
-// own package.json keeps pointing at src/, so a checkout needs no build.
+// own package.json keeps pointing at src/, so a checkout needs no build. Until 0.8 also dist-old/: the same under the old name.
 import { execFileSync } from "node:child_process";
-import { copyFileSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 process.chdir(fileURLToPath(new URL(".", import.meta.url)));
@@ -18,3 +18,9 @@ writeFileSync("dist/package.json", JSON.stringify({
 }, null, 2) + "\n");
 copyFileSync("README.md", "dist/README.md");
 for (const name of ["LICENSE-MIT", "LICENSE-APACHE"]) copyFileSync(`../../${name}`, `dist/${name}`);
+
+const old = "@spicy-walrus/fault-proxy"; // old name
+rmSync("dist-old", { recursive: true, force: true });
+cpSync("dist", "dist-old", { recursive: true });
+writeFileSync("dist-old/package.json", readFileSync("dist/package.json", "utf8").replace(`"name": "${published.name}"`, `"name": "${old}"`));
+writeFileSync("dist-old/README.md", `**This package is called [${published.name}](https://www.npmjs.com/package/${published.name}) now.** The old name gets the same versions until 0.8.\n\n` + readFileSync("README.md", "utf8"));

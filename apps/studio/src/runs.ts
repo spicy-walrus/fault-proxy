@@ -8,12 +8,17 @@ export const title = (h: RunHeader) => h.label ?? "Without a title";
 /** How many of its connections zesty didn't read. A write in one is in no check. undefined: the run is from before 0.5.2, and doesn't say it by its head alone. */
 const unread = (h: RunHeader, flows?: SavedFlow[]) => h.unread ?? (flows?.length === h.total ? flows.filter(f => f.method === null).length : undefined);
 
+const sockets = (h: RunHeader) => `messages over ${n(h.talked ?? 0, "WebSocket")}`;
+
+/** What the verdict says nothing of, though it may be the payment that a check is for. Empty: there is nothing. */
+export const talked = (h: RunHeader) => h.talked ? `The app sent ${sockets(h).replace("WebSocket", "allowed WebSocket")}, and no check sees those.` : "";
+
 /** What there was: only what zesty read is a request. */
 export function counted(h: RunHeader, flows?: SavedFlow[]): string {
   const passed = unread(h, flows);
   if (passed === undefined) return n(h.total, "request or connection", "requests or connections");
   const read = h.total - passed;
-  return `${read ? n(read, "request") : "no request"}${passed ? `, ${n(passed, "connection")} not read` : ""}`;
+  return `${read ? n(read, "request") : "no request"}${h.talked ? `, ${sockets(h)}` : ""}${passed ? `, ${n(passed, "connection")} not read` : ""}`;
 }
 
 /** The verdict in a word, and its sign. Checks for 0 of something also pass when zesty read nothing. */
@@ -68,9 +73,10 @@ export function armed(rule: SavedRule, names: boolean): string {
   return `${first} ${many ? more : one}${limits}.`;
 }
 
-/** The path of `flow`: that of its rule, as somebody wrote it. zesty keeps no real paths in a run, only which are the same. */
-export function path(flow: SavedFlow, rules: SavedRule[]): string {
-  const known = flow.rule === null ? null : rules[flow.rule - 1]?.match.path;
+/** The path of `flow`: that of its rule, as somebody wrote it, or of a rule that handled the same path in `flows`. zesty keeps no real paths in a run, only which are the same. */
+export function path(flow: SavedFlow, rules: SavedRule[], flows: SavedFlow[]): string {
+  const named = (f: SavedFlow) => (f.rule === null ? null : rules[f.rule - 1]?.match.path);
+  const known = named(flow) ?? (flow.path && flows.filter(f => f.path === flow.path).map(named).find(Boolean));
   return known ?? flow.path?.replace(/^\/p(\d+)$/, "path $1") ?? "—";
 }
 
@@ -86,22 +92,26 @@ export function ticket(run: SavedRun): string {
   const failed = checks.filter(c => !c.passed);
   const at = new Date(h.started_ms);
   const day = `${at.toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" })}, ${at.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}`;
-  const handled = flows.filter(f => f.rule !== null);
+  // What a rule handled, the same request again without it, and what was blocked or failed.
+  const again = new Set(flows.filter(f => f.rule !== null).map(f => f.path));
+  const telling = (f: SavedFlow) => f.rule !== null || again.has(f.path) || f.outcome === "blocked" || f.status === null || f.status >= 400;
+  const handled = flows.filter(f => f.method !== null && telling(f));
   const shown = handled.slice(0, LINES);
   const more = handled.length - shown.length;
-  const others = flows.filter(f => f.rule === null && f.method !== null).length;
+  const others = flows.filter(f => f.method !== null && !telling(f)).length;
   const passed = unread(h, flows);
   // zesty keeps the newest 10,000 of them.
   const gone = h.total - flows.length;
-  const rest = [more && `${more.toLocaleString("en")} more that a rule handled`, others && (handled.length ? n(others, "other request") : `${n(others, "request")} that no rule handled`), gone > 0 && `${n(gone, "earlier one")} that the run doesn't keep`].filter(Boolean).join(", and ");
+  const rest = [more && `${more.toLocaleString("en")} more like these`, others && (handled.length ? n(others, "other request") : `${n(others, "request")} that no rule handled`), gone > 0 && `${n(gone, "earlier one")} that the run doesn't keep`].filter(Boolean).join(", and ");
   const blocks = [
     [`${h.label ?? "Run without a title"}: ${!checks.length ? "no checks" : failed.length ? `${failed.length} of ${n(checks.length, "check")} failed` : `${n(checks.length, "check")} ${verdict({ ...h, verdict: "pass" }, flows).word}`}`, `${day}, zesty ${h.daemon_version}, ${counted(h, flows)}`],
     [
       ...[...failed, ...checks.filter(c => c.passed)].map(c => `${c.passed ? "passed" : "FAILED"}  ${c.name.replace(/\s+/g, " ")}: wanted ${wanted(c.expected, c.within_ms)}, was ${c.count}`),
+      ...(checks.length && h.talked ? [talked(h)] : []),
       ...(checks.length && passed !== 0 ? ["The checks know nothing of what zesty didn't read."] : []),
     ],
     rules.map(r => `${armed(r, false)} Used ${n(r.hits, "time")}.`),
-    [...shown.map(f => `${since(f.at_ms)}  ${f.method ?? "—"} ${template(path(f, rules))}  ${f.status ?? "no answer"}  ${f.outcome}`), ...(rest ? [`${shown.length ? "and " : ""}${rest}`] : [])],
+    [...shown.map(f => `${since(f.at_ms)}  ${f.method ?? "—"} ${template(path(f, rules, flows))}  ${f.status ?? "no answer"}  ${f.outcome}`), ...(rest ? [`${shown.length ? "and " : ""}${rest}`] : [])],
     ["What went over the network, as zesty saw it. It can't tell what the screen showed."],
   ];
   return blocks.filter(b => b.length).map(b => b.join("\n")).join("\n\n");

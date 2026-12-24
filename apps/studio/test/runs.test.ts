@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { SavedRun } from "../../../adapters/npm/src/contract.ts";
-import { armed, counted, path, ticket, title, verdict, wanted, none } from "../src/runs.ts";
+import { armed, counted, path, talked, ticket, title, verdict, wanted, none } from "../src/runs.ts";
 
 const pay = { host: "api.example.com", path: "/v1/accounts/1234567/payments", path_regex: null, methods: ["POST"], headers: false, query: false, body: false };
 const flow = (id: number, more = {}) => ({ id, at_ms: id * 900, host: "h1.invalid", port: null, method: "POST", path: "/p1", status: 402, outcome: "served", rule: 1, duration_ms: 0, ...more });
@@ -37,7 +37,12 @@ test("a long run stays a short text, and one without checks or title says so", (
   const long = ticket({ ...run, header: { ...run.header, label: null, verdict: null, total: 12_000 }, checks: [], flows: Array.from({ length: 50 }, (_, i) => flow(i + 1)) });
   assert.match(long, /^Run without a title: no checks\n/);
   assert.equal(long.split("\n").filter(l => l.includes("served")).length, 20);
-  assert.match(long, /\nand 30 more that a rule handled, and 11,950 earlier ones that the run doesn't keep\n/);
+  assert.match(long, /\nand 30 more like these, and 11,950 earlier ones that the run doesn't keep\n/);
+});
+
+test("a ticket names what somebody would ask about: the app's second try, a write that zesty blocked, an error of the API's own", () => {
+  const more = [flow(5, { status: 200, outcome: "forwarded", rule: null }), flow(6, { path: "/p3", status: 403, outcome: "blocked", rule: null }), flow(7, { method: "GET", path: "/p4", status: 500, outcome: "forwarded", rule: null }), gone(8)];
+  assert.match(ticket({ ...run, flows: [...run.flows, ...more] }), /\n0:04\.5  POST \/v1\/accounts\/\{id\}\/payments  200  forwarded\n0:05\.4  POST path 3  403  blocked\n0:06\.3  GET path 4  500  forwarded\nand 1 other request\n/);
 });
 
 const passed = { ...run.header, verdict: "pass" as const };
@@ -56,10 +61,24 @@ test("a connection that wasn't read is no request, and stands wherever the numbe
   assert.equal(counted({ ...passed, total: 3, unread: 3 }), "no request, 3 connections not read");
   assert.equal(counted(passed), "4 requests");
   const none = { ...run.checks[0]!, name: "No payment\nwent out", expected: 0, count: 0 };
-  const text = ticket({ ...run, header: { ...passed, total: 2, unread: 1 }, checks: [none], rules: [], flows: [flow(1, { method: "GET", rule: null }), gone(2)] });
+  const text = ticket({ ...run, header: { ...passed, total: 2, unread: 1 }, checks: [none], rules: [], flows: [flow(1, { method: "GET", status: 200, rule: null }), gone(2)] });
   assert.match(text, /^Payment is declined: 1 check passed\n.*, 1 request, 1 connection not read\n/);
   assert.match(text, /\npassed  No payment went out: wanted 0, was 0\nThe checks know nothing of what zesty didn't read\.\n/);
   assert.match(text, /\n1 request that no rule handled\n/);
+});
+
+test("what an app sent over an allowed WebSocket is in no check, and the run says so wherever its verdict stands", () => {
+  const paid = { ...run.checks[0]!, name: "No payment went out", expected: 0, count: 0 };
+  const live = flow(1, { method: "WEBSOCKET", status: 101, outcome: "websocket-closed", rule: null });
+  const one = { ...passed, total: 1, talked: 1 };
+  assert.equal(counted(one), "1 request, messages over 1 WebSocket");
+  assert.equal(counted({ ...one, talked: 2, total: 3, unread: 1 }), "2 requests, messages over 2 WebSockets, 1 connection not read");
+  assert.equal(talked(one), "The app sent messages over 1 allowed WebSocket, and no check sees those.");
+  assert.match(ticket({ ...run, header: one, checks: [paid], rules: [], flows: [live] }), /\npassed  No payment went out: wanted 0, was 0\nThe app sent messages over 1 allowed WebSocket, and no check sees those\.\n/);
+  for (const none of [passed, { ...passed, talked: 0 }]) {
+    assert.equal(talked(none), "");
+    assert.doesNotMatch(counted(none) + ticket({ ...run, header: none }), /WebSocket/);
+  }
 });
 
 test("a run from before 0.5.2 says only what it knows", () => {
@@ -73,10 +92,10 @@ test("a run from before 0.5.2 says only what it knows", () => {
 });
 
 test("a long run counts apart what a rule handled and doesn't list", () => {
-  const long = ticket({ ...run, header: { ...run.header, total: 30 }, flows: [...Array.from({ length: 25 }, (_, i) => flow(i + 1)), ...Array.from({ length: 5 }, (_, i) => flow(i + 26, { rule: null }))] });
-  assert.match(long, /\nand 5 more that a rule handled, and 5 other requests\n/);
+  const long = ticket({ ...run, header: { ...run.header, total: 30 }, flows: [...Array.from({ length: 25 }, (_, i) => flow(i + 1)), ...Array.from({ length: 5 }, (_, i) => flow(i + 26, { path: "/p2", status: 200, rule: null }))] });
+  assert.match(long, /\nand 5 more like these, and 5 other requests\n/);
   const all = { ...run, header: { ...run.header, total: 5000 }, flows: Array.from({ length: 5000 }, (_, i) => flow(i + 1)) };
-  assert.match(ticket(all), /\nand 4,980 more that a rule handled\n/);
+  assert.match(ticket(all), /\nand 4,980 more like these\n/);
 });
 
 test("the ticket says it too when nothing was seen", () => {
@@ -111,9 +130,11 @@ test("a rule's sentence has its limits, and a row of answers is no null", () => 
 });
 
 test("a request has its rule's path, as zesty keeps no real ones", () => {
-  assert.equal(path(run.flows[0]!, run.rules), "/v1/accounts/1234567/payments");
-  assert.equal(path(run.flows[3]!, run.rules), "path 2");
-  assert.equal(path(flow(9, { path: null }) as never, []), "—");
+  assert.equal(path(run.flows[0]!, run.rules, run.flows), "/v1/accounts/1234567/payments");
+  assert.equal(path(run.flows[3]!, run.rules, run.flows), "path 2");
+  // The app asks again after the fault: the same path, though no rule had it.
+  assert.equal(path(flow(5, { rule: null }) as never, run.rules, run.flows), "/v1/accounts/1234567/payments");
+  assert.equal(path(flow(9, { path: null }) as never, [], []), "—");
 });
 
 test("an empty list says whether there are none, or none that can be read", () => {

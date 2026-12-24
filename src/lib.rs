@@ -1,9 +1,11 @@
-//! fault-proxy: everything but the command line itself. The desktop app uses it too, as a client.
+//! zesty-fault-proxy: everything but the command line itself. The desktop app uses it too, as a client.
 
 #![deny(clippy::print_stdout, clippy::print_stderr)] // the daemon runs this: a print waits for its reader, `log` doesn't
 
+pub mod agents;
 pub mod body;
 pub mod ca;
+pub mod carry;
 pub mod ca_page;
 pub mod capture;
 pub mod change;
@@ -33,4 +35,5 @@ pub mod sniff;
 pub mod start;
 pub mod upstream;
 pub mod wireguard;
+pub mod ws;
 pub mod yaml;

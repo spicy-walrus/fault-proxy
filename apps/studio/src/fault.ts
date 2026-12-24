@@ -1,8 +1,9 @@
 import type { Flow, FlowExplained, RuleStatus } from "../../../adapters/npm/src/contract.ts";
 import { took, unreachable } from "./flows.ts";
+import { WEBSOCKET, isSocket } from "./socket.ts";
 
 // `Fault`, `Wanted`, `Check` and `Problem` in src-tauri/src/main.rs.
-export type Fault = { kind: "error"; status: number } | { kind: "slow"; ms: number } | { kind: "no_connection" } | { kind: "answer"; edits: number; status: number | null; instead: boolean };
+export type Fault = { kind: "error"; status: number } | { kind: "slow"; ms: number } | { kind: "no_connection" } | { kind: "cut"; ms: number } | { kind: "answer"; edits: number; status: number | null; instead: boolean };
 export interface Wanted {
   host: string;
   method: string;
@@ -80,7 +81,7 @@ export const after = (method: string, now: FlowExplained | null) =>
 
 /** Whether this fault has to go on until it is undone. A write that is sent again for real is what a tester must not cause:
  * a browser repeats one by itself when its connection breaks, and a tap on Try again repeats one that got an error. */
-export const holds = (w: Pick<Wanted, "method" | "fault">) => isWrite(w.method) && w.fault.kind !== "slow";
+export const holds = (w: Pick<Wanted, "method" | "fault">) => isWrite(w.method) && w.fault.kind !== "slow" && w.fault.kind !== "cut";
 
 /** What arming `w` will do, in words, given what the rules do `now` with the request it was made from (null: zesty
  * can't say). With `edited`, the path may match others, of which nothing is known. `possible` is false when it would do
@@ -93,6 +94,7 @@ export function promise(w: Wanted, picked: FlowExplained | null, edited = false)
     slow: () => `${which} waits ${seconds((w.fault as { ms: number }).ms)}. Then the real API is called, and its answer goes back.`,
     no_connection: () => `${which} is cut off without an answer. The real API is not called.`,
     answer: () => "", // answer.ts has its own words
+    cut: () => "", // zesty says it itself
   }[w.fault.kind]();
   const next = !w.once ? "This goes on until you undo it." : edited ? "The one after that is up to the other rules." : after(w.method, now);
 
@@ -116,9 +118,10 @@ export function plan(a: Pick<Armed, "wanted">, path = a.wanted.path, host: strin
     error: () => `gets a ${(w.fault as { status: number }).status}`,
     slow: () => `waits ${(w.fault as { ms: number }).ms / 1000} seconds`,
     no_connection: () => "is cut off",
+    cut: () => ((w.fault as { ms: number }).ms ? `is cut ${(w.fault as { ms: number }).ms / 1000} seconds after it opens` : "is cut as soon as it opens"),
     answer: () => ((w.fault as { instead: boolean }).instead ? "gets your answer from zesty" : "gets the real answer with your changes"),
   };
-  return `${w.once ? "the next" : "every"} ${w.method} ${path}${host ? ` on ${host}` : ""} ${does[w.fault.kind]()}, ${w.once ? "once" : "until you undo it"}`;
+  return `${w.once ? "the next" : "every"} ${w.method === WEBSOCKET ? "WebSocket to" : w.method} ${path}${host ? ` on ${host}` : ""} ${does[w.fault.kind]()}, ${w.once ? "once" : "until you undo it"}`;
 }
 
 /** What a rule armed here did to a request, in words. `fault`: what it was armed to do, if that is known. */
@@ -133,6 +136,7 @@ export function served(flow: Flow, fault?: Fault): string {
   if (flow.outcome === "forwarded" || flow.outcome === "rerouted") return `Your app got ${whose}, unchanged: its status was ${flow.status}, not that of the one you edited.`;
   if (flow.outcome === "served" && fault?.kind === "answer") return `Served: your app got your answer (${flow.status}) from zesty.`;
   if (flow.outcome === "served") return `Served: your app got a ${flow.status}.`;
+  if (isSocket(flow) && flow.outcome === "failed:cut") return `Served: your app’s WebSocket was cut ${took(flow.duration_ms)} after it opened.`;
   if (flow.outcome.startsWith("failed:")) return "Served: your app’s connection was cut.";
   if (flow.outcome === "throttled") return `Served: your app waited ${took(flow.duration_ms)} for the real answer (${flow.status}).`;
   if (flow.outcome === "abandoned") return `Served: your app gave up after ${took(flow.duration_ms)}.`;

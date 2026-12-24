@@ -1,7 +1,7 @@
 # 06 · Contract tests
 
 Behaviour every build must keep. Each case runs the real binary against a local fake upstream (an HTTPS
-server with a test CA) and a client that trusts fault-proxy's CA. Device lanes are separate and optional.
+server with a test CA) and a client that trusts zesty-fault-proxy's CA. Device lanes are separate and optional.
 
 The cases are written fresh for this project. They describe generic behaviour, not any one app. Where they
 live: tests/proxy.rs (the binary's proxy against a local upstream), tests/engine.rs (rules and decisions; case
@@ -13,7 +13,7 @@ src/, and adapters/npm/test. A case marked **planned** describes something not b
 1. CONNECT to a target host is decrypted; the client sees a leaf certificate for that host signed by the CA. A target may be an
    IPv4 or IPv6 address, for which a client names no server.
 2. CONNECT to a non-target host is tunnelled without decryption (the client sees the upstream certificate). After a crash
-   inside fault-proxy that leaves it unable to say which hosts are targets, nothing is, and the Simulator's route stays.
+   inside zesty-fault-proxy that leaves it unable to say which hosts are targets, nothing is, and the Simulator's route stays.
 3. CONNECT to loopback, link-local or private addresses, or to this machine by its public one, is refused unless allowed; a hostname that resolves to
    one is refused too (DNS rebinding).
 4. A plain-HTTP request to the proxy port that is not CONNECT gets 400.
@@ -214,6 +214,11 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
     comes late, or inside another, is closed at once, with the reason.
 92. A server that speaks first is heard, and what the phone then says is still looked at. A slow connection to any other host arrives whole.
 
+156. Each host that a phone looks up has an address that no other host has, before it becomes a target, while it is one and after. A connection to it is that host's, also when it doesn't say so.
+     After a restart, a connection to an address from before is `refused`, whatever host it names: nobody knows any more where the app pointed.
+157. A connection goes where the app pointed, read or not: the host of its CONNECT, the host that the phone looked up, or an address of the app's own choice. The name in its TLS hello decides only whether it is read, and the
+     certificate that the server has to show. An address that a tunnel may not reach is `refused`, unless it is a target too, or the one that the target's own name has.
+
 ## Rules files as written
 
 103. An unquoted value in a YAML rules file reaches the app as it was written, or the file is refused with its line. One that only loses zeros at its end is sent,
@@ -243,6 +248,28 @@ Against a stand-in `networksetup`; the real one is out of the tests' reach.
      its address before the others have had their turn. The other phones keep their tunnels, also when a peer file or the folder can't be read.
 137. A phone that is connected is fine for `doctor`, whatever address its settings name as saved here. One that never came, and whose saved settings lead to an address this
      machine doesn't have, is told with the address to put there, its port kept.
+
+## WebSockets
+
+137. An opening is judged as a read: it reaches the server without an entry, and a rule for it is no rule for writes.
+138. Whatever counts leaves an opening alone, unless it names `WEBSOCKET`: `times`, `after`, `probability`, a `sequence`, expectations, `wait`.
+139. Without leave the app's first message closes the socket (1008) and reaches nobody, whatever rule its opening met. An entry for another method, path or host is none. The row has an entry to copy that lets just this path, or says that none can.
+140. With leave both ways are carried, and the socket is one row from open to close, without a word of what was said. `verify` and `session end` say that no expectation checks what the app sent.
+141. A session that ends or is reset closes its sockets, and nothing sent afterwards arrives.
+142. One that a rule sends to another server needs an entry with that server, and keeps it when the rule is gone. Another machine gets no login of the app's; a protocol name goes along, and the row says so.
+143. An open socket keeps its session, until nothing has moved for 30 minutes.
+144. A host that is no longer read keeps its open sockets, and what they may send.
+145. A 101 that can't go through the relay opens nothing: one of a rule's own, with an extension, or to another protocol.
+146. An ordinary request with the method `WEBSOCKET` is a write that no entry for WebSockets covers.
+147. The `requests` of a verdict count openings only for an expectation that names `WEBSOCKET`.
+148. Openings push no request out of the history behind `wait` and `explain`, and each keeps its own time.
+149. A blocked socket that comes back is one row with `tries` and the latest time. One that only listens gets its own, also when its session ends before.
+150. What comes in one packet with an opening gets out by neither way: a message is blocked, and if the socket doesn't open, a write is judged as one.
+151. `cut` takes only WebSockets, whatever its rule leaves out, and is used up when it cuts. A one-time fault for `/**` outlasts a socket that comes back 100 times.
+152. A rule cuts a socket after its time, without a word or with a code, and the row says so. While one waits, the rule says that one is open.
+153. Undone while it waits, a rule doesn't cut. A socket that ends by itself uses up nothing, and `times: 1` never cuts two.
+154. An open socket can be cut now: that one only, with no rule used up.
+155. `fail … cut` cuts one socket with a path, or every one until undone, and goes behind each rule that keeps an opening from its real server.
 
 ## MCP
 

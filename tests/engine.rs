@@ -26,7 +26,7 @@ fn rule_id(d: &Decision) -> Option<&str> {
 
 fn status(d: &Decision) -> Option<u16> {
     match d {
-        Decision::Rule { answer: Some(a), .. } => a.status,
+        Decision::Rule { action: Action::Respond(r), .. } => r.answer.status,
         _ => None,
     }
 }
@@ -372,8 +372,7 @@ fn actions_carry_through() {
 }
 
 #[test]
-fn mutation_survivors_engine_edges() {
-    // Unnamed rules get distinct ids; disarm_all leaves nothing armed.
+fn a_rule_without_a_name_gets_an_id_that_nobody_has_or_had() {
     let (mut e, now) = engine("version: 1\n");
     let doc = rules::parse("version: 1\nrules:\n  - match: { path: /x }\n    respond: { status: 503 }\n").unwrap();
     let a = e.arm(doc.rules[0].clone(), false, now).unwrap();
@@ -389,9 +388,11 @@ fn mutation_survivors_engine_edges() {
     let d = e.arm(doc.rules[0].clone(), false, now).unwrap();
     assert_ne!(d, taken, "an unnamed rule skips an id a user chose");
     e.disarm_all();
-    assert_eq!(e.decide(&get("/x"), now), Decision::Forward);
+    assert_eq!(e.decide(&get("/x"), now), Decision::Forward, "and with all disarmed, none is left");
+}
 
-    // A window includes its last millisecond; so does an expectation's within_ms.
+#[test]
+fn a_window_and_within_ms_include_their_last_millisecond() {
     let (mut e, now) = engine(
         "version: 1\nrules:\n  - id: brief\n    match: { path: /c }\n    respond: { status: 503 }\n    limits: { window_ms: 1000 }\nexpect:\n  - name: soon\n    match: { path: /c }\n    count: 2\n    within_ms: 1000\n",
     );
@@ -403,7 +404,7 @@ fn mutation_survivors_engine_edges() {
 }
 
 #[test]
-fn mutation_survivors_match_fields() {
+fn a_rule_matches_only_when_each_field_it_names_does() {
     let (mut e, now) = engine(
         "version: 1\nrules:\n  - id: host\n    match: { host: api.example.com, path: /h }\n    respond: { status: 503 }\n  - id: re\n    match: { path_regex: \"^/r/[0-9]+$\" }\n    respond: { status: 503 }\n  - id: q\n    match: { path: /q, query: { a: { present: true } } }\n    respond: { status: 503 }\n  - id: hdr\n    match: { path: /k, headers: { x-k: v } }\n    respond: { status: 503 }\n  - id: post\n    match: { method: POST, path: /m }\n    respond: { status: 503 }\n",
     );
@@ -421,8 +422,7 @@ fn mutation_survivors_match_fields() {
 }
 
 #[test]
-fn mutation_survivors_validation_and_counts() {
-    use fault_proxy::rules::{Count, PathPattern};
+fn limits_and_speeds_that_make_no_sense_are_refused() {
     let err = |y: &str| rules::parse(&format!("version: 1\nrules:\n  - id: x\n    match: {{ path: /x }}\n{y}")).err().map(|e| e.to_string());
     assert!(err("    pass: false\n").unwrap().contains("pass must be true"));
     assert!(err("    respond: { status: 503 }\n    limits: { probability: 1.5 }\n").is_some());
@@ -439,6 +439,10 @@ fn mutation_survivors_validation_and_counts() {
         let msg = err(&format!("    throttle: {{ {field} }}\n")).unwrap_or_else(|| panic!("{field} accepted"));
         assert!(msg.contains("at least 1"), "{field}: {msg}");
     }
+}
+
+#[test]
+fn transfer_times_round_up_and_neither_overflow_nor_divide_by_zero() {
     assert_eq!(fault_proxy::rules::transfer_ms(1000, 8), 1000, "8000 bits at 8 kbps is a second");
     assert_eq!(fault_proxy::rules::transfer_ms(1, 3), 3, "rounds up: 8 bits at 3 kbps");
     assert_eq!(fault_proxy::rules::transfer_ms(0, 64), 0);
@@ -452,13 +456,20 @@ fn mutation_survivors_validation_and_counts() {
     assert_eq!(fault_proxy::rules::kbps_to_bytes_per_sec(20_000_000_000_000_000), 2_500_000_000_000_000_000, "exact when it fits");
     assert_eq!(fault_proxy::rules::kbps_to_bytes_per_sec(u64::MAX), u64::MAX, "saturates, never overflows");
     assert_eq!(fault_proxy::rules::transfer_ms(u64::MAX as usize / 4, 1), u64::MAX, "saturates, never overflows");
+}
 
+#[test]
+fn a_count_without_an_upper_end_takes_any_number_from_its_lower_one() {
+    use fault_proxy::rules::Count;
     assert!(Count::Range { min: Some(1), max: None }.accepts(1));
     assert!(!Count::Range { min: Some(1), max: None }.accepts(0));
     assert_eq!(Count::Exactly(2).describe(), "2");
     assert_eq!(Count::Range { min: Some(1), max: None }.describe(), "1..");
+}
 
-    // Only a whole {name} segment is a placeholder.
+#[test]
+fn only_a_whole_segment_in_braces_stands_for_another() {
+    use fault_proxy::rules::PathPattern;
     assert!(PathPattern::parse("/a/{}").is_err() && PathPattern::parse("/a/{x").is_err() && PathPattern::parse("/a/x}").is_err());
     assert!(PathPattern::parse("/a/{x}").unwrap().matches("/a/y"));
     assert!(!PathPattern::parse("/a/b/**").unwrap().matches("/a"), "a shorter path never matches");
@@ -473,6 +484,71 @@ fn the_history_for_wait_is_capped_but_expectations_count_every_request() {
     let m = serde_json::from_value(json!({"path": "/x"})).unwrap();
     assert_eq!(e.count_matching(&m, now).unwrap(), 10_000, "wait sees only the newest 10,000 requests");
     assert_eq!(e.verify()[0].count, 10_005, "an expectation counted each as it happened");
+}
+
+/// Behind a rule that lets each request go on: every read ends there, so none is left for the next rule. A write that the session blocks passes it by.
+#[test]
+fn a_rule_that_lets_requests_go_on_takes_every_read_and_leaves_the_writes() {
+    let (e, now) = engine("version: 1\ntargets: [api.example.com]\nrules: [{ id: on, match: { path: /a }, pass: true }]\n");
+    for (m, all) in [
+        (json!({"path": "/a", "method": "GET"}), true),
+        (json!({"path": "/a", "method": ["GET", "HEAD"]}), true),
+        (json!({"path": "/a", "method": "POST"}), false),
+        (json!({"path": "/a", "method": ["GET", "POST"]}), false),
+        (json!({"path": "/a"}), false),
+    ] {
+        let said = e.ahead(&serde_json::from_value(m.clone()).unwrap(), 1, now);
+        assert_eq!((said.0.len(), said.1), (1, all), "{m}: {said:?}");
+    }
+}
+
+/// A rule that names a method takes all of that one, and leaves those that it doesn't name.
+#[test]
+fn a_rule_for_one_method_takes_all_requests_of_that_method_and_no_other() {
+    let (e, now) = engine("version: 1\ntargets: [api.example.com]\nrules: [{ id: gets, match: { path: /a, method: GET }, respond: { status: 503 } }]\n");
+    for (m, words, none_left) in [
+        (json!({"path": "/a", "method": "GET"}), 1, true),
+        (json!({"path": "/a", "method": ["GET", "HEAD"]}), 1, false),
+        (json!({"path": "/a"}), 1, false),
+        (json!({"path": "/a", "method": "POST"}), 0, false),
+    ] {
+        let said = e.ahead(&serde_json::from_value(m.clone()).unwrap(), 1, now);
+        assert_eq!((said.0.len(), said.1), (words, none_left), "{m}: {said:?}");
+    }
+}
+
+/// `wait --since` can reach back over a reset: what came before it ends no wait of the run after it.
+#[test]
+fn a_reset_forgets_what_came_before_it_however_far_back_a_wait_looks() {
+    let (mut e, start) = engine("version: 1\ntargets: [api.example.com]\n");
+    let count = |e: &Engine, m: serde_json::Value| e.count_matching(&serde_json::from_value(m).unwrap(), start).unwrap();
+    let both = |e: &Engine| [count(e, json!({"path": "/x"})), count(e, json!({"method": "WEBSOCKET", "path": "/live"}))];
+    // Eight fill the history to its last byte (host 15 + method 3 + path 2 + body): forgotten too, or only one request would fit after the reset.
+    let big = json!({"blob": "x"});
+    for _ in 0..8 {
+        e.decide(&Request { body: Some(&big), body_len: fault_proxy::engine::SEEN_BUDGET / 8 - 20, ..get("/x") }, start);
+    }
+    e.decide(&opening("/live"), start);
+    assert_eq!(both(&e), [8, 1]);
+    e.reset(start + Duration::from_secs(1));
+    assert_eq!(both(&e), [0, 0]);
+    for _ in 0..2 {
+        e.decide(&get("/x"), start + Duration::from_secs(2));
+    }
+    assert_eq!(both(&e), [2, 0], "and goes on counting");
+}
+
+/// Openings of WebSockets have an eighth of the history's bytes, beside the requests: an app that opens one after the other takes no more.
+#[test]
+fn the_openings_of_websockets_are_kept_within_an_eighth_of_the_bytes() {
+    let (mut e, now) = engine("version: 1\ntargets: [api.example.com]\n");
+    // Four fill it to the last byte: host 15 + method 9 + path 5 + query.
+    let long = "q".repeat(fault_proxy::engine::SEEN_BUDGET / 32 - 29);
+    for _ in 0..6 {
+        e.decide(&Request { query: Some(&long), ..opening("/live") }, now);
+    }
+    let m = serde_json::from_value(json!({"method": "WEBSOCKET", "path": "/live"})).unwrap();
+    assert_eq!(e.count_matching(&m, now), Ok(4));
 }
 
 #[test]
@@ -611,7 +687,7 @@ fn arming_into_a_running_session_says_what_it_wont_do() {
     let doc = rules::parse("version: 1\ntargets: [api.example.com, other.example.com]\nallow_writes:\n  - { method: POST, path: /x }\nredact: [email]\nrules:\n  - id: here\n    match: { host: api.example.com, path: /a }\n    block: {}\n  - id: elsewhere\n    match: { host: cdn.example.net, path: /b }\n    block: {}\n").unwrap();
     let w = e.arm_warnings(&doc, "lane").join("\n");
     assert!(w.contains("other.example.com") && !w.contains("[\"api.example.com\""), "only the new target: {w}");
-    assert!(w.contains("`fault-proxy --session=lane read HOST`"), "in this session, not in default: {w}");
+    assert!(w.contains("`zesty-fault-proxy --session=lane read HOST`"), "in this session, not in default: {w}");
     assert!(w.contains("allow_writes not applied") && !w.contains("redact"), "{w}");
     assert!(w.contains("elsewhere: host cdn.example.net") && !w.lines().any(|l| l.starts_with("here:")), "{w}");
     let (empty, _) = engine("version: 1\n");
@@ -908,6 +984,10 @@ fn a_write_to_another_server_needs_an_entry_that_names_it() {
     // A wildcard was written for some other host of that name: it could let a later rule write to production.
     let wild = rerouting("https://prod.example.com", "{ host: '*.example.com', method: POST, path: /v2/orders }").decide(&post("/v2/orders"), now);
     assert!(matches!(wild, Decision::NotAllowedThere { .. }), "{wild:?}");
+    // Without the block, which only a test can have, a write goes there as a read does.
+    let mut open = rerouting(to, "");
+    open.write_block = false;
+    assert_eq!(rule_id(&open.decide(&post("/v2/orders"), now)), Some("dev"));
     // A refused write does not use the rule up.
     let mut e = rerouting(to, "");
     e.decide(&post("/v2/orders"), now);
@@ -1132,9 +1212,9 @@ fn only_a_reset_starts_a_new_run() {
     assert!(!e.before_reset(at(15)), "arming starts none");
     let a = Request { host: "api.example.com", method: "GET", path: "/a", ..Default::default() };
     e.note(&a, at(9));
-    assert_eq!((e.requests, e.verify()[0].count), (0, 0), "of the run before");
+    assert_eq!((e.requests(), e.verify()[0].count), (0, 0), "of the run before");
     e.note(&a, at(15));
-    assert_eq!((e.requests, e.verify()[0].count), (1, 1));
+    assert_eq!((e.requests(), e.verify()[0].count), (1, 1));
 }
 
 /// A browser asks before a POST to `path` whether the page may send it.
@@ -1213,6 +1293,22 @@ fn a_yes_never_outlives_the_fault_it_was_given_for() {
 }
 
 #[test]
+fn a_question_whose_address_names_a_write_stays_here() {
+    let there = "allow_writes: [{ host: localhost, method: [POST, DELETE], path: /** }]\nrules: [{ match: { path: /x, headers: { a: b } }, forward: { to: 'http://localhost:1' } }]\n";
+    for (doc, asks, expected) in [
+        ("rules: [{ match: { path: /x }, respond: { status: 200 } }]\n", "POST", Decision::Question { method: "POST".into() }),
+        ("", "POST", Decision::Question { method: "POST".into() }),
+        ("", "GET", Decision::Question { method: "GET".into() }), // the GET itself is kept back
+        ("allow_writes: [{ method: DELETE, path: /** }]\n", "GET", Decision::Forward),
+        (there, "POST", Decision::Blocked), // the request may go to the other server, the question to the real one may not
+    ] {
+        let (mut engine, now) = engine(&format!("version: 1\ntargets: [api.example.com]\n{doc}"));
+        let headers = asking(asks);
+        assert_eq!(engine.decide(&Request { query: Some("_method=DELETE"), ..question("/x", &headers) }, now), expected, "{doc}{asks}");
+    }
+}
+
+#[test]
 fn a_question_goes_to_the_server_its_request_would_go_to() {
     let (mut e, now) = engine(&format!("{API}allow_writes: [{{ host: localhost, method: POST, path: /x }}]\nrules: [{{ id: dev, match: {{ path: /x }}, forward: {{ to: 'http://localhost:3000', delay_ms: 900 }} }}]\n"));
     let Decision::Rule { rule_id, action: Action::Forward(fw), .. } = e.decide(&question("/x", &asking("POST")), now) else { panic!("it is sent on") };
@@ -1244,7 +1340,7 @@ fn a_question_counts_only_where_options_is_named() {
     assert!(matches!(e.decide(&Request { method: "POST", ..question("/x", &[]) }, now), Decision::Rule { rule_id, .. } if rule_id == "any"));
     assert!(e.verify().iter().all(|r| r.passed && r.count == 1), "{:?}", e.verify());
     let count = |m: serde_json::Value| e.count_matching(&serde_json::from_value(m).unwrap(), now).unwrap();
-    assert_eq!((count(json!({"path": "/x"})), count(json!({"path": "/x", "method": "OPTIONS"})), e.requests), (1, 1, 2), "a wait too; that the page was there is still known");
+    assert_eq!((count(json!({"path": "/x"})), count(json!({"path": "/x", "method": "OPTIONS"})), e.requests()), (1, 1, 2), "a wait too; that the page was there is still known");
     // An OPTIONS request that asks nothing is a request like any other.
     for headers in [vec![], asking("POST")[..1].to_vec(), asking("POST")[1..].to_vec()] {
         assert!(matches!(e.decide(&question("/x", &headers), now), Decision::Rule { rule_id, .. } if rule_id == "any"), "{headers:?}");
@@ -1376,17 +1472,17 @@ fn a_sentence_promises_only_what_the_session_does() {
         // The method that is left when the session blocks the writes.
         (format!("{ON}rules: [{{ id: a, match: {{ method: [GET, DELETE], path: /pay }}, pass: true }}]"), "a", "Every GET /pay on api.example.com goes on to the real API."),
         // Wider than what is read: it names what is.
-        (format!("{ON}rules: [{{ id: a, match: {{ host: '*.example.com', method: POST, path: /pay }}, respond: {{ status: 402 }} }}]"), "a", "Every POST /pay on api.example.com gets a 402 from fault-proxy."),
+        (format!("{ON}rules: [{{ id: a, match: {{ host: '*.example.com', method: POST, path: /pay }}, respond: {{ status: 402 }} }}]"), "a", "Every POST /pay on api.example.com gets a 402 from zesty-fault-proxy."),
         (format!("{ON}rules: [{{ id: a, match: {{ host: '*.example.com', method: POST, path: /pay }}, pass: true }}]"), "a", "Does nothing: this session blocks every POST /pay on api.example.com."),
-        ("targets: ['*.example.com', b.example, a.example]\nrules: [{ id: a, match: { path: '/**' }, block: {} }]".into(), "a", "Every request to *.example.com, a.example or b.example gets a 403 from fault-proxy."),
-        ("rules: [{ id: a, match: { method: POST, path: /pay }, block: {} }, { id: b, match: { host: api.example.com, path: /b }, block: {} }]".into(), "a", "Every POST /pay on api.example.com gets a 403 from fault-proxy."),
+        ("targets: ['*.example.com', b.example, a.example]\nrules: [{ id: a, match: { path: '/**' }, block: {} }]".into(), "a", "Every request to *.example.com, a.example or b.example gets a 403 from zesty-fault-proxy."),
+        ("rules: [{ id: a, match: { method: POST, path: /pay }, block: {} }, { id: b, match: { host: api.example.com, path: /b }, block: {} }]".into(), "a", "Every POST /pay on api.example.com gets a 403 from zesty-fault-proxy."),
         // To another server: without an entry for that one the write stops here.
         (format!("{ON}rules: [{{ id: a, match: {{ method: POST, path: /pay }}, forward: {{ to: 'http://localhost:1' }} }}]"), "a", "Every POST /pay on api.example.com gets a 403: no allow_writes entry names http://localhost:1."),
         (format!("{ON}rules: [{{ id: a, match: {{ path: /pay }}, forward: {{ to: 'http://localhost:1' }} }}]"), "a", "Every request for /pay on api.example.com goes to http://localhost:1, but a write gets a 403."),
         // Another rule may come first.
-        (format!("{ON}rules: [{{ id: a, match: {{ method: GET, path: /seq }}, block: {{ status: 409 }} }}, {{ id: b, match: {{ method: GET, path: '/{{x}}' }}, block: {{ status: 418 }} }}]"), "b", "Unless a takes it first, every GET /{x} on api.example.com gets a 418 from fault-proxy."),
-        (format!("{ON}rules: [{{ id: a, match: {{ method: GET, path: /other }}, block: {{}} }}, {{ id: b, match: {{ method: GET, path: /seq }}, block: {{ status: 418 }} }}]"), "b", "Every GET /seq on api.example.com gets a 418 from fault-proxy."),
-        (format!("{ON}rules: [{{ id: a, match: {{ path: /s }}, block: {{}} }}, {{ id: b, match: {{ path: /s }}, block: {{}} }}, {{ id: c, match: {{ path: /s }}, block: {{}} }}, {{ id: d, match: {{ path: /s }}, block: {{}} }}]"), "d", "Unless a, b or c takes it first, every request for /s on api.example.com gets a 403 from fault-proxy."),
+        (format!("{ON}rules: [{{ id: a, match: {{ method: GET, path: /seq }}, block: {{ status: 409 }} }}, {{ id: b, match: {{ method: GET, path: '/{{x}}' }}, block: {{ status: 418 }} }}]"), "b", "Unless a takes it first, every GET /{x} on api.example.com gets a 418 from zesty-fault-proxy."),
+        (format!("{ON}rules: [{{ id: a, match: {{ method: GET, path: /other }}, block: {{}} }}, {{ id: b, match: {{ method: GET, path: /seq }}, block: {{ status: 418 }} }}]"), "b", "Every GET /seq on api.example.com gets a 418 from zesty-fault-proxy."),
+        (format!("{ON}rules: [{{ id: a, match: {{ path: /s }}, block: {{}} }}, {{ id: b, match: {{ path: /s }}, block: {{}} }}, {{ id: c, match: {{ path: /s }}, block: {{}} }}, {{ id: d, match: {{ path: /s }}, block: {{}} }}]"), "d", "Unless a, b or c takes it first, every request for /s on api.example.com gets a 403 from zesty-fault-proxy."),
         // It never sees a request.
         (format!("{ON}rules: [{{ id: a, match: {{ host: other.example, path: /s }}, block: {{}} }}]"), "a", "Does nothing: other.example is no target of this session."),
         ("rules: [{ id: a, match: { path: /s }, block: {} }]".into(), "a", "Does nothing: neither it nor its session names a host."),
@@ -1422,7 +1518,7 @@ fn words_in_a_rule_cannot_pass_as_ours() {
         assert!(e.is_err_and(|e| e.to_string().contains("line break")), "{name}");
     }
     let all = said("targets: [h.example]\nrules:\n  - { id: a, match: { path_regex: \"/a. Every GET\\n.*\", query: { \"q \\\"is\\\" real\\u202e\": x } }, block: {} }\n  - { id: b, match: { path: \"/b/{x is blocked. Every GET}\" }, forward: { rewrite: { set: [{ pointer: /n. All, value: 1 }] } } }\n");
-    assert_eq!(all["a"].0, r#"Every request for a path like "/a. Every GET\n.*" on h.example, if the query key "q \"is\" real\u{202e}" fits, gets a 403 from fault-proxy."#);
+    assert_eq!(all["a"].0, r#"Every request for a path like "/a. Every GET\n.*" on h.example, if the query key "q \"is\" real\u{202e}" fits, gets a 403 from zesty-fault-proxy."#);
     assert!(all["b"].0.contains(r#"for "/b/{x is blocked. Every GET}" on h.example"#) && all["b"].0.contains(r#"a changed "n. All""#), "{}", all["b"].0);
     // Blank letters and marks nobody sees.
     for c in ['\u{61c}', '\u{ad}', '\u{180e}', '\u{3164}', '\u{e0041}', '\u{2ba}', '\u{200b}', '\u{a0}'] {
@@ -1458,4 +1554,161 @@ fn what_is_still_to_skip_counts_down_and_a_used_up_change_that_comes_back_is_new
     assert!(e.rules()[0].spent);
     e.give_back(arm, now);
     assert!(!e.rules()[0].spent && e.rules_rev != rev);
+}
+
+// ---- WebSockets: an opening is a request of its own kind ----
+
+fn opening(path: &str) -> Request<'_> {
+    Request { host: "api.example.com", method: "WEBSOCKET", path, ..Default::default() }
+}
+
+/// [137] The opening is judged as a read: it reaches the server without any grant, and a rule for it is no rule for writes.
+#[test]
+fn a_websockets_opening_is_judged_as_a_read() {
+    let (mut e, now) = engine("version: 1\ntargets: [api.example.com]\n");
+    assert_eq!(e.decide(&opening("/live"), now), Decision::Forward);
+    assert_eq!(e.decide(&Request { method: "POST", ..opening("/live") }, now), Decision::Blocked, "a write is none");
+    for action in ["pass: true", "throttle: { latency_ms: 5 }", "forward: { delay_ms: 5 }", "forward: { to: 'https://dev.example' }"] {
+        let doc = rules::parse(&format!("version: 1\ntargets: [api.example.com]\nrules: [{{ id: a, match: {{ method: WEBSOCKET, path: /live }}, {action} }}]\n")).unwrap();
+        let mut e = Engine::new(&doc, 1, now).unwrap();
+        assert!(e.rule_warnings(&doc.rules).is_empty(), "{action}: {:?}", e.rule_warnings(&doc.rules));
+        assert!(!e.rules()[0].says.contains("blocks") && !e.rules()[0].says.contains("403"), "{}", e.rules()[0].says);
+        assert!(matches!(e.decide(&opening("/live"), now), Decision::Rule { .. }), "{action}");
+    }
+}
+
+/// What the app sends is a write, and only an entry that names WEBSOCKET lets it. The checks are those of any other write.
+#[test]
+fn what_an_app_sends_over_a_websocket_needs_an_entry_that_names_it() {
+    let talks = |grant: &str, opening: &Request<'_>, to: Option<&str>| {
+        let (e, _) = engine(&format!("version: 1\ntargets: [api.example.com]\nallow_writes: [{grant}]\n"));
+        e.may_talk(opening, to.map(|to| rules::destination(to).unwrap()).as_ref())
+    };
+    let own = "{ host: api.example.com, method: WEBSOCKET, path: /live }";
+    assert!(talks(own, &opening("/live"), None) && talks("{ method: [POST, websocket], path: '/**' }", &opening("/live"), None));
+    for grant in ["", "{ method: [GET, POST], path: '/**' }", "{ method: WEBSOCKET, path: /other }", "{ host: b.test, method: WEBSOCKET, path: /live }"] {
+        assert!(!talks(grant, &opening("/live"), None), "{grant}");
+    }
+    let host = [("host".to_string(), "b.test".to_string())];
+    assert!(!talks(own, &Request { headers: &host, ..opening("/live") }, None), "it names another host");
+    assert!(!talks("{ method: WEBSOCKET, path: '/**' }", &opening("/live/../pay"), None), "it climbs");
+    // Sent to another server: that one must be named.
+    assert!(!talks(own, &opening("/live"), Some("https://dev.example")) && !talks("{ method: WEBSOCKET, path: /live }", &opening("/live"), Some("https://dev.example")));
+    assert!(talks("{ host: dev.example, method: WEBSOCKET, path: /live }", &opening("/live"), Some("https://dev.example")));
+}
+
+/// [138] Whatever counts leaves an opening alone, unless it names it: a socket that comes back every second would use it up.
+#[test]
+fn what_counts_leaves_a_websocket_alone_unless_it_names_it() {
+    let took = |rule: &str| {
+        let (mut e, now) = engine(&format!("version: 1\ntargets: [api.example.com]\nrules: [{{ id: a, {rule} }}]\n"));
+        let took = matches!(e.decide(&opening("/live"), now), Decision::Rule { .. });
+        assert_eq!(e.rules()[0].matches, u64::from(took), "{rule}: passed by, it isn't counted either");
+        took
+    };
+    const DOWN: &str = "fail: { kind: reset }";
+    for (matcher, rest, takes) in [
+        ("path: '/**'", DOWN.to_string(), true),
+        ("path: '/**'", format!("{DOWN}, limits: {{ times: 1 }}"), false),
+        ("path: '/**'", "block: {}, limits: { after: 1 }".into(), false),
+        ("path: '/**'", "respond: { sequence: [{ status: 503 }, { status: 500 }] }".into(), false),
+        ("path: '/**'", format!("{DOWN}, limits: {{ probability: 1 }}"), false), // it would draw a number, and shift those of the others
+        ("path: '/**', method: WEBSOCKET", format!("{DOWN}, limits: {{ times: 1 }}"), true),
+        ("path: '/**', method: [GET, websocket]", format!("{DOWN}, limits: {{ times: 1 }}"), true),
+        ("path: '/**', method: GET", DOWN.into(), false),
+        ("path: '/**'", format!("{DOWN}, limits: {{ window_ms: 60000 }}"), true),
+    ] {
+        assert_eq!(took(&format!("match: {{ {matcher} }}, {rest}")), takes, "{matcher}, {rest}");
+    }
+    let (mut e, now) = engine("version: 1\ntargets: [api.example.com]\nexpect:\n  - { name: any, match: { path: /live }, count: 0 }\n  - { name: live, match: { path: /live, method: WEBSOCKET }, count: 1 }\n");
+    e.decide(&opening("/live"), now);
+    assert!(e.verify().iter().all(|x| x.passed), "{:?}", e.verify());
+    let count = |method: &str| {
+        let m: rules::Match = serde_json::from_value(serde_json::json!({"path": "/live", "method": method})).unwrap();
+        let m = if method.is_empty() { rules::Match { method: None, ..m } } else { m };
+        let mut c = fault_proxy::engine::Counter::new(&m, now).unwrap();
+        c.look(&e);
+        c.matched()
+    };
+    assert_eq!((count(""), count("GET"), count("WEBSOCKET")), (0, 0, 1), "a wait for requests too");
+}
+
+/// [147] What a verdict rests on: openings only for an expectation that names them, or a socket that comes back would make "no such request" look proven.
+#[test]
+fn a_verdict_rests_on_what_its_expectations_could_count() {
+    let rests = |expect: &str, methods: &[&str]| {
+        let (mut e, now) = engine(&format!("version: 1\ntargets: [api.example.com]\nexpect: [{expect}]\n"));
+        for method in methods {
+            e.decide(&Request { method, ..opening("/other") }, now);
+        }
+        e.requests()
+    };
+    let none = |method: &str| format!("{{ name: a, match: {{ path: /pay{method} }}, count: 0 }}");
+    let (any, live, both) = (none(""), none(", method: WEBSOCKET"), none(", method: [WEBSOCKET, POST]"));
+    for (expect, openings, gets, all) in [("", 0, 1, 1), (&any, 0, 1, 1), (&live, 2, 0, 2), (&both, 2, 1, 3)] {
+        assert_eq!((rests(expect, &["WEBSOCKET", "WEBSOCKET"]), rests(expect, &["GET"]), rests(expect, &["GET", "WEBSOCKET", "WEBSOCKET"])), (openings, gets, all), "{expect}");
+    }
+    assert_eq!(rests(&format!("{any}, {live}"), &["GET", "WEBSOCKET", "WEBSOCKET"]), 1, "the one that has the fewest");
+    assert_eq!(rests(&format!("{live}, {any}"), &["GET"]), 0);
+}
+
+/// [148] A socket that comes back every second pushes no request out of the history, and each opening keeps its own time.
+#[test]
+fn openings_push_no_request_out_of_the_history() {
+    let (mut e, start) = engine("version: 1\ntargets: [api.example.com]\n");
+    let at = |n: u64| start + std::time::Duration::from_secs(n);
+    e.decide(&Request { method: "GET", ..opening("/first") }, at(0));
+    for n in 1..=10_001 {
+        e.decide(&opening("/live"), at(n));
+    }
+    let m = |v: serde_json::Value| serde_json::from_value::<rules::Match>(v).unwrap();
+    assert_eq!(e.count_matching(&m(serde_json::json!({"path": "/first"})), start), Ok(1));
+    let live = m(serde_json::json!({"path": "/live", "method": "WEBSOCKET"}));
+    assert_eq!((e.count_matching(&live, at(9_999)), e.count_matching(&live, start)), (Ok(3), Ok(1_000)), "the newest 1,000");
+    // One that waits looks at each once, whichever kind comes between.
+    let mut c = fault_proxy::engine::Counter::new(&m(serde_json::json!({"path": "/**", "method": ["GET", "WEBSOCKET"]})), at(10_002)).unwrap();
+    for (n, method) in ["GET", "WEBSOCKET", "WEBSOCKET", "GET"].iter().enumerate() {
+        e.decide(&Request { method, ..opening("/live") }, at(10_002));
+        c.look(&e);
+        assert_eq!(c.matched(), n as u64 + 1);
+    }
+}
+
+/// [151] A cut takes WebSockets only, whatever else it leaves out, and is used up by what it did cut: not by an opening.
+#[test]
+fn a_cut_is_used_up_when_it_cuts() {
+    let (mut e, now) = engine("version: 1\ntargets: [api.example.com]\nrules:\n  - { id: drops, match: { path: '/**' }, fail: { kind: cut, after_ms: 3000 }, limits: { times: 1, window_ms: 50 } }\n  - { id: once, match: { path: '/**' }, respond: { status: 503 }, limits: { times: 1 } }\n");
+    let get = Request { method: "GET", ..opening("/live") };
+    let at = |e: &Engine| { let r = &e.rules()[0]; (r.matches, r.hits, r.spent) };
+    assert_eq!(at(&e), (0, 0, false));
+    // However often a socket comes back, the one 503 is still there for the request that it is meant for.
+    let mut arm = 0;
+    for _ in 0..100 {
+        let Decision::Rule { rule_id, arm: a, .. } = e.decide(&opening("/live"), now) else { panic!("not taken") };
+        assert_eq!(rule_id, "drops");
+        arm = a;
+    }
+    assert!(matches!(e.decide(&get, now), Decision::Rule { rule_id, .. } if rule_id == "once"));
+    assert_eq!(at(&e), (100, 0, false), "a GET isn't its business");
+    // One that waits keeps it alive past its time, and it says so.
+    e.waits(arm, true);
+    e.waits(arm, true);
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    let says = |e: &Engine| e.rules()[0].says.clone();
+    assert!(!at(&e).2 && says(&e).ends_with("after it was armed. 2 are open now."), "{}", says(&e));
+    e.waits(arm, false);
+    assert!(!at(&e).2 && says(&e).ends_with(" One is open now."), "{}", says(&e));
+    assert!(e.cuts(arm) && !e.cuts(arm), "times: 1 never cuts two");
+    assert_eq!(at(&e), (100, 1, true));
+    // Undone, it cuts nothing. Nor does another one with its name.
+    let (mut e, now) = engine("version: 1\ntargets: [api.example.com]\n");
+    let cut = || rules::parse("version: 1\nrules: [{ id: a, match: { host: api.example.com }, fail: { kind: cut } }]\n").unwrap().rules.remove(0);
+    e.arm(cut(), true, now).unwrap();
+    let arm = e.arm_of("a").unwrap();
+    e.waits(arm, true);
+    e.disarm("a");
+    e.arm(cut(), true, now).unwrap();
+    assert!(!e.cuts(arm));
+    assert_eq!(e.rules()[0].says, "Every WEBSOCKET to api.example.com is cut off as soon as it is open.");
+    assert!(e.rule_warnings(&[cut()]).is_empty(), "it is no rule for writes");
 }

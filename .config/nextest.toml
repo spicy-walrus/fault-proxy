@@ -1,0 +1,14 @@
+# For the mutation runs only (.github/workflows/mutants.yml): `cargo test` stays the way to run the tests.
+[profile.mutants]
+# It ends at the first test that notices a mutant, but lets those that run end by themselves (nextest's own way): `terminate =
+# "immediate"` left the daemons running that tests/start.rs had started.
+fail-fast = true
+# A test that fails by itself passes the second time: otherwise a mutant that no test notices would count as noticed.
+retries = 1
+# First what is over in five seconds; last the tests beside the code, which had their turn in the first step.
+[[profile.mutants.overrides]]
+filter = "binary(engine) + binary(cli) + binary(first_start)"
+priority = 100
+[[profile.mutants.overrides]]
+filter = "kind(lib)"
+priority = -100

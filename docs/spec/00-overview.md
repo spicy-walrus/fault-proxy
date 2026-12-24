@@ -13,11 +13,12 @@
 6. **Safe defaults**: block writes to target hosts unless allowed; never decrypt non-target hosts; change
    Mac-wide network settings only for the Simulator, only when asked, and only for the target hosts
    ([0006](../decisions/0006-scoped-pac-for-the-simulator.md)); restore any setting it changed, even after a crash.
+   What can do harm is off until a person allows it ([0007](../decisions/0007-harm-is-off-until-allowed.md)).
 
 ## Non-goals
 
 - A full traffic inspector. The [desktop app](../design/desktop-app.md), being built, lists what the flow log keeps;
-  fault-proxy may forward to a viewer such as Proxyman for the rest (see Modes).
+  zesty-fault-proxy may forward to a viewer such as Proxyman for the rest (see Modes).
 - Defeating certificate pinning, or making release builds trust user CAs.
 - Its own macOS Network Extension, for now (needs a paid Apple Developer ID; see
   [0006](../decisions/0006-scoped-pac-for-the-simulator.md)).
@@ -33,7 +34,7 @@ flowchart TD
   D2[iPhone or<br/>Android phone] -->|WireGuard| P
   S[iOS Simulator] -->|PAC on the Mac| P
   S --> X[Proxyman] -->|External Proxy| P
-  P[fault-proxy<br/>serve] --> U[Real API]
+  P[zesty-fault-proxy<br/>serve] --> U[Real API]
   P -.->|optional| V[Another proxy,<br/>such as Proxyman] -.-> U
 ```
 
@@ -42,8 +43,8 @@ Who controls it. The MCP server is a client of the control API, like the CLI:
 ```mermaid
 flowchart TD
   T[Test runner,<br/>Maestro or CLI] -->|HTTP| API
-  A[AI agent] -->|stdio| MCP[fault-proxy<br/>mcp] -->|HTTP| API
-  subgraph daemon[fault-proxy serve]
+  A[AI agent] -->|stdio| MCP[zesty-fault-proxy<br/>mcp] -->|HTTP| API
+  subgraph daemon[zesty-fault-proxy serve]
     API[Control API,<br/>127.0.0.1] -->|arms| E[Rule engine]
     API -->|reads| F[Flow log]
     P[Proxy core] -->|asks| E
@@ -64,13 +65,14 @@ Planned, not built: a SOCKS5 listener, a `reverse` mode (a plain HTTPS listener 
 HTTP/3, and the MCP HTTP transport.
 
 **Upstream forwarding.** Any mode can forward its outbound traffic to another proxy, such as Proxyman, so a
-person can watch a run in Proxyman's window while fault-proxy does the faulting.
+person can watch a run in Proxyman's window while zesty-fault-proxy does the faulting.
 
-**Inside the WireGuard tunnel** fault-proxy also answers DNS (forwarding to this machine's resolver, the first `nameserver` in
+**Inside the WireGuard tunnel** zesty-fault-proxy also answers DNS (forwarding to this machine's resolver, the first `nameserver` in
 `/etc/resolv.conf` at that moment, so phones follow this machine to another network, else 1.1.1.1; a DNS connection over TCP that is already open
 keeps the one it began with; refusing DNS-over-TLS on
 853 and answering resolver discovery with NXDOMAIN so phones stay on plain DNS), drops QUIC so apps fall back to
-TCP, treats connections to a phone's configured Wi-Fi proxy as explicit-proxy traffic, and serves its CA
+TCP, gives each host that a phone looks up an address of its own (from 198.18.0.0/15, for 10 seconds; only an answer with an IPv4 address that isn't the phone itself is replaced) and dials the host
+by name (any other address as it is), treats connections to a phone's configured Wi-Fi proxy as explicit-proxy traffic, and serves its CA
 certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 
 ## Core concepts
@@ -87,8 +89,12 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 
 ## Safety model
 
-1. **Write block.** Non-safe methods (POST, PUT, PATCH, DELETE) to target hosts get `403 blocked-by-fault-proxy`
-   unless a rule answers them locally or an `allow_writes` entry permits them. While any session targets a host, that
+1. **Write block.** Every method but GET, HEAD and OPTIONS to target hosts gets `403 blocked-by-fault-proxy`
+   unless a rule answers them locally or an `allow_writes` entry permits it. GET, HEAD and OPTIONS pass, also with a body, and so does a WebSocket's opening: an API that changes something
+   on a GET isn't held back, such as GraphQL that takes a mutation over `GET` (its specification forbids that).
+   A method that a header names (`X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override`) counts as well: a `GET` that names `DELETE` needs an entry for `DELETE`. So does `_method=DELETE` in the query. In a body it isn't looked at:
+   `POST` has to be allowed there anyway. Nor is a header that names another path (`X-Original-URL`, `X-Rewrite-URL`), which some old servers follow: a write that you allowed can then be one to that path.
+   What an app sends over a WebSocket is a write. While any session targets a host, that
    holds in every session, each with its own `allow_writes`. An entry never matches a path with a `.` or `..` segment,
    encoded or not, nor a request whose `Host` names another host. There is no switch to turn the block off, and a
    blocked write is in the flow log as `blocked`.
@@ -97,7 +103,9 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
    **Start the session before the app when you can.** Targeting a host closes existing unread tunnels to it.
    A request under way fails, but a write may already have reached the API and the app may send it again.
    A later 403 only describes that attempt. If no data has passed yet, the proxy decrypts the connection instead.
-   A new connection can still carry writes unread if no session targets its host or the app uses an untargeted IP address.
+   A new connection can still carry writes unread if no session targets its host or the app connects to an IP address and its TLS hello names no target.
+   Over HTTP/2 an app may send requests for several hosts on one connection, if they share an address and a certificate. Over WireGuard no two hosts share one, so a target's requests come on a connection of their own.
+   That doesn't hold for an app that has its addresses from elsewhere (DNS over HTTPS, written into the app), nor for one that lets a server name further hosts for a connection (HTTP/2's ORIGIN frame; Firefox does).
    Over WireGuard, a target's plain `http` is closed (`refused`, with the reason), also when a later request on the same connection names it, and DNS gives phones no IPv6 addresses and
    no keys for Encrypted Client Hello, which would hide the name. An app that looks names up itself over HTTPS can still get
    such keys: its connections then show the provider's name, such as `cloudflare-ech.com`, and pass unread.
@@ -110,13 +118,13 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 2. **No blind decryption.** Only `targets` are decrypted. Tunnels to other hosts go to public addresses only
    (never loopback, link-local or private ranges, nor a public address of this machine itself), and resolved addresses are re-checked
    to stop DNS rebinding.
-   Any page open in a browser that goes through fault-proxy can read [fault-proxy's own answers](01-rules.md#respond--answer-locally-never-contact-the-backend), a rule's
+   Any page open in a browser that goes through zesty-fault-proxy can read [zesty-fault-proxy's own answers](01-rules.md#respond--answer-locally-never-contact-the-backend), a rule's
    fixture and the session's name in a 403 included. Use a browser of its own for tests.
 3. **Loopback-only control.** The control API binds to `127.0.0.1` and needs a bearer
    secret from a `0600` file. The proxy listener binds to loopback unless a LAN or WireGuard mode is chosen.
    `serve --bind 0.0.0.0` has no password: anybody on the network can send traffic through this machine, under its address. For phones, use WireGuard.
 4. **Device changes are journaled.** Anything changed on a device (proxy setting, `adb reverse`, installed CA)
-   is written to a journal before it happens. `fault-proxy restore` replays the journal after a crash.
+   is written to a journal before it happens. `zesty-fault-proxy restore` replays the journal after a crash.
 5. **Redaction.** Flow logs keep method, host, path (as sent), status and outcome: never the query, header values
    or request bodies. Response bodies are only stored when capture is turned on for that session, with
    credentials, personal data and the session's own keys [masked by name](02-control-api.md#what-is-masked) (at capture and again when read or exported). Expectations are counted as each
@@ -139,7 +147,7 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
    A streamed flow still going when its session ends keeps the row the summary
    and HAR were built from (`throttled-pending`); its completion, with no session left, is counted there too.
 6. **One CA per home folder**, stored there with `0600` permissions, never in a repository. Its SHA-256
-   fingerprint is shown by `fault-proxy ca show` so trust can be checked on each device. Each new CA gets its own
+   fingerprint is shown by `zesty-fault-proxy ca show` so trust can be checked on each device. Each new CA gets its own
    name, so on Android it gets its own user-CA file; `device attach --ca` refuses a file that already holds a
    different CA (one certificate with the same DER bytes; Android's own binary DER files are read too) instead of
    replacing it, and installs by hard link so a slot taken meanwhile is never overwritten. Each attached device has
@@ -162,5 +170,5 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 4. Throttling, random faults with seeds, HTTP/2 and HTTP/3 specifics, HAR record/replay.
 5. Adapters: npm package with a Mobilewright/Playwright fixture, Maestro snippets.
 6. iOS Simulator: a scoped PAC (built: `simulator attach`), or Proxyman chaining.
-7. **Agent skills** (built: `skills/fault-proxy/SKILL.md`): packaged instructions (Claude Code / Codex `SKILL.md`) that teach an agent the loop: start the
+7. **Agent skills** (built: `skills/zesty-fault-proxy/SKILL.md`): packaged instructions (Claude Code / Codex `SKILL.md`) that teach an agent the loop: start the
    daemon, one session per device, `fail`, drive the app, `wait_for_flow`, check the UI, `verify`, clean up.

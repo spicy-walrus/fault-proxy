@@ -60,7 +60,7 @@
     border-radius: 5px;
     background: var(--muted);
   }
-  /* A small window, or a large zoom, has no room for both: it covers the list, which keeps its place underneath. */
+  /* A small window, or a large zoom, has no room for both: it covers the list, which keeps its place underneath. Behind the runs it covers nothing. */
   @media (max-width: 640px), (max-height: 480px) {
     aside {
       position: fixed;
@@ -68,11 +68,11 @@
       inset: 3px 0 0;
       border-left: 0;
     }
-    :global(main:has(aside) > :not(.body, .card)),
-    :global(main:has(aside) .body > nav),
-    :global(main:has(aside) .rest > :not(.split)),
-    :global(main:has(aside) .cover),
-    :global(main:has(aside) .grid) {
+    :global(main:has(aside:not([hidden] *)) > :not(.body, .card)),
+    :global(main:has(aside:not([hidden] *)) .body > nav),
+    :global(main:has(aside:not([hidden] *)) .rest > :not(.split)),
+    :global(main:has(aside:not([hidden] *)) .cover),
+    :global(main:has(aside:not([hidden] *)) .grid) {
       visibility: hidden;
     }
   }

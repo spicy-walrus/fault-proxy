@@ -23,6 +23,34 @@ pub fn redact_keys(more: &[String]) -> Vec<String> {
     keys
 }
 
+/// A body with its private values masked, as text: parsed, it takes 15 times the memory. Only the masking makes one, so nothing else can be
+/// kept.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Masked(Box<str>);
+
+impl Masked {
+    pub fn text(&self) -> &str {
+        &self.0
+    }
+
+    pub fn value(&self) -> Value {
+        serde_json::from_str(&self.0).unwrap_or_default()
+    }
+}
+
+impl Serialize for Masked {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.value().serialize(s)
+    }
+}
+
+#[cfg(test)]
+impl From<Value> for Masked {
+    fn from(v: Value) -> Self {
+        Self(v.to_string().into())
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Captured {
     pub flow: u64,
@@ -30,7 +58,7 @@ pub struct Captured {
     pub method: String,
     pub path: String,
     pub status: u16,
-    pub body: Value,
+    pub body: Masked,
     /// Keys whose values were replaced with "[redacted]".
     pub redacted: Vec<String>,
 }
@@ -69,8 +97,13 @@ pub fn worth_buffering(headers: &rama::http::HeaderMap) -> bool {
 }
 
 /// Parse and redact a JSON body. None if it isn't JSON (only JSON is captured: free text can't be redacted safely).
-pub fn redact_json(bytes: &[u8], keys: &[String]) -> Option<(Value, Vec<String>)> {
-    Some(redact_value(serde_json::from_slice(bytes).ok()?, keys))
+pub fn redact_json(bytes: &[u8], keys: &[String]) -> Option<(Masked, Vec<String>)> {
+    Some(masked(serde_json::from_slice(bytes).ok()?, keys))
+}
+
+fn masked(v: Value, keys: &[String]) -> (Masked, Vec<String>) {
+    let (v, hit) = redact_value(v, keys);
+    (Masked(v.to_string().into()), hit)
 }
 
 /// Redact an already-parsed body, by name: credentials always, and `keys`. Returns the names hit, sorted and once each.
@@ -86,7 +119,7 @@ impl Captured {
     /// This capture with `keys` applied on top: a key added after it was stored (a later scenario's `redact`)
     /// still masks it when it is read or exported.
     pub fn redacted_again(&self, keys: &[String]) -> Captured {
-        let (body, mut hit) = redact_value(self.body.clone(), keys);
+        let (body, mut hit) = masked(self.body.value(), keys);
         hit.extend(self.redacted.iter().cloned());
         hit.sort();
         hit.dedup();
@@ -129,16 +162,27 @@ mod tests {
     #[test]
     fn redacts_nested_keys_case_insensitively_and_refuses_non_json() {
         let body = br#"{"accounts":[{"id":7,"Email":"a@b.c","balance":12.5,"contact":{"mobilePhone":"021"}}],"accessToken":"x"}"#;
-        let (v, hit) = redact_json(body, &redact_keys(&[])).unwrap();
+        let (kept, hit) = redact_json(body, &redact_keys(&[])).unwrap();
+        assert!(["a@b.c", "021", "\"x\""].iter().all(|private| !kept.text().contains(private)), "in no byte that is kept: {}", kept.text());
+        let v = kept.value();
         assert_eq!(v["accounts"][0]["Email"], "[redacted]");
         assert_eq!(v["accounts"][0]["contact"]["mobilePhone"], "[redacted]");
         assert_eq!(v["accessToken"], "[redacted]");
         assert_eq!(v["accounts"][0]["balance"], 12.5, "ordinary values stay");
         assert_eq!(hit, vec!["Email", "accessToken", "mobilePhone"]);
         let (v, hit) = redact_json(br#"{"api_key":"x","sessionid":1,"author":"Kim","key":"sort","secretary":"Lee"}"#, &[]).unwrap();
+        let v = v.value();
         assert_eq!((v["author"].as_str(), v["key"].as_str(), v["secretary"].as_str()), (Some("Kim"), Some("sort"), Some("Lee")), "ordinary names stay");
         assert_eq!(hit, vec!["api_key", "sessionid"], "credentials are masked whatever the session's keys");
         assert!(redact_json(b"plain text with an email a@b.c", &redact_keys(&[])).is_none());
+    }
+
+    #[test]
+    fn a_number_stays_as_the_server_sent_it_however_often_it_is_read() {
+        let body = r#"{"at":[95.09363854146333,157.00571173257723,6.477856523538339e55,0.1,100.0,12.5],"id":18446744073709551615}"#;
+        let (kept, _) = redact_json(body.as_bytes(), &[]).unwrap();
+        assert_eq!(kept.text(), body.replace("e55", "e+55"));
+        assert_eq!(serde_json::from_str::<Value>(&kept.value().to_string()).unwrap().to_string(), kept.text());
     }
 
     #[test]
@@ -162,7 +206,7 @@ mod tests {
     fn keeps_only_the_last_bodies() {
         let mut c = Captures::default();
         for i in 0..(MAX_BODIES as u64 + 5) {
-            c.push(Captured { flow: i, host: "h".into(), method: "GET".into(), path: "/".into(), status: 200, body: Value::Null, redacted: vec![] });
+            c.push(Captured { flow: i, host: "h".into(), method: "GET".into(), path: "/".into(), status: 200, body: Masked::default(), redacted: vec![] });
         }
         assert!(c.get(4).is_none());
         assert!(c.get(5).is_some(), "exactly the last MAX_BODIES stay");
@@ -177,9 +221,9 @@ mod tests {
         let mut list = vec!["email".to_string()];
         add_keys(&mut list, ["Email".to_string(), "customerRef".into(), "customerref".into()]);
         assert_eq!(list, ["email", "customerRef"]);
-        let c = Captured { flow: 1, host: "h".into(), method: "GET".into(), path: "/".into(), status: 200, body: serde_json::json!({"a": {"customerRef": 1}, "email": "[redacted]"}), redacted: vec!["email".into()] };
+        let c = Captured { flow: 1, host: "h".into(), method: "GET".into(), path: "/".into(), status: 200, body: serde_json::json!({"a": {"customerRef": 1}, "email": "[redacted]"}).into(), redacted: vec!["email".into()] };
         let again = c.redacted_again(&list);
-        assert_eq!(again.body["a"]["customerRef"], "[redacted]");
+        assert_eq!(again.body.value()["a"]["customerRef"], "[redacted]");
         assert_eq!(again.redacted, ["customerRef", "email"], "old and new hits, sorted, once each");
         assert_eq!(c.redacted_again(&[]).body, c.body, "no keys: unchanged");
     }

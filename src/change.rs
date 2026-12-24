@@ -21,14 +21,15 @@ pub fn rule(flow: &Flow, kept: Option<&Captured>, body: Option<Value>, status: O
     let (Some(method), Some(path), Some(was)) = (&flow.method, &flow.path, flow.status) else {
         return Err("this flow has no answer to change: it was not decrypted, or nothing was answered".into());
     };
-    let body = body.map(|b| match kept {
-        Some(k) => exact(b, Some(&k.body), &large_numbers(&k.body)),
+    let kept = kept.map(|k| k.body.value());
+    let body = body.map(|b| match &kept {
+        Some(k) => exact(b, Some(k), &large_numbers(k)),
         None => b,
     });
     let mut times = armed.then_some(1);
     let action = if crate::engine::is_write(method) {
         // Asked for an error alone: the answer of a success is none, and it may hide values.
-        let body = body.or_else(|| if status.is_some_and(|s| s >= 400) { Some(json!({})) } else { kept.map(|k| k.body.clone()) });
+        let body = body.or_else(|| if status.is_some_and(|s| s >= 400) { Some(json!({})) } else { kept });
         no_mask(body.iter().map(|b| (String::new(), b)))?;
         let status = status.unwrap_or(was);
         if status >= 400 {
@@ -39,8 +40,8 @@ pub fn rule(flow: &Flow, kept: Option<&Captured>, body: Option<Value>, status: O
         return Err(format!("the API didn't give this answer (it reads {}): change one that it did", flow.outcome));
     } else {
         let mut edit = Edit::default();
-        if let (Some(new), Some(kept)) = (&body, kept) {
-            edit.compare(&mut Vec::new(), &kept.body, new, false)?;
+        if let (Some(new), Some(kept)) = (&body, &kept) {
+            edit.compare(&mut Vec::new(), kept, new, false)?;
         }
         let status = status.filter(|s| *s != was);
         if edit.set.is_empty() && edit.merge.is_none() && status.is_none() {
@@ -301,8 +302,8 @@ mod tests {
     /// What the app gets when `edit` is made on the kept copy of `real` and the API answers `next`.
     fn next_answer(real: &Value, next: &Value, edit: impl Fn(&mut Value)) -> Result<Value, String> {
         let f = flow("GET", "/bills");
-        let kept = Captured { flow: f.id, host: f.host.clone(), method: "GET".into(), path: "/bills".into(), status: 200, body: masked(real), redacted: vec![] };
-        let mut body = kept.body.clone();
+        let kept = Captured { flow: f.id, host: f.host.clone(), method: "GET".into(), path: "/bills".into(), status: 200, body: masked(real).into(), redacted: vec![] };
+        let mut body = kept.body.value();
         edit(&mut body);
         let made = rule(&f, Some(&kept), Some(body), None, true)?;
         assert_eq!(crate::rules::validate(&crate::rules::Document { version: 1, rules: vec![made.clone()], ..Default::default() }), Vec::<String>::new());
@@ -440,8 +441,8 @@ mod tests {
         // What the API sends next, and whether the edited row is still the same one.
         let real = json!([{"name": "c", "n": 1, "note": null, "card": "4111", "sub": {"a": 1, "mail": "x@example.test"}}]);
         let f = flow("GET", "/bills");
-        let kept = Captured { flow: f.id, host: f.host.clone(), method: "GET".into(), path: "/bills".into(), status: 200, body: masked(&real), redacted: vec![] };
-        let mut edited = kept.body.clone();
+        let kept = Captured { flow: f.id, host: f.host.clone(), method: "GET".into(), path: "/bills".into(), status: 200, body: masked(&real).into(), redacted: vec![] };
+        let mut edited = kept.body.value();
         edited[0]["n"] = json!(2);
         let Action::Forward(Forward { rewrite: Some(rw), .. }) = rule(&f, Some(&kept), Some(edited), None, true).unwrap().action else { panic!("a read is forwarded") };
         let lands = |edit: &dyn Fn(&mut Value)| {
@@ -477,7 +478,7 @@ mod tests {
     #[test]
     fn a_write_is_answered_here_with_the_whole_copy() {
         let f = flow("POST", "/orders");
-        let kept = |body| Captured { flow: f.id, host: f.host.clone(), method: "POST".into(), path: "/orders".into(), status: 200, body, redacted: vec![] };
+        let kept = |body| Captured { flow: f.id, host: f.host.clone(), method: "POST".into(), path: "/orders".into(), status: 200, body: Value::into(body), redacted: vec![] };
         let answer = |r: Rule| match r.action {
             Action::Respond(r) => (r.answer.status, r.answer.body),
             other => panic!("a write must not be sent again: {other:?}"),

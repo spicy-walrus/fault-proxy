@@ -11,6 +11,8 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tokio_rustls::rustls::{self, pki_types::pem::PemObject as _};
 
+mod common;
+
 const RULES: &str = "version: 1\ntargets: [api.example.test]\nrules:\n  - id: r\n    match: { path: /x }\n    respond: { status: 200 }\n";
 const SERIAL: &str = "PRIVATESERIAL1";
 
@@ -74,7 +76,7 @@ impl Bench {
         for real in ["adb", "networksetup"] {
             assert!(!Path::new("/usr/bin").join(real).exists() && !Path::new("/bin").join(real).exists(), "the real {real} must be out of reach");
         }
-        let mut c = Command::new(env!("CARGO_BIN_EXE_fault-proxy"));
+        let mut c = Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy"));
         c.args(args).env_clear().env("PATH", format!("{}:/usr/bin:/bin", self.dir.join("bin").display())).env("HOME", &self.dir).env("FAULT_PROXY_HOME", self.dir.join("home")).envs(self.waits.iter().copied());
         c
     }
@@ -127,14 +129,19 @@ impl Bench {
         self.ok(d, &["device", "attach", serial, "--session", name]);
     }
 
-    /// All that `fault-proxy mcp` answers to `devices_list`, as text and as data.
+    /// All that `zesty-fault-proxy mcp` answers to `devices_list`, as text and as data.
     fn agents_devices(&self, d: &Daemon) -> String {
-        let mut child = self.command(&["mcp"]).env("FAULT_PROXY_CONTROL", &d.control).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        self.agent(d, "default", "devices_list")
+    }
+
+    /// All that `zesty-fault-proxy mcp` answers to a tool without arguments, in `session`.
+    fn agent(&self, d: &Daemon, session: &str, tool: &str) -> String {
+        let mut child = self.command(&["--session", session, "mcp"]).env("FAULT_PROXY_CONTROL", &d.control).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let mut stdin = child.stdin.take().unwrap();
         for m in [
             json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}}),
             json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "devices_list", "arguments": {}}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": tool, "arguments": {}}}),
         ] {
             writeln!(stdin, "{m}").unwrap();
         }
@@ -192,7 +199,13 @@ impl Bench {
 
     /// GET https://api.example.test/`path` by the session's port, trusting the CA.
     fn curl(&self, port: &Value, path: &str) -> bool {
-        Command::new("/usr/bin/curl").env_clear().arg("--cacert").arg(self.dir.join("home/ca.pem")).args(["-sS", "--fail-early", "-m", "10", "-o", "/dev/null", "--noproxy", "", "--proxy", &format!("http://127.0.0.1:{port}"), &format!("https://api.example.test/{path}")]).output().unwrap().status.success()
+        self.got(port, path).1
+    }
+
+    /// The same: the status, and whether all of the answer came.
+    fn got(&self, port: &Value, path: &str) -> (String, bool) {
+        let out = Command::new("/usr/bin/curl").env_clear().arg("--cacert").arg(self.dir.join("home/ca.pem")).args(["-sS", "--fail-early", "-m", "10", "-o", "/dev/null", "-w", "%{http_code}", "--noproxy", "", "--proxy", &format!("http://127.0.0.1:{port}"), &format!("https://api.example.test/{path}")]).output().unwrap();
+        (String::from_utf8(out.stdout).unwrap(), out.status.success())
     }
 }
 
@@ -452,29 +465,20 @@ fn a_daemon_starts_and_stops_when_its_output_is_stuck_or_closed() {
         child.kill().unwrap();
         panic!("it never ended");
     };
-    // A pipe that is full before the daemon starts: whoever fills it waits, until the reader goes.
-    let (_unread, full) = std::io::pipe().unwrap();
-    let mut filler = full.try_clone().unwrap();
-    std::thread::spawn(move || while filler.write_all(&[b'x'; 4096]).is_ok() {});
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    let (_unread, full) = full_pipe();
     let mut taken = serve(&port(&free)).stdout(Stdio::null()).stderr(full.try_clone().unwrap()).spawn().unwrap();
     assert_eq!(ends(&mut taken), Some(3), "the control port is taken");
 
     let (gone, closed) = std::io::pipe().unwrap();
     drop(gone);
     for (what, stdout) in [("stuck", full), ("closed", closed)] {
-        // It can't say which port it got, so it is given a free one. Another program may take that first: then the next.
-        let (mut child, answers) = (1..=5)
-            .find_map(|attempt| {
-                let port = port(&std::net::TcpListener::bind("127.0.0.1:0").unwrap());
-                let mut child = serve(&port).stdout(stdout.try_clone().unwrap()).stderr(Stdio::null()).spawn().unwrap();
-                let answers = (0..200).any(|_| {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                    child.try_wait().unwrap().is_none() && b.run(&format!("127.0.0.1:{port}"), &["status"]).status.success() // not `device list`: that answers without a daemon too
-                });
-                (answers || attempt == 5 || child.try_wait().unwrap().is_none()).then_some((child, answers))
-            })
-            .unwrap();
+        // It can't say which port it got, so it is given a free one.
+        let port = common::free_port().to_string();
+        let mut child = serve(&port).stdout(stdout.try_clone().unwrap()).stderr(Stdio::null()).spawn().unwrap();
+        let answers = (0..200).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            child.try_wait().unwrap().is_none() && b.run(&format!("127.0.0.1:{port}"), &["status"]).status.success() // not `device list`: that answers without a daemon too
+        });
         let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
         assert_eq!((answers, ends(&mut child)), (true, Some(0)), "{what}");
     }
@@ -522,7 +526,7 @@ fn a_device_in_use_is_fine_and_one_left_behind_is_detached_alone() {
     assert!(b.checks(&d, "android_proxy").iter().all(|c| c["status"] == "ok"));
 
     b.ok(&d, &["session", "end", "a"]);
-    let detach = json!(["fault-proxy", "device", "detach", "--", SERIAL]);
+    let detach = json!(["zesty-fault-proxy", "device", "detach", "--", SERIAL]);
     let id = format!("android:{SERIAL}");
     let attached = b.checks(&d, "attached_device");
     assert_eq!((&attached[0]["status"], &attached[0]["run"], &attached[0]["device"]), (&json!("warn"), &detach, &json!(id)));
@@ -552,6 +556,32 @@ fn a_device_in_use_is_fine_and_one_left_behind_is_detached_alone() {
     assert_eq!(b.checks(&d, "attached_device").len(), 1);
 }
 
+/// zesty is stopped, or an update has replaced it: nobody needs the daemon's word to know that this device has no network.
+#[test]
+fn a_device_that_points_to_a_zesty_that_is_gone_is_told_how_to_be_free() {
+    let b = Bench::new("no-zesty", &[SERIAL, "PRIVATESERIAL2"]);
+    let mut d = b.serve();
+    b.attach(&d, "a", SERIAL);
+    // Somebody's own proxy, on that phone: whether anybody listens at that port of this machine says nothing about it.
+    std::fs::write(b.dir.join("bin/adb-state/PRIVATESERIAL2"), format!("127.0.0.1:{}", common::free_port())).unwrap();
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+    let out = b.run(&d.control, &["doctor", "--json"]);
+    let checks = serde_json::from_slice::<Value>(&out.stdout).unwrap()["checks"].as_array().unwrap().clone();
+    let of = |kind: &str, serial: &str| checks.iter().find(|c| c["kind"] == kind && c["device"] == format!("android:{serial}")).unwrap().clone();
+    let theirs = of("android_proxy", "PRIVATESERIAL2");
+    assert!(theirs["unknown"] == true && theirs.get("run").is_none(), "{theirs}");
+    let (proxy, attached) = (of("android_proxy", SERIAL), of("attached_device", SERIAL));
+    assert!(proxy["status"] == "fail" && proxy["problem"] == "This device points at a closed port, so its requests fail.", "{proxy}");
+    assert!(attached["problem"] == "This device was left attached.", "{attached}");
+    for c in [&proxy, &attached] {
+        assert_eq!(c["run"], json!(["zesty-fault-proxy", "device", "detach", "--", SERIAL]), "{c}");
+        assert!(c.get("unknown").is_none(), "{c}");
+    }
+    // And that works without a daemon.
+    assert!(b.run(&d.control, &["device", "detach", "--", SERIAL]).status.success());
+}
+
 #[test]
 fn a_doctor_that_cannot_ask_the_daemon_tells_nobody_to_detach_a_device_in_use() {
     let b = Bench::new("unasked", &[SERIAL]);
@@ -568,13 +598,13 @@ fn a_doctor_that_cannot_ask_the_daemon_tells_nobody_to_detach_a_device_in_use() 
     std::thread::spawn(move || {
         while let Ok((mut sock, _)) = other.accept() {
             let _ = sock.read(&mut [0; 1024]);
-            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}");
         }
     });
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let closed = "127.0.0.1:1".to_string();
     for (env, running, evidence) in [
         (("FAULT_PROXY_SECRET", "wrong"), true, "401"),
-        (("FAULT_PROXY_CONTROL", elsewhere.as_str()), true, "doesn't look like fault-proxy"),
+        (("FAULT_PROXY_CONTROL", elsewhere.as_str()), true, "doesn't look like zesty-fault-proxy"),
         (("FAULT_PROXY_CONTROL", "nonsense"), true, "FAULT_PROXY_CONTROL"),
         (("FAULT_PROXY_CONTROL", closed.as_str()), false, closed.as_str()),
     ] {
@@ -606,7 +636,7 @@ fn a_doctor_that_cannot_ask_the_daemon_tells_nobody_to_detach_a_device_in_use() 
     let second = b.dir.join("second");
     let daemon = of(&doctor(&[("FAULT_PROXY_HOME", second.to_str().unwrap())]), "daemon");
     assert!(daemon["problem"].as_str().unwrap().contains("hasn't been started here yet"), "{daemon}");
-    assert!(daemon["fix"].as_str().unwrap().starts_with("start it: fault-proxy start") && daemon["detail"].as_str().unwrap().contains(second.to_str().unwrap()), "{daemon}");
+    assert!(daemon["fix"].as_str().unwrap().starts_with("start it: zesty-fault-proxy start") && daemon["detail"].as_str().unwrap().contains(second.to_str().unwrap()), "{daemon}");
     let theirs = b.start(b.command(&["serve", "--port", "0", "--control-port", "0"]).env("FAULT_PROXY_HOME", &second));
     let checks = doctor(&[("FAULT_PROXY_HOME", second.to_str().unwrap()), ("FAULT_PROXY_CONTROL", &theirs.control)]);
     assert_eq!(of(&checks, "daemon")["status"], "ok");
@@ -654,7 +684,7 @@ fn an_emulator_that_took_anothers_serial_is_left_alone_and_the_other_is_not_forg
     let elsewhere = |c: &mut Command| c.env("FAULT_PROXY_HOME", b.dir.join("home2")).output().unwrap();
     let other = b.start(b.command(&["serve", "--port", "0", "--control-port", "0"]).env("FAULT_PROXY_HOME", b.dir.join("home2")).stderr(Stdio::null()));
     let theirs = elsewhere(b.command(&["device", "attach", EMULATOR]).env("FAULT_PROXY_CONTROL", &other.control));
-    assert!(!theirs.status.success() && String::from_utf8_lossy(&theirs.stderr).contains("attached from another fault-proxy home"), "{theirs:?}");
+    assert!(!theirs.status.success() && String::from_utf8_lossy(&theirs.stderr).contains("attached from another zesty-fault-proxy home"), "{theirs:?}");
     b.ok(&d, &["device", "detach", EMULATOR]);
     assert_eq!(b.proxy_of(EMULATOR), ":0");
     assert!(b.devices(&d.control).is_empty());
@@ -739,11 +769,11 @@ fn a_phone_whose_reversed_port_is_gone_and_one_attached_by_an_earlier_run_are_no
     let state = b.dir.join("bin/adb-state").join(SERIAL);
     std::fs::rename(&state, b.dir.join("unplugged")).unwrap();
     let away = attached(&d);
-    assert!(away["status"] == "ok" && away["detail"].as_str().unwrap().contains("wasn't checked"), "{away}");
+    assert!(away["unknown"] == true && away["detail"].as_str().unwrap().contains("adb can't reach the phone"), "{away}");
     std::fs::remove_file(b.dir.join("bin/adb-reverse").join(SERIAL)).unwrap();
     std::fs::rename(b.dir.join("unplugged"), &state).unwrap();
     let back = attached(&d);
-    assert!(back["status"] == "warn" && back["run"] == json!(["fault-proxy", "device", "detach", "--", SERIAL]), "{back}");
+    assert!(back["status"] == "warn" && back["run"] == json!(["zesty-fault-proxy", "device", "detach", "--", SERIAL]), "{back}");
 }
 
 #[test]
@@ -759,7 +789,7 @@ fn text_from_a_device_never_ends_up_in_a_command_to_paste() {
     b.ok(&d, &["session", "new", "a", "--port", "0"]);
     std::fs::write(state.join(hostile), "").unwrap();
     let said = b.ok(&d, &["device", "attach", hostile, "--session", "a"]);
-    assert!(said.trim_end().ends_with("undo: fault-proxy device detach 'a$(touch P1)'"), "{said}");
+    assert!(said.trim_end().ends_with("undo: zesty-fault-proxy device detach 'a$(touch P1)'"), "{said}");
     b.ok(&d, &["session", "end", "a"]);
     let left = b.checks(&d, "attached_device");
     assert_eq!(left[0]["run"][4], hostile, "a program can still run it, without a shell");
@@ -774,7 +804,7 @@ fn the_fix_works_for_a_serial_that_looks_like_an_option() {
     let d = b.serve();
     b.ok(&d, &["session", "new", "a", "--port", "0"]);
     let said = b.ok(&d, &["device", "attach", "--session", "a", "--", "-h"]);
-    assert!(said.trim_end().ends_with("undo: fault-proxy device detach -- -h"), "{said}");
+    assert!(said.trim_end().ends_with("undo: zesty-fault-proxy device detach -- -h"), "{said}");
     b.ok(&d, &["session", "end", "a"]);
     let run: Vec<String> = serde_json::from_value(b.checks(&d, "attached_device")[0]["run"].clone()).unwrap();
     b.ok(&d, &run[1..].iter().map(String::as_str).collect::<Vec<_>>());
@@ -881,14 +911,186 @@ fn a_server_that_hangs_up_gets_a_short_line_in_the_log() {
     std::fs::write(&rules, format!("version: 1\ntargets: [api.example.test]\nrules:\n  - match: {{ path: /** }}\n    forward: {{ to: \"http://{to}\" }}\n")).unwrap();
     let d = b.serve();
     let made: Value = serde_json::from_str(&b.ok(&d, &["session", "new", "a", "--port", "0", "--rules", rules.to_str().unwrap()])).unwrap();
-    assert!(b.curl(&made["port"], "PRIVATEPATH?token=PRIVATETOKEN"), "answered with a 502");
-    assert!(!b.curl(&made["port"], "PRIVATEPATH?token=PRIVATETOKEN"), "cut off");
+    assert_eq!(b.got(&made["port"], "PRIVATEPATH?token=PRIVATETOKEN"), ("502".into(), true));
+    // The connection may end before the status is on its way: then curl says 000. Either way the app got no whole answer.
+    let (status, whole) = b.got(&made["port"], "PRIVATEPATH?token=PRIVATETOKEN");
+    assert!(!whole && ["200", "000"].contains(&status.as_str()), "broken off: {status}, whole: {whole}");
     let flows = b.ok(&d, &["--session", "a", "flows"]) + &b.ok(&d, &["--session", "a", "har"]) + &b.ok(&d, &["--session", "a", "status"]);
     assert!(flows.contains("upstream-error") && !flows.contains("PRIVATETOKEN"), "{flows}");
-    let log = std::fs::read_to_string(b.dir.join("log")).unwrap();
+    // A request that is none ends its connection, and that has a line of its own.
+    let (mut sock, tls) = shaken(&made["port"], &b.trusting()).unwrap();
+    let mut tls = tls.unwrap();
+    tls.writer().write_all(b"G\x01T /PRIVATEPATH HTTP/1.1\r\n\r\n").unwrap();
+    tls.write_tls(&mut sock).unwrap();
+    let _ = sock.read_to_end(&mut Vec::new());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let log = loop {
+        let log = std::fs::read_to_string(b.dir.join("log")).unwrap();
+        if log.contains("\nconnection: ") {
+            break log;
+        }
+        assert!(std::time::Instant::now() < deadline, "no line for it: {log}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
     let line = log.lines().find_map(|l| l.strip_prefix(&format!("upstream GET api.example.test (sent to http://{to}): "))).unwrap_or_default();
     assert!(!line.is_empty(), "it still says what went wrong: {log}");
-    assert!(!log.contains("PRIVATE"), "{log}");
+    assert!(!log.contains("PRIVATE") && !log.contains(" | "), "nothing that the library adds: {log}");
+}
+
+/// Another proxy, and behind it the real API of the next test, with a CA in `ca`. What a request gets is the first part of its path. All that
+/// it is sent goes into `sent`.
+fn the_real_api(ca: &Path, sent: Arc<std::sync::Mutex<String>>) -> String {
+    let pem = fault_proxy::ca::generate_pem("the API's").unwrap();
+    std::fs::write(ca, &pem).unwrap();
+    let certificate = Arc::new(fault_proxy::ca::Ca::from_pem(&pem).unwrap());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = Arc::new(rustls::ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_cert_resolver(certificate));
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = server.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for mut sock in server.incoming().map_while(Result::ok) {
+            let (sent, config) = (sent.clone(), config.clone());
+            std::thread::spawn(move || {
+                let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut asked = Vec::new();
+                while !asked.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    if sock.read(&mut byte).unwrap_or(0) == 0 { return }
+                    asked.push(byte[0]);
+                }
+                sock.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                let mut c = rustls::StreamOwned::new(rustls::ServerConnection::new(config).unwrap(), sock);
+                let (mut asked, mut part) = (Vec::new(), [0; 4096]);
+                while let Ok(n @ 1..) = c.read(&mut part) {
+                    asked.extend_from_slice(&part[..n]);
+                    // A GET ends with its head, and the body of a POST with a brace.
+                    if asked.starts_with(b"GET") && asked.ends_with(b"\r\n\r\n") || asked.ends_with(b"}") {
+                        break;
+                    }
+                }
+                let asked = String::from_utf8_lossy(&asked).into_owned();
+                let json = r#"{"note": "seen", "phone": "ANSWERMARK", "email": "ANSWERMARK"}"#;
+                let whole = |status: &str| format!("HTTP/1.1 {status}\r\nset-cookie: s=ANSWERMARK\r\nx-anything: ANSWERMARK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{json}", json.len());
+                let answer = match asked.split('/').nth(1).unwrap_or_default() {
+                    "gone" => String::new(),
+                    "half" => whole("200 OK").trim_end_matches("MARK\"}").into(),
+                    "garbled" => "HTTP/9 what is this\r\n\r\n".into(),
+                    "error" => whole("500 Oh"),
+                    "slow" => { std::thread::sleep(std::time::Duration::from_secs(3)); String::new() }
+                    _ => whole("200 OK"),
+                };
+                sent.lock().unwrap().push_str(&asked);
+                let _ = c.write_all(answer.as_bytes()).and_then(|()| c.flush());
+            });
+        }
+    });
+    address
+}
+
+/// Each private part of a request, and of an answer, has a mark of its own, and goes every way that a request can end. Then all that is
+/// written is searched. What may stand where is a promise: docs/spec/00-overview.md, safety model, 5.
+#[test]
+fn what_an_app_sends_is_written_only_where_the_docs_say() {
+    let b = Bench::new("marks", &[]);
+    let sent = Arc::<std::sync::Mutex<String>>::default();
+    let ca = b.dir.join("api-ca.pem");
+    let proxy = the_real_api(&ca, sent.clone());
+    let rules = b.dir.join("ways.yaml");
+    std::fs::write(&rules, "version: 1
+targets: [api.example.test]
+allow_writes: [{ method: POST, path: /ok/** }, { method: POST, path: /gone/** }]
+rules:
+  - { id: mock, match: { path: /mocked/** }, respond: { status: 503, body: { note: made up } } }
+  - { id: reset, match: { path: /reset/** }, fail: { kind: reset } }
+  - { id: change, match: { path: /changed/** }, forward: { rewrite: { merge: { note: changed } } } }
+").unwrap();
+    let log = std::fs::File::create(b.dir.join("log")).unwrap();
+    let d = b.start(b.command(&["serve", "--port", "0", "--control-port", "0", "--upstream-proxy", &proxy, "--upstream-ca", ca.to_str().unwrap()]).stderr(log));
+    let made: Value = serde_json::from_str(&b.ok(&d, &["session", "new", "a", "--port", "0", "--capture-bodies", "--save-run", "--rules", rules.to_str().unwrap()])).unwrap();
+    // As a `Daemon`, so that it is gone when the test is, also a red one: by itself it waits for its zesty for ever.
+    let follows = b.command(&["--session", "a", "flows", "--follow"]).env("FAULT_PROXY_CONTROL", &d.control).stdout(std::fs::File::create(b.dir.join("followed")).unwrap()).stderr(Stdio::null()).spawn().unwrap();
+    let mut follows = Daemon { child: follows, _stdout: Box::new(std::iter::empty()), control: String::new() };
+    let mut got = String::new(); // by the app
+    for http in ["--http1.1", "--http2"] {
+        for (way, post) in [("ok", false), ("ok", true), ("gone", false), ("gone", true), ("half", false), ("garbled", false), ("error", false), ("mocked", false), ("reset", false), ("changed", false), ("blocked", true), ("slow", false)] {
+            let mut c = Command::new("/usr/bin/curl");
+            c.env_clear().arg("--cacert").arg(b.dir.join("home/ca.pem")).args(["-sS", "-m", if way == "slow" { "1" } else { "10" }, http, "--noproxy", "", "--proxy", &format!("http://127.0.0.1:{}", made["port"])]);
+            for header in ["Authorization: Bearer HEADERMARK", "Cookie: c=HEADERMARK", "Referer: https://a.test/HEADERMARK", "X-Anything: HEADERMARK"] {
+                c.args(["-H", header]);
+            }
+            if post {
+                c.args(["-H", "Content-Type: application/json", "--data", r#"{"name": "BODYMARK"}"#]);
+            }
+            let out = c.arg(format!("https://api.example.test/{way}/71PATHMARK?token=QUERYMARK&q=QUERYMARK")).output().unwrap();
+            got += &String::from_utf8_lossy(&out.stdout);
+        }
+    }
+    // And one that is none.
+    let (mut sock, tls) = shaken(&made["port"], &b.trusting()).unwrap();
+    let mut tls = tls.unwrap();
+    tls.writer().write_all(b"G\x01T /71PATHMARK?token=QUERYMARK HTTP/1.1\r\nCookie: HEADERMARK\r\n\r\n").unwrap();
+    tls.write_tls(&mut sock).unwrap();
+    let _ = sock.read_to_end(&mut Vec::new());
+
+    // Each way has to end as it is called, or the marks went fewer ways than it seems. What the app left ends a moment later.
+    let wanted = json!({"forwarded": 8, "upstream-error": 6, "served": 2, "failed:reset": 2, "rewritten": 2, "blocked": 2, "abandoned": 2});
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let flows = loop {
+        let flows = b.ok(&d, &["--session", "a", "flows", "--json"]);
+        let mut ended = std::collections::BTreeMap::<String, u64>::new();
+        for f in serde_json::from_str::<Value>(&flows).unwrap()["flows"].as_array().unwrap() {
+            *ended.entry(f["outcome"].as_str().unwrap().into()).or_default() += 1;
+        }
+        if json!(ended) == wanted {
+            break flows;
+        }
+        assert!(std::time::Instant::now() < end, "{ended:?}: {flows}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let a = |args: &[&str]| b.ok(&d, &[&["--session", "a"], args].concat());
+    let waited = b.run(&d.control, &["--session", "a", "wait-flow", "--status", "599", "--timeout-ms", "50"]);
+    let doctor = b.run(&d.control, &["doctor", "--json"]).stdout;
+    let run = made["run_id"].as_str().unwrap();
+    // `true`: a path may stand there, and does.
+    let mut written = vec![
+        ("the flows".to_string(), flows, true),
+        ("the HAR".into(), a(&["har"]), true),
+        ("what a wait saw instead".into(), String::from_utf8(waited.stderr).unwrap(), true),
+        ("an agent's flows".into(), b.agent(&d, "a", "flows_list"), true),
+        ("the shared HAR".into(), a(&["har", "--share"]), false),
+        ("the status".into(), a(&["status"]), false),
+        ("an agent's devices".into(), b.agent(&d, "a", "devices_list"), false),
+        ("the doctor".into(), String::from_utf8(doctor).unwrap(), false),
+        ("the session's end".into(), b.ok(&d, &["session", "end", "a", "--run-id", run]), false),
+        ("the runs".into(), b.ok(&d, &["runs", "list"]) + &b.ok(&d, &["runs", "show", run]), false),
+    ];
+    assert!(written[1].1.contains("[redacted]"), "an answer was kept: {}", written[1].1);
+    assert!(follows.child.wait().unwrap().success(), "it ends with the session");
+    drop(d);
+    // And every file there is, whoever made it.
+    let mut folders = vec![b.dir.clone()];
+    while let Some(folder) = folders.pop() {
+        for file in std::fs::read_dir(folder).unwrap().map(|f| f.unwrap().path()) {
+            if file.is_dir() {
+                folders.push(file);
+            } else {
+                written.push((file.strip_prefix(&b.dir).unwrap().display().to_string(), String::from_utf8_lossy(&std::fs::read(&file).unwrap()).into_owned(), file.ends_with("followed")));
+            }
+        }
+    }
+    let file = |name: &str| written.iter().find(|(what, ..)| what.ends_with(name)).map(|(_, text, _)| text.as_str()).unwrap_or_default();
+    assert!(file("log").contains("upstream GET api.example.test: ") && file(&format!("{run}.json")).contains("\"flows\""), "the log and the run's file were searched");
+    for (what, text, path) in &written {
+        assert_eq!(text.contains("PATHMARK"), *path, "a path in {what}: {text}");
+    }
+    let sent = sent.lock().unwrap().clone();
+    for mark in ["QUERYMARK", "HEADERMARK", "BODYMARK"] {
+        assert!(sent.contains(mark), "{mark} went through: {sent}");
+        assert!(!got.contains(mark), "{mark} in an answer to the app: {got}");
+    }
+    assert!(got.contains("ANSWERMARK"), "{got}");
+    written.retain(|(_, text, _)| ["QUERYMARK", "HEADERMARK", "BODYMARK", "ANSWERMARK"].iter().any(|m| text.contains(m)));
+    assert!(written.is_empty(), "{written:?}");
 }
 
 #[test]
@@ -934,6 +1136,18 @@ fn idle(port: &Value, n: usize) -> Vec<std::net::TcpStream> {
     open
 }
 
+/// A pipe that takes not one byte more: whoever writes to it waits, as long as the reader is there.
+fn full_pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    rustix::io::ioctl_fionbio(&writer, true).unwrap();
+    for size in [4096, 1] {
+        let why = std::iter::repeat_with(|| writer.write_all(&vec![b'x'; size])).find_map(Result::err).unwrap();
+        assert_eq!(why.kind(), std::io::ErrorKind::WouldBlock);
+    }
+    rustix::io::ioctl_fionbio(&writer, false).unwrap();
+    (reader, writer)
+}
+
 fn ports(b: &Bench, d: &Daemon) -> [Value; 2] {
     let lane: Value = serde_json::from_str(&b.ok(d, &["session", "new", "lane", "--port", "0", "--rules", b.dir.join("rules.yaml").to_str().unwrap()])).unwrap();
     let status: Value = serde_json::from_str(&b.ok(d, &["status"])).unwrap();
@@ -961,10 +1175,7 @@ fn running_out_of_files_ends_neither_the_daemon_nor_a_port() {
 #[test]
 fn running_out_of_files_with_a_log_nobody_reads_stops_nothing() {
     let b = Bench::new("files-log", &[]);
-    let (_unread, full) = std::io::pipe().unwrap();
-    let mut filler = full.try_clone().unwrap();
-    std::thread::spawn(move || while filler.write_all(&[b'x'; 4096]).is_ok() {});
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    let (_unread, full) = full_pipe();
     let d = b.serve_limited_with("-n 64", full.into());
     let ports = ports(&b, &d);
     for port in &ports {
@@ -980,5 +1191,11 @@ fn a_low_soft_limit_is_raised() {
     let d = b.serve_limited("-S -n 64");
     let ports = ports(&b, &d);
     let _open = idle(&ports[1], 100);
+    let taken = || serde_json::from_str::<Value>(&b.ok(&d, &["status"])).unwrap()["health"]["open_connections"].as_u64().unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while taken() < 100 {
+        assert!(std::time::Instant::now() < until, "more than the 64 files it began with: {}", taken());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     assert!(b.curl(&ports[0], "x"), "{}", std::fs::read_to_string(b.dir.join("log")).unwrap());
 }

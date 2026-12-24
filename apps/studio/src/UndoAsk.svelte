@@ -29,6 +29,7 @@
   /** Ask in any case. */
   export function ask(what: string, why: string[], then: () => void, words = ONE, way?: Way) {
     asked = { what, why, then, words, way };
+    document.querySelector<HTMLElement>(":popover-open")?.hidePopover(); // the dialog closes it too, but WebKit doesn't tell it so
     if (!dialog.open) dialog.showModal();
   }
 </script>

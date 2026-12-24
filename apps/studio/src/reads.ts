@@ -1,4 +1,5 @@
 import type { Flow } from "../../../adapters/npm/src/contract.ts";
+import type { Count } from "./devices.ts";
 import { unread } from "./list.ts";
 
 /** What came of asking zesty to read a host, or to stop. `Read` in src-tauri/src/main.rs. */
@@ -77,8 +78,11 @@ export function afterReading(flow: Flow, targets: string[], trouble: string): st
   return [trouble, real].filter(Boolean).join(" ") || undefined;
 }
 
-/** What the end of a session lets out: in zesty's words, or, when it was started again and can't know, by what this window had seen it read. */
-export const over = (ending: string, hosts: string[]) => ending || (hosts.length ? `zesty read ${and(hosts)} for it. Now a write there may reach the real API.` : "");
+/** What the end of a session lets out: in zesty's words, or, when it was started again and can't know, by what this window had seen it read. `others`: the sessions that are left. Where one still reads a host, writes there stay blocked, unless one lets some through, or doesn't say. */
+export function over(ending: string, hosts: string[], others: Pick<Count, "hosts" | "allow_writes">[]): string {
+  const out = hosts.filter(h => others.some(o => o.allow_writes?.length !== 0) || !others.some(o => o.hosts?.includes(h)));
+  return ending || (out.length ? `zesty read ${and(out)} for it. Now a write there may reach the real API.` : "");
+}
 
 /** It is opened for everything that goes through zesty, not for this session's app alone. */
 export const FOR_ALL = "Every program that goes through zesty has to trust zesty’s certificate for that.";

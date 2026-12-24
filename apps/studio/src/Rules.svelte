@@ -40,7 +40,7 @@
     {#if stuck === rule.id}<p role="alert">zesty didn’t answer, so this may still be armed. Try again.</p>{/if}
     <div class="acts">
       {#if by.has(rule.id)}<button onclick={() => onshow(by.get(rule.id)!)}>{rule.spent ? "Used by" : "Last used by"} request {by.get(rule.id)!.id}</button>{/if}
-      {#if !rule.spent}<button onclick={() => onask(rule, said => void undo(rule, said))}><Icon name="undo" />Undo</button>{/if}
+      <button onclick={() => onask(rule, said => void undo(rule, said))}><Icon name="undo" />Undo</button>
     </div>
   </li>
 {/snippet}
@@ -48,14 +48,15 @@
 {#if !rules}
   <p>Asking zesty…</p>
 {:else if !live.length}
-  <p>Nothing is armed in this session: every request gets what it usually gets.</p>
+  <p>Nothing is armed in this session. A read gets what it usually gets. A write to a host that zesty reads is blocked, unless the session allows it.</p>
 {/if}
 {#if live.length}
   <p class="quiet">They are tried from the top. The first that fits a request handles it.{rules?.some(r => !r.says) ? ` ${OLDER}` : ""}</p>
   <ol>{#each live as rule (rule.arm)}{@render item(rule)}{/each}</ol>
 {/if}
 {#if spent.length}
-  <h3>These do nothing any more</h3>
+  <h3>These fail nothing any more</h3>
+  <p class="quiet">In a session without an address of its own, zesty still reads the hosts that they name, and blocks every write there that this session doesn’t allow.</p>
   {#if own}<div class="acts"><button onclick={onclear}><Icon name="undo" />{own === spent.length ? "Undo the used-up ones" : "Undo yours"}</button></div>{/if}
   {#if own && silent}<p role="alert">zesty didn’t answer, so some may still be there. Try again.</p>{/if}
   <ol>{#each spent as rule (rule.arm)}{@render item(rule)}{/each}</ol>

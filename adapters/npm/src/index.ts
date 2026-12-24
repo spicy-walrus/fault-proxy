@@ -1,6 +1,7 @@
-// fault-proxy client for TypeScript/JavaScript tests: sessions, rules, waits and verdicts over the control API.
-// Zero dependencies (global fetch). Erasable TypeScript only, so Node runs it as-is.
+// zesty-fault-proxy client for TypeScript/JavaScript tests: sessions, rules, waits and verdicts over the control API.
+// Zero dependencies. Erasable TypeScript only, so Node runs it as-is.
 import { readFileSync } from "node:fs";
+import { Agent, request } from "node:http";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -58,14 +59,31 @@ export class FaultProxyError extends Error {
   readonly body: unknown;
   constructor(status: number, body: unknown, what: string) {
     const detail = typeof body === "object" && body && "detail" in body ? (body as { detail: unknown }).detail : body;
-    super(`fault-proxy ${what}: ${status} ${typeof detail === "string" ? detail : JSON.stringify(detail)}`);
+    super(`zesty-fault-proxy ${what}: ${status} ${typeof detail === "string" ? detail : JSON.stringify(detail)}`);
     this.status = status;
     this.body = body;
   }
 }
 
 function configDir(): string {
-  return process.env.FAULT_PROXY_HOME ?? join(homedir(), ".config", "fault-proxy");
+  return process.env.FAULT_PROXY_HOME || join(homedir(), ".config", "fault-proxy");
+}
+
+/** Not `fetch`, and with an agent of its own: this always goes straight to the daemon, whatever proxy Node is told to use. */
+const direct = new Agent();
+
+function exchange(url: string, method: string, headers: Record<string, string>, body: string | undefined, signal: AbortSignal): Promise<{ status: number; text: string }> {
+  return new Promise((done, fail) => {
+    const req = request(url, { method, headers, signal, agent: direct }, (res) => {
+      let text = "";
+      res.setEncoding("utf8");
+      res.on("data", (piece: string) => (text += piece));
+      res.on("end", () => done({ status: res.statusCode ?? 0, text }));
+      res.on("error", fail); // cut off half way
+    });
+    req.on("error", fail);
+    req.end(body);
+  });
 }
 
 export class FaultProxy {
@@ -77,7 +95,7 @@ export class FaultProxy {
     this.#secret = secret;
   }
 
-  /** Connect to a running daemon (`fault-proxy serve`) and check it answers. */
+  /** Connect to a running daemon (`zesty-fault-proxy serve`) and check it answers. */
   static async connect(options: ConnectOptions = {}): Promise<FaultProxy> {
     const control = options.control ?? process.env.FAULT_PROXY_CONTROL ?? "127.0.0.1:8790";
     const secret = options.secret ?? process.env.FAULT_PROXY_SECRET ?? readFileSync(join(configDir(), "control-secret"), "utf8").trim();
@@ -95,24 +113,20 @@ export class FaultProxy {
     const isWait = method === "POST" && /^\/v1\/sessions\/[^/]+\/(flows\/)?wait$/.test(route);
     const waitMs = isWait ? Math.min(Number(fromQuery ?? (body as { timeout_ms?: number })?.timeout_ms ?? 5_000), 120_000) : undefined;
     const limitMs = waitMs === undefined ? 60_000 : waitMs + 10_000;
-    let res: Response;
+    const limit = AbortSignal.timeout(limitMs); // for the reply's body too
+    const headers = { Authorization: `Bearer ${this.#secret}`, "Armed-By": "npm", ...(body === undefined ? {} : { "Content-Type": "application/json" }) };
+    let status: number;
     let text: string;
     try {
-      res = await fetch(this.base + path, {
-        signal: AbortSignal.timeout(limitMs),
-        method,
-        headers: { Authorization: `Bearer ${this.#secret}`, "Armed-By": "npm", ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
-        body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
-      });
-      text = await res.text(); // the deadline covers the body too
+      ({ status, text } = await exchange(this.base + path, method, headers, body === undefined || typeof body === "string" ? body : JSON.stringify(body), limit));
     } catch (e) {
-      if (e instanceof Error && e.name === "TimeoutError") {
+      if (limit.aborted) {
         throw new FaultProxyError(0, `no reply within ${limitMs / 1000}s: the outcome is unknown${method === "DELETE" ? " (the session may or may not have ended)" : ""}`, what);
       }
       throw e;
     }
     const parsed = text ? JSON.parse(text) : undefined;
-    if (!res.ok) throw new FaultProxyError(res.status, parsed, what);
+    if (status < 200 || status > 299) throw new FaultProxyError(status, parsed, what);
     return parsed as T;
   }
 
@@ -281,7 +295,7 @@ export class Session {
     return r.expectations.length ? r : { ...r, passed: null }; // an older daemon calls none a pass
   }
 
-  summary(): Promise<{ flows: { by_outcome: Record<string, number>; by_rule: Record<string, number>; total: number }; rules: unknown[] }> {
+  summary(): Promise<{ flows: { by_outcome: Record<string, number>; by_rule: Record<string, number>; total: number }; rules: unknown[]; unchecked?: string }> {
     return this.#fp.call("GET", this.#path("/summary"));
   }
 
@@ -403,7 +417,7 @@ export class Session {
  * (whoever created the lane does that when it ends); only the rules the test armed are removed after it.
  */
 export const faultProxyFixtures = {
-  faultSession: async ({}: object, use: (s: Session) => Promise<void>, testInfo: { testId: string }) => {
+  faultSession: async ({}: object, use: (s: Session) => Promise<void>, testInfo: { testId: string; annotations?: { type: string; description?: string }[] }) => {
     const fp = await FaultProxy.connect();
     const lane = process.env.FAULT_PROXY_SESSION;
     if (lane) {
@@ -443,9 +457,11 @@ export const faultProxyFixtures = {
       ended = await session.end();
     } catch (e) {
       // Both failed: keep both, the test's own first.
-      if (failed) throw new AggregateError([failure, e], "the test failed, and ending its fault-proxy session failed too");
+      if (failed) throw new AggregateError([failure, e], "the test failed, and ending its zesty-fault-proxy session failed too");
       throw e;
     }
+    // A pass says nothing of these: the report does.
+    if (ended.unchecked) testInfo.annotations?.push({ type: "zesty-fault-proxy", description: ended.unchecked });
     if (failed) throw failure;
     const unmet = ended.expectations.filter((e) => !e.passed) as { name?: string; count?: number }[];
     if (unmet.length) {

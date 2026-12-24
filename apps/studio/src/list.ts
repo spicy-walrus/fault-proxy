@@ -13,12 +13,13 @@ export const wentWrong = (f: Flow) => (f.status ?? 0) >= 400 || /^(upstream-erro
 
 export type Kind = "all" | "zesty" | "wrong";
 
-/** Whether `f` has every word of `query` in its path, method, status or outcome, as shown or as the API says it. */
+/** Whether `f` has every word of `query` in its path, method, status or outcome, as shown or as the API says it. A word with a dot in it may be
+ * of its host: "api" alone would find them all. */
 export function matches(f: Flow, words: string[], kind: Kind): boolean {
   if (kind === "zesty" ? !byZesty(f) : kind === "wrong" && !wentWrong(f)) return false;
   if (!words.length) return true;
   const text = `${f.path ?? ""} ${f.method ?? ""} ${f.status ?? ""} ${outcome(f.outcome).word} ${f.outcome}`.toLowerCase();
-  return words.every(w => text.includes(w));
+  return words.every(w => text.includes(w) || (w.includes(".") && f.host.toLowerCase().includes(w)));
 }
 
 export const words = (query: string) => query.toLowerCase().split(/\s+/).filter(Boolean);

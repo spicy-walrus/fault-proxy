@@ -18,7 +18,7 @@ earlier request can't be mistaken for the one that action caused.
 sequenceDiagram
   participant T as Test
   participant A as App
-  participant F as fault-proxy
+  participant F as zesty-fault-proxy
   participant B as Real API
   T->>F: arm a rule: 503, times: 1
   T->>F: mark
@@ -158,7 +158,7 @@ never streamed as the old one: the open stream ends, and resuming with an old id
 ```mermaid
 sequenceDiagram
   participant C as Client
-  participant D as fault-proxy
+  participant D as zesty-fault-proxy
   C->>D: open the stream
   D-->>C: flows: those still kept
   D-->>C: flows: new and changed ones

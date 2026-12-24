@@ -7,5 +7,5 @@
     "windows": [{ "title": "zesty Studio beta", "width": 1000, "height": 700, "minWidth": 480, "minHeight": 360 }],
     "security": { "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost" }
   },
-  "bundle": { "active": true, "targets": ["app"], "icon": ["icons/icon.icns", "icons/icon.png"] }
+  "bundle": { "active": true, "targets": ["app"], "icon": ["icons/icon.icns", "icons/icon.png"], "macOS": { "minimumSystemVersion": "14.0" } }
 }

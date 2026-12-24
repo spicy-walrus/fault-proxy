@@ -30,3 +30,4 @@ recordings/
 mutants.out*
 node_modules/
 adapters/npm/dist/
+adapters/npm/dist-old/

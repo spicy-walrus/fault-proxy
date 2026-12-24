@@ -66,6 +66,11 @@ impl State {
     }
 }
 
+/// `text` with its control characters written out: names in it come from apps, and must not steer the terminal.
+pub fn tame(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { c.escape_unicode().to_string() } else { c.to_string() }).collect()
+}
+
 struct Queue(Arc<(Mutex<State>, Condvar)>);
 
 impl Queue {
@@ -78,6 +83,7 @@ impl Queue {
     }
 
     fn say(&self, line: String) {
+        let line = line.split('\n').map(tame).collect::<Vec<_>>().join("\n");
         let mut s = lock(&self.0.0);
         s.bytes += line.len();
         s.lines.push_back(line);
@@ -198,6 +204,13 @@ mod tests {
         works.send(ALL).unwrap();
         q.finish(Duration::from_secs(10));
         assert_eq!(lock(&q.0.0).bytes, 0);
+    }
+
+    #[test]
+    fn a_name_in_a_line_never_steers_the_terminal() {
+        let (q, reads, _works) = queue();
+        q.say("to \u{1b}[31ma\u{7}\u{9b}.example.com: closed\n  at b".into());
+        assert_eq!(next(&reads), "to \\u{1b}[31ma\\u{7}\\u{9b}.example.com: closed\n  at b\n");
     }
 
     #[test]

@@ -73,15 +73,15 @@ test("a phone's own session goes with the restart that its guide begins with", (
 test("a newcomer is told where a command goes, and WireGuard begins with what it needs", () => {
   for (const g of [guide("apple"), guide("droid", 1)]) {
     assert.deepEqual(g.steps.map(s => s.title).slice(0, 3), ["Start zesty so that phones can connect", "Install the WireGuard app on the phone", "Show the code for the WireGuard app"]);
-    assert.equal(g.steps[0]!.command, "fault-proxy start --wireguard");
-    assert.match(g.steps[0]!.does!, /fault-proxy stop.*Control and C/, "started by the button, it has no Terminal window");
+    assert.equal(g.steps[0]!.command, "zesty-fault-proxy start --wireguard");
+    assert.match(g.steps[0]!.does!, /zesty-fault-proxy stop.*Control and C/, "started by the button, it has no Terminal window");
   }
-  for (const way of all) for (const g of way.guides) assert.ok(g.steps.every(s => !/^(fault-proxy|npm|BrowserStackLocal|curl|"\/Applications)/.test(s.command ?? "") || s.terminal), way.name);
+  for (const way of all) for (const g of way.guides) assert.ok(g.steps.every(s => !/^(zesty-fault-proxy|npm|BrowserStackLocal|curl|"\/Applications)/.test(s.command ?? "") || s.terminal), way.name);
   assert.ok(guide("web").steps.some(s => s.command?.includes("--ignore-certificate-errors-spki-list")), "a browser that has the proxy and the certificate");
   assert.match(guide("droid").steps[0]!.title + guide("droid").steps[0]!.does, /USB debugging/);
 });
 
 test("started again for a phone, zesty reads the same hosts from its first moment", () => {
   const reading = ways("default", "127.0.0.1:8899", { port: null, peer: null, address: null, targets: ["api.example.com", "*.example.org"], rev: 1 });
-  assert.equal(reading.find(w => w.id === "apple")!.guides[0]!.steps[0]!.command, "fault-proxy start --wireguard --target api.example.com --target '*.example.org'");
+  assert.equal(reading.find(w => w.id === "apple")!.guides[0]!.steps[0]!.command, "zesty-fault-proxy start --wireguard --target api.example.com --target '*.example.org'");
 });

@@ -1,4 +1,4 @@
-//! `fault-proxy start` and `stop`: the daemon in the background, for the app, a script or an agent as for a person (docs/spec/04-cli.md).
+//! `zesty-fault-proxy start` and `stop`: the daemon in the background, for the app, a script or an agent as for a person (docs/spec/04-cli.md).
 //! What is said of it is asked from it: never what was wanted, or what it read before.
 
 use std::ffi::OsString;
@@ -7,14 +7,14 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use serde_json::Value;
 
-use crate::client::Client;
+use crate::client::{Client, list};
 use crate::{sessions, simulator};
 
 /// What a daemon that `start` started says in `started_by`.
@@ -28,18 +28,24 @@ const WAIT: Duration = Duration::from_secs(10);
 /// How long to stop: it puts the Mac's proxy settings back first.
 const STOPPING: Duration = Duration::from_secs(30);
 const PAUSE: Duration = Duration::from_millis(50);
+/// How long whoever has the address may take to let one in, and then to answer.
+const ANSWER: Duration = Duration::from_secs(2);
 
 enum There {
     Nobody,
     /// It takes our folder's secret: its health.
     Ours(Value),
-    /// A fault-proxy with another folder.
+    /// A zesty-fault-proxy with another folder.
     Another,
     Other,
 }
 
 async fn look(client: &Client) -> There {
-    match tokio::time::timeout(Duration::from_secs(2), client.call("GET", "/v1/health", None)).await {
+    // Not left to `call`: refused, it asks at the usual address too, and a slow one there would make this one count as hanging.
+    if matches!(tokio::time::timeout(ANSWER, tokio::net::TcpStream::connect(client.addr)).await, Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused) {
+        return There::Nobody;
+    }
+    match tokio::time::timeout(ANSWER, client.call("GET", "/v1/health", None)).await {
         Ok(Ok((200, health))) if health["version"].is_string() && health["proxy"].is_string() => There::Ours(health),
         Ok(Err(e)) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) => There::Nobody,
         _ if crate::client::is_zesty(client.addr).await => There::Another,
@@ -55,11 +61,20 @@ pub struct Said {
     pub done: bool,
 }
 
+/// What chooses another port than the one that was in use, by what the daemon said before it ended.
+fn another_port(said: &str) -> &'static str {
+    match said {
+        s if s.contains("bind WireGuard") => "--wg-port PORT",
+        s if s.contains("bind control") => "FAULT_PROXY_CONTROL=127.0.0.1:PORT",
+        _ => "--port PORT",
+    }
+}
+
 /// Start the daemon with these options of `serve`, unless it runs.
 pub async fn start(dir: &Path, control: SocketAddr, options: &[OsString]) -> Result<Said> {
-    ensure!(control.ip() == Ipv4Addr::LOCALHOST && control.port() != 0, "FAULT_PROXY_CONTROL is {control}: fault-proxy can be started at an address of this machine only, 127.0.0.1 and a port");
+    ensure!(control.ip() == Ipv4Addr::LOCALHOST && control.port() != 0, "FAULT_PROXY_CONTROL is {control}: zesty-fault-proxy can be started at an address of this machine only, 127.0.0.1 and a port");
     let until = Instant::now() + WAIT;
-    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    crate::private::folder(dir).with_context(|| format!("create {}", dir.display()))?;
     // One at a time, from before it looks until it is done: another one would move this one's log away.
     let held = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("start.lock")).context("open start.lock")?;
     while let Err(e) = held.try_lock() {
@@ -70,21 +85,27 @@ pub async fn start(dir: &Path, control: SocketAddr, options: &[OsString]) -> Res
 
     match look(&Client::of_folder(control, dir)).await {
         There::Ours(health) => return running(dir, control, &health, options).await,
-        There::Another => bail!("another fault-proxy runs at {control}, with a settings folder of its own: this one is {}. Nothing was started", dir.display()),
-        There::Other => bail!("what answers at {control} isn't fault-proxy, or it hangs. Nothing was started. Choose another address with FAULT_PROXY_CONTROL=127.0.0.1:PORT"),
+        There::Another => bail!("another zesty-fault-proxy runs at {control}, with a settings folder of its own: this one is {}. Nothing was started", dir.display()),
+        There::Other => bail!("what answers at {control} isn't zesty-fault-proxy, or it hangs. Nothing was started. Choose another address with FAULT_PROXY_CONTROL=127.0.0.1:PORT"),
         There::Nobody => {}
     }
 
     // A route that nobody holds is a dead daemon's. The new one undoes it before anything else, also if it then fails.
     let left = left(dir);
     let log = dir.join("start.log");
-    // It may say why the last one died. One that never came up has told its reason already.
-    if std::fs::read_to_string(&log).is_ok_and(|t| t.contains("\n  control  ")) {
-        let _ = std::fs::rename(&log, dir.join("start.log.old"));
+    // It may say why the last one died, also if it can't be read. One that never came up has told its reason already.
+    let may_say = match std::fs::read(&log) {
+        Ok(t) => String::from_utf8_lossy(&t).contains("\n  control  "),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    };
+    if may_say {
+        let old = dir.join("start.log.old");
+        std::fs::rename(&log, &old).with_context(|| format!("the last log, {}, may say why the last one died, and can't be put away as {}. Nothing was started. Move one of them", log.display(), old.display()))?;
     }
     let _ = std::fs::remove_file(&log);
     let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&log).with_context(|| format!("create {}", log.display()))?;
     let mut child = Command::new(std::env::current_exe()?)
+        .arg0("zesty-fault-proxy") // also if this one was called by its old name: what that says has no place in the log
         .args(["serve", "--background", "--control-port", &control.port().to_string()])
         .args(options)
         .stdin(Stdio::null())
@@ -92,7 +113,7 @@ pub async fn start(dir: &Path, control: SocketAddr, options: &[OsString]) -> Res
         .stderr(file)
         .process_group(0) // it goes on when the terminal closes, and when whoever called this ends what it started
         .spawn()
-        .context("start fault-proxy serve")?;
+        .context("start zesty-fault-proxy serve")?;
     let came = came_up(dir, control, &mut child, until).await;
     let said = std::fs::read_to_string(&log).unwrap_or_default();
     let mut warn: Vec<String> = left.then(|| route(dir)).flatten().into_iter().collect();
@@ -102,7 +123,7 @@ pub async fn start(dir: &Path, control: SocketAddr, options: &[OsString]) -> Res
             let text = |key: &str| health[key].as_str().unwrap_or_default().to_string();
             let mut said = Said {
                 out: format!(
-                    "fault-proxy {} started: proxy {}, control {control}, process {}\nIt goes on in the background. To end it: fault-proxy stop\nIts log: {}",
+                    "zesty-fault-proxy {} started: proxy {}, control {control}, process {}\nIt goes on in the background. To end it: zesty-fault-proxy stop\nIts log: {}",
                     text("version"), text("proxy"), child.id(), log.display()
                 ),
                 warn,
@@ -118,9 +139,9 @@ pub async fn start(dir: &Path, control: SocketAddr, options: &[OsString]) -> Res
         }
         Came::Died => {
             let lines: Vec<&str> = said.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-            warn.push(format!("fault-proxy didn't start: {}", lines[lines.len().saturating_sub(6)..].join(" ")));
+            warn.push(format!("zesty-fault-proxy didn't start: {}", lines[lines.len().saturating_sub(6)..].join(" ")));
             if said.contains("in use") {
-                warn.push(format!("Another program, perhaps another fault-proxy, has that port. Choose another with {}", if said.contains("bind WireGuard") { "--wg-port" } else { "--port" }));
+                warn.push(format!("Another program, perhaps another zesty-fault-proxy, has that port. Choose another with {}", another_port(&said)));
             }
             Ok(Said { out: String::new(), warn, done: false })
         }
@@ -146,13 +167,18 @@ async fn came_up(dir: &Path, control: SocketAddr, child: &mut Child, mut until: 
         if let There::Ours(health) = look(&Client::of_folder(control, dir)).await {
             return if !died && health["pid"] == child.id() { Came::Up(health) } else { Came::Before(health) };
         }
-        if !died && !matches!(child.try_wait(), Ok(None)) {
+        if !died && gone(child.try_wait(), child.id()) {
             died = true;
             until = Instant::now() + Duration::from_secs(1); // the one that has the port may not answer yet
         }
         tokio::time::sleep(PAUSE).await;
     }
     if died { Came::Died } else { Came::Silent }
+}
+
+/// Asking for a child's end fails when somebody else was told of it, and may fail for other reasons: then the process itself is asked for.
+fn gone(asked: std::io::Result<Option<ExitStatus>>, pid: u32) -> bool {
+    asked.map_or_else(|_| i32::try_from(pid).ok().and_then(Pid::from_raw).is_none_or(ended), |end| end.is_some())
 }
 
 async fn running(dir: &Path, control: SocketAddr, health: &Value, options: &[OsString]) -> Result<Said> {
@@ -176,9 +202,9 @@ async fn running(dir: &Path, control: SocketAddr, health: &Value, options: &[OsS
     let done = asked.is_empty();
     let mut warn = if done { vec![] } else { vec![format!("It ran already, so this was NOT applied: {}", asked.join(" "))] };
     if health["version"] != env!("CARGO_PKG_VERSION") {
-        warn.push(format!("This program is {}, the one that runs isn't. To change over, end it (fault-proxy stop, or where it was started), then start it with --target and the hosts that it reads now", env!("CARGO_PKG_VERSION")));
+        warn.push(format!("This program is {}, the one that runs isn't. To change over, end it (zesty-fault-proxy stop, or where it was started), then start it with --target and the hosts that it reads now", env!("CARGO_PKG_VERSION")));
     }
-    let mut said = Said { out: format!("fault-proxy {} runs already: proxy {proxy}, control {control}", health["version"].as_str().unwrap_or_default()), warn, done };
+    let mut said = Said { out: format!("zesty-fault-proxy {} runs already: proxy {proxy}, control {control}", health["version"].as_str().unwrap_or_default()), warn, done };
     said.reads(&read);
     Ok(said)
 }
@@ -210,15 +236,18 @@ impl Read {
         let default = format!("/v1/sessions/{}", sessions::DEFAULT);
         let ask = async { Ok::<_, anyhow::Error>((client.ok("GET", &default, None).await?, client.ok("GET", "/v1/sessions", None).await?)) };
         let (default, all) = tokio::time::timeout(Duration::from_secs(2), ask).await.context("it didn't say in time")??;
-        let hosts = |v: &Value| v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+        let hosts = |v: &Value, key| Ok::<_, anyhow::Error>(list(v, key, "which hosts it reads")?.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>());
         let (mut own, mut others) = (Vec::new(), Vec::new());
-        for s in all["sessions"].as_array().into_iter().flatten() {
-            if s["name"] == sessions::DEFAULT { own.extend(hosts(&s["hosts"])) } else { others.extend(hosts(&s["hosts"])) }
+        let all = list(&all, "sessions", "which sessions there are")?;
+        // It is always there: without it this isn't the whole list.
+        ensure!(all.iter().any(|s| s["name"] == sessions::DEFAULT), "the daemon doesn't name the session {}", sessions::DEFAULT);
+        for s in all {
+            if s["name"] == sessions::DEFAULT { own.extend(hosts(s, "hosts")?) } else { others.extend(hosts(s, "hosts")?) }
         }
         others.retain(|h| !own.contains(h));
         others.sort_unstable();
         others.dedup();
-        Ok(Self { targets: hosts(&default["targets"]), own, others })
+        Ok(Self { targets: hosts(&default, "targets")?, own, others })
     }
 }
 
@@ -226,7 +255,7 @@ impl std::fmt::Display for Read {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let own = if self.own.is_empty() { "nothing".to_string() } else { self.own.join(", ") };
         match (self.own.is_empty(), self.others.is_empty()) {
-            (true, true) => write!(f, "It reads: nothing yet. What your apps send through it is real, until you name your API: fault-proxy read HOST"),
+            (true, true) => write!(f, "It reads: nothing yet. What gets through it is real, until you name your API: zesty-fault-proxy read HOST"),
             (false, true) => write!(f, "It reads: {own}. Everything else passes unread"),
             (_, false) => write!(f, "It reads: {own} in the session default, and {} in others. Everything else passes unread", self.others.join(", ")),
         }
@@ -241,8 +270,8 @@ pub fn left(dir: &Path) -> bool {
 /// What became of the route that was left behind.
 fn route(dir: &Path) -> Option<String> {
     Some(match simulator::journal(dir) {
-        Ok(None) => "The iOS Simulator went through a fault-proxy that is gone. That route is undone and NOT set again: the Simulator's apps go straight to the real API, until fault-proxy simulator attach".into(),
-        Ok(Some(_)) => "The iOS Simulator went through a fault-proxy that is gone. That route is NOT undone: fault-proxy restore".into(),
+        Ok(None) => "The iOS Simulator went through a zesty-fault-proxy that is gone. That route is undone and NOT set again: the Simulator's apps go straight to the real API, until zesty-fault-proxy simulator attach".into(),
+        Ok(Some(_)) => "The iOS Simulator went through a zesty-fault-proxy that is gone. That route is NOT undone: zesty-fault-proxy restore".into(),
         Err(e) => format!("Whether the iOS Simulator's route is undone can't be told: {e:#}"),
     })
 }
@@ -252,30 +281,40 @@ pub async fn stop(dir: &Path, control: SocketAddr, anyway: bool) -> Result<Strin
     let client = Client::of_folder(control, dir);
     let health = match look(&client).await {
         There::Ours(health) => health,
-        There::Nobody => return Ok(format!("fault-proxy isn't running at {control}")),
-        There::Another => bail!("the fault-proxy at {control} has a settings folder of its own, so it isn't this one. Nothing was stopped"),
-        There::Other => bail!("what answers at {control} isn't fault-proxy, or it hangs. Nothing was stopped"),
+        There::Nobody => return Ok(format!("zesty-fault-proxy isn't running at {control}")),
+        There::Another => bail!("the zesty-fault-proxy at {control} has a settings folder of its own, so it isn't this one. Nothing was stopped"),
+        There::Other => bail!("what answers at {control} isn't zesty-fault-proxy, or it hangs. Nothing was stopped"),
     };
-    ensure!(health["started_by"] == LABEL, "this fault-proxy wasn't started with fault-proxy start. End it where it was started. Nothing was stopped");
-    let pid = process(&health).context("fault-proxy doesn't say which process it is. Nothing was stopped")?;
+    ensure!(health["started_by"] == LABEL, "this zesty-fault-proxy wasn't started with zesty-fault-proxy start. End it where it was started. Nothing was stopped");
+    let pid = process(&health).context("zesty-fault-proxy doesn't say which process it is. Nothing was stopped")?;
+    // Whoever answers names the process: it is looked at before it is ended.
+    let line = command_line(pid).with_context(|| format!("process {}, which zesty-fault-proxy says it is, can't be looked at. Nothing was stopped", pid.as_raw_nonzero()))?;
+    ensure!(line.contains(&format!(" serve --background --control-port {} ", control.port())), "process {}, which the answer at {control} names, is no zesty-fault-proxy that start started there. Nothing was stopped", pid.as_raw_nonzero());
     let lost = in_use(dir, &client).await;
-    ensure!(anyway || lost.is_empty(), "nothing was stopped, as it is in use:\n  {}\nTo stop it all the same: fault-proxy stop --anyway", lost.join("\n  "));
-    kill_process(pid, Signal::TERM).context("stop fault-proxy")?;
+    ensure!(anyway || lost.is_empty(), "nothing was stopped, as it is in use:\n  {}\nTo stop it all the same: zesty-fault-proxy stop --anyway", lost.join("\n  "));
+    kill_process(pid, Signal::TERM).context("stop zesty-fault-proxy")?;
     let until = Instant::now() + STOPPING;
     while !ended(pid) {
-        ensure!(Instant::now() < until, "fault-proxy was told to stop, and still runs as process {}", pid.as_raw_nonzero());
+        ensure!(Instant::now() < until, "zesty-fault-proxy was told to stop, and still runs as process {}", pid.as_raw_nonzero());
         tokio::time::sleep(PAUSE).await;
     }
     match simulator::journal(dir) {
-        Ok(Some(j)) if j.goes_by(control) => bail!("fault-proxy has stopped, but the Simulator's route is NOT undone: fault-proxy restore"),
+        Ok(Some(j)) if j.goes_by(control) => bail!("zesty-fault-proxy has stopped, but the Simulator's route is NOT undone: zesty-fault-proxy restore"),
         Ok(_) => Ok("Stopped. Its sessions, rules and hosts are forgotten".into()),
-        Err(e) => Err(e.context("fault-proxy has stopped. Whether the Simulator's route is undone can't be told")),
+        Err(e) => Err(e.context("zesty-fault-proxy has stopped. Whether the Simulator's route is undone can't be told")),
     }
 }
 
 /// The process to end. Never 1: that is the machine's own, or all of a container.
 fn process(health: &Value) -> Option<Pid> {
     health["pid"].as_i64().and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 1).and_then(Pid::from_raw)
+}
+
+/// The command line of a process, each part with a space behind it. None: it can't be read.
+fn command_line(pid: Pid) -> Option<String> {
+    let id = pid.as_raw_nonzero().to_string();
+    let raw = if cfg!(target_os = "linux") { std::fs::read(format!("/proc/{id}/cmdline")).ok()? } else { Command::new("/bin/ps").args(["-ww", "-o", "args=", "-p", &id]).output().ok()?.stdout };
+    Some(String::from_utf8_lossy(&raw).replace(['\0', '\n'], " ")).filter(|line| !line.trim().is_empty())
 }
 
 /// In a container without an init process nobody collects one that has ended: it keeps its number, as a zombie.
@@ -285,19 +324,25 @@ fn ended(pid: Pid) -> bool {
 }
 
 /// What ends with it, or is real after it. What can't be told counts.
-async fn in_use(dir: &Path, client: &Client) -> Vec<String> {
+pub async fn in_use(dir: &Path, client: &Client) -> Vec<String> {
     let mut lost = Vec::new();
-    match client.ok("GET", "/v1/sessions", None).await {
+    let all = client.ok("GET", "/v1/sessions", None).await;
+    match all.as_ref().map_err(|e| format!("which sessions there are can't be told: {e:#}")).and_then(|all| list(all, "sessions", "which sessions there are").map_err(|e| e.to_string())) {
         Ok(all) => {
-            for s in all["sessions"].as_array().into_iter().flatten() {
-                let (name, armed) = (s["name"].as_str().unwrap_or("?"), s["armed"].as_u64().unwrap_or(0));
-                if name != sessions::DEFAULT || armed > 0 {
+            // It is always there: without it this isn't the whole list.
+            if !all.iter().any(|s| s["name"] == sessions::DEFAULT) {
+                lost.push(format!("which sessions there are isn't known: the daemon doesn't name {}", sessions::DEFAULT));
+            }
+            for s in all {
+                let (name, armed) = (s["name"].as_str().unwrap_or("?"), s["armed"].as_u64());
+                if name != sessions::DEFAULT || armed != Some(0) {
                     let run = if s["run_id"].is_string() { ", and its run is NOT saved" } else { "" };
-                    lost.push(format!("session {name} ends, with {armed} {} armed{run}", if armed == 1 { "rule" } else { "rules" }));
+                    let armed = match armed { Some(1) => "with 1 rule armed".into(), Some(n) => format!("with {n} rules armed"), None => "and how many rules are armed in it isn't known".to_string() };
+                    lost.push(format!("session {name} ends, {armed}{run}"));
                 }
             }
         }
-        Err(e) => lost.push(format!("which sessions there are can't be told: {e:#}")),
+        Err(why) => lost.push(why),
     }
     if simulator::journal(dir).map_or(true, |j| j.is_some_and(|j| j.goes_by(client.addr))) {
         lost.push("the iOS Simulator loses its route: its apps go straight to the real API then, and their writes are real".into());
@@ -312,11 +357,31 @@ mod tests {
 
     const NOBODY: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
 
+    #[test]
+    fn a_taken_port_is_told_with_what_chooses_that_one() {
+        let says = |what: &str| another_port(&format!("Error: bind {what} 127.0.0.1:1\n\nCaused by:\n    Address already in use (os error 48)"));
+        assert_eq!(["proxy", "control", "WireGuard UDP"].map(says), ["--port PORT", "FAULT_PROXY_CONTROL=127.0.0.1:PORT", "--wg-port PORT"]);
+    }
+
     #[tokio::test]
     async fn only_a_refused_connection_says_that_nobody_is_there() {
         // Not a port closed again: a process that another test starts just then can hold it open.
         assert!(matches!(look(&Client::new(NOBODY, "x".into())).await, There::Nobody));
         assert!(matches!(look(&Client::new(answers(String::new(), usize::MAX), "x".into())).await, There::Other), "it hangs up");
+    }
+
+    #[tokio::test]
+    async fn a_program_that_lets_nobody_in_is_not_waited_for() {
+        let full = tokio::net::TcpSocket::new_v4().unwrap();
+        full.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let full = full.listen(1).unwrap(); // and never accepts
+        let at = full.local_addr().unwrap();
+        let waiting: Vec<_> = (0..20).map(|_| tokio::spawn(tokio::net::TcpStream::connect(at))).collect();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(waiting.iter().any(|w| !w.is_finished()), "its queue is full");
+        let start = Instant::now();
+        assert!(matches!(look(&Client::new(at, "x".into())).await, There::Other));
+        assert!(start.elapsed() < Duration::from_secs(7), "{:?}", start.elapsed());
     }
 
     #[test]
@@ -363,5 +428,92 @@ mod tests {
         // Its own has died, as the other one has the port, but that one doesn't answer at once.
         let at = answers(r#"{"version": "1", "proxy": "127.0.0.1:1", "pid": 1}"#.into(), 2);
         assert!(matches!(came_up(dir.path(), at, &mut child, Instant::now() + WAIT).await, Came::Before(_)), "it is asked once more");
+    }
+
+    #[test]
+    fn a_process_is_gone_when_it_is_and_not_when_nobody_can_say() {
+        let mut child = Command::new("true").spawn().unwrap();
+        let (ended, pid) = (child.wait().unwrap(), child.id());
+        let failed = || Err(std::io::Error::from_raw_os_error(10));
+        assert!(gone(Ok(Some(ended)), pid) && !gone(Ok(None), pid));
+        // Asking fails too when somebody else was told of its end: then the process itself is asked for.
+        assert!(gone(failed(), pid));
+        assert!(!gone(failed(), std::process::id()), "this one runs");
+    }
+
+    /// The Simulator goes through the daemon at `control`, as its folder says.
+    fn attached(dir: &Path, control: SocketAddr) {
+        let off = simulator::Pac { url: None, on: false };
+        let pac = format!("http://{control}{}?v=1", simulator::PAC_PATH);
+        let j = simulator::Journal { location: "Automatic".into(), service: "Wi-Fi".into(), device: "en0".into(), pac, session: "sim".into(), hosts: vec![], newest_flow: 0, previous: off, switched_off: vec![], restoring: false };
+        std::fs::write(dir.join("simulator-journal.json"), serde_json::to_string(&j).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_route_is_left_behind_only_when_nobody_holds_it_and_one_that_cannot_be_read_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let says = |what: &str| assert!(route(dir).unwrap().contains(what), "{:?}", route(dir));
+        assert!(!left(dir), "there was none");
+        says("undone and NOT set again");
+        attached(dir, NOBODY);
+        assert!(left(dir));
+        says("NOT undone: zesty-fault-proxy restore");
+        let held = simulator::lock(dir).unwrap().unwrap();
+        assert!(!left(dir), "a living one's");
+        drop(held);
+        std::fs::write(dir.join("simulator-journal.json"), "{").unwrap();
+        assert!(left(dir));
+        says("can't be told");
+    }
+
+    #[tokio::test]
+    async fn whatever_would_be_lost_or_let_out_is_named_and_so_is_what_cannot_be_told() {
+        let dir = tempfile::tempdir().unwrap();
+        for (sessions, lost) in [
+            (r#"[{"name": "default", "armed": 0}]"#, vec![]),
+            (r#"[{"name": "default", "armed": 1}]"#, vec!["session default ends, with 1 rule armed"]),
+            (r#"[{"name": "default"}]"#, vec!["session default ends, and how many rules are armed in it isn't known"]),
+            (r#"[{"name": "default", "armed": 0}, {"name": "a", "armed": 0}, {"name": "b", "armed": 2, "run_id": "r"}]"#, vec!["session a ends, with 0 rules armed", "session b ends, with 2 rules armed, and its run is NOT saved"]),
+            ("[]", vec!["which sessions there are isn't known: the daemon doesn't name default"]),
+            ("null", vec!["which sessions there are isn't known: the daemon's answer has no list of them"]),
+        ] {
+            let client = Client::new(answers(format!(r#"{{"sessions": {sessions}}}"#), 0), "x".into());
+            assert_eq!(in_use(dir.path(), &client).await, lost, "{sessions}");
+        }
+
+        let client = Client::new(answers(r#"{"sessions": [{"name": "default", "armed": 0}]}"#.into(), 0), "x".into());
+        attached(dir.path(), NOBODY);
+        assert_eq!(in_use(dir.path(), &client).await, Vec::<String>::new(), "another daemon's route");
+        attached(dir.path(), client.addr);
+        let lost = in_use(dir.path(), &client).await;
+        assert!(lost.len() == 1 && lost[0].contains("their writes are real"), "{lost:?}");
+        std::fs::write(dir.path().join("simulator-journal.json"), "{").unwrap();
+        assert_eq!(in_use(dir.path(), &client).await, lost, "whose it is can't be told");
+    }
+
+    #[tokio::test]
+    async fn what_is_so_already_was_applied_and_everything_else_is_named_as_not_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = answers(r#"{"targets": ["api.example.com"], "sessions": [{"name": "default", "hosts": ["api.example.com"]}, {"name": "b", "hosts": ["b.example.com", "api.example.com"]}]}"#.into(), 0);
+        let health = serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "proxy": "127.0.0.1:8899"});
+        for (options, not) in [
+            (&[][..], None),
+            (&["--target", "API.example.com", "--port", "8899"], None),
+            (&["--target", "b.example.com"], Some("--target b.example.com")), // only another session reads it
+            (&["--port", "8898", "--target", "api.example.com"], Some("--port 8898")),
+            (&["--wireguard", "--port", "8899"], Some("--wireguard")),
+            (&["--wg-port", "8899"], Some("--wg-port 8899")),
+        ] {
+            let options: Vec<OsString> = options.iter().map(OsString::from).collect();
+            let said = running(dir.path(), at, &health, &options).await.unwrap();
+            assert_eq!(said.warn, Vec::from_iter(not.map(|n| format!("It ran already, so this was NOT applied: {n}"))), "{options:?}");
+            assert_eq!(said.done, not.is_none(), "{options:?}");
+            assert!(said.out.ends_with("It reads: api.example.com in the session default, and b.example.com in others. Everything else passes unread"), "{}", said.out);
+        }
+
+        // What it reads can't be told: then it isn't as it was asked for, even if nothing was.
+        let said = running(dir.path(), answers("{}".into(), 0), &health, &[]).await.unwrap();
+        assert!(!said.done && said.warn.len() == 1 && said.warn[0].contains("count on nothing"), "{:?}", said.warn);
     }
 }

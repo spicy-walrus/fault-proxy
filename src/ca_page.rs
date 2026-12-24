@@ -1,6 +1,6 @@
 //! The CA download a device can open through the proxy itself, like mitmproxy's `mitm.it` and Charles's
 //! `chls.pro/ssl`: set the device's proxy, then browse to `http://fault-proxy.test/`. `.test` is reserved
-//! (RFC 2606) and never resolves, so the page exists only through fault-proxy. WireGuard mode serves the same
+//! (RFC 2606) and never resolves, so the page exists only through zesty-fault-proxy. WireGuard mode serves the same
 //! response at `http://10.66.0.1/ca.crt`.
 
 /// The host a device browses to through the proxy to get the CA.

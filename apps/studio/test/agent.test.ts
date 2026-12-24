@@ -28,3 +28,9 @@ test("the app says what is shown, and that it comes from an agent", () => {
   assert.equal(says({ show: { session: "phone", started_ms: 1 }, on: true }), "An agent is showing you the session phone.");
   assert.match(says({ show, on: false, gone: true }), /is gone: the session phone started afresh/);
 });
+
+test("a request that the person picked in the menu bar is no agent's", () => {
+  const show = { session: "lane", flow: 3, started_ms: 9 };
+  assert.equal(says({ show, on: false, own: true }), "You picked request 3 in the session lane.");
+  assert.equal(says({ show, on: false, own: true, gone: true }), "The request you picked is gone: the session lane started afresh.");
+});

@@ -8,6 +8,8 @@ use std::time::Instant;
 
 use serde::Serialize;
 
+use crate::ws::{By, Counts};
+
 const KEEP: usize = 10_000;
 
 #[derive(schemars::JsonSchema, Debug, Clone, Serialize, serde::Deserialize, PartialEq)]
@@ -41,6 +43,12 @@ pub struct Flow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reached: Option<Reached>,
     pub duration_ms: u64,
+    /// For a WebSocket that is over: what went through it, and who ended it. Never what was said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub websocket: Option<Talk>,
+    /// For a write or a WebSocket that was blocked: the line of a rules file that lets the app send there, for a new session. Absent when none can.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_allow: Option<String>,
     /// When the request started, exactly (not shown): which run a flow belongs to is decided on this, never on
     /// the rounded `at_ms`.
     #[serde(skip)]
@@ -51,6 +59,23 @@ pub struct Flow {
     /// The number of this row's last change (recorded, or finished): what a flow stream's cursor counts.
     #[serde(skip)]
     pub change: u64,
+}
+
+/// What is known of a WebSocket that is over.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[schemars(rename = "WebSocketTalk")]
+pub struct Talk {
+    /// Messages of the app that were sent on to the server.
+    pub up: u64,
+    /// Messages of the server that were sent on to the app.
+    pub down: u64,
+    pub closed_by: crate::ws::By,
+    /// The code it was closed with. Absent when it broke off, or was closed without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<u16>,
+    /// How often the app opened it and was blocked, when that was more than once. The rest of the row is of the latest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tries: Option<u64>,
 }
 
 /// How far a request with no answer got.
@@ -87,9 +112,24 @@ pub struct FlowLog {
     unread: u64,
     /// Requests of this run without an answer, by when they started, until they are recorded.
     waiting: Vec<(Instant, Waiting)>,
+    /// The WebSockets that are open.
+    live: Vec<Live>,
+    /// Rows whose WebSocket was blocked again, which the streams haven't heard of yet: `tell`.
+    untold: std::collections::BTreeSet<u64>,
     /// Wakes the streams reading this log. Holds nothing until the session ends, then the rows as they were, so a
     /// stream can still send what was recorded just before the end.
     changed: tokio::sync::watch::Sender<Option<Arc<Kept>>>,
+}
+
+/// A WebSocket that is open.
+#[derive(Debug)]
+struct Live {
+    /// Two can open in the same moment, as the clock sees it.
+    key: u64,
+    started: Instant,
+    /// `Err`: it has none yet.
+    row: Result<u64, NewFlow>,
+    counts: Arc<Counts>,
 }
 
 /// The rows still kept, oldest first, and which changes they cover.
@@ -156,7 +196,7 @@ impl Default for FlowLog {
         epoch();
         let started_unix_ms =
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-        Self { started: Instant::now(), started_unix_ms, next_id: 1, cleared_below: 1, kept: Kept::new(), summary: Summary::default(), faults_served: 0, unread: 0, waiting: Vec::new(), changed: tokio::sync::watch::Sender::new(None) }
+        Self { started: Instant::now(), started_unix_ms, next_id: 1, cleared_below: 1, kept: Kept::new(), summary: Summary::default(), faults_served: 0, unread: 0, waiting: Vec::new(), live: Vec::new(), untold: Default::default(), changed: tokio::sync::watch::Sender::new(None) }
     }
 }
 
@@ -192,6 +232,7 @@ pub struct NewFlow {
     /// A rule held this request back.
     pub delayed: bool,
     pub reason: Option<String>,
+    pub to_allow: Option<String>,
 }
 
 /// The daemon's time origin for marks: set when the first flow log is made (before any flow can be recorded), so
@@ -236,7 +277,7 @@ impl FlowLog {
             *self.summary.by_rule.entry(r.clone()).or_default() += 1;
         }
         // A rule that only passed the request on, or whose backend failed by itself, served no fault.
-        let unchanged = matches!(f.outcome.as_str(), "forwarded" | "rerouted" | "rewrite-skipped" | "answer-failed" | "upstream-error" | "abandoned" | "dropped");
+        let unchanged = matches!(f.outcome.as_str(), "forwarded" | "rerouted" | "rewrite-skipped" | "answer-failed" | "upstream-error" | "abandoned" | "dropped" | crate::carry::OPEN);
         self.faults_served += u64::from(f.rule.is_some() && !f.write_refused && (f.delayed || !unchanged));
         self.kept.last = next_change();
         self.kept.rows.push_back(Flow {
@@ -255,6 +296,8 @@ impl FlowLog {
             reached: f.reached,
             duration_ms: started.elapsed().as_millis() as u64,
             started: Some(started),
+            websocket: None,
+            to_allow: f.to_allow,
             receive_ms: None,
             change: self.kept.last,
         });
@@ -306,6 +349,8 @@ impl FlowLog {
         self.faults_served = 0;
         self.unread = 0;
         self.waiting.clear();
+        self.live.clear();
+        self.untold.clear();
         self.cleared_below = self.next_id;
         self.changed.send_replace(None);
     }
@@ -325,7 +370,15 @@ impl FlowLog {
     }
 
     /// The session ended: leave its rows to the streams still reading them.
-    pub fn close(&self) {
+    pub fn close(&mut self) {
+        // Whoever ends the session closes them, and nobody comes to say so afterwards. A message on its way just now isn't counted.
+        while let Some(Live { key, counts, .. }) = self.live.first() {
+            let talk = Talk { up: counts.up.load(Ordering::Relaxed), down: counts.down.load(Ordering::Relaxed), closed_by: By::Session, code: Some(1001), tries: None };
+            self.close_socket(*key, None, None, talk);
+        }
+        for id in self.untold.clone() {
+            self.tell(id);
+        }
         if !self.changed.is_closed() {
             self.changed.send_replace(Some(Arc::new(self.kept.clone())));
         }
@@ -334,6 +387,101 @@ impl FlowLog {
     /// Whether flow `id` is still the one this log knows about: recorded here and not cleared by a reset since.
     pub fn live(&self, id: u64) -> bool {
         (self.cleared_below..self.next_id).contains(&id)
+    }
+
+    /// The WebSocket `key` is over.
+    pub fn close_socket(&mut self, key: u64, reason: Option<String>, to_allow: Option<String>, talk: Talk) {
+        let Some(id) = self.show(key) else { return }; // reset meanwhile
+        let Some(i) = self.live.iter().position(|l| l.key == key) else { return };
+        let started = self.live.remove(i).started;
+        let outcome = match talk.closed_by {
+            By::Block => "blocked",
+            By::Rule | By::Hand => crate::carry::CUT,
+            _ => crate::carry::CLOSED,
+        };
+        self.faults_served += u64::from(talk.closed_by == By::Rule);
+        self.finish(id, started.elapsed().as_millis() as u64, crate::carry::OPEN, outcome);
+        if let Some(f) = self.kept.rows.iter_mut().rev().find(|f| f.id == id) {
+            (f.receive_ms, f.websocket, f.to_allow) = (None, Some(talk), to_allow);
+            f.reason = match (f.reason.take(), reason) {
+                (Some(before), Some(now)) => Some(format!("{before}. {now}")),
+                (before, now) => now.or(before),
+            };
+        }
+    }
+
+    /// The newest row of a WebSocket like `f`, if that one was blocked. If anything else became of it since, such as a cut, its coming back
+    /// is news.
+    fn blocked_like(&self, f: &NewFlow) -> Option<usize> {
+        let like = |r: &Flow| r.method.as_deref() == Some(crate::engine::WEBSOCKET) && (&r.host, r.port, &r.path, &r.to) == (&f.host, f.port, &f.path, &f.to);
+        let i = self.kept.rows.iter().rposition(like)?;
+        self.kept.rows.get(i).filter(|r| r.outcome == "blocked" && r.websocket.is_some() && r.arm == f.arm).map(|_| i)
+    }
+
+    /// Whether a WebSocket like `f` was blocked the last time.
+    pub fn was_blocked(&self, f: &NewFlow) -> bool {
+        self.blocked_like(f).is_some()
+    }
+
+    /// A WebSocket like one that was blocked has come back, and is blocked again: one row says so, however often it does. Gives that row, and
+    /// whether somebody has to `tell` of it; until then only who asks sees the new count. None: no such row is kept.
+    pub fn blocked_again(&mut self, key: u64, talk: Talk) -> Option<(u64, bool)> {
+        let live = self.live.iter().position(|l| l.key == key)?;
+        let started = self.live[live].started;
+        let at_ms = self.at_ms(started);
+        let i = self.blocked_like(self.live[live].row.as_ref().err()?)?;
+        self.live.remove(live);
+        let r = self.kept.rows.get_mut(i)?;
+        let tries = r.websocket.and_then(|w| w.tries).unwrap_or(1) + 1;
+        r.websocket = Some(Talk { tries: Some(tries), ..talk });
+        r.duration_ms = started.elapsed().as_millis() as u64;
+        (r.at_ms, r.started) = (r.at_ms.max(at_ms), r.started.max(Some(started)));
+        Some((r.id, self.untold.insert(r.id)))
+    }
+
+    /// A WebSocket has opened. `Err`: one like it was blocked before, so it gets its row by `show`, or none by `blocked_again`.
+    /// Gives the key that is its own.
+    pub fn opened(&mut self, row: Result<u64, NewFlow>, started: Instant, counts: Arc<Counts>) -> u64 {
+        self.forget(started);
+        let key = next_change();
+        self.live.push(Live { key, started, row, counts });
+        key
+    }
+
+    /// The key of the WebSocket whose row is `id`, if it is open.
+    pub fn socket(&self, id: u64) -> Option<u64> {
+        self.live.iter().find(|l| l.row.as_ref().is_ok_and(|row| *row == id)).map(|l| l.key)
+    }
+
+    /// The row of the WebSocket `key`, made now if it isn't there. None: it is over.
+    pub fn show(&mut self, key: u64) -> Option<u64> {
+        let i = self.live.iter().position(|l| l.key == key)?;
+        if let Err(f) = &self.live[i].row {
+            let id = self.record(f.clone(), self.live[i].started);
+            self.live[i].row = Ok(id);
+        }
+        self.live[i].row.as_ref().ok().copied()
+    }
+
+    /// Lets the streams hear that a WebSocket was blocked again.
+    pub fn tell(&mut self, id: u64) {
+        if self.untold.remove(&id) {
+            self.touch(id);
+        }
+    }
+
+    /// Row `id` has changed. None: it isn't kept any more.
+    fn touch(&mut self, id: u64) -> Option<&mut Flow> {
+        self.kept.last = next_change();
+        self.changed.send_replace(None);
+        let Some(i) = self.kept.rows.iter().rposition(|f| f.id == id) else {
+            self.kept.lost = self.kept.last; // a stream may have sent this row before
+            self.kept.losses += 1;
+            return None;
+        };
+        let f = self.kept.rows.get_mut(i)?;
+        f.change = self.kept.last;
+        Some(f)
     }
 
     /// Finish a paced body or a tunnel after `ms`. Update the summary even for an evicted row.
@@ -351,17 +499,11 @@ impl FlowLog {
             }
             *self.summary.by_outcome.entry(to.to_string()).or_default() += 1;
         }
-        self.kept.last = next_change();
-        if let Some(f) = self.kept.rows.iter_mut().rev().find(|f| f.id == id) {
+        if let Some(f) = self.touch(id) {
             f.receive_ms = (from != "tunnelled").then_some(ms.saturating_sub(f.duration_ms));
             f.duration_ms = ms;
             f.outcome = to.to_string();
-            f.change = self.kept.last;
-        } else {
-            self.kept.lost = self.kept.last; // a stream may have sent this row while it was pending
-            self.kept.losses += 1;
         }
-        self.changed.send_replace(None);
     }
 
     /// A point in the daemon's time (nanoseconds from one start for the whole process, so a mark means the same in
@@ -402,6 +544,9 @@ impl Flow {
     /// model §5), so add any the API needs; None for a connection-only flow.
     pub fn curl(&self) -> Option<String> {
         // -g: brackets and braces in a path are literal, not curl ranges.
+        if self.method.as_deref() == Some(crate::engine::WEBSOCKET) {
+            return None; // cURL opens none like this
+        }
         Some(format!("curl -g -X {} {}", for_shell(self.method.as_deref()?), for_shell(&self.url()?)))
     }
 
@@ -636,6 +781,75 @@ mod tests {
     }
 
     #[test]
+    fn a_websocket_that_is_blocked_again_is_a_try_in_the_row_of_the_first() {
+        let (mut log, t0) = (FlowLog::default(), Instant::now());
+        let at = |s| t0 + std::time::Duration::from_secs(s);
+        let flow = || NewFlow { host: "h".into(), method: Some(crate::engine::WEBSOCKET.into()), path: Some("/live".into()), outcome: crate::carry::OPEN.into(), ..Default::default() };
+        let talk = |down| Talk { up: 0, down, closed_by: crate::ws::By::Block, code: Some(1008), tries: None };
+        let again = |log: &mut FlowLog, s, n| {
+            let key = log.opened(Err(flow()), at(s), Arc::default());
+            log.blocked_again(key, talk(n)).ok_or(key)
+        };
+        let t0_key = again(&mut log, 0, 0).expect_err("nothing is there");
+        let shown = log.show(t0_key).unwrap();
+        assert_eq!(log.socket(shown), Some(t0_key));
+        assert_eq!((log.show(t0_key), log.list().len(), log.get(shown).unwrap().outcome.as_str()), (Some(shown), 1, crate::carry::OPEN));
+        // Two that opened in one moment are two.
+        let twin = log.opened(Err(flow()), t0, Arc::default());
+        log.close_socket(t0_key, None, None, Talk { closed_by: By::App, ..talk(0) });
+        assert_eq!((log.show(t0_key), log.socket(shown)), (None, None), "it is over");
+        let twin_row = log.show(twin).unwrap();
+        log.close_socket(twin, None, None, Talk { closed_by: By::App, ..talk(5) });
+        assert_eq!([shown, twin_row].map(|id| log.get(id).unwrap().websocket.unwrap().down), [0, 5]);
+        // A 403 is none, nor one that closed otherwise.
+        log.record(NewFlow { outcome: "blocked".into(), ..flow() }, t0);
+        let opens = |log: &mut FlowLog, ms, talk, reason: Option<&str>| {
+            let t = t0 + std::time::Duration::from_millis(ms);
+            let id = log.record(flow(), t);
+            let key = log.opened(Ok(id), t, Arc::default());
+            log.close_socket(key, reason.map(Into::into), reason.map(|_| "line".into()), talk);
+            id
+        };
+        opens(&mut log, 1, Talk { closed_by: By::App, ..talk(0) }, None);
+        assert!(!log.was_blocked(&flow()));
+        let id = opens(&mut log, 2, talk(1), Some("why"));
+        let other = log.record(NewFlow { method: Some("GET".into()), outcome: "served".into(), ..flow() }, t0);
+        for unlike in [NewFlow { host: "x".into(), ..flow() }, NewFlow { port: Some(1), ..flow() }, NewFlow { path: Some("/x".into()), ..flow() }, NewFlow { to: Some("x".into()), ..flow() }, NewFlow { arm: Some(1), ..flow() }] {
+            assert!(!log.was_blocked(&unlike), "{unlike:?}");
+        }
+        let (seen, mark, total) = (log.changes(None, 10).cursor, log.mark(at(1)), log.summary().total);
+        assert_eq!(again(&mut log, 2, 2), Ok((id, true)));
+        assert_eq!(again(&mut log, 3, 3), Ok((id, false)), "somebody will tell of it already");
+        let row = log.get(id).unwrap();
+        assert_eq!((row.websocket, row.outcome.as_str(), row.reason.as_deref()), (Some(Talk { tries: Some(3), ..talk(3) }), "blocked", Some("why")));
+        assert_eq!(row.to_allow.as_deref(), Some("line"));
+        assert!(row.at_ms >= 3000 && log.started_after(&row, mark), "it has the time of the latest");
+        assert_eq!((log.list().last().unwrap().id, log.summary().total), (other, total), "no row more, and in its place");
+        // Cut in between, it has come back: that is a row of its own, behind the cut.
+        let mut after = FlowLog::default();
+        opens(&mut after, 1, talk(1), Some("why"));
+        opens(&mut after, 2, Talk { closed_by: By::Hand, ..talk(1) }, None);
+        assert!(!after.was_blocked(&flow()) && again(&mut after, 3, 3).is_err());
+        // The streams hear of all that at once, and once.
+        assert!(log.changes(Some(seen), 10).flows.is_empty());
+        log.tell(id);
+        let told = log.changes(Some(seen), 10);
+        assert_eq!(told.flows.iter().map(|f| f.websocket.unwrap().tries).collect::<Vec<_>>(), [Some(3)]);
+        log.tell(id);
+        assert!(log.changes(Some(told.cursor), 10).flows.is_empty());
+        // A session that ends tells the rest.
+        again(&mut log, 4, 4).unwrap();
+        let counts = Arc::new(Counts { up: 2.into(), down: 7.into() });
+        log.opened(Err(flow()), at(5), counts);
+        let stream = log.subscribe();
+        log.close();
+        let rest = stream.borrow().as_ref().unwrap().changes(Some(told.cursor), 10).flows;
+        let is = |outcome: &str, talk| rest.iter().any(|f| f.outcome == outcome && f.websocket == Some(talk));
+        let ended = Talk { up: 2, down: 7, closed_by: By::Session, code: Some(1001), tries: None };
+        assert!(rest.len() == 2 && is("blocked", Talk { tries: Some(4), ..talk(4) }) && is(crate::carry::CLOSED, ended), "one that was open, too: {rest:?}");
+    }
+
+    #[test]
     fn a_page_exactly_full_leaves_nothing_behind_it() {
         let mut log = FlowLog::default();
         for _ in 0..=KEEP {
@@ -752,6 +966,8 @@ mod tests {
             arm: None,
             reason: None,
             started: None,
+            websocket: None,
+            to_allow: None,
             receive_ms: None,
             change: 0,
         }

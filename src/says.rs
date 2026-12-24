@@ -30,6 +30,8 @@ pub struct Now<'a> {
     /// How often it did.
     pub hits: u64,
     pub spent: Option<Spent>,
+    /// Open WebSockets that it will cut.
+    pub waiting: u64,
     pub writes: Writes,
     /// How often it matched: `after` counts these.
     pub matches: u64,
@@ -78,7 +80,12 @@ pub fn says(rule: &Rule, now: Now) -> String {
     };
     let unless = (!now.before.is_empty()).then(|| format!("Unless {} takes it first", or(&now.before)));
     let what = format!("{} {does}{}.", subject(m, noun, now.left, &now.hosts), when(rule));
-    plain(&[unless, later].into_iter().flatten().fold(what, |what, first| format!("{first}, {}{}", what[..1].to_lowercase(), &what[1..])))
+    let waiting = match now.waiting {
+        0 => String::new(),
+        1 => " One is open now.".into(),
+        n => format!(" {n} are open now."),
+    };
+    plain(&(unless.into_iter().chain(later).fold(what, |what, first| format!("{first}, {}{}", what[..1].to_lowercase(), &what[1..])) + &waiting))
 }
 
 fn only_writes(m: &Match) -> bool {
@@ -154,7 +161,7 @@ fn subject(m: &Match, noun: &str, times: Option<u64>, hosts: &[&str]) -> String 
 fn does(action: &Action, left: Option<u64>, hits: u64) -> String {
     let late = |ms: u64| if ms == 0 { String::new() } else { format!(" {} s late", ms as f64 / 1000.0) };
     match action {
-        Action::Respond(Respond { answer, sequence }) if sequence.is_empty() => format!("gets a {} from fault-proxy{}", answer.status.unwrap_or(200), late(answer.delay_ms.unwrap_or(0))),
+        Action::Respond(Respond { answer, sequence }) if sequence.is_empty() => format!("gets a {} from zesty-fault-proxy{}", answer.status.unwrap_or(200), late(answer.delay_ms.unwrap_or(0))),
         Action::Respond(Respond { sequence, .. }) => {
             let last = sequence.len() - 1; // it repeats
             let ahead = &sequence[last.min(hits as usize)..];
@@ -162,14 +169,14 @@ fn does(action: &Action, left: Option<u64>, hits: u64) -> String {
             let one = |a: &crate::rules::Answer| (a.status.unwrap_or(200), a.delay_ms.unwrap_or(0));
             if let [only] = ahead {
                 let (status, ms) = one(only);
-                return format!("gets a {status} from fault-proxy{}", late(ms));
+                return format!("gets a {status} from zesty-fault-proxy{}", late(ms));
             }
             let mut words: Vec<String> = ahead.iter().map(one).map(|(status, ms)| if ms == 0 { status.to_string() } else { format!("{status} ({})", late(ms).trim()) }).collect();
             let end = words.pop().unwrap_or_default();
             let always = if left.is_none_or(|n| n > ahead.len() as u64) { "always " } else { "" };
-            format!("gets from fault-proxy {}, then {always}{end}", words.join(", "))
+            format!("gets from zesty-fault-proxy {}, then {always}{end}", words.join(", "))
         }
-        Action::Block(b) => format!("gets a {} from fault-proxy", b.status.unwrap_or(403)),
+        Action::Block(b) => format!("gets a {} from zesty-fault-proxy", b.status.unwrap_or(403)),
         Action::Pass(_) => "goes on to the real API".into(),
         Action::Throttle(Throttle { latency_ms, up_kbps, down_kbps }) => {
             let speed: Vec<String> = [up_kbps.map(|k| format!("sent at {k} kbit/s")), down_kbps.map(|k| format!("received at {k} kbit/s"))].into_iter().flatten().collect();
@@ -180,7 +187,11 @@ fn does(action: &Action, left: Option<u64>, hits: u64) -> String {
             FailKind::Hang => format!("gets no answer{}", f.for_ms.map(|ms| format!(" for {} s, and is then cut off", ms as f64 / 1000.0)).unwrap_or_default()),
             FailKind::Truncate => format!("gets the real answer, cut off after {} bytes", f.after_bytes.unwrap_or(0)),
             FailKind::SlowBody => format!("gets the real answer at {} bytes a second", f.bytes_per_sec.unwrap_or(1)),
-            FailKind::Malformed => "gets a broken answer from fault-proxy".into(),
+            FailKind::Malformed => "gets a broken answer from zesty-fault-proxy".into(),
+            FailKind::Cut => {
+                let when = f.after_ms.filter(|ms| *ms > 0).map_or("as soon as it is open".into(), |ms| format!("{} s after it opens", ms as f64 / 1000.0));
+                f.code.map_or(format!("is cut off {when}"), |code| format!("is closed with code {code} {when}"))
+            }
         },
         Action::Forward(fw) => forwards(fw, late),
     }
@@ -243,21 +254,23 @@ mod tests {
     #[test]
     fn a_rule_is_one_plain_sentence() {
         for (rule, left, sentence) in [
-            ("match: { host: h, method: get, path: /a }, respond: { status: 503, body: { x: hush } }", Some(1), "The next GET /a on h gets a 503 from fault-proxy."),
-            ("match: { host: h, path: /a }, respond: { status: 503, delay_ms: 1500 }", None, "Every request for /a on h gets a 503 from fault-proxy 1.5 s late."),
-            ("match: { path: '/**', method: [GET, HEAD] }, respond: { sequence: [{ status: 503 }, { body: hush }] }", Some(3), "Each of the next 3: GET or HEAD gets from fault-proxy 503, then always 200."),
+            ("match: { host: h, method: get, path: /a }, respond: { status: 503, body: { x: hush } }", Some(1), "The next GET /a on h gets a 503 from zesty-fault-proxy."),
+            ("match: { host: h, path: /a }, respond: { status: 503, delay_ms: 1500 }", None, "Every request for /a on h gets a 503 from zesty-fault-proxy 1.5 s late."),
+            ("match: { path: '/**', method: [GET, HEAD] }, respond: { sequence: [{ status: 503 }, { body: hush }] }", Some(3), "Each of the next 3: GET or HEAD gets from zesty-fault-proxy 503, then always 200."),
             ("match: { host: h, path: '/**' }, fail: { kind: reset }", None, "Every request to h is cut off without an answer."),
             ("match: { host: h, path_regex: '/a/[0-9]+' }, fail: { kind: hang, for_ms: 2000 }", None, "Every request for a path like \"/a/[0-9]+\" on h gets no answer for 2 s, and is then cut off."),
             ("match: { path: /a }, fail: { kind: hang }", None, "Every request for /a gets no answer."),
             ("match: { path: /a }, fail: { kind: truncate, after_bytes: 10 }", None, "Every request for /a gets the real answer, cut off after 10 bytes."),
             ("match: { path: /a }, fail: { kind: slow_body, bytes_per_sec: 5 }", None, "Every request for /a gets the real answer at 5 bytes a second."),
-            ("match: { path: /a }, fail: { kind: malformed }", None, "Every request for /a gets a broken answer from fault-proxy."),
+            ("match: { path: /a }, fail: { kind: malformed }", None, "Every request for /a gets a broken answer from zesty-fault-proxy."),
+            ("match: { path: /a, method: WEBSOCKET }, fail: { kind: cut }", None, "Every WEBSOCKET /a is cut off as soon as it is open."),
+            ("match: { path: /a, method: WEBSOCKET }, fail: { kind: cut, after_ms: 1500, code: 1011 }", Some(1), "The next WEBSOCKET /a is closed with code 1011 1.5 s after it opens."),
             ("match: { path: /a }, throttle: { latency_ms: 300, up_kbps: 8, down_kbps: 64 }", None, "Every request for /a gets its real answer 0.3 s late, sent at 8 kbit/s and received at 64 kbit/s."),
-            ("match: { path: /a }, block: {}", None, "Every request for /a gets a 403 from fault-proxy."),
+            ("match: { path: /a }, block: {}", None, "Every request for /a gets a 403 from zesty-fault-proxy."),
             ("match: { path: /a }, pass: true", None, "Every request for /a goes on to the real API."),
-            ("match: { path: /a }, block: {}, limits: { probability: 1 }", None, "Every request for /a gets a 403 from fault-proxy."), // no chance in it
-            ("match: { path: /a }, block: {}, limits: { probability: 0.33333 }", None, "Every request for /a gets a 403 from fault-proxy, in 33.3 % of cases, by chance."),
-            ("match: { path: /a }, block: {}, limits: { probability: 0.9933333 }", None, "Every request for /a gets a 403 from fault-proxy, in 99.333 % of cases, by chance."),
+            ("match: { path: /a }, block: {}, limits: { probability: 1 }", None, "Every request for /a gets a 403 from zesty-fault-proxy."), // no chance in it
+            ("match: { path: /a }, block: {}, limits: { probability: 0.33333 }", None, "Every request for /a gets a 403 from zesty-fault-proxy, in 33.3 % of cases, by chance."),
+            ("match: { path: /a }, block: {}, limits: { probability: 0.9933333 }", None, "Every request for /a gets a 403 from zesty-fault-proxy, in 99.333 % of cases, by chance."),
             ("match: { path: /a }, forward: { delay_ms: 1000, response_delay_ms: 500 }", None, "Every request for /a gets the real answer 1.5 s late."),
             ("match: { path: /a }, forward: { to: 'http://localhost:3000' }", None, "Every request for /a goes to http://localhost:3000."),
             ("match: { path: /a }, forward: { to: 'http://localhost:3000', delay_ms: 1000, rewrite: { status: 500 } }", None, "Every request for /a goes to http://localhost:3000 1 s late, and its answer comes back with the status 500, if that is a 200."),
@@ -265,29 +278,29 @@ mod tests {
             ("match: { path: /a }, forward: { rewrite: { set: [{ pointer: /data/bills, value: [] }] } }", None, "Every request for /a gets the real answer with nothing in \"data/bills\", if that is a 200."),
             ("match: { path: /a }, forward: { rewrite: { status: 500, set: [{ pointer: /n, value: hush }], merge: { name: hush }, headers: { x-a: hush } } }", None, "Every request for /a gets the real answer with the status 500 and a changed \"n\", \"name\", header \"x-a\", if that is a 200."),
             ("match: { path: /a }, forward: { rewrite: { status: 502, only_status: [404, 410], only_if: [{ pointer: /x, exists: true }] } }", None, "Every request for /a gets the real answer with the status 502, if that is a 404 or 410 and holds what the rule asks for."),
-            ("match: { path: /a }, block: {}, limits: { probability: 0.0001 }", None, "Every request for /a gets a 403 from fault-proxy, in 0.01 % of cases, by chance."),
-            ("match: { path: /a }, block: {}, limits: { probability: 0.9999 }", None, "Every request for /a gets a 403 from fault-proxy, in 99.99 % of cases, by chance."),
-            ("match: { path: /a }, block: {}, limits: { probability: 0.99999 }", None, "Every request for /a gets a 403 from fault-proxy, in 99.999 % of cases, by chance."),
-            ("match: { path: /a }, block: {}, limits: { probability: 0.333 }", None, "Every request for /a gets a 403 from fault-proxy, in 33.3 % of cases, by chance."),
-            ("match: { path: /a, query: { q: hush }, headers: { x-key: hush }, body: [{ pointer: /p, equals: hush }] }, block: { status: 429 }", None, "Every request for /a, if the query key \"q\" and the header \"x-key\" and its body fit, gets a 429 from fault-proxy."),
-            ("match: { path: /a, headers: { x-key: hush } }, block: {}, limits: { probability: 0.1, after: 2, window_ms: 5000 }", None, "After 2 more, every request for /a, if the header \"x-key\" fits, gets a 403 from fault-proxy, in 10 % of cases, by chance, until 5 s after it was armed."),
+            ("match: { path: /a }, block: {}, limits: { probability: 0.0001 }", None, "Every request for /a gets a 403 from zesty-fault-proxy, in 0.01 % of cases, by chance."),
+            ("match: { path: /a }, block: {}, limits: { probability: 0.9999 }", None, "Every request for /a gets a 403 from zesty-fault-proxy, in 99.99 % of cases, by chance."),
+            ("match: { path: /a }, block: {}, limits: { probability: 0.99999 }", None, "Every request for /a gets a 403 from zesty-fault-proxy, in 99.999 % of cases, by chance."),
+            ("match: { path: /a }, block: {}, limits: { probability: 0.333 }", None, "Every request for /a gets a 403 from zesty-fault-proxy, in 33.3 % of cases, by chance."),
+            ("match: { path: /a, query: { q: hush }, headers: { x-key: hush }, body: [{ pointer: /p, equals: hush }] }, block: { status: 429 }", None, "Every request for /a, if the query key \"q\" and the header \"x-key\" and its body fit, gets a 429 from zesty-fault-proxy."),
+            ("match: { path: /a, headers: { x-key: hush } }, block: {}, limits: { probability: 0.1, after: 2, window_ms: 5000 }", None, "After 2 more, every request for /a, if the header \"x-key\" fits, gets a 403 from zesty-fault-proxy, in 10 % of cases, by chance, until 5 s after it was armed."),
         ] {
             let doc = crate::rules::parse(&format!("version: 1\nrules: [{{ {rule} }}]\n")).unwrap_or_else(|e| panic!("{rule}: {e}"));
             assert_eq!(says(&doc.rules[0], Now { left, ..Default::default() }), sentence);
         }
         let of = |rule: &str, now: Now| says(&crate::rules::parse(&format!("version: 1\nrules: [{{ match: {{ path: /a }}, {rule} }}]\n")).unwrap().rules[0], now);
         let twice = "block: {}, limits: { times: 2, window_ms: 1000 }";
-        const WHOLE: &str = "Each of the next 2: request for /a gets a 403 from fault-proxy, until 1 s after it was armed.";
+        const WHOLE: &str = "Each of the next 2: request for /a gets a 403 from zesty-fault-proxy, until 1 s after it was armed.";
         assert_eq!(of(twice, Now { left: Some(0), hits: 2, spent: Some(Spent::UsedUp), ..Default::default() }), format!("Used up: {WHOLE}"));
         assert_eq!(of(twice, Now { left: Some(1), hits: 1, spent: Some(Spent::Expired), ..Default::default() }), format!("Its time is over: {WHOLE}"));
         // Only what is still to come.
         let row = "respond: { sequence: [{ status: 503, delay_ms: 500 }, { status: 502 }, { status: 200 }] }";
         for (left, hits, sentence) in [
-            (None, 0, "Every request for /a gets from fault-proxy 503 (0.5 s late), 502, then always 200."),
-            (None, 1, "Every request for /a gets from fault-proxy 502, then always 200."),
-            (None, 7, "Every request for /a gets a 200 from fault-proxy."),
-            (Some(1), 1, "The next request for /a gets a 502 from fault-proxy."),
-            (Some(2), 0, "Each of the next 2: request for /a gets from fault-proxy 503 (0.5 s late), then 502."),
+            (None, 0, "Every request for /a gets from zesty-fault-proxy 503 (0.5 s late), 502, then always 200."),
+            (None, 1, "Every request for /a gets from zesty-fault-proxy 502, then always 200."),
+            (None, 7, "Every request for /a gets a 200 from zesty-fault-proxy."),
+            (Some(1), 1, "The next request for /a gets a 502 from zesty-fault-proxy."),
+            (Some(2), 0, "Each of the next 2: request for /a gets from zesty-fault-proxy 503 (0.5 s late), then 502."),
         ] {
             assert_eq!(of(row, Now { left, hits, ..Default::default() }), sentence);
         }

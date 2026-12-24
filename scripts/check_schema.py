@@ -1,3 +1,9 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["jsonschema==4.26.0", "pyyaml==6.0.5"]
+# [tool.uv]
+# exclude-newer = "2026-12-20T00:00:00Z" # also for what these two need
+# ///
 """Every file in examples/ and tests/rules-corpus/valid/ must validate against the rules schema; every file in
 tests/rules-corpus/invalid/ must not, and cases.yaml says which each case is. tests/engine.rs holds the Rust parser to
 the same corpus, so the two agree."""

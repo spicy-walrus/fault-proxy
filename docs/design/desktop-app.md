@@ -12,8 +12,14 @@ Everything else here is design only. This page records what is decided and why, 
 ## What is built
 
 **Finding the daemon.** The window reads `/v1/health` every two seconds. It says when no daemon is running, when it can't use what answers (a
-refused secret, or another program on that port), and when the daemon is older than 0.4.0. It starts and stops nothing, and
-never tells you to stop a daemon that something else may be using.
+refused secret, or another program on that port), and when the daemon is older than 0.4.0. A button starts it
+with [`zesty-fault-proxy start`](../spec/04-cli.md#start-and-stop), with the hosts that were read when it was last seen, and the card says before what that blocks or
+lets out. After a restart the window names each host that no session reads any more.
+
+**The status line,** on every page, says in a few words what the daemon does now and who can come in: "Running, this Mac, iPhone". Three states have a shape of
+their own: open to the network, stopped, no answer. All of it is asked every two seconds, and nothing is remembered. A press opens a place to set things: what
+is armed in every session, with Undo; whether agents may show things; an address to read; the proxy's address to copy; a check of the setup; and Stop. Stop
+names what would be lost, asks again if that has grown meanwhile, and ends only a daemon that `zesty-fault-proxy start` started.
 
 **The list.** Pick a session and its requests appear as they happen, newest last: time of day, outcome, method, host, path, status and how long it
 took. With one host, that is said once, in the column's head. A path that doesn't fit loses its middle, not its end. The list follows the newest until you scroll up, press “Hold the list” or select a row, and then stays where it is. Enter or a click opens what is known about a request,
@@ -43,6 +49,11 @@ ids become `{id}`, and the path can be changed. It happens once, or every time u
 - "Do it again" arms the same fault. "Copy for a ticket" copies what was armed, served and asked next as plain text, with `{id}` for the parts of the path that look like ids and without the host.
 - One at a time.
 
+**WebSockets.** One row for each, from open to close: who ended it, and how many messages went each way. A blocked one says that its opening did reach the server,
+and has the entry for `allow_writes` to copy; the app allows nothing by itself. What the app sent over an allowed one is counted and called real, as no check sees it.
+An open one is called open only for as long as the daemon is heard. "Cut this next time" arms a cut behind the rules that are there, and then says whether the app
+came back. "Cut it now" cuts an open one and asks nothing, as nothing gets out by it.
+
 **Change this answer.** Open a real answer, edit it as text, and the app under test gets the next real answer with only those edits, once. The daemon does the work
 ([Changing an answer](../spec/02-control-api.md#changing-an-answer)); the app lists each edit under the text (where, from, to) and says on which line it
 stops being JSON.
@@ -54,22 +65,23 @@ stops being JSON.
 - Such a request changed to an error stays so until it is undone, because an app may try again by itself. The sheet says so. An error alone is sent with
   an empty answer, so that nothing hidden has to be filled in.
 - A request that a rule sends to another server gets that server's answer changed, and the sheet says which server is called. It doesn't say that the real API isn't: it may be the same one.
-- An edit is dropped only after a question, closing the window included; Cancel, beside Arm, doesn't ask. It stays when the session is reset or
+- An edit is dropped only after a question, quitting included; closing the window keeps it; Cancel, beside Arm, doesn't ask. It stays when the session is reset or
   zesty is restarted, but can't be armed then: flow numbers begin again, so its number may be another request's. Before it arms an edit the app
   checks that the flow still has the edit's method, host and path.
 - An answer that no longer looks like the edited one is passed on as it is. The window says where they differ, and waits for a newer one to edit.
 - It has an id of the app's own, so nobody else's change takes its place, and it takes nobody else's.
 
-**Closing undoes it.** Closing the window or choosing Quit takes back every fault this copy of the app armed, and asks first if one is still
-waiting. Closing again while it asks counts as a yes, for the faults it asked about and no other. Quit from the Dock and logging out can't be asked
+**Quitting undoes it, closing the window doesn't.** With its window closed the app goes on in the menu bar, where the icon shows what is armed; the first time it says so. Quit
+takes back every fault this copy of the app armed, and asks first if one is still waiting, or if others have one armed: nothing would show that any more, so it names them and offers
+to undo all. Without an icon closing is quitting. Choosing Quit again while it asks counts as a yes, for the faults it asked about and no other. Quit from the Dock and logging out can't be asked
 about: they undo it straight away, except a fault that keeps a write from the real API, or may. That one stays armed, and the next start asks.
 **What the app doesn't know, it doesn't undo unasked.** If zesty doesn't answer in time or gives an error or something that isn't zesty's, or is too old to say what undoing lets out
 (before `says`), the app asks with a general sentence, "Undone, a write may reach the real API.", and says why it can't tell more. If nothing listens
-there any more, no rule is left, and the window just closes.
+there any more, no rule is left, and the app just quits.
 **An undo without that warning is zesty's decision.** Two rules may keep a write in only together, and two copies of the app may undo one each at the same
 moment. So wherever nobody was told that a write may get out, on quitting, tidying up or an Undo without a question, the app sends `if_safe=1`: refused
 if undoing it could let a write reach the real API, as far as the session shows, and looked at and undone in one step. A refused one stays armed and in the
-list; Undo in the window then asks with zesty's reason, otherwise closing or the next start does. The app first looks for `disarm_if_safe` in zesty's
+list; Undo in the window then asks with zesty's reason, otherwise quitting or the next start does. The app first looks for `disarm_if_safe` in zesty's
 features and never sends it without. There the rule stays armed. (0.4.0 and 0.4.1 would refuse it with a 400; the app doesn't rely on that.) What is done with goes one after another.
 **A rule is this window's only by session, id and arm together.** The same id in another session, or armed again by somebody else, is not its own: it is
 shown and undone as somebody's, and closing leaves it. A request tells only the rule's id, so "yours" in the list goes by session and id.
@@ -81,10 +93,10 @@ To know its own faults from anyone else's, each open copy keeps a private list o
 `~/Library/Application Support/dev.zesty.studio/armed`, and holds a lock on it. A list that is locked belongs to a copy that is still open, and
 is left alone. A list is deleted once its faults are undone.
 
-The page can ask for these three faults and one changed answer only. It can't send a rule of its own, or undo one that its copy of the app didn't arm. It can arm them for any host and path of any
+The page can ask for these three faults, a cut WebSocket and one changed answer only. It can't send a rule of its own, or undo one that its copy of the app didn't arm. It can arm them for any host and path of any
 session, not only for the request on screen: that would take hostile code in the page, and nothing in the app loads any.
 
-To build and open it on a Mac, with Rust, CMake and Node 24:
+To build and open it on a Mac with macOS 14 or later, Rust, CMake and Node 24:
 
 ```sh
 cd apps/studio
@@ -95,13 +107,13 @@ open "src-tauri/target/release/bundle/macos/zesty Studio.app"
 
 ## Purpose
 
-zesty Studio is a window on the fault-proxy daemon. It helps a person break one request on purpose, see that the fault was really
+zesty Studio is a window on the zesty-fault-proxy daemon. It helps a person break one request on purpose, see that the fault was really
 served, and prove that the app under test recovered. It has two targets:
 
 - the first served fault within 2 minutes of opening the app;
 - every later fault in 3 clicks: pick, arm, mark.
 
-macOS comes first. Windows and Linux follow only if people ask.
+macOS comes first, 14 or later: the app's page needs the WebKit of Safari 17. `zesty-fault-proxy` itself runs on macOS 11. Windows and Linux follow only if people ask.
 
 ## Who it is for
 
@@ -129,7 +141,10 @@ One window with six places. It opens on **Traffic**.
 
 Outside the window:
 
-- **Menu bar:** armed faults, one-click presets, the newest flows, Mark, and Open Studio.
+- **Menu bar:** a glance while another app is in front: is that zesty, undo it, does it still run? It has the window, which zesty it shows and how it stands, the last request that
+  zesty answered, changed or blocked, three armed faults with Undo, the app's switches, an address to read, Stop and Quit. A line of macOS is one text, so each says what a press does. What
+  has to be asked is asked in the window. No list of the newest requests: most aren't zesty's doing. The app asks a session for its rules or requests only when they have moved, as asking
+  keeps it from expiring, and never lets the page feed the icon: its clock runs slowly while the window is hidden.
 - **Run HUD:** a small window that stays on top during a run, with the last outcome, the last 16 as a strip, what is armed, and
   Mark. Off by default.
 - **Settings:** a sheet for appearance, agents, privacy and updates.
@@ -178,20 +193,21 @@ flowchart TD
   V -->|yes| T[Attach: the app<br/>doesn't own it]
 ```
 
-### Quitting
+### Closing and quitting
 
-Only a daemon this app process started may be stopped. `started_by` is a label, so it never decides this. The signs of use are those in
-[Before stopping a daemon](../flows.md#before-stopping-a-daemon).
+zesty goes on either way: only "Stop…" ends it, which says first what would be lost.
 
 ```mermaid
 flowchart TD
-  Q[Quit] --> W{{Did this app<br/>start the daemon?}}
-  W -->|no| L[Leave it running]
-  W -->|yes| U{{Any sign that<br/>it is in use?}}
-  U -->|no| S[Stop it]
-  U -->|yes| A{{Keep running in<br/>the menu bar?}}
-  A -->|yes| M[Close the window,<br/>keep both]
-  A -->|no| S
+  C[Close the window] --> I{{Is the icon<br/>in the menu bar?}}
+  I -->|yes| H[Hide it: the app and<br/>its faults go on]
+  I -->|no| Q[Quit]
+  Q --> A{{Anything armed, by<br/>anybody, or an edit?}}
+  A -->|no| E[The app ends]
+  A -->|yes| S{{Undo the app's own<br/>and quit?}}
+  S -->|yes| E
+  S -->|undo all| U[Those of others too, but for<br/>what keeps a write in] --> E
+  S -->|stay| H2[Nothing changes]
 ```
 
 ### Adding a device
@@ -250,7 +266,7 @@ as [the API describes](../spec/02-control-api.md#following-flows), and tells the
 
 **It may:**
 - talk to the daemon through the [control API](../spec/02-control-api.md), with the same rights as the CLI;
-- run the `fault-proxy` command it ships with, for Doctor and for attaching or detaching a device;
+- run the `zesty-fault-proxy` command it ships with, for Doctor and for attaching or detaching a device;
 - read the control secret the way the CLI does, and keep it on its Rust side;
 - start the daemon it ships with, and stop that one only;
 - remember its own settings, such as mood and edition, and the faults it armed.
@@ -259,7 +275,7 @@ as [the API describes](../spec/02-control-api.md#following-flows), and tells the
 - have a second rule engine, proxy or flow log, or read the daemon's own files apart from the secret;
 - give the page the secret, or let the page call the daemon directly;
 - stop, restart or replace a daemon it didn't start;
-- change a device or the Mac with code of its own: fault-proxy does that, and journals each change first so that it can be undone;
+- change a device or the Mac with code of its own: zesty-fault-proxy does that, and journals each change first so that it can be undone;
 - turn off the write block, which has no switch, or widen `allow_writes` without the user writing the entry;
 - count a run in which an answer was changed by hand as a pass or a fail. Such a run is marked exploratory.
 
@@ -357,7 +373,7 @@ computer can use a port: there it says "Seen: something over Pixel 9's connectio
 **A hang-up is told, with its usual causes.** An app that connects and ends before zesty could read anything makes no row, and the window used to go on waiting. Tried with
 a real iOS: without the certificate, with an app that takes only its own, and with one that gave up, zesty sees exactly the same, and no reason. So the app names them all and
 says for certain only what an app said itself in a TLS alert. What was read before says little more: on Android a browser may accept what an app doesn't, Simulators share one
-route, and programs of a computer one port. Only an iPhone's own tunnel shows that the phone trusts the certificate. The condition is the one of `fault-proxy doctor`: a spare connection to a
+route, and programs of a computer one port. Only an iPhone's own tunnel shows that the phone trusts the certificate. The condition is the one of `zesty-fault-proxy doctor`: a spare connection to a
 host that was read is no problem. It says when it was, stands first on the first screen and as one line with "Why?" in the list, and goes after ten minutes.
 
 **A phone that never came** may be looking for this computer at an address it no longer has. If the settings saved here name such an address, the first screen says so, with the one to put there. It says "if its WireGuard
@@ -370,7 +386,7 @@ starts a Chrome of its own that has the proxy and takes the certificate.
 
 "4 armed" at the top (it is there while the session has any rule, used-up ones too) opens a list of every rule in the session, whoever armed it: one plain sentence, the same that `fail`, the MCP server and `rules armed` say, who armed it, how
 often it was used, and which request used it last. Rules that do nothing any more, used up or out of time, stand below. **Undo** works at once for a rule of this window. It asks first, and says why, for one from a rules file or from somebody
-else, and for any rule that keeps a write from the real API, with the daemon's own reason (`if_undone`). The Undo that stands there right after arming asks the same way for such a rule, and for one that couldn't be looked at. Closing the app, which undoes its own, says it too. A used-up rule of the app's own is taken away by itself, but not one that still keeps writes in: that one stays until the app is closed, or until **Undo the used-up ones** is pressed ("Undo yours", if others have some too): one question for all, and not for one whose request still waits. It takes in what the app's list has from an earlier start. **When the app can't ask,** as it is quit from the Dock, by logging out or by a crash, such a rule, or one it couldn't look at, stays armed and the next start asks about it; until then `rules armed` shows it, armed by zesty Studio. The others are undone; after a crash the next start shows them, with Undo. It undoes only the arming that was on screen. Who armed a rule is what a program calls itself: a label, no proof.
+else, and for any rule that keeps a write from the real API, with the daemon's own reason (`if_undone`). The Undo that stands there right after arming asks the same way for such a rule, and for one that couldn't be looked at. Quitting, which undoes its own, says it too. A used-up rule of the app's own is taken away by itself, but not one that still keeps writes in: that one stays until the app is quit, or until **Undo the used-up ones** is pressed ("Undo yours", if others have some too): one question for all, and not for one whose request still waits. It takes in what the app's list has from an earlier start. **When the app can't ask,** as it is quit from the Dock, by logging out or by a crash, such a rule, or one it couldn't look at, stays armed and the next start asks about it; until then `rules armed` shows it, armed by zesty Studio. The others are undone; after a crash the next start shows them, with Undo. It undoes only the arming that was on screen. Who armed a rule is what a program calls itself: a label, no proof.
 
 A request that has no answer yet stands above the list, with how long it has waited and the rule that holds it.
 
@@ -401,8 +417,17 @@ the app, its network half takes the mood's text colour, its citrus half and ring
 | Listening | A fault is armed | A signal runs from the citrus along the network, every 3.6 seconds |
 | Served | A fault goes out, once | The segments squeeze in turn and one ring goes out. A green tick stays |
 
-In the menu bar it has one colour: an outline when nothing is armed, half filled with a count when something is, orange for a second when a
-fault goes out, and an exclamation mark when Doctor finds a problem. The Dock icon never moves.
+In the menu bar the icon is the logo, drawn simpler, and says what is so now by a shape of its own for each (`picture.rs`): the logo when nothing is
+armed; the full orange disc with the logo cut out, and a count, when something is; its ring open when anybody on the network can use zesty; grey and
+struck through when it isn't running; and a broken ring with "?" when a write may be real: zesty doesn't answer, reads nothing yet, or lost a host by a restart.
+
+What just happened is drawn into that shape for 4 seconds, never over it: a fault was served (a thick ring; on the full disc the wires run out to the edge), a
+write was blocked (a red bar before the wires). A red point at the corner says that an agent, or another program with a label of its own, armed something or let writes through, and stays until the
+menu is opened or the window is in front. That an agent *undid* something isn't told: zesty doesn't say who did. A burst of requests changes the picture
+once in 4 seconds at most, and nothing is drawn into "not running" or "?". The menu and the icon's tooltip say the same in words.
+
+The ring and the orange have the brand's colour, the wires white or black as the menu bar needs. "Icon like macOS's own" makes it one colour, the
+menu bar's; the armed one stays orange. Nothing in it moves, and the Dock icon doesn't either.
 
 **Reduce Motion**, or motion turned off in Settings, stops every animation on this page. Each state is then a still picture, and no
 information is lost: the words, shapes, fills and counts still tell the states apart.
@@ -485,12 +510,12 @@ Space Grotesk for titles, Inter for reading, and JetBrains Mono for paths, ids a
 | The daemon's types are generated from Rust, the same ones the npm client uses | A changed reply fails the type check instead of the window |
 | Flows arrive as server-sent events, relayed by the app's Rust side | About 9 ms typical delay against 125 ms for polling four times a second, close to no work when idle, and the secret stays out of the page |
 | Attach to a running daemon, or start the bundled one | Tests and agents may already be using one. Starting it for a new user saves a step |
-| The code lives in `apps/studio` in this repository, and CI runs for it only when its files or the API change | One commit can change the API, the types and the app, and daemon work doesn't wait for app checks |
+| The code lives in `apps/studio` in this repository, and every pull request checks it, on the same Mac as the program | One commit can change the API, the types and the app, and there is one Mac to wait for, not three |
 | It opens on Traffic | It is useful from the first request. A dashboard is empty until devices and runs exist |
 | "What would the rules do now?" sends nothing | Sign-in values are never kept, so a request sent again would rarely be the same one, and a write could happen twice |
 | Forwarding to another host never falls back to the real API, and a write needs an `allow_writes` entry naming the new host | A test must not pass against the wrong server, and one rule must not redirect a permission |
 | Editions colour only the brand, never an outcome | The data reads the same in all 48 combinations |
-| The app runs its bundled `fault-proxy` command for Doctor and for attaching a device | Both use other tools, such as adb, and Doctor must work when no daemon is running. One implementation keeps the app and the CLI in agreement |
+| The app runs its bundled `zesty-fault-proxy` command for Doctor and for attaching a device | Both use other tools, such as adb, and Doctor must work when no daemon is running. One implementation keeps the app and the CLI in agreement |
 | Every solid outcome shape gets an edge in the mood's text colour, and the colours stay as they are | In nine of the twelve moods at least one outcome colour falls short of 3:1 on some surface (the lowest is blocked in Graphite, 1.8:1). Text passes 4.5:1 in all of them. One rule fixes every mood, and a colour keeps its meaning |
 | Five MPL-2.0 crates that Tauri needs are allowed, by name, in the app's own `deny.toml` only | The app doesn't change them, and the daemon keeps its permissive-only rule |
 | A Developer ID signs the app before its first download, not before | Local builds don't need it, and macOS blocks unsigned downloads |

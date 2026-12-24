@@ -1,4 +1,5 @@
 import type { Flow } from "../../../adapters/npm/src/contract.ts";
+import { ended, isOpen } from "./socket.ts";
 
 /** As many as the daemon keeps of a session. */
 export const KEEP = 10_000;
@@ -34,6 +35,9 @@ export function merge(rows: Flow[], changes: Flow[], keep = KEEP): Flow[] {
 /** "42 ms", "1.4 s". */
 export const took = (ms: number) => (ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`);
 
+/** How long it took. An open WebSocket still does, and of one that was open nobody knows. */
+export const spent = (f: Flow) => (isOpen(f) ? "open" : f.outcome === "websocket-was-open" ? "—" : took(f.duration_ms));
+
 export const host = (flow: Flow) => (flow.port ? `${flow.host}:${flow.port}` : flow.host);
 
 /** The statuses offered, with the most wanted first. */
@@ -46,7 +50,7 @@ export interface Outcome {
   word: string;
   /** What happened, for someone new to the word. */
   means?: string;
-  shape?: "arrow" | "wedge" | "halves" | "drop" | "stop" | "diamond" | "warning" | "pipe" | "turn" | "shield" | "cap" | "unslipped" | "hourglass" | "cross" | "sliced" | "halved" | "page";
+  shape?: "arrow" | "wedge" | "halves" | "drop" | "stop" | "diamond" | "warning" | "pipe" | "turn" | "shield" | "cap" | "unslipped" | "hourglass" | "cross" | "sliced" | "halved" | "page" | "socket" | "parted";
 }
 
 const OUTCOMES: Record<string, Outcome> = {
@@ -66,6 +70,9 @@ const OUTCOMES: Record<string, Outcome> = {
   "rewrite-skipped": { word: "rewrite skipped", means: "The change could not be made, so the app got the real answer, untouched.", shape: "unslipped" },
   "rewrite-failed": { word: "rewrite failed", means: "The change could not be made, and the rule says to fail then: the app got a 502.", shape: "halved" },
   abandoned: { word: "app gave up", means: "The app stopped waiting before it had an answer.", shape: "hourglass" },
+  "websocket-open": { word: "open", shape: "socket" },
+  "websocket-closed": { word: "closed", shape: "parted" },
+  "websocket-was-open": { word: "was open", shape: "parted" },
   dropped: { word: "connection dropped", means: "A fault on another request closed the connection they shared.", shape: "cross" },
 };
 
@@ -83,4 +90,4 @@ export function outcome(name: string): Outcome {
 export const unreachable = (f: Flow, names = true) => `${f.to ? `${names ? f.to : "Another server"}, where a rule sends it,` : "The real API"} could not be reached.`;
 
 /** What happened to `f`, for someone new to its word. */
-export const means = (f: Flow) => (f.outcome === "upstream-error" && f.to ? unreachable(f) : outcome(f.outcome).means);
+export const means = (f: Flow) => (f.outcome === "upstream-error" && f.to ? unreachable(f) : (ended(f) ?? outcome(f.outcome).means));

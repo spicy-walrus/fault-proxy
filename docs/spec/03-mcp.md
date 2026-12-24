@@ -2,7 +2,7 @@
 
 AI agents are first-class users. The MCP server gives them the control API's rules, sessions, traffic and saved runs, and shortcuts
 that turn common intentions ("make the bills call fail once") into correct rules. Attaching a device, WireGuard peers and deleting a saved run
-stay with the [CLI](04-cli.md). An agent reads the [skill](../../skills/fault-proxy/SKILL.md) for how to go about a test.
+stay with the [CLI](04-cli.md). An agent reads the [skill](../../skills/zesty-fault-proxy/SKILL.md) for how to go about a test.
 
 Built with [rmcp](https://docs.rs/rmcp) (`#[tool_router]`, `#[tool]` with annotations, structured output).
 
@@ -10,12 +10,12 @@ Built with [rmcp](https://docs.rs/rmcp) (`#[tool_router]`, `#[tool]` with annota
 
 | Transport | Command | Notes |
 |---|---|---|
-| stdio | `fault-proxy mcp` | Connects to the running daemon (start it first: `fault-proxy start`). Reads the control secret itself |
+| stdio | `zesty-fault-proxy mcp` | Connects to the running daemon (start it first: `zesty-fault-proxy start`). Reads the control secret itself |
 
 Client config example (Claude Code / Codex):
 
 ```json
-{ "mcpServers": { "fault-proxy": { "command": "fault-proxy", "args": ["mcp"] } } }
+{ "mcpServers": { "zesty-fault-proxy": { "command": "zesty-fault-proxy", "args": ["mcp"] } } }
 ```
 
 ## Conventions
@@ -44,8 +44,8 @@ Client config example (Claude Code / Codex):
 
 | Tool | Hints | Purpose |
 |---|---|---|
-| `status` | read-only | This session's `summary`: counts per rule and outcome, checks. Also the daemon's version and proxy address |
-| `doctor` | read-only | Every check from `fault-proxy doctor`, each with its `status`, the `problem`, the evidence (`detail`) and a `fix` hint |
+| `status` | read-only | Start here. The `sessions` (what each reads, and `allow_writes`), the `devices` and which session each is in, and of this session the `rules`, the newest 5 `flows`, those `waiting` and `unread`, and the `summary`: counts per rule and outcome, checks. Also the daemon's version and proxy address, and [what agents may do](#what-only-a-person-can-allow). More than ten sessions: `sessions_left_out` counts the rest, all with nothing armed, recorded or let through. `not_known` names what couldn't be asked. It names no session but its own, so it keeps no other alive |
+| `doctor` | read-only | Every check from `zesty-fault-proxy doctor`, each with its `status`, the `problem`, the evidence (`detail`) and a `fix` hint |
 
 ### Sessions
 
@@ -55,7 +55,7 @@ Client config example (Claude Code / Codex):
 | `session_use` | idempotent | Make every other tool act on this session. The reply names its `targets`, rules and checks |
 | `session_list` | read-only | Sessions with rule and flow counts, and which one this connection uses (`current`, null with a `note` once that one has ended) |
 | `session_reset` | idempotent | Clear counters and flows, keep rules. Requests that began before it count for nothing afterwards |
-| `session_end` | destructive | Disarm everything in it and return the final summary; `har_path` (+ `har_share`) also writes its HAR to a new file, and a failed write keeps the summary with `detail` saying why. `note`: a write may reach the real API from now on. A session that records a [saved run](02-control-api.md#saved-runs) needs its `run_id`; `run` then says whether it was saved |
+| `session_end` | destructive | Disarm everything in it and return the final summary; `har_path` (+ `har_share`) also writes its HAR to a new file, and a failed write keeps the summary with `detail` saying why. [Refused where a write could get out](#what-only-a-person-can-allow). `note`: a write may reach the real API from now on. A session that records a [saved run](02-control-api.md#saved-runs) needs its `run_id`; `run` then says whether it was saved |
 | `runs_list` | read-only | Saved runs on this machine, newest first: `{limit?: 20}` → `{runs, skipped, left_out}` |
 | `run_get` | read-only | One saved run: header, rules and checks. `flows: N` adds its newest N; `flows_left_out` counts the rest |
 
@@ -65,8 +65,8 @@ Client config example (Claude Code / Codex):
 |---|---|---|
 | `rule_arm` | — | Arm a full rule ([01 Rules](01-rules.md)); `position: first\|last` |
 | `rule_list` | read-only | Armed rules in the order they are tried: what each still does in a sentence, who armed it, its hits and remaining uses ([the fields](02-control-api.md#what-each-rule-does-and-whose-it-is)). No values of headers and no bodies: those can be large or private, and don't belong in an agent's context. The [control API](02-control-api.md#reading-a-rule-back) returns it |
-| `rule_disarm` | idempotent | A rule by its `id`, or the checks of a name: `{check}` → `count`. A `note` in the reply says when a write can reach the real API now, else `now` says what holds. A session that records a saved run keeps its checks |
-| `rule_disarm_all` | destructive, idempotent | Every rule in the session → `count`, and how many `checks` stay, with `note` or `now` |
+| `rule_disarm` | idempotent | A rule by its `id` (and `arm`, the number that came with it: then never one that somebody has put in its place), or the checks of a name: `{check}` → `count`. [Refused where a write could get out](#what-only-a-person-can-allow). A `note` in the reply says when a write can reach the real API now, else `now` says what holds. A session that records a saved run keeps its checks |
+| `rule_disarm_all` | destructive, idempotent | Every rule in the session, other people's too → `count`, and how many `checks` stay, with `note` or `now`. `checks: true` takes them back as well. Refused as `rule_disarm` is |
 | `scenario_arm` | — | Arm a rules document given as text `{document}` → the armed ids and `warnings` (what it won't do in this running session) |
 | `rules_lint` | read-only | Validate a rules document given as text: its problems, or valid with rule and expectation counts, and `warnings`. With problems, or for an empty document, also `format`: a document that shows all there is |
 | `rules_explain` | read-only | Which rule would handle a request, and why the others don't (the failing part of each match, the write policy, whether the host is decrypted). For `{flow}`: a [flow already seen](02-control-api.md#dry-run-of-a-flow), by the rules armed now. For `{document, method, url, headers?, body?}`: offline, by that document |
@@ -78,7 +78,7 @@ segment, a trailing `**`), and optionally `method`, `host` and `times`; probabil
 
 | Tool | Purpose |
 |---|---|
-| `fail` | [One fault from a few words](02-control-api.md#one-fault-from-a-few-words): `{what: error\|slow\|no-connection\|payment\|login\|empty-list, method?, path?, status?, seconds?, list?, ...}` → `note`, `until_undone`, `outcome`, the `id` that undoes it. `arm: false` only says what would happen; with `guess: true` also what is missing |
+| `fail` | [One fault from a few words](02-control-api.md#one-fault-from-a-few-words): `{what: error\|slow\|no-connection\|cut\|payment\|login\|empty-list, method?, path?, status?, seconds?, list?, ...}` → `note`, `until_undone`, `outcome`, the `id` that undoes it. `arm: false` only says what would happen; with `guess: true` also what is missing |
 | `fault_flaky` | Random failures, reproducible with the session's seed: `{probability, kind\|status}` |
 | `mock_response` | A made-up answer: `{status?, body?, sequence?}` |
 | `rewrite_response` | Every real answer, changed the same way: merge-patch, JSON Pointer values, status |
@@ -90,8 +90,9 @@ To edit one real answer you have seen: `change_answer`. To give a real answer ag
 | Tool | Hints | Purpose |
 |---|---|---|
 | `flows_list` | read-only | The requests that were read; with `all: true` also connections that passed by unread. `waiting`: requests without an answer yet, and the rule that may hold them. Filter by host, path, method, status, outcome, rule, since; `limit` 20 by default (max 1000), empty fields left out; with `since`, the oldest page after it |
-| `flow_get` | read-only | One flow and a cURL command for its method and URL (no headers, body or query are kept). `include_body` adds `answer: {status, body, redacted}`, or null and `no_answer` with the reason |
+| `flow_get` | read-only | One flow and a cURL command for its method and URL (no headers, body or query are kept). `include_body` adds `answer: {status, body, redacted}`, or null and `no_answer` with the reason. Where agents may not read answers it has `fields` instead of `body`: names and sizes |
 | `capture_set` | destructive | `{on, turn?}`: keep the session's JSON answers from now on, or stop and drop them. Turning it on returns a `turn`; turning it off with that `turn` leaves it on for anyone else who asked |
+| `websocket_cut` | — | Cut one open WebSocket, by its `flow`, now and without a word; gives the flow as it then reads |
 | `change_answer` | — | `{flow, body?, status?, id?, arm?: true}`: [change that flow's answer](02-control-api.md#changing-an-answer) for the app's next request like it → `how`, `until_undone`, `note`, the `id` that undoes it and a summary of the rule. `arm: false` returns the rule itself, to keep |
 | `har_export` | writes a new file | Write a redacted HAR to a new local file (an existing one is refused); `share: true` for a share-safe one (refused if the daemon ignored it); returns the path and entry count. Shared or not, review a HAR before it leaves the machine: names and hosts remain |
 
@@ -116,14 +117,28 @@ To edit one real answer you have seen: `change_answer`. To give a real answer ag
 |---|---|---|
 | `devices_list` | read-only | [The devices](02-control-api.md#devices) the daemon knows, and what their traffic has shown. It holds serials, peer names and addresses, but not `names`: a phone is often named after its owner |
 | `show` | — | Bring the current session, one `flow` or a `search` up in zesty Studio beside the agent, if its person allows that ([how](02-control-api.md#showing-something-in-zesty-studio)). `listening: 0`: nobody got it |
-| `ca_info` | read-only | The CA's SHA-256 fingerprint. The certificate itself is at `http://fault-proxy.test/` through the proxy, or `fault-proxy ca export` |
+| `ca_info` | read-only | The CA's SHA-256 fingerprint. The certificate itself is at `http://fault-proxy.test/` through the proxy, or `zesty-fault-proxy ca export` |
 
 ## Trust boundary
 
-The MCP server is a client of the local control API with the same rights as the CLI: whoever can run it can create
-sessions (including a document's `allow_writes`), arm any rule and end sessions. It adds no policy of its own yet;
-the write block, targets and the session model are the protections. Run it only for agents you would let use the
-CLI on this machine.
+The MCP server is a client of the local control API: whoever can run it can create sessions, arm any rule and end sessions. The write block,
+targets and the session model are the protections, and two things need a person's word.
+
+### What only a person can allow
+
+Both are off until a person turns them on, and stay as they were set. In zesty Studio, under Running, or on the command line. No tool changes them.
+
+| | Off, as at first | On |
+|---|---|---|
+| **Agents may let writes through**<br/>`zesty-fault-proxy agents allow-writes on` | No session with `allow_writes`. In a session where a person gave leave, a rule that holds a write back stays: undoing it, or ending the session, is refused with the reason, and a rule that lets requests go on is armed behind it. `change_answer` is refused where it would take that rule's place. The refusal says what would get out, and names the command that the person can run. An agent can't pass on that they said yes: nobody would know. What it armed or started itself it takes back without asking. A blocked write comes without the `allow_writes` line that lets it through (`to_allow`): the answer says whose decision that is | All of it, without a question. The answer has `lets_through`: what may reach the real API now. `allowed_by` in the list of sessions says who made one that lets writes through |
+| **Agents may read whole answers**<br/>`zesty-fault-proxy agents read-answers on` | Paths, statuses, and the names and sizes of the fields; names that look like an id or an address are only counted, by length. A name that is a person's, `{"Ada Example": 1}`, looks like any other and is shown. `fixture_from_flow`, `change_answer` with `arm: false`, and a HAR with bodies are refused | The values too, masked by name. They leave this computer with it, for whoever runs the agent |
+
+**With a zesty from before 0.6 still running,** as after an update, neither can be turned on, and what it can't refuse beforehand isn't done: `session_end`, and in a session with leave `rule_disarm_all` and `change_answer`. The tools say to restart it.
+
+**A write can still be real** where a person gave leave for it and no rule holds it (`session_reset` starts a rule's `after` and `times` again), and to any host that no session reads: `session_create` warns when it names none.
+
+**This stops an agent's mistake, not an agent that wants to:** one with a terminal needs no switch at all. `session new --rules` with `allow_writes` and `disarm --anyway` work
+for it as for you, and it can read the control secret. There its own program has to ask you first. A session that runs keeps what it has when you turn it off.
 
 ## Planned (not built yet)
 
@@ -131,7 +146,6 @@ None of these is promised:
 
 - `scenario_list`: scenarios found in the configured folders, with descriptions.
 - `endpoints_discover`: the methods and path patterns seen, with counts and statuses, as a start for writing rules.
-- `allow_write`: let one method and path reach the real backend for this session, if a policy allows it.
 - `har_replay`: arm `respond` rules from a HAR file.
 - An agent policy file (which targets, writes, probabilities and waits an agent may ask for) and an audit log of every call.
 - Resources (the rules schema, a session's summary, a flow, the CA certificate), prompts, and the Streamable HTTP transport.

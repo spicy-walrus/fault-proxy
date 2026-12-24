@@ -8,8 +8,8 @@ const of = (outcome: string, status: number | null = 200) => flow({ outcome, sta
 
 test("a search finds every word, in the path, method, status or outcome", () => {
   const finds = (query: string, f = flow()) => matches(f, words(query), "all");
-  for (const query of ["", "  ", "bills", "BILLS get", "200", "forwarded /v1"]) assert.equal(finds(query), true, query);
-  for (const query of ["post", "bills 404", "api.example.com"]) assert.equal(finds(query), false, query);
+  for (const query of ["", "  ", "bills", "BILLS get", "200", "forwarded /v1", "example.com bills"]) assert.equal(finds(query), true, query);
+  for (const query of ["post", "bills 404", "example", "other.example"]) assert.equal(finds(query), false, query);
   // As it is shown, and as the API says it.
   assert.equal(finds("app gave", of("abandoned", null)), true);
   assert.equal(finds("abandoned", of("abandoned", null)), true);

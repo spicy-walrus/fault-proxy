@@ -27,9 +27,10 @@ test("a row says what it is, or when it was last there, and always the session's
   assert.deepEqual(look({ kind: "wireguard", names: ["jos-iPhone"] }).slice(0, 3), ["apple", "jos-iPhone", "s · Over Wi-Fi"]);
   assert.deepEqual(look({ kind: "simulator", on: false, seen_ms: 8 * 60_000 }).slice(2, 4), ["s · 8 min ago", false]);
   assert.equal(look({ on: false, seen_ms: 7_300_000 })[2], "s · 2 h ago");
-  assert.equal(look({ on: false, seen_ms: null })[2], "s · not connected yet");
+  assert.equal(look({ on: false, seen_ms: null })[2], "s · 9 requests", "not \"not connected yet\" beside them");
   assert.deepEqual(look({}, true).slice(2), ["s · ended", false, 0]);
   assert.deepEqual(row("lane", [], []), { session: "lane", name: "lane", icon: "web", below: "Not connected yet", on: false, armed: 0 });
+  assert.equal(row("default", [], [{ name: "default", armed: 0, flows: 1 }]).below, "1 request");
   assert.deepEqual([row("s", [at("s", "a"), { ...at("s", "b"), kind: "simulator" }], []).name, row("s", [at("s", "a"), { ...at("s", "b"), kind: "simulator" }], []).below], ["2 devices", "s · connected"]);
 });
 

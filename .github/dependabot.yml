@@ -1,0 +1,18 @@
+# Only what nothing else looks after: the pinned actions and the image's bases, together, once a week. A version waits seven days, as a bad one is
+# usually found by then. Crates and npm packages: only when a fault in one is known, which needs no entry here.
+version: 2
+multi-ecosystem-groups:
+  pinned:
+    schedule: { interval: weekly }
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    patterns: ["*"]
+    multi-ecosystem-group: pinned
+    cooldown: { default-days: 7 }
+  # A newer `rust` goes up together with rust-toolchain.toml, or the image fetches the older one again.
+  - package-ecosystem: docker
+    directory: /
+    patterns: ["*"]
+    multi-ecosystem-group: pinned
+    cooldown: { default-days: 7 }

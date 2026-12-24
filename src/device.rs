@@ -69,7 +69,7 @@ pub fn journal(dir: &Path) -> Result<Vec<Entry>> {
 /// Hold the journal's lock while `f` reads and rewrites it: two lanes attaching at once must not lose an entry
 /// (an emulator left on a proxy that `restore` doesn't know about). Released when the file closes.
 fn locked<T>(dir: &Path, f: impl FnOnce() -> T) -> Result<T> {
-    std::fs::create_dir_all(dir)?;
+    crate::private::folder(dir)?;
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("device-journal.lock"))?;
     lock.lock().context("lock the device journal")?;
     Ok(f())
@@ -82,7 +82,7 @@ const DEVICES: &str = ".local/state/fault-proxy/devices";
 fn devices_dir() -> Result<PathBuf> {
     let home = std::env::var_os("HOME").context("HOME is not set")?;
     let dir = PathBuf::from(home).join(DEVICES);
-    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    crate::private::folder(&dir).with_context(|| format!("create {}", dir.display()))?;
     Ok(dir)
 }
 
@@ -153,7 +153,7 @@ fn set_owner(devices: &Path, dir: &Path, serial: &str, ours: bool) -> Result<()>
 /// A config home as one canonical path (created if missing): owner records compare homes, and the same folder
 /// reached through a symlink or a relative path must be recognised as the same home.
 fn home(dir: &Path) -> Result<PathBuf> {
-    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    crate::private::folder(dir).with_context(|| format!("create {}", dir.display()))?;
     std::fs::canonicalize(dir).with_context(|| format!("resolve {}", dir.display()))
 }
 
@@ -259,7 +259,7 @@ fn attach_locked(devices: &Path, dir: &Path, serial: &str, port: u16, ca_pem: Op
         bail!("{serial} is already attached; detach it first");
     }
     if let Some(other) = other_owner(devices, dir, serial)? {
-        bail!("{serial} is attached from another fault-proxy home ({}); detach it there first", other.display());
+        bail!("{serial} is attached from another zesty-fault-proxy home ({}); detach it there first", other.display());
     }
     if ca_pem.is_some() && !is_emulator(serial) {
         bail!("--ca only works on emulators (it needs root); on a phone, install the CA from its settings");
@@ -332,7 +332,7 @@ fn detach_locked(devices: &Path, dir: &Path, serial: &str) -> Result<(Entry, Opt
     if let Some(other) = other_owner(devices, dir, serial)? {
         entries.remove(i);
         save(dir, &entries)?;
-        bail!("{serial} is attached from another fault-proxy home ({}) now; this home's stale entry was dropped without touching the device", other.display());
+        bail!("{serial} is attached from another zesty-fault-proxy home ({}) now; this home's stale entry was dropped without touching the device", other.display());
     }
     let note = undo(&entry)?;
     entries.remove(i);
@@ -368,13 +368,13 @@ fn undo(e: &Entry) -> Result<Option<String>> {
         let read = read_slot(&e.serial, f)?;
         let check = |why: &str| format!("{f} left in place ({why}); the device may still trust it. To see whose it is: adb -s {s} shell cat {f} | openssl x509 -noout -subject -fingerprint -sha256", s = crate::flows::for_shell(&e.serial));
         note = if !e.ca_placed && ca_slot(&read, "") != Slot::Free {
-            Some(check("fault-proxy's install was never confirmed"))
+            Some(check("zesty-fault-proxy's install was never confirmed"))
         } else if removable(&read, e.ca_cert.as_deref()) {
             adb(&e.serial, &["shell", "rm", "-f", f])?;
             None
         } else if ca_slot(&read, "") != Slot::Free {
-            // Replaced since, or journaled by an older fault-proxy that did not record the certificate: not ours to delete.
-            Some(check("not provably the CA fault-proxy installed"))
+            // Replaced since, or journaled by an older zesty-fault-proxy that did not record the certificate: not ours to delete.
+            Some(check("not provably the CA zesty-fault-proxy installed"))
         } else {
             None
         };
@@ -424,7 +424,7 @@ fn restore_locked(devices: &Path, dir: &Path) -> Vec<(String, Result<Option<Stri
             // Stale: another home has it now. Dropped from this journal, the device left alone.
             Some(other) => {
                 stale = true;
-                Err(anyhow!("attached from another fault-proxy home ({}) now; stale entry dropped, device untouched", other.display()))
+                Err(anyhow!("attached from another zesty-fault-proxy home ({}) now; stale entry dropped, device untouched", other.display()))
             }
             None => undo(&e),
         });

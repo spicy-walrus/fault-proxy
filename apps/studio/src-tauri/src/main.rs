@@ -1,12 +1,18 @@
-//! zesty Studio: a window that finds the fault-proxy daemon, shows one session's flows as they happen and can make one
+//! zesty Studio: a window that finds the zesty-fault-proxy daemon, shows one session's flows as they happen and can make one
 //! request fail. The control secret stays on this side: the page gets typed replies, never an error as the daemon wrote it.
 
 mod answer;
 mod begin;
+mod icon;
 mod journal;
+mod last;
+mod lines;
+mod picture;
+mod settings;
 
-use std::collections::HashSet;
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashSet};
+use std::net::SocketAddr;
+use std::sync::{Mutex, PoisonError};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -22,17 +28,19 @@ use tauri::{Manager as _, State};
 #[derive(serde::Serialize, Debug, PartialEq)]
 #[serde(tag = "state", rename_all = "snake_case")]
 enum Daemon {
-    Connected { address: String, version: String, pid: Option<u64>, proxy: String, sessions: Vec<String>, devices: Vec<Value>, counts: Vec<Value> },
+    Connected { address: String, version: String, pid: Option<u64>, proxy: String, wireguard: bool, upstream: Option<String>, sessions: Vec<String>, devices: Vec<Value>, counts: Vec<Value>, agents: Vec<Value> },
     /// Nothing listens there.
     Missing { address: String, begin: begin::Begin },
     /// Something listens, but it refused our secret or (`secret: false`) gave no answer a daemon would.
     Refused { address: String, secret: bool },
+    /// Something listens, and gave no answer, or none in time. It may well be zesty.
+    Silent { address: String },
     /// It can't stream flows, which the app is built on.
     Old { address: String, version: String },
 }
 
 fn client() -> Client {
-    begin::client().named("zesty Studio")
+    begin::client().named(NAME)
 }
 
 #[tauri::command]
@@ -55,21 +63,6 @@ fn watch(session: String, to: Channel<Event>, watching: tauri::State<'_, Watchin
     Ok(())
 }
 
-/// The stream of what agents show. Without it the daemon tells them that nobody is listening.
-#[derive(Default)]
-struct Agents(Mutex<Option<tauri::async_runtime::JoinHandle<()>>>);
-
-/// Let agents show things in this window, or not.
-#[tauri::command]
-fn agents(on: bool, to: Channel<Event>, agents: tauri::State<'_, Agents>) -> Result<(), String> {
-    let mut current = agents.0.lock().map_err(|e| e.to_string())?;
-    if let Some(last) = current.take() {
-        last.abort();
-    }
-    *current = on.then(|| tauri::async_runtime::spawn(async move { follow::relay(client, "/v1/show/stream", page(|e| to.send(e).is_ok()), follow::SILENCE, follow::RETRY).await }));
-    Ok(())
-}
-
 /// What the page is told of a stream. A refused secret is no news to it: the next try reads the file again.
 fn page(send: impl Fn(Event) -> bool) -> impl FnMut(Event) -> bool {
     move |e| e.event == "refused" || send(e)
@@ -80,7 +73,7 @@ async fn find(client: &Client, limit: Duration) -> Daemon {
     let (status, health) = match tokio::time::timeout(limit, client.call("GET", "/v1/health", None)).await {
         Ok(Ok(reply)) => reply,
         Ok(Err(e)) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) => return Daemon::Missing { address, begin: begin::begin(client).await },
-        _ => return Daemon::Refused { address, secret: false },
+        _ => return Daemon::Silent { address },
     };
     let text = |key: &str| health[key].as_str().map(str::to_string);
     let list = |key: &str| health[key].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>());
@@ -95,15 +88,57 @@ async fn find(client: &Client, limit: Duration) -> Daemon {
                 };
                 // One request for all of them, and it keeps none from expiring.
                 let counts = match tokio::time::timeout(limit, client.call("GET", "/v1/sessions", None)).await {
-                    Ok(Ok((200, v))) => v["sessions"].as_array().into_iter().flatten().map(|s| json!({"name": s["name"], "armed": s["armed"], "flows": s["flows"], "hosts": s["hosts"]})).collect(),
+                    Ok(Ok((200, v))) => v["sessions"].as_array().into_iter().flatten().map(count).collect::<Option<Vec<_>>>().unwrap_or_default(),
                     _ => Vec::new(),
                 };
-                Daemon::Connected { address, version, pid: health["pid"].as_u64(), proxy, sessions, devices, counts }
+                Daemon::Connected { address, version, pid: health["pid"].as_u64(), proxy, wireguard: health["wireguard_port"].is_u64(), upstream: text("upstream_proxy"), sessions, devices, counts, agents: agents_may(&health).map(|(id, on)| json!({"id": id, "on": on})).collect() }
             } else {
                 Daemon::Old { address, version }
             }
         }
         _ => Daemon::Refused { address, secret: false },
+    }
+}
+
+/// What the page shows of a session. None: it lacks what the page counts on, and then the whole list is as good as none. Something else that isn't
+/// said, or makes no sense, stays away: that isn't "none" either. `Count` in devices.ts.
+fn count(s: &Value) -> Option<Value> {
+    let said = |key: &str| {
+        let v = &s[key];
+        let fits = match key {
+            "name" | "allowed_by" => v.is_string(),
+            "hosts" | "allow_writes" => v.as_array().is_some_and(|all| all.iter().all(Value::is_string)),
+            _ => v.is_u64(),
+        };
+        fits.then(|| (key.to_string(), v.clone()))
+    };
+    let mut all = ["name", "armed", "flows"].into_iter().map(said).collect::<Option<serde_json::Map<_, _>>>()?;
+    all.extend(["hosts", "rules_rev", "started_ms", "allow_writes", "allowed_by"].into_iter().filter_map(said));
+    Some(all.into())
+}
+
+/// What a person can allow agents, as `/v1/agents` names it, and as the menu does. `MAY` in leave.ts.
+const AGENTS_MAY: [(&str, &str); 2] = [("allow_writes", "Agents may let writes through"), ("read_answers", "Agents may read whole answers")];
+
+/// How that stands, by zesty's health. One that this zesty doesn't have isn't there.
+fn agents_may(health: &Value) -> impl Iterator<Item = (&'static str, bool)> {
+    AGENTS_MAY.iter().filter_map(|(id, _)| Some((*id, health[format!("agents_{id}")].as_bool()?)))
+}
+
+/// Allow agents one of these, or not any more, in the zesty on the screen. What went wrong, in words, or nothing.
+#[tauri::command]
+async fn let_agents(id: &str, on: bool) -> Result<String, Problem> {
+    let_agents_in(&client(), id, on).await
+}
+
+async fn let_agents_in(client: &Client, id: &str, on: bool) -> Result<String, Problem> {
+    if !AGENTS_MAY.iter().any(|(known, _)| *known == id) {
+        return Err(Problem::Refused);
+    }
+    match ask(client, "POST", "/v1/agents", Some(&json!({ id: on }).to_string())).await? {
+        (200, now) if now[id] == on => Ok(String::new()),
+        (400.., why) => Ok(why["detail"].as_str().map_or("zesty didn’t do it, and gave no reason.".into(), |why| format!("zesty: {why}"))),
+        _ => Err(Problem::Unsure),
     }
 }
 
@@ -116,7 +151,7 @@ fn place(d: &Value) -> Value {
     let read = &d["decrypted"];
     let failed = &d["handshake_failed"];
     let alert = failed["alert"].is_string();
-    // As `fault-proxy doctor` has it: an app that works leaves unused connections behind too.
+    // As `zesty-fault-proxy doctor` has it: an app that works leaves unused connections behind too.
     let fine = !read.is_null() && !(failed["ms_ago"].as_u64() < read["ms_ago"].as_u64() && (alert || failed["host"] != read["host"]));
     let refused = failed["alert"].as_str().is_some_and(|a| ["UnknownCA", "BadCertificate", "CertificateUnknown", "CertificateExpired", "CertificateRevoked", "UnsupportedCertificate", "AccessDenied"].contains(&a));
     let hung = if failed.is_null() || fine { Value::Null } else { json!({"host": failed["host"], "ms": failed["ms_ago"], "refused": refused}) };
@@ -130,6 +165,8 @@ enum Fault {
     Error { status: u16 },
     Slow { ms: u64 },
     NoConnection,
+    /// Only for a WebSocket: it opens, and breaks so long after.
+    Cut { ms: u64 },
     /// Only how much was changed: the journal is on disk, and what was typed may be private.
     Answer {
         edits: usize,
@@ -155,6 +192,10 @@ const OURS: &str = "studio-";
 fn rule(id: &str, wanted: &Wanted) -> Option<Value> {
     // Such a write is sent again, by the browser itself or with a tap, and that one could be real.
     let sent_again = wanted.once && fault_proxy::engine::is_write(&wanted.method);
+    // It has no answer: `cut` is for it.
+    if wanted.method == fault_proxy::engine::WEBSOCKET {
+        return None;
+    }
     let (action, how) = match wanted.fault {
         Fault::Error { status } if (400..600).contains(&status) && !sent_again => ("respond", json!({ "status": status })),
         Fault::Slow { ms } if (1..=60_000).contains(&ms) => ("throttle", json!({ "latency_ms": ms })),
@@ -163,6 +204,39 @@ fn rule(id: &str, wanted: &Wanted) -> Option<Value> {
     };
     let limits = if wanted.once { json!({ "times": 1 }) } else { json!({}) };
     Some(json!({ "id": id, "match": { "host": wanted.host, "method": wanted.method, "path": wanted.path }, action: how, "limits": limits }))
+}
+
+/// What to ask `fail` for a cut: it knows the place among the rules that lets out nothing that one of them holds back, and says what will happen. None: `wanted`
+/// is no cut.
+fn cut(id: &str, wanted: &Wanted, arm: bool) -> Option<Value> {
+    let Fault::Cut { ms } = wanted.fault else { return None };
+    let mut ask = json!({ "what": "cut", "id": id, "host": wanted.host, "path": wanted.path, "seconds": ms as f64 / 1000.0, "arm": arm });
+    ask[if wanted.once { "times" } else { "until_undone" }] = if wanted.once { json!(1) } else { json!(true) };
+    Some(ask)
+}
+
+/// What a cut would do, or why it can't be armed, in zesty's words.
+#[derive(serde::Serialize, Debug, PartialEq)]
+struct Preview {
+    says: String,
+    possible: bool,
+}
+
+/// Asked with nothing armed.
+async fn preview_in(client: &Client, session: &str, wanted: &Wanted) -> Result<Preview, Problem> {
+    fault_proxy::sessions::check_name(session).map_err(|_| Problem::Refused)?;
+    let body = cut("studio-0", wanted, false).ok_or(Problem::Refused)?.to_string();
+    match ask(client, "POST", &format!("/v1/sessions/{session}/fail"), Some(&body)).await? {
+        (200, said) => said["note"].as_str().map(|says| Preview { says: says.into(), possible: true }).ok_or(Problem::Unsure),
+        (404, _) => Err(Problem::Ended),
+        (400..500, no) => no["detail"].as_str().map(|says| Preview { says: says.into(), possible: false }).ok_or(Problem::Refused),
+        _ => Err(Problem::Unsure),
+    }
+}
+
+#[tauri::command]
+async fn preview(session: String, wanted: Wanted) -> Result<Preview, Problem> {
+    preview_in(&client(), &session, &wanted).await
 }
 
 /// Why something wasn't done.
@@ -179,7 +253,7 @@ enum Problem {
 
 /// Ask the daemon one thing. No answer within 5 seconds is no answer, and neither is a 200 that is no JSON object: something else listens there.
 async fn ask(client: &Client, method: &str, path: &str, body: Option<&str>) -> Result<(u16, Value), Problem> {
-    match tokio::time::timeout(Duration::from_secs(5), client.call(method, path, body)).await {
+    match tokio::time::timeout(Duration::from_secs(5), client.read(method, path, body)).await {
         Ok(Ok((status, reply))) if status != 200 || reply.is_object() => Ok((status, reply)),
         _ => Err(Problem::Unsure),
     }
@@ -233,9 +307,12 @@ fn now() -> u128 {
 async fn arm_in(client: &Client, faults: &Faults, session: &str, flow: u64, wanted: Wanted) -> Result<Entry, Problem> {
     fault_proxy::sessions::check_name(session).map_err(|_| Problem::Refused)?;
     let id = format!("{OURS}{}", now());
-    let rule = rule(&id, &wanted).ok_or(Problem::Refused)?.to_string();
+    let (how, body) = match cut(&id, &wanted, true) {
+        Some(ask) => ("fail", ask),
+        None => ("rules", rule(&id, &wanted).ok_or(Problem::Refused)?),
+    };
     let armed = |arm| Entry { control: client.addr, session: session.into(), id, arm, flow, wanted };
-    send(client, faults, armed, &format!("/v1/sessions/{session}/rules"), &rule).await.map_err(|refused| match refused {
+    send(client, faults, armed, &format!("/v1/sessions/{session}/{how}"), &body.to_string()).await.map_err(|refused| match refused {
         None => Problem::Unsure,
         Some((404, _)) => Problem::Ended,
         Some(_) => Problem::Refused,
@@ -375,6 +452,58 @@ async fn armed_in(client: &Client, session: &str) -> Result<Vec<Value>, Problem>
 #[tauri::command]
 async fn armed(session: String) -> Result<Vec<Value>, Problem> {
     armed_in(&client(), &session).await
+}
+
+/// A session's rules as zesty last described them, behind the numbers that the list of sessions had for them then.
+type Described = (Value, Vec<Value>);
+
+/// Those of each session, by zesty's address and its name.
+#[derive(Default)]
+struct Heard(Mutex<BTreeMap<(SocketAddr, String), Described>>);
+
+static HEARD: Heard = Heard(Mutex::new(BTreeMap::new()));
+
+/// As `armed_in`, and when the session began, for what is looked at every second: described anew only when the list says that something moved.
+/// Describing a thousand rules holds up all traffic for a tenth of a second. What decides something asks with `armed_in`.
+async fn shown_in(client: &Client, heard: &Heard, session: &str) -> Result<(u64, Vec<Value>), Problem> {
+    fault_proxy::sessions::check_name(session).map_err(|_| Problem::Refused)?;
+    let (200, list) = ask(client, "GET", "/v1/sessions", None).await? else { return Err(Problem::Unsure) };
+    let sessions = list["sessions"].as_array().ok_or(Problem::Unsure)?;
+    let s = sessions.iter().find(|s| s["name"] == session).ok_or(Problem::Ended)?;
+    let began = s["started_ms"].as_u64().unwrap_or_default();
+    // `armed` too: a rule whose time ran out moves no other number.
+    let (at, now) = ((client.addr, session.to_string()), json!([s["rules_rev"], s["armed"], began]));
+    let known = || heard.0.lock().unwrap_or_else(PoisonError::into_inner);
+    // An older zesty has no such number.
+    if s["rules_rev"].is_u64() && let Some((was, rules)) = known().get(&at) && *was == now {
+        return Ok((began, rules.clone()));
+    }
+    let rules = armed_in(client, session).await?;
+    let mut known = known();
+    known.retain(|(addr, name), _| *addr == client.addr && sessions.iter().any(|s| s["name"] == **name));
+    known.insert(at, (now, rules.clone()));
+    Ok((began, rules))
+}
+
+#[tauri::command]
+async fn rules(session: String) -> Result<Vec<Value>, Problem> {
+    shown_in(&client(), &HEARD, &session).await.map(|(_, rules)| rules)
+}
+
+/// Cut an open WebSocket now. Whether it was open still. Nothing gets out by it: the app may only open another, which is judged by itself.
+async fn cut_in(client: &Client, session: &str, flow: u64) -> Result<bool, Problem> {
+    fault_proxy::sessions::check_name(session).map_err(|_| Problem::Refused)?;
+    match ask(client, "POST", &format!("/v1/sessions/{session}/flows/{flow}/cut"), None).await? {
+        (200, _) => Ok(true),
+        (409, _) => Ok(false),
+        (404, _) => Err(Problem::Ended),
+        _ => Err(Problem::Unsure),
+    }
+}
+
+#[tauri::command]
+async fn cut_now(session: String, flow: u64) -> Result<bool, Problem> {
+    cut_in(&client(), &session, flow).await
 }
 
 /// What tests, agents and the command line saved: the heads, or one run whole. The daemon keeps no real host or path of the traffic in them.
@@ -616,13 +745,53 @@ async fn earlier(faults: State<'_, Faults>) -> Result<Vec<Earlier>, Problem> {
     Ok(earlier_in(&client(), &faults).await)
 }
 
-/// Undo this copy's faults, then close. A daemon that doesn't answer can't keep the app open.
+/// A fault that somebody else armed.
+#[derive(Debug, PartialEq)]
+struct Other {
+    session: String,
+    id: String,
+    arm: u64,
+    by: String,
+    /// It keeps a write from the real API, or may: nobody undoes it without having been asked about it.
+    keeps: bool,
+}
+
+/// Those in any session. None: zesty didn't say.
+async fn others(client: &Client, faults: &Faults) -> Option<Vec<Other>> {
+    let own = faults.at(client);
+    let (200, list) = ask(client, "GET", "/v1/sessions", None).await.ok()? else { return None };
+    let mut found = Vec::new();
+    for s in list["sessions"].as_array()?.iter().filter(|s| s["armed"].as_u64().is_some_and(|n| n > 0)) {
+        let session = s["name"].as_str()?;
+        let rules = match armed_in(client, session).await {
+            Ok(rules) => rules,
+            Err(Problem::Ended) => continue,
+            Err(_) => return None,
+        };
+        for rule in rules.iter().filter(|r| r["spent"] != true && !own.iter().any(|e| e.session == session && is_that(r, &e.id, e.arm))) {
+            found.push(Other { session: session.into(), id: rule["id"].as_str()?.into(), arm: rule["arm"].as_u64()?, by: rule["by"].as_str().unwrap_or("somebody").into(), keeps: why(rule).is_some() });
+        }
+    }
+    Some(found)
+}
+
+/// Undo this copy's faults, then quit. A daemon that doesn't answer can't keep the app open. `all`: those of others too, but for one that keeps a
+/// write from the real API, or may.
 #[tauri::command]
-async fn close(window: tauri::Window) {
+async fn close(all: bool, window: tauri::Window) {
+    let client = client();
+    if all {
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            for o in others(&client, &window.state::<Faults>()).await.unwrap_or_default() {
+                let _ = disarm_in(&client, &o.session, &o.id, o.arm, false).await;
+            }
+        })
+        .await;
+    }
     let faults = window.state::<Faults>();
     faults.closing.store(true, Ordering::Relaxed);
     let said = faults.shown().clone();
-    undo_all(&client(), &faults, Duration::from_secs(3), &said).await;
+    undo_all(&client, &faults, Duration::from_secs(3), &said).await;
     let _ = window.destroy();
 }
 
@@ -639,24 +808,49 @@ fn editing(on: bool, faults: State<'_, Faults>) {
     faults.editing.store(on, Ordering::Relaxed);
 }
 
-/// The window is to close: undo what was armed here, asking first if a request could still meet it, or an edit would be lost. Closing again
-/// while the page asks counts as a yes, so a page that hangs can't keep the app open.
-fn on_close(window: &tauri::Window, api: &tauri::CloseRequestApi) {
+/// Closing the window isn't quitting: the icon goes on, and shows the faults. That is said once.
+fn goes_on(window: &tauri::Window) {
+    let said = window.app_handle().path().app_data_dir().map(|d| d.join("closing-said"));
+    if !said.as_ref().is_ok_and(|p| p.exists()) && let Some(page) = window.webviews().first() {
+        // Kept before it is said: a page that hangs can't keep the window open a second time.
+        let kept = said.is_ok_and(|p| p.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(p, "")).is_ok());
+        let count = window.state::<Faults>().at(&client()).len();
+        if kept && page.eval(format!("dispatchEvent(new CustomEvent('goes-on', {{ detail: {count} }}))")).is_ok() {
+            return;
+        }
+    }
+    let _ = window.hide();
+}
+
+#[tauri::command]
+fn go_on(window: tauri::Window) {
+    let _ = window.hide();
+}
+
+/// The app is to quit: undo what was armed here, asking first if a request could still meet it, if others have something armed that nothing would
+/// show any more, or if an edit would be lost. Asked again while the page asks it counts as a yes, so a page that hangs can't keep the app open.
+fn quit(window: &tauri::Window) {
     let faults = window.state::<Faults>();
     let editing = faults.editing.load(Ordering::Relaxed);
-    if !editing && faults.nothing_to_do(&client()) {
-        return;
-    }
-    api.prevent_close();
     let sure = faults.asked.swap(true, Ordering::Relaxed);
     let window = window.clone();
     tauri::async_runtime::spawn(async move {
-        let undoes = if sure { Closing::default() } else { closing_undoes(&client(), &window.state::<Faults>(), Duration::from_secs(3)).await };
-        if undoes == Closing::default() && (sure || !editing) {
-            close(window).await;
+        let faults = window.state::<Faults>();
+        let undoes = if sure || faults.nothing_to_do(&client()) { Closing::default() } else { closing_undoes(&client(), &faults, Duration::from_secs(3)).await };
+        let found = if sure { Some(Vec::new()) } else { tokio::time::timeout(Duration::from_secs(3), others(&client(), &faults)).await.ok().flatten() };
+        // No answer isn't "nobody", unless zesty is gone, and its rules with it.
+        let unknown = found.is_none() && !matches!(find(&client(), Duration::from_secs(1)).await, Daemon::Missing { .. });
+        let others = found.unwrap_or_default();
+        if undoes == Closing::default() && others.is_empty() && !unknown && (sure || !editing) {
+            close(false, window.clone()).await;
         } else if let Some(page) = window.webviews().first() {
+            let _ = window.show().and(window.unminimize()).and(window.set_focus());
             let mut detail = json!(undoes);
             detail["editing"] = json!(editing);
+            detail["unknown"] = json!(unknown);
+            detail["others"] = json!(others.len());
+            detail["by"] = json!(others.iter().map(|o| &o.by).collect::<std::collections::BTreeSet<_>>());
+            detail["keeps"] = json!(others.iter().filter(|o| o.keeps).count());
             let _ = page.eval(format!("dispatchEvent(new CustomEvent('closing', {{ detail: {detail} }}))"));
         }
     });
@@ -677,20 +871,22 @@ struct Check {
     started_ms: u64,
 }
 
-async fn check_in(client: &Client, session: &str, flow: u64, rule: Option<(&str, u64)>) -> Result<Check, Problem> {
-    if fault_proxy::sessions::check_name(session).is_err() || rule.is_some_and(|(id, _)| !ours(id)) {
+async fn check_in(client: &Client, heard: &Heard, session: &str, flow: u64, rule: Option<(&str, u64)>) -> Result<Check, Problem> {
+    if rule.is_some_and(|(id, _)| !ours(id)) {
         return Err(Problem::Refused);
     }
+    let (started_ms, rules) = shown_in(client, heard, session).await?;
     let base = format!("/v1/sessions/{session}");
-    let mut found = match ask(client, "GET", &base, None).await? {
-        (200, found) => found,
-        (404, _) => return Err(Problem::Ended),
-        _ => return Err(Problem::Unsure),
-    };
-    let mut check = Check { started_ms: found["started_ms"].as_u64().unwrap_or_default(), ..Default::default() };
+    let mut check = Check { started_ms, ..Default::default() };
     if let Some((id, arm)) = rule {
-        check.rule = found["rules"].as_array_mut().and_then(|rules| rules.iter_mut().find(|r| is_that(r, id, arm))).map(Value::take);
+        check.rule = rules.into_iter().find(|r| is_that(r, id, arm));
         if let (200, mut page) = ask(client, "GET", &format!("{base}/flows?limit=1&rule={id}"), None).await? {
+            check.served = page["flows"].get_mut(0).map(Value::take);
+        }
+        // A WebSocket names its rule from the opening on: only one that was cut was served.
+        if check.served.as_ref().is_some_and(|f| f["method"] == fault_proxy::engine::WEBSOCKET)
+            && let (200, mut page) = ask(client, "GET", &format!("{base}/flows?limit=1&rule={id}&outcome=failed%3Acut"), None).await?
+        {
             check.served = page["flows"].get_mut(0).map(Value::take);
         }
         if let Some(served) = &check.served {
@@ -704,16 +900,24 @@ async fn check_in(client: &Client, session: &str, flow: u64, rule: Option<(&str,
 }
 
 /// The first request to the same method, host and path that began after `served` had ended. One that was under way already
-/// is no answer to what the app got.
+/// is no answer to what the app got. Of a WebSocket the first that opened, if one did: an app tries until it is back.
 async fn next(client: &Client, base: &str, served: &Value) -> Result<Option<Value>, Problem> {
     let text = |key: &str| served[key].as_str().map(str::to_string);
-    // As a filter, `{x}` and `*` would mean something else.
-    let path = text("path").filter(|p| !p.contains(['{', '*']));
-    let query = fault_proxy::client::query(&[("limit", Some("100".into())), ("since", served["id"].as_u64().map(|id| id.to_string())), ("method", text("method")), ("host", text("host")), ("path", path)]);
-    let (200, mut page) = ask(client, "GET", &format!("{base}/flows?{query}"), None).await? else { return Ok(None) };
     let end = served["at_ms"].as_u64().unwrap_or_default() + served["duration_ms"].as_u64().unwrap_or_default();
-    let later = page["flows"].as_array_mut().map(std::mem::take).unwrap_or_default();
-    Ok(later.into_iter().filter(|f| f["path"] == served["path"] && f["at_ms"].as_u64() >= Some(end)).min_by_key(|f| f["at_ms"].as_u64()))
+    // Asked for first, as a page holds 100 and an app may be refused more often than that.
+    let opened = (served["method"] == fault_proxy::engine::WEBSOCKET).then_some("101");
+    for status in opened.map(Some).into_iter().chain([None]) {
+        // As a filter, `{x}` and `*` would mean something else.
+        let path = text("path").filter(|p| !p.contains(['{', '*']));
+        let query = fault_proxy::client::query(&[("limit", Some("100".into())), ("since", served["id"].as_u64().map(|id| id.to_string())), ("method", text("method")), ("host", text("host")), ("path", path), ("status", status.map(str::to_string))]);
+        let (200, mut page) = ask(client, "GET", &format!("{base}/flows?{query}"), None).await? else { return Ok(None) };
+        let later = page["flows"].as_array_mut().map(std::mem::take).unwrap_or_default();
+        let first = later.into_iter().filter(|f| f["path"] == served["path"] && f["at_ms"].as_u64() >= Some(end)).min_by_key(|f| f["at_ms"].as_u64());
+        if first.is_some() {
+            return Ok(first);
+        }
+    }
+    Ok(None)
 }
 
 /// What is known about a session's way in, for a window that has nothing to show yet. `About` in setup.ts.
@@ -810,9 +1014,11 @@ async fn about(session: String) -> Result<(u64, About), Problem> {
 /// What the rules would do with a request seen before, and how a rule armed here stands. It changes nothing.
 #[tauri::command]
 async fn check(session: String, flow: u64, rule: Option<(String, u64)>) -> Result<Check, Problem> {
-    check_in(&client(), &session, flow, rule.as_ref().map(|(id, arm)| (id.as_str(), *arm))).await
+    check_in(&client(), &HEARD, &session, flow, rule.as_ref().map(|(id, arm)| (id.as_str(), *arm))).await
 }
 
+/// Who arms, for zesty.
+const NAME: &str = "zesty Studio";
 const QUIT: &str = "quit";
 /// Menu id, words, key, and what it does to the size of the page. The built-in keys would need the page to have a permission.
 type Zoom = (&'static str, &'static str, &'static str, fn(f64) -> f64);
@@ -841,13 +1047,14 @@ fn main() {
     let zoom = Mutex::new(1.0);
     tauri::Builder::default()
         .manage(Watching::default())
-        .manage(Agents::default())
         .menu(menu)
         .on_menu_event(move |app, event| {
+            if icon::pressed(app, event.id().as_ref()) {
+                return;
+            }
             let Some(window) = app.get_webview_window("main") else { return };
             if event.id() == QUIT {
-                let _ = window.unminimize().and(window.set_focus());
-                let _ = window.close();
+                quit(&window.as_ref().window());
             } else if let Some((.., change)) = ZOOM.iter().find(|(id, ..)| event.id() == id)
                 && let Ok(mut zoom) = zoom.lock()
             {
@@ -856,20 +1063,33 @@ fn main() {
             }
         })
         .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Focused(is) = event {
+                icon::front(window.app_handle(), *is);
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                on_close(window, api);
+                api.prevent_close();
+                if window.try_state::<icon::There>().is_some() { goes_on(window) } else { quit(window) }
             }
         })
         .setup(|app| {
+            app.manage(settings::Settings::open(app.path().app_data_dir()?));
             let journal = Journal::open(&app.path().app_data_dir()?.join("armed")).unwrap_or_default();
             let earlier = journal.entries.iter().map(|e| e.id.clone()).collect();
             app.manage(Faults { earlier: Mutex::new(earlier), journal: Mutex::new(journal), ..Default::default() });
+            if let Err(e) = icon::show(app.handle()) {
+                eprintln!("no icon in the menu bar: {e}");
+            }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![daemon, watch, agents, armed, disarm, held, check, arm, undo, tidy, left, own, read_host, ended, runs, run, earlier, close, stay, editing, about, begin::start, begin::use_other, answer::answer, answer::compare, answer::keep, answer::change])
+        .invoke_handler(tauri::generate_handler![daemon, watch, armed, rules, disarm, held, check, preview, arm, undo, tidy, left, own, read_host, ended, cut_now, runs, run, earlier, close, go_on, stay, editing, about, begin::start, begin::stop, begin::check_setup, begin::use_other, settings::agents, settings::settings, settings::set, let_agents, icon::look, answer::answer, answer::compare, answer::keep, answer::change])
         .build(tauri::generate_context!())
         .expect("zesty Studio could not start")
         .run(|app, event| {
+            // A click on the Dock's icon.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event {
+                icon::open(app, "");
+            }
             // Quit from the Dock, or by logging out, comes straight here: too late to ask, not to undo what needs no asking.
             if let tauri::RunEvent::Exit = event {
                 let faults = app.state::<Faults>();
@@ -886,9 +1106,10 @@ fn main() {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 pub(crate) mod tests {
     use std::io::{Read as _, Write as _};
-    use std::net::{SocketAddr, TcpListener};
+    use std::net::TcpListener;
 
     use super::*;
 
@@ -933,6 +1154,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn agents_may_let_writes_through_only_if_zesty_says_so() {
+        let let_them = |status: u16, reply: Value| answered(vec![(status, reply)], async |c| let_agents_in(&c, "allow_writes", true).await);
+        let (got, requests) = let_them(200, json!({"allow_writes": true}));
+        assert_eq!((got, requests[0].starts_with("POST /v1/agents "), requests[0].ends_with(r#"{"allow_writes":true}"#)), (Ok(String::new()), true, true));
+        assert_eq!(let_them(200, json!({"allow_writes": false})).0, Err(Problem::Unsure), "it says otherwise");
+        assert_eq!(let_them(200, json!({})).0, Err(Problem::Unsure));
+        assert_eq!(answered(vec![], async |c| let_agents_in(&c, "anything", true).await).0, Err(Problem::Refused), "never sent");
+        assert_eq!(agents_may(&json!({"agents_allow_writes": false})).collect::<Vec<_>>(), [("allow_writes", false)], "an older zesty has only this one, or none");
+        assert_eq!(let_them(500, json!({"detail": "not changed: the disk is full"})).0, Ok("zesty: not changed: the disk is full".into()));
+        assert!(!let_them(404, json!({})).0.unwrap().is_empty(), "an older zesty has no such setting: nothing is done, and that is said");
+    }
+
+    #[test]
     fn of_devices_and_sessions_the_page_gets_what_its_list_shows_and_no_more() {
         let devices = json!({"devices": [
             {"id": "android:SERIAL", "kind": "android", "session": "phone", "names": ["Jo’s phone"], "port": 1, "open_connections": 0, "connected_ms_ago": 70},
@@ -940,7 +1174,7 @@ pub(crate) mod tests {
             {"id": "wireguard:p", "kind": "wireguard", "session": "p", "names": ["p"], "open_connections": 0, "connected_ms_ago": 400_000, "handshake_ms_ago": 179_999},
             {"id": "wireguard:q", "kind": "wireguard", "names": ["q"], "open_connections": 0, "handshake_ms_ago": 180_000, "old_address": {"was": "192.0.2.1:51820", "now": "192.0.2.2:51820"}},
         ]});
-        let sessions = json!({"sessions": [{"name": "phone", "armed": 2, "flows": 9, "hosts": ["h.test"], "client": {"source": "192.0.2.1"}}]});
+        let sessions = json!({"sessions": [{"name": "phone", "armed": 2, "flows": 9, "hosts": ["h.test"], "rules_rev": 4, "started_ms": 7, "allow_writes": ["POST /a"], "client": {"source": "192.0.2.1"}}, {"name": "old", "armed": 1, "flows": 0, "allow_writes": null}]});
         let (daemon, requests) = answered(vec![(200, health(&["flow_stream"])), (200, devices), (200, sessions)], async |c| find(&c, Duration::from_secs(5)).await);
         let Daemon::Connected { devices, counts, .. } = daemon else { panic!("{daemon:?}") };
         assert_eq!(devices, [
@@ -949,7 +1183,19 @@ pub(crate) mod tests {
             json!({"session": "p", "names": ["p"], "kind": "wireguard", "on": true, "seen_ms": 179_999, "read_ms": null, "hung": null, "attached_earlier": false, "old_address": null}),
             json!({"session": null, "names": ["q"], "kind": "wireguard", "on": false, "seen_ms": 180_000, "read_ms": null, "hung": null, "attached_earlier": false, "old_address": {"was": "192.0.2.1:51820", "now": "192.0.2.2:51820"}}),
         ]);
-        assert_eq!(counts, [json!({"name": "phone", "armed": 2, "flows": 9, "hosts": ["h.test"]})]);
+        assert_eq!(counts, [json!({"name": "phone", "armed": 2, "flows": 9, "hosts": ["h.test"], "rules_rev": 4, "started_ms": 7, "allow_writes": ["POST /a"]}), json!({"name": "old", "armed": 1, "flows": 0})], "what isn't said isn't made up");
+        let whole = json!({"name": "x", "armed": 0, "flows": 0, "hosts": ["h.test"]});
+        assert_eq!(count(&whole), Some(whole.clone()));
+        for (key, odd) in [("armed", Value::Null), ("armed", json!("2")), ("flows", Value::Null), ("name", json!(7))] {
+            let mut s = whole.clone();
+            s[key] = odd;
+            assert_eq!(count(&s), None, "{s}");
+        }
+        for odd in [Value::Null, json!(false), json!("POST /a"), json!([1])] {
+            let mut s = whole.clone();
+            s["allow_writes"] = odd;
+            assert_eq!(count(&s), Some(whole.clone()), "{s}");
+        }
         assert_eq!(asked(&requests), ["GET /v1/health", "GET /v1/devices", "GET /v1/sessions"], "however many sessions there are");
         // An error there is no reason to lose the daemon.
         let (daemon, _) = answered(vec![(200, health(&["flow_stream"])), (500, json!({"error": "x"})), (500, json!({}))], async |c| find(&c, Duration::from_secs(5)).await);
@@ -985,13 +1231,14 @@ pub(crate) mod tests {
                 String::from_utf8_lossy(&request[..n]).into_owned()
             });
             let heard = Mutex::new(Vec::new());
-            tauri::async_runtime::block_on(follow::relay(|| client.clone(), "/v1/show/stream", page(|e| { heard.lock().unwrap().push(e.event.clone()); e.event != "show" }), Duration::from_secs(2), Duration::from_millis(1)));
+            let relay = follow::relay(|| client.clone(), "/v1/show/stream", page(|e| { heard.lock().unwrap().push(e.event.clone()); e.event != "show" }), Duration::from_secs(2), Duration::from_millis(1));
+            tauri::async_runtime::block_on(async { tokio::time::timeout(Duration::from_secs(5), relay).await }).expect("it stops");
             (heard.into_inner().unwrap(), server.join().unwrap())
         };
         let (heard, request) = run("HTTP/1.0 200 OK\r\n\r\nevent: show\ndata: {\"session\":\"phone\"}\n\n");
         assert_eq!(heard, ["open", "show"]);
         assert!(request.starts_with("GET /v1/show/stream ") && request.contains(SECRET));
-        assert_eq!(run("HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n").0, ["missing"]);
+        assert_eq!(run("HTTP/1.0 404 Not Found\r\n\r\n{\"detail\":\"no route GET /v1/show/stream\"}").0, ["missing"]);
     }
 
     #[test]
@@ -1011,9 +1258,10 @@ pub(crate) mod tests {
     #[test]
     fn a_wrong_secret_is_told_apart_from_another_program() {
         assert!(matches!(found(Some((401, Value::Null))).0, Daemon::Refused { secret: true, .. }));
-        for other in [Some((404, health(&["flow_stream"]))), Some((200, serde_json::json!("hello"))), None] {
+        for other in [Some((404, health(&["flow_stream"]))), Some((200, serde_json::json!("hello")))] {
             assert!(matches!(found(other).0, Daemon::Refused { secret: false, .. }));
         }
+        assert!(matches!(found(None).0, Daemon::Silent { .. }), "no answer in time says nothing of who it is");
     }
 
     #[test]
@@ -1021,7 +1269,7 @@ pub(crate) mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || drop(listener.accept().unwrap()));
-        assert_eq!(found_at(addr), Daemon::Refused { address: addr.to_string(), secret: false });
+        assert_eq!(found_at(addr), Daemon::Silent { address: addr.to_string() });
         server.join().unwrap();
     }
 
@@ -1033,6 +1281,11 @@ pub(crate) mod tests {
             let page = serde_json::to_string(&daemon).unwrap();
             assert!(!page.contains(SECRET), "{page}");
         }
+    }
+
+    /// What zesty says to an undo. Its yes always says what may get out now: one that says nothing is no answer.
+    pub fn undone(status: u16) -> (u16, Value) {
+        (status, json!({"disarmed": "studio-1", "now": "Undone, this session still lets no write to its targets through."}))
     }
 
     /// Stand-in replies, one per connection; then what `act` made of them, and each request as it came in.
@@ -1081,6 +1334,47 @@ pub(crate) mod tests {
             let document = fault_proxy::rules::Document { version: 1, rules: vec![serde_json::from_value(made).unwrap()], ..Default::default() };
             assert_eq!(fault_proxy::rules::validate(&document), Vec::<String>::new());
         }
+    }
+
+    #[test]
+    fn a_websocket_is_cut_and_nothing_else_by_the_word_that_knows_its_place() {
+        let socket = |fault: Value, once: bool| Wanted { method: "WEBSOCKET".into(), path: "/live".into(), ..wanted(fault, once) };
+        let faults = Faults::default();
+        for (once, often) in [(true, ("times", json!(1))), (false, ("until_undone", json!(true)))] {
+            let ask = cut("studio-1", &socket(json!({"kind": "cut", "ms": 3500}), once), true).unwrap();
+            assert_eq!(ask, json!({"what": "cut", "id": "studio-1", "host": "api.example.com", "path": "/live", "seconds": 3.5, "arm": true, often.0: often.1}));
+            assert!(serde_json::from_value::<fault_proxy::fail::Ask>(ask).is_ok());
+        }
+        for fault in [json!({"kind": "error", "status": 503}), json!({"kind": "slow", "ms": 5}), json!({"kind": "no_connection"})] {
+            assert_eq!(rule("studio-1", &socket(fault.clone(), false)), None, "{fault}");
+        }
+        assert_eq!(rule("studio-1", &wanted(json!({"kind": "cut", "ms": 0}), true)), None, "it is no rule of ours");
+        let (armed, requests) = answered(vec![(201, json!({"arm": 7}))], async |c| arm_in(&c, &faults, "phone", 3, socket(json!({"kind": "cut", "ms": 0}), true)).await);
+        assert!(armed.is_ok_and(|e| e.arm == 7) && asked(&requests) == ["POST /v1/sessions/phone/fail"], "{requests:?}");
+
+        let look = |status: u16, reply: Value| answered(vec![(status, reply)], async |c| preview_in(&c, "phone", &socket(json!({"kind": "cut", "ms": 0}), true)).await);
+        let (said, requests) = look(200, json!({"note": "It is cut."}));
+        assert!(said == Ok(Preview { says: "It is cut.".into(), possible: true }) && requests[0].contains("\"arm\":false"), "only looked at: {requests:?}");
+        assert_eq!(look(422, json!({"detail": "a path starts with /"})).0, Ok(Preview { says: "a path starts with /".into(), possible: false }));
+        assert_eq!([422, 404, 500].map(|s| look(s, json!({})).0), [Err(Problem::Refused), Err(Problem::Ended), Err(Problem::Unsure)]);
+        assert_eq!(answered(vec![], async |c| preview_in(&c, "phone", &wanted(json!({"kind": "no_connection"}), true)).await).0, Err(Problem::Refused));
+    }
+
+    #[test]
+    fn cutting_one_by_hand_tells_one_that_was_over_from_one_that_nobody_knows_of() {
+        let cut = |status: u16| answered(vec![(status, json!({"flow": {"id": 5}}))], async |c| cut_in(&c, "phone", 5).await);
+        assert_eq!([200, 409, 404, 500].map(|status| cut(status).0), [Ok(true), Ok(false), Err(Problem::Ended), Err(Problem::Unsure)]);
+        assert_eq!(asked(&cut(200).1), ["POST /v1/sessions/phone/flows/5/cut"]);
+        assert_eq!(answered(vec![], async |c| cut_in(&c, "a/b", 5).await).0, Err(Problem::Refused));
+    }
+
+    #[test]
+    fn a_websocket_that_is_open_was_not_cut_yet() {
+        let session = || (200, json!({"started_ms": 9, "rules": [{"id": "studio-1", "arm": 7, "hits": 0}]}));
+        let open = json!({"flows": [{"id": 5, "method": "WEBSOCKET", "outcome": "websocket-open"}]});
+        let (check, requests) = answered(vec![listed(1), session(), (200, open), (200, json!({"flows": []})), (200, json!({"result": "r"}))], async |c| check_in(&c, &Heard::default(), "phone", 3, Some(("studio-1", 7))).await);
+        assert_eq!(check.unwrap().served, None);
+        assert_eq!(asked(&requests)[3], "GET /v1/sessions/phone/flows?limit=1&rule=studio-1&outcome=failed%3Acut");
     }
 
     #[test]
@@ -1157,7 +1451,7 @@ pub(crate) mod tests {
         let theirs = || (200, json!({"rules": [{"id": "x", "arm": 8, "remaining": 1, "says": "x"}]}));
         let can = || (200, json!({"features": ["disarm_if_safe"]}));
         for lost in [(500, json!({})), (201, json!({"id": "x"}))] {
-            let ((armed, kept), requests) = answered(vec![lost, theirs(), can(), (200, json!({})), can(), (200, json!({}))], async |c| {
+            let ((armed, kept), requests) = answered(vec![lost, theirs(), can(), undone(200), can(), undone(200)], async |c| {
                 let faults = Faults::default();
                 let armed = arm_in(&c, &faults, "phone", 3, wanted(json!({"kind": "no_connection"}), true)).await;
                 closing_undoes(&c, &faults, Duration::from_secs(1)).await;
@@ -1195,12 +1489,12 @@ pub(crate) mod tests {
 
     #[test]
     fn only_a_fault_of_this_copy_can_be_undone_and_only_that_arming() {
-        for (status, undone, kept) in [(200, Ok(None), 0), (404, Ok(None), 0), (409, Err(Problem::Unsure), 1), (500, Err(Problem::Unsure), 1)] {
-            let ((done, left), requests) = answered(vec![(status, json!({}))], async |c| {
+        for (status, said, kept) in [(200, Ok(None), 0), (404, Ok(None), 0), (409, Err(Problem::Unsure), 1), (500, Err(Problem::Unsure), 1)] {
+            let ((done, left), requests) = answered(vec![undone(status)], async |c| {
                 let faults = holding(&c, &[("studio-12", 7)]);
                 (undo_in(&c, &faults, "studio-12", true).await, faults.at(&c).len())
             });
-            assert_eq!((done, left), (undone, kept), "{status}");
+            assert_eq!((done, left), (said, kept), "{status}");
             assert_eq!(asked(&requests), ["DELETE /v1/sessions/phone/rules/studio-12?arm=7"]);
         }
         // Another copy's, someone else's, or one armed in another daemon: nothing is sent.
@@ -1214,8 +1508,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn before_quitting_the_faults_of_others_are_named_and_only_those() {
+        let list = json!({"sessions": [{"name": "phone", "armed": 3}, {"name": "idle", "armed": 0}, {"name": "gone", "armed": 1}]});
+        let rules = json!({"rules": [
+            {"id": "studio-1", "arm": 7, "by": "zesty Studio", "says": "x"},
+            {"id": "studio-1", "arm": 9, "by": "zesty Studio", "says": "x"},
+            {"id": "bills", "arm": 8, "by": "claude-code", "says": "x"},
+            {"id": "used", "arm": 6, "by": "claude-code", "spent": true},
+            {"id": "file", "arm": 5, "says": "x", "if_undone": "Undone, a write may reach the real API."}
+        ]});
+        let look = |second: u16| answered(vec![(200, list.clone()), (second, rules.clone()), (404, json!({}))], async |c| others(&c, &holding(&c, &[("studio-1", 7)])).await);
+        let (found, requests) = look(200);
+        let one = |id: &str, arm, by: &str, keeps| Other { session: "phone".into(), id: id.into(), arm, by: by.into(), keeps };
+        assert_eq!(found, Some(vec![one("studio-1", 9, "zesty Studio", false), one("bills", 8, "claude-code", false), one("file", 5, "somebody", true)]), "another copy's arming of the same id is another's");
+        assert_eq!(asked(&requests), ["GET /v1/sessions", "GET /v1/sessions/phone", "GET /v1/sessions/gone"]);
+        assert_eq!(look(500).0, None, "half an answer is none");
+    }
+
+    #[test]
     fn closing_undoes_every_fault_and_keeps_what_it_could_not() {
-        let (left, requests) = answered(vec![(200, json!({})), (500, json!({})), (404, json!({}))], async |c| {
+        let (left, requests) = answered(vec![undone(200), (500, json!({})), (404, json!({}))], async |c| {
             let faults = holding(&c, &[("studio-1", 7), ("studio-2", 8), ("studio-3", 9)]);
             undo_all(&c, &faults, Duration::from_secs(5), &yes(&c, &faults)).await;
             faults.at(&c)
@@ -1239,7 +1551,7 @@ pub(crate) mod tests {
             let client = Client::new(listener.local_addr().unwrap(), SECRET.into());
             let server = std::thread::spawn(move || {
                 let mut asked = Vec::new();
-                for (wait, status, body) in [(200, 201, r#"{"arm":7}"#), (0, 200, r#"{"features":["disarm_if_safe"]}"#), (0, 200, "{}")] {
+                for (wait, status, body) in [(200, 201, r#"{"arm":7}"#), (0, 200, r#"{"features":["disarm_if_safe"]}"#), (0, 200, r#"{"disarmed":"studio-3","now":"x"}"#)] {
                     listener.set_nonblocking(false).unwrap();
                     let (mut sock, _) = listener.accept().unwrap();
                     let mut request = [0; 4096];
@@ -1301,8 +1613,8 @@ pub(crate) mod tests {
         for (replies, count, kept) in [
             (vec![session(json!([{"id": "studio-1", "arm": 7, "says": "x", "remaining": 1}])), none(), none()], 1, 1),
             (vec![session(json!([{"id": "studio-1", "arm": 7, "says": "x", "remaining": null}])), none(), none()], 1, 1),
-            (vec![session(json!([{"id": "studio-1", "arm": 7, "says": "x", "remaining": 0, "hits": 1}])), none(), none(), (200, json!({}))], 0, 1), // held
-            (vec![session(json!([{"id": "studio-1", "arm": 7, "says": "x", "remaining": 0, "hits": 1}])), (200, json!({"flows": [{"id": 5}]})), can(), (200, json!({}))], 0, 0),
+            (vec![session(json!([{"id": "studio-1", "arm": 7, "says": "x", "remaining": 0, "hits": 1}])), none(), none(), undone(200)], 0, 1), // held
+            (vec![session(json!([{"id": "studio-1", "arm": 7, "says": "x", "remaining": 0, "hits": 1}])), (200, json!({"flows": [{"id": 5}]})), can(), undone(200)], 0, 0),
             // By now it is the last that names its host: the daemon refuses, and the next start asks.
             (vec![session(json!([{"id": "studio-1", "arm": 7, "says": "x", "remaining": 0, "hits": 1}])), (200, json!({"flows": [{"id": 5}]})), can(), (409, json!({"detail": GONE}))], 0, 1),
             // Used up, but the last that names its host: undone, writes there would be real. It stays, and closing asks.
@@ -1328,7 +1640,7 @@ pub(crate) mod tests {
         let rule = |more: Value| (200, json!({"rules": [{"id": "studio-1", "arm": 7, "remaining": 1, "says": more["says"], "if_undone": more["if_undone"]}]}));
         let old = || (200, json!({"features": ["show"]}));
         for (replies, done, left) in [
-            (vec![can(), (200, json!({}))], Ok(None), 0),
+            (vec![can(), undone(200)], Ok(None), 0),
             (vec![can(), (404, json!({}))], Ok(None), 0),
             (vec![can(), (409, json!({"detail": GONE}))], Ok(Some(GONE.to_string())), 1),
             (vec![can(), (409, json!({}))], Ok(Some(MAY.to_string())), 1),
@@ -1366,7 +1678,7 @@ pub(crate) mod tests {
         assert_eq!((closing, left), (Closing::default(), 0), "nothing of its own is left, so nothing is asked");
         assert_eq!(asked(&requests)[2], "DELETE /v1/sessions/phone/rules/studio-1?arm=7&if_safe=1");
         for (arm, there) in [(8, true), (7, false)] {
-            let (check, _) = answered(vec![theirs(), (404, json!({})), (404, json!({}))], async |c| check_in(&c, "phone", 3, Some(("studio-1", arm))).await);
+            let (check, _) = answered(vec![listed(1), theirs(), (404, json!({})), (404, json!({}))], async |c| check_in(&c, &Heard::default(), "phone", 3, Some(("studio-1", arm))).await);
             assert_eq!(check.unwrap().rule.is_some(), there, "{arm:?}");
         }
     }
@@ -1426,7 +1738,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_yes_is_only_for_what_was_asked_about_and_no_daemon_is_no_question() {
-        let (left, requests) = answered(vec![(200, json!({})), (200, json!({"features": ["disarm_if_safe"]})), (409, json!({"detail": GONE}))], async |c| {
+        let (left, requests) = answered(vec![undone(200), (200, json!({"features": ["disarm_if_safe"]})), (409, json!({"detail": GONE}))], async |c| {
             let faults = holding(&c, &[("studio-1", 7), ("studio-2", 8)]);
             undo_all(&c, &faults, Duration::from_secs(5), &HashSet::from(["studio-1".to_string()])).await;
             yes(&c, &faults)
@@ -1492,7 +1804,7 @@ pub(crate) mod tests {
                             (409, json!({ "detail": GONE }))
                         } else {
                             rules.retain(|id| !asked.contains(id.as_str()));
-                            (200, json!({}))
+                            undone(200)
                         }
                     } else if asked.contains("/health") {
                         (200, json!({"features": if knows { json!(["disarm_if_safe"]) } else { json!(["show"]) }}))
@@ -1611,6 +1923,14 @@ pub(crate) mod tests {
         let (got, requests) = answered(vec![(200, json!({"flows": [flow(6, 1, "/a/1"), flow(7, 2, "/a/{x}")]}))], async |c| next(&c, "/v1/sessions/phone", &odd).await);
         assert_eq!((got.unwrap().unwrap()["id"].as_u64(), requests[0].contains("path=")), (Some(7), false));
         assert_eq!(answered(vec![(500, json!({}))], async |c| next(&c, "/v1/sessions/phone", &odd).await).0, Ok(None));
+        // A WebSocket: the first that opened, however often it was refused before. One that was open beside it doesn't count.
+        let cut = json!({"id": 5, "method": "WEBSOCKET", "host": "h", "path": "/live", "at_ms": 0, "duration_ms": 1000});
+        let tried = |id: u64, at_ms: u64| json!({"id": id, "at_ms": at_ms, "path": "/live"});
+        for (opened, refused, found) in [(vec![tried(9, 3000), tried(8, 2000), tried(6, 500)], vec![tried(7, 1500)], 8), (vec![tried(6, 500)], vec![tried(8, 1800), tried(7, 1500)], 7)] {
+            let (got, requests) = answered(vec![(200, json!({ "flows": opened })), (200, json!({ "flows": refused }))], async |c| next(&c, "/v1/sessions/phone", &cut).await);
+            assert_eq!(got.unwrap().unwrap()["id"], found);
+            assert!(asked(&requests)[0].ends_with("&path=/live&status=101"), "{requests:?}");
+        }
     }
 
     #[test]
@@ -1643,7 +1963,7 @@ pub(crate) mod tests {
             assert_eq!(read(status, json!({}), stop, Some(3)).0, why, "{status}");
         }
         // Never sent: a stop that nobody was asked about, and what is no host.
-        assert_eq!(asked(&answered(vec![(200, json!({}))], async |c| read_in(&c, "phone", "2001:db8::1", true, Some(3)).await).1), ["DELETE /v1/sessions/phone/targets/2001:db8::1?rev=3"]);
+        assert_eq!(asked(&answered(vec![(200, json!({"targets": [], "targets_rev": 4, "hosts": [], "warnings": []}))], async |c| read_in(&c, "phone", "2001:db8::1", true, Some(3)).await).1), ["DELETE /v1/sessions/phone/targets/2001:db8::1?rev=3"]);
         for (session, host, stop, rev) in [("phone", "a.test", true, None), ("phone", "", false, None), ("phone", "a/../b", false, None), ("phone", "a?x", false, None), ("a/b", "a.test", false, None)] {
             let (got, requests) = answered(vec![], async |c| read_in(&c, session, host, stop, rev).await);
             assert_eq!((got, requests.len()), (Err(Problem::Refused), 0), "{session} {host}");
@@ -1693,7 +2013,7 @@ pub(crate) mod tests {
         let (got, requests) = answered(vec![(200, json!({"rules": rules, "name": "phone"}))], async |c| armed_in(&c, "phone").await);
         assert_eq!((json!(got.unwrap()), asked(&requests)), (rules, vec!["GET /v1/sessions/phone"]));
         assert_eq!(answered(vec![(404, json!({}))], async |c| armed_in(&c, "phone").await).0, Err(Problem::Ended));
-        let undo = |status: u16| answered(vec![(status, json!({}))], async |c| disarm_in(&c, "phone", "by-agent", 5, true).await);
+        let undo = |status: u16| answered(vec![undone(status)], async |c| disarm_in(&c, "phone", "by-agent", 5, true).await);
         let (got, requests) = undo(200);
         assert_eq!((got, asked(&requests)), (Ok(None), vec!["DELETE /v1/sessions/phone/rules/by-agent?arm=5"]));
         assert_eq!((undo(404).0, undo(500).0), (Ok(None), Err(Problem::Unsure)));
@@ -1712,20 +2032,47 @@ pub(crate) mod tests {
         assert_eq!(tauri::async_runtime::block_on(check("phone".into(), 3, Some(("bills-down".into(), 7)))), Err(Problem::Refused));
     }
 
+    /// The list of sessions, with `phone` in it, whose rules have moved `rev` times.
+    fn listed(rev: u64) -> (u16, Value) {
+        (200, json!({"sessions": [{"name": "default"}, {"name": "phone", "started_ms": 9, "rules_rev": rev, "armed": 1}]}))
+    }
+
+    #[test]
+    fn rules_are_described_anew_only_when_something_moved() {
+        let described = |id: &str| (200, json!({"rules": [{"id": id}]}));
+        let gone = || (200, json!({"sessions": [{"name": "default"}]}));
+        let other = |key: &str, to: Value| { let (_, mut list) = listed(2); list["sessions"][1][key] = to; (200, list) };
+        let old = || other("rules_rev", Value::Null);
+        let (got, requests) = answered(
+            vec![listed(1), described("a"), listed(1), listed(2), described("b"), other("armed", json!(0)), described("c"), other("started_ms", json!(10)), described("d"), gone(), other("started_ms", json!(11)), described("e"), old(), described("f"), old(), described("g"), listed(3), (500, json!({})), listed(3), described("h"), (500, json!({}))],
+            async |c| {
+                let heard = Heard::default();
+                let mut got = Vec::new();
+                for _ in 0..12 {
+                    got.push(shown_in(&c, &heard, "phone").await.map(|(began, rules)| format!("{} {began}", rules[0]["id"].as_str().unwrap())));
+                }
+                got
+            },
+        );
+        let seen = |s: &str| Ok(s.to_string());
+        assert_eq!(got, [seen("a 9"), seen("a 9"), seen("b 9"), seen("c 9"), seen("d 10"), Err(Problem::Ended), seen("e 11"), seen("f 9"), seen("g 9"), Err(Problem::Unsure), seen("h 9"), Err(Problem::Unsure)]);
+        assert_eq!(asked(&requests).iter().filter(|r| **r == "GET /v1/sessions/phone").count(), 9);
+    }
+
     #[test]
     fn a_check_gives_the_rule_what_it_served_and_what_would_happen() {
         let session = || (200, json!({"started_ms": 9, "rules": [{"id": "other", "hits": 9}, {"id": "studio-1", "arm": 7, "hits": 1}]}));
-        let (check, requests) = answered(vec![session(), (200, json!({"flows": [{"id": 5}]})), (200, json!({"flows": []})), (200, json!({"result": "r"}))], async |c| check_in(&c, "phone", 3, Some(("studio-1", 7))).await);
+        let (check, requests) = answered(vec![listed(1), session(), (200, json!({"flows": [{"id": 5}]})), (200, json!({"flows": []})), (200, json!({"result": "r"}))], async |c| check_in(&c, &Heard::default(), "phone", 3, Some(("studio-1", 7))).await);
         assert_eq!(check, Ok(Check { explained: Some(json!({"result": "r"})), rule: Some(json!({"id": "studio-1", "arm": 7, "hits": 1})), served: Some(json!({"id": 5})), next: None, started_ms: 9 }));
-        assert_eq!(asked(&requests), ["GET /v1/sessions/phone", "GET /v1/sessions/phone/flows?limit=1&rule=studio-1", "GET /v1/sessions/phone/flows?limit=100&since=5", "GET /v1/sessions/phone/flows/3/explain"]);
+        assert_eq!(asked(&requests), ["GET /v1/sessions", "GET /v1/sessions/phone", "GET /v1/sessions/phone/flows?limit=1&rule=studio-1", "GET /v1/sessions/phone/flows?limit=100&since=5", "GET /v1/sessions/phone/flows/3/explain"]);
 
         // Before arming there is no rule to ask about, and a request the daemon dropped can't be explained.
-        assert_eq!(answered(vec![session(), (404, json!({}))], async |c| check_in(&c, "phone", 3, None).await).0, Ok(Check { started_ms: 9, ..Default::default() }));
-        assert_eq!(answered(vec![(200, json!({"rules": []})), (200, json!({"flows": []})), (404, json!({}))], async |c| check_in(&c, "phone", 3, Some(("studio-1", 7))).await).0, Ok(Check::default()));
-        assert_eq!(answered(vec![(404, json!({}))], async |c| check_in(&c, "phone", 3, None).await).0, Err(Problem::Ended));
-        assert_eq!(answered(vec![(500, json!({}))], async |c| check_in(&c, "phone", 3, None).await).0, Err(Problem::Unsure));
+        assert_eq!(answered(vec![listed(1), session(), (404, json!({}))], async |c| check_in(&c, &Heard::default(), "phone", 3, None).await).0, Ok(Check { started_ms: 9, ..Default::default() }));
+        assert_eq!(answered(vec![listed(1), (200, json!({"rules": []})), (200, json!({"flows": []})), (404, json!({}))], async |c| check_in(&c, &Heard::default(), "phone", 3, Some(("studio-1", 7))).await).0, Ok(Check { started_ms: 9, ..Default::default() }));
+        assert_eq!(answered(vec![listed(1), (404, json!({}))], async |c| check_in(&c, &Heard::default(), "phone", 3, None).await).0, Err(Problem::Ended));
+        assert_eq!(answered(vec![(500, json!({}))], async |c| check_in(&c, &Heard::default(), "phone", 3, None).await).0, Err(Problem::Unsure));
         for (session, id) in [("a/b", None), ("phone", Some("other"))] {
-            let (check, requests) = answered(vec![(200, json!({}))], async |c| check_in(&c, session, 3, id.map(|id| (id, 7))).await);
+            let (check, requests) = answered(vec![(200, json!({}))], async |c| check_in(&c, &Heard::default(), session, 3, id.map(|id| (id, 7))).await);
             assert_eq!((check, requests.len()), (Err(Problem::Refused), 0));
         }
     }
@@ -1735,7 +2082,7 @@ pub(crate) mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
-            ["HTTP/1.0 401 No\r\n\r\n", "HTTP/1.0 404 Not Found\r\n\r\n"].map(|reply| {
+            ["HTTP/1.0 401 No\r\n\r\n", "HTTP/1.0 404 Not Found\r\n\r\n{\"detail\":\"no session phone\"}"].map(|reply| {
                 let (mut sock, _) = listener.accept().unwrap();
                 let mut request = [0; 1024];
                 let n = sock.read(&mut request).unwrap();
@@ -1750,7 +2097,8 @@ pub(crate) mod tests {
             told.lock().unwrap().push(e.event);
             true
         };
-        tauri::async_runtime::block_on(follow::relay(client, "/v1/sessions/phone/flows/stream", page(send), Duration::from_secs(5), Duration::from_millis(1)));
+        let relay = follow::relay(client, "/v1/sessions/phone/flows/stream", page(send), Duration::from_secs(5), Duration::from_millis(1));
+        tauri::async_runtime::block_on(async { tokio::time::timeout(Duration::from_secs(5), relay).await }).expect("it stops");
         assert_eq!(server.join().unwrap(), ["secret-0", "secret-1"]);
         assert_eq!(told.into_inner().unwrap(), ["lost", "missing"], "the page knows no `refused`");
     }

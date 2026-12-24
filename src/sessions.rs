@@ -42,6 +42,8 @@ pub struct ClientMatch {
 
 pub struct Session {
     pub name: String,
+    /// Who made it, as they call themselves.
+    pub by: Option<String>,
     pub client: ClientMatch,
     pub engine: Engine,
     pub flows: FlowLog,
@@ -63,6 +65,8 @@ pub struct Session {
     pub captures: crate::capture::Captures,
     /// Strip cache validators from requests to its targets and make their responses uncacheable.
     pub no_cache: bool,
+    /// Every open WebSocket of this session listens here, and closes when this is dropped. Those whose keys are in it are to be cut now.
+    pub sockets: tokio::sync::watch::Sender<std::collections::BTreeSet<u64>>,
     /// Unique for the daemon's life: a session made again under the same name is a different instance, so late
     /// updates meant for the old one are dropped.
     pub instance: u64,
@@ -78,7 +82,7 @@ pub struct Sessions {
     ended: VecDeque<String>,
 }
 
-const ENDED: &str = "Ended, a write may reach the real API.";
+pub const ENDED: &str = "Ended, a write may reach the real API.";
 /// How many ended sessions are remembered.
 const ENDED_KEEP: usize = 100;
 
@@ -91,10 +95,18 @@ pub struct SessionInfo {
     /// The rules that can still handle a request: neither their `times` nor their `window_ms` has run out.
     pub armed: usize,
     pub flows: u64,
+    /// Those of `flows` that zesty read nothing of: they passed by, or were refused.
+    pub unread: u64,
     /// Requests a rule answered, changed, slowed or failed since the session was created or last reset.
     pub faults_served: u64,
     /// The hosts it reads, `*.example.com` for all below one: its targets, or without any those that its rules name.
     pub hosts: Vec<String>,
+    /// The writes that may reach the real API, such as `POST /v1/login on api.example.com`. Every other one to its hosts is blocked. It never
+    /// changes while the session runs.
+    pub allow_writes: Vec<String>,
+    /// Who made a session that lets writes through, as they call themselves: a label, no proof. Absent: nobody said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_by: Option<String>,
     /// Another number than before: its rules or their counts have changed. Not for one whose `window_ms` runs out.
     pub rules_rev: u64,
     /// Another number than before: a flow was recorded or finished, or the session reset. Not for a request without an answer yet.
@@ -109,6 +121,22 @@ pub struct SessionInfo {
 }
 
 impl Session {
+    /// This very session, also after a restart: one of the same name made later has another.
+    pub fn number(&self) -> String {
+        format!("{}-{}", self.flows.started_unix_ms(), self.instance)
+    }
+
+    /// Ends every WebSocket that is open now.
+    pub fn close_sockets(&mut self) {
+        self.sockets = Default::default();
+    }
+
+    /// An app sent something then.
+    pub fn used(&mut self, started: Instant) {
+        self.last_active = started.max(self.last_active);
+        self.last_used = self.last_used.max(Some(started));
+    }
+
     pub fn capturing(&self) -> bool {
         !self.capture_turns.is_empty()
     }
@@ -141,7 +169,7 @@ impl Sessions {
     pub fn new(default_doc: &Document, seed: u64, now: Instant) -> Result<Self, String> {
         let mut map = BTreeMap::new();
         let engine = Engine::new(default_doc, seed, now)?;
-        map.insert(DEFAULT.into(), Session { name: DEFAULT.into(), client: ClientMatch::default(), engine, flows: FlowLog::default(), listener: None, ttl: None, last_active: now, last_used: None, capture_turns: Vec::new(), capture_began: 0, redact: crate::capture::redact_keys(&default_doc.redact), captures: Default::default(), no_cache: false, instance: 0 });
+        map.insert(DEFAULT.into(), Session { name: DEFAULT.into(), by: None, client: ClientMatch::default(), engine, flows: FlowLog::default(), listener: None, ttl: None, last_active: now, last_used: None, capture_turns: Vec::new(), capture_began: 0, redact: crate::capture::redact_keys(&default_doc.redact), captures: Default::default(), no_cache: false, sockets: Default::default(), instance: 0 });
         Ok(Self { map, seed, next_instance: 1, orphaned: 0, ended: VecDeque::new() })
     }
 
@@ -155,7 +183,7 @@ impl Sessions {
         }
         let engine = Engine::new(doc, seed.unwrap_or(self.seed), now)?;
         let ttl = (client.port.is_some() && client.wireguard_peer.is_none() && client.source.is_none()).then_some(DEFAULT_TTL);
-        self.map.insert(name.into(), Session { name: name.into(), client, engine, flows: FlowLog::default(), listener: None, ttl, last_active: now, last_used: Some(now), capture_turns: Vec::new(), capture_began: 0, redact: crate::capture::redact_keys(&doc.redact), captures: Default::default(), no_cache: false, instance: self.next_instance });
+        self.map.insert(name.into(), Session { name: name.into(), by: None, client, engine, flows: FlowLog::default(), listener: None, ttl, last_active: now, last_used: Some(now), capture_turns: Vec::new(), capture_began: 0, redact: crate::capture::redact_keys(&doc.redact), captures: Default::default(), no_cache: false, sockets: Default::default(), instance: self.next_instance });
         self.next_instance += 1;
         self.ended.retain(|n| n != name);
         Ok(())
@@ -171,6 +199,16 @@ impl Sessions {
         warn.then(|| ENDED.into())
     }
 
+    /// The session in which requests to `host` have come, when none has in `name` and nothing leads an app there but a header: a rule may wait
+    /// there for ever.
+    pub fn comes_elsewhere(&self, name: &str, host: &str) -> Option<&str> {
+        let came = |s: &Session| s.flows.iter().any(|f| crate::rules::host_matches(host, &f.host));
+        if self.map.get(name).is_none_or(|s| came(s) || s.client != ClientMatch::default()) {
+            return None;
+        }
+        self.map.values().filter(|s| came(s)).max_by_key(|s| s.last_used).map(|s| s.name.as_str())
+    }
+
     /// What to say to somebody who asks for a session that isn't there. It may have run out with nobody told what that lets out.
     pub fn missing(&self, name: &str) -> String {
         if self.ended.iter().any(|n| n == name) { format!("no session {name}. {ENDED}") } else { format!("no session {name}") }
@@ -179,10 +217,10 @@ impl Sessions {
     /// End a session (not `default`), returning its final flow summary and expectation results.
     pub fn end(&mut self, name: &str) -> Result<Session, String> {
         if name == DEFAULT {
-            return Err("the default session can't be ended: disarm its rules instead (`fault-proxy disarm --all`)".into());
+            return Err("the default session can't be ended: disarm its rules instead (`zesty-fault-proxy disarm --all`)".into());
         }
         let warns = self.if_ended(name).is_some();
-        let Some(s) = self.map.remove(name) else { return Err(self.missing(name)) };
+        let Some(mut s) = self.map.remove(name) else { return Err(self.missing(name)) };
         if warns {
             self.ended.truncate(ENDED_KEEP - 1);
             self.ended.push_front(name.into());
@@ -190,6 +228,7 @@ impl Sessions {
         if let Some(l) = &s.listener {
             l.abort();
         }
+        s.close_sockets(); // whoever has `s` may keep it for a while
         s.flows.close();
         Ok(s)
     }
@@ -202,10 +241,14 @@ impl Sessions {
         self.map.get_mut(name)
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = &Session> {
+        self.map.values()
+    }
+
     pub fn list(&self, now: Instant) -> Vec<SessionInfo> {
         self.map
             .values()
-            .map(|s| SessionInfo { name: s.name.clone(), client: s.client.clone(), rules: s.engine.rules().len(), armed: s.engine.armed(now), flows: s.flows.summary().total, faults_served: s.flows.faults_served(), hosts: s.engine.hosts(), rules_rev: s.engine.rules_rev, flows_rev: s.flows.rev(), started_ms: s.flows.started_unix_ms(), ttl_secs: s.ttl.map(|t| t.as_secs()), run_id: s.engine.recording.as_ref().map(|r| r.id.clone()) })
+            .map(|s| SessionInfo { name: s.name.clone(), client: s.client.clone(), rules: s.engine.rule_count(), armed: s.engine.armed(now), flows: s.flows.summary().total, unread: s.flows.unread(), faults_served: s.flows.faults_served(), hosts: s.engine.hosts(), allow_writes: s.engine.allowed_writes(), allowed_by: s.by.clone().filter(|_| s.engine.grants_writes()), rules_rev: s.engine.rules_rev, flows_rev: s.flows.rev(), started_ms: s.flows.started_unix_ms(), ttl_secs: s.ttl.map(|t| t.as_secs()), run_id: s.engine.recording.as_ref().map(|r| r.id.clone()) })
             .collect()
     }
 
@@ -265,8 +308,7 @@ impl Sessions {
         match self.by_instance_mut(instance) {
             Some(s) if s.engine.before_reset(started) => None,
             Some(s) => {
-                s.last_active = started.max(s.last_active);
-                s.last_used = s.last_used.max(Some(started));
+                s.used(started);
                 Some(s.flows.record(flow, started))
             }
             None => {
@@ -296,7 +338,7 @@ impl Sessions {
     /// End sessions idle past their ttl (a crashed runner's sessions and ports don't linger). Returns their names, each with what that lets out. A
     /// session someone is streaming is in use: its idle time starts when the last stream closes.
     pub fn expire(&mut self, now: Instant) -> Vec<(String, Option<String>)> {
-        for s in self.map.values_mut().filter(|s| s.flows.streams() > 0) {
+        for s in self.map.values_mut().filter(|s| s.flows.streams() > 0 || s.sockets.receiver_count() > 0) {
             s.last_active = now.max(s.last_active);
         }
         let idle: Vec<String> = self
@@ -305,7 +347,13 @@ impl Sessions {
             .filter(|s| s.ttl.is_some_and(|ttl| now.saturating_duration_since(s.last_active) > ttl))
             .map(|s| s.name.clone())
             .collect();
-        idle.into_iter().filter_map(|n| { let note = self.if_ended(&n); self.end(&n).is_ok().then_some((n, note)) }).collect()
+        idle.into_iter()
+            .filter_map(|n| {
+                let run = self.map.get(&n)?.engine.recording.as_ref().map(|r| format!("Its run {} is NOT saved, as nobody ended it", r.id));
+                let note = self.if_ended(&n).into_iter().chain(run).reduce(|a, b| format!("{a} {b}"));
+                self.end(&n).is_ok().then_some((n, note))
+            })
+            .collect()
     }
 }
 
@@ -420,6 +468,24 @@ mod tests {
         assert_eq!(names, vec!["busy", "default", "forever", "header", "peer", "source"]);
         assert!(s.expire(later + DEFAULT_TTL * 2).contains(&("busy".to_string(), None)));
         assert!(s.get(DEFAULT).is_some(), "default never expires");
+    }
+
+    #[test]
+    fn a_session_that_runs_out_says_that_its_run_is_lost() {
+        let t0 = Instant::now();
+        let home = tempfile::tempdir().unwrap();
+        let mut s = Sessions::new(&doc(), 1, t0).unwrap();
+        let reads = crate::rules::parse("version: 1\ntargets: [a.test]\n").unwrap();
+        for (name, port, doc) in [("quiet", 1, doc()), ("reads", 2, reads)] {
+            s.create(name, ClientMatch { port: Some(port), ..Default::default() }, &doc, None, t0).unwrap();
+            s.get_mut(name).unwrap().engine.recording = Some(crate::runs::Recording::start(&crate::runs::Place::usual(home.path()), None).unwrap());
+        }
+        let run = |name: &str| s.get(name).unwrap().engine.recording.as_ref().unwrap().id.clone();
+        let (quiet, reads) = (run("quiet"), run("reads"));
+        assert_eq!(s.expire(t0 + DEFAULT_TTL * 2), [
+            ("quiet".to_string(), Some(format!("Its run {quiet} is NOT saved, as nobody ended it"))),
+            ("reads".to_string(), Some(format!("{ENDED} Its run {reads} is NOT saved, as nobody ended it"))),
+        ]);
     }
 
     #[test]

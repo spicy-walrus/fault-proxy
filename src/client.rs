@@ -12,9 +12,12 @@ pub const DEFAULT_CONTROL: &str = "127.0.0.1:8790";
 
 /// `~/.config/fault-proxy`, or `$FAULT_PROXY_HOME`.
 pub fn config_dir() -> PathBuf {
-    std::env::var_os("FAULT_PROXY_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(usual_dir)
+    named_dir().unwrap_or_else(usual_dir)
+}
+
+/// The folder that `$FAULT_PROXY_HOME` names. Empty, it names none.
+pub fn named_dir() -> Option<PathBuf> {
+    std::env::var_os("FAULT_PROXY_HOME").filter(|d| !d.is_empty()).map(PathBuf::from)
 }
 
 /// `~/.config/fault-proxy`, whatever `$FAULT_PROXY_HOME` says.
@@ -27,7 +30,7 @@ pub fn control_address() -> Result<SocketAddr> {
     std::env::var("FAULT_PROXY_CONTROL").unwrap_or_else(|_| DEFAULT_CONTROL.into()).parse().context("FAULT_PROXY_CONTROL isn't an IP address and port, such as 127.0.0.1:8790")
 }
 
-/// Whether a fault-proxy answers there. Asked without a secret: it says no to that in its own words, and not which version it is.
+/// Whether a zesty-fault-proxy answers there. Asked without a secret: it says no to that in its own words, and not which version it is.
 pub async fn is_zesty(addr: SocketAddr) -> bool {
     tokio::task::spawn_blocking(move || is_zesty_now(addr)).await.unwrap_or(false)
 }
@@ -55,7 +58,7 @@ fn is_zesty_now(addr: SocketAddr) -> bool {
     ask().unwrap_or(false)
 }
 
-/// The usual address, if `addr` is another one and a fault-proxy answers there.
+/// The usual address, if `addr` is another one and a zesty-fault-proxy answers there.
 pub async fn another(addr: SocketAddr) -> Option<SocketAddr> {
     let usual = DEFAULT_CONTROL.parse().ok()?;
     tokio::task::spawn_blocking(move || another_now(addr, usual)).await.ok().flatten()
@@ -76,7 +79,7 @@ async fn connect(addr: SocketAddr) -> Result<TcpStream> {
         Err(e) => e,
     };
     let other = elsewhere(another(addr).await);
-    Err(e).with_context(|| format!("fault-proxy is not listening on {addr}{other}"))
+    Err(e).with_context(|| format!("zesty-fault-proxy is not listening on {addr}{other}"))
 }
 
 #[derive(Debug, Clone)]
@@ -105,7 +108,7 @@ impl Client {
         let secret = match std::env::var("FAULT_PROXY_SECRET") {
             Ok(s) => s,
             Err(_) => std::fs::read_to_string(dir.join("control-secret"))
-                .with_context(|| format!("no control secret in {} — has it been started? `fault-proxy start`{}", dir.display(), elsewhere(DEFAULT_CONTROL.parse().ok().and_then(|usual| another_now(addr, usual)))))?
+                .with_context(|| format!("no control secret in {} — has it been started? `zesty-fault-proxy start`{}", dir.display(), elsewhere(DEFAULT_CONTROL.parse().ok().and_then(|usual| another_now(addr, usual)))))?
                 .trim()
                 .to_string(),
         };
@@ -123,7 +126,7 @@ impl Client {
         let limit = deadline_for(method, path, body);
         let unknown = || {
             let what = if method == "DELETE" { " (the session may or may not have ended)" } else { "" };
-            anyhow!("no complete reply from fault-proxy within {}s: the outcome is unknown{what}", limit.as_secs())
+            anyhow!("no complete reply from zesty-fault-proxy within {}s: the outcome is unknown{what}", limit.as_secs())
         };
         tokio::time::timeout(limit, self.exchange(method, path, body)).await.map_err(|_| unknown())?
     }
@@ -149,6 +152,16 @@ impl Client {
         parse_response(&raw)
     }
 
+    /// Like `call`, for whoever takes the answer for zesty's. Each route says something when it says yes: with nothing in it, a reader
+    /// would find no list, no warning, and take that for none.
+    pub async fn read(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, Value)> {
+        let (status, value) = self.call(method, path, body).await?;
+        if (200..300).contains(&status) && value.as_object().is_none_or(serde_json::Map::is_empty) {
+            bail!("the daemon's answer says nothing that can be read, so the outcome is unknown");
+        }
+        Ok((status, value))
+    }
+
     /// Open a reply that keeps coming (`flows/stream`): its status, and its body to read as it arrives. Asked for over
     /// HTTP/1.0, so the body is plain text without chunk framing, and ends with the connection. The caller sets the
     /// deadlines.
@@ -166,14 +179,31 @@ impl Client {
         Ok((status_of(std::str::from_utf8(&head)?)?, body))
     }
 
-    /// Like `call`, but a non-2xx status is an error carrying the problem detail.
+    /// Like `read`, but a non-2xx status is an error carrying the problem detail.
     pub async fn ok(&self, method: &str, path: &str, body: Option<&str>) -> Result<Value> {
-        let (status, value) = self.call(method, path, body).await?;
+        let (status, value) = self.read(method, path, body).await?;
         if !(200..300).contains(&status) {
             bail!(Refused { status, detail: value.get("detail").and_then(Value::as_str).map_or_else(|| value.to_string(), str::to_string) });
         }
         Ok(value)
     }
+}
+
+/// The list `key` of a reply, where an empty one lets something out or says that all is well: none at all is an error then.
+pub fn list<'a>(reply: &'a Value, key: &str, what: &str) -> Result<&'a Vec<Value>> {
+    reply[key].as_array().with_context(|| format!("{what} isn't known: the daemon's answer has no list of them"))
+}
+
+/// After an undo: the daemon says that a write may be real now (`note`) or that none is (`now`), unless there was nothing to undo.
+/// With neither, nobody may take it for the second.
+pub fn says_what_gets_out(undone: &Value) -> Result<()> {
+    let says = undone["note"].is_string() || undone["now"].is_string() || undone["count"] == 0;
+    if says { Ok(()) } else { bail!("it is undone, but whether a write reaches the real API now isn't known: the daemon doesn't say") }
+}
+
+/// Whether the address refused: only then is no daemon there. Any other failure says nothing of that.
+pub fn nobody_there(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
 }
 
 /// The daemon's answer was no: a status that isn't 2xx, and why.
@@ -200,14 +230,15 @@ fn deadline_for(method: &str, path: &str, body: Option<&str>) -> std::time::Dura
     // Only the two wait routes (`POST /v1/sessions/NAME/wait` and `.../flows/wait`), not a session or rule that
     // happens to be named "wait".
     let segments: Vec<&str> = route.trim_start_matches('/').split('/').collect();
+    let most = |secs| crate::device::wait(std::time::Duration::from_secs(secs), "FAULT_PROXY_TEST_ANSWER_MS");
     let is_wait = method == "POST" && matches!(segments.as_slice(), ["v1", "sessions", _, "wait"] | ["v1", "sessions", _, "flows", "wait"]);
     if is_wait {
         let in_query = query.split('&').find_map(|kv| kv.strip_prefix("timeout_ms=")?.parse::<u64>().ok());
         let in_body = body.and_then(|b| serde_json::from_str::<Value>(b).ok()).and_then(|v| v.get("timeout_ms")?.as_u64());
         let ms = in_query.or(in_body).unwrap_or(5_000).min(120_000);
-        std::time::Duration::from_millis(ms + 10_000)
+        std::time::Duration::from_millis(ms) + most(10)
     } else {
-        std::time::Duration::from_secs(60)
+        most(60)
     }
 }
 
@@ -477,6 +508,14 @@ impl Drop for Staged {
     }
 }
 
+/// A name for what is in `list`: another one as soon as anything in it is another.
+pub fn mark_of(list: &Value) -> String {
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+    let mut h = DefaultHasher::new();
+    list.to_string().hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
 /// Whether the daemon says it supports `feature` (in `/v1/health`): asked before a step that can't be undone, such
 /// as ending a session with a share-safe HAR, so an older daemon is caught before anything is lost.
 pub async fn supports(c: &Client, feature: &str) -> Result<bool> {
@@ -504,9 +543,11 @@ pub fn summary_fields(v: &Value) -> Value {
         // placeholder rather than hiding the row.
         "expectations": items(v.get("expectations"), &|e| Some(serde_json::json!({"name": text(&e["name"]).unwrap_or_else(|| Value::String("(unnamed)".into())), "count": number(&e["count"]), "wanted": wanted(&e["wanted"]), "passed": e["passed"].as_bool()?}))),
     });
-    // The warning that a write may be real now: never dropped on the way to a person or an agent.
-    if let Some(note) = text(&v["note"]) {
-        out["note"] = note;
+    // That a write may be real now, and what the verdict says nothing of: never dropped on the way to a person or an agent.
+    for key in ["note", "unchecked"] {
+        if let Some(said) = text(&v[key]) {
+            out[key] = said;
+        }
     }
     out
 }
@@ -515,7 +556,7 @@ pub fn summary_fields(v: &Value) -> Value {
 /// did. An older daemon doesn't count them.
 pub fn nothing_seen(v: &Value) -> Option<&'static str> {
     let checked = v["expectations"].as_array().is_some_and(|e| !e.is_empty());
-    (checked && v["requests"] == 0).then_some("WARNING: no request was decrypted in this session, so an expectation of none proves nothing. Did the app use this proxy, and trust its CA?")
+    (checked && v["requests"] == 0).then_some("WARNING: nothing that an expectation here could count was decrypted in this session, so an expectation of none proves nothing. Did the app use this proxy, and trust its CA?")
 }
 
 /// A session-end reply that is really the summary of session `name`: `ended` names it, `flows.total` is a count,

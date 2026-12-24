@@ -23,7 +23,17 @@ export interface Place {
 }
 
 /** What zesty counts for a session, whoever looks. */
-export type Count = Pick<SessionInfo, "name" | "armed" | "flows" | "hosts">;
+export type Count = Pick<SessionInfo, "name" | "armed" | "flows"> & {
+  /** What it reads. Absent: this zesty doesn't say (one before 0.5). */
+  hosts?: string[];
+  /** Another number: its rules have changed. */
+  rules_rev?: number;
+  started_ms?: number;
+  /** The writes that it lets through. Absent: this zesty is too old to say. */
+  allow_writes?: string[];
+  /** Who made the session, as they call themselves. */
+  allowed_by?: string;
+};
 
 /** Whether a phone in WireGuard is an iPhone. Only the name it was given there can say. */
 export const apple = (peer: string) => /iphone|ipad|ios/i.test(peer);
@@ -62,7 +72,9 @@ export function row(session: string, devices: Place[], counts: Count[], ended = 
   const on = !ended && here.some(d => d.on);
   const seen = here.flatMap(d => d.seen_ms ?? []);
   const kind = one && (one.kind === "wireguard" && apple(one.names[0] ?? "") ? (["apple", "Over Wi-Fi"] as const) : KINDS[one.kind]);
-  const state = ended ? "ended" : !one ? "not connected yet" : !on ? (seen.length ? ago(Math.min(...seen)) : "not connected yet") : new Set(here.map(d => d.kind)).size > 1 ? "connected" : kind![1];
+  const flows = counts.find(c => c.name === session)?.flows ?? 0;
+  const never = flows ? `${flows.toLocaleString("en")} request${flows === 1 ? "" : "s"}` : "not connected yet"; // zesty forgets who sent them
+  const state = ended ? "ended" : !one ? never : !on ? (seen.length ? ago(Math.min(...seen)) : never) : new Set(here.map(d => d.kind)).size > 1 ? "connected" : kind![1];
   return { session, name: other || session, icon: kind?.[0] ?? "web", below: other ? `${session} · ${state}` : state[0]!.toUpperCase() + state.slice(1), on, armed: ended ? 0 : (counts.find(c => c.name === session)?.armed ?? 0) };
 }
 

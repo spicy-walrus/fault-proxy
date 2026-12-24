@@ -1639,7 +1639,7 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, (port, control_port): (
     let stop = Arc::new(tokio::sync::Notify::new());
     let control = Arc::new(Control { shared: shared.clone(), secret, proxy_addr, control_addr: control_listener.local_addr()?, stop: stop.clone() });
     #[cfg(windows)]
-    let _running = fault_proxy::start::running_lock(dir, control.control_addr).context("hold running.lock")?.context("another zesty-fault-proxy with this folder and control port is still ending")?;
+    let _running = fault_proxy::start::keep_running_lock(dir, control.control_addr).await.context("hold running.lock")?.context("another zesty-fault-proxy with this folder and control port is still ending")?;
     log::out(format!(
         "zesty-fault-proxy {}\n  proxy    {}\n  control  {} (bearer secret in {})\n  CA       {} (sha256 {})\n  rules    {}",
         env!("CARGO_PKG_VERSION"),

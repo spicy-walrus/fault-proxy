@@ -278,3 +278,37 @@ fn a_file_that_another_program_has_for_a_moment_is_waited_for() {
     assert!(code == Some(3) && said.contains("agents-may-let-writes-through"), "{said}");
     drop(held);
 }
+
+/// Another `stop` looks at that lock too, and one that is ending has it to the last. Neither is one that hangs, and neither may end one that is just starting.
+#[test]
+fn what_is_held_only_for_a_moment_fools_nobody() {
+    let h = Home::new();
+    std::fs::create_dir(h.folder()).unwrap();
+    let for_a_moment = || {
+        let held = fault_proxy::start::running_lock(&h.folder(), h.control.parse().unwrap()).unwrap().unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            drop(held);
+        })
+    };
+    let moment = for_a_moment();
+    let (code, said) = h.run(&["stop"]);
+    assert!(code == Some(0) && said.contains("isn't running"), "{said}");
+    moment.join().unwrap();
+
+    let moment = for_a_moment();
+    let port = h.control.rsplit(':').next().unwrap();
+    let mut serve = h.command(&["serve", "--port", "0", "--control-port", port]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    moment.join().unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while h.run(&["status"]).0 != Some(0) {
+        assert!(serve.try_wait().unwrap().is_none() && Instant::now() < until, "it gave up");
+    }
+    serve.kill().unwrap();
+    serve.wait().unwrap();
+
+    let moment = for_a_moment();
+    let (code, said) = h.run(&["start", "--port", "0"]);
+    assert!(code == Some(0) && said.contains(" started: "), "{said}");
+    moment.join().unwrap();
+}

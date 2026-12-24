@@ -27,6 +27,9 @@ const WAIT: Duration = Duration::from_secs(10);
 /// How long to stop: it puts the Mac's proxy settings back first.
 const STOPPING: Duration = Duration::from_secs(30);
 const PAUSE: Duration = Duration::from_millis(50);
+/// How long a lock may be held by one that only looks at it, or that is about to end.
+#[cfg(windows)]
+const MOMENT: Duration = Duration::from_secs(1);
 /// How long it takes to hear that nobody listens at an address of this machine. Windows asks three times first: 2.04 to 2.07 s, measured.
 pub(crate) const REFUSED: Duration = Duration::from_millis(if cfg!(windows) { 2_500 } else { 0 });
 /// How long whoever has the address may take to let one in, and then to answer.
@@ -57,14 +60,25 @@ async fn look(client: &Client) -> There {
 /// As `look`, before anything is done or said for good. Windows refuses a connection too when a program is too busy to let one in: what this folder's daemon
 /// there holds as long as it lives knows better.
 async fn look_well(client: &Client, dir: &Path) -> There {
-    let there = look(client).await;
     #[cfg(windows)]
-    if matches!(there, There::Nobody) && matches!(running_lock(dir, client.addr), Ok(None)) {
-        return There::Other;
+    {
+        let until = Instant::now() + MOMENT;
+        loop {
+            let there = look(client).await;
+            if !matches!(there, There::Nobody) || !matches!(running_lock(dir, client.addr), Ok(None)) {
+                return there;
+            }
+            if Instant::now() >= until {
+                return There::Other;
+            }
+            tokio::time::sleep(PAUSE).await;
+        }
     }
     #[cfg(not(windows))]
-    let _ = dir;
-    there
+    {
+        let _ = dir;
+        look(client).await
+    }
 }
 
 /// What to say, and whether it is as it was asked for.
@@ -369,6 +383,19 @@ pub fn running_lock(dir: &Path, control: SocketAddr) -> std::io::Result<Option<s
         Ok(()) => Ok(Some(f)),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// For the daemon itself: that lock, to keep. Whoever only looks at it, or is about to end, lets go in a moment.
+#[cfg(windows)]
+pub async fn keep_running_lock(dir: &Path, control: SocketAddr) -> std::io::Result<Option<std::fs::File>> {
+    let until = Instant::now() + MOMENT;
+    loop {
+        let held = running_lock(dir, control)?;
+        if held.is_some() || Instant::now() >= until {
+            return Ok(held);
+        }
+        tokio::time::sleep(PAUSE).await;
     }
 }
 

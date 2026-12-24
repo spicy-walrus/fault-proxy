@@ -368,6 +368,7 @@ fn a_log_that_cannot_be_put_away_is_not_lost() {
 }
 
 /// Stands where zesty would, and answers each path with what `reply` has for it.
+#[cfg(unix)]
 fn stand_in(reply: impl Fn(&str) -> String + Send + 'static) -> String {
     let there = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = there.local_addr().unwrap().to_string();

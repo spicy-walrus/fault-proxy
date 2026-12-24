@@ -3565,6 +3565,7 @@ async fn what_an_agent_shows_reaches_the_windows_that_listen_and_the_agent_hears
 
 // ---- saved runs [34-38] ----
 
+#[cfg(not(windows))]
 const SAVED: &str = "version: 1
 targets: [localhost]
 rules:
@@ -3582,6 +3583,7 @@ expect:
 ";
 
 /// Where this home's runs are.
+#[cfg(not(windows))]
 fn runs_dir(h: &Harness) -> std::path::PathBuf {
     h.home.path().canonicalize().unwrap().join(if cfg!(target_os = "macos") { "Library/Application Support" } else { ".local/share" }).join("zesty/runs")
 }

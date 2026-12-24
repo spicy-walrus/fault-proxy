@@ -37,8 +37,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - run: rustup toolchain install # the version in rust-toolchain.toml
-      - run: cargo install cargo-deny --version 0.22.3 --locked
+      # The finished program: building it took a minute and a half. After a new version: compare the checksum with the one at the release.
+      - run: |
+          curl -sSfL --retry 3 -o deny.tar.gz https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz
+          echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  deny.tar.gz" | sha256sum --check
+          tar -xzf deny.tar.gz -C ~/.cargo/bin --strip-components 1 cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny
       - run: cargo deny --locked check
-      # It says nothing about a crate from a folder, such as vendor/ipstack. The app's lock file still names the original.
-      - run: cargo deny --locked check advisories
+      # The app has crates and a deny.toml of its own. Its lock file also still names the original of vendor/ipstack: about a crate from a
+      # folder, as ours is here, cargo-deny says nothing.
+      - run: cargo deny --locked check
         working-directory: apps/studio/src-tauri

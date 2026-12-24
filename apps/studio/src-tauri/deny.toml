@@ -1,4 +1,4 @@
-# The root deny.toml plus five MPL-2.0 crates that Tauri needs. Run in CI (.github/workflows/studio.yml).
+# The root deny.toml plus five MPL-2.0 crates that Tauri needs. Run in CI (.github/workflows/rust.yml).
 
 [advisories]
 # Any RUSTSEC advisory (vulnerability, unmaintained, unsound or yanked) for a crate in Cargo.lock fails the check,

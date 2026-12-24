@@ -18,5 +18,3 @@ jobs:
       # After the page: the app embeds dist when it compiles.
       - run: cargo clippy --all-targets --locked -- -D warnings && cargo test --locked
         working-directory: apps/studio/src-tauri
-      - run: cargo install cargo-deny --version 0.22.3 --locked && cargo deny --locked check
-        working-directory: apps/studio/src-tauri

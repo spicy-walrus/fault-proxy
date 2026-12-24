@@ -43,7 +43,7 @@ enum There {
 
 async fn look(client: &Client) -> There {
     // Not left to `call`: refused, it asks at the usual address too, and a slow one there would make this one count as hanging.
-    if matches!(tokio::time::timeout(ANSWER, tokio::net::TcpStream::connect(client.addr)).await, Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused) {
+    if matches!(tokio::time::timeout(ANSWER, crate::upstream::connect_once(client.addr)).await, Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused) {
         return There::Nobody;
     }
     match tokio::time::timeout(ANSWER, client.call("GET", "/v1/health", None)).await {
@@ -425,6 +425,14 @@ mod tests {
         // Not a port closed again: a process that another test starts just then can hold it open.
         assert!(matches!(look(&Client::new(NOBODY, "x".into())).await, There::Nobody));
         assert!(matches!(look(&Client::new(answers(String::new(), usize::MAX), "x".into())).await, There::Other), "it hangs up");
+    }
+
+    /// Windows takes two seconds over it, unless it is told to ask only once.
+    #[tokio::test]
+    async fn that_nobody_is_there_is_known_at_once() {
+        let start = Instant::now();
+        assert!(matches!(look(&Client::new(NOBODY, "x".into())).await, There::Nobody));
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
     }
 
     #[cfg(unix)] // Windows says no for a full queue, as if nobody were there. `start` finds the port taken all the same, when it wants it itself

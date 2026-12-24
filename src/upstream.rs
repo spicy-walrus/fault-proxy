@@ -53,13 +53,21 @@ pub fn reply_status(head: &[u8]) -> Option<u16> {
 /// As `dial`, where another address is tried if this one says no. Windows takes two seconds to say it of an address of this machine, and an app that goes to
 /// `localhost` would wait for that each time its server listens at one of the two only. The last address is asked as patiently as ever: a busy server says no too.
 pub async fn dial_one_of_several(upstream: Option<&str>, target: SocketAddr) -> Result<TcpStream> {
+    if upstream.is_some() {
+        return dial(upstream, target).await;
+    }
+    Ok(tokio::time::timeout(Duration::from_secs(5), connect_once(target)).await??)
+}
+
+/// A connection to `target`. If that is this machine, a no is heard at once on Windows too, as everywhere else.
+pub(crate) async fn connect_once(target: SocketAddr) -> std::io::Result<TcpStream> {
     #[cfg(windows)]
-    if upstream.is_none() && target.ip().is_loopback() {
+    if target.ip().is_loopback() {
         let socket = if target.is_ipv4() { tokio::net::TcpSocket::new_v4() } else { tokio::net::TcpSocket::new_v6() }?;
         zesty_windows::ask_once(&socket)?;
-        return Ok(tokio::time::timeout(Duration::from_secs(5), socket.connect(target)).await??);
+        return socket.connect(target).await;
     }
-    dial(upstream, target).await
+    TcpStream::connect(target).await
 }
 
 /// A TCP stream to `target`: direct, or through `upstream` with CONNECT when one is set.

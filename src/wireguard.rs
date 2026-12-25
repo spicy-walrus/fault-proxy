@@ -508,7 +508,7 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
                 let (n, from) = match socket.recv_from(&mut buf).await {
                     Ok(got) => got,
                     // Windows' word that an answer found nobody: that phone is gone, and the others wait for theirs.
-                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                    Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::ConnectionReset => continue,
                     Err(_) => {
                         tokio::time::sleep(Duration::from_millis(50)).await; // passing trouble must not end every phone's tunnel
                         continue;

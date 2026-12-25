@@ -1158,9 +1158,9 @@ fn a_phones_line_is_made_bad_and_good_again_from_the_command_line() {
         let devices = printed(&run(&["device", "list"]));
         assert_eq!((&devices["devices"][0]["id"], &devices["devices"][0]["network"]["line"]), (&"wireguard:pixel".into(), &"slow".into()), "{devices}");
         assert!(devices["devices"][0]["network"]["by"].is_string(), "the command line says who it is: {devices}");
-        // Without adb: it would ask the phones that are plugged into this machine.
+        // Without adb: it would ask the phones that are plugged into this machine. Windows opens no connection for a program that doesn't know SystemRoot.
         let doctor = || {
-            let out = std::process::Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy")).arg("doctor").env_clear().env("PATH", "/nowhere").env("HOME", &home).env("FAULT_PROXY_HOME", &home).env("FAULT_PROXY_CONTROL", addr).output().expect("run doctor");
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy")).arg("doctor").env_clear().envs(std::env::var_os("SystemRoot").map(|r| ("SystemRoot", r))).env("PATH", "/nowhere").env("HOME", &home).env("FAULT_PROXY_HOME", &home).env("FAULT_PROXY_CONTROL", addr).output().expect("run doctor");
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
         let said = doctor();

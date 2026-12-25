@@ -14,7 +14,8 @@ jobs:
         with: { persist-credentials: false }
       - run: rustup toolchain install # the version in rust-toolchain.toml
       - uses: $/.github/actions/libraries
-      - run: cargo clippy --all-targets --locked -- -D warnings
+      # The workspace: with the crate in win/, of which only the safe part is built here. The rest is seen in windows.yml.
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The program as people get it. The tests build theirs with one thing more, tokio's paused clock: src/ could come to need it unseen.
       - run: cargo build --locked
       # Our copy of a library, with its own tests: vendor/README.md. Half a minute.
@@ -26,7 +27,7 @@ jobs:
         with: { persist-credentials: false }
       - run: rustup toolchain install # the version in rust-toolchain.toml
       - uses: $/.github/actions/libraries
-      - run: cargo test --locked
+      - run: cargo test --workspace --locked
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with: { node-version: 24 }
       # Against target/debug/zesty-fault-proxy, which the tests above have built.

@@ -37,8 +37,8 @@ cargo test --locked --lib sessions::          # the tests inside src/sessions.rs
 What CI asks for:
 
 ```sh
-cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked                                                  # one to two minutes
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked                                      # one to two minutes
 cargo test --locked --lib --manifest-path vendor/ipstack/Cargo.toml  # only if you touched vendor/
 cargo build --locked                                                 # npm test starts this program itself
 (cd adapters/npm && npm ci --ignore-scripts && npm run check && npm test)

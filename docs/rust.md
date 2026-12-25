@@ -35,8 +35,8 @@ For people and agents. Only rules that we follow, each with what holds it: **CI*
 
 | Rule | Held by |
 |---|---|
-| No `unsafe`. [Our copy of ipstack](../vendor/README.md) is reviewed by itself | CI: `unsafe_code = "forbid"` in both crates |
-| No warnings, in both crates and their tests. An exception stands at its line, with the reason | CI: `cargo clippy --all-targets --locked -- -D warnings`. Review for the reason |
+| No `unsafe`, but for the few calls to Windows in [win/](../win/src/lib.rs), each with its reason. [Our copy of ipstack](../vendor/README.md) is reviewed by itself | CI: `unsafe_code = "forbid"` in both crates, `undocumented_unsafe_blocks = "deny"` in win/ |
+| No warnings, in both crates and their tests. An exception stands at its line, with the reason | CI: `cargo clippy --workspace --all-targets --locked -- -D warnings`. Review for the reason |
 | One line for each surprising edge: why, not what. A shortcut says when it is no longer enough | Review |
 | A new dependency is for something that is hard to write right. Its licence, source and known faults are checked | CI: `cargo deny`. Review of the lock file |
 | What a user types or sees changes together with its spec, and a rule's format together with its schema | CI: `scripts/check_schema.py` for the schema. Review for the rest |

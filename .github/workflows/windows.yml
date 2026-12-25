@@ -2,7 +2,7 @@ name: Windows
 # In a file of its own: the other jobs wait for nothing here, also while no machine comes. A run took 11 and a half minutes on 24 December 2026:
 # 6 to build, 5 to test. No program for Windows is released: docs/windows.md.
 on:
-  push: { branches: [main] }
+  push: { branches: [main, spike/windows] } # spike/windows goes before the pull request: it would run twice
   pull_request:
 permissions: { contents: read }
 # A newer push to a pull request ends the run of the one before it. On main each is finished.

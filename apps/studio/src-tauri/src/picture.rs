@@ -7,11 +7,11 @@ use tauri::image::Image;
 
 use crate::icon::Shows;
 
+/// Armed: a meaning, in every edition.
 const ORANGE: [u8; 3] = [255, 159, 28];
-/// The ring and the half of the orange.
-const BRAND: [u8; 3] = ORANGE;
-const TEAL: [u8; 3] = [48, 201, 179];
 const RED: [u8; 3] = [255, 98, 72];
+/// On the orange, whatever the menu bar is.
+const DEEP: [u8; 3] = [29, 29, 31];
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Event {
@@ -25,18 +25,22 @@ pub struct Picture {
     pub event: Option<Event>,
     /// An agent, or a program with a label of its own, changed something, and nobody has looked since.
     pub agent: bool,
-    /// The menu bar is dark. None: macOS didn't say.
+    /// The menu bar is dark. None: whoever draws it asks each bar.
     pub dark: Option<bool>,
-    /// In one colour, as macOS's own icons.
+    /// In one colour, as macOS's own icons, but for what is armed.
     pub plain: bool,
+    /// The edition's colour, in the half of the orange.
+    pub brand: [u8; 3],
 }
 
+/// The shape is in the menu bar's own black or white: that bar lets through the picture behind it, and no other colour is seen on all of them. Colour
+/// only fills it.
 enum Part {
+    Line,
+    Faint,
     Brand,
     Orange,
-    Wire,
-    Faint,
-    Dot,
+    Deep,
     Red,
 }
 
@@ -76,28 +80,29 @@ impl Picture {
         let ring = (8.0..9.5).contains(&r);
         let point = (x - 6.5).hypot(y + 6.5);
         if self.certain() && self.agent && point < 4.2 {
-            return (point < 3.0).then_some(Part::Red);
+            return (point < 3.0).then_some(if point < 2.0 { Part::Red } else { Part::Line });
         }
         match self.shows {
-            Shows::Armed(_) if r > 9.5 || half => None,
+            Shows::Armed(_) if r > 9.5 => None,
+            Shows::Armed(_) if r > 8.5 => Some(Part::Line),
+            Shows::Armed(_) if half => Some(Part::Deep),
             // It stays full: its wires run out to the edge.
-            Shows::Armed(_) if served => (x < 0.5 || ends.iter().all(|(_, ey)| (y - ey).abs() > 0.5)).then_some(Part::Orange),
-            Shows::Armed(_) if blocked => if bar < 1.0 { Some(Part::Red) } else { (bar > 2.0).then_some(Part::Orange) },
-            Shows::Armed(_) => (!wire && !dot).then_some(Part::Orange),
+            Shows::Armed(_) if served => Some(if x > 0.5 && ends.iter().any(|(_, ey)| (y - ey).abs() < 0.5) { Part::Deep } else { Part::Orange }),
+            Shows::Armed(_) if blocked => Some(if bar < 1.0 { Part::Red } else if bar < 2.0 { Part::Deep } else { Part::Orange }),
+            Shows::Armed(_) => Some(if wire || dot { Part::Deep } else { Part::Orange }),
             Shows::Off => {
                 let stroke = (x + y).abs() / std::f64::consts::SQRT_2;
-                if stroke < 0.8 && r < 9.5 { Some(Part::Wire) } else { (stroke > 1.6 && (ring || half || wire || dot)).then_some(Part::Faint) }
+                if stroke < 0.8 && r < 9.5 { Some(Part::Line) } else { (stroke > 1.6 && (ring || half || wire || dot)).then_some(Part::Faint) }
             }
-            Shows::Unknown => (ring && degrees.rem_euclid(45.0) < 25.0 || half || wire || dot).then_some(Part::Wire),
+            Shows::Unknown => (ring && degrees.rem_euclid(45.0) < 25.0 || half || wire || dot).then_some(Part::Line),
             Shows::Calm | Shows::Open(_) => {
                 let ring = ring || served && (8.0..10.5).contains(&r);
                 let gap = matches!(self.shows, Shows::Open(_)) && degrees > -46.0 && degrees < 62.0;
                 match () {
-                    () if ring && !gap => Some(if served { Part::Orange } else { Part::Brand }),
+                    () if ring && !gap => Some(Part::Line),
                     () if half => Some(Part::Brand),
-                    () if blocked => if bar < 1.0 { Some(Part::Red) } else { (x > 4.5 && x < 6.5 && y.abs() < 0.5).then_some(Part::Faint) },
-                    () if dot => Some(if served { Part::Orange } else { Part::Dot }),
-                    () => wire.then_some(Part::Wire),
+                    () if blocked => if bar < 2.0 { Some(if bar < 1.0 { Part::Red } else { Part::Line }) } else { (x > 5.5 && x < 7.5 && y.abs() < 0.5).then_some(Part::Faint) },
+                    () => (wire || dot).then_some(Part::Line),
                 }
             }
         }
@@ -106,18 +111,27 @@ impl Picture {
     fn color(&self, part: &Part) -> [u8; 3] {
         match part {
             _ if self.templated() => [0; 3],
-            _ if self.plain => ORANGE,
-            Part::Brand => BRAND,
+            Part::Brand => self.brand,
             Part::Orange => ORANGE,
-            Part::Dot => TEAL,
+            Part::Deep => DEEP,
             Part::Red => RED,
             // Without an answer: one that can be read on both.
-            Part::Wire | Part::Faint => match self.dark { Some(true) => [255; 3], Some(false) => [29, 29, 31], None => [128, 128, 132] },
+            Part::Line | Part::Faint => match self.dark { Some(true) => [255; 3], Some(false) => [29, 29, 31], None => [128, 128, 132] },
         }
     }
 
     pub fn drawn(&self) -> Image<'static> {
         self.sized(44)
+    }
+
+    /// As a file, for macOS.
+    #[cfg(target_os = "macos")]
+    pub fn png(&self) -> Option<Vec<u8>> {
+        let (picture, mut file) = (self.drawn(), Vec::new());
+        let mut to = png::Encoder::new(&mut file, picture.width(), picture.height());
+        to.set_color(png::ColorType::Rgba);
+        to.write_header().and_then(|mut to| to.write_image_data(picture.rgba())).ok()?;
+        Some(file)
     }
 
     fn sized(&self, size: u32) -> Image<'static> {
@@ -187,7 +201,7 @@ impl Happens {
 mod tests {
     use super::*;
 
-    const CALM: Picture = Picture { shows: Shows::Calm, event: None, agent: false, dark: Some(true), plain: false };
+    const CALM: Picture = Picture { shows: Shows::Calm, event: None, agent: false, dark: Some(true), plain: false, brand: ORANGE };
 
     fn all() -> Vec<Picture> {
         let mut all = vec![Picture { shows: Shows::Off, ..CALM }, Picture { shows: Shows::Unknown, ..CALM }];
@@ -199,16 +213,43 @@ mod tests {
         all
     }
 
+    /// How light each point is on a menu bar so light, as somebody sees it who sees no colours.
+    fn seen(picture: Picture, size: u32, bar: f64) -> Vec<f64> {
+        let line = if picture.dark == Some(true) { 1.0 } else { 0.11 };
+        let grey = |p: &[u8]| if picture.templated() { line } else { (0.3 * f64::from(p[0]) + 0.59 * f64::from(p[1]) + 0.11 * f64::from(p[2])) / 255.0 };
+        picture.sized(size).rgba().chunks(4).map(|p| { let a = f64::from(p[3]) / 255.0; grey(p) * a + bar * (1.0 - a) }).collect()
+    }
+
     #[test]
-    fn each_has_a_shape_of_its_own_also_when_small_and_in_one_colour() {
-        for (size, plain) in [(44, false), (22, false), (22, true)] {
-            let looks: Vec<_> = all().into_iter().map(|p| (p, Picture { plain, ..p }.sized(size).rgba().iter().skip(3).step_by(4).map(|a| f64::from(*a) / 255.0).collect::<Vec<_>>())).collect();
-            for (i, (a, one)) in looks.iter().enumerate() {
-                for (b, other) in &looks[i + 1..] {
-                    let differ = one.iter().zip(other).map(|(x, y)| (x - y).abs()).sum::<f64>() / one.len() as f64;
-                    assert!(differ > 0.03, "at {size}: {a:?} and {b:?} differ by {differ:.3}");
+    fn each_has_a_shape_of_its_own_without_its_colours_also_when_small() {
+        // The menu bar lets the picture behind it through: the last two are as far from its black and white as it gets.
+        let mut least = (1.0, String::new());
+        for (dark, bar) in [(true, 0.12), (false, 1.0), (true, 0.45), (false, 0.55)] {
+            for (size, plain) in [(44, false), (22, false), (22, true)] {
+                let looks: Vec<_> = all().into_iter().map(|p| (p, seen(Picture { plain, dark: Some(dark), ..p }, size, bar))).collect();
+                for (i, (a, one)) in looks.iter().enumerate() {
+                    for (b, other) in &looks[i + 1..] {
+                        let differ = one.iter().zip(other).map(|(x, y)| (x - y).abs()).sum::<f64>() / one.len() as f64;
+                        if differ < least.0 {
+                            least = (differ, format!("at {size} on {bar}, plain {plain}: {a:?} and {b:?}"));
+                        }
+                    }
                 }
             }
+        }
+        // The closest are "armed" and "armed, and served just now": three dots, and three lines out to the ring.
+        // That lasts four seconds, so it is seen to change, and the menu says it.
+        assert!(least.0 > 0.015, "{least:?}");
+    }
+
+    #[test]
+    fn an_edition_colours_the_half_and_nothing_else() {
+        let lime = [139, 209, 47];
+        for p in all() {
+            let (one, other) = (p.drawn(), Picture { brand: lime, ..p }.drawn());
+            let changed: Vec<_> = (0..44 * 44).filter(|i| one.rgba()[i * 4..i * 4 + 4] != other.rgba()[i * 4..i * 4 + 4]).map(|i| i % 44).collect();
+            assert_eq!(changed.is_empty(), !matches!(p.shows, Shows::Calm | Shows::Open(_)), "{p:?}: what is armed stays orange, and what isn't certain has no colour");
+            assert!(changed.iter().all(|x| *x < 22), "{p:?}");
         }
     }
 
@@ -226,24 +267,28 @@ mod tests {
             for (x, y) in [(12, 10), (13, 10), (12, 6), (12, 14)] {
                 assert_eq!(at(x, y), full([255; 3]), "a wire at {x}, {y}, at {scale}");
             }
-            assert_eq!((at(15, 10), at(9, 6)), (full(TEAL), full(BRAND)));
+            assert_eq!((at(15, 10), at(9, 6)), (full([255; 3]), full(ORANGE)));
             assert_eq!(([5, 6, 7, 8, 9].map(|x| at(x, 10)[3]), at(10, 6)[3]), ([0; 5], 0), "the gaps in the middle, at {scale}");
         }
     }
 
-    /// `PICTURES=folder cargo test pictures -- --ignored`: each as raw RGBA, 44 by 44, to look at.
+    /// `PICTURES=folder cargo test pictures -- --ignored`: each as raw RGBA, `BAR-EDITION-SIZE-NUMBER`, to look at.
     #[test]
     #[ignore = "writes pictures"]
     fn pictures() {
         let folder = std::path::PathBuf::from(std::env::var("PICTURES").unwrap());
         for (n, p) in all().into_iter().enumerate() {
-            for (bar, dark, plain) in [("dark", true, false), ("light", false, false), ("dark-plain", true, true), ("light-plain", false, true)] {
-                let p = Picture { dark: Some(dark), plain, ..p };
-                let mut rgba = p.drawn().rgba().to_vec();
-                if p.templated() && dark {
-                    rgba.chunks_mut(4).for_each(|p| p[..3].fill(255));
+            for (bar, dark) in [("dark", true), ("light", false)] {
+                for (edition, brand, plain) in crate::worn::EDITIONS.map(|(name, brand)| (name, brand, false)).into_iter().chain([("plain", ORANGE, true)]) {
+                    let p = Picture { dark: Some(dark), plain, brand, ..p };
+                    for size in [22, 44, 88] {
+                        let mut rgba = p.sized(size).rgba().to_vec();
+                        if p.templated() && dark {
+                            rgba.chunks_mut(4).for_each(|p| p[..3].fill(255));
+                        }
+                        std::fs::write(folder.join(format!("{bar}-{edition}-{size}-{n:02}.rgba")), rgba).unwrap();
+                    }
                 }
-                std::fs::write(folder.join(format!("{bar}-{n:02}.rgba")), rgba).unwrap();
             }
         }
     }
@@ -260,15 +305,23 @@ mod tests {
     }
 
     #[test]
-    fn its_colours_are_the_bars_own_or_orange_and_only_one_where_that_is_wanted() {
+    fn its_shape_has_the_bars_own_colour_and_only_that_where_one_is_wanted() {
         let colors = |p: Picture| p.sized(144).rgba().chunks(4).filter(|p| p[3] == 255).map(|p| [p[0], p[1], p[2]]).collect::<BTreeSet<_>>();
-        assert!(colors(CALM).is_superset(&BTreeSet::from([BRAND, TEAL, [255; 3]])));
-        assert!(colors(Picture { dark: Some(false), ..CALM }).contains(&[29, 29, 31]));
+        let lime = Picture { brand: [139, 209, 47], ..CALM };
+        for (dark, line) in [(true, [255; 3]), (false, [29, 29, 31])] {
+            let on = Picture { dark: Some(dark), ..lime };
+            assert_eq!(colors(on), BTreeSet::from([line, lime.brand]));
+            // Where two meet they are mixed.
+            assert!(colors(Picture { shows: Shows::Armed(1), ..on }).is_superset(&BTreeSet::from([line, ORANGE, DEEP])), "armed is orange in every edition");
+        }
         assert!(!colors(Picture { dark: None, ..CALM }).contains(&[255; 3]), "white can't be read on a light bar");
         for p in all() {
             let plain = Picture { plain: true, ..p };
-            let armed = matches!(p.shows, Shows::Armed(_));
-            assert_eq!((colors(plain), plain.templated()), (BTreeSet::from([if armed { ORANGE } else { [0; 3] }]), !armed), "{p:?}");
+            if matches!(p.shows, Shows::Armed(_)) {
+                assert_eq!((plain.drawn().rgba(), plain.templated()), (p.drawn().rgba(), false), "{p:?}");
+            } else {
+                assert_eq!((colors(plain), plain.templated()), (BTreeSet::from([[0; 3]]), true), "{p:?}");
+            }
         }
     }
 

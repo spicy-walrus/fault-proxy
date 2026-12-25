@@ -7,6 +7,10 @@ export interface Ways {
   wireguard: boolean;
   /** The other proxy that everything goes on through. */
   upstream: string | null;
+  /** It can make a phone's line bad: none before 0.7 can. */
+  slows: boolean;
+  /** The sessions whose phone has a bad line, on purpose. */
+  bad_lines: string[];
 }
 export type State = "connected" | "missing" | "refused" | "silent" | "old";
 

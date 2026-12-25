@@ -82,6 +82,9 @@ struct SavedCheck {
     within_ms: Option<u64>,
     count: u64,
     passed: bool,
+    /// An agent added it, over MCP. Runs from before 0.7 don't say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    agent: bool,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -100,6 +103,9 @@ struct SavedFlow {
     /// One-based position in rules, distinguishing re-armed IDs.
     rule: Option<usize>,
     duration_ms: u64,
+    /// The phone's line was bad on purpose meanwhile. Runs from before 0.7 don't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    network: Option<crate::network::Kind>,
     /// For a WebSocket that is over. No check sees its messages, so this alone shows that the app sent any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     websocket: Option<crate::flows::Talk>,
@@ -129,6 +135,12 @@ struct RunHeader {
     /// WebSockets over which the app sent something it was allowed to. No check sees that, so a `pass` says nothing of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     talked: Option<u64>,
+    /// The requests during which the phone's line was bad on purpose. Runs from before 0.7 don't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    on_bad_line: Option<u64>,
+    /// For how many seconds of the run the phone's line was bad on purpose. Absent: never, or a run from before 0.7.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bad_line_secs: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -212,13 +224,14 @@ impl Recording {
         let checks: Vec<_> = session
             .engine
             .checks()
-            .map(|(e, count)| SavedCheck {
+            .map(|(e, count, agent)| SavedCheck {
                 name: e.name.clone(),
                 r#match: SavedMatch::new(&e.matcher, !e.body_keys.is_empty()),
                 expected: e.count,
                 within_ms: e.within_ms,
                 count,
                 passed: e.count.accepts(count),
+                agent,
             })
             .collect();
         let verdict = if checks.is_empty() {
@@ -261,6 +274,7 @@ impl Recording {
                     reached: f.reached,
                     duration_ms: f.duration_ms,
                     websocket: f.websocket,
+                    network: f.network,
                     rule: f.arm.and_then(|a| positions.get(&a).copied()),
                 }
             })
@@ -278,6 +292,8 @@ impl Recording {
                 total: session.flows.summary().total,
                 unread: Some(session.flows.unread()),
                 talked: Some(session.engine.talked),
+                on_bad_line: Some(session.flows.summary().on_bad_line),
+                bad_line_secs: session.flows.bad_line_secs(),
             },
             rules: self.rules,
             checks,
@@ -530,6 +546,11 @@ mod tests {
         s.flows.clear();
         s.flows.record(flow("refused", None), Instant::now());
         assert_eq!(counted(s), (1, Some(1), 1), "a reset begins again");
+        s.flows.line_on(crate::network::Kind::Slow, Instant::now());
+        s.flows.record(crate::flows::NewFlow { phone: true, ..flow("forwarded", Some("GET")) }, Instant::now());
+        let run = Recording { id: random_id().unwrap(), rules: vec![], label: None }.finish(s);
+        assert_eq!(run.header.bad_line_secs, Some(1));
+        assert_eq!((run.header.on_bad_line, run.flows.iter().map(|f| f.network).collect::<Vec<_>>()), (Some(1), vec![None, Some(crate::network::Kind::Slow)]));
     }
 
     /// A temporary home, its open store and the store's folder.

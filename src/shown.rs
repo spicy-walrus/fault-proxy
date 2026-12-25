@@ -160,7 +160,7 @@ mod tests {
     use super::*;
 
     fn listed(armed: Vec<Value>, redact: &[&str]) -> Vec<Value> {
-        let status = |id: usize| RuleStatus { id: format!("r{id}"), arm: 1, matches: 0, hits: 0, remaining: None, says: String::new(), by: None, spent: false, real_after: false, if_undone: None };
+        let status = |id: usize| RuleStatus { id: format!("r{id}"), arm: 1, matches: 0, hits: 0, remaining: None, says: String::new(), by: None, agent: false, spent: false, real_after: false, if_undone: None };
         let armed = armed.into_iter().enumerate().map(|(i, r)| (status(i + 1), serde_json::from_value(r).unwrap())).collect();
         let redact = crate::capture::redact_keys(&redact.iter().map(|k| k.to_string()).collect::<Vec<_>>());
         rules(armed, &redact).into_iter().map(|r| json!(r)).collect()

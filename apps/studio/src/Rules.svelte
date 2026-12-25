@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Flow } from "../../../adapters/npm/src/contract.ts";
+  import { BUSY, notUndone, type Problem } from "./fault.ts";
   import Icon from "./Icon.svelte";
   import { OLDER, used, who, type Rule } from "./rules.ts";
 
@@ -15,21 +16,24 @@
     /** Undo those. */
     onclear: () => void;
     /** That got no answer, for one at least. */
-    silent: boolean;
+    /** Why undoing the used-up ones did nothing, for one at least. */
+    silent: Problem | undefined;
     /** Undo it by `then`, asking first where there is something to say. */
     onask: (rule: Rule, then: (said: boolean) => void) => void;
     /** `said`: it was said that a write may get out. Whether it worked. */
-    onundo: (rule: Rule, said: boolean) => Promise<boolean>;
+    /** Why it did nothing, if so. */
+    onundo: (rule: Rule, said: boolean) => Promise<Problem | undefined>;
     onshow: (flow: Flow) => void;
   }
   let { rules, mine, by, used: own, onclear, silent, onask, onundo, onshow }: Props = $props();
 
-  let stuck = $state("");
+  let stuck = $state.raw<{ id: string; why: Problem }>();
   const live = $derived(rules?.filter(r => !r.spent) ?? []);
   const spent = $derived(rules?.filter(r => r.spent) ?? []);
 
   async function undo(rule: Rule, said: boolean) {
-    stuck = (await onundo(rule, said)) ? "" : rule.id;
+    const why = await onundo(rule, said);
+    stuck = why && { id: rule.id, why };
   }
 </script>
 
@@ -37,7 +41,7 @@
   <li>
     <p class={{ says: true, done: rule.spent }}>{rule.says ?? `The rule ${rule.id}.`}</p>
     <p class="quiet">{who(rule, mine.has(rule.id))}, {used(rule)}. Its id: {rule.id}</p>
-    {#if stuck === rule.id}<p role="alert">zesty didn’t answer, so this may still be armed. Try again.</p>{/if}
+    {#if stuck?.id === rule.id}<p role="alert">{notUndone(stuck.why)}</p>{/if}
     <div class="acts">
       {#if by.has(rule.id)}<button onclick={() => onshow(by.get(rule.id)!)}>{rule.spent ? "Used by" : "Last used by"} request {by.get(rule.id)!.id}</button>{/if}
       <button onclick={() => onask(rule, said => void undo(rule, said))}><Icon name="undo" />Undo</button>
@@ -58,7 +62,7 @@
   <h3>These fail nothing any more</h3>
   <p class="quiet">In a session without an address of its own, zesty still reads the hosts that they name, and blocks every write there that this session doesn’t allow.</p>
   {#if own}<div class="acts"><button onclick={onclear}><Icon name="undo" />{own === spent.length ? "Undo the used-up ones" : "Undo yours"}</button></div>{/if}
-  {#if own && silent}<p role="alert">zesty didn’t answer, so some may still be there. Try again.</p>{/if}
+  {#if own && silent}<p role="alert">{silent === "busy" ? BUSY : "zesty didn’t answer, so some may still be there. Try again."}</p>{/if}
   <ol>{#each spent as rule (rule.arm)}{@render item(rule)}{/each}</ol>
 {/if}
 
@@ -71,7 +75,7 @@
     list-style: none;
   }
   li {
-    border-left: 3px solid var(--brand);
+    border-left: 3px solid var(--edge);
     padding-left: 12px;
     overflow-wrap: anywhere;
   }

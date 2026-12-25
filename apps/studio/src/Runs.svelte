@@ -4,7 +4,8 @@
   import Icon from "./Icon.svelte";
   import Outcome from "./Outcome.svelte";
   import { settled } from "./socket.ts";
-  import { armed, counted, none, path, since, talked, ticket, title, verdict, wanted } from "./runs.ts";
+  import { mark as line } from "./line.ts";
+  import { armed, counted, none, onBadLine, path, since, talked, ticket, title, verdict, wanted } from "./runs.ts";
 
   let all = $state.raw<RunsReply>();
   let run = $state.raw<SavedRun>();
@@ -89,6 +90,7 @@
     {:else if run}
       <h2>{title(run.header)}</h2>
       <p class="quiet">{@render mark(run.header, run.flows)} {day(run.header)} · {counted(run.header, run.flows)} · zesty {run.header.daemon_version}</p>
+      {#if onBadLine(run.header)}<p>{onBadLine(run.header)}</p>{/if}
       {#if run.checks.length}
         <h3>Checks</h3>
         <ul class="checks">
@@ -110,7 +112,7 @@
         <h3>Requests</h3>
         <table>
           <thead><tr><th>After</th><th>Outcome</th><th>Method</th><th>Path</th><th>Status</th></tr></thead>
-          <tbody>{#each run.flows.slice(0, ROWS) as f (f.id)}<tr><td>{since(f.at_ms)}</td><td><Outcome name={settled(f).outcome} /></td><td>{f.method ?? "—"}</td><td>{path(f, run.rules, run.flows)}</td><td>{f.status ?? "—"}</td></tr>{/each}</tbody>
+          <tbody>{#each run.flows.slice(0, ROWS) as f (f.id)}<tr><td>{since(f.at_ms)}</td><td><Outcome name={settled(f).outcome} />{#if f.network}<small>{line(f.network)}</small>{/if}</td><td>{f.method ?? "—"}</td><td>{path(f, run.rules, run.flows)}</td><td>{f.status ?? "—"}</td></tr>{/each}</tbody>
         </table>
         {#if run.header.total > Math.min(ROWS, run.flows.length)}<p class="quiet">{Math.min(ROWS, run.flows.length)} of {run.header.total.toLocaleString("en")}.</p>{/if}
         <p class="quiet">A path with only a number is one that zesty didn’t keep. The same number is the same path.</p>
@@ -189,7 +191,7 @@
   }
   .no :global(svg),
   .bad :global(svg) {
-    stroke: #ff7b7b;
+    stroke: var(--danger);
   }
   section {
     flex: 1 1 0;
@@ -219,7 +221,7 @@
     font-weight: 600;
   }
   .rules li {
-    border-left: 3px solid var(--brand);
+    border-left: 3px solid var(--edge);
     padding-left: 12px;
   }
   .rules li + li,

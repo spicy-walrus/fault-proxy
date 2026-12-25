@@ -82,26 +82,26 @@
     stroke-width: 2.4;
   }
   .line.forwarded {
-    stroke: #21b5a0;
+    stroke: var(--fwd);
   }
   .line.unchanged {
-    stroke: #e67e06;
+    stroke: var(--srv);
   }
   .line.dripped {
-    stroke: #2e8ff0;
+    stroke: var(--thr);
     stroke-dasharray: 2.800 3.900;
   }
   .served {
-    fill: #e67e06;
+    fill: var(--srv);
   }
   .slowed {
-    fill: #2e8ff0;
+    fill: var(--thr);
   }
   .blocked {
-    fill: #d62839;
+    fill: var(--blk);
   }
   .failed {
-    fill: #c04fb0;
+    fill: var(--fal);
   }
   .closed {
     fill: var(--muted);

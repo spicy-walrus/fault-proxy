@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
   import { met, order, row, type Count, type Place } from "./devices.ts";
+  import { astray } from "./help.ts";
   import Icon from "./Icon.svelte";
 
   interface Props {
@@ -17,8 +18,10 @@
     /** Go there, unless the person keeps an edit. */
     onopen: (session: string) => void;
     onconnect: () => void;
+    /** Go there, and say what to do for a phone that lost this Mac. */
+    onastray: (session: string) => void;
   }
-  let { sessions, devices, counts, open, small, connecting, onopen, onconnect }: Props = $props();
+  let { sessions, devices, counts, open, small, connecting, onopen, onconnect, onastray }: Props = $props();
 
   // Remembered on this Mac. The page works without it.
   const FOLDED = "folded";
@@ -29,6 +32,7 @@
     else localStorage.removeItem(FOLDED);
   }
   const strip = $derived(small || folded);
+  const lost = $derived(astray(devices));
 
   const used = $derived(devices.some(d => d.session === "default") || counts.some(c => c.name === "default" && (c.flows > 0 || c.armed > 0 || c.hosts?.length)) || !sessions.some(s => s !== "default"));
   let list = $state.raw<string[]>([]);
@@ -72,8 +76,9 @@
         title="{r.name}{r.name === r.session ? '' : `, session ${r.session}`}{i < 9 ? ` (⌘${i + 1})` : ''}">
         <span class="icon-box"><Icon name={r.icon} />{#if fresh.has(r.session)}<i class="new"></i>{/if}</span>
         <span class="name">{r.name}</span>
-        <small>{r.below}</small>
+        <small>{#if r.bad && !strip}<b>{r.bad}</b>{" · "}{/if}{r.below}</small>
         <span class="side">
+          {#if r.bad && strip}<span class="bad" title={r.bad}><Icon name="wait" /><span class="hidden">{r.bad}</span></span>{/if}
           {#if r.armed}<span class="armed" title="{r.armed} {r.armed === 1 ? 'rule waits' : 'rules wait'}"><Icon name="bolt" />{r.armed}<span class="hidden"> waiting</span></span>{/if}
           <i class={{ dot: true, on: r.on }}></i>
           <span class="hidden">{r.on ? "Connected" : ""}{fresh.has(r.session) ? ", new requests" : ""}</span>
@@ -81,6 +86,7 @@
       </div>
     {/each}
   </div>
+  {#if lost && !strip}<p class="lost" role="status">{lost.says} <button onclick={() => onastray(lost.session)}>What to do</button></p>{/if}
   <div class="foot">
     <button class={{ bare: strip }} aria-pressed={connecting} onclick={onconnect} aria-label="Connect a device" title={strip ? "Connect a device" : undefined}><Icon name="plus" />{#if !strip}Connect a device{/if}</button>
     {#if !small}<button class="bare" onclick={fold} aria-expanded={!folded} aria-label={folded ? "Show the names" : "Show icons only"} title={folded ? "Show the names" : "Show icons only"}><Icon name={folded ? "unfold" : "fold"} /></button>{/if}
@@ -128,10 +134,10 @@
     background: var(--raise);
   }
   .row[aria-selected="true"] {
-    background: #24303e;
+    background: var(--sel);
   }
   .row:focus-visible {
-    outline: 3px solid var(--brand);
+    outline: 3px solid var(--edge);
     outline-offset: -2px;
   }
   .icon-box {
@@ -146,7 +152,7 @@
     stroke-width: 1.8;
   }
   .row[aria-selected="true"] .icon-box {
-    color: var(--brand);
+    color: var(--edge);
   }
   .name,
   small {
@@ -159,6 +165,9 @@
     color: var(--muted);
     font-weight: 400;
     font-size: 12px;
+  }
+  small b {
+    color: var(--text);
   }
   .side {
     display: flex;
@@ -173,7 +182,7 @@
     gap: 3px;
     border-radius: 99px;
     padding: 1px 8px 1px 5px;
-    background: var(--brand);
+    background: var(--armed);
     color: var(--ink);
     font-weight: 700;
     font-size: 12px;
@@ -183,12 +192,28 @@
     height: 12px;
     stroke-width: 2.4;
   }
+  .bad :global(svg) {
+    display: block;
+    width: 12px;
+    height: 12px;
+  }
+  /* Where there is no room for the words. */
+  .bad {
+    position: absolute;
+    bottom: 3px;
+    left: 0;
+    border: 1px solid var(--edge);
+    border-radius: 99px;
+    padding: 1px;
+    background: var(--panel);
+    color: var(--text);
+  }
   .dot {
     box-sizing: border-box;
     flex: none;
     width: 9px;
     height: 9px;
-    border: 2px solid #6d7a89;
+    border: 2px solid var(--muted);
     border-radius: 50%;
   }
   .on {
@@ -234,6 +259,20 @@
     width: 1px;
     height: 1px;
     clip-path: inset(50%);
+  }
+  /* Right under the devices, not at the foot of a tall window. */
+  .list:has(+ .lost) {
+    flex: 0 1 auto;
+  }
+  .lost {
+    flex: 1 0 auto;
+    margin: 0;
+    padding: 10px 14px;
+    color: var(--muted);
+  }
+  .lost button {
+    display: block;
+    margin-top: 6px;
   }
   .foot {
     display: flex;

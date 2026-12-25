@@ -3,7 +3,7 @@
 //! One peer (key, tunnel address) per device.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -23,6 +23,9 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
+use crate::begun::Open;
+use crate::flows::NewFlow;
+use crate::line::{self, Line, Way};
 use crate::proxy::{self, Linger, Shared, Tunnel, parse_connect};
 use crate::sessions::Client;
 use crate::sniff::{PlainHttp, dns_address, dns_found, dns_own_answer, dns_truncated, plain_http, read_head, tls_sni};
@@ -237,6 +240,7 @@ struct PeerState {
     /// The last handshake. Kept here because the tunnel forgets it once the session has expired.
     handshake: Mutex<Option<Instant>>,
     since: Instant,
+    line: Arc<Line>,
     /// Dropped with the peer, which ends its connections (`until_removed`).
     here: watch::Sender<()>,
 }
@@ -284,7 +288,7 @@ impl WgCore {
                 Ok(key) => {
                     let (public, index) = (PublicKey::from(key), self.last_index.fetch_add(1, Ordering::Relaxed) + 1);
                     let tunn = Mutex::new(Tunn::new(self.secret.clone(), public, None, None, index, None));
-                    peers.push(PeerState { index, name: f.name.clone(), address: f.address, public, tunn, endpoint: Mutex::default(), handshake: Mutex::default(), since: Instant::now(), here: watch::Sender::default() });
+                    peers.push(PeerState { index, name: f.name.clone(), address: f.address, public, tunn, endpoint: Mutex::default(), handshake: Mutex::default(), since: Instant::now(), line: Arc::default(), here: watch::Sender::default() });
                     changed = true;
                 }
                 Err(e) => trouble = Err(e),
@@ -388,9 +392,28 @@ impl WgCore {
         }
     }
 
-    /// The peer that owns a tunnel address, and what tells when it is removed.
-    fn owner(&self, address: IpAddr) -> Option<(String, watch::Receiver<()>)> {
-        self.peers().iter().find(|p| IpAddr::V4(p.address) == address).map(|p| (p.name.clone(), p.here.subscribe()))
+    /// The peer that owns a tunnel address, its line, and what tells when it is removed.
+    fn owner(&self, address: IpAddr) -> Option<(String, Arc<Line>, watch::Receiver<()>)> {
+        self.peers().iter().find(|p| IpAddr::V4(p.address) == address).map(|p| (p.name.clone(), p.line.clone(), p.here.subscribe()))
+    }
+
+    /// The line of the peer with this name. It ends with the peer.
+    pub fn line(&self, name: &str) -> Option<Arc<Line>> {
+        self.peers().iter().find(|p| p.name == name).map(|p| p.line.clone())
+    }
+
+    /// Hands a packet to or from a phone to `on`: at once, or when its line lets it go.
+    async fn pass<F: Future<Output = ()> + Send + 'static>(&self, way: Way, packet: Vec<u8>, on: impl Fn(Vec<u8>) -> F + Clone + Send + 'static) {
+        let at = if way == Way::Down { 16 } else { 12 };
+        let phone = packet.get(at..at + 4);
+        let line = self.peers().iter().find(|p| Some(&p.address.octets()[..]) == phone).map(|p| p.line.clone());
+        let now = match line {
+            Some(line) => line.pass(way, packet, on.clone()),
+            None => Some(packet),
+        };
+        if let Some(packet) = now {
+            on(packet).await;
+        }
     }
 
     /// Since when a peer has been served, and its last handshake, if there was one. None: this daemon doesn't serve it, under
@@ -466,7 +489,7 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
     // burst can overflow this socket's buffer on Linux.
     let mut tcp = TcpConfig::default();
     tcp.read_buffer_size = 48 * 1024;
-    tcp.max_unacked_bytes = 32 * 1024;
+    tcp.max_unacked_bytes = line::ON_ITS_WAY;
     // The library's own 60 seconds cut off every slower answer.
     tcp.timeout = shared.config.silence;
     config.with_tcp_config(tcp);
@@ -475,6 +498,10 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
 
     {
         let (core, socket) = (core.clone(), socket.clone());
+        let on = move |p| {
+            let in_tx = in_tx.clone();
+            async move { let _ = in_tx.send(p).await; }
+        };
         tokio::spawn(async move {
             let mut buf = vec![0u8; 65_535];
             loop {
@@ -487,29 +514,39 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
                     let _ = socket.send_to(&d, to).await;
                 }
                 for p in r.packets {
-                    let _ = in_tx.send(p).await;
+                    core.pass(Way::Up, p, on.clone()).await;
                 }
             }
         });
     }
     {
         let (core, socket) = (core.clone(), socket.clone());
+        let on = {
+            let core = core.clone();
+            move |p: Vec<u8>| {
+                let (core, socket) = (core.clone(), socket.clone());
+                async move {
+                    if let Some((to, d)) = core.send(&p) {
+                        let _ = socket.send_to(&d, to).await;
+                    }
+                }
+            }
+        };
         tokio::spawn(async move {
             while let Some(packet) = out_rx.recv().await {
-                if let Some((to, d)) = core.send(&packet) {
-                    let _ = socket.send_to(&d, to).await;
-                }
+                core.pass(Way::Down, packet, on.clone()).await;
             }
         });
     }
     {
-        let (core, socket, config) = (core.clone(), socket.clone(), shared.config.config_dir.clone());
+        let (core, socket, shared, config) = (core.clone(), socket.clone(), shared.clone(), shared.config.config_dir.clone());
         tokio::spawn(async move {
             let mut readable = true;
             loop {
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 // `wg peer add` and `rm` only write files. No names in the log.
                 let followed = core.follow_files(&config);
+                crate::network::phones_changed(&shared);
                 if matches!(followed, Ok(true)) {
                     crate::log::out(format!("  wireguard now serves {} peer(s)", core.peers().len()));
                 }
@@ -527,26 +564,40 @@ pub async fn serve(socket: UdpSocket, core: Arc<WgCore>, shared: Arc<Shared>) ->
     loop {
         match stack.accept().await.map_err(|e| anyhow!("{e}"))? {
             IpStackStream::Tcp(tcp) => {
-                let Some((peer, removed)) = core.owner(tcp.local_addr().ip()) else { continue };
+                let Some((peer, line, removed)) = core.owner(tcp.local_addr().ip()) else { continue };
                 if tcp.peer_addr().port() == 53 {
                     tokio::spawn(until_removed(removed, dns_tcp(tcp, resolver(), shared.clone())));
                     continue;
                 }
                 let client = Client { source: tcp.local_addr().ip(), wireguard_peer: Some(peer), port: None };
-                let work = tcp_stream(tcp, shared.clone(), client);
+                let SocketAddr::V4(to) = tcp.peer_addr() else { continue }; // the tunnel lets no IPv6 in
+                let open = line.opened((tcp.local_addr().port(), to), tcp.first_byte());
+                let work = crate::begun::stepped(open.clone(), tcp_stream(tcp, line, open, shared.clone(), client.clone()));
+                let shared = shared.clone();
                 tokio::spawn(async move {
-                    if let Some(Err(e)) = until_removed(removed, work).await {
-                        crate::log::err(format!("wireguard tcp: {e:#}"));
+                    match until_removed(removed, work).await {
+                        Some(None) => closed_with_its_line(&shared, &client, to),
+                        Some(Some(Err(e))) => crate::log::err(format!("wireguard tcp: {e:#}")),
+                        _ => {}
                     }
                 });
             }
             IpStackStream::Udp(udp) if udp.peer_addr().port() == 53 => {
-                let Some((_, removed)) = core.owner(udp.local_addr().ip()) else { continue };
+                let Some((_, _, removed)) = core.owner(udp.local_addr().ip()) else { continue };
                 tokio::spawn(until_removed(removed, dns(udp, resolver, shared.clone())));
             }
             _ => {} // other UDP (QUIC) and ICMP are dropped: apps fall back to TCP
         }
     }
+}
+
+/// Nobody asked for this one to end: its row says why it did.
+fn closed_with_its_line(shared: &Shared, client: &Client, to: SocketAddrV4) {
+    let host = shared.names.host(IpAddr::V4(*to.ip())).flatten().unwrap_or_else(|| to.ip().to_string());
+    let reason = "closed: the phone's bad line was over, and 15 seconds later not all had come of what it had begun here";
+    let session = shared.pick(client, None);
+    let flow = NewFlow { host, port: (to.port() != 443).then_some(to.port()), outcome: "abandoned".into(), reason: Some(reason.into()), phone: shared.own_phone(client, session), ..Default::default() };
+    shared.record(session, flow, std::time::Instant::now());
 }
 
 /// `work`, unless its phone is removed first: then it is dropped, and its connections with it.
@@ -624,7 +675,7 @@ async fn dns_tcp(mut phone: impl AsyncRead + AsyncWrite + Unpin, resolver: Socke
     }
 }
 
-async fn tcp_stream(mut phone: ipstack::IpStackTcpStream, shared: Arc<Shared>, client: Client) -> Result<()> {
+async fn tcp_stream(mut phone: ipstack::IpStackTcpStream, line: Arc<Line>, open: Arc<Open>, shared: Arc<Shared>, client: Client) -> Result<()> {
     let started = Instant::now();
     let dst = phone.peer_addr();
     if dst == SocketAddr::from((SERVER_IP, 80)) {
@@ -653,6 +704,7 @@ async fn tcp_stream(mut phone: ipstack::IpStackTcpStream, shared: Arc<Shared>, c
     if dst.port() == 853 {
         return Ok(()); // refuse DNS over TLS fast: phones fall back to plain DNS through the tunnel
     }
+    let phone = line.narrowed(phone, open, ipstack::IpStackTcpStream::set_max_unacked_bytes);
     route_stream(phone, dst, shared, client, started).await
 }
 
@@ -663,7 +715,7 @@ where
     S: AsyncRead + AsyncWrite + proxy::Linger + Unpin + Send + 'static,
 {
     let _open = shared.hold();
-    let visit = shared.devices.visit(&client);
+    let visit = shared.devices.visit(&client).on(phone.open());
     // Peek: a CONNECT (a Wi-Fi HTTP proxy still set on the phone) and/or a TLS ClientHello, read until either is
     // whole (a hello split across packets is still read for its name), within a size and time bound.
     let mut head = read_head(&mut phone, Vec::new()).await?;
@@ -681,8 +733,9 @@ where
         // Not given out by this run: nobody knows any more where the app pointed. Its hello may say one name for another server.
         let Some(known) = given else {
             let reason = "it goes to an address that the phone got before zesty-fault-proxy was restarted: the app has to look the host up again";
-            let flow = crate::flows::NewFlow { host: dst.ip().to_string(), port: (port != 443).then_some(port), outcome: "refused".into(), reason: Some(reason.into()), ..Default::default() };
-            shared.record(shared.pick(&client, None), flow, started);
+            let session = shared.pick(&client, None);
+            let flow = NewFlow { host: dst.ip().to_string(), port: (port != 443).then_some(port), outcome: "refused".into(), reason: Some(reason.into()), phone: shared.own_phone(&client, session), ..Default::default() };
+            shared.record(session, flow, started);
             return Ok(());
         };
         host = Some(known);
@@ -943,8 +996,37 @@ mod tests {
             timeout(Duration::from_secs(2), routed).await.expect("closed").unwrap().unwrap();
             let row = only_flow(&shared);
             assert!(row.outcome == "refused" && row.reason.as_deref().is_some_and(|r| r.contains("before zesty-fault-proxy was restarted")), "{row:?}");
+            assert_eq!((row.host.as_str(), row.port), ("198.19.255.255", Some(to.port())));
         }
         assert_eq!(received(&backend).await, None);
+    }
+
+    /// Whatever became of it, a row of a phone in its own session is that phone's: a bad line is named only there.
+    #[tokio::test]
+    async fn a_row_without_a_request_is_the_phones_too() {
+        let ca = Arc::new(crate::ca::Ca::from_pem(&crate::ca::generate_pem("wg own rows test CA").unwrap()).unwrap());
+        let scope = rama::graceful::Scope::new();
+        for (dst, says) in [(Some(Ipv4Addr::new(198, 19, 255, 255)), "before zesty-fault-proxy was restarted"), (Some(Ipv4Addr::LOCALHOST), "but it goes to 127.0.0.1"), (None, "")] {
+            let shared = shared_by(TARGET, ca.clone(), proxy::ProxyConfig::default(), &scope);
+            let its = crate::sessions::ClientMatch { wireguard_peer: Some("pixel".into()), ..Default::default() };
+            shared.sessions.lock().unwrap().create("mine", its, &crate::rules::parse(TARGET).unwrap(), None, Instant::now()).unwrap();
+            if let Some(dst) = dst {
+                let (mut client, routed) = phone_on(&shared, (dst, 443).into());
+                client.write_all(&tls_hello("api.example.com")).await.unwrap();
+                timeout(Duration::from_secs(5), routed).await.expect("closed").unwrap().unwrap();
+            } else {
+                // An upload that the app breaks off.
+                let to = look_up(&shared, "api.example.com", [203, 0, 113, 5]).await;
+                let (client, _) = phone_on(&shared, (to, 443).into());
+                let mut tls = timeout(Duration::from_secs(5), handshake_as(&shared.ca, client, "api.example.com")).await.unwrap().expect("decrypted");
+                tls.write_all(b"POST /pay HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 9\r\n\r\npart").await.unwrap();
+                tls.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let rows = || shared.sessions.lock().unwrap().get("mine").unwrap().flows.list();
+            let row = timeout(Duration::from_secs(5), async { loop { if let Some(r) = rows().pop() { break r } tokio::time::sleep(Duration::from_millis(20)).await } }).await.expect("a row");
+            assert!(row.phone && row.outcome == if dst.is_some() { "refused" } else { "abandoned" } && row.reason.unwrap_or_default().contains(says), "{dst:?}");
+        }
     }
 
     #[test]

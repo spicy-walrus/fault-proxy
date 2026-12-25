@@ -14,6 +14,7 @@ use anyhow::Result;
 use rama::tls::rustls::dep::rustls;
 use serde::{Deserialize, Serialize};
 
+use crate::begun::{Asked, Open};
 use crate::device;
 use crate::proxy::Shared;
 use crate::sessions::Client;
@@ -99,6 +100,9 @@ pub struct Device {
     /// This phone has not connected since the daemon started, and its settings as saved here lead to an address this machine doesn't have.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old_address: Option<OldAddress>,
+    /// This phone's line is bad on purpose, or ending. Absent: it isn't, or the daemon is older and doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<crate::network::NetworkReply>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -181,9 +185,26 @@ impl Facts {
 pub struct Visit {
     row: Arc<Mutex<Facts>>,
     opened: Instant,
+    /// On a phone's line: what is under way on it.
+    open: Option<Arc<Open>>,
 }
 
 impl Visit {
+    pub fn on(mut self, open: Option<Arc<Open>>) -> Self {
+        self.open = open;
+        self
+    }
+
+    /// It is passed on unread from now on.
+    pub fn unread(&self) {
+        self.open.iter().for_each(|o| o.unread());
+    }
+
+    /// A request was read, and isn't judged before the result is dropped.
+    pub fn asks(&self) -> Option<Asked> {
+        self.open.as_ref().map(|o| o.asks())
+    }
+
     pub fn decrypted(&self, host: &str) {
         if let Ok(mut f) = self.row.lock() {
             note(&mut f.decrypted, Fact { opened: self.opened, at: Instant::now(), host: host.into(), alert: None });
@@ -250,7 +271,7 @@ impl Seen {
     pub fn visit(&self, client: &Client) -> Visit {
         let now = Instant::now();
         let fresh = || Arc::new(Mutex::new(Facts { open: vec![], connected: now, last: now, decrypted: vec![], failed: vec![] }));
-        let (Some(way), Ok(mut rows)) = (Way::of(client), self.rows.lock()) else { return Visit { row: fresh(), opened: now } };
+        let (Some(way), Ok(mut rows)) = (Way::of(client), self.rows.lock()) else { return Visit { row: fresh(), opened: now, open: None } };
         if !rows.contains_key(&way) && rows.len() >= KEEP {
             // The one quiet for longest, an open one only when all are.
             let oldest = rows.iter().min_by_key(|(_, r)| r.lock().map_or((true, now), |f| (!f.open.is_empty(), f.last))).map(|(w, _)| w.clone());
@@ -261,7 +282,7 @@ impl Seen {
             (f.connected, f.last) = (now, now);
             f.open.push(now);
         }
-        Visit { row, opened: now }
+        Visit { row, opened: now, open: None }
     }
 
     /// A port has a new owner: what came by it before was somebody else's.
@@ -279,7 +300,7 @@ impl Seen {
 
 impl Device {
     fn new(id: String, kind: DeviceKind, port: Option<u16>) -> Self {
-        Self { id, kind, names: vec![], session: None, port, shared: false, ca_placed: false, attached_earlier: false, open_connections: 0, handshake_ms_ago: None, connected_ms_ago: None, decrypted: None, handshake_failed: None, old_address: None }
+        Self { id, kind, names: vec![], session: None, port, shared: false, ca_placed: false, attached_earlier: false, open_connections: 0, handshake_ms_ago: None, connected_ms_ago: None, decrypted: None, handshake_failed: None, old_address: None, network: None }
     }
 
     /// Fill in what was seen on connections opened `since` this device got its way in: an earlier one is another's, however
@@ -356,6 +377,7 @@ pub async fn list(shared: &Shared, main: SocketAddr, now: Instant) -> Result<Vec
         .collect();
     owners.extend(simulator.map(|(port, since)| (Device { names: shared.simulator.names(), ..Device::new("simulator".into(), DeviceKind::Simulator, Some(port)) }, Some(since), None)));
 
+    let mut lines = crate::network::phones(shared); // before the sessions are locked
     let sessions = shared.sessions.lock().map_err(|_| anyhow::anyhow!("sessions lock poisoned"))?;
     // Once, not for every row: requests wait for this lock.
     let live: BTreeSet<u16> = sessions.iter().filter_map(|s| s.client.port).chain([main.port()]).collect();
@@ -370,7 +392,7 @@ pub async fn list(shared: &Shared, main: SocketAddr, now: Instant) -> Result<Vec
         };
         let session = sessions.pick(&Client { source: p.address.into(), wireguard_peer: Some(p.name.clone()), port: None }, None);
         let handshake_ms_ago = handshake.map(|t| ms(now.saturating_duration_since(t)));
-        out.push(Device { session: Some(session), handshake_ms_ago, ..device.saw(rows.get(&Way::Peer(p.name.clone())), Some(since), now) });
+        out.push(Device { session: Some(session), handshake_ms_ago, network: lines.remove(&p.name), ..device.saw(rows.get(&Way::Peer(p.name.clone())), Some(since), now) });
     }
     let ports: Vec<Option<u16>> = owners.iter().map(|(d, ..)| d.port).collect();
     for (device, since, attached) in owners {

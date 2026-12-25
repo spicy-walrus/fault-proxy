@@ -1115,6 +1115,74 @@ fn at_a_terminal_a_guess_is_armed_only_after_a_yes() {
     });
 }
 
+/// With a phone that the daemon serves; none has to be connected.
+#[test]
+fn a_phones_line_is_made_bad_and_good_again_from_the_command_line() {
+    let tmp = tempfile::tempdir().expect("home");
+    let home = tmp.path().canonicalize().expect("path");
+    let port = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind").local_addr().expect("addr").port().to_string();
+    with_daemon_at(&home, &["--wireguard", "--wg-port", &port], |run, addr| {
+        let rules = home.join("pay.yaml");
+        std::fs::write(&rules, "version: 1\nallow_writes: [{ method: POST, path: /pay }]\n").expect("rules");
+        assert!(run(&["wg", "peer", "add", "pixel", "--endpoint", "192.0.2.1"]).status.success());
+        assert!(run(&["session", "new", "app", "--peer", "pixel", "--rules", rules.to_str().expect("path")]).status.success());
+        let network = |words: &[&str]| run(&[&["--session", "app", "network"], words].concat());
+        assert_eq!(printed(&network(&[]))["line"], "off");
+        // Before it is too late: a lift is over in 10 seconds.
+        let help = String::from_utf8_lossy(&network(&["--help"]).stdout).split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(fault_proxy::network::HEED.iter().all(|h| help.contains(h)), "{help}");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let slow = loop {
+            let out = network(&["slow", "--for", "60"]); // the daemon looks for new phones four times a second
+            if out.status.success() || std::time::Instant::now() > until {
+                break out;
+            }
+        };
+        assert_eq!((&printed(&slow)["line"], &printed(&slow)["left_secs"]), (&"slow".into(), &60.into()), "{slow:?}");
+        // What matters most comes first, and the way out last.
+        let mut rest = &stderr(&slow)[..];
+        for said in ["Leave WireGuard on", "Keep mobile data off", "Don't pay or send anything with its other apps", "WARNING: This session lets some writes through", "To end it now: zesty-fault-proxy --session app network off"] {
+            rest = rest.split_once(said).unwrap_or_else(|| panic!("{said:?} is missing, or not in its place: {slow:?}")).1;
+        }
+        assert!(!stderr(&slow).contains("10 seconds"));
+        let twice = network(&["lift"]);
+        assert!(twice.status.code() == Some(3) && stderr(&twice).split_once("Leave WireGuard on").expect("said before the line, whatever becomes of it").1.contains("has a bad line already"), "{twice:?}");
+        assert_eq!(printed(&network(&[]))["line"], "slow");
+        // Where somebody looks who wonders why the app is slow.
+        assert_eq!(printed(&run(&["status"]))["health"]["bad_lines"], serde_json::json!(["app"]));
+        let devices = printed(&run(&["device", "list"]));
+        assert_eq!((&devices["devices"][0]["id"], &devices["devices"][0]["network"]["line"]), (&"wireguard:pixel".into(), &"slow".into()), "{devices}");
+        assert!(devices["devices"][0]["network"]["by"].is_string(), "the command line says who it is: {devices}");
+        // Without adb: it would ask the phones that are plugged into this machine.
+        let doctor = || {
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy")).arg("doctor").env_clear().env("PATH", "/nowhere").env("HOME", &home).env("FAULT_PROXY_HOME", &home).env("FAULT_PROXY_CONTROL", addr).output().expect("run doctor");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let said = doctor();
+        assert!(said.contains("This phone's line is bad on purpose.") && said.contains("zesty-fault-proxy --session app network off"), "{said}");
+        let off = network(&["off"]);
+        assert!(printed(&off)["line"] == "off" && stderr(&off).is_empty(), "{off:?}");
+        assert!(!doctor().contains("bad on purpose") && printed(&run(&["status"]))["health"]["bad_lines"] == serde_json::json!([]));
+        let lift = network(&["lift"]);
+        assert!(printed(&lift)["line"] == "lift" && stderr(&lift).contains("how the app bears those 10 seconds"), "{lift:?}");
+        for wrong in [&["lift", "--for", "5"][..], &["off", "--for", "5"], &["slow", "--for", "0"], &["slow", "--for", "601"], &["--for", "5"], &["train"]] {
+            assert_eq!(network(wrong).status.code(), Some(2), "{wrong:?}");
+        }
+        for (to, heed) in [("on", true), ("off", false)] {
+            let said = String::from_utf8_lossy(&run(&["agents", "slow-phones", to]).stdout).into_owned();
+            assert_eq!(fault_proxy::network::HEED.iter().all(|h| said.contains(h)), heed, "{said}");
+        }
+        let elsewhere = run(&["network", "slow"]);
+        assert!(!elsewhere.status.success() && stderr(&elsewhere).contains("`throttle`"), "a session without a phone: {elsewhere:?}");
+    });
+    let older = home.join("older");
+    std::fs::create_dir_all(&older).expect("dir");
+    let (addr, seen) = stub_daemon(|_, _| r#"{"features":["devices"]}"#.into());
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zesty-fault-proxy")).args(["network", "slow"]).env("FAULT_PROXY_HOME", &older).env("FAULT_PROXY_CONTROL", &addr).env("FAULT_PROXY_SECRET", "x").output().expect("run");
+    assert!(!out.status.success() && stderr(&out).contains("knows no bad line"), "{out:?}");
+    assert_eq!(*seen.lock().expect("log"), ["GET /v1/health"]);
+}
+
 #[test]
 fn removing_a_phone_names_the_session_that_stays_for_the_next_one_of_that_name() {
     let tmp = tempfile::tempdir().expect("home");

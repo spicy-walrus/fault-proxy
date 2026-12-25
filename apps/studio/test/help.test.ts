@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Place } from "../src/devices.ts";
-import { hangUp, seen, strayed } from "../src/help.ts";
+import { astray, hangUp, seen, strayed } from "../src/help.ts";
 import { ways, type Guide } from "../src/setup.ts";
 
 const place = (more: Partial<Place> = {}): Place => ({ session: "default", names: [], kind: "port", on: false, seen_ms: null, read_ms: null, hung: null, attached_earlier: false, old_address: null, ...more });
@@ -31,8 +31,15 @@ test("a phone that never came gets the address to change, only as a perhaps: wha
   const phone = place({ kind: "wireguard", names: ["jos-iphone"], old_address: { was: "192.168.7.5:51821", now: "192.168.7.9:51821" } });
   assert.deepEqual(strayed([jo, phone]), [{
     what: "jos-iphone hasn’t connected since zesty started.",
-    why: "The settings saved for it on this Mac lead to 192.168.7.5:51821, an address that this Mac doesn’t have. If its WireGuard app says that too, change only the Endpoint there to 192.168.7.9:51821, or to the port of --wg-port if zesty runs with another one now. No key has to be typed. With a VPN on, use this Mac’s Wi-Fi address instead.",
+    why: "The settings saved for it on this Mac lead to 192.168.7.5:51821, an address that this Mac doesn’t have. If its WireGuard app says that too, change only the Endpoint there to 192.168.7.9:51821, or to the port of --wg-port if zesty runs with another one now. No key has to be typed. With a VPN on, use this Mac’s Wi-Fi address instead. If it is already right there, or the phone is just off, nothing is wrong: this goes away once it connects.",
   }]);
+});
+
+test("beside the devices one line names the phones that may look in the wrong place, and leads to the first one's session", () => {
+  const phone = (name: string, session: string | null) => place({ kind: "wireguard", names: [name], session, old_address: { was: "192.168.7.5:51821", now: "192.168.7.9:51821" } });
+  assert.equal(astray([jo]), undefined, "one that has connected, or whose settings fit");
+  assert.deepEqual(astray([jo, phone("jos-iphone", "a")]), { says: "jos-iphone hasn’t connected since zesty started, and may look for this Mac at an old address.", session: "a" });
+  assert.deepEqual(astray([phone("x", null), phone("y", "b"), phone("z", "c")]), { says: "x, y and z haven’t connected since zesty started, and may look for this Mac at an old address.", session: "b" }, "x is nowhere yet");
 });
 
 const hung = { host: "api.example.com", ms: 125_000, refused: false };

@@ -1,10 +1,11 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import type { Flow, FlowExplained } from "../../../adapters/npm/src/contract.ts";
-  import { MAYBE, holds, promise, template, type Armed, type Check, type Fault, type Problem, type Wanted } from "./fault.ts";
+  import { BUSY, MAYBE, holds, promise, template, type Armed, type Check, type Fault, type Problem, type Wanted } from "./fault.ts";
   import Icon from "./Icon.svelte";
   import { STATUSES } from "./flows.ts";
   import { isSocket } from "./socket.ts";
+  import { alter } from "./waits.svelte.ts";
 
   interface Props {
     /** One with a method and a path. */
@@ -20,6 +21,7 @@
   const WHY: Record<Problem, string> = {
     ended: "This session has ended, so nothing can be armed in it.",
     refused: "zesty refused this, so nothing was armed. Check the path: it starts with /, {id} stands for one part, and ** at the end for the rest.",
+    busy: BUSY,
     unsure: MAYBE,
   };
 
@@ -66,7 +68,7 @@
     busy = true;
     problem = undefined;
     try {
-      const armed = await invoke<Armed>("arm", { session, flow: id, wanted });
+      const armed = await alter<Armed>("arm", { session, flow: id, wanted });
       onarmed(armed);
     } catch (why) {
       problem = why as Problem;
@@ -208,14 +210,14 @@
     border-radius: 50%;
   }
   input[type="radio"]:checked {
-    border: 5px solid var(--brand);
+    border: 5px solid var(--edge);
     background: var(--text);
   }
   input[type="text"] {
     box-sizing: border-box;
     width: 100%;
     min-height: 30px;
-    border: 1px solid var(--line);
+    border: 1px solid var(--muted);
     border-radius: 8px;
     padding: 0 10px;
     background: var(--win);
@@ -223,7 +225,7 @@
     font: 13px "JetBrains Mono", ui-monospace, monospace;
   }
   .will {
-    border-left: 3px solid var(--brand);
+    border-left: 3px solid var(--edge);
     padding-left: 12px;
     overflow-wrap: anywhere;
   }

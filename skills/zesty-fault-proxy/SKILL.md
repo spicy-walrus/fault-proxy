@@ -5,7 +5,7 @@ description: Make chosen HTTPS requests from a phone, emulator, simulator, brows
 
 # zesty-fault-proxy
 
-This describes **0.6.0**: check `zesty-fault-proxy --version`. An older one lacks some of it: `zesty-fault-proxy --help` says what it has.
+This describes **0.7.0**: check `zesty-fault-proxy --version`. An older one lacks some of it: `zesty-fault-proxy --help` says what it has.
 
 It is a local HTTPS proxy with rules. A device reaches it as its HTTP proxy or over WireGuard. It decrypts only the **target** hosts (the device
 must trust its CA) and passes everything else on unread. Over WireGuard, with an app that looks names up
@@ -24,6 +24,7 @@ The MCP tool first, then the command. Commands act on `--session S`, MCP tools o
 | An error | `fail` with `what: error` | `zesty-fault-proxy fail GET /v1/bills 503` |
 | Slow | `fail` with `what: slow` | `zesty-fault-proxy fail GET /v1/bills slow 3` |
 | No connection | `fail` with `what: no-connection` | `zesty-fault-proxy fail no-connection` |
+| The whole phone on a bad network (from 0.7, over WireGuard) | `network`, in a session you made for that phone, once the person lets agents do that. Its reply says what to tell the person: do, at once. Arm before it; then `flows_list`, `verify` | `zesty-fault-proxy --session S network slow`, `zesty-fault-proxy --session S network lift` |
 | A lost WebSocket (from 0.6) | `fail` with `what: cut`, or `websocket_cut` for one that is open now | `zesty-fault-proxy fail /live cut 3`, `zesty-fault-proxy cut ID` |
 | A failed payment, an ended login, an empty list | `fail` with `what: payment`, `login` or `empty-list` | `zesty-fault-proxy fail payment /v1/payments`, `zesty-fault-proxy fail login`, `zesty-fault-proxy fail empty-list /v1/bills bills` |
 | A made-up answer | `mock_response` | `zesty-fault-proxy arm FILE`, with `respond` |
@@ -32,7 +33,7 @@ The MCP tool first, then the command. Commands act on `--session S`, MCP tools o
 | Keep answers for that, before the app asks | `capture_set` | `zesty-fault-proxy capture on` |
 | What did the app ask? | `flows_list` | `zesty-fault-proxy flows`, or live: `zesty-fault-proxy flows --follow` |
 | Was my fault served? | `wait_for_flow` with the id that `fail` gave as `rule`, and its `outcome` | `zesty-fault-proxy wait-flow --rule ID --status 503` |
-| Why did a rule (not) match? | `rules_explain` with `flow` | `zesty-fault-proxy rules explain --flow ID` |
+| What would the rules armed now do with a request, and why? Which one answered it stands in the flow | `rules_explain` with `flow` | `zesty-fault-proxy rules explain --flow ID` |
 | Undo one, or all (a check: `rule_disarm` with `check`, `zesty-fault-proxy disarm --check NAME`) | `rule_disarm`, `rule_disarm_all` | `zesty-fault-proxy disarm ID`, `zesty-fault-proxy disarm --all`. Refused where a write may be real afterwards: give the person the command with `--anyway`, to run themselves |
 | What is armed, by whom, and may a write be real once it is undone (`if_undone`)? | `rule_list` | `zesty-fault-proxy rules armed` |
 | Show the person something in the desktop app | `show` with a `flow` or a `search` | |
@@ -40,10 +41,12 @@ The MCP tool first, then the command. Commands act on `--session S`, MCP tools o
 | Finish | `verify`, `session_end` | `zesty-fault-proxy verify`, `zesty-fault-proxy session end S` |
 | Keep a record of the run | `session_create` with `save_run`, `session_end` with its `run_id`; `runs_list`, `run_get` | `zesty-fault-proxy session new S --save-run`, `zesty-fault-proxy session end S --run-id ID`; `zesty-fault-proxy runs list` |
 
-**Two things only the person can allow, and both are off at first:** letting a write through to the real API (`allow_writes`, or undoing what holds one back),
-and reading the values in an app's answers. A tool that refuses says what to tell them. Never turn it on yourself (`zesty-fault-proxy agents`), nor run the command that it names for them.
+**Three things only the person can allow, and all are off at first:** letting a write through to the real API (`allow_writes`, or undoing what holds one back),
+reading the values in an app's answers, and making a phone's line bad (`network`). A tool that refuses says what to tell them. Never turn it on yourself (`zesty-fault-proxy agents`), nor run the command that it names for them.
+**You undo, reset and end only what agents made over MCP.** A person's rule, check or session is refused: tell them, with the command it names. To count from now on in their session, take a `flow_mark`.
+What you made with a command counts as a person's: end it the way you made it. The commands would take away anything, so look at `by` first.
 **The commands here don't ask: the same holds for you there.** A session with `allow_writes`, `--anyway` and a kept answer are for the person: give them the command.
-To see what an app does when a write fails or its answer is lost, neither is needed: `fail` ends it before the API.
+To see what an app does when a write fails or its answer is lost, none of them is needed: `fail` ends it before the API.
 
 ## The loop
 
@@ -77,7 +80,7 @@ an error (`fail` with `what: error`), a cut connection (`what: no-connection`), 
 | Browser in a test | Its proxy set to the session's port |
 | Cloud devices, the CA per platform | `docs/testable-apps.md` in the repository |
 
-The CA: `http://fault-proxy.test/` through the proxy, `http://10.66.0.1/ca.crt` over WireGuard, or `zesty-fault-proxy ca export FILE`. **Trusting it on a device is its
+The CA: `http://fault-proxy.test/` through the proxy, `http://10.66.0.1/ca.crt` over WireGuard, or `zesty-fault-proxy ca export FILE`. All three are DER, for devices; curl, Node and Python want PEM: `zesty-fault-proxy ca export --pem FILE`. **Trusting it on a device is its
 owner's decision:** ask, and never do it on a personal phone unprompted. On Android, an app's debug build must also allow user CAs.
 
 ## Rules
@@ -126,6 +129,6 @@ Run `doctor`, then `devices_list`. Is the proxy or tunnel on? Is the host a targ
 WireGuard, plain `http` to a target is closed.
 
 From 0.6 a WebSocket on a target is one flow with the method `WEBSOCKET`. The server's messages arrive; the app's first one is `blocked` unless `allow_writes` has
-an entry with `method: WEBSOCKET` and its path (the flow's `reason` has the line). No expectation sees what is sent over it: `verify` then says so in `unchecked`, which you pass on.
+an entry with `method: WEBSOCKET` and its path (the flow's `reason` has the line). No expectation sees what is sent over it: `verify` then says so in `unchecked`, which you pass on. From 0.7 on it also says there when the phone's line was bad on purpose in this run.
 **To prove that the app comes back** after a cut, take a `flow_mark`, make the app open its socket, and wait twice with that mark as `after`: for the outcome `failed:cut`, then for
 `websocket-open`. The second one must be a newer flow than the first: compare the ids. An app that is `blocked` and comes back stays one flow, with `tries`.

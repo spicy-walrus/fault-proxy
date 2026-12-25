@@ -23,7 +23,7 @@ export const cannotSay = (counts: Count[]) => !counts.length || counts.some(c =>
 
 /** What agents may do that can do harm. Off until a person allows it. */
 export interface Agents {
-  id: "allow_writes" | "read_answers";
+  id: "allow_writes" | "read_answers" | "slow_phones";
   on: boolean;
 }
 
@@ -47,10 +47,18 @@ export const MAY = {
     ask: "Agents can then read what your API answered, with the names and amounts in it. It leaves this computer with them. Only fields with a private-sounding name stay hidden.",
     words: { title: "Let agents read answers?", no: "Keep it off", yes: "Let them" },
   },
+  slow_phones: {
+    name: "Agents may make a phone’s line bad",
+    on: "zesty’s tools for agents can make a phone slow, or stop its line for 10 seconds. The whole phone has it: what its other apps send again can arrive twice, such as a payment.",
+    off: `Off: zesty’s tools for agents refuse to make a phone’s line bad. ${TERMINAL}`,
+    missing: "", // one that doesn't say can't do it for anybody
+    ask: "Agents can then make a phone slow, or stop its line for 10 seconds. The whole phone has it: what its other apps send again can arrive twice, such as a payment.",
+    words: { title: "Let agents make a line bad?", no: "Keep it off", yes: "Let them" },
+  },
 };
 
 /** What this zesty didn't say that agents may. "" when it said it all. The MCP server says it in the same words (src/mcp.rs). */
 export function unsaid(agents: Agents[]): string {
-  const missing = Object.entries(MAY).filter(([id]) => !agents.some(a => a.id === id)).map(([, may]) => may.missing);
+  const missing = Object.entries(MAY).filter(([id, may]) => may.missing && !agents.some(a => a.id === id)).map(([, may]) => may.missing);
   return missing.length ? `This zesty didn’t say whether agents may ${missing.join(" or ")}. One before 0.6 has no switch for it, and tools for agents of that age ask nobody.` : "";
 }

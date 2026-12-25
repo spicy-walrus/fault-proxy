@@ -1,5 +1,6 @@
 import type { Count, RunHeader, SavedFlow, SavedRule, SavedRun } from "../../../adapters/npm/src/contract.ts";
 import { template } from "./fault.ts";
+import { mark } from "./line.ts";
 
 const n = (count: number, what: string, more = `${what}s`) => `${count.toLocaleString("en")} ${count === 1 ? what : more}`;
 
@@ -12,6 +13,10 @@ const sockets = (h: RunHeader) => `messages over ${n(h.talked ?? 0, "WebSocket")
 
 /** What the verdict says nothing of, though it may be the payment that a check is for. Empty: there is nothing. */
 export const talked = (h: RunHeader) => h.talked ? `The app sent ${sockets(h).replace("WebSocket", "allowed WebSocket")}, and no check sees those.` : "";
+
+/** That the phone's line was bad, which no verdict says. Empty: it wasn't, or the run is from before 0.7, and doesn't say. */
+export const onBadLine = (h: RunHeader) =>
+  h.bad_line_secs === undefined ? "" : `The phone’s line was bad on purpose for ${h.bad_line_secs} s of this run, and ${n(h.on_bad_line ?? 0, "request")} met it. What the app gave up on before it reached zesty is in no check.`;
 
 /** What there was: only what zesty read is a request. */
 export function counted(h: RunHeader, flows?: SavedFlow[]): string {
@@ -108,10 +113,11 @@ export function ticket(run: SavedRun): string {
     [
       ...[...failed, ...checks.filter(c => c.passed)].map(c => `${c.passed ? "passed" : "FAILED"}  ${c.name.replace(/\s+/g, " ")}: wanted ${wanted(c.expected, c.within_ms)}, was ${c.count}`),
       ...(checks.length && h.talked ? [talked(h)] : []),
+      ...(onBadLine(h) ? [onBadLine(h)] : []),
       ...(checks.length && passed !== 0 ? ["The checks know nothing of what zesty didn't read."] : []),
     ],
     rules.map(r => `${armed(r, false)} Used ${n(r.hits, "time")}.`),
-    [...shown.map(f => `${since(f.at_ms)}  ${f.method ?? "—"} ${template(path(f, rules, flows))}  ${f.status ?? "no answer"}  ${f.outcome}`), ...(rest ? [`${shown.length ? "and " : ""}${rest}`] : [])],
+    [...shown.map(f => `${since(f.at_ms)}  ${f.method ?? "—"} ${template(path(f, rules, flows))}  ${f.status ?? "no answer"}  ${f.outcome}${f.network ? `, ${mark(f.network)}` : ""}`), ...(rest ? [`${shown.length ? "and " : ""}${rest}`] : [])],
     ["What went over the network, as zesty saw it. It can't tell what the screen showed."],
   ];
   return blocks.filter(b => b.length).map(b => b.join("\n")).join("\n\n");

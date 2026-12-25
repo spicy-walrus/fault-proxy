@@ -1,4 +1,5 @@
 import { apple, type Place } from "./devices.ts";
+import { and } from "./reads.ts";
 import type { Guide } from "./setup.ts";
 
 /** What zesty has seen of the device a guide is for. `tick`: it was that very one, and no other could be meant. */
@@ -52,8 +53,15 @@ export function hangUp(places: Place[]): HangUp | undefined {
 /** The phones that never came, perhaps because this computer has another address now. Only the settings saved here are known: the phone's may have been changed since. */
 export const strayed = (places: Place[]) => places.flatMap(p => p.old_address ? [{
   what: `${p.names[0] ?? "A phone"} hasn’t connected since zesty started.`,
-  why: `The settings saved for it on this Mac lead to ${p.old_address.was}, an address that this Mac doesn’t have. If its WireGuard app says that too, change only the Endpoint there to ${p.old_address.now}, or to the port of --wg-port if zesty runs with another one now. No key has to be typed. With a VPN on, use this Mac’s Wi-Fi address instead.`,
+  why: `The settings saved for it on this Mac lead to ${p.old_address.was}, an address that this Mac doesn’t have. If its WireGuard app says that too, change only the Endpoint there to ${p.old_address.now}, or to the port of --wg-port if zesty runs with another one now. No key has to be typed. With a VPN on, use this Mac’s Wi-Fi address instead. If it is already right there, or the phone is just off, nothing is wrong: this goes away once it connects.`,
 }] : []);
+
+/** The same in one line, for beside the devices, and the session whose page says more. */
+export function astray(places: Place[]): { says: string; session: string } | undefined {
+  const lost = places.filter(p => p.old_address);
+  const session = lost.find(p => p.session !== null)?.session;
+  return session ? { says: `${and(lost.map(p => p.names[0] ?? "A phone"))} ${lost.length > 1 ? "haven’t" : "hasn’t"} connected since zesty started, and may look for this Mac at an old address.`, session } : undefined;
+}
 
 /** What can be said of the certificate, and what to do about it. */
 function trust({ kind, names, read_ms }: Place): string {

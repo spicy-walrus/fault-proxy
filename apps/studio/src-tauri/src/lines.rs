@@ -3,6 +3,7 @@
 use fault_proxy::har::share_path;
 use serde_json::Value;
 
+use crate::BadLine;
 use crate::last::Did;
 use crate::settings::Setting;
 
@@ -36,6 +37,8 @@ pub enum Press<'a> {
     /// Agents may not do this any more. Letting them needs the window, where it says what that means.
     AgentsOff(&'a str),
     Undo { session: &'a str, arm: u64, rule: &'a str },
+    /// End a phone's bad line: this very one.
+    EndLine { session: &'a str, id: u64 },
     Flow { session: &'a str, started: u64, flow: u64 },
 }
 
@@ -60,6 +63,10 @@ impl<'a> Press<'a> {
                     let (session, arm, rule) = (parts.next()?, parts.next()?, parts.next()?);
                     Self::Undo { session, arm: arm.parse().ok()?, rule }
                 }
+                ("line", line) => {
+                    let (session, id) = line.split_once(':')?;
+                    Self::EndLine { session, id: id.parse().ok()? }
+                }
                 _ => return None,
             },
         })
@@ -73,9 +80,12 @@ pub struct Fault {
     arm: u64,
     says: String,
     by: Option<String>,
+    /// zesty's own mark that an agent armed it.
+    agent: bool,
 }
 
-/// Whether this label is what the program of an agent calls itself: none of ours. A script with a label of its own passes for one.
+/// Whether this label is what the program of an agent calls itself: none of ours. A script with a label of its own passes for one. zesty marks what
+/// agents made since 0.7, but one whose tools are older sends no mark, and is not to be missed.
 pub fn is_agent(by: &str) -> bool {
     !["command line", "rules file", "npm", crate::NAME].contains(&by)
 }
@@ -83,7 +93,7 @@ pub fn is_agent(by: &str) -> bool {
 impl Fault {
     /// This very arming, if an agent did it.
     pub fn by_agent(&self) -> Option<String> {
-        self.by.as_deref().is_some_and(is_agent).then(|| format!("armed {}", self.arm))
+        (self.agent || self.by.as_deref().is_some_and(is_agent)).then(|| format!("armed {}", self.arm))
     }
 
     /// A rule of `GET /v1/sessions/{id}`. None: it is used up, or no rule.
@@ -91,7 +101,7 @@ impl Fault {
         let text = |key: &str| rule[key].as_str().map(str::to_string);
         let id = text("id")?;
         (rule["spent"] != true).then_some(())?;
-        Some(Self { session: session.into(), arm: rule["arm"].as_u64()?, says: text("says").unwrap_or_else(|| format!("The rule {id}")), rule: id, by: text("by") })
+        Some(Self { session: session.into(), arm: rule["arm"].as_u64()?, says: text("says").unwrap_or_else(|| format!("The rule {id}")), rule: id, by: text("by"), agent: rule["agent"] == true })
     }
 }
 
@@ -114,6 +124,8 @@ pub struct Now<'a> {
     pub read: &'a [String],
     pub lost: &'a [String],
     pub armed: &'a [Fault],
+    /// The phones whose line is bad on purpose.
+    pub bad: &'a [BadLine],
     /// What zesty did last, or an app that hung up on it. Those with a request can be opened.
     pub last: &'a [(String, Option<Did>)],
     /// Sessions that didn't say what is armed in them.
@@ -145,6 +157,22 @@ fn and(hosts: &[String]) -> String {
     }
 }
 
+/// Its time in whole minutes: a line that changes each second would have the menu made anew as often.
+fn bad_line(l: &BadLine) -> Line {
+    let how = match l.line.as_str() {
+        "slow" => "slow",
+        "lift" => "stopped",
+        _ => return Line::Words(safe(&format!("{}’s line is off, and zesty still finishes what it had begun", l.name))),
+    };
+    let left = match l.left_secs {
+        Some(60..) => format!(", {} min left", l.left_secs.unwrap_or_default().div_ceil(60)),
+        Some(_) => ", less than a minute left".into(),
+        None => String::new(),
+    };
+    let by = l.by.as_ref().filter(|by| *by != crate::NAME).map(|by| format!(" ({by})")).unwrap_or_default();
+    press(format!("line:{}:{}", l.session, l.id), safe(&format!("End the bad line of {}: {how}{left}{by}", l.name)))
+}
+
 pub fn lines(now: &Now) -> Vec<Line> {
     let mut lines = vec![press("show", "Show zesty Studio"), Line::Apart, Line::Words(safe(now.which)), Line::Words(safe(now.words))];
     if !now.news.is_empty() {
@@ -174,8 +202,9 @@ pub fn lines(now: &Now) -> Vec<Line> {
             lines.push(press("sheet", format!("{} more…", now.through.len() - MOST)));
         }
     }
-    if now.zesty == Zesty::Runs && !(now.armed.is_empty() && now.silent.is_empty()) {
+    if now.zesty == Zesty::Runs && !(now.armed.is_empty() && now.silent.is_empty() && now.bad.is_empty()) {
         lines.push(Line::Apart);
+        lines.extend(now.bad.iter().map(bad_line));
         for f in now.armed.iter().take(MOST) {
             let by = f.by.as_ref().filter(|by| *by != crate::NAME).map(|by| format!(" ({by})")).unwrap_or_default();
             lines.push(press(format!("undo:{}:{}:{}", f.session, f.arm, f.rule), format!("Undo: {}{}", safe(f.says.trim_end_matches('.')), safe(&by).replace('(', " ("))));
@@ -206,7 +235,7 @@ mod tests {
 
     use super::*;
 
-    const NOW: Now = Now { zesty: Zesty::Runs, which: "zesty 0.6.0 beta at 127.0.0.1:8790", words: "Nothing is armed", news: "", read: &[], lost: &[], armed: &[], last: &[], silent: &[], settings: &[], through: &[], all_said: true, agents: &[] };
+    const NOW: Now = Now { zesty: Zesty::Runs, which: "zesty 0.6.0 beta at 127.0.0.1:8790", words: "Nothing is armed", news: "", read: &[], lost: &[], armed: &[], bad: &[], last: &[], silent: &[], settings: &[], through: &[], all_said: true, agents: &[] };
 
     fn texts(now: &Now) -> Vec<String> {
         lines(now).into_iter().map(|l| match l { Line::Apart => "-".into(), Line::Words(w) => format!("({w})"), Line::Press { text, .. } | Line::Switch { text, .. } => text }).collect()
@@ -250,6 +279,20 @@ mod tests {
     }
 
     #[test]
+    fn a_bad_line_is_ended_from_here_by_its_number() {
+        let line = |line: &str, left_secs, by: Option<&str>| BadLine { name: "my & iphone".into(), session: "phone".into(), id: 4, line: line.into(), left_secs, by: by.map(str::to_string) };
+        let shown = |l: BadLine| texts(&Now { bad: &[l], ..NOW })[5].clone();
+        assert_eq!(shown(line("slow", Some(241), Some("codex"))), "End the bad line of my && iphone: slow, 5 min left (codex)");
+        assert_eq!(shown(line("slow", Some(59), None)), "End the bad line of my && iphone: slow, less than a minute left");
+        assert_eq!(shown(line("slow", Some(60), Some("zesty Studio"))), "End the bad line of my && iphone: slow, 1 min left", "nor does an own fault say by whom");
+        assert_eq!(shown(line("lift", None, None)), "End the bad line of my && iphone: stopped");
+        assert_eq!(shown(line("ending", None, None)), "(my && iphone’s line is off, and zesty still finishes what it had begun)", "there is nothing left to press");
+        let Line::Press { id, .. } = &lines(&Now { bad: &[line("slow", None, None)], ..NOW })[5] else { panic!() };
+        assert_eq!(Press::of(id), Some(Press::EndLine { session: "phone", id: 4 }));
+        assert!(!texts(&Now { zesty: Zesty::Gone, bad: &[line("slow", Some(9), None)], ..NOW }).iter().any(|l| l.contains("line")), "it went with zesty");
+    }
+
+    #[test]
     fn many_faults_and_a_silent_session_lead_to_the_window() {
         let armed: Vec<Fault> = (1..=5).map(|n| fault(n, "x")).collect();
         let shown = lines(&Now { armed: &armed, silent: &["run".into()], ..NOW });
@@ -290,7 +333,7 @@ mod tests {
 
     #[test]
     fn an_unknown_press_is_none() {
-        for id in ["", "undo:a:b", "undo:a:x:r", "larger", "other:1"] {
+        for id in ["", "undo:a:b", "undo:a:x:r", "larger", "other:1", "line:a", "line:a:x"] {
             assert_eq!(Press::of(id), None, "{id}");
         }
         assert_eq!(Press::of("set:agents"), Some(Press::Set("agents")));

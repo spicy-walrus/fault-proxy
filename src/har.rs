@@ -79,6 +79,9 @@ fn entry(f: &Flow, started_unix_ms: u64, captures: &Captures, redact: &[String],
     if let Some(reached) = f.reached {
         entry["_reached"] = json!(reached);
     }
+    if let Some(network) = f.network {
+        entry["_network"] = json!(network);
+    }
     Some(entry)
 }
 
@@ -133,6 +136,8 @@ mod tests {
             to: None,
             reached: None,
             duration_ms: 42,
+            network: None,
+            phone: false,
             arm: None,
             reason: None,
             started: None,
@@ -157,6 +162,9 @@ mod tests {
         assert_eq!((e["time"].as_u64(), e["timings"]["wait"].as_u64()), (Some(42), Some(42)));
         assert_eq!((e["_outcome"].as_str(), e["_rule"].as_str(), e["_flowId"].as_u64()), (Some("served"), Some("bills-down"), Some(1)));
         assert_eq!(e["response"]["content"], json!({"size": -1, "mimeType": ""}), "no body without a capture");
+        assert!(e.get("_network").is_none());
+        let bad = Flow { network: Some(crate::network::Kind::Lift), ..flow(3) };
+        assert_eq!(build(&[bad], 0, &Captures::default(), &[], true)["log"]["entries"][0]["_network"], "lift");
         let no_status = Flow { status: None, ..flow(3) };
         assert_eq!(build(&[no_status], 0, &Captures::default(), &[], false)["log"]["entries"][0]["response"]["status"], 0);
         for (method, written) in [("POST", "POST"), (crate::engine::WEBSOCKET, "GET")] {

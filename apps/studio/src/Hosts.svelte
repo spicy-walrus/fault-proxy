@@ -62,7 +62,7 @@
     background: var(--panel);
   }
   .asked {
-    border-color: var(--brand);
+    border-color: var(--edge);
   }
   h2,
   p {
@@ -117,7 +117,7 @@
     box-sizing: border-box;
     min-width: 0;
     min-height: 36px;
-    border: 1px solid var(--line);
+    border: 1px solid var(--muted);
     border-radius: 8px;
     padding: 0 12px;
     background: var(--win);

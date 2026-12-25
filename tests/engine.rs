@@ -378,7 +378,7 @@ fn a_rule_without_a_name_gets_an_id_that_nobody_has_or_had() {
     let a = e.arm(doc.rules[0].clone(), false, now).unwrap();
     let b = e.arm(doc.rules[0].clone(), false, now).unwrap();
     assert_ne!(a, b);
-    e.disarm_all();
+    e.disarm_all(false);
     assert!(e.rules().is_empty());
     let c = e.arm(doc.rules[0].clone(), false, now).unwrap();
     assert!(c != a && c != b, "ids aren't reused after a disarm: {a} {b} {c}");
@@ -387,7 +387,7 @@ fn a_rule_without_a_name_gets_an_id_that_nobody_has_or_had() {
     let taken = e.arm(named, false, now).unwrap();
     let d = e.arm(doc.rules[0].clone(), false, now).unwrap();
     assert_ne!(d, taken, "an unnamed rule skips an id a user chose");
-    e.disarm_all();
+    e.disarm_all(false);
     assert_eq!(e.decide(&get("/x"), now), Decision::Forward, "and with all disarmed, none is left");
 }
 
@@ -815,7 +815,7 @@ fn a_dry_run_judges_the_kept_request_by_the_rules_armed_now() {
     let rule = "version: 1\nrules:\n  - id: all\n    match: { path: /bills, method: PUT, query: { page: '2' }, headers: { x-plan: gold }, body: [{ pointer: /kind, equals: gas }] }\n    respond: { status: 503 }\n";
     e.arm_all(rules::parse(rule).unwrap().rules, vec![], now).unwrap();
     assert_eq!(e.explain_flow(&f, now).unwrap().result, "handled by all", "query, header and body are the kept ones");
-    e.disarm_all();
+    e.disarm_all(false);
     e.arm_all(rules::parse(&rule.replace("gas", "power")).unwrap().rules, vec![], now).unwrap();
     assert_eq!(verdicts(&e.explain_flow(&f, now).unwrap()), ["no match: body"]);
 }
@@ -1146,6 +1146,21 @@ fn a_change_holds_its_request_however_the_host_is_written() {
     assert_eq!(e.rules().iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["ann", "cat", "bob"]);
 }
 
+/// Of the used-up changes that a new one would clear away, an agent is stopped by a person's: one for the same request, or with the same id.
+#[test]
+fn a_persons_used_up_change_is_named_to_the_agent_that_would_clear_it() {
+    let (mut e, now) = engine("version: 1\n");
+    let change = |id: &str, path: &str| rules::parse(&format!("version: 1\nrules: [{{ id: {id}, match: {{ host: api.example.com, method: GET, path: {path} }}, respond: {{ status: 500 }}, limits: {{ times: 1 }} }}]")).unwrap().rules.remove(0);
+    for (id, path) in [("ann", "/a"), ("bot", "/b")] {
+        e.arm_from_flow(change(id, path), now).unwrap();
+        assert_eq!(rule_id(&e.decide(&get(path), now)), Some(id));
+    }
+    e.armed_by(&["bot".into()], 0, None, true);
+    for (id, path, clears) in [("new", "/a", Some("ann")), ("ann", "/c", Some("ann")), ("new", "/c", None), ("new", "/b", None), ("bot", "/c", None)] {
+        assert_eq!(e.clears_no_agents(&change(id, path), now), clears, "{id} {path}");
+    }
+}
+
 #[test]
 fn a_used_up_rule_that_somebody_wrote_is_never_removed_for_a_change() {
     // [95]
@@ -1190,7 +1205,7 @@ fn a_method_list_is_named_whole_and_an_armed_id_says_what_to_do() {
     let (mut e, now) = engine(&format!("{API}rules:\n  - id: many\n    match: {{ method: [PUT, POST], path: '/a/{{id}}' }}\n    block: {{}}\n"));
     assert_eq!(e.explain(&get("/b"), now)["rules"][0]["verdict"], "no match: method (rule PUT or POST, request GET), path (rule /a/{id}, request /b)");
     let again = rules::parse("version: 1\nrules: [{ id: many, match: { path: /x }, block: {} }]\n").unwrap();
-    assert_eq!(e.arm_all(again.rules, vec![], now).unwrap_err(), "a rule with id many is already armed: disarm it first");
+    assert_eq!(e.arm_all(again.rules, vec![], now).unwrap_err(), "a rule with id many is already armed: disarm it first, or choose another id");
 }
 
 #[test]

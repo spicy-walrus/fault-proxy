@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use serde::Serialize;
 
+use crate::network::Kind;
 use crate::ws::{By, Counts};
 
 const KEEP: usize = 10_000;
@@ -49,6 +50,12 @@ pub struct Flow {
     /// For a write or a WebSocket that was blocked: the line of a rules file that lets the app send there, for a new session. Absent when none can.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to_allow: Option<String>,
+    /// The phone's line was bad on purpose, or ending, at some moment while this went on. Not that it was slowed by it: nobody can tell that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<Kind>,
+    /// It came from the session's own phone (`Shared::own_phone`).
+    #[serde(skip)]
+    pub phone: bool,
     /// When the request started, exactly (not shown): which run a flow belongs to is decided on this, never on
     /// the rounded `at_ms`.
     #[serde(skip)]
@@ -95,7 +102,20 @@ pub struct Summary {
     pub total: u64,
     pub by_outcome: BTreeMap<String, u64>,
     pub by_rule: BTreeMap<String, u64>,
+    /// The requests of `total` that have a `network`: the phone's line was bad on purpose meanwhile.
+    pub on_bad_line: u64,
 }
+
+/// A bad line that the session's phone had.
+#[derive(Debug)]
+struct Bad {
+    kind: Kind,
+    from: Instant,
+    /// None: it is on, or ending.
+    until: Option<Instant>,
+}
+/// How many of them are kept.
+const LINES: usize = 100;
 
 #[derive(Debug)]
 pub struct FlowLog {
@@ -116,6 +136,10 @@ pub struct FlowLog {
     live: Vec<Live>,
     /// Rows whose WebSocket was blocked again, which the streams haven't heard of yet: `tell`.
     untold: std::collections::BTreeSet<u64>,
+    /// Oldest first. A reset leaves them.
+    lines: VecDeque<Bad>,
+    /// When the session began or was last reset.
+    run_from: Instant,
     /// Wakes the streams reading this log. Holds nothing until the session ends, then the rows as they were, so a
     /// stream can still send what was recorded just before the end.
     changed: tokio::sync::watch::Sender<Option<Arc<Kept>>>,
@@ -196,7 +220,7 @@ impl Default for FlowLog {
         epoch();
         let started_unix_ms =
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-        Self { started: Instant::now(), started_unix_ms, next_id: 1, cleared_below: 1, kept: Kept::new(), summary: Summary::default(), faults_served: 0, unread: 0, waiting: Vec::new(), live: Vec::new(), untold: Default::default(), changed: tokio::sync::watch::Sender::new(None) }
+        Self { started: Instant::now(), started_unix_ms, next_id: 1, cleared_below: 1, kept: Kept::new(), summary: Summary::default(), faults_served: 0, unread: 0, waiting: Vec::new(), live: Vec::new(), untold: Default::default(), lines: VecDeque::new(), run_from: Instant::now(), changed: tokio::sync::watch::Sender::new(None) }
     }
 }
 
@@ -231,6 +255,8 @@ pub struct NewFlow {
     pub write_refused: bool,
     /// A rule held this request back.
     pub delayed: bool,
+    /// It came from the session's own phone (`Shared::own_phone`).
+    pub phone: bool,
     pub reason: Option<String>,
     pub to_allow: Option<String>,
 }
@@ -266,8 +292,62 @@ impl FlowLog {
         self.waiting.iter().filter(|(t, _)| meant(*t)).map(|(t, w)| Waiting { waiting_ms: t.elapsed().as_millis() as u64, ..w.clone() }).collect()
     }
 
+    /// The phone's line is bad from now on.
+    pub fn line_on(&mut self, kind: Kind, now: Instant) {
+        if self.lines.len() == LINES {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(Bad { kind, from: now, until: None });
+        // What is open is read while it is open.
+        for id in self.live.iter().filter_map(|l| l.row.as_ref().ok().copied()).collect::<Vec<_>>() {
+            if self.note_line(id, now) {
+                self.touch(id);
+            }
+        }
+    }
+
+    /// It is good again, and all that the phone had begun is judged.
+    pub fn line_over(&mut self, now: Instant) {
+        if let Some(l) = self.lines.back_mut() {
+            l.until.get_or_insert(now);
+        }
+    }
+
+    /// Which bad line the phone had between these two moments. Of several the one that lasted longest there.
+    fn network(&self, from: Instant, to: Instant) -> Option<Kind> {
+        let meanwhile = self.lines.iter().filter(|l| l.from <= to && l.until.is_none_or(|u| u >= from));
+        meanwhile.max_by_key(|l| l.until.unwrap_or(to).min(to).saturating_duration_since(l.from.max(from))).map(|l| l.kind)
+    }
+
+    /// For how many seconds of this run the line was bad, a part of one counted whole. None: never.
+    pub fn bad_line_secs(&self) -> Option<u64> {
+        let now = Instant::now();
+        let bad = self.lines.iter().filter(|l| l.until.is_none_or(|u| u > self.run_from)).map(|l| l.until.unwrap_or(now).saturating_duration_since(l.from.max(self.run_from)));
+        bad.reduce(|a, b| a + b).map(|d| (d.as_secs_f64().ceil() as u64).max(1))
+    }
+
+    /// What stands beside every verdict on a run in which the line was bad. It hangs on the line and not on the requests: an app that gave up
+    /// before its first packet came has none, and "no payment was sent" may only be the line.
+    pub fn bad_line(&self) -> Option<String> {
+        let (secs, requests) = (self.bad_line_secs()?, self.summary.total - self.unread);
+        let still = if self.lines.back().is_some_and(|l| l.until.is_none()) { crate::network::STILL } else { "" };
+        Some(format!("This phone's line was bad on purpose for {secs} s of this run: {} of {requests} request{} met it.{still}", self.summary.on_bad_line, if requests == 1 { "" } else { "s" }))
+    }
+
+    /// Row `id` went on until `to`: whether the phone's line was bad meanwhile.
+    fn note_line(&mut self, id: u64, to: Instant) -> bool {
+        let Some(i) = self.kept.rows.iter().rposition(|f| f.id == id && f.phone) else { return false };
+        let Some(network) = self.kept.rows[i].started.and_then(|from| self.network(from, to)) else { return false };
+        let f = &mut self.kept.rows[i];
+        self.summary.on_bad_line += u64::from(f.network.replace(network).is_none() && f.method.is_some());
+        true
+    }
+
     pub fn record(&mut self, f: NewFlow, started: Instant) -> u64 {
         self.forget(started);
+        let took = started.elapsed();
+        let network = if f.phone { self.network(started, started + took) } else { None };
+        self.summary.on_bad_line += u64::from(network.is_some() && f.method.is_some());
         let id = self.next_id;
         self.next_id += 1;
         self.summary.total += 1;
@@ -294,7 +374,9 @@ impl FlowLog {
             to: f.to,
             reason: f.reason,
             reached: f.reached,
-            duration_ms: started.elapsed().as_millis() as u64,
+            duration_ms: took.as_millis() as u64,
+            network,
+            phone: f.phone,
             started: Some(started),
             websocket: None,
             to_allow: f.to_allow,
@@ -351,6 +433,7 @@ impl FlowLog {
         self.waiting.clear();
         self.live.clear();
         self.untold.clear();
+        self.run_from = Instant::now();
         self.cleared_below = self.next_id;
         self.changed.send_replace(None);
     }
@@ -371,6 +454,7 @@ impl FlowLog {
 
     /// The session ended: leave its rows to the streams still reading them.
     pub fn close(&mut self) {
+        self.line_over(Instant::now()); // nobody can look again later
         // Whoever ends the session closes them, and nobody comes to say so afterwards. A message on its way just now isn't counted.
         while let Some(Live { key, counts, .. }) = self.live.first() {
             let talk = Talk { up: counts.up.load(Ordering::Relaxed), down: counts.down.load(Ordering::Relaxed), closed_by: By::Session, code: Some(1001), tries: None };
@@ -436,7 +520,9 @@ impl FlowLog {
         r.websocket = Some(Talk { tries: Some(tries), ..talk });
         r.duration_ms = started.elapsed().as_millis() as u64;
         (r.at_ms, r.started) = (r.at_ms.max(at_ms), r.started.max(Some(started)));
-        Some((r.id, self.untold.insert(r.id)))
+        let id = r.id;
+        self.note_line(id, Instant::now());
+        Some((id, self.untold.insert(id)))
     }
 
     /// A WebSocket has opened. `Err`: one like it was blocked before, so it gets its row by `show`, or none by `blocked_again`.
@@ -498,6 +584,9 @@ impl FlowLog {
                 }
             }
             *self.summary.by_outcome.entry(to.to_string()).or_default() += 1;
+        }
+        if let Some(started) = self.get(id).and_then(|f| f.started) {
+            self.note_line(id, started + std::time::Duration::from_millis(ms));
         }
         if let Some(f) = self.touch(id) {
             f.receive_ms = (from != "tunnelled").then_some(ms.saturating_sub(f.duration_ms));
@@ -680,6 +769,120 @@ mod tests {
         assert!((1500..60_000).contains(&log.waiting()[0].waiting_ms), "{:?}", log.waiting());
         log.forget(started);
         assert!(log.waiting().is_empty());
+    }
+
+    /// Seconds after the log began. Negative ones don't exist: a request is as old as the log at most.
+    fn at(log: &FlowLog, secs: f64) -> Instant {
+        log.started + std::time::Duration::from_secs_f64(secs)
+    }
+
+    /// Which line a request met, by when it began and ended.
+    #[test]
+    fn a_request_has_the_line_that_it_met_longest() {
+        let mut log = FlowLog::default();
+        assert_eq!(log.network(at(&log, 0.0), at(&log, 99.0)), None);
+        for (kind, from, until) in [(Kind::Slow, 2.0, 5.0), (Kind::Lift, 10.5, 11.0)] {
+            log.line_on(kind, at(&log, from));
+            log.line_over(at(&log, until));
+            log.line_over(at(&log, until + 50.0)); // said twice, the first counts
+        }
+        log.line_on(Kind::Slow, at(&log, 20.0));
+        for (from, to, network) in [
+            (0.0, 1.9, None),
+            (0.0, 10.0, Some(Kind::Slow)), // over, and the next one not on yet
+            (4.9, 10.0, Some(Kind::Slow)),
+            (5.1, 10.4, None),
+            (0.0, 12.0, Some(Kind::Slow)), // both, and three seconds of this one
+            (4.9, 12.0, Some(Kind::Lift)),
+            (11.1, 19.9, None),
+            (11.1, 20.0, Some(Kind::Slow)), // that one is still on
+            (99.0, 99.5, Some(Kind::Slow)),
+        ] {
+            assert_eq!(log.network(at(&log, from), at(&log, to)), network, "{from} to {to}");
+        }
+        log.clear();
+        assert_eq!(log.network(at(&log, 2.0), at(&log, 3.0)), Some(Kind::Slow), "a reset forgets no line");
+        for n in 0..200 {
+            log.line_on(Kind::Lift, at(&log, 100.0 + f64::from(n)));
+        }
+        assert_eq!(log.lines.len(), LINES);
+    }
+
+    /// It was blocked on a good line, and comes back on a bad one: one row, and that says so.
+    #[test]
+    fn a_websocket_that_comes_back_on_a_bad_line_says_so() {
+        let mut log = FlowLog::default();
+        let flow = || NewFlow { host: "h".into(), method: Some(crate::engine::WEBSOCKET.into()), path: Some("/live".into()), outcome: crate::carry::OPEN.into(), phone: true, ..Default::default() };
+        let talk = Talk { up: 0, down: 0, closed_by: By::Block, code: Some(1008), tries: None };
+        let id = log.record(flow(), Instant::now());
+        let key = log.opened(Ok(id), Instant::now(), Arc::default());
+        log.close_socket(key, None, None, talk);
+        log.line_on(Kind::Slow, Instant::now());
+        assert_eq!((log.get(id).unwrap().network, log.summary().on_bad_line), (None, 0));
+        let key = log.opened(Err(flow()), Instant::now(), Arc::default());
+        assert_eq!(log.blocked_again(key, talk).unwrap().0, id);
+        assert_eq!((log.get(id).unwrap().network, log.summary().on_bad_line), (Some(Kind::Slow), 1));
+    }
+
+    #[test]
+    fn a_row_and_the_count_say_that_the_line_was_bad() {
+        let mut log = FlowLog::default();
+        let new = |phone, method: Option<&str>| NewFlow { outcome: "forwarded".into(), method: method.map(str::to_string), phone, ..Default::default() };
+        let before = log.record(new(true, Some("GET")), Instant::now());
+        let paced = log.record(new(true, Some("GET")), Instant::now());
+        let open = log.record(NewFlow { outcome: crate::carry::OPEN.into(), ..new(true, Some("WEBSOCKET")) }, Instant::now());
+        log.opened(Ok(open), Instant::now(), Arc::default());
+        let seen = |log: &FlowLog, id| log.get(id).unwrap().network;
+        let cursor = log.rev();
+        std::thread::sleep(std::time::Duration::from_millis(5)); // the first rows are over before the line goes on
+        log.line_on(Kind::Slow, Instant::now());
+        assert_eq!((seen(&log, before), seen(&log, open), log.summary().on_bad_line), (None, Some(Kind::Slow), 1));
+        assert_eq!(log.changes(Some(cursor), 9).flows.iter().map(|f| f.id).collect::<Vec<_>>(), [open], "a stream hears of it");
+        let during = log.record(new(true, Some("GET")), Instant::now());
+        let other = log.record(new(false, Some("GET")), Instant::now());
+        let unread = log.record(new(true, None), Instant::now());
+        assert_eq!((seen(&log, during), seen(&log, other), seen(&log, unread)), (Some(Kind::Slow), None, Some(Kind::Slow)));
+        assert_eq!(log.summary().on_bad_line, 2, "requests that were read, and of this phone");
+        // Its body went on into the line.
+        log.finish(paced, 60_000, "forwarded", "throttled");
+        log.finish(during, 60_000, "forwarded", "throttled");
+        log.finish(other, 60_000, "forwarded", "throttled");
+        assert_eq!((seen(&log, paced), log.summary().on_bad_line), (Some(Kind::Slow), 3), "each counts once");
+        assert_eq!(seen(&log, other), None);
+        log.line_over(Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let after = log.record(new(true, Some("GET")), Instant::now());
+        assert_eq!(seen(&log, after), None);
+        assert_eq!(serde_json::to_value(log.get(open).unwrap()).unwrap()["network"], "slow");
+        assert!(serde_json::to_value(log.get(after).unwrap()).unwrap().get("network").is_none());
+        log.clear();
+        assert_eq!(log.summary().on_bad_line, 0);
+    }
+
+    #[test]
+    fn a_run_says_for_how_long_its_line_was_bad() {
+        let mut log = FlowLog::default();
+        assert_eq!((log.bad_line_secs(), log.bad_line()), (None, None));
+        let now = Instant::now();
+        let ago = |secs: f64| now.checked_sub(std::time::Duration::from_secs_f64(secs)).unwrap();
+        log.run_from = ago(100.0);
+        for (from, until) in [(130.0, 120.0), (105.0, 98.5), (50.0, 40.0)] {
+            log.line_on(Kind::Lift, ago(from));
+            log.line_over(ago(until));
+        }
+        assert_eq!(log.bad_line_secs(), Some(12), "1.5 and 10: what was before the run doesn't count");
+        assert_eq!(log.bad_line().unwrap(), "This phone's line was bad on purpose for 12 s of this run: 0 of 0 requests met it.", "also when nothing came");
+        log.record(NewFlow { method: Some("GET".into()), ..Default::default() }, now);
+        log.record(NewFlow { phone: true, ..Default::default() }, now);
+        assert!(log.bad_line().unwrap().ends_with("0 of 1 request met it."), "what passed unread is no request");
+        log.clear();
+        assert_eq!(log.bad_line(), None, "all of them were over before this run");
+        log.line_on(Kind::Slow, Instant::now());
+        log.clear();
+        assert_eq!(log.bad_line_secs(), Some(1), "that one goes on in the new run");
+        assert!(log.bad_line().unwrap().ends_with("met it. This phone's line is bad now, so a request may still wait in it. Look again when `network` says off."));
+        log.close();
+        assert!(log.bad_line().unwrap().ends_with("0 of 0 requests met it."), "the session is over, and so is that");
     }
 
     #[test]
@@ -966,6 +1169,8 @@ mod tests {
             arm: None,
             reason: None,
             started: None,
+            network: None,
+            phone: false,
             websocket: None,
             to_allow: None,
             receive_ms: None,

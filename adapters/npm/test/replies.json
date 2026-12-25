@@ -124,6 +124,17 @@
             ],
             "description": "For a write or a WebSocket that was blocked: the line of a rules file that lets the app send there, for a new session. Absent when none can."
           },
+          "network": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/BadLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The phone's line was bad on purpose, or ending, at some moment while this went on. Not that it was slowed by it: nobody can tell that."
+          },
           "receive_ms": {
             "type": [
               "integer"
@@ -221,6 +232,20 @@
           "daemon"
         ],
         "description": "Who closed it, or broke it off."
+      },
+      "BadLine": {
+        "oneOf": [
+          {
+            "type": "string",
+            "const": "slow",
+            "description": "1.6 Mbit/s down, 0.75 up, 150 ms there and back."
+          },
+          {
+            "type": "string",
+            "const": "lift",
+            "description": "Nothing passes for 10 seconds, then all of it."
+          }
+        ]
       },
       "Waiting": {
         "type": "object",
@@ -1568,6 +1593,71 @@
       }
     }
   },
+  "NetworkReply": {
+    "type": "object",
+    "properties": {
+      "line": {
+        "$ref": "#/$defs/Now"
+      },
+      "id": {
+        "type": [
+          "integer"
+        ],
+        "format": "uint64",
+        "minimum": 0,
+        "description": "The number of the line that is on or ending: with it, whoever switched it on ends no other (`DELETE ...?id=`)."
+      },
+      "left_secs": {
+        "type": [
+          "integer"
+        ],
+        "format": "uint64",
+        "minimum": 0
+      },
+      "by": {
+        "type": [
+          "string"
+        ],
+        "description": "Who switched it on, as they call themselves: a label, no proof. Absent: nobody said, or it is off."
+      },
+      "ended_early": {
+        "type": [
+          "string"
+        ],
+        "description": "The last `lift`, or a line that an agent had made bad, was over before its time: after how long, and by whom."
+      },
+      "warnings": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    },
+    "required": [
+      "line"
+    ],
+    "title": "NetworkReply",
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$defs": {
+      "Now": {
+        "oneOf": [
+          {
+            "type": "string",
+            "enum": [
+              "off",
+              "slow",
+              "lift"
+            ]
+          },
+          {
+            "type": "string",
+            "const": "ending",
+            "description": "It is off, and not all that the phone had begun is judged yet. Until then a change waits as if it were on."
+          }
+        ]
+      }
+    }
+  },
   "SessionsReply": {
     "type": "object",
     "properties": {
@@ -1641,6 +1731,10 @@
               "string"
             ],
             "description": "Who made a session that lets writes through, as they call themselves: a label, no proof. Absent: nobody said."
+          },
+          "agent": {
+            "type": "boolean",
+            "description": "An agent made it, over MCP. Agents reset and end only such."
           },
           "rules_rev": {
             "type": "integer",
@@ -1860,6 +1954,10 @@
             ],
             "description": "Who armed it, as they call themselves: only a label. Absent when unknown."
           },
+          "agent": {
+            "type": "boolean",
+            "description": "An agent armed it, over MCP. Agents undo only such."
+          },
           "spent": {
             "type": "boolean",
             "description": "It does nothing any more: its `times` are used up, or its `window_ms` is over."
@@ -1901,6 +1999,10 @@
           },
           "passed": {
             "type": "boolean"
+          },
+          "agent": {
+            "type": "boolean",
+            "description": "An agent added it, over MCP."
           }
         },
         "required": [
@@ -2003,6 +2105,10 @@
               "string"
             ],
             "description": "Who armed it, as they call themselves: only a label. Absent when unknown."
+          },
+          "agent": {
+            "type": "boolean",
+            "description": "An agent armed it, over MCP. Agents undo only such."
           },
           "spent": {
             "type": "boolean",
@@ -2722,6 +2828,14 @@
       },
       "detail": {
         "type": "string"
+      },
+      "busy": {
+        "type": [
+          "integer"
+        ],
+        "format": "uint",
+        "minimum": 0,
+        "description": "With a 409: nothing was changed, as so many connections of a phone on a bad line still have something under way."
       }
     },
     "required": [
@@ -2773,6 +2887,10 @@
         "type": "boolean",
         "description": "Whether agents may read the values in the app's answers: the same way."
       },
+      "agents_slow_phones": {
+        "type": "boolean",
+        "description": "Whether agents may make the line of a phone bad: the same way."
+      },
       "started_by": {
         "type": "string",
         "description": "The label `serve --started-by` was given; `cli` without one, `start` for one that `zesty-fault-proxy start` started."
@@ -2810,6 +2928,13 @@
           "type": "string"
         },
         "description": "The sessions used within their ttl (30 minutes for `default`), by anyone: proxied traffic, or an API call that\nisn't only a read. Empty doesn't mean nobody needs the daemon."
+      },
+      "bad_lines": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "The sessions whose phone has a bad line now, on purpose: `/v1/sessions/{id}/network`."
       }
     },
     "required": [
@@ -2821,10 +2946,12 @@
       "features",
       "agents_allow_writes",
       "agents_read_answers",
+      "agents_slow_phones",
       "started_by",
       "pid",
       "open_connections",
-      "active_sessions"
+      "active_sessions",
+      "bad_lines"
     ],
     "title": "HealthReply",
     "$schema": "https://json-schema.org/draft/2020-12/schema"
@@ -3027,6 +3154,17 @@
             ],
             "description": "For a write or a WebSocket that was blocked: the line of a rules file that lets the app send there, for a new session. Absent when none can."
           },
+          "network": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/BadLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The phone's line was bad on purpose, or ending, at some moment while this went on. Not that it was slowed by it: nobody can tell that."
+          },
           "receive_ms": {
             "type": [
               "integer"
@@ -3124,6 +3262,20 @@
           "daemon"
         ],
         "description": "Who closed it, or broke it off."
+      },
+      "BadLine": {
+        "oneOf": [
+          {
+            "type": "string",
+            "const": "slow",
+            "description": "1.6 Mbit/s down, 0.75 up, 150 ms there and back."
+          },
+          {
+            "type": "string",
+            "const": "lift",
+            "description": "Nothing passes for 10 seconds, then all of it."
+          }
+        ]
       },
       "Waiting": {
         "type": "object",
@@ -3347,12 +3499,19 @@
               "format": "uint64",
               "minimum": 0
             }
+          },
+          "on_bad_line": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "The requests of `total` that have a `network`: the phone's line was bad on purpose meanwhile."
           }
         },
         "required": [
           "total",
           "by_outcome",
-          "by_rule"
+          "by_rule",
+          "on_bad_line"
         ]
       },
       "RuleStatus": {
@@ -3393,6 +3552,10 @@
               "string"
             ],
             "description": "Who armed it, as they call themselves: only a label. Absent when unknown."
+          },
+          "agent": {
+            "type": "boolean",
+            "description": "An agent armed it, over MCP. Agents undo only such."
           },
           "spent": {
             "type": "boolean",
@@ -3435,6 +3598,10 @@
           },
           "passed": {
             "type": "boolean"
+          },
+          "agent": {
+            "type": "boolean",
+            "description": "An agent added it, over MCP."
           }
         },
         "required": [
@@ -3550,7 +3717,7 @@
         "type": [
           "string"
         ],
-        "description": "What the verdict says nothing of: messages that the app sent over WebSockets it was allowed."
+        "description": "What to know beside the verdict: messages that the app sent over WebSockets it was allowed, which no expectation checks, and for how\nlong the phone's line was bad on purpose in this run."
       }
     },
     "required": [
@@ -3578,6 +3745,10 @@
           },
           "passed": {
             "type": "boolean"
+          },
+          "agent": {
+            "type": "boolean",
+            "description": "An agent added it, over MCP."
           }
         },
         "required": [
@@ -3727,6 +3898,22 @@
             "format": "uint64",
             "minimum": 0,
             "description": "WebSockets over which the app sent something it was allowed to. No check sees that, so a `pass` says nothing of it."
+          },
+          "on_bad_line": {
+            "type": [
+              "integer"
+            ],
+            "format": "uint64",
+            "minimum": 0,
+            "description": "The requests during which the phone's line was bad on purpose. Runs from before 0.7 don't say."
+          },
+          "bad_line_secs": {
+            "type": [
+              "integer"
+            ],
+            "format": "uint64",
+            "minimum": 0,
+            "description": "For how many seconds of the run the phone's line was bad on purpose. Absent: never, or a run from before 0.7."
           }
         },
         "required": [
@@ -3852,6 +4039,22 @@
             "format": "uint64",
             "minimum": 0,
             "description": "WebSockets over which the app sent something it was allowed to. No check sees that, so a `pass` says nothing of it."
+          },
+          "on_bad_line": {
+            "type": [
+              "integer"
+            ],
+            "format": "uint64",
+            "minimum": 0,
+            "description": "The requests during which the phone's line was bad on purpose. Runs from before 0.7 don't say."
+          },
+          "bad_line_secs": {
+            "type": [
+              "integer"
+            ],
+            "format": "uint64",
+            "minimum": 0,
+            "description": "For how many seconds of the run the phone's line was bad on purpose. Absent: never, or a run from before 0.7."
           }
         },
         "required": [
@@ -4024,6 +4227,10 @@
           },
           "passed": {
             "type": "boolean"
+          },
+          "agent": {
+            "type": "boolean",
+            "description": "An agent added it, over MCP. Runs from before 0.7 don't say."
           }
         },
         "required": [
@@ -4146,6 +4353,17 @@
             "format": "uint64",
             "minimum": 0
           },
+          "network": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/BadLine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The phone's line was bad on purpose meanwhile. Runs from before 0.7 don't say."
+          },
           "websocket": {
             "anyOf": [
               {
@@ -4190,6 +4408,20 @@
           }
         ],
         "description": "How far a request with no answer got."
+      },
+      "BadLine": {
+        "oneOf": [
+          {
+            "type": "string",
+            "const": "slow",
+            "description": "1.6 Mbit/s down, 0.75 up, 150 ms there and back."
+          },
+          {
+            "type": "string",
+            "const": "lift",
+            "description": "Nothing passes for 10 seconds, then all of it."
+          }
+        ]
       },
       "WebSocketTalk": {
         "type": "object",
@@ -4364,6 +4596,17 @@
               }
             ],
             "description": "This phone has not connected since the daemon started, and its settings as saved here lead to an address this machine doesn't have."
+          },
+          "network": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/NetworkReply"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "This phone's line is bad on purpose, or ending. Absent: it isn't, or the daemon is older and doesn't say."
           }
         },
         "required": [
@@ -4454,6 +4697,67 @@
         "required": [
           "was",
           "now"
+        ]
+      },
+      "NetworkReply": {
+        "type": "object",
+        "properties": {
+          "line": {
+            "$ref": "#/$defs/Now"
+          },
+          "id": {
+            "type": [
+              "integer"
+            ],
+            "format": "uint64",
+            "minimum": 0,
+            "description": "The number of the line that is on or ending: with it, whoever switched it on ends no other (`DELETE ...?id=`)."
+          },
+          "left_secs": {
+            "type": [
+              "integer"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          },
+          "by": {
+            "type": [
+              "string"
+            ],
+            "description": "Who switched it on, as they call themselves: a label, no proof. Absent: nobody said, or it is off."
+          },
+          "ended_early": {
+            "type": [
+              "string"
+            ],
+            "description": "The last `lift`, or a line that an agent had made bad, was over before its time: after how long, and by whom."
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "line"
+        ]
+      },
+      "Now": {
+        "oneOf": [
+          {
+            "type": "string",
+            "enum": [
+              "off",
+              "slow",
+              "lift"
+            ]
+          },
+          {
+            "type": "string",
+            "const": "ending",
+            "description": "It is off, and not all that the phone had begun is judged yet. Until then a change waits as if it were on."
+          }
         ]
       }
     }

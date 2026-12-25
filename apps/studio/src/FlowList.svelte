@@ -2,6 +2,7 @@
   import type { Flow } from "../../../adapters/npm/src/contract.ts";
   import { fromStudio } from "./fault.ts";
   import { find, host, outcome, spent, step } from "./flows.ts";
+  import { mark } from "./line.ts";
   import { clock, middle, oneHost } from "./list.ts";
   import Outcome from "./Outcome.svelte";
   import { isSocket, tries } from "./socket.ts";
@@ -28,7 +29,8 @@
   // One host is said once, in the header. In a wide sheet's company the column goes too.
   const only = $derived(oneHost(rows));
   const hosts = $derived(!only && !narrow);
-  const when = $derived(!narrow && !(hosts && tight));
+  const lines = $derived(rows.some(f => f.network));
+  const when = $derived(!narrow && !((hosts || lines) && tight));
   // Room for a long outcome and its tag, once a row has both.
   const long = $derived(rows.some(f => fromStudio(f.rule) && outcome(f.outcome).word.length > 8));
   const PATH = $derived(only ? `Path on ${only}` : "Path");
@@ -130,7 +132,7 @@
 </script>
 
 <div
-  class={{ grid: true, narrow, hosts, tight, long }} role="grid" aria-label="Requests" aria-rowcount={rows.length + 1} aria-colcount={COLUMNS.length} tabindex="0"
+  class={{ grid: true, narrow, hosts, tight, long, lines }} role="grid" aria-label="Requests" aria-rowcount={rows.length + 1} aria-colcount={COLUMNS.length} tabindex="0"
   aria-activedescendant={active} bind:this={grid} {onscroll} {onkeydown} onwheel={e => e.deltaY < 0 && follow && hold()}>
   <div class="row head" role="row" aria-rowindex={1}>
     {#each COLUMNS as name (name)}{#if name === PATH}<span role="columnheader" title={name} bind:clientWidth={pathWidth}>{name}</span>{:else}<span role="columnheader" class={{ number: name === "Status" || name === "Time" }}>{name}</span>{/if}{/each}
@@ -145,7 +147,7 @@
           class="row" role="row" id="flow-{flow.id}" tabindex="-1" aria-rowindex={start + i + 2} aria-selected={flow.id === selected?.id}
           onclick={() => { select(flow, true); grid.focus(); }}>
           {#if when}<span role="gridcell" class="when">{started ? clock(started, flow.at_ms) : "—"}</span>{/if}
-          <span role="gridcell" class="outcome"><Outcome name={flow.outcome} times={tries(flow)} pop={flow.id === pop} />{#if fromStudio(flow.rule)}<b class={{ tag: true, yours: mine.has(flow.rule!) }} title={mine.has(flow.rule!) ? "Armed in this window" : "Armed in zesty Studio, not in this window"}>{mine.has(flow.rule!) ? "yours" : "Studio"}</b>{/if}</span>
+          <span role="gridcell" class="outcome"><Outcome name={flow.outcome} times={tries(flow)} pop={flow.id === pop} />{#if flow.network}<b class="tag" title="The phone’s line was bad on purpose meanwhile">{mark(flow.network)}</b>{/if}{#if fromStudio(flow.rule)}<b class={{ tag: true, yours: mine.has(flow.rule!) }} title={mine.has(flow.rule!) ? "Armed in this window" : "Armed in zesty Studio, not in this window"}>{mine.has(flow.rule!) ? "yours" : "Studio"}</b>{/if}</span>
           <span role="gridcell" title={isSocket(flow) ? "A WebSocket" : undefined}>{isSocket(flow) ? "WS" : (flow.method ?? "—")}</span>
           {#if hosts}<span role="gridcell" title={host(flow)}>{host(flow)}</span>{/if}
           <span role="gridcell" title={flow.path}>{flow.path ? middle(flow.path, room) : "—"}</span>
@@ -168,8 +170,14 @@
   .long {
     --outcome: 200px;
   }
+  .lines {
+    --outcome: 230px;
+  }
+  .long.lines {
+    --outcome: 290px;
+  }
   .grid:focus-visible {
-    outline: 2px solid var(--brand);
+    outline: 2px solid var(--edge);
     outline-offset: -2px;
   }
   /* As tall as the space under the header, and takes none itself. */
@@ -202,6 +210,14 @@
   .hosts.tight .row {
     grid-template-columns: var(--outcome) 52px minmax(90px, 0.6fr) minmax(150px, 1fr) 40px;
     min-width: calc(400px + var(--outcome));
+  }
+  .lines.tight .row {
+    grid-template-columns: var(--outcome) 52px minmax(150px, 1fr) 40px;
+    min-width: calc(300px + var(--outcome));
+  }
+  .lines.hosts.tight .row {
+    grid-template-columns: var(--outcome) 52px minmax(70px, 0.6fr) minmax(110px, 1fr) 40px;
+    min-width: calc(340px + var(--outcome));
   }
   .grid.narrow .row {
     grid-template-columns: var(--outcome) 52px minmax(100px, 1fr) 40px;
@@ -238,18 +254,18 @@
     font: 600 11px Inter, system-ui, sans-serif;
   }
   .yours {
-    border-color: var(--brand);
+    border-color: var(--edge);
   }
   .number {
     text-align: right;
   }
   /* Its ground and nothing else: this list takes 200 requests a second. */
   .row:not(.head):hover {
-    background: #19212b;
+    background: var(--raise);
   }
   .row[aria-selected="true"],
   .row[aria-selected="true"]:hover {
     background: var(--sel);
-    box-shadow: inset 3px 0 var(--brand);
+    box-shadow: inset 3px 0 var(--edge);
   }
 </style>

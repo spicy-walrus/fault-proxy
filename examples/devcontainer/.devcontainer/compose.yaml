@@ -10,7 +10,7 @@ services:
     depends_on: { zesty: { condition: service_healthy } }
 
   zesty:
-    image: ghcr.io/spicy-walrus/zesty-fault-proxy:0.6.0
+    image: ghcr.io/spicy-walrus/zesty-fault-proxy:0.7.0
     command: serve --target api.example.com # your API's host
     volumes: ["zesty:/data"]
 

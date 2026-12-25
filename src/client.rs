@@ -74,12 +74,19 @@ fn elsewhere(other: Option<SocketAddr>) -> String {
 }
 
 async fn connect(addr: SocketAddr) -> Result<TcpStream> {
-    let e = match TcpStream::connect(addr).await {
-        Ok(sock) => return Ok(sock),
-        Err(e) => e,
+    // Linux would try for two minutes.
+    let e = match tokio::time::timeout(std::time::Duration::from_secs(10), TcpStream::connect(addr)).await {
+        Ok(Ok(sock)) => return Ok(sock),
+        Ok(Err(e)) => e,
+        Err(_) => std::io::ErrorKind::TimedOut.into(),
+    };
+    let what = match e.kind() {
+        std::io::ErrorKind::ConnectionRefused => format!("zesty-fault-proxy is not listening on {addr}"),
+        std::io::ErrorKind::TimedOut => format!("what answers at {addr} isn't zesty-fault-proxy, or it hangs"), // as `stop` says
+        _ => format!("{addr} can't be reached"),
     };
     let other = elsewhere(another(addr).await);
-    Err(e).with_context(|| format!("zesty-fault-proxy is not listening on {addr}{other}"))
+    Err(e).with_context(|| format!("{what}{other}"))
 }
 
 #[derive(Debug, Clone)]
@@ -88,13 +95,15 @@ pub struct Client {
     secret: String,
     /// Who is calling, to stand beside the rules it arms: at most `BY_MAX` characters are sent.
     pub by: Option<String>,
+    /// An agent's tools are: every change says so, and zesty then lets it take away only what agents made.
+    pub agent: bool,
     /// The most of a reply read: `MAX_REPLY` (a field so a test can check the limit with a small one).
     max_reply: usize,
 }
 
 impl Client {
     pub fn new(addr: SocketAddr, secret: String) -> Self {
-        Self { addr, secret, by: None, max_reply: MAX_REPLY }
+        Self { addr, secret, by: None, agent: false, max_reply: MAX_REPLY }
     }
 
     /// With the secret in `dir` and no other: `$FAULT_PROXY_SECRET` may be for another daemon. None there yet: with none.
@@ -134,11 +143,13 @@ impl Client {
     async fn exchange(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, Value)> {
         let mut sock = connect(self.addr).await?;
         let body = body.unwrap_or("");
+        // In the query and not in a header: a zesty that doesn't know it refuses, where it would pass over a header and undo.
+        let mark = if !self.agent || method == "GET" { "" } else if path.contains('?') { "&agent=1" } else { "?agent=1" };
         // Its name comes from elsewhere: nothing in it may start another header.
         let by: String = self.by.iter().flat_map(|b| b.chars()).filter(|c| !c.is_control()).take(BY_MAX).collect();
         let by = if by.trim().is_empty() { String::new() } else { format!("Armed-By: {by}\r\n") };
         let req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n{by}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "{method} {path}{mark} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n{by}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             self.addr,
             self.secret,
             body.len()
@@ -541,7 +552,13 @@ pub fn summary_fields(v: &Value) -> Value {
         "rules": items(v.get("rules"), &|r| Some(serde_json::json!({"id": text(&r["id"])?, "matches": number(&r["matches"]), "hits": number(&r["hits"]), "remaining": number(&r["remaining"])}))),
         // A result whose pass/fail is known is always shown, a failed one above all: a malformed name becomes a
         // placeholder rather than hiding the row.
-        "expectations": items(v.get("expectations"), &|e| Some(serde_json::json!({"name": text(&e["name"]).unwrap_or_else(|| Value::String("(unnamed)".into())), "count": number(&e["count"]), "wanted": wanted(&e["wanted"]), "passed": e["passed"].as_bool()?}))),
+        "expectations": items(v.get("expectations"), &|e| {
+            let mut row = serde_json::json!({"name": text(&e["name"]).unwrap_or_else(|| Value::String("(unnamed)".into())), "count": number(&e["count"]), "wanted": wanted(&e["wanted"]), "passed": e["passed"].as_bool()?});
+            if e["agent"] == true {
+                row["agent"] = true.into(); // whose check failed
+            }
+            Some(row)
+        }),
     });
     // That a write may be real now, and what the verdict says nothing of: never dropped on the way to a person or an agent.
     for key in ["note", "unchecked"] {
@@ -851,18 +868,42 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_delete_that_gets_no_answer_says_the_session_may_have_ended() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let (_sock, _) = listener.accept().await.unwrap();
-            tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+            let mut silent = Vec::new();
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                sock.read_u8().await.unwrap();
+                tokio::time::pause(); // asked: from here on the clock jumps to the next deadline
+                silent.push(sock);
+            }
         });
         let err = Client::new(addr, "x".into()).call("DELETE", "/v1/sessions/s", None).await.unwrap_err().to_string();
         assert!(err.contains("may or may not have ended"), "{err}");
+        tokio::time::resume();
         let err = Client::new(addr, "x".into()).call("GET", "/v1/sessions/s", None).await.unwrap_err().to_string();
         assert!(err.contains("outcome is unknown") && !err.contains("may or may not"), "the same timeout, but only a DELETE says it: {err}");
+    }
+
+    #[tokio::test]
+    async fn only_a_refusal_says_that_nobody_listens() {
+        let asked = async |at: SocketAddr| Client::new(at, "x".into()).call("GET", "/v1/health", None).await.unwrap_err().to_string();
+        let nobody = asked(([127, 0, 0, 1], 1).into()).await;
+        assert!(nobody.contains("is not listening on 127.0.0.1:1"), "{nobody}");
+
+        let full = tokio::net::TcpSocket::new_v4().unwrap();
+        full.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let full = full.listen(1).unwrap(); // and never accepts
+        let at = full.local_addr().unwrap();
+        let waiting: Vec<_> = (0..20).map(|_| tokio::spawn(TcpStream::connect(at))).collect();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(waiting.iter().any(|w| !w.is_finished()), "its queue is full");
+        tokio::time::pause(); // nobody has to sit this out
+        let hangs = asked(at).await;
+        assert!(hangs.contains("or it hangs") && !hangs.contains("not listening"), "{hangs}");
     }
 
     #[tokio::test]

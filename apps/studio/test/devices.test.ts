@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { called, met, order, row, type Place } from "../src/devices.ts";
+import { badLines, called, lasts, met, order, row, says, stillBad, waiting, type Place } from "../src/devices.ts";
 
-const at = (session: string | null, ...names: string[]): Place => ({ session, names, kind: "android", on: true, seen_ms: 5000, read_ms: null, hung: null, attached_earlier: false, old_address: null });
+const at = (session: string | null, ...names: string[]): Place => ({ session, names, kind: "android", on: true, seen_ms: 5000, read_ms: null, hung: null, attached_earlier: false, old_address: null, network: null });
 
 test("a session is called after its one device", () => {
   assert.equal(called("samsung", [at("default", "Pixel_9"), at("samsung", "Jo’s phone"), at(null, "old")]), "Jo’s phone");
@@ -29,7 +29,7 @@ test("a row says what it is, or when it was last there, and always the session's
   assert.equal(look({ on: false, seen_ms: 7_300_000 })[2], "s · 2 h ago");
   assert.equal(look({ on: false, seen_ms: null })[2], "s · 9 requests", "not \"not connected yet\" beside them");
   assert.deepEqual(look({}, true).slice(2), ["s · ended", false, 0]);
-  assert.deepEqual(row("lane", [], []), { session: "lane", name: "lane", icon: "web", below: "Not connected yet", on: false, armed: 0 });
+  assert.deepEqual(row("lane", [], []), { session: "lane", name: "lane", icon: "web", below: "Not connected yet", on: false, armed: 0, bad: "" });
   assert.equal(row("default", [], [{ name: "default", armed: 0, flows: 1 }]).below, "1 request");
   assert.deepEqual([row("s", [at("s", "a"), { ...at("s", "b"), kind: "simulator" }], []).name, row("s", [at("s", "a"), { ...at("s", "b"), kind: "simulator" }], []).below], ["2 devices", "s · connected"]);
 });
@@ -54,4 +54,27 @@ test("requests are new only in a session that isn't open", () => {
   assert.equal(isNew(m, 9), false, "left: what came until then was seen");
   assert.equal(isNew(met(m, count(10), "b"), 10), true);
   assert.equal(isNew(met(m, count(0), "b"), 0), false, "reset");
+});
+
+test("a bad line is said with its phone, how it is and by whom", () => {
+  const phone = (session: string | null, name: string, line: "slow" | "lift" | "ending", id: number, by?: string): Place => ({ ...at(session, name), kind: "wireguard", network: { line, id, left_secs: 9, ...(by && { by }) } });
+  const all = badLines(["a", "b", "c"], [phone("a", "my-iphone", "slow", 4, "codex"), phone("b", "b", "lift", 5, "command line"), phone("c", "c", "ending", 6), at("d", "d")]);
+  assert.deepEqual(all.map(l => says(l).what), ["my-iphone’s line is slow on purpose, switched on by codex.", "b’s line is stopped on purpose, as in a lift, switched on from the command line.", "c’s line is off again."]);
+  assert.deepEqual(stillBad(all).map(l => l.name), ["my-iphone", "b"]);
+  assert.deepEqual([phone("a", "x", "slow", 1), phone("a", "x", "lift", 1), phone("a", "x", "ending", 1), at("a", "x")].map(d => row("a", [d], []).bad), ["slow line", "line stopped", "line off again", ""]);
+  assert.equal(row("a", [phone("a", "x", "slow", 1)], [], true).bad, "", "it went with its session");
+  assert.deepEqual([0, 59, 60, 252].map(lasts), ["0 s", "59 s", "1 min", "4 min 12 s"]);
+});
+
+test("a line that only zesty's count names is there all the same", () => {
+  const [one] = badLines(["lane"], []);
+  assert.deepEqual([one!.name, one!.on, says(one!).what], ["lane", null, "lane’s line is bad on purpose."], "the devices gave no answer");
+  assert.equal(badLines(["lane"], [at("lane", "my-iphone")])[0]!.name, "my-iphone");
+  assert.equal(badLines([], []).length, 0);
+});
+
+test("what a change waits for is said by the phone's name, if one holds it up", () => {
+  assert.equal(waiting([at("a", "x")]), "zesty hasn’t answered yet.");
+  const bad = (name: string): Place => ({ ...at(name, name), network: { line: "slow", id: 1 } });
+  assert.match(waiting([bad("a"), bad("b")]), /^zesty first finishes what a and b began while their lines were bad/);
 });

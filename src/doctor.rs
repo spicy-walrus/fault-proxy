@@ -274,6 +274,18 @@ fn traffic(d: &Device) -> Vec<Check> {
         } else if d.handshake_ms_ago.is_none() {
             out.push(bad(Kind::WireguardPeer, &name, Status::Warn, "This peer has not connected.", "no WireGuard handshake since the daemon started", "turn the tunnel on in the phone's WireGuard app; if it is on, check the endpoint and the firewall"));
         }
+        if let (Some(line), Some(session)) = (&d.network, &d.session) {
+            use crate::network::Now;
+            let how = match line.line {
+                Now::Slow | Now::Off => "it is slow", // one that is off isn't in the list
+                Now::Lift => "nothing passes, as in a lift",
+                Now::Ending => "it is being switched off, and something that the phone had begun isn't done yet",
+            };
+            let left = line.left_secs.map(|s| format!(", for {s} s more")).unwrap_or_default();
+            let by = line.by.as_deref().map(|b| format!(", switched on by {b}")).unwrap_or_default();
+            let check = bad(Kind::WireguardPeer, &name, Status::Warn, "This phone's line is bad on purpose.", format!("{how}{left}{by}. It ends by itself"), "nothing: it is off as soon as that is done");
+            out.push(if line.line == Now::Ending { check } else { check.run(&["--session", session, "network", "off"]) });
+        }
     }
     if let Some(f) = &d.handshake_failed
         // An app that works leaves unused connections behind too: without an alert, those are no problem.
@@ -937,6 +949,13 @@ mod tests {
         assert_eq!(peer(None, None), [Some("The running daemon doesn't serve this peer.".to_string())]);
         assert_eq!(peer(Some("default"), None), [Some("This peer has not connected.".to_string())]);
         assert_eq!(peer(Some("default"), Some(1)), []);
+        let line = |network: serde_json::Value| traffic(&serde_json::from_value(serde_json::json!({"id": "wireguard:p", "kind": "wireguard", "shared": false, "ca_placed": false, "open_connections": 0, "session": "app", "handshake_ms_ago": 1, "network": network})).unwrap());
+        let slow = &line(serde_json::json!({"line": "slow", "left_secs": 40, "by": "codex"}))[0];
+        assert_eq!((slow.status, slow.problem.as_deref(), &slow.detail[..]), (Status::Warn, Some("This phone's line is bad on purpose."), "it is slow, for 40 s more, switched on by codex. It ends by itself"));
+        assert_eq!(slow.run.as_ref().unwrap().join(" "), "zesty-fault-proxy --session app network off");
+        assert_eq!(line(serde_json::json!({"line": "lift", "left_secs": 3}))[0].detail, "nothing passes, as in a lift, for 3 s more. It ends by itself");
+        let ending = &line(serde_json::json!({"line": "ending"}))[0];
+        assert!(ending.detail.contains("being switched off") && ending.run.is_none(), "switching it off once more does nothing: {ending:?}");
     }
 
     #[test]

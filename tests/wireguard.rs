@@ -730,6 +730,7 @@ async fn tunnelled(tag: &str, doc: &str) -> Tunnelled {
     roots.add(ca.cert_der().to_vec().into()).unwrap();
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider())).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
     let shared = Arc::new(Shared::new(sessions, ca, ProxyConfig { config_dir: dir.clone(), ..Default::default() }, scope.clone_weak()));
+    let _ = shared.devices.wireguard.set(core.clone()); // `serve` does it too, but only once it runs: a request could come before
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let server = socket.local_addr().unwrap();
     tokio::spawn(wireguard::serve(socket, core.clone(), shared.clone()));

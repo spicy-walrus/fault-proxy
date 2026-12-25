@@ -392,7 +392,7 @@ fn five_seconds() -> u64 {
 fn run_problem(place: &crate::runs::Place, e: std::io::Error) -> Response {
     use std::io::ErrorKind::*;
     let reason = match e.kind() {
-        Unsupported if cfg!(windows) => return problem(StatusCode::NOT_IMPLEMENTED, "saved runs don't work on Windows yet: leave save_run out"),
+        Unsupported if cfg!(windows) => return problem(StatusCode::NOT_IMPLEMENTED, "saved runs don't work on Windows yet. Nothing is saved, and a session works without it: leave save_run out (CLI: --save-run)"),
         TimedOut => "saved runs store is busy",
         PermissionDenied | InvalidData => "invalid saved run or unsafe permissions",
         NotADirectory => "saved runs require real directories without links",

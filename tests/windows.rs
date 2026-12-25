@@ -153,7 +153,12 @@ fn what_isnt_done_yet_says_so_and_refuses() {
     assert!(!there.contains("\"s\""), "no session that seems to save: {there}");
     let (code, said) = h.run(&["runs", "list"]);
     assert!(code != Some(0) && said.contains("don't work on Windows yet"), "{said}");
-    assert_ne!(h.run(&["simulator", "attach"]).0, Some(0));
+    let (code, said) = h.run(&["runs", "list"]);
+    assert!(code == Some(3) && said.contains("Nothing is saved, and a session works without it"), "{said}");
+    // Windows has a `route` too, which is another program.
+    assert_eq!(h.run(&["read", "api.example.test"]).0, Some(0));
+    let (code, said) = h.run(&["simulator", "attach"]);
+    assert!(code == Some(3) && said.contains("a part of macOS only"), "{said}");
 }
 
 /// No process is looked at there before it is told to stop. So what isn't running with this folder and address isn't told, and "Stopped" is never said of it.

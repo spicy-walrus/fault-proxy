@@ -569,6 +569,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 }
 
 pub async fn attach(shared: &Shared, main: SocketAddr, control: SocketAddr, session: String, replace: bool) -> Result<SimulatorReply> {
+    ensure!(!cfg!(windows), "the iOS Simulator is a part of macOS only: there is none here to attach"); // it would run Windows' own `route`, which is another program
     let mut slot = shared.simulator.attached.lock().await;
     if let Some(a) = &*slot {
         bail!("the Simulator is attached to session {}: detach it first (one session at a time)", a.session);

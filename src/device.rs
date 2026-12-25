@@ -489,7 +489,7 @@ fn ca_user_store_path(pem: &str) -> Result<String> {
             child.stdin.take().map(|mut s| s.write_all(cert.as_bytes()));
             child.wait_with_output()
         })
-        .context("run openssl")?;
+        .context(if cfg!(windows) { "run openssl, which gives the CA its name on a device. It isn't part of Windows" } else { "run openssl" })?;
     let hash = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if hash.len() != 8 {
         bail!("couldn't hash the CA certificate");

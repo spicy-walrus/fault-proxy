@@ -127,6 +127,7 @@ go by that, not by the exit code. stdout has what went well, stderr what a perso
 - In a script that has opened other descriptors, close them for `start`: `zesty-fault-proxy start 3>&-`. The daemon keeps what it is given, so a reader of the other end
   waits for as long as it runs.
 - `stop` looks at the process before it ends it: only one with the command line that `start` gives it, for this address. One that can't be looked at isn't ended.
+  On Windows it looks at no process: it asks the daemon by its API, and only if that daemon holds the lock (`running-PORT.lock` in the config folder) that one which `start` started there has as long as it lives.
 - `stop` counts as in use: a session besides `default` (a run being recorded in it is not saved), an armed rule, and the Simulator's route.
 
 ## `doctor` checks

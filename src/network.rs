@@ -133,7 +133,7 @@ pub fn changes(method: &Method, segments: &[&str], body: &[u8]) -> bool {
         return false;
     }
     match segments {
-        ["v1", "lint" | "show" | "simulator" | "agents"] | ["v1", "runs", _] => false,
+        ["v1", "lint" | "show" | "simulator" | "agents" | "stop"] | ["v1", "runs", _] => false,
         ["v1", "sessions", _, "mark" | "verify" | "wait" | "capture" | "expect" | "network"] | ["v1", "sessions", _, "flows", "wait"] | ["v1", "sessions", _, "flows", _, "cut"] => false,
         ["v1", "sessions", _, "fail"] | ["v1", "sessions", _, "flows", _, "change"] => serde_json::from_slice::<Value>(body).ok().and_then(|b| b.get("arm")?.as_bool()) != Some(false),
         _ => true,
@@ -612,17 +612,61 @@ mod tests {
         assert_eq!((seen(&shared, "a").ended_early, seen(&shared, "b").line), (None, Now::Slow));
     }
 
-    /// Ending a session that is recorded goes on for a while after the session is gone, here as another holds the saved runs. All that
-    /// time no line may be on again: whoever let go of the door at once would hold the next write under rules that are being changed.
-    #[cfg(not(windows))] // no saved runs there yet
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_door_stays_shut_until_the_call_is_done() {
-        let home = tempfile::tempdir().unwrap();
-        let shared = shared_with(crate::proxy::ProxyConfig { runs: crate::runs::Place::of_folder(home.path().canonicalize().unwrap()), ..Default::default() });
+    /// The API of a daemon with these sessions.
+    async fn served(shared: &Arc<Shared>) -> crate::client::Client {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(crate::control::serve(listener, Arc::new(crate::control::Control { shared: shared.clone(), secret: "s".into(), proxy_addr: addr, control_addr: addr, stop: Arc::default() })));
-        let client = crate::client::Client::new(addr, "s".into());
+        crate::client::Client::new(addr, "s".into())
+    }
+
+    /// A call that has passed the door and isn't done: no line may be on again before it is. Whoever let go of the door at once would hold the
+    /// next write under rules that are being changed. This one compares an answer on the one thread there is for slow work, and that is taken.
+    #[test]
+    fn the_door_stays_shut_until_the_call_is_done() {
+        let one = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(1).enable_all().build().unwrap();
+        one.block_on(async {
+            let shared = shared();
+            let client = served(&shared).await;
+            client.ok("POST", "/v1/sessions/a/targets", Some(r#"{"host": "api.example.test"}"#)).await.unwrap();
+            let flow = crate::flows::NewFlow { host: "api.example.test".into(), method: Some("GET".into()), path: Some("/a".into()), status: Some(200), outcome: "forwarded".into(), ..Default::default() };
+            let a = instance(&shared, "a");
+            let id = shared.sessions.lock().unwrap().record(a, flow, std::time::Instant::now()).unwrap();
+            on(&shared, "a", Kind::Slow, None).await;
+            let (go, gone) = std::sync::mpsc::channel::<()>();
+            let taken = tokio::task::spawn_blocking(move || gone.recv());
+            let call = tokio::spawn(async move { client.ok("POST", &format!("/v1/sessions/a/flows/{id}/change"), Some(r#"{"status": 503, "arm": true}"#)).await.unwrap() });
+            let shut = async { while state(&shared, "a") != State::Off { tokio::task::yield_now().await } };
+            tokio::time::timeout(Duration::from_secs(10), shut).await.expect("the line goes off");
+            tokio::time::sleep(Duration::from_millis(200)).await; // for a door that opens too early
+            assert_eq!((state(&shared, "a"), call.is_finished()), (State::Off, false));
+            go.send(()).unwrap();
+            taken.await.unwrap().unwrap();
+            assert!(call.await.unwrap()["id"].is_string());
+            assert_eq!(state(&shared, "a"), State::Slow);
+        });
+    }
+
+    /// Windows has no signal for it, so `stop` asks by the API. It changes no rule, and ends the daemon also while a phone has something under way.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn being_told_to_end_waits_for_no_line() {
+        let shared = shared_with(crate::proxy::ProxyConfig { started_by: crate::start::LABEL.into(), ..Default::default() });
+        let client = served(&shared).await;
+        on(&shared, "a", Kind::Slow, None).await;
+        let _held = under_way(&shared, "a");
+        let told = tokio::time::timeout(Duration::from_secs(5), client.call("POST", "/v1/stop", None)).await.expect("at once").unwrap();
+        assert_eq!((told.0, state(&shared, "a")), (202, State::Slow), "{}", told.1);
+    }
+
+    /// Ending a session that is recorded goes on for a while after the session is gone, here as another holds the saved runs. The door stays
+    /// shut all that time too.
+    #[cfg(not(windows))] // no saved runs there yet
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_door_stays_shut_while_a_run_is_saved() {
+        let home = tempfile::tempdir().unwrap();
+        let shared = shared_with(crate::proxy::ProxyConfig { runs: crate::runs::Place::of_folder(home.path().canonicalize().unwrap()), ..Default::default() });
+        let client = served(&shared).await;
         let run = client.ok("POST", "/v1/sessions", Some(r#"{"name": "c", "save_run": true}"#)).await.unwrap()["run_id"].as_str().unwrap().to_string();
         on(&shared, "a", Kind::Slow, None).await;
         let held = std::fs::File::open(home.path().join("runs")).unwrap();
@@ -830,7 +874,8 @@ mod tests {
             "POST /v1/sessions", "DELETE /v1/sessions/{id}", "POST /v1/sessions/{id}/targets", "DELETE /v1/sessions/{id}/targets/{host}", "POST /v1/sessions/{id}/reset", "POST /v1/sessions/{id}/rules",
             "DELETE /v1/sessions/{id}/rules", "DELETE /v1/sessions/{id}/rules/{rule}", "POST /v1/sessions/{id}/scenarios", "POST /v1/sessions/{id}/fail", "POST /v1/sessions/{id}/flows/{flow}/change",
         ];
-        const DONT: [&str; 16] = [
+        const DONT: [&str; 17] = [
+            "POST /v1/stop",
             "POST /v1/sessions/{id}/flows/{flow}/cut",
             "POST /v1/simulator",
             "DELETE /v1/simulator",

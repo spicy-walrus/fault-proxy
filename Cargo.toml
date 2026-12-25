@@ -12,7 +12,8 @@ name = "zesty-fault-proxy"
 path = "src/main.rs"
 
 [workspace]
-exclude = ["apps", "vendor", "win"]
+members = ["win"]
+exclude = ["apps", "vendor"]
 
 [dependencies]
 anyhow = "1.0.105"

@@ -279,7 +279,6 @@ mod os {
     pub fn random(bytes: &mut [u8]) -> Result<()> {
         getrandom::fill(bytes).map_err(|e| Error::other(e.to_string()))
     }
-
 }
 
 #[cfg(test)]

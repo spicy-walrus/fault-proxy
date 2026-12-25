@@ -731,8 +731,8 @@ mod tests {
         std::fs::remove_dir_all(&devices).unwrap();
     }
 
-    #[cfg(unix)]
     /// Run `slot_command` in a local POSIX shell (with a `base64 FILE` shim, as toybox takes it).
+    #[cfg(unix)]
     fn run_slot(root: &Path, file: &Path) -> (Option<i32>, String) {
         use std::os::unix::fs::PermissionsExt as _;
         let shim = root.join("shim");
@@ -744,7 +744,7 @@ mod tests {
         (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
-    #[cfg(unix)]
+    #[cfg(unix)] // it runs the command that a phone gets in a POSIX shell
     #[test]
     fn the_slot_read_says_present_or_absent_only_from_a_listing_it_could_read() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -776,7 +776,7 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    #[cfg(unix)]
+    #[cfg(unix)] // a link to a folder needs an administrator there, or Developer Mode
     #[test]
     fn the_same_home_through_a_symlink_is_never_another_owner() {
         let root = scratch("alias");
@@ -814,7 +814,7 @@ mod tests {
         assert!(owner_path(&devices, "emulator-5554").exists(), "releasing ours never removes another home's record");
     }
 
-    #[cfg(unix)]
+    #[cfg(unix)] // it shuts a folder by its mode
     #[test]
     fn an_owner_home_that_cannot_be_resolved_is_an_error_not_another_owner() {
         use std::os::unix::fs::PermissionsExt as _;

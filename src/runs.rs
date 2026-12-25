@@ -21,8 +21,8 @@ use crate::rules::{Action, Count, Match, Methods, Rule};
 use crate::sessions::Session;
 
 const LIMIT: u64 = 2_000_000_000;
-#[cfg(unix)]
 /// 30 days, in milliseconds.
+#[cfg(unix)]
 const AGE: u64 = 2_592_000_000;
 #[cfg(unix)]
 const MAX_RUNS: usize = 1000;
@@ -349,8 +349,8 @@ impl Place {
     }
 }
 
-#[cfg(unix)]
 // Lock the opened directory itself. Every operation below uses that same descriptor and a single basename.
+#[cfg(unix)]
 pub(crate) struct Store(File);
 
 #[cfg(unix)]

@@ -1,5 +1,9 @@
 //! The real binary's startup checks.
 
+#[cfg(windows)]
+#[allow(dead_code)] // of what it has, only one thing is needed here
+mod common;
+
 #[test]
 fn serve_refuses_a_bad_upstream_proxy_before_listening_and_never_echoes_it() {
     let home = std::env::temp_dir().join(format!("fp-cli-{}", std::process::id()));
@@ -103,7 +107,6 @@ fn ca_export_writes_der_or_pem_of_the_same_certificate_and_never_the_key() {
     assert_eq!(fault_proxy::ca::pem_certificate_der(&pem).expect("parses"), der, "the same certificate");
 }
 
-#[cfg(unix)]
 #[test]
 fn ca_export_never_overwrites_a_file_least_of_all_the_ca_itself() {
     let home = std::env::temp_dir().join(format!("fp-cli-ca-keep-{}", std::process::id()));
@@ -112,7 +115,10 @@ fn ca_export_never_overwrites_a_file_least_of_all_the_ca_itself() {
     let ca = home.join("ca.pem");
     let before = std::fs::read_to_string(&ca).expect("ca.pem");
     let link = home.join("link.pem");
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&ca, &link).expect("symlink");
+    #[cfg(windows)] // a link to a file needs an administrator there, or Developer Mode: another name of the same file doesn't
+    std::fs::hard_link(&ca, &link).expect("link");
     let direct = run(&home, &["ca", "export", "--pem", ca.to_str().expect("path")]);
     let aliased = run(&home, &["ca", "export", link.to_str().expect("path")]);
     let after = std::fs::read_to_string(&ca).expect("ca.pem");
@@ -136,22 +142,29 @@ fn a_wireguard_peer_with_a_bad_endpoint_is_not_written() {
     assert!(retry.status.success(), "the corrected retry works: {}", String::from_utf8_lossy(&retry.stderr));
 }
 
-#[cfg(unix)]
 #[test]
 fn a_peer_config_is_never_reachable_at_port_0_and_is_always_written_private() {
-    use std::os::unix::fs::PermissionsExt as _;
     let home = std::env::temp_dir().join(format!("fp-cli-wg0-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     let zero = run(&home, &["wg", "peer", "add", "pixel", "--endpoint", "192.168.1.30:0"]);
     assert!(run(&home, &["wg", "peer", "add", "pixel", "--endpoint", "192.168.1.30"]).status.success());
     let conf = home.join("wireguard/pixel.conf");
-    std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o644)).expect("loosen it");
+    #[cfg(unix)]
+    std::fs::set_permissions(&conf, std::os::unix::fs::PermissionsExt::from_mode(0o644)).expect("loosen it");
+    #[cfg(windows)]
+    {
+        common::open_to_others(&conf, "");
+        assert!(fault_proxy::private::only_mine(&conf).is_err(), "it is loose");
+    }
     let again = run(&home, &["wg", "peer", "config", "pixel", "--endpoint", "192.168.1.30"]);
-    let mode = std::fs::metadata(&conf).expect("conf").permissions().mode() & 0o777;
+    #[cfg(unix)]
+    let private = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&conf).expect("conf").permissions()) & 0o777 == 0o600;
+    #[cfg(windows)]
+    let private = fault_proxy::private::only_mine(&conf).is_ok();
     let _ = std::fs::remove_dir_all(&home);
     assert!(!zero.status.success(), "port 0 refused");
     assert!(again.status.success());
-    assert_eq!(mode, 0o600, "rewritten private, whatever the old file's mode");
+    assert!(private, "rewritten private, whatever the old file's mode");
 }
 
 #[test]
@@ -257,7 +270,7 @@ fn health_of(home: &std::path::Path, args: &[&str]) -> serde_json::Value {
     with_daemon(home, args, |run| printed(&run(&["status"]))["health"].clone())
 }
 
-#[cfg(unix)]
+#[cfg(unix)] // it saves a run, which Windows can't yet: tests/windows.rs has what is said there
 #[test]
 fn a_saved_run_from_the_command_line() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1259,8 +1272,8 @@ fn a_daemon_that_is_stopped_names_the_runs_that_are_lost() {
     }
 }
 
-#[cfg(unix)]
 /// With a folder of its own a daemon keeps its runs there, and leaves those of the person's other one alone.
+#[cfg(unix)] // it saves a run, which Windows can't yet: tests/windows.rs has what is said there
 #[test]
 fn saved_runs_are_kept_in_the_folder_that_was_named_and_else_in_the_usual_place() {
     let tmp = tempfile::tempdir().expect("home");

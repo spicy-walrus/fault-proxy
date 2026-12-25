@@ -356,11 +356,11 @@ pub async fn stop(dir: &Path, control: SocketAddr, anyway: bool) -> Result<Strin
     ensure!(health["started_by"] == LABEL, "this zesty-fault-proxy wasn't started with zesty-fault-proxy start. End it where it was started. Nothing was stopped");
     #[cfg(unix)]
     let pid = {
-    let pid = process(&health).context("zesty-fault-proxy doesn't say which process it is. Nothing was stopped")?;
-    // Whoever answers names the process: it is looked at before it is ended.
-    let line = command_line(pid).with_context(|| format!("process {}, which zesty-fault-proxy says it is, can't be looked at. Nothing was stopped", pid.as_raw_nonzero()))?;
-    ensure!(line.contains(&format!(" serve --background --control-port {} ", control.port())), "process {}, which the answer at {control} names, is no zesty-fault-proxy that start started there. Nothing was stopped", pid.as_raw_nonzero());
-    pid
+        let pid = process(&health).context("zesty-fault-proxy doesn't say which process it is. Nothing was stopped")?;
+        // Whoever answers names the process: it is looked at before it is ended.
+        let line = command_line(pid).with_context(|| format!("process {}, which zesty-fault-proxy says it is, can't be looked at. Nothing was stopped", pid.as_raw_nonzero()))?;
+        ensure!(line.contains(&format!(" serve --background --control-port {} ", control.port())), "process {}, which the answer at {control} names, is no zesty-fault-proxy that start started there. Nothing was stopped", pid.as_raw_nonzero());
+        pid
     };
     // No process is looked at there. One that `start` started holds its lock as long as it lives: without that, whatever answers is something else.
     #[cfg(windows)]
@@ -416,22 +416,22 @@ pub async fn keep_running_lock(dir: &Path, control: SocketAddr) -> std::io::Resu
     }
 }
 
-#[cfg(unix)]
 /// The process to end. Never 1: that is the machine's own, or all of a container.
+#[cfg(unix)]
 fn process(health: &Value) -> Option<Pid> {
     health["pid"].as_i64().and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 1).and_then(Pid::from_raw)
 }
 
-#[cfg(unix)]
 /// The command line of a process, each part with a space behind it. None: it can't be read.
+#[cfg(unix)]
 fn command_line(pid: Pid) -> Option<String> {
     let id = pid.as_raw_nonzero().to_string();
     let raw = if cfg!(target_os = "linux") { std::fs::read(format!("/proc/{id}/cmdline")).ok()? } else { Command::new("/bin/ps").args(["-ww", "-o", "args=", "-p", &id]).output().ok()?.stdout };
     Some(String::from_utf8_lossy(&raw).replace(['\0', '\n'], " ")).filter(|line| !line.trim().is_empty())
 }
 
-#[cfg(unix)]
 /// In a container without an init process nobody collects one that has ended: it keeps its number, as a zombie.
+#[cfg(unix)]
 fn ended(pid: Pid) -> bool {
     let zombie = |stat: String| stat.rsplit_once(") ").is_some_and(|(_, state)| state.starts_with('Z'));
     test_kill_process(pid).is_err() || std::fs::read_to_string(format!("/proc/{}/stat", pid.as_raw_nonzero())).is_ok_and(zombie)
@@ -522,7 +522,7 @@ mod tests {
         assert_eq!(tokio::join!(warned(&log, Instant::now() + WAIT), write).0, ["WARNING: a", "WARNING: b"]);
     }
 
-    #[cfg(unix)]
+    #[cfg(unix)] // Windows ends no process by its number
     #[test]
     fn only_a_process_of_its_own_is_ever_ended() {
         let read = |pid: &str| process(&serde_json::from_str(&format!(r#"{{"pid": {pid}}}"#)).unwrap()).map(|p| p.as_raw_nonzero().get());
@@ -553,11 +553,10 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_daemon_that_somebody_else_started_in_the_same_moment_is_not_taken_for_ones_own() {
         let dir = tempfile::tempdir().unwrap();
-        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let mut child = if cfg!(windows) { Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null()).spawn() } else { Command::new("sleep").arg("60").spawn() }.unwrap();
         for (pid, own) in [(child.id(), true), (1, false)] {
             let at = answers(format!(r#"{{"version": "1", "proxy": "127.0.0.1:1", "pid": {pid}}}"#), 0);
             let came = came_up(dir.path(), at, &mut child, Instant::now() + WAIT).await;

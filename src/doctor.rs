@@ -840,7 +840,7 @@ mod tests {
         assert_eq!(ca_expiry(30, "fp").status, Status::Ok);
     }
 
-    #[cfg(unix)]
+    #[cfg(unix)] // by their mode. tests/windows.rs has what counts there
     #[test]
     fn files_flag_loose_permissions_and_count_ca_days() {
         use std::os::unix::fs::PermissionsExt as _;

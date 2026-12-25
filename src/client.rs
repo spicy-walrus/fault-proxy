@@ -673,7 +673,6 @@ mod tests {
         assert_eq!((elsewhere(Some(usual)), elsewhere(None)), (format!(". Another zesty answers at {usual}"), String::new()));
     }
 
-    #[cfg(unix)]
     #[test]
     fn body_files_are_inlined_relative_to_the_rules_file_and_kept_inside_it() {
         let dir = std::env::temp_dir().join(format!("fp-doc-{}", std::process::id()));
@@ -696,13 +695,16 @@ mod tests {
         std::fs::write(dir.join("bad.yaml"), "version: 1\nrules:\n  - id: x\n    match: { path: /x }\n    respond: { body_file: ../secret }\n").unwrap();
         assert!(read_document(&dir.join("bad.yaml")).unwrap_err().to_string().contains("inside the rules folder"));
         // A symlink inside the folder that points outside it is refused too.
-        let outside = std::env::temp_dir().join(format!("fp-doc-outside-{}.json", std::process::id()));
-        std::fs::write(&outside, "{\"secret\": true}").unwrap();
-        std::os::unix::fs::symlink(&outside, dir.join("fixtures/escape.json")).unwrap();
-        std::fs::write(dir.join("link.yaml"), "version: 1\nrules:\n  - id: x\n    match: { path: /x }\n    respond: { status: 200, body_file: fixtures/escape.json }\n").unwrap();
-        assert!(read_document(&dir.join("link.yaml")).unwrap_err().to_string().contains("leads outside"));
-        assert!(fixture_path(&dir, "fixtures/escape.json").is_err() && fixture_path(&dir, "fixtures/bills.json").is_ok(), "the daemon's check is the same");
-        let _ = std::fs::remove_file(&outside);
+        #[cfg(unix)] // a link to a file needs an administrator there, or Developer Mode
+        {
+            let outside = std::env::temp_dir().join(format!("fp-doc-outside-{}.json", std::process::id()));
+            std::fs::write(&outside, "{\"secret\": true}").unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("fixtures/escape.json")).unwrap();
+            std::fs::write(dir.join("link.yaml"), "version: 1\nrules:\n  - id: x\n    match: { path: /x }\n    respond: { status: 200, body_file: fixtures/escape.json }\n").unwrap();
+            assert!(read_document(&dir.join("link.yaml")).unwrap_err().to_string().contains("leads outside"));
+            assert!(fixture_path(&dir, "fixtures/escape.json").is_err() && fixture_path(&dir, "fixtures/bills.json").is_ok(), "the daemon's check is the same");
+            let _ = std::fs::remove_file(&outside);
+        }
         // A body_file that isn't a path, or one given with a body, is an error, not quietly dropped or overridden.
         std::fs::write(dir.join("num.yaml"), "version: 1\nrules:\n  - id: x\n    match: { path: /x }\n    respond: { status: 200, body_file: 42 }\n").unwrap();
         assert!(read_document(&dir.join("num.yaml")).unwrap_err().to_string().contains("must be a path"));
@@ -743,10 +745,8 @@ mod tests {
         assert!(f.path.is_some(), "the flow filter decodes what the client encodes");
     }
 
-    #[cfg(unix)]
     #[test]
     fn staged_evidence_never_touches_an_existing_file_until_it_is_complete() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = std::env::temp_dir().join(format!("fp-staged-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -773,7 +773,10 @@ mod tests {
         // Published with replace: complete, owner-only, and only then in place.
         Staged::stage(&path, true).unwrap().publish("today").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "today");
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions()) & 0o777, 0o600);
+        #[cfg(windows)]
+        crate::private::only_mine(&path).unwrap();
         // No-replace: a file that appears between stage and publish is not overwritten.
         let new = dir.join("new.har");
         let staged = Staged::stage(&new, false).unwrap();

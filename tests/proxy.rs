@@ -3977,7 +3977,7 @@ async fn saving_is_asked_for_and_the_verdict_comes_from_the_expectations_alone()
     }
 }
 
-#[cfg(unix)]
+#[cfg(unix)] // it saves a run, which Windows can't yet: tests/windows.rs has what is said there
 #[tokio::test]
 async fn an_unusable_store_says_why_and_never_hides_the_end_of_a_session() {
     // [37] [38]
@@ -6381,7 +6381,7 @@ impl Follow {
         tokio::time::timeout(Duration::from_secs(20), self.child.wait()).await.expect("it ends within 20 s").unwrap().code()
     }
 
-    #[cfg(unix)]
+    #[cfg(unix)] // Windows has no such signal: Ctrl+C goes to all that share a console
     fn interrupt(&self) {
         let pid = rustix::process::Pid::from_raw(self.child.id().unwrap() as i32).unwrap();
         rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
@@ -6437,9 +6437,9 @@ async fn followed_flows_are_filtered_and_say_what_is_missing() {
     assert_eq!(f.json().await, serde_json::json!({"event": "reset"}));
 }
 
-#[cfg(unix)]
+#[cfg(unix)] // as `interrupt`, above
 #[tokio::test]
-async fn following_stops_on_ctrl_c_even_when_its_reader_stalled_and_when_the_reader_left() {
+async fn following_stops_on_ctrl_c_even_when_its_reader_stalled() {
     // [85]
     let h = harness(TARGET, false).await;
     record(&h, "default", 9_990, "forwarded"); // far more text than a pipe holds, and all of it kept
@@ -6454,8 +6454,13 @@ async fn following_stops_on_ctrl_c_even_when_its_reader_stalled_and_when_the_rea
     assert!(idle.line().await.starts_with(" 9991 "));
     idle.interrupt();
     assert_eq!((idle.exit().await, idle.note().await.as_str()), (Some(0), ""));
+}
 
-    let mut left = Follow::start(h.control_addr, "default", &["--since", "9991"]);
+#[tokio::test]
+async fn following_stops_quietly_when_the_reader_left() {
+    // [85]
+    let h = harness(TARGET, false).await;
+    let mut left = Follow::start(h.control_addr, "default", &[]);
     record(&h, "default", 1, "forwarded");
     left.line().await;
     drop(left.out);
@@ -6628,7 +6633,6 @@ async fn a_number_that_loses_its_last_zero_is_armed_with_a_warning() {
     assert!(plain.get("warnings").is_none(), "{plain}");
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn an_answer_that_cannot_be_made_is_a_500_that_says_why() {
     let h = harness(&format!("{TARGET}rules:\n  - {{ id: mock, match: {{ path: /a }}, respond: {{ status: 200, body_file: gone.json }} }}\n"), false).await;
@@ -6645,12 +6649,16 @@ async fn an_answer_that_cannot_be_made_is_a_500_that_says_why() {
     let rules = tmp.path().join("rules");
     std::fs::create_dir(&rules).unwrap();
     std::fs::write(tmp.path().join("outside.json"), "{}").unwrap();
+    #[cfg(unix)] // a link to a file needs an administrator there, or Developer Mode
     std::os::unix::fs::symlink(tmp.path().join("outside.json"), rules.join("link.json")).unwrap();
     let why = |file: &str, folder: &std::path::Path| {
         let answer = fault_proxy::rules::Answer { body_file: Some(file.into()), ..Default::default() };
         format!("{:#}", fault_proxy::proxy::respond(&answer, folder).unwrap_err())
     };
-    for (file, folder, says) in [("gone.json", &rules, "read fixture gone.json: No such file"), ("link.json", &rules, "link.json leads outside it"), ("a.json", &tmp.path().join("moved"), "rules folder: No such file")] {
+    // Windows says it in the user's language, and its number is the same in each.
+    let gone = |what: &str, why: &str| why.contains(&format!("{what}: ")) && why.contains(if cfg!(windows) { "(os error 2)" } else { "No such file" });
+    assert!(gone("read fixture gone.json", &why("gone.json", &rules)) && gone("rules folder", &why("a.json", &tmp.path().join("moved"))));
+    for (file, folder, says) in [("gone.json", &rules, "gone.json"), #[cfg(unix)] ("link.json", &rules, "link.json leads outside it"), ("a.json", &tmp.path().join("moved"), "rules folder")] {
         let why = why(file, folder);
         assert!(why.contains(says) && !why.contains(tmp.path().file_name().unwrap().to_str().unwrap()), "{file}: {why}");
     }

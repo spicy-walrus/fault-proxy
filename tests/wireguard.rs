@@ -414,7 +414,6 @@ fn a_removed_phones_address_is_not_the_next_ones() {
     std::fs::remove_dir_all(dir).ok();
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_running_daemon_lets_a_new_phone_in_and_a_removed_one_out() {
     use tokio::io::AsyncReadExt as _;
@@ -477,10 +476,13 @@ async fn a_running_daemon_lets_a_new_phone_in_and_a_removed_one_out() {
     assert_eq!(shared.open_connections(), 1);
 
     // Nor does a folder that can't be read for a moment.
-    let folder = |mode| std::fs::set_permissions(dir.join("wireguard/peers"), std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
-    folder(0o000);
-    tokio::time::sleep(Duration::from_millis(700)).await;
-    folder(0o700);
+    #[cfg(unix)] // it shuts the folder by its mode
+    {
+        let folder = |mode| std::fs::set_permissions(dir.join("wireguard/peers"), std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        folder(0o000);
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        folder(0o700);
+    }
     assert!(core.handshake(&two).is_some());
     std::fs::remove_dir_all(dir).ok();
 }

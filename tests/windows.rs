@@ -2,11 +2,12 @@
 #![cfg(windows)]
 #![allow(clippy::unwrap_used)]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod common;
+use common::open_to_others;
 
 struct Home {
     dir: tempfile::TempDir,
@@ -42,10 +43,16 @@ impl Drop for Home {
     }
 }
 
-/// Gives everybody who is signed in leave to change it: Windows' own number for them is the same in each language.
-fn open_to_others(path: &Path, inherit: &str) {
-    let out = Command::new("icacls").arg(path).arg("/grant").arg(format!("*S-1-5-11:{inherit}M")).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+/// `doctor` goes by the same list of rights, and names who else is on it.
+#[test]
+fn doctor_says_who_else_may_get_at_a_secret() {
+    let h = Home::new();
+    assert_eq!(h.run(&["start", "--port", "0"]).0, Some(0));
+    let (_, said) = h.run(&["doctor"]);
+    assert!(said.matches("(yours alone)").count() == 2 && !said.contains("is open to"), "{said}");
+    open_to_others(&h.folder().join("control-secret"), "");
+    let (code, said) = h.run(&["doctor"]);
+    assert!(code == Some(1) && said.contains("Other users of this machine can read a secret.") && said.contains("control-secret is open to AU (") && said.matches("(yours alone)").count() == 1, "{code:?} {said}");
 }
 
 #[test]

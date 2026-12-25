@@ -159,7 +159,7 @@ mod tests {
     #[cfg(unix)]
     use super::*;
 
-    #[cfg(unix)]
+    #[cfg(unix)] // it goes by the number of who owns the folder
     #[test]
     fn says_what_to_do_about_a_folder_that_is_full_or_somebody_elses() {
         let said = |path: &str, kind: ErrorKind| plainly("write", Path::new(path), &kind.into());

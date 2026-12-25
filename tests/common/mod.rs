@@ -25,3 +25,11 @@ pub fn free_port() -> u16 {
 pub fn curl() -> std::ffi::OsString {
     std::env::var_os("ZESTY_TEST_CURL").unwrap_or_else(|| "curl".into())
 }
+
+/// Gives everybody who is signed in leave to change it: Windows' own number for them is the same in each language.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub fn open_to_others(path: &std::path::Path, inherit: &str) {
+    let out = std::process::Command::new("icacls").arg(path).arg("/grant").arg(format!("*S-1-5-11:{inherit}M")).output().expect("icacls");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+}

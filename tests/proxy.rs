@@ -307,7 +307,7 @@ async fn harness_with(yaml: &str, config: ProxyConfig, verify: Verify) -> Harnes
     let control_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let control_addr = control_listener.local_addr().unwrap();
     let secret = "test-secret".to_string();
-    tokio::spawn(control::serve(control_listener, Arc::new(Control { shared: shared.clone(), secret: secret.clone(), proxy_addr: proxy, control_addr, stop: Arc::default() })));
+    tokio::spawn(control::serve(control_listener, Arc::new(Control { shared: shared.clone(), secret: secret.clone(), proxy_addr: proxy, control_addr, #[cfg(windows)] stop: Arc::default() })));
     Harness { proxy, control: Client::new(control_addr, secret), control_addr, upstream_port, upstream_hits, connections, proxy_ca, upstream_ca, shared, home, _scope: scope }
 }
 

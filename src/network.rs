@@ -616,7 +616,7 @@ mod tests {
     async fn served(shared: &Arc<Shared>) -> crate::client::Client {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(crate::control::serve(listener, Arc::new(crate::control::Control { shared: shared.clone(), secret: "s".into(), proxy_addr: addr, control_addr: addr, stop: Arc::default() })));
+        tokio::spawn(crate::control::serve(listener, Arc::new(crate::control::Control { shared: shared.clone(), secret: "s".into(), proxy_addr: addr, control_addr: addr, #[cfg(windows)] stop: Arc::default() })));
         crate::client::Client::new(addr, "s".into())
     }
 

@@ -44,7 +44,8 @@ pub struct Control {
     pub secret: String,
     pub proxy_addr: std::net::SocketAddr,
     pub control_addr: std::net::SocketAddr,
-    /// Told when the daemon is asked to end. Only on Windows, which has no signal for it.
+    /// Told when the daemon is asked to end: Windows has no signal for it.
+    #[cfg(windows)]
     pub stop: Arc<tokio::sync::Notify>,
 }
 
@@ -550,7 +551,8 @@ async fn route(req: Request, c: &Control, ended: &mut Vec<String>) -> Response {
             run_reply(shared, move |store| store.delete(&id)).await
         }
         // Windows has no signal that asks a process to end. Killed, it would undo nothing.
-        (&Method::POST, ["v1", "stop"]) if cfg!(windows) => {
+        #[cfg(windows)]
+        (&Method::POST, ["v1", "stop"]) => {
             if shared.config.started_by != crate::start::LABEL {
                 return problem(StatusCode::CONFLICT, "this zesty-fault-proxy wasn't started with zesty-fault-proxy start. End it where it was started");
             }

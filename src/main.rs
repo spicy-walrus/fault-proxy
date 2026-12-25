@@ -1689,8 +1689,9 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, (port, control_port): (
     };
     // The control API is loopback-only, whatever the proxy binds to.
     let control_listener = TcpListener::bind(("127.0.0.1", control_port)).await.with_context(|| format!("bind control 127.0.0.1:{control_port}"))?;
+    #[cfg(windows)]
     let stop = Arc::new(tokio::sync::Notify::new());
-    let control = Arc::new(Control { shared: shared.clone(), secret, proxy_addr, control_addr: control_listener.local_addr()?, stop: stop.clone() });
+    let control = Arc::new(Control { shared: shared.clone(), secret, proxy_addr, control_addr: control_listener.local_addr()?, #[cfg(windows)] stop: stop.clone() });
     #[cfg(windows)]
     let _running = fault_proxy::start::keep_running_lock(dir, control.control_addr).await.context("hold running.lock")?.context("another zesty-fault-proxy with this folder and control port is still ending")?;
     // `start` waits for the lines below, and counts on it that every warning stands above them.
@@ -1723,13 +1724,17 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, (port, control_port): (
     let mut hangup = Some(tokio::signal::windows::ctrl_close()?);
     #[cfg(unix)]
     let mut hangup = if std::io::IsTerminal::is_terminal(&std::io::stdout()) { Some(signal(SignalKind::hangup())?) } else { None };
+    #[cfg(windows)]
+    let asked = stop.notified();
+    #[cfg(unix)]
+    let asked = std::future::pending::<()>();
     let ended = tokio::select! {
         r = wireguard => r,
         r = proxy::serve(proxy_listener, shared.clone()) => r,
         r = control::serve(control_listener, control) => r,
         _ = tokio::signal::ctrl_c() => Ok(()),
         _ = terminate.recv() => Ok(()),
-        () = stop.notified() => Ok(()),
+        () = asked => Ok(()),
         _ = async { match &mut hangup { Some(h) => h.recv().await, None => std::future::pending().await } } => Ok(()),
     };
     // Before anything that takes a while: Docker waits 10 seconds, and then kills.

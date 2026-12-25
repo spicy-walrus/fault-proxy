@@ -775,7 +775,7 @@ async fn tunnelled(tag: &str, doc: &str) -> Tunnelled {
     let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let control_addr = control.local_addr().unwrap();
     let client = fault_proxy::client::Client::new(control_addr, "test-secret".into());
-    tokio::spawn(fault_proxy::control::serve(control, Arc::new(fault_proxy::control::Control { shared: shared.clone(), secret: "test-secret".into(), proxy_addr: control_addr, control_addr, stop: Arc::default() })));
+    tokio::spawn(fault_proxy::control::serve(control, Arc::new(fault_proxy::control::Control { shared: shared.clone(), secret: "test-secret".into(), proxy_addr: control_addr, control_addr, #[cfg(windows)] stop: Arc::default() })));
     Tunnelled { dir, me, public, server, core, shared, config, client, _scope: scope }
 }
 

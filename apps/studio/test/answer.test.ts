@@ -76,7 +76,7 @@ test("a write sends the whole answer, but an error alone sends none of it", () =
 test("each refusal has words of its own", () => {
   assert.match(refusal({ why: "held", by: "studio-7" }), /studio-7\. Someone else may/);
   assert.match(refusal({ why: "hidden", places: ["a", "b", "c", "d", "e"] }), /a, b, c and 2 more/);
-  assert.equal(new Set((["ended", "gone", "rows", "refused"] as const).map(why => refusal({ why }))).size, 4);
+  assert.equal(new Set((["ended", "gone", "rows", "refused", "busy", "unsure"] as const).map(why => refusal({ why }))).size, 6);
   assert.equal(some(["a", "b", "c", "d"]), "a, b, c and 1 more");
   assert.deepEqual([some(["a", "b", "c"]), times(1, "change"), times(1200, "change")], ["a, b, c", "1 change", "1,200 changes"]);
 });

@@ -78,6 +78,21 @@ about: they undo it straight away, except a fault that keeps a write from the re
 **What the app doesn't know, it doesn't undo unasked.** If zesty doesn't answer in time or gives an error or something that isn't zesty's, or is too old to say what undoing lets out
 (before `says`), the app asks with a general sentence, "Undone, a write may reach the real API.", and says why it can't tell more. If nothing listens
 there any more, no rule is left, and the app just quits.
+**A phone on a bad line holds changes up.** While any phone's line is bad on purpose, zesty first finishes what that phone had begun, up to 15 seconds for each change. The app waits as long as
+the command line does, a minute, and after two seconds says what it waits for. A refusal with `busy` is no question about a write: nothing was changed. What the app takes away by itself, used-up faults, waits until no line is bad,
+as any change ends a `lift` early. Quitting takes up to 25 seconds then, stops at the first fault that is held up, and names what is still armed; quitting again leaves at once. Quit from the Dock sends all its undos at the same time, and
+zesty finishes them without the app. Not where a phone holds them up for longer than 15 seconds, as one that fell asleep does: they are refused, nobody hears it, and the faults stay armed. The next start shows them.
+**A phone's line is made bad only after what that means was read.** "Bad line…" stands at the head of a session with a phone in WireGuard, if this zesty can do it. The sheet offers *slow* for 1, 5 or 10 minutes, or *stopped, as in a lift*, and above its
+button stand zesty's own sentences: leave WireGuard on, keep mobile data off, the whole phone has it. In a session that lets writes through it says too that more of them can become real. If the person wasn't told that, because the session has
+let them through only since, zesty refuses. A phone without a session of its own gets the command for one, not a session: a new one reads no hosts, and what isn't read is real.
+**Quitting ends the lines that this copy made bad, before any undo.** Only that frees what a sleeping phone still holds. From the Dock too: "off" first, then up to 0.3 seconds until zesty says that the line is off, then all undos at once. A line that got no answer
+isn't this copy's. It is named on quitting like anybody's. No line is kept on disk: each ends by itself within 10 minutes.
+**A bad line is seen wherever a fault is, and can be ended there.** A strip above Traffic names each phone whose line is bad on purpose, whoever made it so: which phone, slow or stopped, who, and how long still. It is there
+whichever session is open; the row of the session has a mark, and the icon and the menu count it like an armed fault. "End it" ends that very line, by its number, and never one that was switched on since. A line that is off but not done says so
+and has no button. If zesty stops answering, the time is no longer counted down: it isn't known then how the line is. Closing and quitting name each line that stays; "Undo all and quit" ends the lines first, as every undo would wait for them.
+The app learns all this without naming a session, so looking keeps none from expiring. There is one exception: after a `lift` that it saw, it asks that session once whether somebody's change ended it early, as such a lift proves nothing.
+**A request says that its phone's line was bad, not that it was slowed by it.** zesty knows only that both were at the same time. The row has a mark beside its outcome, "slow line" or "line stopped", and a search finds it. The sheet, the story after a fault and its
+ticket say it in a sentence. A saved run says for how long the line was bad and how many requests met it, also in its ticket and also without checks: an app that gave up before zesty saw it made no request, and then "no payment was sent" may only be the line.
 **An undo without that warning is zesty's decision.** Two rules may keep a write in only together, and two copies of the app may undo one each at the same
 moment. So wherever nobody was told that a write may get out, on quitting, tidying up or an Undo without a question, the app sends `if_safe=1`: refused
 if undoing it could let a write reach the real API, as far as the session shows, and looked at and undone in one step. A refused one stays armed and in the
@@ -143,7 +158,7 @@ Outside the window:
 
 - **Menu bar:** a glance while another app is in front: is that zesty, undo it, does it still run? It has the window, which zesty it shows and how it stands, the last request that
   zesty answered, changed or blocked, three armed faults with Undo, the app's switches, an address to read, Stop and Quit. A line of macOS is one text, so each says what a press does. What
-  has to be asked is asked in the window. No list of the newest requests: most aren't zesty's doing. The app asks a session for its rules or requests only when they have moved, as asking
+  has to be asked is asked in the window. Each phone's bad line can be ended here too, with the time that is left in whole minutes. No list of the newest requests: most aren't zesty's doing. The app asks a session for its rules or requests only when they have moved, as asking
   keeps it from expiring, and never lets the page feed the icon: its clock runs slowly while the window is hidden.
 - **Run HUD:** a small window that stays on top during a run, with the last outcome, the last 16 as a strip, what is armed, and
   Mark. Off by default.
@@ -418,7 +433,7 @@ the app, its network half takes the mood's text colour, its citrus half and ring
 | Served | A fault goes out, once | The segments squeeze in turn and one ring goes out. A green tick stays |
 
 In the menu bar the icon is the logo, drawn simpler, and says what is so now by a shape of its own for each (`picture.rs`): the logo when nothing is
-armed; the full orange disc with the logo cut out, and a count, when something is; its ring open when anybody on the network can use zesty; grey and
+armed; the full orange disc with the logo dark in it, and a count, when something is; its ring open when anybody on the network can use zesty; grey and
 struck through when it isn't running; and a broken ring with "?" when a write may be real: zesty doesn't answer, reads nothing yet, or lost a host by a restart.
 
 What just happened is drawn into that shape for 4 seconds, never over it: a fault was served (a thick ring; on the full disc the wires run out to the edge), a
@@ -426,8 +441,9 @@ write was blocked (a red bar before the wires). A red point at the corner says t
 menu is opened or the window is in front. That an agent *undid* something isn't told: zesty doesn't say who did. A burst of requests changes the picture
 once in 4 seconds at most, and nothing is drawn into "not running" or "?". The menu and the icon's tooltip say the same in words.
 
-The ring and the orange have the brand's colour, the wires white or black as the menu bar needs. "Icon like macOS's own" makes it one colour, the
-menu bar's; the armed one stays orange. Nothing in it moves, and the Dock icon doesn't either.
+**Its shape is black or white, as the menu bar needs, and colour only fills it:** the bar lets the picture behind it through, and no other colour is seen on all of them. Each screen's bar is light or dark by itself, so macOS asks for the picture
+for each bar when it draws it, and there is no answer for all. The half of the orange has the edition's colour; what is armed is orange in
+every edition, with the logo dark in it. "Icon like macOS's own" makes it one colour, the menu bar's, but for the armed one: that is the same in both. Nothing in it moves, and the Dock icon doesn't either.
 
 **Reduce Motion**, or motion turned off in Settings, stops every animation on this page. Each state is then a still picture, and no
 information is lost: the words, shapes, fills and counts still tell the states apart.
@@ -439,8 +455,15 @@ every window. Zest dark and Orange are the defaults.
 
 ### Editions
 
-`--brand` is used for the mark, a 3 px stripe across the top of the window, the active tab and the selected row's edge. It never
-means an outcome.
+`--brand` is used for the mark, a 3 px stripe across the top of the window and buttons under the pointer. It never means an outcome.
+Edges, focus rings and signs have `--edge`: the brand in dark moods, the text colour in light ones, where no edition reaches 3:1. No word
+has the brand's colour. The badge that counts what is armed has `--armed`, orange in every edition, as it is a meaning. What warns has
+`--danger`, a text field an edge of `--muted`. Every colour stands once, in `src/look.css`, and `test/look.test.ts` does the sums: 4.5:1 for
+words, 3:1 for edges and signs, also on the tinted grounds, for all 48.
+
+"Appearance…" in the status sheet opens a sheet with a tile for each mood, painted in its own colours, and one for each edition. **A choice is worn and kept at once,** as any setting of a Mac, and the window beside the sheet
+shows what it does. For as long as the sheet is open, a button leads back to the look from before. The choice is one small file in the app's folder, `look`, and not the page's own, as the menu bar is there without a window. The page asks for it
+before it draws anything. A file that says nothing known counts as Zest dark and Orange. The mark at the top is drawn in the colours that are worn; the one beside an armed fault stays orange.
 
 | Edition | `--brand` |
 |---|---|
@@ -547,4 +570,4 @@ The app can't do these through the control API on `main` today. Each is daemon w
 7. **A daemon on another control port** isn't found. The CLI has `FAULT_PROXY_CONTROL`, which an app opened from the Dock doesn't see.
 8. **Read-only mode:** what exactly still works with an older daemon.
 9. **The key that signs updates:** where it lives, and how it is backed up. If it is lost, installed copies can't be updated any more. The rest is [decided](#decisions), and not built.
-10. **Following the system's light and dark setting,** and which two moods that would use.
+10. **Following the system's light and dark setting,** and which two moods that would use. Not in 0.7.

@@ -76,7 +76,13 @@ jobs:
           echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  deny.tar.gz" | sha256sum --check
           tar -xzf deny.tar.gz -C ~/.cargo/bin --strip-components 1 cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny
       - run: cargo deny --locked check
-      # The app has crates and a deny.toml of its own. Its lock file also still names the original of vendor/ipstack: about a crate from a
-      # folder, as ours is here, cargo-deny says nothing.
+      # The app has crates and a deny.toml of its own.
       - run: cargo deny --locked check
         working-directory: apps/studio/src-tauri
+      # About a crate from a folder, as vendor/ipstack is, cargo-deny says nothing: so it is asked about the original, in a project with nothing else.
+      - run: |
+          cargo init --quiet --vcs none --name original "$RUNNER_TEMP/original"
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' vendor/ipstack/Cargo.toml | head -1)
+          cd "$RUNNER_TEMP/original"
+          cargo add --quiet "ipstack@=$version"
+          cargo deny check advisories

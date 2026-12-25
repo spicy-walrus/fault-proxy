@@ -1,0 +1,49 @@
+/* Every colour of the app, once: 12 moods and 4 editions, from docs/design/desktop-app.md. A mood colours all that stands in the element that has it, an
+   edition the brand. test/look.test.ts does the sums for all 48. */
+:root,
+[data-mood] {
+  color-scheme: dark;
+  /* Words on the brand, and on what is armed. */
+  --ink: #1a1206;
+  /* A meaning, not the brand. */
+  --armed: #ff9f1c;
+  /* Edges, rings and signs. No edition is seen as one on a light ground. */
+  --edge: var(--brand);
+  --danger: #ff7b7b;
+  --teal: #30c9b3;
+  --raise: color-mix(in srgb, var(--panel) 96%, var(--text));
+  /* What happened to a request. */
+  --fwd: #21b5a0;
+  --srv: #e67e06;
+  --thr: #2e8ff0;
+  --blk: #d62839;
+  --fal: #c04fb0;
+}
+:is([data-mood="cream"], [data-mood="citrus"], [data-mood="paper"], [data-mood="sunset"]) {
+  color-scheme: light;
+  --edge: var(--text);
+  --danger: #b3261e;
+  --teal: #0b6e60;
+  --fwd: #0f9c89;
+  --srv: #d07b00;
+  --thr: #2476c7;
+  --blk: #a8102c;
+  --fal: #86268c;
+}
+/* The first of each is worn until another is chosen. */
+:root, [data-mood="dark"] { --win: #12161c; --panel: #171c24; --side: #10141a; --sel: #1b2531; --line: #263140; --text: #e9eef3; --muted: #9faab6; --accent: #fff5d8; --on: #182c42; --link: #7fe3d4; }
+[data-mood="cream"] { --win: #fff8e8; --panel: #ffffff; --side: #f7edd3; --sel: #ffebc8; --line: #e2d6b8; --text: #182c42; --muted: #4a5a6b; --accent: #182c42; --on: #fff8e8; --link: #0e6b5e; }
+[data-mood="navy"] { --win: #132840; --panel: #102238; --side: #0f1f33; --sel: #1a3555; --line: #2b4462; --text: #fff5d8; --muted: #a9b8c8; --accent: #fff5d8; --on: #182c42; --link: #7fe3d4; }
+[data-mood="citrus"] { --win: #fffdf0; --panel: #ffffff; --side: #fbf6d6; --sel: #eaf5b0; --line: #e0d795; --text: #1e2a12; --muted: #55603f; --accent: #1e2a12; --on: #fffdf0; --link: #2f6b10; }
+[data-mood="terminal"] { --win: #070c07; --panel: #0c140c; --side: #050a05; --sel: #132613; --line: #1f361f; --text: #d2f5cf; --muted: #8db58a; --accent: #d2f5cf; --on: #030603; --link: #9be89a; }
+[data-mood="paper"] { --win: #ffffff; --panel: #ffffff; --side: #f5f5f3; --sel: #fff3c4; --line: #cfcfcb; --text: #111111; --muted: #555555; --accent: #111111; --on: #ffffff; --link: #111111; }
+[data-mood="dusk"] { --win: #1d1530; --panel: #251b3d; --side: #181128; --sel: #2e2249; --line: #3a2d57; --text: #f3e9ff; --muted: #b7a6d1; --accent: #f3e9ff; --on: #1d1530; --link: #c9b2ff; }
+[data-mood="contrast"] { --win: #000000; --panel: #000000; --side: #000000; --sel: #262626; --line: #ffffff; --text: #ffffff; --muted: #e6e6e6; --accent: #ffffff; --on: #000000; --link: #ffffff; }
+[data-mood="tokyo"] { --win: #1a1b26; --panel: #1f2335; --side: #16161e; --sel: #283457; --line: #2f334d; --text: #c0caf5; --muted: #9aa5ce; --accent: #7aa2f7; --on: #16161e; --link: #7dcfff; }
+[data-mood="graphite"] { --win: #323438; --panel: #3a3d42; --side: #2c2e31; --sel: #464a50; --line: #4a4e54; --text: #ecedee; --muted: #b8bcc1; --accent: #ecedee; --on: #26282b; --link: #d3d9e0; }
+[data-mood="rust"] { --win: #251813; --panel: #2e1f19; --side: #20150f; --sel: #3a271f; --line: #4a3226; --text: #f6e7da; --muted: #cdb3a1; --accent: #f6e7da; --on: #251813; --link: #e9c9a8; }
+[data-mood="sunset"] { --win: #fff4ef; --panel: #ffffff; --side: #fce6dd; --sel: #f9d6e6; --line: #ebc3b4; --text: #3a1838; --muted: #6e4a66; --accent: #3a1838; --on: #fff4ef; --link: #8a2b6a; }
+:root, [data-edition="orange"] { --brand: #ff9f1c; }
+[data-edition="lemon"] { --brand: #ffd43b; }
+[data-edition="lime"] { --brand: #8bd12f; }
+[data-edition="grapefruit"] { --brand: #ff6248; }

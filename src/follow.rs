@@ -10,6 +10,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
 
 use crate::client::Client;
 use crate::flows::{Flow, FlowFilter};
+use crate::network::Kind;
 
 /// The daemon sends a comment every 15 seconds, so this much silence is a lost connection.
 pub const SILENCE: Duration = Duration::from_secs(40);
@@ -159,11 +160,17 @@ impl<O: Write, N: Write> Printer<'_, O, N> {
     }
 }
 
-/// Id, outcome, method, status, time taken, address. The address is last, as its length varies.
+/// Id, outcome, method, status, time taken, address, and whether the phone's line was bad on purpose. That word is seldom there, so it has
+/// no place of its own.
 pub fn line(f: &Flow) -> String {
     let status = f.status.map_or("-".into(), |s| s.to_string());
     let port = f.port.map(|p| format!(":{p}")).unwrap_or_default();
-    let text = format!("{:>5}  {:<20} {:<7} {status:>3} {:>7} ms  {}{port}{}", f.id, f.outcome, f.method.as_deref().unwrap_or("-"), f.duration_ms, f.host, f.path.as_deref().unwrap_or_default());
+    let bad = match f.network {
+        None => "",
+        Some(Kind::Slow) => "  (slow line)",
+        Some(Kind::Lift) => "  (line stopped, as in a lift)",
+    };
+    let text = format!("{:>5}  {:<20} {:<7} {status:>3} {:>7} ms  {}{port}{}{bad}", f.id, f.outcome, f.method.as_deref().unwrap_or("-"), f.duration_ms, f.host, f.path.as_deref().unwrap_or_default());
     // What an app sent must not steer the terminal.
     crate::log::tame(&text)
 }
@@ -265,6 +272,13 @@ mod tests {
              12345  failed:reset         -         -   61000 ms  h\\u{1b}[2J:8443\n    \
              8  forwarded            GET     200       3 ms  h/caf\u{e9}\\u{9b}2J\\u{a}\n"
         );
+    }
+
+    #[test]
+    fn a_bad_line_is_a_word_at_the_end() {
+        let on = |line: &str| { let mut r = row(7, 200); r["network"] = json!(line); r };
+        let (out, ..) = printed("", false, &[("flows", json!({"flows": [row(6, 200), on("slow"), on("lift")]}))]);
+        assert_eq!(out.lines().map(|l| l.split("/v1/bills").nth(1).unwrap()).collect::<Vec<_>>(), ["", "  (slow line)", "  (line stopped, as in a lift)"]);
     }
 
     #[test]

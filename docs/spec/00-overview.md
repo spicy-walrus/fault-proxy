@@ -90,10 +90,10 @@ certificate at `http://10.66.0.1/ca.crt` so a phone can install it.
 ## Safety model
 
 1. **Write block.** Every method but GET, HEAD and OPTIONS to target hosts gets `403 blocked-by-fault-proxy`
-   unless a rule answers them locally or an `allow_writes` entry permits it. GET, HEAD and OPTIONS pass, also with a body, and so does a WebSocket's opening: an API that changes something
+   unless a rule answers them locally or an `allow_writes` entry permits it. The `reason` in it says first that it was not sent anywhere, then that zesty-fault-proxy stopped it and why, and last how to allow it. GET, HEAD and OPTIONS pass, also with a body, and so does a WebSocket's opening: an API that changes something
    on a GET isn't held back, such as GraphQL that takes a mutation over `GET` (its specification forbids that).
    A method that a header names (`X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override`) counts as well: a `GET` that names `DELETE` needs an entry for `DELETE`. So does `_method=DELETE` in the query. In a body it isn't looked at:
-   `POST` has to be allowed there anyway. Nor is a header that names another path (`X-Original-URL`, `X-Rewrite-URL`), which some old servers follow: a write that you allowed can then be one to that path.
+   `POST` has to be allowed there anyway. A path that a header names (`X-Original-URL`, `X-Rewrite-URL`) counts as well, as some servers take it for the request's own: a write needs an entry for each. Rules don't look at it: one that answers `/pay` doesn't answer a request for `/login` whose header names `/pay`.
    What an app sends over a WebSocket is a write. While any session targets a host, that
    holds in every session, each with its own `allow_writes`. An entry never matches a path with a `.` or `..` segment,
    encoded or not, nor a request whose `Host` names another host. There is no switch to turn the block off, and a

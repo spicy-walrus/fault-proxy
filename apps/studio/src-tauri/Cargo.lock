@@ -1421,7 +1421,7 @@ dependencies = [
 
 [[package]]
 name = "fault-proxy"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2318,8 +2318,6 @@ dependencies = [
 [[package]]
 name = "ipstack"
 version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64dc784ef0ac5921e64e7e405070d773e288154f8e9de6fe2c3aff680e571684"
 dependencies = [
  "ahash",
  "atomic-waker",
@@ -7036,9 +7034,12 @@ dependencies = [
 name = "zesty-studio"
 version = "0.1.0"
 dependencies = [
+ "block2",
  "fault-proxy",
  "objc2",
  "objc2-app-kit",
+ "objc2-foundation",
+ "png",
  "serde",
  "serde_json",
  "tauri",

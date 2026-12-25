@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { createSocket } from "node:dgram";
 import { createServer } from "node:http";
 import { connect as netConnect, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -215,6 +216,143 @@ test("a share-safe HAR hides ids, and one from a daemon that ignored share is ne
     assert.deepEqual(deletes, [], "no unguarded delete");
   } finally {
     stub.close();
+  }
+});
+
+/** A daemon that says only what `answer` gives, and the changes it was asked for. */
+async function stub(answer: (call: string) => [number, unknown] | Promise<[number, unknown]>, features = ["network"]) {
+  const calls: string[] = [];
+  const server = createServer(async (req, res) => {
+    const call = `${req.method} ${req.url!.replace("/v1/sessions/lane", "")}`;
+    if (req.method !== "GET") calls.push(call);
+    const [status, body] = req.url === "/v1/health" ? [200, { features }] : req.method === "GET" ? [200, { name: "lane" }] : await answer(call);
+    res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const fp = await FaultProxy.connect({ control: `127.0.0.1:${(server.address() as AddressInfo).port}`, secret: "x" });
+  return { calls, server, session: await fp.session("lane") };
+}
+
+test("tidying up ends the line first, waits for calls under way, and tries every rule", async () => {
+  let arm = 0;
+  let bad: Record<string, number> = {};
+  let busy = false;
+  const answers = async (call: string): Promise<[number, unknown]> => {
+    const status = Object.entries(bad).find(([what]) => call.includes(what))?.[1];
+    if (status) return [status, { detail: `no ${call}`, ...(busy && { busy: 1 }) }];
+    if (call === "POST /network") await new Promise((r) => setTimeout(r, 100)); // it waits for its turn
+    if (call.startsWith("POST /network")) return [201, { line: "slow", id: 7, left_secs: 9 }];
+    if (call.startsWith("DELETE /network")) return [200, { line: "off" }];
+    if (call === "POST /rules") await new Promise((r) => setTimeout(r, 50));
+    return call === "POST /rules" ? [201, { id: `r${++arm}`, arm }] : call === "DELETE " ? [200, { flows: {}, rules: [], expectations: [] }] : [200, { now: "sure" }];
+  };
+  const rule = { match: { path: "/x" }, block: {} };
+  const { calls, server, session } = await stub(answers);
+  try {
+    // The test's time ran out: it waits for neither.
+    void session.arm(rule);
+    void session.network("slow", { forSecs: 9 });
+    await session.disarmOwned();
+    assert.deepEqual(calls.slice(-2), ["DELETE /network?id=7", "DELETE /rules/r1?arm=1"]);
+    assert.equal(await session.networkOff(), undefined, "nothing of ours is on");
+
+    // Whatever fails, the rest is tried, and all of it is told.
+    await Promise.all([session.arm(rule), session.arm(rule), session.network("slow")]);
+    calls.length = 0;
+    bad = { "DELETE /network": 500, "rules/r2": 500 };
+    await assert.rejects(session.disarmOwned(), (e: unknown) => e instanceof AggregateError && e.errors.length === 2 && /Still armed: r2$/.test(e.message));
+    assert.deepEqual(calls, ["DELETE /network?id=7", "DELETE /rules/r2?arm=2", "DELETE /rules/r3?arm=3"]);
+    // What failed is still ours. While a phone has something under way the others would only wait for the same; any other 409 is about one rule.
+    await session.arm(rule);
+    calls.length = 0;
+    bad = { "rules/": 409 };
+    await assert.rejects(session.disarmOwned(), (e: unknown) => e instanceof AggregateError && e.errors.length === 2);
+    assert.deepEqual(calls, ["DELETE /network?id=7", "DELETE /rules/r2?arm=2", "DELETE /rules/r4?arm=4"]);
+    calls.length = 0;
+    busy = true;
+    await assert.rejects(session.disarmOwned(), (e: unknown) => e instanceof AggregateError && e.errors[0].status === 409 && /Still armed: r2, r4$/.test(e.message));
+    assert.deepEqual(calls, ["DELETE /rules/r2?arm=2"], "the line was ended the time before");
+
+    busy = false;
+    // Ending goes the same way, also when switching off fails. A session that is gone took its line along.
+    bad = { "DELETE /network": 500 };
+    await session.network("slow");
+    calls.length = 0;
+    await session.end();
+    assert.deepEqual(calls, ["DELETE /network?id=7", "DELETE "]);
+    bad = { "DELETE /network": 404 };
+    assert.equal(await session.networkOff(), undefined);
+    assert.equal(calls.length, 3);
+    await session.networkOff();
+    assert.equal(calls.length, 3, "forgotten");
+  } finally {
+    server.close();
+  }
+  const older = await stub(answers, []);
+  await assert.rejects(older.session.network("lift"), /knows no bad line/);
+  assert.deepEqual(older.calls, []);
+  older.server.close();
+});
+
+test("a phone's bad line ends with the test that switched it on, and nobody else's does", async () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "fp-npm-line-")));
+  const env = { ...process.env, HOME: home, FAULT_PROXY_HOME: home };
+  const udp = createSocket("udp4");
+  const port = await new Promise<number>((r) => udp.bind(0, () => r(udp.address().port)));
+  await new Promise<void>((r) => udp.close(() => r()));
+  assert.equal(spawnSync(BIN, ["wg", "peer", "add", "pixel", "--endpoint", "192.0.2.1"], { env }).status, 0);
+  const own = spawn(BIN, ["serve", "--port", "0", "--control-port", "0", "--wireguard", "--wg-port", String(port)], { env });
+  const usual = process.env.FAULT_PROXY_CONTROL;
+  try {
+    const address = await new Promise<string>((ok, fail) => {
+      let out = "";
+      own.stdout!.on("data", (b: Buffer) => { out += b; const m = out.match(/control\s+(\S+)/); if (m) ok(m[1]); });
+      own.on("exit", (code) => fail(new Error(`daemon exited ${code}: ${out}`)));
+    });
+    const secret = readFileSync(join(home, "control-secret"), "utf8").trim();
+    const fp = await FaultProxy.connect({ control: address, secret });
+    const mine = await fp.createSession("lane", { wireguardPeer: "pixel" });
+    const other = await fp.session("lane");
+    assert.equal((await mine.network()).line, "off");
+
+    // Another worker's new session ends the lift, and only they hear of it at once.
+    await mine.network("lift");
+    await fp.createSession("worker-2");
+    assert.deepEqual(mine.warnings, []);
+    await mine.disarmOwned();
+    assert.match(mine.warnings.join(), /^The lift was cut short, .*a new session, by npm$/);
+
+    // Mine has run out, and somebody else's is on.
+    const { id } = await mine.network("slow", { forSecs: 1 });
+    for (let i = 0; i < 100 && (await mine.network()).line !== "off"; i++) await new Promise((r) => setTimeout(r, 50));
+    const theirs = await other.network("slow", { forSecs: 60 });
+    assert.notEqual(theirs.id, id);
+    assert.deepEqual([(await mine.networkOff())?.id, (await mine.network()).line], [theirs.id, "slow"]);
+    await assert.rejects(mine.network("lift"), (e: unknown) => e instanceof FaultProxyError && e.status === 409 && /already/.test(e.message));
+    await mine.disarmOwned();
+    assert.equal((await other.networkOff())?.line, "off");
+
+    // In a lane, a test that fails in the middle.
+    Object.assign(process.env, { FAULT_PROXY_CONTROL: address, FAULT_PROXY_SECRET: secret, FAULT_PROXY_SESSION: "lane" });
+    const annotations: { type: string; description?: string }[] = [];
+    const failure = new Error("the test's own");
+    await assert.rejects(faultProxyFixtures.faultSession({}, async (s) => {
+      await s.arm({ match: { path: "/x" }, respond: { status: 503 } });
+      await s.network("lift");
+      await fp.createSession("worker-3");
+      throw failure;
+    }, { testId: "t-line", annotations }), (e: unknown) => e === failure);
+    assert.match(annotations.map((a) => a.description).join(), /^The lift was cut short/);
+    assert.deepEqual([(await mine.network()).line, (await fp.call<{ rules: unknown[] }>("GET", "/v1/sessions/lane/rules")).rules], ["off", []]);
+
+    await mine.network("slow");
+    assert.match((await mine.end()).unchecked ?? "", /bad on purpose/);
+  } finally {
+    process.env.FAULT_PROXY_CONTROL = usual;
+    delete process.env.FAULT_PROXY_SECRET;
+    delete process.env.FAULT_PROXY_SESSION;
+    own.removeAllListeners("exit");
+    own.kill();
   }
 });
 

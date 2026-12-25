@@ -44,6 +44,8 @@ pub struct Session {
     pub name: String,
     /// Who made it, as they call themselves.
     pub by: Option<String>,
+    /// An agent did, over MCP: agents may reset and end it, with all that is in it.
+    pub agent: bool,
     pub client: ClientMatch,
     pub engine: Engine,
     pub flows: FlowLog,
@@ -56,8 +58,8 @@ pub struct Session {
     /// Unlike `last_active`, a viewer polling this session doesn't move it.
     pub last_used: Option<Instant>,
     /// Opt-in body capture for fixtures (off by default).
-    /// A number for each time it was asked for and not given back: it goes on until everyone who asked is done.
-    pub capture_turns: Vec<u64>,
+    /// A number for each time it was asked for and not given back, and whether by an agent: it goes on until everyone who asked is done.
+    pub capture_turns: Vec<(u64, bool)>,
     /// The turn that began the present stretch of keeping answers.
     capture_began: u64,
     /// Keys whose values are masked in captured bodies, and in a rule read back, capturing or not.
@@ -107,6 +109,9 @@ pub struct SessionInfo {
     /// Who made a session that lets writes through, as they call themselves: a label, no proof. Absent: nobody said.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_by: Option<String>,
+    /// An agent made it, over MCP. Agents reset and end only such.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub agent: bool,
     /// Another number than before: its rules or their counts have changed. Not for one whose `window_ms` runs out.
     pub rules_rev: u64,
     /// Another number than before: a flow was recorded or finished, or the session reset. Not for a request without an answer yet.
@@ -147,18 +152,18 @@ impl Session {
     }
 
     /// Keep answers for one more who asks. Gives the turn to give back.
-    pub fn capture_on(&mut self) -> u64 {
+    pub fn capture_on(&mut self, agent: bool) -> u64 {
         let turn = crate::engine::next_arm();
         if !self.capturing() {
             self.capture_began = turn;
         }
-        self.capture_turns.push(turn);
+        self.capture_turns.push((turn, agent));
         turn
     }
 
-    /// One is done, or without a turn everyone is. What was kept goes when nobody is left.
-    pub fn capture_off(&mut self, turn: Option<u64>) {
-        self.capture_turns.retain(|t| turn.is_some_and(|turn| turn != *t));
+    /// One is done, or without a turn everyone is; for an `agent` only agents are. What was kept goes when nobody is left.
+    pub fn capture_off(&mut self, turn: Option<u64>, agent: bool) {
+        self.capture_turns.retain(|(t, agents)| turn.is_some_and(|turn| turn != *t) || agent && !agents);
         if !self.capturing() {
             self.captures.clear();
         }
@@ -169,7 +174,7 @@ impl Sessions {
     pub fn new(default_doc: &Document, seed: u64, now: Instant) -> Result<Self, String> {
         let mut map = BTreeMap::new();
         let engine = Engine::new(default_doc, seed, now)?;
-        map.insert(DEFAULT.into(), Session { name: DEFAULT.into(), by: None, client: ClientMatch::default(), engine, flows: FlowLog::default(), listener: None, ttl: None, last_active: now, last_used: None, capture_turns: Vec::new(), capture_began: 0, redact: crate::capture::redact_keys(&default_doc.redact), captures: Default::default(), no_cache: false, sockets: Default::default(), instance: 0 });
+        map.insert(DEFAULT.into(), Session { name: DEFAULT.into(), by: None, agent: false, client: ClientMatch::default(), engine, flows: FlowLog::default(), listener: None, ttl: None, last_active: now, last_used: None, capture_turns: Vec::new(), capture_began: 0, redact: crate::capture::redact_keys(&default_doc.redact), captures: Default::default(), no_cache: false, sockets: Default::default(), instance: 0 });
         Ok(Self { map, seed, next_instance: 1, orphaned: 0, ended: VecDeque::new() })
     }
 
@@ -183,7 +188,7 @@ impl Sessions {
         }
         let engine = Engine::new(doc, seed.unwrap_or(self.seed), now)?;
         let ttl = (client.port.is_some() && client.wireguard_peer.is_none() && client.source.is_none()).then_some(DEFAULT_TTL);
-        self.map.insert(name.into(), Session { name: name.into(), by: None, client, engine, flows: FlowLog::default(), listener: None, ttl, last_active: now, last_used: Some(now), capture_turns: Vec::new(), capture_began: 0, redact: crate::capture::redact_keys(&doc.redact), captures: Default::default(), no_cache: false, sockets: Default::default(), instance: self.next_instance });
+        self.map.insert(name.into(), Session { name: name.into(), by: None, agent: false, client, engine, flows: FlowLog::default(), listener: None, ttl, last_active: now, last_used: Some(now), capture_turns: Vec::new(), capture_began: 0, redact: crate::capture::redact_keys(&doc.redact), captures: Default::default(), no_cache: false, sockets: Default::default(), instance: self.next_instance });
         self.next_instance += 1;
         self.ended.retain(|n| n != name);
         Ok(())
@@ -248,7 +253,7 @@ impl Sessions {
     pub fn list(&self, now: Instant) -> Vec<SessionInfo> {
         self.map
             .values()
-            .map(|s| SessionInfo { name: s.name.clone(), client: s.client.clone(), rules: s.engine.rule_count(), armed: s.engine.armed(now), flows: s.flows.summary().total, unread: s.flows.unread(), faults_served: s.flows.faults_served(), hosts: s.engine.hosts(), allow_writes: s.engine.allowed_writes(), allowed_by: s.by.clone().filter(|_| s.engine.grants_writes()), rules_rev: s.engine.rules_rev, flows_rev: s.flows.rev(), started_ms: s.flows.started_unix_ms(), ttl_secs: s.ttl.map(|t| t.as_secs()), run_id: s.engine.recording.as_ref().map(|r| r.id.clone()) })
+            .map(|s| SessionInfo { name: s.name.clone(), client: s.client.clone(), rules: s.engine.rule_count(), armed: s.engine.armed(now), flows: s.flows.summary().total, unread: s.flows.unread(), faults_served: s.flows.faults_served(), hosts: s.engine.hosts(), allow_writes: s.engine.allowed_writes(), allowed_by: s.by.clone().filter(|_| s.engine.grants_writes()), agent: s.agent, rules_rev: s.engine.rules_rev, flows_rev: s.flows.rev(), started_ms: s.flows.started_unix_ms(), ttl_secs: s.ttl.map(|t| t.as_secs()), run_id: s.engine.recording.as_ref().map(|r| r.id.clone()) })
             .collect()
     }
 
@@ -284,7 +289,7 @@ impl Sessions {
     /// not. Ignored, a slip in the name would let a test pass under the wrong rules.
     pub fn barred(&self, client: &Client, header: Option<&str>) -> Option<String> {
         let (own, other) = (self.own(client)?, self.map.get(header?)?);
-        (own.name != other.name).then(|| format!("the header X-Fault-Session names session {}, but this port or phone belongs to session {}, and can't use another: leave the header out, or go by the main proxy port. It was not sent on", other.name, own.name))
+        (own.name != other.name).then(|| format!("The header X-Fault-Session names session {}, but this port or phone belongs to session {}, and can't use another: leave the header out, or go by the main proxy port.", other.name, own.name))
     }
 
     /// Decrypt this host? Yes if any session targets it.
@@ -338,21 +343,25 @@ impl Sessions {
     /// End sessions idle past their ttl (a crashed runner's sessions and ports don't linger). Returns their names, each with what that lets out. A
     /// session someone is streaming is in use: its idle time starts when the last stream closes.
     pub fn expire(&mut self, now: Instant) -> Vec<(String, Option<String>)> {
-        for s in self.map.values_mut().filter(|s| s.flows.streams() > 0 || s.sockets.receiver_count() > 0) {
-            s.last_active = now.max(s.last_active);
-        }
-        let idle: Vec<String> = self
-            .map
-            .values()
-            .filter(|s| s.ttl.is_some_and(|ttl| now.saturating_duration_since(s.last_active) > ttl))
-            .map(|s| s.name.clone())
-            .collect();
-        idle.into_iter()
+        self.due(now)
+            .into_iter()
             .filter_map(|n| {
                 let run = self.map.get(&n)?.engine.recording.as_ref().map(|r| format!("Its run {} is NOT saved, as nobody ended it", r.id));
                 let note = self.if_ended(&n).into_iter().chain(run).reduce(|a, b| format!("{a} {b}"));
                 self.end(&n).is_ok().then_some((n, note))
             })
+            .collect()
+    }
+
+    /// The sessions that `expire` would end now.
+    pub fn due(&mut self, now: Instant) -> Vec<String> {
+        for s in self.map.values_mut().filter(|s| s.flows.streams() > 0 || s.sockets.receiver_count() > 0) {
+            s.last_active = now.max(s.last_active);
+        }
+        self.map
+            .values()
+            .filter(|s| s.ttl.is_some_and(|ttl| now.saturating_duration_since(s.last_active) > ttl))
+            .map(|s| s.name.clone())
             .collect()
     }
 }

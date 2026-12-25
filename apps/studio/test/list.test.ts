@@ -16,6 +16,11 @@ test("a search finds every word, in the path, method, status or outcome", () => 
   assert.equal(finds("null", flow({ path: null, method: null, status: null, outcome: "tunnelled" })), false);
 });
 
+test("the requests of a bad line are found by the mark that they have", () => {
+  const found = (query: string, network: Flow["network"]) => matches(flow({ network }), words(query), "all");
+  assert.deepEqual([found("slow line", "slow"), found("slow line", "lift"), found("line", "lift"), found("line", null)], [true, false, true, false]);
+});
+
 test("zesty did it, and went wrong", () => {
   const all = ["forwarded", "served", "answer-failed", "rewritten", "rewrite-skipped", "rewrite-failed", "rerouted", "throttled", "throttled-pending", "throttled-incomplete", "blocked", "refused", "failed:reset", "upstream-error", "tunnelled", "tunnelled-closed", "abandoned", "dropped"];
   assert.deepEqual(all.filter(o => !byZesty(of(o))), ["forwarded", "rewrite-skipped", "upstream-error", "tunnelled", "abandoned", "dropped"]);

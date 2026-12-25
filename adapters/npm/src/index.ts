@@ -5,8 +5,8 @@ import { Agent, request } from "node:http";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import type { CaptureReply, ChangeReply, CreateSession, FailReply, FailRequest, Fault, HealthReply, Flow, FlowExplained, FlowsReply, Match, Rule, SessionCreated, SessionEnded, VerifyReply } from "./contract.ts";
-export type { ArmedRule, ChangeReply, CreateSession, FailReply, FailRequest, Fault, HealthReply, FlowEvent, Flow, FlowExplained, FlowsReply, MarkReply, Match, Problem, Rule, RulesReply, SessionCreated, SessionEnded, SessionInfo, SessionReply, SessionsReply, VerifyReply, RunReceipt, SavedRun, RunsReply, DeletedRun, SimulatorDetached, SimulatorReply, Device, DevicesReply, DoctorCheck, DoctorReply } from "./contract.ts";
+import type { CaptureReply, ChangeReply, CreateSession, FailReply, FailRequest, Fault, HealthReply, Flow, FlowExplained, FlowsReply, Match, NetworkReply, Problem, Rule, SessionCreated, SessionEnded, VerifyReply } from "./contract.ts";
+export type { ArmedRule, ChangeReply, CreateSession, FailReply, FailRequest, Fault, HealthReply, FlowEvent, Flow, FlowExplained, FlowsReply, MarkReply, Match, NetworkReply, Problem, Rule, RulesReply, SessionCreated, SessionEnded, SessionInfo, SessionReply, SessionsReply, VerifyReply, RunReceipt, SavedRun, RunsReply, DeletedRun, SimulatorDetached, SimulatorReply, Device, DevicesReply, DoctorCheck, DoctorReply } from "./contract.ts";
 
 type InEveryVersion = "version" | "proxy" | "ca_sha256" | "sessions";
 export type Health = Pick<HealthReply, InEveryVersion> & Partial<HealthReply>;
@@ -179,6 +179,8 @@ export interface Undone {
   /** No write to the session's targets gets out. */
   now?: string;
 }
+/** How `session.warnings` begins for a lift that was over too early to show anything. */
+const CUT_SHORT = "The lift was cut short, so it shows less than it should: ";
 const said = ({ note, now }: Undone): Undone => ({ ...(note && { note }), ...(now && { now }) });
 
 type EndResult = Omit<SessionEnded, "har"> & {
@@ -199,6 +201,10 @@ export class Session {
    * exactly those armings, so a rule someone else re-armed under the same id is left alone.
    */
   readonly #owned = new Map<string, number | undefined>();
+  /** The bad lines switched on through this object, by their numbers. */
+  readonly #lines = new Set<number>();
+  /** Calls that arm something or switch it on, until they are answered. */
+  readonly #calls = new Set<Promise<unknown>>();
 
   /** @internal */
   constructor(fp: FaultProxy, name: string, port: number | undefined, runId?: string, warnings: string[] = []) {
@@ -218,19 +224,76 @@ export class Session {
     return `/v1/sessions/${encodeURIComponent(this.name)}${rest}`;
   }
 
-  /** Arm one rule (first by default); returns its id, to disarm. */
-  async arm(rule: Rule, position?: "first" | "last"): Promise<string> {
-    const q = position ? `?position=${position}` : "";
-    const r = await this.#fp.call<{ id: string; arm?: number; warnings?: string[] }>("POST", this.#path(`/rules${q}`), rule, "arm");
-    this.#owned.set(r.id, r.arm);
-    this.warnings.push(...(r.warnings ?? []));
-    return r.id;
+  /** A test that ran out of time waits no more for its call, but what the call does would stay: tidying up waits for it. */
+  #remember<T>(call: Promise<T>): Promise<T> {
+    this.#calls.add(call);
+    const over = () => void this.#calls.delete(call);
+    call.then(over, over);
+    return call;
   }
 
-  /** Disarm every rule armed through this object: in a shared lane, a test's own rules and nobody else's. Gives what the daemon said of the last. */
+  /** Arm one rule (first by default); returns its id, to disarm. */
+  arm(rule: Rule, position?: "first" | "last"): Promise<string> {
+    return this.#remember((async () => {
+      const q = position ? `?position=${position}` : "";
+      const r = await this.#fp.call<{ id: string; arm?: number; warnings?: string[] }>("POST", this.#path(`/rules${q}`), rule, "arm");
+      this.#owned.set(r.id, r.arm);
+      this.warnings.push(...(r.warnings ?? []));
+      return r.id;
+    })());
+  }
+
+  /**
+   * How the line of the session's phone is now. With `slow` (1.6 Mbit/s down, 0.75 up, 150 ms there and back) or `lift` (nothing passes for
+   * 10 seconds) it is made bad, for the whole phone. It ends by itself; `slow` after `forSecs`, 600 without it.
+   *
+   * Use a phone that nobody uses for anything else meanwhile: what its other apps send again can arrive twice, such as a payment, also on
+   * hosts that no session reads. Leave its WireGuard on and its mobile data off.
+   *
+   * Arm first, the line last: every change in the daemon, also another worker's new session, waits for what the line holds and
+   * ends a lift early. That is then in `warnings`, once the line is switched off or tidied up.
+   *
+   * Only a session with a phone of its own over WireGuard can have one: a lane, or `createSession(name, { wireguardPeer })`, which
+   * you end yourself. The session that `faultProxyFixtures` makes has none.
+   */
+  network(line?: "slow" | "lift", options: { forSecs?: number } = {}): Promise<NetworkReply> {
+    if (!line) return this.#fp.call("GET", this.#path("/network"), undefined, "network");
+    return this.#remember((async () => {
+      if (!(await this.#fp.health()).features?.includes("network")) throw new FaultProxyError(200, "the daemon is older than this client and knows no bad line", `network ${line}`);
+      const on = await this.#fp.call<NetworkReply>("POST", this.#path("/network"), { line, for_secs: options.forSecs }, `network ${line}`);
+      this.#lines.add(on.id!);
+      this.warnings.push(...(on.warnings ?? []));
+      return on;
+    })());
+  }
+
+  /**
+   * Ends the bad line that was switched on through this object, and nobody else's. It takes up to 15 seconds, as what the phone had begun
+   * is judged first. Gives how the line is now, which may be another's; undefined when there was nothing to end.
+   */
+  async networkOff(): Promise<NetworkReply | undefined> {
+    await Promise.allSettled([...this.#calls]);
+    let now: NetworkReply | undefined;
+    for (const id of [...this.#lines]) {
+      now = await this.#fp.call<NetworkReply>("DELETE", this.#path(`/network?id=${id}`), undefined, "network off").catch((e) => {
+        if (e instanceof FaultProxyError && e.status === 404) return undefined; // the session has ended, and its line with it
+        throw e;
+      });
+      this.#lines.delete(id);
+      if (now?.ended_early) this.warnings.push(CUT_SHORT + now.ended_early);
+    }
+    return now;
+  }
+
+  /**
+   * Disarm every rule armed through this object, and end its bad line first: in a shared lane, a test's own and nobody else's. Gives what
+   * the daemon said of the last rule. Each is tried, whatever became of the others.
+   */
   async disarmOwned(): Promise<Undone> {
     let undone: Undone = {};
     const unsafe: string[] = [];
+    const failed: unknown[] = [];
+    await this.networkOff().catch((e) => failed.push(e)); // waits for the calls under way too
     for (const [id, arm] of [...this.#owned]) {
       // Only ever this arming: without a token (an older daemon), removing by id could take a rule someone else
       // re-armed since, so it is refused, never guessed.
@@ -242,23 +305,34 @@ export class Session {
       try {
         undone = said(await this.#fp.call<Undone>("DELETE", this.#path(`/rules/${encodeURIComponent(id)}?arm=${arm}`)));
       } catch (e) {
-        if (!(e instanceof FaultProxyError && e.status === 404)) throw e; // already gone (or re-armed) is fine
+        // Already gone (or re-armed) is fine.
+        if (!(e instanceof FaultProxyError && e.status === 404)) {
+          failed.push(e);
+          // A phone's line holds something, or the daemon doesn't answer at all: each of the others would wait for the same.
+          if (e instanceof FaultProxyError && (e.status === 0 || (e.body as Problem | undefined)?.busy)) break;
+          continue;
+        }
       }
       if (this.#owned.get(id) === arm) this.#owned.delete(id); // re-armed by this object meanwhile: that one stays owned
     }
     if (unsafe.length) {
-      throw new FaultProxyError(0, `not removed, as the daemon gave no arming token (is it older than this client?): ${unsafe.join(", ")}`, "disarm owned");
+      failed.push(new FaultProxyError(0, `not removed, as the daemon gave no arming token (is it older than this client?): ${unsafe.join(", ")}`, "disarm owned"));
     }
+    const left = [...this.#owned.keys()];
+    // One error names one rule at most.
+    if (failed.length > 1 || (failed.length && left.length > 1)) throw new AggregateError(failed, `tidying up failed: ${failed.map((e) => (e as Error).message).join("; ")}. Still armed: ${left.join(", ") || "nothing of ours"}`);
+    if (failed.length) throw failed[0];
     return undone;
   }
 
   /** Arm a whole rules document (YAML or JSON text): its rules and expectations. */
-  async armDocument(document: string): Promise<{ armed: string[]; warnings: string[] }> {
-    const r = await this.#fp.call<{ armed: string[]; arms?: (number | null)[]; warnings?: string[] }>("POST", this.#path("/scenarios"), document, "arm document");
-    r.armed.forEach((id, i) => this.#owned.set(id, r.arms?.[i] ?? undefined));
-    return { armed: r.armed, warnings: r.warnings ?? [] };
+  armDocument(document: string): Promise<{ armed: string[]; warnings: string[] }> {
+    return this.#remember((async () => {
+      const r = await this.#fp.call<{ armed: string[]; arms?: (number | null)[]; warnings?: string[] }>("POST", this.#path("/scenarios"), document, "arm document");
+      r.armed.forEach((id, i) => this.#owned.set(id, r.arms?.[i] ?? undefined));
+      return { armed: r.armed, warnings: r.warnings ?? [] };
+    })());
   }
-
 
   /** Disarm one rule. `note` warns when a write may reach the real API from now on. */
   async disarm(id: string): Promise<Undone> {
@@ -269,7 +343,7 @@ export class Session {
     return undone;
   }
 
-  /** Disarm every rule of the session, whoever armed it. */
+  /** Disarm every rule of the session, whoever armed it. Rules only: a bad line goes on (`networkOff`). */
   async disarmAll(): Promise<Undone> {
     const undone = said(await this.#fp.call<Undone>("DELETE", this.#path("/rules")));
     this.#owned.clear(); // nothing of ours is left: a later disarmOwned must not touch whoever arms those ids next
@@ -326,10 +400,12 @@ export class Session {
    * `waitForFlow({ rule: made.id, outcome: made.outcome })`. A read fails once; a write, or the whole host, until `disarm(made.id)`, as the next try would be
    * real. A missing value is an error, never a guess.
    */
-  async fail(what: Fault, options: Omit<FailRequest, "what" | "guess"> = {}): Promise<FailReply> {
-    const made = await this.#fp.call<FailReply>("POST", this.#path("/fail"), { ...options, what }, "fail");
-    if (made.id) this.#owned.set(made.id, made.arm);
-    return made;
+  fail(what: Fault, options: Omit<FailRequest, "what" | "guess"> = {}): Promise<FailReply> {
+    return this.#remember((async () => {
+      const made = await this.#fp.call<FailReply>("POST", this.#path("/fail"), { ...options, what }, "fail");
+      if (made.id) this.#owned.set(made.id, made.arm);
+      return made;
+    })());
   }
 
   /**
@@ -339,10 +415,12 @@ export class Session {
    * With an `id` of your own, no other change for the same request replaces it: that one is refused (409), and so is yours
    * if one with another id is there. With `arm: false`, only returns a rule to keep.
    */
-  async changeAnswer(id: number, change: { body?: unknown; status?: number; id?: string; arm?: boolean }): Promise<ChangeReply> {
-    const made = await this.#fp.call<ChangeReply>("POST", this.#path(`/flows/${id}/change`), change, "change answer");
-    if (made.id) this.#owned.set(made.id, made.arm);
-    return made;
+  changeAnswer(id: number, change: { body?: unknown; status?: number; id?: string; arm?: boolean }): Promise<ChangeReply> {
+    return this.#remember((async () => {
+      const made = await this.#fp.call<ChangeReply>("POST", this.#path(`/flows/${id}/change`), change, "change answer");
+      if (made.id) this.#owned.set(made.id, made.arm);
+      return made;
+    })());
   }
 
   /**
@@ -394,6 +472,8 @@ export class Session {
       const health = await this.#fp.call<{ features?: string[] }>("GET", "/v1/health");
       if (!health.features?.includes("har_share")) throw new FaultProxyError(200, "this daemon can't make a share-safe HAR (it is older than this client); the session was not ended", "end");
     }
+    // Ending only waits for what a phone on a bad line had begun, and is refused if that never comes. Switching off closes it.
+    await this.networkOff().catch(() => undefined); // if that fails, ending says why
     const query = new URLSearchParams();
     if (options.har) query.set("har", "1");
     if (options.har && options.share) query.set("share", "1");
@@ -436,6 +516,9 @@ export const faultProxyFixtures = {
       } catch (e) {
         if (failed) throw new AggregateError([failure, e], "the test failed, and removing its rules from the lane failed too");
         throw e;
+      } finally {
+        // It passes all the same, and the report has to say so.
+        for (const w of session.warnings) if (w.startsWith(CUT_SHORT)) testInfo.annotations?.push({ type: "zesty-fault-proxy", description: w });
       }
       if (failed) throw failure;
       return;

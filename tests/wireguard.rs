@@ -1,13 +1,14 @@
 #![allow(clippy::unwrap_used)] // tests panic on purpose
 //! WireGuard mode, offline: boringtun clients play the phones.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use fault_proxy::ca::{self, Ca};
+use fault_proxy::line::State;
 use fault_proxy::proxy::{ProxyConfig, Shared};
 use fault_proxy::rules;
 use fault_proxy::sessions::Sessions;
@@ -484,6 +485,7 @@ async fn a_running_daemon_lets_a_new_phone_in_and_a_removed_one_out() {
 
 /// A phone's connection to a server, just opened.
 struct Opened {
+    core: Arc<WgCore>,
     phone: Phone,
     backend: tokio::net::TcpListener,
     dst: SocketAddr,
@@ -507,14 +509,14 @@ impl Opened {
         let shared = Arc::new(Shared::new(sessions, ca, ProxyConfig { config_dir: dir.clone(), allow_private_tunnels: true, ..Default::default() }, scope.clone_weak()));
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let server = socket.local_addr().unwrap();
-        tokio::spawn(wireguard::serve(socket, core, shared));
+        tokio::spawn(wireguard::serve(socket, core.clone(), shared));
         let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dst = backend.local_addr().unwrap();
         let mut phone = Phone::new(&me, public, server).await;
         phone.send(&tcp_packet(me.address, dst, 0x02, 100, 0, b"")).await;
         let answer = phone.next(Duration::from_secs(5)).await.expect("SYN-ACK");
         let first = u32::from_be_bytes(answer[24..28].try_into().unwrap()) + 1;
-        Self { phone, backend, dst, first, window: u16::from_be_bytes([answer[34], answer[35]]), dir, _scope: scope }
+        Self { core, phone, backend, dst, first, window: u16::from_be_bytes([answer[34], answer[35]]), dir, _scope: scope }
     }
 
     async fn send(&mut self, seq: u32, ack: u32, data: &[u8]) {
@@ -587,4 +589,550 @@ async fn a_gap_in_an_upload_changes_nothing_in_the_answers() {
 #[tokio::test]
 async fn a_phone_may_send_much_before_it_waits_for_an_answer() {
     assert_eq!(Opened::new("window").await.window, 48 * 1024);
+}
+
+/// What a line does to packets and to a connection is tried in `line`: here, that a phone's traffic goes through it, both ways,
+/// with a connection that was open before.
+#[tokio::test]
+async fn a_phones_open_connection_goes_through_its_line() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    const SECOND: Duration = Duration::from_secs(1);
+    let mut c = Opened::new("line").await;
+    c.send(101, c.first, b"hey there\r\n").await; // no request: nothing to wait for
+    let (api, _) = tokio::time::timeout(10 * SECOND, c.backend.accept()).await.expect("reached the server").unwrap();
+    let (mut hears, mut says) = api.into_split();
+    hears.read_exact(&mut [0; 11]).await.unwrap();
+    while c.next(SECOND / 2).await.is_some() {} // the answer to that
+    let line = c.core.line("phone").unwrap();
+
+    line.set(State::Stopped);
+    tokio::spawn(async move { let _ = says.write_all(&[b'x'; 200_000]).await; std::future::pending::<()>().await });
+    assert_eq!(c.next(SECOND / 2).await, None, "nothing comes down");
+    let ask = udp_packet(c.phone.address, SERVER_IP, 53, &dns_query("_dns.resolver.arpa"));
+    c.phone.send(&ask).await;
+    c.send(112, c.first, b"more").await;
+    let mut more = [0; 4];
+    assert!(tokio::time::timeout(SECOND / 2, hears.read_exact(&mut more)).await.is_err(), "nor goes anything up");
+    assert_eq!(c.next(SECOND / 2).await, None);
+    assert!(c.core.handshake(&wireguard::list_peers(&c.dir).unwrap()[0]).unwrap().1.is_some(), "the tunnel itself stays up");
+
+    // Now it goes on, and more than 32 KB may be on its way.
+    line.set(State::Slow);
+    let (mut answered, mut sent) = (false, 0);
+    while !answered || sent <= 33 * 1024 {
+        let p = c.phone.next(10 * SECOND).await.expect("it goes on");
+        if p[9] == 17 {
+            answered = true;
+            continue;
+        }
+        let at = u32::from_be_bytes(p[24..28].try_into().unwrap()).wrapping_sub(c.first) as usize;
+        let length = p.len() - 20 - usize::from(p[32] >> 4) * 4;
+        if sent == 0 && at == 0 && length > 0 {
+            c.send(116, c.first + 1, b"").await; // one byte of it has come: whoever waits to send more looks again
+        }
+        sent = sent.max(at + length);
+    }
+    tokio::time::timeout(10 * SECOND, hears.read_exact(&mut more)).await.expect("in time").unwrap();
+    assert_eq!(&more, b"more");
+}
+
+/// The line that somebody still has in hand lets go when its phone has been removed: there is nobody any more to whom that belongs.
+#[tokio::test]
+async fn what_a_removed_phone_had_sent_reaches_nobody() {
+    let c = Opened::new("line-gone").await;
+    let (public, server) = (PublicKey::from(&wireguard::server_secret(&c.dir).unwrap()), c.phone.server);
+    let stays = wireguard::add_peer(&c.dir, "stays").unwrap();
+    let served = async |p: &PeerFile, is: bool| tokio::time::timeout(Duration::from_secs(5), async { while c.core.handshake(p).is_some() != is { tokio::time::sleep(Duration::from_millis(20)).await } }).await.unwrap();
+    served(&stays, true).await;
+    let goes = wireguard::list_peers(&c.dir).unwrap().into_iter().find(|p| p.name == "phone").unwrap();
+    let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dst = other.local_addr().unwrap();
+
+    let line = c.core.line("phone").unwrap();
+    line.set(State::Stopped);
+    let mut phone = Phone::new(&goes, public, server).await;
+    phone.send(&tcp_packet(goes.address, dst, 0x02, 100, 0, b"")).await;
+    assert!(phone.next(Duration::from_millis(500)).await.is_none(), "held");
+    assert!(wireguard::remove_peer(&c.dir, "phone").unwrap());
+    served(&goes, false).await;
+    line.set(State::Off);
+
+    // One that came later is served, so the held one has had its turn.
+    let mut phone = Phone::new(&stays, public, server).await;
+    phone.send(&tcp_packet(stays.address, dst, 0x02, 100, 0, b"")).await;
+    let answer = phone.next(Duration::from_secs(5)).await.expect("SYN-ACK");
+    phone.send(&tcp_packet(stays.address, dst, 0x18, 101, u32::from_be_bytes(answer[24..28].try_into().unwrap()) + 1, b"hey there\r\n")).await;
+    tokio::time::timeout(Duration::from_secs(10), other.accept()).await.expect("reached the server").unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(300), other.accept()).await.is_err(), "and nobody else did");
+}
+
+/// A phone's TCP connection, as simple as a line that loses nothing allows. What it writes goes into the tunnel, and what comes, out of it.
+async fn dial(mut phone: Phone, dst: SocketAddr) -> tokio::io::DuplexStream {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let (app, mut io) = tokio::io::duplex(64 * 1024);
+    let (here, connected) = tokio::sync::oneshot::channel();
+    let mut here = Some(here);
+    tokio::spawn(async move {
+        let me = phone.address;
+        phone.send(&tcp_packet(me, dst, 0x02, 100, 0, b"")).await;
+        let (mut seq, mut ack, mut buf) = (101, None, [0; 1300]);
+        loop {
+            tokio::select! {
+                p = phone.next(Duration::from_secs(60)) => {
+                    // Of this connection: an earlier one, to another address, may still have something to say.
+                    let Some(p) = p.filter(|p| p[9] == 6 && IpAddr::from(<[u8; 4]>::try_from(&p[12..16]).unwrap()) == dst.ip()) else { continue };
+                    let (from, flags, data) = (u32::from_be_bytes(p[24..28].try_into().unwrap()), p[33], &p[20 + usize::from(p[32] >> 4) * 4..]);
+                    if flags & 0x02 != 0 {
+                        ack = Some(from.wrapping_add(1));
+                    } else if ack == Some(from) {
+                        ack = Some(from.wrapping_add(data.len() as u32 + u32::from(flags & 1)));
+                        if io.write_all(data).await.is_err() || flags & 0x05 != 0 { return }
+                    } // else it came twice
+                    phone.send(&tcp_packet(me, dst, 0x10, seq, ack.unwrap(), b"")).await;
+                    here.take().into_iter().for_each(|h| h.send(()).unwrap());
+                }
+                n = io.read(&mut buf), if ack.is_some() => {
+                    let Ok(n @ 1..) = n else { return };
+                    phone.send(&tcp_packet(me, dst, 0x18, seq, ack.unwrap(), &buf[..n])).await;
+                    seq += n as u32;
+                }
+            }
+        }
+    });
+    connected.await.unwrap();
+    app
+}
+
+/// A phone's way in: a session `mine` for the peer `phone`, with the control API, and what an app needs that trusts the CA.
+struct Tunnelled {
+    dir: std::path::PathBuf,
+    me: PeerFile,
+    public: PublicKey,
+    server: SocketAddr,
+    core: Arc<WgCore>,
+    shared: Arc<Shared>,
+    config: tokio_rustls::rustls::ClientConfig,
+    client: fault_proxy::client::Client,
+    _scope: rama::graceful::Scope,
+}
+
+async fn tunnelled(tag: &str, doc: &str) -> Tunnelled {
+    use tokio_rustls::rustls;
+    let dir = temp_config(tag);
+    let public = PublicKey::from(&wireguard::server_secret(&dir).unwrap());
+    let me = wireguard::add_peer(&dir, "phone").unwrap();
+    let core = Arc::new(WgCore::new(wireguard::server_secret(&dir).unwrap(), std::slice::from_ref(&me)).unwrap());
+    let scope = rama::graceful::Scope::new();
+    let mut sessions = Sessions::new(&rules::parse("version: 1\n").unwrap(), 1, Instant::now()).unwrap();
+    sessions.create("mine", fault_proxy::sessions::ClientMatch { wireguard_peer: Some("phone".into()), ..Default::default() }, &rules::parse(doc).unwrap(), None, Instant::now()).unwrap();
+    let ca = Arc::new(Ca::from_pem(&ca::generate_pem("held CA").unwrap()).unwrap());
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ca.cert_der().to_vec().into()).unwrap();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider())).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
+    let shared = Arc::new(Shared::new(sessions, ca, ProxyConfig { config_dir: dir.clone(), ..Default::default() }, scope.clone_weak()));
+    let _ = shared.devices.wireguard.set(core.clone()); // `serve` does it too, but only once it runs: a request could come before
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server = socket.local_addr().unwrap();
+    tokio::spawn(wireguard::serve(socket, core.clone(), shared.clone()));
+    let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let control_addr = control.local_addr().unwrap();
+    let client = fault_proxy::client::Client::new(control_addr, "test-secret".into());
+    tokio::spawn(fault_proxy::control::serve(control, Arc::new(fault_proxy::control::Control { shared: shared.clone(), secret: "test-secret".into(), proxy_addr: control_addr, control_addr })));
+    Tunnelled { dir, me, public, server, core, shared, config, client, _scope: scope }
+}
+
+/// Where the line stops, on the way of an app from nothing to its payment. `Nowhere`: it is slow all the time, and goes off when the app has
+/// just got the answer that its payment waited for, and nothing is held.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HeldAt { Name, FirstPacket, Greeting, Request, BehindARead, Upload, Nowhere }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Waits {
+    No,
+    Yes,
+    /// By the control API alone: a `lift`, and then the undo.
+    ByApi,
+}
+
+/// A payment that the line holds, and a rule that answers it here and is taken back as soon as the line lets go. Says what the app
+/// got, and how many payments came to the server.
+async fn pay_through_a_stop(at: HeldAt, waits: Waits) -> (String, usize) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio_rustls::rustls::pki_types::ServerName;
+    let api = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = api.local_addr().unwrap().port();
+    let paid = Arc::new(AtomicUsize::new(0));
+    let count = paid.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut c, _) = api.accept().await.unwrap();
+            let count = count.clone();
+            tokio::spawn(async move {
+                let (mut got, mut buf) = (Vec::new(), [0; 4096]);
+                while let Ok(n @ 1..) = c.read(&mut buf).await {
+                    got.extend_from_slice(&buf[..n]);
+                    if got.windows(4).any(|w| w == b"\r\n\r\n") {
+                        count.fetch_add(usize::from(got.starts_with(b"POST")), Ordering::SeqCst);
+                        got.clear();
+                        c.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok").await.unwrap();
+                    }
+                }
+            });
+        }
+    });
+
+    let doc = format!("version: 1\ntargets: [api.example.com]\nallow_writes: [{{ host: 127.0.0.1, method: POST, path: /pay }}]\nrules:\n  - {{ id: 'no', match: {{ path: /pay }}, respond: {{ status: 503 }} }}\n  - {{ match: {{ host: api.example.com }}, forward: {{ to: 'http://127.0.0.1:{port}' }} }}\n");
+    let Tunnelled { dir, me, public, server, core, shared, config, client, .. } = tunnelled(&format!("held-{at:?}-{waits:?}"), &doc).await;
+    let line = core.line("phone").unwrap();
+
+    let (reached, mut stops) = tokio::sync::mpsc::channel(1);
+    let mut phone = Phone::new(&me, public, server).await;
+    let app = tokio::spawn(async move {
+        // The app is there, and goes on when the line has been stopped.
+        let here = async |step: HeldAt| if step == at { let (go, gone) = tokio::sync::oneshot::channel(); reached.send(go).await.unwrap(); gone.await.unwrap() };
+        let query = udp_packet(phone.address, SERVER_IP, 53, &dns_query("_dns.resolver.arpa"));
+        phone.send(&query).await; // so the tunnel is up
+        phone.next(Duration::from_secs(10)).await.expect("an answer");
+        here(HeldAt::Name).await;
+        phone.send(&query).await;
+        phone.next(Duration::from_secs(10)).await.expect("an answer");
+        here(HeldAt::FirstPacket).await;
+        let io = dial(phone, "192.0.2.1:443".parse().unwrap()).await;
+        here(HeldAt::Greeting).await;
+        let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config)).connect(ServerName::try_from("api.example.com").unwrap(), io).await.unwrap();
+        let mut ask = async |request: &str, body: &[u8]| {
+            tls.write_all(format!("{request} HTTP/1.1\r\nhost: api.example.com\r\ncontent-length: {}\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+            for byte in body {
+                tokio::time::sleep(Duration::from_millis(1600)).await; // four times: longer than the 5 s that a phone gets after a stop
+                tls.write_all(&[*byte]).await.unwrap();
+            }
+            let (mut got, mut buf) = (Vec::new(), [0; 1024]);
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tls.read(&mut buf).await.unwrap();
+                assert!(n > 0, "closed after {got:?}");
+                got.extend_from_slice(&buf[..n]);
+            }
+            String::from_utf8_lossy(&got[9..12]).into_owned()
+        };
+        if matches!(at, HeldAt::Request | HeldAt::Upload) {
+            ask("GET /me", b"").await; // the connection was used before
+        }
+        here(HeldAt::Request).await;
+        here(HeldAt::BehindARead).await;
+        if at == HeldAt::BehindARead {
+            ask("GET /token", b"").await;
+        }
+        here(HeldAt::Upload).await;
+        if at == HeldAt::Nowhere {
+            ask("GET /token", b"").await;
+            here(HeldAt::Nowhere).await;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+        ask("POST /pay", if at == HeldAt::Upload { b"{  }" } else { b"" }).await
+    });
+    if at == HeldAt::Nowhere {
+        line.set(State::Slow);
+    }
+    let go_on = stops.recv().await.unwrap();
+    if waits == Waits::ByApi {
+        assert_eq!(client.ok("POST", "/v1/sessions/mine/network", Some(r#"{"line": "lift"}"#)).await.unwrap()["line"], "lift");
+        assert!(client.ok("POST", "/v1/sessions/mine/verify", None).await.unwrap()["unchecked"].as_str().unwrap().contains("may still wait"));
+    } else if at != HeldAt::Nowhere {
+        line.set(State::Stopped);
+    }
+    go_on.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await; // so all that is on its way is held, or has come
+    assert!(!app.is_finished());
+    if waits == Waits::ByApi {
+        let undone = client.ok("DELETE", "/v1/sessions/mine/rules/no", None).await.unwrap();
+        assert!(undone["disarmed"] == "no" && undone["warnings"][0].as_str().unwrap().contains("ended the lift of session mine"), "{undone}");
+        let said = client.ok("GET", "/v1/sessions/mine/summary", None).await.unwrap()["unchecked"].as_str().unwrap().to_string();
+        assert!(said.starts_with("This phone's line was bad on purpose for ") && !said.contains("may still wait"), "{said}");
+        let now = client.ok("GET", "/v1/sessions/mine/network", None).await.unwrap();
+        assert!(now["line"] == "off" && now["ended_early"].as_str().unwrap().contains("an undo in session mine, by "), "{now}");
+    } else {
+        if waits == Waits::Yes { line.over().await.unwrap() } else { line.set(State::Off) }
+        assert!(shared.sessions.lock().unwrap().get_mut("mine").unwrap().engine.disarm("no"));
+    }
+    let got = tokio::time::timeout(Duration::from_secs(10), app).await.expect("in time").unwrap();
+    if waits == Waits::ByApi {
+        let flows = client.ok("GET", "/v1/sessions/mine/flows?path=/pay", None).await.unwrap();
+        assert_eq!(flows["flows"][0]["network"], "lift", "held at {at:?}: {flows}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    (got, paid.load(Ordering::SeqCst))
+}
+
+/// The line stops, somebody taps Pay, the line comes back, and the rule is taken back at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_payment_that_the_line_held_is_judged_by_the_rules_it_was_sent_under() {
+    let mut all = Vec::new();
+    for at in [HeldAt::Name, HeldAt::FirstPacket, HeldAt::Greeting, HeldAt::Request, HeldAt::BehindARead, HeldAt::Upload, HeldAt::Nowhere] {
+        for (waits, expected) in [(Waits::No, ("200", 1)), (Waits::Yes, ("503", 0)), (Waits::ByApi, ("503", 0))] {
+            if at == HeldAt::Nowhere && waits == Waits::ByApi {
+                continue; // a lift holds everything
+            }
+            all.push(tokio::spawn(async move {
+                let (got, paid) = pay_through_a_stop(at, waits).await;
+                ((got.as_str(), paid) != expected).then(|| format!("held at {at:?}, waits {waits:?}: the app got {got}, the server {paid} payments"))
+            }));
+        }
+    }
+    let mut wrong = Vec::new();
+    for one in all {
+        wrong.extend(one.await.unwrap());
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// With nothing held, whoever takes something back doesn't wait: neither for a connection that was used, nor for one that is new and
+/// passes unread, as a phone opens them all the time.
+#[tokio::test]
+async fn a_quiet_phone_keeps_nobody_waiting() {
+    let mut c = Opened::new("quiet").await;
+    let line = c.core.line("phone").unwrap();
+    c.send(101, c.first, b"hey there\r\n").await; // no request: nothing to wait for
+    let _open = tokio::time::timeout(Duration::from_secs(10), c.backend.accept()).await.expect("reached the server").unwrap();
+    while c.next(Duration::from_millis(500)).await.is_some() {}
+    line.set(State::Slow);
+    let start = Instant::now();
+    assert_eq!(line.over().await, Ok(()));
+    assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+}
+
+/// A WebSocket stays open for hours. Once all that the app has sent on it is judged, nobody waits for it, and what a stop held gets through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_websocket_keeps_nobody_waiting() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let api = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = api.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut c, _) = api.accept().await.unwrap();
+        let mut buf = [0; 4096];
+        assert!(c.read(&mut buf).await.unwrap() > 0);
+        c.write_all(b"HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: x\r\n\r\n").await.unwrap();
+        while let Ok(1..) = c.read(&mut buf).await {
+            c.write_all(b"\x81\x02ok").await.unwrap(); // a text of its own for each of the app's
+        }
+    });
+    let doc = format!("version: 1\ntargets: [api.example.com]\nallow_writes: [{{ host: 127.0.0.1, method: WEBSOCKET, path: /live }}]\nrules: [{{ match: {{ host: api.example.com }}, forward: {{ to: 'http://127.0.0.1:{port}' }} }}]\n");
+    let t = tunnelled("socket", &doc).await;
+    let line = t.core.line("phone").unwrap();
+    let mut phone = Phone::new(&t.me, t.public, t.server).await;
+    phone.send(&udp_packet(phone.address, SERVER_IP, 53, &dns_query("_dns.resolver.arpa"))).await;
+    phone.next(Duration::from_secs(10)).await.expect("an answer");
+    let io = dial(phone, "192.0.2.1:443".parse().unwrap()).await;
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(t.config)).connect("api.example.com".try_into().unwrap(), io).await.unwrap();
+    tls.write_all(b"GET /live HTTP/1.1\r\nhost: api.example.com\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nsec-websocket-key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n").await.unwrap();
+    let mut got = Vec::new();
+    let mut until = async |tls: &mut tokio_rustls::client::TlsStream<tokio::io::DuplexStream>, end: &[u8]| {
+        let all = async { while !got.ends_with(end) { let mut one = [0; 1]; tls.read_exact(&mut one).await.unwrap(); got.push(one[0]) } };
+        tokio::time::timeout(Duration::from_secs(10), all).await.unwrap_or_else(|_| panic!("in time: {}", String::from_utf8_lossy(&got)));
+        got.clear();
+    };
+    until(&mut tls, b"\r\n\r\n").await;
+    const TEXT: &[u8] = b"\x81\x82\0\0\0\0hi"; // masked, with a mask that changes nothing
+    tls.write_all(TEXT).await.unwrap();
+    until(&mut tls, b"\x81\x02ok").await;
+    line.set(State::Stopped);
+    tls.write_all(TEXT).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await; // so it is held
+    let start = Instant::now();
+    assert_eq!(line.over().await, Ok(()), "it was read, and nothing on it is still to be judged");
+    assert!(start.elapsed() < Duration::from_secs(9), "the 5 s that a phone gets after a stop, and not the 15 of one that isn't done: {:?}", start.elapsed());
+    until(&mut tls, b"\x81\x02ok").await;
+    std::fs::remove_dir_all(&t.dir).ok();
+}
+
+/// How many payments come to the server when an app `gives_up` on one that the line holds, leaves that connection as it is, and pays again on
+/// another. (One that hangs up properly pays once: its goodbye is read together with the request. Tried on 24 December 2026.)
+async fn payments(gives_up: bool) -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let api = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = api.local_addr().unwrap().port();
+    let paid = Arc::new(AtomicUsize::new(0));
+    let count = paid.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut c, _) = api.accept().await.unwrap();
+            let count = count.clone();
+            tokio::spawn(async move {
+                let (mut got, mut buf) = (Vec::new(), [0; 4096]);
+                while let Ok(n @ 1..) = c.read(&mut buf).await {
+                    got.extend_from_slice(&buf[..n]);
+                    if got.windows(4).any(|w| w == b"\r\n\r\n") {
+                        count.fetch_add(usize::from(got.starts_with(b"POST")), Ordering::SeqCst);
+                        got.clear();
+                        let _ = c.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok").await;
+                    }
+                }
+            });
+        }
+    });
+    let doc = format!("version: 1\ntargets: [api.example.com]\nallow_writes: [{{ host: 127.0.0.1, method: POST, path: /pay }}]\nrules: [{{ match: {{ host: api.example.com }}, forward: {{ to: 'http://127.0.0.1:{port}' }} }}]\n");
+    let t = tunnelled(&format!("twice-{gives_up}"), &doc).await;
+    let config = Arc::new(t.config);
+    let connect = async |ip: &str| {
+        let mut phone = Phone::new(&t.me, t.public, t.server).await;
+        phone.send(&udp_packet(phone.address, SERVER_IP, 53, &dns_query("_dns.resolver.arpa"))).await; // so the tunnel is up
+        tokio::time::timeout(Duration::from_millis(300), phone.next(Duration::from_secs(9))).await.ok();
+        let io = dial(phone, format!("{ip}:443").parse().unwrap()).await;
+        tokio_rustls::TlsConnector::from(config.clone()).connect("api.example.com".try_into().unwrap(), io).await.unwrap()
+    };
+    const PAY: &[u8] = b"POST /pay HTTP/1.1\r\nhost: api.example.com\r\ncontent-length: 2\r\n\r\n{}";
+    let answered = async |tls: &mut tokio_rustls::client::TlsStream<tokio::io::DuplexStream>| {
+        let mut got = [0; 12];
+        tokio::time::timeout(Duration::from_secs(20), tls.read_exact(&mut got)).await.expect("in time").unwrap();
+        assert_eq!(&got, b"HTTP/1.1 200");
+    };
+    let mut first = connect("192.0.2.1").await;
+    first.write_all(b"GET /me HTTP/1.1\r\nhost: api.example.com\r\n\r\n").await.unwrap();
+    answered(&mut first).await;
+    let lift = t.client.ok("POST", "/v1/sessions/mine/network", Some(r#"{"line": "lift"}"#)).await.unwrap();
+    assert!(lift["warnings"][0].as_str().unwrap().contains("may do it twice"), "{lift}");
+    first.write_all(PAY).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(paid.load(Ordering::SeqCst), 0, "it is held");
+    if gives_up {
+        let again = async { let mut second = connect("192.0.2.2").await; second.write_all(PAY).await.unwrap(); answered(&mut second).await };
+        let off = async { tokio::time::sleep(Duration::from_secs(1)).await; t.client.ok("DELETE", "/v1/sessions/mine/network", None).await.unwrap() };
+        tokio::join!(again, off);
+    } else {
+        t.client.ok("DELETE", "/v1/sessions/mine/network", None).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    std::fs::remove_dir_all(&t.dir).ok();
+    paid.load(Ordering::SeqCst)
+}
+
+/// What the warning says of a session that lets writes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_app_that_gives_up_on_a_held_payment_and_pays_again_may_do_it_twice() {
+    let (waits, gives_up) = tokio::join!(tokio::spawn(payments(false)), tokio::spawn(payments(true)));
+    assert_eq!((waits.unwrap(), gives_up.unwrap()), (1, 2));
+}
+
+/// An app that quits, or Ctrl+C: what they took back is taken back, though it has to wait for a phone that is asleep. What they armed isn't.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undoing_goes_on_when_the_caller_hangs_up_and_arming_does_not() {
+    let t = tunnelled("hangs-up", "version: 1\ntargets: [api.example.com]\nrules: [{ id: one, match: { path: /x }, block: {} }]\n").await;
+    let mut phone = Phone::new(&t.me, t.public, t.server).await;
+    let dst = "192.0.2.1:443".parse().unwrap();
+    phone.send(&tcp_packet(phone.address, dst, 0x02, 100, 0, b"")).await;
+    let answer = phone.next(Duration::from_secs(5)).await.expect("SYN-ACK");
+    let ack = u32::from_be_bytes(answer[24..28].try_into().unwrap()) + 1;
+    t.client.ok("POST", "/v1/sessions/mine/network", Some(r#"{"line": "slow"}"#)).await.unwrap();
+    phone.send(&tcp_packet(phone.address, dst, 0x18, 101, ack, b"\x16\x03\x01\x02\0")).await;
+    phone.send(&tcp_packet(phone.address, dst, 0x18, 206, ack, b"and goes on")).await; // 100 bytes before this are lost
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let leaves = async |method: &str, route: &str, body: Option<&str>| assert!(tokio::time::timeout(Duration::from_millis(500), t.client.ok(method, &format!("/v1/sessions/mine/{route}"), body)).await.is_err(), "{route}: it has to wait");
+    leaves("DELETE", "network", None).await; // closes what the phone had begun
+    leaves("POST", "rules", Some(r#"{"id": "two", "match": {"path": "/y"}, "block": {}}"#)).await;
+    leaves("DELETE", "rules/one", None).await;
+    let armed = async || t.client.ok("GET", "/v1/sessions/mine/rules", None).await.unwrap()["rules"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(armed().await, ["one"], "not yet");
+    let off = async { while !armed().await.is_empty() { tokio::time::sleep(Duration::from_millis(100)).await } };
+    tokio::time::timeout(Duration::from_secs(18), off).await.expect("undone, and nothing armed");
+    assert_eq!(t.client.ok("GET", "/v1/sessions/mine/network", None).await.unwrap()["line"], "off");
+    std::fs::remove_dir_all(&t.dir).ok();
+}
+
+/// Nobody changes anything meanwhile, which would tidy up too. Whoever loses the settings on a phone does just that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_phone_under_an_old_name_does_not_inherit_its_bad_line() {
+    let t = tunnelled("same-name", "version: 1\n").await;
+    t.client.ok("POST", "/v1/sessions/mine/network", Some(r#"{"line": "slow"}"#)).await.unwrap();
+    let word = || {
+        let mut sessions = t.shared.sessions.lock().unwrap();
+        let flows = &mut sessions.get_mut("mine").unwrap().flows;
+        let id = flows.record(fault_proxy::flows::NewFlow { phone: true, ..Default::default() }, Instant::now());
+        flows.get(id).unwrap().network
+    };
+    assert!(word().is_some());
+    assert!(wireguard::remove_peer(&t.dir, "phone").unwrap());
+    let becomes = async |p: &PeerFile, served: bool| {
+        let all = async { while t.core.handshake(p).is_some() != served { tokio::time::sleep(Duration::from_millis(20)).await } };
+        tokio::time::timeout(Duration::from_secs(10), all).await.expect("in time");
+    };
+    becomes(&t.me, false).await;
+    let new = wireguard::add_peer(&t.dir, "phone").unwrap();
+    becomes(&new, true).await;
+    assert_eq!(word(), None);
+    std::fs::remove_dir_all(&t.dir).ok();
+}
+
+/// By its words alone a program would take it for another 409, such as the one of a write that may get out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_that_a_sleeping_phone_holds_up_is_refused_with_a_mark() {
+    let t = tunnelled("busy", "version: 1\ntargets: [api.example.com]\n").await;
+    let mut phone = Phone::new(&t.me, t.public, t.server).await;
+    let dst = "192.0.2.1:443".parse().unwrap();
+    phone.send(&tcp_packet(phone.address, dst, 0x02, 100, 0, b"")).await;
+    let answer = phone.next(Duration::from_secs(5)).await.expect("SYN-ACK");
+    let ack = u32::from_be_bytes(answer[24..28].try_into().unwrap()) + 1;
+    t.client.ok("POST", "/v1/sessions/mine/network", Some(r#"{"line": "slow"}"#)).await.unwrap();
+    phone.send(&tcp_packet(phone.address, dst, 0x18, 101, ack, b"\x16\x03\x01\x02\0")).await; // a TLS greeting of 512 bytes begins
+    phone.send(&tcp_packet(phone.address, dst, 0x18, 206, ack, b"and goes on")).await; // 100 bytes before this are lost
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (status, on) = t.client.read("POST", "/v1/sessions/mine/network", Some(r#"{"line": "slow"}"#)).await.unwrap();
+    assert!(status == 409 && on.get("busy").is_none(), "it is on already: {on}");
+    let (status, held_up) = t.client.read("POST", "/v1/sessions/mine/reset", None).await.unwrap();
+    assert!(status == 409 && held_up["busy"] == 1, "{held_up}");
+    std::fs::remove_dir_all(&t.dir).ok();
+}
+
+/// The phone sends the end of a request whose beginning was lost on the way, and falls asleep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_phone_asleep_is_closed_when_its_line_ends_and_its_row_says_why() {
+    let t = tunnelled("asleep", "version: 1\ntargets: [api.example.com]\n").await;
+    let mut phone = Phone::new(&t.me, t.public, t.server).await;
+    let dst = "192.0.2.1:8443".parse().unwrap();
+    phone.send(&tcp_packet(phone.address, dst, 0x02, 100, 0, b"")).await;
+    let answer = phone.next(Duration::from_secs(5)).await.expect("SYN-ACK");
+    let ack = u32::from_be_bytes(answer[24..28].try_into().unwrap()) + 1;
+    phone.send(&tcp_packet(phone.address, dst, 0x10, 101, ack, b"")).await;
+    let line = t.client.ok("POST", "/v1/sessions/mine/network", Some(r#"{"line": "slow"}"#)).await.unwrap();
+    assert_eq!(line["line"], "slow");
+    // With a number that isn't its own it goes on.
+    let still = t.client.ok("DELETE", "/v1/sessions/mine/network?id=1", None).await.unwrap();
+    assert!(still["line"] == "slow" && still["id"] == line["id"], "{still}");
+    assert!(t.client.ok("DELETE", "/v1/sessions/mine/network?id=x", None).await.unwrap_err().to_string().contains("400"));
+    phone.send(&tcp_packet(phone.address, dst, 0x18, 101, ack, b"\x16\x03\x01\x02\0")).await; // a TLS greeting of 512 bytes begins
+    phone.send(&tcp_packet(phone.address, dst, 0x18, 206, ack, b"and goes on")).await; // 100 bytes before this are lost
+    // Another connection, which zesty refuses without reading a request.
+    let plain = "192.0.2.1:80".parse().unwrap();
+    phone.send(&tcp_packet(phone.address, plain, 0x02, 100, 0, b"")).await;
+    let answer = loop {
+        let p = phone.next(Duration::from_secs(5)).await.expect("SYN-ACK");
+        if p[20..22] == 80_u16.to_be_bytes() {
+            break p;
+        }
+    };
+    let ack = u32::from_be_bytes(answer[24..28].try_into().unwrap()) + 1;
+    phone.send(&tcp_packet(phone.address, plain, 0x18, 101, ack, b"GET / HTTP/1.1\r\nhost: api.example.com\r\n\r\n")).await;
+    // A wait that runs out while the line is bad: what it waited for may be in it.
+    let why = t.client.ok("POST", "/v1/sessions/mine/flows/wait?outcome=served&timeout_ms=500", None).await.unwrap_err().to_string();
+    assert!(why.contains("bad on purpose for 1 s") && why.contains("may still wait in it"), "{why}");
+    let start = Instant::now();
+    let off = t.client.ok("DELETE", "/v1/sessions/mine/network", None).await.unwrap();
+    assert!(off["line"] == "off" && (14..19).contains(&start.elapsed().as_secs()), "{off} after {:?}", start.elapsed());
+    let flows = t.client.ok("GET", "/v1/sessions/mine/flows", None).await.unwrap();
+    assert!(flows["flows"][0]["outcome"] == "abandoned" && flows["flows"][0]["reason"].as_str().unwrap().contains("bad line was over"), "{flows}");
+    assert!(flows["flows"][0]["host"] == "192.0.2.1" && flows["flows"][0]["port"] == 8443, "{flows}");
+    assert_eq!(flows["flows"][0]["network"], "slow");
+    assert!(flows["flows"][1]["outcome"] == "refused" && flows["flows"][1]["network"] == "slow", "{flows}");
+    // Whoever waited in vain, or asks for the verdict, is told of the line, also when it has long been good again.
+    let wait = r#"{"match": {"path": "/pay"}, "timeout_ms": 1}"#;
+    for (route, body) in [("flows/wait?outcome=served&timeout_ms=1", None), ("wait", Some(wait))] {
+        let why = t.client.ok("POST", &format!("/v1/sessions/mine/{route}"), body).await.unwrap_err().to_string();
+        assert!(why.contains("saw 0 of 1") && why.contains("bad on purpose for ") && !why.contains("may still wait"), "{route}: {why}");
+    }
+    t.client.ok("POST", "/v1/sessions/mine/expect", Some(r#"[{"name": "no payment", "match": {"path": "/pay"}, "count": 0}]"#)).await.unwrap();
+    let said = t.client.ok("POST", "/v1/sessions/mine/verify", None).await.unwrap();
+    assert!(said["passed"] == true && said["unchecked"].as_str().unwrap().contains("0 of 0 requests met it"), "{said}");
+    let ended = t.client.ok("DELETE", "/v1/sessions/mine", None).await.unwrap();
+    assert!(ended["passed"] == true && ended["unchecked"].as_str().unwrap().contains("0 of 0 requests met it"), "{ended}");
+    std::fs::remove_dir_all(&t.dir).ok();
 }

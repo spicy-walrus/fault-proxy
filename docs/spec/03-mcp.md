@@ -54,8 +54,8 @@ Client config example (Claude Code / Codex):
 | `session_create` | — | `{name, wireguard_peer?, source?, port?, document?, ttl_secs?, capture_bodies?, no_cache?, save_run?, label?, use?: true}`; switches to it unless `use: false`. With `save_run`, keep the `run_id` it returns; with `capture_bodies`, the `capture_turn` |
 | `session_use` | idempotent | Make every other tool act on this session. The reply names its `targets`, rules and checks |
 | `session_list` | read-only | Sessions with rule and flow counts, and which one this connection uses (`current`, null with a `note` once that one has ended) |
-| `session_reset` | idempotent | Clear counters and flows, keep rules. Requests that began before it count for nothing afterwards |
-| `session_end` | destructive | Disarm everything in it and return the final summary; `har_path` (+ `har_share`) also writes its HAR to a new file, and a failed write keeps the summary with `detail` saying why. [Refused where a write could get out](#what-only-a-person-can-allow). `note`: a write may reach the real API from now on. A session that records a [saved run](02-control-api.md#saved-runs) needs its `run_id`; `run` then says whether it was saved |
+| `session_reset` | idempotent | Clear counters and flows, keep rules, in a session [that an agent made](#only-what-agents-made). Elsewhere take a `flow_mark`. Requests that began before it count for nothing afterwards |
+| `session_end` | destructive | Only one [that an agent made](#only-what-agents-made). Disarm everything in it and return the final summary; `har_path` (+ `har_share`) also writes its HAR to a new file, and a failed write keeps the summary with `detail` saying why. [Refused where a write could get out](#what-only-a-person-can-allow). `note`: a write may reach the real API from now on. A session that records a [saved run](02-control-api.md#saved-runs) needs its `run_id`; `run` then says whether it was saved |
 | `runs_list` | read-only | Saved runs on this machine, newest first: `{limit?: 20}` → `{runs, skipped, left_out}` |
 | `run_get` | read-only | One saved run: header, rules and checks. `flows: N` adds its newest N; `flows_left_out` counts the rest |
 
@@ -65,8 +65,8 @@ Client config example (Claude Code / Codex):
 |---|---|---|
 | `rule_arm` | — | Arm a full rule ([01 Rules](01-rules.md)); `position: first\|last` |
 | `rule_list` | read-only | Armed rules in the order they are tried: what each still does in a sentence, who armed it, its hits and remaining uses ([the fields](02-control-api.md#what-each-rule-does-and-whose-it-is)). No values of headers and no bodies: those can be large or private, and don't belong in an agent's context. The [control API](02-control-api.md#reading-a-rule-back) returns it |
-| `rule_disarm` | idempotent | A rule by its `id` (and `arm`, the number that came with it: then never one that somebody has put in its place), or the checks of a name: `{check}` → `count`. [Refused where a write could get out](#what-only-a-person-can-allow). A `note` in the reply says when a write can reach the real API now, else `now` says what holds. A session that records a saved run keeps its checks |
-| `rule_disarm_all` | destructive, idempotent | Every rule in the session, other people's too → `count`, and how many `checks` stay, with `note` or `now`. `checks: true` takes them back as well. Refused as `rule_disarm` is |
+| `rule_disarm` | idempotent | A rule by its `id` (and `arm`, the number that came with it: then never one that somebody has put in its place), or the checks of a name: `{check}` → `count`. Only [what an agent made](#only-what-agents-made). [Refused where a write could get out](#what-only-a-person-can-allow). A `note` in the reply says when a write can reach the real API now, else `now` says what holds. A session that records a saved run keeps its checks |
+| `rule_disarm_all` | destructive, idempotent | Every rule that agents armed in the session, other agents' too → `count`, `stay` (the ids of a person's), and how many `checks` stay, with `note` or `now`. `checks: true` takes them back as well. Refused as `rule_disarm` is |
 | `scenario_arm` | — | Arm a rules document given as text `{document}` → the armed ids and `warnings` (what it won't do in this running session) |
 | `rules_lint` | read-only | Validate a rules document given as text: its problems, or valid with rule and expectation counts, and `warnings`. With problems, or for an empty document, also `format`: a document that shows all there is |
 | `rules_explain` | read-only | Which rule would handle a request, and why the others don't (the failing part of each match, the write policy, whether the host is decrypted). For `{flow}`: a [flow already seen](02-control-api.md#dry-run-of-a-flow), by the rules armed now. For `{document, method, url, headers?, body?}`: offline, by that document |
@@ -91,7 +91,8 @@ To edit one real answer you have seen: `change_answer`. To give a real answer ag
 |---|---|---|
 | `flows_list` | read-only | The requests that were read; with `all: true` also connections that passed by unread. `waiting`: requests without an answer yet, and the rule that may hold them. Filter by host, path, method, status, outcome, rule, since; `limit` 20 by default (max 1000), empty fields left out; with `since`, the oldest page after it |
 | `flow_get` | read-only | One flow and a cURL command for its method and URL (no headers, body or query are kept). `include_body` adds `answer: {status, body, redacted}`, or null and `no_answer` with the reason. Where agents may not read answers it has `fields` instead of `body`: names and sizes |
-| `capture_set` | destructive | `{on, turn?}`: keep the session's JSON answers from now on, or stop and drop them. Turning it on returns a `turn`; turning it off with that `turn` leaves it on for anyone else who asked |
+| `capture_set` | destructive | `{on, turn?}`: keep the session's JSON answers from now on, or stop and drop them. Turning it on returns a `turn`; turning it off with that `turn` leaves it on for anyone else who asked. Without a `turn` it stops for agents, never for a person |
+| `network` | — | `{line?: slow\|lift\|off, for_secs?: 60}`: [a bad line](02-control-api.md#a-bad-line) for the phone of a session that this agent made. [Refused until a person allows it](#what-only-a-person-can-allow). `tell_the_person_now`: what they have to heed on the phone; `in_flows`, for a `lift`: how the requests that waited in it look. `off` ends an agent's, never a person's. Without `line`: how it is now, and who made it so |
 | `websocket_cut` | — | Cut one open WebSocket, by its `flow`, now and without a word; gives the flow as it then reads |
 | `change_answer` | — | `{flow, body?, status?, id?, arm?: true}`: [change that flow's answer](02-control-api.md#changing-an-answer) for the app's next request like it → `how`, `until_undone`, `note`, the `id` that undoes it and a summary of the rule. `arm: false` returns the rule itself, to keep |
 | `har_export` | writes a new file | Write a redacted HAR to a new local file (an existing one is refused); `share: true` for a share-safe one (refused if the daemon ignored it); returns the path and entry count. Shared or not, review a HAR before it leaves the machine: names and hosts remain |
@@ -122,18 +123,27 @@ To edit one real answer you have seen: `change_answer`. To give a real answer ag
 ## Trust boundary
 
 The MCP server is a client of the local control API: whoever can run it can create sessions, arm any rule and end sessions. The write block,
-targets and the session model are the protections, and two things need a person's word.
+targets and the session model are the protections, and three things need a person's word: letting writes through, reading whole answers, and making a phone's line bad.
 
 ### What only a person can allow
 
-Both are off until a person turns them on, and stay as they were set. In zesty Studio, under Running, or on the command line. No tool changes them.
+All three are off until a person turns them on, and stay as they were set. In zesty Studio, under Running, or on the command line. No tool changes them.
 
 | | Off, as at first | On |
 |---|---|---|
 | **Agents may let writes through**<br/>`zesty-fault-proxy agents allow-writes on` | No session with `allow_writes`. In a session where a person gave leave, a rule that holds a write back stays: undoing it, or ending the session, is refused with the reason, and a rule that lets requests go on is armed behind it. `change_answer` is refused where it would take that rule's place. The refusal says what would get out, and names the command that the person can run. An agent can't pass on that they said yes: nobody would know. What it armed or started itself it takes back without asking. A blocked write comes without the `allow_writes` line that lets it through (`to_allow`): the answer says whose decision that is | All of it, without a question. The answer has `lets_through`: what may reach the real API now. `allowed_by` in the list of sessions says who made one that lets writes through |
 | **Agents may read whole answers**<br/>`zesty-fault-proxy agents read-answers on` | Paths, statuses, and the names and sizes of the fields; names that look like an id or an address are only counted, by length. A name that is a person's, `{"Ada Example": 1}`, looks like any other and is shown. `fixture_from_flow`, `change_answer` with `arm: false`, and a HAR with bodies are refused | The values too, masked by name. They leave this computer with it, for whoever runs the agent |
+| **Agents may make a phone's line bad**<br/>`zesty-fault-proxy agents slow-phones on` | Refused, and nothing goes on, not for a moment. The whole phone has such a line: an app on it that gives up on a payment and sends it again can pay twice, also on hosts that zesty doesn't read, and so without any leave for writes. Looking works | `slow`, 60 seconds unless it says otherwise, and `lift`, without a question each time: only in a session that this agent made, and in one with leave for writes only with the first switch on too. It is seen in `doctor`, the list of devices and beside each request, with who did it. **Turned off again, a line that an agent made bad is over** within about a second; a person's goes on |
 
-**With a zesty from before 0.6 still running,** as after an update, neither can be turned on, and what it can't refuse beforehand isn't done: `session_end`, and in a session with leave `rule_disarm_all` and `change_answer`. The tools say to restart it.
+### Only what agents made
+
+**Agents undo, reset and end only what agents made over MCP;** that is always so, and no switch lifts it. What another agent made, or this one before its program was started again, can go too, but only where
+no write could get out by it: else a person has to allow it, as [above](#what-only-a-person-can-allow). Ending a session often could, so an agent should end its own before it stops. A person's rule, check, changed answer, session or bad line stays, and the refusal
+names the command with which they can do it themselves. Arming in a person's session works, in front of their rules too: their rule then says what it waits behind. What an agent did with the commands counts as a person's: it ends that the way it made it.
+
+**With a zesty from before 0.7 still running,** an agent can add, and undo what it armed itself; for the rest the tools say to restart it. **After an update, start your agents again too:** tools from before 0.7 don't say that they are an agent's.
+
+**With a zesty from before 0.6 still running,** as after an update, none of them can be turned on, and what it can't refuse beforehand isn't done: `session_end`, and in a session with leave `rule_disarm_all` and `change_answer`. The tools say to restart it.
 
 **A write can still be real** where a person gave leave for it and no rule holds it (`session_reset` starts a rule's `after` and `times` again), and to any host that no session reads: `session_create` warns when it names none.
 

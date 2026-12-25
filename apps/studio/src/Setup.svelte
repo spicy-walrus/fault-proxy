@@ -140,7 +140,7 @@
     cursor: pointer;
   }
   label:has(:focus-visible) {
-    outline: 3px solid var(--brand);
+    outline: 3px solid var(--edge);
     outline-offset: 2px;
   }
   .tile {
@@ -170,19 +170,19 @@
     font-size: 13.5px;
   }
   .tile:hover {
-    border-color: #46566a;
+    border-color: var(--muted);
     background: var(--raise);
   }
   .tile:active {
     transform: scale(0.98);
   }
   .tile:has(:checked) {
-    border-color: var(--brand);
+    border-color: var(--edge);
     background: var(--raise);
-    box-shadow: inset 0 0 0 1px var(--brand);
+    box-shadow: inset 0 0 0 1px var(--edge);
   }
   .tile:has(:checked) :global(svg) {
-    stroke: var(--brand);
+    stroke: var(--edge);
   }
   /* Faded, but it can be picked: it says why, and what to do. */
   .off > :is(span, :global(svg)) {
@@ -226,11 +226,11 @@
   }
   .hung {
     margin-bottom: 18px;
-    border: 1px solid #6b5a24;
-    border-left: 3px solid #ffd15c;
+    border: 1px solid var(--line);
+    border-left: 3px solid var(--edge);
     border-radius: 0 10px 10px 0;
     padding: 12px 16px;
-    background: #231f14;
+    background: color-mix(in srgb, var(--brand) 10%, var(--panel));
     overflow-wrap: anywhere;
   }
   .hung p {
@@ -270,12 +270,12 @@
   }
   /* The sign says it, not the colour alone. */
   li.done::before {
-    background: #1c4f48;
-    color: #8ff0e1;
+    background: color-mix(in srgb, var(--teal) 10%, var(--panel));
+    color: var(--text);
     content: "✓" / "Done:";
   }
   .was {
-    color: var(--teal);
+    color: var(--text);
   }
   .terminal {
     margin-bottom: 10px;
@@ -314,14 +314,14 @@
     grid-template-columns: 22px minmax(0, 1fr);
     gap: 4px 12px;
     margin-top: 12px;
-    border-color: #5b4620;
+    border-color: var(--line);
     padding: 14px 18px;
-    background: #211b12;
+    background: color-mix(in srgb, var(--brand) 10%, var(--panel));
   }
   .know :global(svg) {
     width: 22px;
     height: 22px;
-    stroke: var(--brand);
+    stroke: var(--edge);
   }
   .know p {
     grid-column: 2;

@@ -4,6 +4,7 @@ use fault_proxy::{
     devices::DevicesReply,
     doctor::DoctorReply,
     fail::{Ask, FailReply},
+    network::NetworkReply,
     rules::Rule,
     show::{ShowEvent, ShowReply},
     simulator::{SimulatorReply, Undone},
@@ -42,6 +43,7 @@ fn main() {
             "replies": {
                 "FlowsReply": output::<FlowsReply>(), "ChangeReply": output::<ChangeReply>(), "CaptureReply": output::<CaptureReply>(),
                 "FailReply": output::<FailReply>(),
+                "NetworkReply": output::<NetworkReply>(),
                 "SessionsReply": output::<SessionsReply>(), "SessionReply": output::<SessionReply>(),
                 "RulesReply": output::<RulesReply>(), "TargetsReply": output::<TargetsReply>(), "MarkReply": output::<MarkReply>(),
                 "Problem": output::<Problem>(),

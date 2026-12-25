@@ -31,6 +31,9 @@ const PAUSE: Duration = Duration::from_millis(50);
 /// How long whoever has the address may take to let one in, and then to answer.
 const ANSWER: Duration = Duration::from_secs(2);
 
+/// Of the lines a daemon says when it is up. What it warns of stands above them.
+const UP: &str = "\n  control  ";
+
 enum There {
     Nobody,
     /// It takes our folder's secret: its health.
@@ -95,7 +98,7 @@ pub async fn start(dir: &Path, control: SocketAddr, options: &[OsString]) -> Res
     let log = dir.join("start.log");
     // It may say why the last one died, also if it can't be read. One that never came up has told its reason already.
     let may_say = match std::fs::read(&log) {
-        Ok(t) => String::from_utf8_lossy(&t).contains("\n  control  "),
+        Ok(t) => String::from_utf8_lossy(&t).contains(UP),
         Err(e) => e.kind() != std::io::ErrorKind::NotFound,
     };
     if may_say {
@@ -119,7 +122,7 @@ pub async fn start(dir: &Path, control: SocketAddr, options: &[OsString]) -> Res
     let mut warn: Vec<String> = left.then(|| route(dir)).flatten().into_iter().collect();
     match came {
         Came::Up(health) => {
-            warn.extend(said.lines().filter(|l| l.starts_with("WARNING")).map(str::to_string));
+            warn.extend(warned(&log, until).await);
             let text = |key: &str| health[key].as_str().unwrap_or_default().to_string();
             let mut said = Said {
                 out: format!(
@@ -149,6 +152,20 @@ pub async fn start(dir: &Path, control: SocketAddr, options: &[OsString]) -> Res
             warn.push(format!("It may still be starting: process {} runs, and doesn't answer at {control} yet. Its log: {}", child.id(), log.display()));
             Ok(Said { out: String::new(), warn, done: false })
         }
+    }
+}
+
+/// What the new daemon warned of. It answers before all of its log is written, so its own lines are waited for.
+async fn warned(log: &Path, until: Instant) -> Vec<String> {
+    loop {
+        let said = std::fs::read_to_string(log).unwrap_or_default();
+        if said.contains(UP) {
+            return said.lines().filter(|l| l.starts_with("WARNING")).map(str::to_string).collect();
+        }
+        if Instant::now() >= until {
+            return vec![format!("WARNING: what zesty-fault-proxy warned of at its start can't be read yet, such as writes that a rules file lets through. Look in its log: {}", log.display())];
+        }
+        tokio::time::sleep(PAUSE).await;
     }
 }
 
@@ -382,6 +399,21 @@ mod tests {
         let start = Instant::now();
         assert!(matches!(look(&Client::new(at, "x".into())).await, There::Other));
         assert!(start.elapsed() < Duration::from_secs(7), "{:?}", start.elapsed());
+    }
+
+    #[tokio::test]
+    async fn what_it_warned_of_is_waited_for_or_said_to_be_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("start.log");
+        let missing = warned(&log, Instant::now()).await;
+        assert!(missing.len() == 1 && missing[0].contains("can't be read yet") && missing[0].contains("start.log"), "no log: {missing:?}");
+        std::fs::write(&log, "WARNING: a\n").unwrap();
+        assert!(warned(&log, Instant::now()).await[0].contains("can't be read yet"), "there may be more");
+        let write = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            std::fs::write(&log, "WARNING: a\nWARNING: b\nzesty-fault-proxy 0\n  proxy    x\n  control  x\n").unwrap();
+        };
+        assert_eq!(tokio::join!(warned(&log, Instant::now() + WAIT), write).0, ["WARNING: a", "WARNING: b"]);
     }
 
     #[test]

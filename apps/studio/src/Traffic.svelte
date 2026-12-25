@@ -6,15 +6,18 @@
   import type { Flow, FlowEvent, ShowEvent } from "../../../adapters/npm/src/contract.ts";
   import { free, says, turn, type Shown } from "./agent.ts";
   import { newer, type NotChanged } from "./answer.ts";
+  import Appearance from "./Appearance.svelte";
   import ChangeAnswer from "./ChangeAnswer.svelte";
   import Detail from "./Detail.svelte";
-  import { called, type Count, type Place } from "./devices.ts";
+  import { badLines, called, stillBad, waiting as waitsFor, type Count, type Place } from "./devices.ts";
   import FailNext from "./FailNext.svelte";
-  import { MAYBE, checked, join, plan, standing, type Armed, type Check, type Problem } from "./fault.ts";
+  import { BUSY, MAYBE, checked, inWords, join, notUndone, standing, type Armed, type Check, type Problem } from "./fault.ts";
+  import { alter, late } from "./waits.svelte.ts";
   import { hangUp } from "./help.ts";
   import Icon from "./Icon.svelte";
   import { MAY, type Agents } from "./leave.ts";
   import FlowList from "./FlowList.svelte";
+  import MakeBad from "./MakeBad.svelte";
   import { KEEP, find, merge } from "./flows.ts";
   import { matches, unread, words, type Kind } from "./list.ts";
   import { story } from "./recover.ts";
@@ -44,11 +47,14 @@
 
   let session = $state("");
   const device = $derived(called(session, devices));
+  // Only a phone in WireGuard has a line that can be made bad.
+  const phone = $derived(ways.slows ? devices.find(d => d.session === session && d.kind === "wireguard") : undefined);
+  const lines = $derived(stillBad(badLines(ways.bad_lines, devices)));
   let link = $state<"opening" | "open" | "lost" | "end" | "missing">("opening");
   let note = $state<"" | "gap" | "reset">("");
   let rows = $state.raw<Flow[]>([]);
   let selected = $state.raw<Flow>();
-  let panel = $state<"" | "detail" | "fail" | "change" | "rules">("");
+  let panel = $state<"" | "detail" | "fail" | "change" | "rules" | "line" | "look">("");
   const sheet = $derived(panel === "fail" || panel === "change");
   // The change sheet then waits for an answer after this one.
   let past = $state.raw<Flow>();
@@ -127,14 +133,14 @@
   let news = $state("");
   // This session allows some writes: then a host doesn't end the question.
   let grants = $state(false);
-  const UNREAD: Record<Problem, string> = { ended: "This session has ended.", refused: "zesty doesn’t take that address.", unsure: "zesty didn’t answer. Ask it once more with the button." };
+  const UNREAD: Record<Problem, string> = { ended: "This session has ended.", refused: "zesty doesn’t take that address.", busy: BUSY, unsure: "zesty didn’t answer. Ask it once more with the button." };
 
   /** Have zesty read `host` in this session, or stop. `rev`: the person said yes to what may come of it, with the hosts as they were then. Whether it was done. */
   async function readHost(host: string, stop: boolean, rev: number | null): Promise<boolean> {
     const at = session;
     news = "";
     try {
-      const got = await invoke<Read>("read_host", { session: at, host, stop, rev });
+      const got = await alter<Read>("read_host", { session: at, host, stop, rev });
       if (at !== session) return got.state === "done";
       if (got.state === "ask") {
         grants = true;
@@ -292,24 +298,28 @@
 
   async function undoAll(ids: string[], said: boolean) {
     const refused: [string, string][] = [];
-    silent = false;
+    silent = undefined;
     for (const id of ids) {
       try {
-        const why = await invoke<string | null>("undo", { id, said });
+        const why = await alter<string | null>("undo", { id, said });
         if (why) refused.push([id, why]);
         else change(id, { undone: true });
-      } catch {
-        silent = true;
+      } catch (why) {
+        silent = why as Problem;
+        if (silent === "busy") break; // each of the others would wait as long for the same answer
       }
     }
     await review();
     if (refused.length) askUndo.ask(ofThem(refused.length), once(refused.map(([, why]) => why)), () => void undoAll(refused.map(([id]) => id), true), manyWords(refused.length));
   }
-  // Undoing the used-up ones got no answer, for one at least.
-  let silent = $state(false);
+  // Why undoing the used-up ones did nothing, for one at least.
+  let silent = $state<Problem>();
 
   /** Undo a rule of any session, after the question it needs. */
-  const undoIn = (at: string, rule: Rule) => askFirst(at, rule, isOwn([...mine.values()], at, rule), rule.says ?? `The rule ${rule.id}.`, said => void takeBack(rule, said, at));
+  const undoIn = (at: string, rule: Rule) => askFirst(at, rule, isOwn([...mine.values()], at, rule), rule.says ?? `The rule ${rule.id}.`, async said => {
+    const why = await takeBack(rule, said, at);
+    unkept = why ? notUndone(why) : "";
+  });
 
   const askStop = (lost: string[], then: () => void) =>
     askUndo.ask("Its sessions, its rules and the requests in the list are forgotten. Apps that use it as their proxy have no connection until it runs again.", lost.map(l => `${l[0]!.toUpperCase()}${l.slice(1)}.`), then, { title: "Stop zesty?", no: "Let it run", yes: "Stop it" });
@@ -321,22 +331,22 @@
     refresh();
   }
 
-  /** Undo one of them. An own one is on the strip as well. Whether it worked. */
-  async function takeBack(rule: Rule, said: boolean, at = session): Promise<boolean> {
+  /** Undo one of them. An own one is on the strip as well. Why it did nothing, if so. */
+  async function takeBack(rule: Rule, said: boolean, at = session): Promise<Problem | undefined> {
     const own = isOwn(faults, at, rule);
-    const done = own ? await undo(rule.id, said) : await disarm(at, rule, said);
+    const why = own ? await undo(rule.id, said) : await disarm(at, rule, said);
     await review();
     refresh();
-    return done;
+    return why;
   }
 
-  async function disarm(session: string, rule: Rule, said: boolean): Promise<boolean> {
+  async function disarm(session: string, rule: Rule, said: boolean): Promise<Problem | undefined> {
     try {
-      const why = await invoke<string | null>("disarm", { session, id: rule.id, arm: rule.arm, said });
+      const why = await alter<string | null>("disarm", { session, id: rule.id, arm: rule.arm, said });
       if (why) askUndo.ask(rule.says ?? `The rule ${rule.id}.`, [why], () => void disarm(session, rule, true).then(review));
-      return true;
-    } catch {
-      return false;
+      return undefined;
+    } catch (why) {
+      return why as Problem;
     }
   }
 
@@ -473,25 +483,23 @@
     askUndo.undo(await known(invoke<Rule[]>("armed", { session: at }), rule.id, rule.arm), own, what, then, at === session ? forGood(() => then(false)) : undefined);
   }
 
-  const inWords = (fault: Armed) => plan(fault).replace(/^./, first => first.toUpperCase()) + ".";
-
   /** The strip's and the sheet's. */
   function undoOwn(fault: Armed) {
     void askFirst(fault.session, fault, true, inWords(fault), said => void undo(fault.id, said));
   }
 
-  /** `said`: the person knows that a write may get out by it. If not, zesty may refuse, and then they are asked. Whether it was answered. */
-  async function undo(id: string, said: boolean): Promise<boolean> {
-    change(id, { stuck: false });
+  /** `said`: the person knows that a write may get out by it. If not, zesty may refuse, and then they are asked. Why it did nothing, if so. */
+  async function undo(id: string, said: boolean): Promise<Problem | undefined> {
+    change(id, { stuck: undefined });
     try {
-      const why = await invoke<string | null>("undo", { id, said });
+      const why = await alter<string | null>("undo", { id, said });
       const fault = faults.find(a => a.id === id);
       if (!why) change(id, { undone: true });
       else if (fault) askUndo.ask(inWords(fault), [why], () => void undo(id, true));
-      return true;
-    } catch {
-      change(id, { stuck: true });
-      return false;
+      return undefined;
+    } catch (why) {
+      change(id, { stuck: why as Problem });
+      return why as Problem;
     }
   }
 
@@ -523,7 +531,7 @@
 
   /** Arm the same as `fault`. Gives what went wrong, in words. */
   async function again(fault: Armed): Promise<string> {
-    const arm = repeat.get(fault.id) ?? (() => invoke<Armed>("arm", { session: fault.session, flow: fault.flow, wanted: fault.wanted }));
+    const arm = repeat.get(fault.id) ?? (() => alter<Armed>("arm", { session: fault.session, flow: fault.flow, wanted: fault.wanted }));
     try {
       const next = await arm();
       dismiss(fault.id);
@@ -531,6 +539,7 @@
       return "";
     } catch (why) {
       if (why === "unsure" || (why as NotChanged)?.why === "unsure") return MAYBE;
+      if (why === "busy" || (why as NotChanged)?.why === "busy") return BUSY;
       return why === "ended" ? "This session has ended, so nothing can be armed in it." : "zesty didn’t arm it again. Pick the request and set it up anew.";
     }
   }
@@ -567,7 +576,7 @@
 
 <div class="tools">
   {@render name()}
-  <Now state={is} seen={icon} {ways} {version} {address} {devices} {counts} {settings} {session} told={news || unkept} onset={set} agents={agentsMay} onagents={(id, on) => void letAgents(id, on)} onread={host => void readHost(host, false, null)} onundo={undoIn} onask={askStop} {refresh} />
+  <Now {lines} state={is} seen={icon} {ways} {version} {address} {devices} {counts} {settings} {session} told={news || unkept} onset={set} agents={agentsMay} onagents={(id, on) => void letAgents(id, on)} onread={host => void readHost(host, false, null)} onundo={undoIn} onask={askStop} onlook={() => leave(() => { runs = false; panel = "look"; })} {refresh} />
   <div class="places" role="group" aria-label="Show">
     <button aria-pressed={!runs} onclick={() => (runs = false)}>Requests</button>
     <button aria-pressed={runs} onclick={() => leave(() => (runs = true))}>Runs</button>
@@ -579,6 +588,7 @@
   {#if is !== "missing" && (waiting === undefined || listed(waiting, rules) || panel === "rules")}
     <button aria-pressed={panel === "rules"} onclick={() => leave(() => { panel = panel === "rules" ? "" : "rules"; void review(); })}><Icon name="bolt" />{waiting ?? "What is"} armed{counts.some(c => c.armed && c.name !== session) ? " here" : ""}</button>
   {/if}
+  {#if phone && is === "connected"}<button aria-pressed={panel === "line"} onclick={() => leave(() => (panel = panel === "line" ? "" : "line"))}>Bad line…</button>{/if}
   <button aria-pressed={!follow} onclick={() => (follow ? list.hold() : (follow = true))}>{follow ? "Hold the list" : "Follow the list"}</button>
   <span class="count">{searching ? `${shown.length.toLocaleString("en")} of ` : ""}{plural(read.length, "request")}</span>
   </div>
@@ -594,6 +604,7 @@
     </p>
   {/if}
 </div>
+{#if late.changes}<div class="strip" role="status"><p>{waitsFor(devices)}</p></div>{/if}
 <!-- Over the whole width: they may be of another session. -->
 {#each faults as fault (fault.id)}
   {#if !sheet || fault !== last}
@@ -614,7 +625,8 @@
 <div class="body" hidden={runs} bind:clientWidth={width}>
 <Sessions
   {sessions} {devices} {counts} open={session} {connecting} small={width < 760 || (!!panel && width < 1120)}
-  onopen={name => { if (name !== session) leave(() => watch(name)); else connecting = false; }} onconnect={() => leave(() => { panel = ""; connecting = !connecting; })} />
+  onopen={name => { if (name !== session) leave(() => watch(name)); else connecting = false; }} onconnect={() => leave(() => { panel = ""; connecting = !connecting; })}
+  onastray={name => leave(() => { if (name !== session) watch(name); panel = ""; connecting = true; })} />
 <div class="rest">
 {#if rows.length}
   <div class="kinds">
@@ -662,8 +674,8 @@
 {/if}
 
 <div class="split">
-  {#if about && (connecting || (!rows.length && link === "open" && (note !== "reset" || (canRead && !targets.length))))}<div class={{ cover: true, beside: panel === "rules" }}><Setup {session} {proxy} about={{ ...about, targets, rev: canRead ? about.rev : null }} devices={devices.filter(d => d.session === session)} {named} told={news} onread={host => void readHost(host, false, null)} onstop={stopHost} onback={rows.length ? () => { connecting = false; } : undefined} /></div>{/if}
-  <FlowList bind:this={list} rows={onScreen} bind:follow {selected} mine={mineHere} narrow={panel === "change"} tight={!!panel} {started} onselect={(flow, show) => leave(() => { selected = flow; news = ""; if (show || panel) panel = "detail"; })} />
+  {#if about && (connecting || (!rows.length && link === "open" && (note !== "reset" || (canRead && !targets.length))))}<div class={{ cover: true, beside: ["rules", "line", "look"].includes(panel) }}><Setup {session} {proxy} about={{ ...about, targets, rev: canRead ? about.rev : null }} devices={devices.filter(d => d.session === session)} {named} told={news} onread={host => void readHost(host, false, null)} onstop={stopHost} onback={rows.length ? () => { connecting = false; } : undefined} /></div>{/if}
+  <FlowList bind:this={list} rows={onScreen} bind:follow {selected} mine={mineHere} narrow={panel === "change" || panel === "look"} tight={!!panel} {started} onselect={(flow, show) => leave(() => { selected = flow; news = ""; if (show || panel) panel = "detail"; })} />
   {#if sheet && last}
     <Panel title={told?.title ?? (last.wanted.fault.kind === "answer" ? "Change this answer" : last.wanted.fault.kind === "cut" ? "Cut this next time" : "Fail this next time")} wide={panel === "change"} onclose={close}>
       {#if told}
@@ -677,6 +689,14 @@
   {:else if panel === "rules"}
     <Panel title="Armed in {session}" onclose={close}>
       <Rules {rules} {silent} used={usedUp(rules ?? [], [...mine.values()], session, held).length} onclear={undoUsedUp} mine={new Set(rules?.filter(r => isOwn([...mine.values()], session, r)).map(r => r.id))} by={handled(rows)} onask={(rule, then) => askFirst(session, rule, isOwn([...mine.values()], session, rule), rule.says ?? `The rule ${rule.id}.`, then)} onundo={(rule, said) => takeBack(rule, said)} onshow={flow => { selected = flow; panel = "detail"; void tick().then(() => list.bring(flow.id)); }} />
+    </Panel>
+  {:else if panel === "look"}
+    <Panel title="Appearance" wide onclose={close}>
+      <Appearance plain={settings.find(s => s.id === "plain-icon")} onplain={on => set("plain-icon", on)} />
+    </Panel>
+  {:else if panel === "line" && phone && about}
+    <Panel title="Make its line bad" onclose={close}>
+      <MakeBad {session} phone={phone.names[0] ?? session} own={!!about.peer} bad={ways.bad_lines.includes(session)} lets={!!counts.find(c => c.name === session)?.allow_writes?.length} ended={link === "end" || link === "missing"} onmade={() => { refresh(); void close(); }} onclose={close} />
     </Panel>
   {:else if panel === "fail" && selected}
     <Panel title="{selected && isSocket(selected) ? "Cut" : "Fail"} this next time" onclose={close}>
@@ -805,7 +825,7 @@
     flex: 1 1 120px;
     min-width: 0;
     min-height: 36px;
-    border: 1px solid var(--line);
+    border: 1px solid var(--muted);
     border-radius: 8px;
     padding: 0 12px;
     background: var(--win);
@@ -841,7 +861,7 @@
     border: 0;
     padding: 0;
     background: none;
-    color: #7fe3d4;
+    color: var(--link);
     font: inherit;
     text-decoration: underline;
   }
@@ -894,7 +914,7 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 8px;
-    border-left: 3px solid #7fe3d4;
+    border-left: 3px solid var(--link);
   }
   .agent span {
     flex: 1 1 240px;

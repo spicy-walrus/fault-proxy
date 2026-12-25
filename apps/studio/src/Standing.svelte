@@ -2,7 +2,7 @@
   import listening from "../../../docs/assets/mark-listening.svg";
   import mark from "../../../docs/assets/mark.svg";
   import Icon from "./Icon.svelte";
-  import { standing, worked, type Armed } from "./fault.ts";
+  import { notUndone, standing, worked, type Armed } from "./fault.ts";
 
   interface Props {
     fault: Armed;
@@ -30,7 +30,7 @@
     {#if now.but}<p>{now.but}</p>{/if}
     {#if more}<p>{more}.</p>{/if}
     {#if fault.left && now.live}<p>It was armed earlier, in the session {fault.session}.</p>{/if}
-    {#if fault.stuck && now.live}<p>zesty didn’t answer, so this may still be armed. Try again.</p>{/if}
+    {#if fault.stuck && now.live}<p>{notUndone(fault.stuck)}</p>{/if}
   </div>
   <button onclick={now.live ? onundo : ondone} {@attach (b: HTMLButtonElement) => { if (focus) b.focus(); }}>{#if now.live}<Icon name="undo" />Undo{:else}Done{/if}</button>
 </div>
@@ -58,7 +58,7 @@
     bottom: -5px;
     stroke: var(--win);
     stroke-width: 1.500;
-    fill: #21b5a0;
+    fill: var(--fwd);
   }
   .tick path {
     fill: none;

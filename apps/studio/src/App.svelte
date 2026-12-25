@@ -1,14 +1,15 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import type { HealthReply } from "../../../adapters/npm/src/contract.ts";
-  import mark from "../../../docs/assets/mark.svg";
+  import Mark from "./Mark.svelte";
+  import BadLines from "./BadLines.svelte";
   import Begin from "./Begin.svelte";
   import Closing from "./Closing.svelte";
   import GoesOn from "./GoesOn.svelte";
   import type { Agents } from "./leave.ts";
   import type { Setting } from "./Now.svelte";
   import type { Seen, Ways } from "./now.ts";
-  import type { Count, Place } from "./devices.ts";
+  import { badLines, stillBad, type Count, type Place } from "./devices.ts";
   import { and, type Read } from "./reads.ts";
   import { came, dropped, remember, stuck, type Begin as Missing, type Memory, type Pressed } from "./start.ts";
   import Traffic from "./Traffic.svelte";
@@ -79,7 +80,7 @@
 </script>
 
 <main>
-  {#snippet name()}<h1 aria-label="zesty Studio, beta"><img src={mark} alt="" width="28" height="28" /><span>zesty Studio</span><small>beta</small></h1>{/snippet}
+  {#snippet name()}<h1 aria-label="zesty Studio, beta"><Mark /><span>zesty Studio</span><small>beta</small></h1>{/snippet}
   {#if !known}{@render name()}{/if}
   {#if daemon?.state === "missing"}
     <Begin address={daemon.address} begin={daemon.begin} hosts={[...new Set([...memory.before, ...memory.last])].sort()} refresh={check} {said} told={words => (said = words)} />
@@ -116,6 +117,8 @@
       <button onclick={() => (said = "")}>All right</button>
     </div>
   {/if}
+  <!-- A line goes with its zesty. Another zesty has others. -->
+  {#if known && daemon?.state !== "missing"}{#key known.address}<BadLines sessions={known.bad_lines} devices={known.devices} alive={daemon?.state === "connected"} refresh={check} />{/key}{/if}
   <!-- Nothing is armed in a zesty that is gone. -->
   <!-- Once there, always there: it holds the only Undo for what was armed. -->
   {#if known}
@@ -123,29 +126,11 @@
   {/if}
 </main>
 <Closing />
-<GoesOn />
+<GoesOn lines={known && daemon?.state !== "missing" ? stillBad(badLines(known.bad_lines, known.devices)) : []} />
 <!-- Its one entry is Reload. A field keeps its own, for cut and paste. -->
 <svelte:document oncontextmenu={e => (e.target as Element).closest("input") || e.preventDefault()} />
 
 <style>
-  /* Zest dark and Orange, from docs/design/desktop-app.md. */
-  :global(:root) {
-    color-scheme: dark;
-    --win: #12161c;
-    --panel: #171c24;
-    --line: #263140;
-    --text: #e9eef3;
-    --muted: #9faab6;
-    --side: #10141a;
-    --sel: #1b2531;
-    --accent: #fff5d8;
-    --on: #182c42;
-    /* Words on orange. */
-    --ink: #1a1206;
-    --brand: #ff9f1c;
-    --raise: #1f2732;
-    --teal: #30c9b3;
-  }
   :global(body) {
     margin: 0;
     min-height: 100vh;
@@ -199,8 +184,8 @@
     margin: 0;
   }
   :global(.gone) {
-    border-left: 4px solid #ff7b7b;
-    background: #2a171a;
+    border-left: 4px solid var(--danger);
+    background: color-mix(in srgb, var(--danger) 10%, var(--panel));
   }
   .said {
     white-space: pre-line;
@@ -215,6 +200,10 @@
   :global(h2) {
     margin: 0 0 8px;
     font-size: 16px;
+  }
+  :global(:is(input, textarea)::placeholder) {
+    color: var(--muted);
+    opacity: 1;
   }
   :global(p) {
     margin: 0;
@@ -283,10 +272,10 @@
   }
   :global(button.copied) {
     border-color: var(--teal);
-    color: var(--teal);
+    color: var(--text);
   }
   :global(button:not(:disabled):hover) {
-    border-color: var(--brand);
+    border-color: var(--edge);
     color: var(--ink);
   }
   :global(button:not(:disabled):hover::before) {
@@ -353,7 +342,7 @@
     transition: background-size 0.24s cubic-bezier(0.2, 0.8, 0.2, 1), border-color 0.16s, color 0.16s;
   }
   :global(select:hover) {
-    border-color: var(--brand);
+    border-color: var(--edge);
     background-size: 5px 5px, 5px 5px, 100% 100%, auto;
     color: var(--ink);
   }
@@ -371,7 +360,7 @@
     }
   }
   :global(:is(button, select, input):focus-visible) {
-    outline: 3px solid var(--brand);
+    outline: 3px solid var(--edge);
     outline-offset: 2px;
   }
   :global(dialog) {
@@ -390,5 +379,39 @@
     flex-wrap: wrap;
     gap: 10px;
     margin-top: 16px;
+  }
+  :global([role="switch"]) {
+    appearance: none;
+    position: relative;
+    flex: none;
+    width: 46px;
+    height: 28px;
+    margin: 0;
+    border: 1px solid var(--muted);
+    border-radius: 14px;
+    background: var(--side);
+    cursor: pointer;
+  }
+  :global([role="switch"]::after) {
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: var(--muted);
+    content: "";
+    transition: left 0.16s;
+  }
+  :global([role="switch"]:checked) {
+    border-color: var(--teal);
+    background: var(--teal);
+  }
+  :global([role="switch"]:checked::after) {
+    left: 21px;
+    background: var(--panel);
+  }
+  :global([role="switch"]:disabled) {
+    opacity: 0.42;
   }
 </style>

@@ -16,10 +16,17 @@ serde_json = "1.0.157"
 tauri = { version = "2.13.1", features = ["tray-icon"] }
 tokio = { version = "1.54.2", features = ["process", "rt", "time"] }
 
-# Both are built for tauri anyway: the look of the menu bar.
+# All are built for tauri anyway: the icon in the menu bar.
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
 objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAppearance", "NSButton", "NSControl", "NSResponder", "NSStatusBarButton", "NSStatusItem", "NSView"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSData", "NSGeometry", "NSString"] }
+png = "0.18.1"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["block2", "NSAppearance", "NSButton", "NSControl", "NSImage", "NSResponder", "NSStatusBarButton", "NSStatusItem", "NSView"] }
+
+# zesty needs its own copy: vendor/README.md. A patch counts only in the project that is built, so it is said here too.
+[patch.crates-io]
+ipstack = { path = "../../../vendor/ipstack" }
 
 # As in the program itself: docs/rust.md.
 [lints.rust]

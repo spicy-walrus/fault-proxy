@@ -105,6 +105,14 @@ Request: GET /v1/accounts/{id}/bills
   assert.equal(ticket(armed(null), start), undefined);
 });
 
+test("a line that was bad meanwhile is said with the story, and in its ticket", () => {
+  const slow = armed(flow("served"), real({ network: "slow" }));
+  assert.match(story(slow, start)!.line, /^The phone’s line was slow on purpose meanwhile\./);
+  assert.match(ticket(slow, start)!, /\nThe phone’s line was slow on purpose meanwhile\. That doesn’t say that it made a request slower\.$/);
+  assert.match(story(armed(flow("served", { network: "lift" })), start)!.line, /was stopped on purpose/);
+  assert.equal(story(armed(flow("served"), real()), start)!.line, "");
+});
+
 test("after a cut the question is whether the app came back, and the real server was there", () => {
   const socket = (outcome: string, more: Partial<Flow> = {}) => flow(outcome, { method: "WEBSOCKET", path: "/live", status: 101, ...more });
   const cut = (next: Flow | null) => armed(socket("failed:cut", { duration_ms: 3000, websocket: { up: 0, down: 2, closed_by: "rule" } }), next, { kind: "cut", ms: 3000 });

@@ -55,7 +55,7 @@
     color: var(--text);
   }
   .news {
-    border-left: 4px solid #ff7b7b;
+    border-left: 4px solid var(--danger);
     padding-left: 12px;
     white-space: pre-line;
   }

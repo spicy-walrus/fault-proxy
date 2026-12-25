@@ -43,7 +43,10 @@ The daemon must be running (`zesty-fault-proxy start`); the client reads its sec
 
 **In a lane a runner set up** (`FAULT_PROXY_SESSION`), tests share the lane's session. Each test's own armings are removed after it, by arming token: a
 rule that someone re-armed since under the same id stays. A daemon too old to give tokens is refused, not guessed. Whoever made the lane ends and
-verifies it.
+verifies it. A bad line that the test switched on ends before that, and nobody else's.
+
+**A bad line** for a phone over WireGuard: `await session.network("slow", { forSecs: 60 })`, or `"lift"` for 10 seconds of nothing. **It is the whole phone:** nobody should pay or send anything with its other apps meanwhile, as what an app sends again can arrive twice. Leave its WireGuard on and its mobile data off. Arm first, the line last: every change, also another worker's new session, ends a lift early. The test then
+gets an annotation in the report, and `session.warnings` says so. It needs a session with a phone: a lane, or `createSession(name, { wireguardPeer })`, which you end yourself. The one that `faultSession` makes by itself has none.
 
 `disarm(id)`, `disarmAll()` and `disarmOwned()` give back what the daemon says: `note` warns that a write may reach the real API from now on, `now` that none gets out.
 

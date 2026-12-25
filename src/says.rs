@@ -38,7 +38,7 @@ pub struct Now<'a> {
     /// The hosts it acts on: what its session reads of those it could mean. Empty: as the rule has it.
     pub hosts: Vec<&'a str>,
     /// The rules before it that may take a request it matches.
-    pub before: Vec<&'a str>,
+    pub before: Vec<String>,
     /// Why it never sees a request.
     pub unseen: Option<String>,
 }
@@ -78,7 +78,7 @@ pub fn says(rule: &Rule, now: Now) -> String {
         1 => Some("After one more".into()),
         n => Some(format!("After {n} more")),
     };
-    let unless = (!now.before.is_empty()).then(|| format!("Unless {} takes it first", or(&now.before)));
+    let unless = (!now.before.is_empty()).then(|| format!("Unless {} takes it first", or(&now.before.iter().map(String::as_str).collect::<Vec<_>>())));
     let what = format!("{} {does}{}.", subject(m, noun, now.left, &now.hosts), when(rule));
     let waiting = match now.waiting {
         0 => String::new(),

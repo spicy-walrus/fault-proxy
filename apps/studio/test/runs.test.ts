@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { SavedRun } from "../../../adapters/npm/src/contract.ts";
-import { armed, counted, path, talked, ticket, title, verdict, wanted, none } from "../src/runs.ts";
+import { armed, counted, onBadLine, path, talked, ticket, title, verdict, wanted, none } from "../src/runs.ts";
 
 const pay = { host: "api.example.com", path: "/v1/accounts/1234567/payments", path_regex: null, methods: ["POST"], headers: false, query: false, body: false };
 const flow = (id: number, more = {}) => ({ id, at_ms: id * 900, host: "h1.invalid", port: null, method: "POST", path: "/p1", status: 402, outcome: "served", rule: 1, duration_ms: 0, ...more });
@@ -79,6 +79,18 @@ test("what an app sent over an allowed WebSocket is in no check, and the run say
     assert.equal(talked(none), "");
     assert.doesNotMatch(counted(none) + ticket({ ...run, header: none }), /WebSocket/);
   }
+});
+
+test("a run on a bad line says so, also without checks, and which requests met it", () => {
+  const header = { ...run.header, bad_line_secs: 10, on_bad_line: 1 };
+  const says = "The phone’s line was bad on purpose for 10 s of this run, and 1 request met it. What the app gave up on before it reached zesty is in no check.";
+  assert.equal(onBadLine(header), says);
+  const text = ticket({ ...run, header, flows: [flow(1, { network: "lift" }), flow(2)] });
+  assert.ok(text.includes(`\n${says}\n`), text);
+  assert.match(text, /402 {2}served, line stopped\n.*402 {2}served\n/);
+  assert.ok(ticket({ ...run, header, checks: [] }).includes(says));
+  assert.match(onBadLine({ ...header, on_bad_line: 0 }), /and 0 requests met it/);
+  assert.equal(onBadLine(run.header), "", "an older one doesn't say");
 });
 
 test("a run from before 0.5.2 says only what it knows", () => {

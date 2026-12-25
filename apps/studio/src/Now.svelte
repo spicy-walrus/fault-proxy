@@ -1,10 +1,10 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
-  import type { Count, Place } from "./devices.ts";
+  import type { BadLine, Count, Place } from "./devices.ts";
   import Icon from "./Icon.svelte";
   import { MAY, cannotSay, leaves, type Agents, unsaid } from "./leave.ts";
   import { forThisMac, line, readsLine, type Seen, type State, type Ways } from "./now.ts";
-  import { hostOf, plain } from "./reads.ts";
+  import { and, hostOf, plain } from "./reads.ts";
   import type { Rule } from "./rules.ts";
   import { came, reads, saysHosts, type Pressed } from "./start.ts";
 
@@ -20,6 +20,8 @@
     version: string;
     address: string;
     devices: Place[];
+    /** The phones whose line is bad on purpose. */
+    lines: BadLine[];
     counts: Count[];
     settings: Setting[];
     /** What an address is read in. */
@@ -34,9 +36,11 @@
     onundo: (session: string, rule: Rule) => void;
     /** Ask before zesty is stopped. */
     onask: (lost: string[], then: () => void) => void;
+    /** Show how the window can look. */
+    onlook: () => void;
     refresh: () => void;
   }
-  let { state: is, seen, ways, version, address, devices, counts, settings, session, told, onset, agents, onagents, onread, onundo, onask, refresh }: Props = $props();
+  let { lines, state: is, seen, ways, version, address, devices, counts, settings, session, told, onset, agents, onagents, onread, onundo, onask, onlook, refresh }: Props = $props();
 
   const SHAPES = { calm: "●", open: "◆", stopped: "○", unknown: "?" } as const;
   const through = $derived(leaves(counts));
@@ -147,7 +151,7 @@
       {#if !counts.length}
         <p role="alert">zesty didn’t say what is armed.</p>
       {:else if !counts.some(c => c.armed)}
-        <p class="quiet">Nothing is armed.</p>
+        <p class="quiet">Nothing is armed{lines.length ? `, but the line of ${and(lines.map(l => l.name))} is bad on purpose. It can be ended at the top of the window` : ""}.</p>
       {:else if !armed}
         <p class="quiet">Asking zesty…</p>
       {:else}
@@ -160,13 +164,14 @@
       {/if}
     </section>
     <section aria-label="Settings">
-      {#each settings as s (s.id)}
+      {#each settings.filter(s => s.id !== "plain-icon") as s (s.id)}
         <label class="line"><strong>{s.name}</strong><input type="checkbox" role="switch" checked={s.on === true} disabled={s.on === null} onchange={e => { const box = e.currentTarget, on = box.checked; box.checked = s.on === true; onset(s.id, on); }} /></label>
       {/each}
       {#each agents as a (a.id)}
         <label class="line"><span><strong>{MAY[a.id].name}</strong><br /><span class="quiet small">{a.on ? MAY[a.id].on : MAY[a.id].off}</span></span><input type="checkbox" role="switch" aria-label={MAY[a.id].name} checked={a.on} onchange={e => { const box = e.currentTarget, on = box.checked; box.checked = a.on; onagents(a.id, on); }} /></label>
       {/each}
       {#if unsaid(agents)}<p class="danger">{unsaid(agents)}</p>{/if}
+      <div class="acts"><button onclick={() => { sheet.hidePopover(); onlook(); }}>Appearance…</button></div>
       <form onsubmit={send}>
         <input type="text" bind:value={text} oninput={() => (wrong = "")} placeholder="Read an address: login.example.com" aria-label="Read an address in {session}" aria-invalid={!!wrong} spellcheck="false" autocomplete="off" autocapitalize="off" />
         <button type="submit">Read</button>
@@ -208,16 +213,13 @@
   }
   .open,
   .fresh {
-    border-color: var(--brand);
-  }
-  .fresh .word {
-    color: var(--brand);
+    border-color: var(--edge);
   }
   .open .shape {
-    color: var(--brand);
+    color: var(--edge);
   }
   :is(.stopped, .unknown) .shape {
-    color: #ff7b7b;
+    color: var(--danger);
   }
   .now:not(:disabled):hover :is(.shape, .who) {
     color: inherit;
@@ -265,7 +267,7 @@
     font-size: 13px;
   }
   .danger {
-    border-left: 3px solid #ff7b7b;
+    border-left: 3px solid var(--danger);
     padding-left: 10px;
   }
   .small {
@@ -283,7 +285,7 @@
     min-width: 0;
     min-height: 36px;
     box-sizing: border-box;
-    border: 1px solid var(--line);
+    border: 1px solid var(--muted);
     border-radius: 9px;
     padding: 0 12px;
     background: var(--side);
@@ -292,43 +294,9 @@
   }
   .found {
     margin-top: 8px;
-    border-left: 3px solid var(--brand);
+    border-left: 3px solid var(--edge);
     padding-left: 12px;
     white-space: pre-line;
     user-select: text;
-  }
-  [role="switch"] {
-    appearance: none;
-    position: relative;
-    flex: none;
-    width: 46px;
-    height: 28px;
-    margin: 0;
-    border: 1px solid var(--muted);
-    border-radius: 14px;
-    background: var(--side);
-    cursor: pointer;
-  }
-  [role="switch"]::after {
-    position: absolute;
-    top: 3px;
-    left: 3px;
-    width: 20px;
-    height: 20px;
-    border-radius: 50%;
-    background: var(--muted);
-    content: "";
-    transition: left 0.16s;
-  }
-  [role="switch"]:checked {
-    border-color: var(--teal);
-    background: #1d7f70;
-  }
-  [role="switch"]:checked::after {
-    left: 21px;
-    background: #fff;
-  }
-  [role="switch"]:disabled {
-    opacity: 0.42;
   }
 </style>

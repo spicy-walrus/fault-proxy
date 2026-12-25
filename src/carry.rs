@@ -18,10 +18,10 @@ use crate::ws::{By, Closed, Counts, Keeper, Leave, Stop};
 pub const OPEN: &str = "websocket-open";
 pub const CLOSED: &str = "websocket-closed";
 pub const CUT: &str = "failed:cut";
-/// An app that was blocked comes back about once a second. For so long nothing is said of it: neither that a socket is open which will be
-/// blocked at its first message, nor to a stream that it was.
 /// Before the line that lets through what a blocked WebSocket sends. MCP takes both out again for an agent that may not.
 pub const TO_ALLOW: &str = "To allow all it sends there, start the session with: ";
+/// An app that was blocked comes back about once a second. For so long nothing is said of it: neither that a socket is open which will be
+/// blocked at its first message, nor to a stream that it was.
 const SOON: Duration = Duration::from_secs(5);
 
 /// What a rule does to it, unless it is undone before.
@@ -96,8 +96,8 @@ impl Opening {
     fn to_allow(&self) -> Result<String, &'static str> {
         let host = if self.rerouted { &self.to.host } else { &self.host };
         // Where a rule sent it, the entry names the server, and the app's `Host` header doesn't matter.
-        let headers = if self.rerouted { &[] } else { &self.headers[..] };
-        Engine::to_allow(&Request { host: &self.host, method: WEBSOCKET, path: &self.path, headers, ..Default::default() }, host)
+        let headers: Vec<_> = self.headers.iter().filter(|(k, _)| !self.rerouted || k != "host").cloned().collect();
+        Engine::to_allow(&Request { host: &self.host, method: WEBSOCKET, path: &self.path, headers: &headers, ..Default::default() }, host)
     }
 }
 
@@ -207,7 +207,7 @@ impl Keeper for Socket {
         let blocked = how.by == By::Block;
         let to_allow = blocked.then(|| o.to_allow());
         let allow = to_allow.as_ref().map(|line| line.as_ref().map_or_else(|why| why.to_string(), |line| format!("{TO_ALLOW}{line}")));
-        let reason = allow.map(|allow| format!("The app sent a message over this WebSocket, and no allow_writes entry covers it. The opening reached the server, the message did not, and the socket was closed. {allow}"));
+        let reason = allow.map(|allow| format!("The app's message was not sent anywhere. It is a write, and no allow_writes entry covers what it sends over this WebSocket. The opening did reach the server, and the socket was closed. {allow}"));
         let talk = Talk { up: how.up, down: how.down, closed_by: how.by, code: how.code, tries: None };
         let Ok(mut sessions) = o.shared.sessions.lock() else { return };
         if let Some(cut) = &o.cut

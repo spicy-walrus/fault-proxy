@@ -373,11 +373,15 @@ fn stand_in(reply: impl Fn(&str) -> String + Send + 'static) -> String {
 /// The file may be somebody else's.
 #[test]
 fn a_rules_file_that_lets_writes_through_says_so_at_the_start() {
-    let h = Home::new();
-    let file = h.dir.path().join("theirs.yaml");
-    std::fs::write(&file, "version: 1\ntargets: [api.example.test]\nallow_writes: [{ method: POST, path: '/pay/**' }]\n").unwrap();
-    let (code, _, err) = h.run(&["start", "--port", "0", "--rules", file.to_str().unwrap()]);
-    assert!(code == Some(0) && err.contains("theirs.yaml lets these writes reach the real API (allow_writes): POST any host it reads/pay/**\n"), "{err}");
+    // Also when its log is slow, as on a busy machine: the daemon gives it a second.
+    for ms in ["0", "1200"] {
+        let h = Home::new();
+        let file = h.dir.path().join("theirs.yaml");
+        std::fs::write(&file, "version: 1\ntargets: [api.example.test]\nallow_writes: [{ method: POST, path: '/pay/**' }]\n").unwrap();
+        let (code, _, err) = said(h.command(&["start", "--port", "0", "--rules", file.to_str().unwrap()]).env("FAULT_PROXY_TEST_LOG_MS", ms).output().unwrap());
+        assert!(code == Some(0) && err.contains("theirs.yaml lets these writes reach the real API (allow_writes): POST any host it reads/pay/**\n"), "{ms}: {err}");
+        assert!(ms == "0" || err.contains("not all that zesty-fault-proxy warned of at this start is written yet"), "{err}");
+    }
     let many: String = (1..=200).map(|n| format!("  - {{ method: POST, path: /p{n} }}\n")).collect();
     let many = fault_proxy::rules::parse(&format!("version: 1\nallow_writes:\n{many}")).unwrap().lets_through().unwrap();
     assert!(many.contains("/p5, and 195 more") && !many.contains("/p6"), "{many}");

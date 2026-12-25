@@ -523,11 +523,10 @@ pub(crate) fn look(hosts: &[String]) -> Result<Vec<String>> {
 fn http3_hosts(store: &Path) -> Result<String> {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!("fault-proxy-http3-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)] // there is no Simulator anywhere else
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(&dir)?;
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&dir)?;
+    #[cfg(windows)] // there is no Simulator, so nothing gets here
+    std::fs::create_dir(&dir)?;
     let read = || {
         let (copy, log) = (dir.join("store"), store.with_extension("sqlite-wal"));
         std::fs::copy(store, &copy)?;

@@ -103,6 +103,11 @@ const ROWS: &[Row] = &[
     Row { given: r#"{"flow":{"id":1,"outcome":"cut"}}"#, ..row("cut 1") },
     Row { given: r#"{"flow":{"id":1,"outcome":"cut"}}"#, ..row(r#"tool websocket_cut {"flow":1}"#) },
     Row { given: "event: end\ndata: {}\n\n", says: "the session ended", goes_on: true, about: "/flows/stream", ..row("flows --follow") },
+    // A bad line. This zesty serves no phone, so what a real one would say is given.
+    Row { rests: &[("/network", "/line")], ..row("--session lane network") },
+    Row { given: r#"{"line":"slow","left_secs":60}"#, says: "It ends by itself after 60 s", rests: &[("/network", "/line"), ("/network", "/left_secs")], ..row("--session lane network slow --for 60") },
+    Row { given: r#"{"line":"off"}"#, rests: &[("/network", "/line")], ..row("--session lane network off") },
+    Row { rests: &[("/network", "/line")], ..row("tool network {}") },
     // Devices, a phone and the Simulator.
     Row { rests: &[("/v1/sessions", "/sessions"), ("/v1/sessions", "/sessions/1/client")], ..row("device attach SERIAL1 --session lane") },
     row("device list"),
@@ -147,7 +152,6 @@ const ROWS: &[Row] = &[
     row(r#"tool rule_disarm {"check":"n"}"#),
     Row { rests: &[("/rules?if_safe=1", "/now")], ..row("tool rule_disarm_all {}") },
     row("reset"),
-    row("tool session_reset {}"),
     row(r#"tool show {"search":"/x"}"#),
     // Sessions that end, with a saved run and without.
     step("session new kept --save-run"),
@@ -159,11 +163,13 @@ const ROWS: &[Row] = &[
     row("tool rules_explain {\"document\":\"version: 1\\ntargets: [api.example.test]\",\"method\":\"GET\",\"url\":\"https://api.example.test/x\"}"),
     row("runs delete {run}"),
     Row { rests: &[("/v1/sessions", "/name")], ..row(r#"tool session_create {"name":"agent"}"#) },
+    row("--session agent tool session_reset {}"), // only in one that an agent made
     Row { rests: &[("/agent?if_safe=1", "/ended"), ("/agent?if_safe=1", "/flows/total"), ("/agent?if_safe=1", "/expectations")], ..row(r#"tool session_end {"name":"agent"}"#) },
     Row { rests: &[("/wired?", "/ended"), ("/wired?", "/expectations")], ..row("session end wired") },
     step("session end lane"),
     row("ca show"),
     row("agents allow-writes"),
+    row("agents slow-phones"),
     row("ca export {dir}/ca.der"),
     Row { says: "Stopped", rests: &[("/v1/health", "/version"), ("/v1/health", "/started_by"), ("/v1/health", "/pid"), ("/v1/sessions", "/sessions"), ("/v1/sessions", "/sessions[]"), ("/v1/sessions", "/sessions/0/name"), ("/v1/sessions", "/sessions/0/armed")], ..row("stop") },
 ];
@@ -245,8 +251,9 @@ struct Went {
 }
 
 fn go(place: &Place, control: &str, ask: &str, limit: Duration, patience: &str) -> Went {
-    let tool = ask.strip_prefix("tool ").map(|t| t.split_once(' ').unwrap());
-    let args: Vec<String> = if tool.is_some() { vec!["mcp".into()] } else { ask.split(' ').map(str::to_string).collect() };
+    let (session, asked) = ask.strip_prefix("--session ").and_then(|r| r.split_once(' ')).unwrap_or(("default", ask));
+    let tool = asked.strip_prefix("tool ").map(|t| t.split_once(' ').unwrap());
+    let args: Vec<String> = if tool.is_some() { vec!["--session".into(), session.into(), "mcp".into()] } else { ask.split(' ').map(str::to_string).collect() };
     let mut c = place.command(control, &args);
     if !patience.is_empty() {
         c.env("FAULT_PROXY_TEST_ANSWER_MS", patience);
@@ -416,14 +423,15 @@ fn commands(place: &Place, above: &[String]) -> BTreeSet<String> {
     names.flat_map(|n| commands(place, &[above, &[n.to_string()]].concat())).collect()
 }
 
-fn tools(place: &Place) -> BTreeSet<String> {
+/// Every tool, and whether it says that it only looks.
+fn tools(place: &Place) -> std::collections::BTreeMap<String, bool> {
     let mut child = place.command("127.0.0.1:1", &["mcp".into()]).env("FAULT_PROXY_SECRET", "x").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
     let mut to = child.stdin.take().unwrap();
     write!(to, "{}", messages("tools/list", json!({}))).unwrap();
     let line = std::io::BufRead::lines(std::io::BufReader::new(child.stdout.take().unwrap())).map_while(Result::ok).find(|l| l.contains("\"id\":2")).unwrap();
     drop(to);
     child.wait().unwrap();
-    serde_json::from_str::<Value>(&line).unwrap()["result"]["tools"].as_array().unwrap().iter().map(|t| format!("tool {}", t["name"].as_str().unwrap())).collect()
+    serde_json::from_str::<Value>(&line).unwrap()["result"]["tools"].as_array().unwrap().iter().map(|t| (format!("tool {}", t["name"].as_str().unwrap()), t["annotations"]["readOnlyHint"] == true)).collect()
 }
 
 /// A listener whose queue is full, and what fills it.
@@ -447,8 +455,8 @@ fn full() -> (String, tokio::runtime::Runtime) {
 #[test]
 fn a_bad_answer_is_never_taken_for_none_stopped_or_all_well() {
     let place = Place::new();
-    let all: BTreeSet<String> = commands(&place, &[]).union(&tools(&place)).cloned().collect();
-    let named = |command: &str| APART.contains(&command) || ROWS.iter().any(|r| r.ask.trim_start_matches("--session lane ").strip_prefix(command).is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')));
+    let all: BTreeSet<String> = commands(&place, &[]).into_iter().chain(tools(&place).into_keys()).collect();
+    let named = |command: &str| APART.contains(&command) || ROWS.iter().any(|r| r.ask.trim_start_matches("--session lane ").trim_start_matches("--session agent ").strip_prefix(command).is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')));
     let missing: Vec<_> = all.iter().filter(|c| !named(c)).collect();
     assert!(missing.is_empty(), "not in ROWS, so nobody knows what they make of a bad answer: {missing:?}");
 
@@ -482,6 +490,7 @@ fn a_bad_answer_is_never_taken_for_none_stopped_or_all_well() {
     };
     let (full, _filled) = full();
     let (mut run, mut port) = (String::new(), Value::Null);
+    let looking = tools(&place);
     let mut asked = Vec::new();
     for row in ROWS {
         if row.ask == "request" {
@@ -502,6 +511,14 @@ fn a_bad_answer_is_never_taken_for_none_stopped_or_all_well() {
         let mut answers = kept.lock().unwrap().0.clone();
         answers.retain(|a| !stop || !a.0.ends_with("/v1/devices"));
         assert!(went.said.contains(row.says) && (went.code == Some(0) || !row.says.is_empty()), "{ask}: with good answers: {:?} {}\n{answers:?}", went.code, went.said);
+        // What only looks sends no `agent=1`, so it may ask for nothing that takes anything away; all the others say whose they are.
+        if let Some(looks) = ask.find("tool ").and_then(|at| ask[at..].split(' ').nth(1)).and_then(|name| looking.get(&format!("tool {name}"))) {
+            for (line, ..) in answers.iter().filter(|a| !a.0.starts_with("GET ")) {
+                let path = line.split('?').next().unwrap();
+                let fine = if *looks { path.starts_with("POST ") && ["/mark", "/verify", "/wait", "/lint"].iter().any(|end| path.ends_with(end)) } else { line.ends_with("agent=1") };
+                assert!(fine, "{ask}, which {}, asks for {line}", if *looks { "only looks" } else { "changes something" });
+            }
+        }
         for v in answers.iter().filter_map(|a| serde_json::from_str::<Value>(&a.2).ok()) {
             if let Some(id) = v["run_id"].as_str() { run = id.into() }
             if v["port"].is_u64() { port = v["port"].clone() }
@@ -519,7 +536,7 @@ fn a_bad_answer_is_never_taken_for_none_stopped_or_all_well() {
         trials.push((i, Some((String::new(), Bad::Full))));
         for (end, field) in row.rests {
             let end = end.replace("{run}", &run);
-            let line = lines.iter().find(|l| l.ends_with(&end)).unwrap_or_else(|| panic!("{}: nothing asked for {end}: {lines:?}", row.ask));
+            let line = lines.iter().find(|l| l.strip_suffix("agent=1").map_or(l.as_str(), |l| &l[..l.len() - 1]).ends_with(&end)).unwrap_or_else(|| panic!("{}: nothing asked for {end}: {lines:?}", row.ask));
             if let Some(name) = field.strip_suffix('*') {
                 trials.push((i, Some((line.to_string(), Bad::Field(name, None)))));
                 continue;

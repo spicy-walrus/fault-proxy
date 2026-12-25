@@ -4,6 +4,7 @@
 |---|---|
 | Homebrew, or a download | Apple silicon Macs with macOS 11 or later. x86_64 Linux with glibc 2.39 or later, such as Ubuntu 24.04 or Debian 13 |
 | [Docker](containers.md) | x86_64 and arm64 Linux, an older one too |
+| [WSL 2](windows.md) | Windows 11 on an Intel or AMD processor, with Ubuntu 24.04 or later in it. There is no Windows program yet |
 | From source | The same systems, with Rust and CMake. Linux needs libclang too |
 
 Use the whole name with Homebrew, `spicy-walrus/tap/zesty-fault-proxy`. If you have a copy of your own, remove it: whichever comes first in your `PATH` is
@@ -19,7 +20,7 @@ are real from the moment it runs. `start` takes the options that you gave to `se
 ## By hand
 
 ```sh
-v=v0.6.0; n=zesty-fault-proxy-$v-aarch64-apple-darwin    # on Linux: n=zesty-fault-proxy-$v-x86_64-unknown-linux-gnu
+v=v0.7.0; n=zesty-fault-proxy-$v-aarch64-apple-darwin    # on Linux: n=zesty-fault-proxy-$v-x86_64-unknown-linux-gnu
 u=https://github.com/spicy-walrus/zesty-fault-proxy/releases/download/$v/$n.tar.gz
 curl -fsSLO $u -O $u.sha256
 shasum -a 256 -c $n.tar.gz.sha256 && tar -xzf $n.tar.gz    # on Linux: sha256sum -c $n.tar.gz.sha256 && tar -xzf $n.tar.gz
@@ -44,7 +45,7 @@ cargo audit bin "$(command -v zesty-fault-proxy)"
 For the Docker image, take the program out first, and name the version you use:
 
 ```sh
-docker create --name zesty-audit ghcr.io/spicy-walrus/zesty-fault-proxy:0.6.0
+docker create --name zesty-audit ghcr.io/spicy-walrus/zesty-fault-proxy:0.7.0
 docker cp zesty-audit:/usr/local/bin/zesty-fault-proxy ./zesty-from-image
 docker rm -v zesty-audit
 cargo audit bin ./zesty-from-image
@@ -81,4 +82,4 @@ cargo install --locked --path .
 
 ## From 0.3.0
 
-[Five steps](releases/0.4.0.md), with `v=v0.6.0` in the second, and what changed. Then [what 0.5.0 refuses](releases/0.5.0.md#before-you-update-rule-files-that-are-now-refused).
+[Five steps](releases/0.4.0.md), with `v=v0.7.0` in the second, and what changed. Then [what 0.5.0 refuses](releases/0.5.0.md#before-you-update-rule-files-that-are-now-refused).

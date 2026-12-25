@@ -9,6 +9,7 @@ mod last;
 mod lines;
 mod picture;
 mod settings;
+mod worn;
 
 use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
@@ -28,7 +29,7 @@ use tauri::{Manager as _, State};
 #[derive(serde::Serialize, Debug, PartialEq)]
 #[serde(tag = "state", rename_all = "snake_case")]
 enum Daemon {
-    Connected { address: String, version: String, pid: Option<u64>, proxy: String, wireguard: bool, upstream: Option<String>, sessions: Vec<String>, devices: Vec<Value>, counts: Vec<Value>, agents: Vec<Value> },
+    Connected { address: String, version: String, pid: Option<u64>, proxy: String, wireguard: bool, upstream: Option<String>, sessions: Vec<String>, slows: bool, bad_lines: Vec<String>, devices: Vec<Value>, counts: Vec<Value>, agents: Vec<Value> },
     /// Nothing listens there.
     Missing { address: String, begin: begin::Begin },
     /// Something listens, but it refused our secret or (`secret: false`) gave no answer a daemon would.
@@ -91,7 +92,7 @@ async fn find(client: &Client, limit: Duration) -> Daemon {
                     Ok(Ok((200, v))) => v["sessions"].as_array().into_iter().flatten().map(count).collect::<Option<Vec<_>>>().unwrap_or_default(),
                     _ => Vec::new(),
                 };
-                Daemon::Connected { address, version, pid: health["pid"].as_u64(), proxy, wireguard: health["wireguard_port"].is_u64(), upstream: text("upstream_proxy"), sessions, devices, counts, agents: agents_may(&health).map(|(id, on)| json!({"id": id, "on": on})).collect() }
+                Daemon::Connected { address, version, pid: health["pid"].as_u64(), proxy, wireguard: health["wireguard_port"].is_u64(), upstream: text("upstream_proxy"), sessions, slows: list("bad_lines").is_some(), bad_lines: list("bad_lines").unwrap_or_default(), devices, counts, agents: agents_may(&health).map(|(id, on)| json!({"id": id, "on": on})).collect() }
             } else {
                 Daemon::Old { address, version }
             }
@@ -117,8 +118,107 @@ fn count(s: &Value) -> Option<Value> {
     Some(all.into())
 }
 
+/// A phone's line that is bad on purpose, whoever made it so. `BadLine` in devices.ts has more, for the window.
+#[derive(serde::Serialize, Clone, Debug, PartialEq)]
+struct BadLine {
+    name: String,
+    session: String,
+    /// Which one of this phone's it is: a later one has another.
+    id: u64,
+    /// `slow`, `lift`, or `ending`: it is off, and something that the phone had begun isn't done.
+    line: String,
+    left_secs: Option<u64>,
+    by: Option<String>,
+}
+
+impl BadLine {
+    /// Of a device as zesty or `place` has it. None: its line is as usual.
+    fn of(device: &Value) -> Option<Self> {
+        let (on, text) = (&device["network"], |v: &Value| v.as_str().map(str::to_string));
+        let session = text(&device["session"])?;
+        Some(Self { name: text(&device["names"][0]).unwrap_or_else(|| session.clone()), session, id: on["id"].as_u64()?, line: text(&on["line"])?, left_secs: on["left_secs"].as_u64(), by: text(&on["by"]) })
+    }
+}
+
+/// All that are bad now and don't end already. It names no session, so it keeps none from expiring. None: zesty didn't say.
+async fn bad_lines(client: &Client) -> Option<Vec<BadLine>> {
+    match ask(client, "GET", "/v1/devices", None).await.ok()? {
+        (200, all) => Some(all["devices"].as_array()?.iter().filter_map(BadLine::of).filter(|l| l.line != "ending").collect()),
+        (404, _) => Some(Vec::new()), // an old one, which knows of no line
+        _ => None,
+    }
+}
+
+/// End this one, and no other that the phone has by now. Whether it is over; if not, it is off, and zesty still finishes what the phone had begun.
+async fn end_line_in(client: &Client, session: &str, id: u64) -> Result<bool, Problem> {
+    fault_proxy::sessions::check_name(session).map_err(|_| Problem::Refused)?;
+    match alter(client, "DELETE", &format!("/v1/sessions/{session}/network?id={id}"), None).await? {
+        (200, now) if now["line"].is_string() => Ok(now["id"] != id),
+        (404, _) => Ok(true),
+        (400..500, _) => Err(Problem::Refused),
+        _ => Err(Problem::Unsure),
+    }
+}
+
+#[tauri::command]
+async fn end_line(session: String, id: u64) -> Result<bool, Problem> {
+    end_line_in(&client(), &session, id).await
+}
+
+/// Why no line was made bad. `Unsure`: it may be.
+#[derive(serde::Serialize, Debug, PartialEq)]
+struct NotBad {
+    why: Problem,
+    /// zesty's words, if it gave any.
+    says: String,
+}
+
+/// Make the line of this session's phone bad: slow for so many seconds, or stopped as in a lift. `said`: the person was told what that means where the
+/// session lets writes through. If not, zesty refuses it there.
+async fn make_bad_in(client: &Client, faults: &Faults, session: &str, slow_secs: Option<u64>, said: bool) -> Result<(), NotBad> {
+    let not = |why| NotBad { why, says: String::new() };
+    fault_proxy::sessions::check_name(session).map_err(|_| not(Problem::Refused))?;
+    let _arming = faults.arming.lock().await;
+    if faults.closing.load(Ordering::Relaxed) {
+        return Err(not(Problem::Refused));
+    }
+    let body = slow_secs.map_or(json!({"line": "lift"}), |secs| json!({"line": "slow", "for_secs": secs})).to_string();
+    match alter(client, "POST", &format!("/v1/sessions/{session}/network{}", if said { "" } else { "?if_safe=1" }), Some(&body)).await.map_err(not)? {
+        (201, on) => {
+            let id = on["id"].as_u64().ok_or(not(Problem::Unsure))?;
+            faults.lines().push((client.addr, session.into(), id));
+            Ok(())
+        }
+        (400..500, no) => Err(NotBad { why: Problem::Refused, says: no["detail"].as_str().unwrap_or_default().into() }),
+        _ => Err(not(Problem::Unsure)),
+    }
+}
+
+#[tauri::command]
+async fn make_bad(session: String, slow_secs: Option<u64>, said: bool, faults: State<'_, Faults>) -> Result<(), NotBad> {
+    make_bad_in(&client(), &faults, &session, slow_secs, said).await
+}
+
+/// The lines that this copy made bad and that still are. If zesty doesn't say, any may be.
+async fn own_lines(client: &Client, faults: &Faults) -> Vec<(String, u64)> {
+    let mut own = faults.lines_at(client);
+    if !own.is_empty() && let Some(bad) = bad_lines(client).await {
+        own.retain(|(_, id)| bad.iter().any(|l| l.id == *id));
+    }
+    own
+}
+
+/// How the last `lift` of this session's phone was ended before its time, in zesty's words. None: it wasn't, or by hand. Asked once after each lift
+/// that this window saw, as it names the session.
+#[tauri::command]
+async fn cut_short(session: String) -> Option<String> {
+    fault_proxy::sessions::check_name(&session).ok()?;
+    let (200, now) = ask(&client(), "GET", &format!("/v1/sessions/{session}/network"), None).await.ok()? else { return None };
+    now["ended_early"].as_str().map(str::to_string)
+}
+
 /// What a person can allow agents, as `/v1/agents` names it, and as the menu does. `MAY` in leave.ts.
-const AGENTS_MAY: [(&str, &str); 2] = [("allow_writes", "Agents may let writes through"), ("read_answers", "Agents may read whole answers")];
+const AGENTS_MAY: [(&str, &str); 3] = [("allow_writes", "Agents may let writes through"), ("read_answers", "Agents may read whole answers"), ("slow_phones", "Agents may make a phone’s line bad")];
 
 /// How that stands, by zesty's health. One that this zesty doesn't have isn't there.
 fn agents_may(health: &Value) -> impl Iterator<Item = (&'static str, bool)> {
@@ -155,7 +255,7 @@ fn place(d: &Value) -> Value {
     let fine = !read.is_null() && !(failed["ms_ago"].as_u64() < read["ms_ago"].as_u64() && (alert || failed["host"] != read["host"]));
     let refused = failed["alert"].as_str().is_some_and(|a| ["UnknownCA", "BadCertificate", "CertificateUnknown", "CertificateExpired", "CertificateRevoked", "UnsupportedCertificate", "AccessDenied"].contains(&a));
     let hung = if failed.is_null() || fine { Value::Null } else { json!({"host": failed["host"], "ms": failed["ms_ago"], "refused": refused}) };
-    json!({"read_ms": read["ms_ago"], "hung": hung, "attached_earlier": d["attached_earlier"] == true, "old_address": d["old_address"], "session": d["session"], "names": d.get("names").cloned().unwrap_or_else(|| json!([])), "kind": if emulator { json!("emulator") } else { d["kind"].clone() }, "on": on, "seen_ms": seen})
+    json!({"read_ms": read["ms_ago"], "hung": hung, "attached_earlier": d["attached_earlier"] == true, "old_address": d["old_address"], "network": d["network"], "session": d["session"], "names": d.get("names").cloned().unwrap_or_else(|| json!([])), "kind": if emulator { json!("emulator") } else { d["kind"].clone() }, "on": on, "seen_ms": seen})
 }
 
 /// The faults the page can ask for. It can't send a rule of its own. A changed answer is armed by `change` only.
@@ -247,13 +347,37 @@ enum Problem {
     Ended,
     /// The daemon won't have this rule.
     Refused,
+    /// Nothing was changed: a phone on a bad line still has something under way.
+    Busy,
     /// No clear answer, so nobody knows whether it was done.
     Unsure,
 }
 
 /// Ask the daemon one thing. No answer within 5 seconds is no answer, and neither is a 200 that is no JSON object: something else listens there.
 async fn ask(client: &Client, method: &str, path: &str, body: Option<&str>) -> Result<(u16, Value), Problem> {
-    match tokio::time::timeout(Duration::from_secs(5), client.read(method, path, body)).await {
+    ask_for(Duration::from_secs(5), client, method, path, body).await
+}
+
+/// Have the daemon change what becomes of requests. While a phone's line is bad, anybody's, that waits until all that the phone had begun is
+/// judged: up to 15 seconds, and as long again for each change that came before it. As long as the command line and npm wait.
+async fn alter(client: &Client, method: &str, path: &str, body: Option<&str>) -> Result<(u16, Value), Problem> {
+    match ask_for(Duration::from_secs(60), client, method, path, body).await? {
+        // Any other 409 is about what was asked for, such as a write that may get out.
+        (409, no) if no["busy"].is_u64() => Err(Problem::Busy),
+        answer => Ok(answer),
+    }
+}
+
+/// Whether some phone's line is bad on purpose now, or ending. An older daemon knows no such thing.
+async fn bad_line(client: &Client) -> Result<bool, Problem> {
+    match ask_for(Duration::from_secs(1), client, "GET", "/v1/health", None).await? {
+        (200, health) => Ok(health["bad_lines"].as_array().is_some_and(|all| !all.is_empty())),
+        _ => Err(Problem::Unsure),
+    }
+}
+
+async fn ask_for(limit: Duration, client: &Client, method: &str, path: &str, body: Option<&str>) -> Result<(u16, Value), Problem> {
+    match tokio::time::timeout(limit, client.read(method, path, body)).await {
         Ok(Ok((status, reply))) if status != 200 || reply.is_object() => Ok((status, reply)),
         _ => Err(Problem::Unsure),
     }
@@ -265,6 +389,8 @@ struct Faults {
     /// Those it took over, until it is known whether to ask about them.
     earlier: Mutex<HashSet<String>>,
     journal: Mutex<Journal>,
+    /// The phones' lines it made bad: in which zesty, session and number. Not kept on disk: each ends by itself, and the next start shows it like any other.
+    lines: Mutex<Vec<(SocketAddr, String, u64)>>,
     /// Held while one is on its way to the daemon: until it has answered, it isn't in the journal.
     arming: tokio::sync::Mutex<()>,
     /// Held while one that is done with is taken away.
@@ -284,6 +410,10 @@ impl Faults {
         self.journal.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn lines(&self) -> std::sync::MutexGuard<'_, Vec<(SocketAddr, String, u64)>> {
+        self.lines.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn shown(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
         self.shown.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -291,6 +421,11 @@ impl Faults {
     /// Closing has nothing to undo or to wait for. One on its way to the daemon isn't in the journal yet.
     fn nothing_to_do(&self, client: &Client) -> bool {
         self.arming.try_lock().is_ok() && self.at(client).is_empty() && self.journal().kept.is_empty()
+    }
+
+    /// Every line this copy made bad in this daemon, also those that are over.
+    fn lines_at(&self, client: &Client) -> Vec<(String, u64)> {
+        self.lines().iter().filter(|(at, ..)| *at == client.addr).map(|(_, session, id)| (session.clone(), *id)).collect()
     }
 
     /// Those in this daemon. One armed in another waits for the app to be opened with that one.
@@ -313,28 +448,28 @@ async fn arm_in(client: &Client, faults: &Faults, session: &str, flow: u64, want
     };
     let armed = |arm| Entry { control: client.addr, session: session.into(), id, arm, flow, wanted };
     send(client, faults, armed, &format!("/v1/sessions/{session}/{how}"), &body.to_string()).await.map_err(|refused| match refused {
-        None => Problem::Unsure,
-        Some((404, _)) => Problem::Ended,
-        Some(_) => Problem::Refused,
+        Err(problem) => problem,
+        Ok((404, _)) => Problem::Ended,
+        Ok(_) => Problem::Refused,
     })
 }
 
-/// Arm a rule by posting `body`; `armed` makes the entry for it from the daemon's own arm. `Err`: the daemon's status and words, and nothing was armed.
-/// None: no clear answer. It may be armed, but nobody here can tell it from another rule with its id, so it isn't this copy's: it stands in the
-/// list of all rules as somebody's.
-async fn send(client: &Client, faults: &Faults, armed: impl FnOnce(u64) -> Entry, path: &str, body: &str) -> Result<Entry, Option<(u16, String)>> {
+/// Arm a rule by posting `body`; `armed` makes the entry for it from the daemon's own arm. `Err(Ok)`: the daemon's status and words, and nothing was
+/// armed. `Err(Err)`: `Busy`, or `Unsure`: it may be armed, but nobody here can tell it from another rule with its id, so it isn't this copy's: it
+/// stands in the list of all rules as somebody's.
+async fn send(client: &Client, faults: &Faults, armed: impl FnOnce(u64) -> Entry, path: &str, body: &str) -> Result<Entry, Result<(u16, String), Problem>> {
     let _arming = faults.arming.lock().await;
     if faults.closing.load(Ordering::Relaxed) {
-        return Err(Some((0, String::new())));
+        return Err(Ok((0, String::new())));
     }
-    match ask(client, "POST", path, Some(body)).await {
-        Ok((201, reply)) => {
-            let entry = armed(reply["arm"].as_u64().ok_or(None)?);
+    match alter(client, "POST", path, Some(body)).await.map_err(Err)? {
+        (201, reply) => {
+            let entry = armed(reply["arm"].as_u64().ok_or(Err(Problem::Unsure))?);
             faults.journal().armed(entry.clone());
             Ok(entry)
         }
-        Ok((status @ 400..500, problem)) => Err(Some((status, problem["detail"].as_str().unwrap_or_default().into()))),
-        _ => Err(None),
+        (status @ 400..500, problem) => Err(Ok((status, problem["detail"].as_str().unwrap_or_default().into()))),
+        _ => Err(Err(Problem::Unsure)),
     }
 }
 
@@ -373,7 +508,7 @@ async fn take_away(client: &Client, session: &str, id: &str, arm: u64, said: boo
         }
     }
     let guard = if said { "" } else { "&if_safe=1" };
-    match ask(client, "DELETE", &format!("/v1/sessions/{session}/rules/{id}?arm={arm}{guard}"), None).await? {
+    match alter(client, "DELETE", &format!("/v1/sessions/{session}/rules/{id}?arm={arm}{guard}"), None).await? {
         (200 | 404, _) => Ok(Taken::Away),
         (409, refused) if !said => Ok(Taken::Stays(refused["detail"].as_str().unwrap_or(MAY).into())),
         _ => Err(Problem::Unsure),
@@ -426,16 +561,30 @@ async fn look_at(client: &Client, session: &str, id: &str, arm: u64) -> Look {
     }
 }
 
-/// Take away a rule that is done with, unasked: a reset would arm it again. Not one that keeps a write from the real API even so, or may. It
-/// stays, and closing the app asks. One after another.
-#[tauri::command]
-async fn tidy(id: String, faults: State<'_, Faults>) -> Result<(), Problem> {
-    tidy_in(&client(), &faults, &id).await
+/// Take back one that is done with, although nobody asked for it. Not while a phone's line is bad: any change ends a `lift` early, and nobody would
+/// know why.
+async fn undo_unasked(client: &Client, faults: &Faults, id: &str) -> Result<(), Problem> {
+    if bad_line(client).await? {
+        return Err(Problem::Busy);
+    }
+    undo_in(client, faults, id, false).await.map(drop)
 }
 
-async fn tidy_in(client: &Client, faults: &Faults, id: &str) -> Result<(), Problem> {
+/// Take away a rule that is done with, unasked: a reset would arm it again. Not one that keeps a write from the real API even so, or may. It
+/// stays, and closing the app asks. One after another, and after the last bad line is over.
+#[tauri::command]
+async fn tidy(id: String, faults: State<'_, Faults>) -> Result<(), Problem> {
+    tidy_in(&client(), &faults, &id, Duration::from_secs(2)).await
+}
+
+async fn tidy_in(client: &Client, faults: &Faults, id: &str, again: Duration) -> Result<(), Problem> {
     let _alone = faults.tidying.lock().await;
-    undo_in(client, faults, id, false).await.map(drop)
+    loop {
+        match undo_unasked(client, faults, id).await {
+            Err(Problem::Busy) => tokio::time::sleep(again).await,
+            done => return done,
+        }
+    }
 }
 
 /// Every rule of the session, in the order they are tried, whoever armed it. `Rule` in rules.ts.
@@ -560,16 +709,53 @@ async fn held(session: String) -> Result<Value, Problem> {
 }
 
 /// Take back all of them. One that can't be undone now stays in the journal, for the next opening. So does one that keeps a write from the
-/// real API, or may, unless the person was told so of that very one, and said yes (`said`).
+/// real API, or may, unless the person was told so of that very one, and said yes (`said`). At the first that a phone on a bad line holds up it
+/// stops: each of the others would wait as long for the same answer.
 async fn undo_all(client: &Client, faults: &Faults, limit: Duration, said: &HashSet<String>) {
     let all = async {
         let _none_on_its_way = faults.arming.lock().await;
         for entry in faults.at(client) {
-            let _ = undo_in(client, faults, &entry.id, said.contains(&entry.id)).await;
+            if undo_in(client, faults, &entry.id, said.contains(&entry.id)).await == Err(Problem::Busy) {
+                break;
+            }
         }
         answer::stop_keeping(client, faults).await;
     };
     let _ = tokio::time::timeout(limit, all).await;
+}
+
+/// The app is ending, and can neither ask nor wait: all its undos are sent at the same time. zesty finishes an undo also when nobody is there any more to
+/// hear its answer, and judges them one by one, so of two rules that only together keep a write in one stays. This copy's bad lines go first: only that
+/// frees what a phone that sleeps still holds, and an undo that zesty takes up before it would wait for that phone in vain.
+async fn send_undos(client: &Client, faults: &Faults, limit: Duration) {
+    let end = tokio::time::Instant::now() + limit;
+    let _none_on_its_way = tokio::time::timeout(limit / 5, faults.arming.lock()).await;
+    let lines = tokio::time::timeout(limit / 10, own_lines(client, faults)).await.unwrap_or_else(|_| faults.lines_at(client));
+    let ends = lines.iter().cloned().map(|(session, id)| {
+        let client = client.clone();
+        ((), async move { end_line_in(&client, &session, id).await })
+    });
+    let ends = icon::each(end - tokio::time::Instant::now(), ends);
+    let undos = async {
+        if !lines.is_empty() {
+            // Each call has a connection of its own, so sent first isn't there first.
+            let off = async { while !own_lines(client, faults).await.is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } };
+            let _ = tokio::time::timeout(Duration::from_millis(300), off).await;
+        }
+        undo_at_once(client, faults, end - tokio::time::Instant::now()).await;
+    };
+    tokio::join!(ends, undos);
+}
+
+async fn undo_at_once(client: &Client, faults: &Faults, left: Duration) {
+    let undos = faults.at(client).into_iter().map(|e| {
+        let client = client.clone();
+        (e.id.clone(), async move { take_away(&client, &e.session, &e.id, e.arm, false).await })
+    });
+    let (done, _) = tokio::join!(icon::each(left, undos), tokio::time::timeout(left, answer::stop_keeping(client, faults)));
+    for (id, _) in done.into_iter().filter(|(_, done)| *done == Ok(Taken::Away)) {
+        faults.journal().gone(&id);
+    }
 }
 
 /// Do `work`, but wait for it no longer than `limit`. For the main thread: the app's workers may be waiting for that very
@@ -667,7 +853,7 @@ async fn waiting(client: &Client, faults: &Faults, end: tokio::time::Instant) ->
         let rule = match tokio::time::timeout_at(end, look_at(client, &entry.session, &entry.id, entry.arm)).await.unwrap_or(Look::Unknown) {
             Look::Rule(rule) => rule,
             Look::Gone => {
-                let _ = tokio::time::timeout_at(end, undo_in(client, faults, &entry.id, false)).await;
+                faults.journal().gone(&entry.id);
                 continue;
             }
             Look::Nobody => continue,
@@ -686,7 +872,7 @@ async fn waiting(client: &Client, faults: &Faults, end: tokio::time::Instant) ->
         if let Ok(Ok((200, page))) = tokio::time::timeout_at(end, ask(client, "GET", &served, None)).await
             && page["flows"].get(0).is_some()
         {
-            let _ = tokio::time::timeout_at(end, undo_in(client, faults, &entry.id, false)).await;
+            let _ = tokio::time::timeout_at(end, undo_unasked(client, faults, &entry.id)).await;
         }
     }
     found
@@ -775,29 +961,89 @@ async fn others(client: &Client, faults: &Faults) -> Option<Vec<Other>> {
     Some(found)
 }
 
-/// Undo this copy's faults, then quit. A daemon that doesn't answer can't keep the app open. `all`: those of others too, but for one that keeps a
-/// write from the real API, or may.
-#[tauri::command]
-async fn close(all: bool, window: tauri::Window) {
-    let client = client();
+/// What quitting couldn't undo, as a phone on a bad line held it up. `Left` in Closing.svelte.
+#[derive(serde::Serialize, Debug, Default, PartialEq)]
+struct Left {
+    /// The sessions whose phone's line was to end, and may still be bad.
+    lines: Vec<String>,
+    own: Vec<Entry>,
+    /// Those of others, if they were to go too. None: zesty didn't say.
+    others: Option<usize>,
+}
+
+/// Undo this copy's faults, and those of others too if `all`, but for one that keeps a write from the real API, or may. Bad lines come first, or
+/// each undo would wait for them. `waits`: a phone's line is bad. A daemon that doesn't answer can't keep the app open.
+async fn undo_to_quit(client: &Client, faults: &Faults, all: bool, waits: bool) -> Left {
+    let limit = |secs| Duration::from_secs(if waits { 25 } else { secs });
+    let mut lines = faults.lines_at(client);
+    let _ = tokio::time::timeout(limit(3), async {
+        let _none_on_its_way = faults.arming.lock().await;
+        lines = own_lines(client, faults).await;
+        if all {
+            let more: Vec<_> = bad_lines(client).await.unwrap_or_default().into_iter().map(|l| (l.session, l.id)).filter(|l| !lines.contains(l)).collect();
+            lines.extend(more);
+        }
+        while let Some((session, id)) = lines.first() {
+            if end_line_in(client, session, *id).await.is_err() {
+                break; // the rest would get no answer either
+            }
+            lines.remove(0);
+        }
+    })
+    .await;
     if all {
-        let _ = tokio::time::timeout(Duration::from_secs(10), async {
-            for o in others(&client, &window.state::<Faults>()).await.unwrap_or_default() {
-                let _ = disarm_in(&client, &o.session, &o.id, o.arm, false).await;
+        let _ = tokio::time::timeout(limit(10), async {
+            for o in others(client, faults).await.unwrap_or_default() {
+                if disarm_in(client, &o.session, &o.id, o.arm, false).await == Err(Problem::Busy) {
+                    break;
+                }
             }
         })
         .await;
     }
-    let faults = window.state::<Faults>();
-    faults.closing.store(true, Ordering::Relaxed);
     let said = faults.shown().clone();
-    undo_all(&client, &faults, Duration::from_secs(3), &said).await;
+    undo_all(client, faults, limit(3), &said).await;
+    if !waits {
+        return Left { others: Some(0), ..Left::default() };
+    }
+    Left { lines: lines.into_iter().map(|(session, _)| session).collect(), own: faults.at(client), others: if all { others(client, faults).await.map(|o| o.iter().filter(|o| !o.keeps).count()) } else { Some(0) } }
+}
+
+/// What `work` gives, and `say` meanwhile, once it has taken a second.
+async fn or_say<T>(work: impl Future<Output = T>, say: impl FnOnce()) -> T {
+    let mut work = std::pin::pin!(work);
+    if let Ok(done) = tokio::time::timeout(Duration::from_secs(1), &mut work).await {
+        return done;
+    }
+    say();
+    work.await
+}
+
+/// Undo what was armed here, then quit. `now`: without waiting for it any longer.
+#[tauri::command]
+async fn close(all: bool, now: bool, window: tauri::Window) {
+    let (client, faults) = (client(), window.state::<Faults>());
+    // From here on quitting again doesn't wait.
+    faults.closing.store(true, Ordering::Relaxed);
+    let tell = |event: &str, detail: Value| {
+        let _ = window.show().and(window.unminimize());
+        window.webviews().first().is_some_and(|page| page.eval(format!("dispatchEvent(new CustomEvent('{event}', {{ detail: {detail} }}))")).is_ok())
+    };
+    if !now {
+        let waits = bad_line(&client).await == Ok(true);
+        // Often there is nothing to wait for, and then a hidden window stays away.
+        let left = or_say(undo_to_quit(&client, &faults, all, waits), || _ = waits && tell("closing-waits", Value::Null)).await;
+        if left != (Left { others: Some(0), ..Left::default() }) && tell("closing-left", json!(left)) {
+            return;
+        }
+    }
     let _ = window.destroy();
 }
 
 /// Not closing after all.
 #[tauri::command]
 fn stay(faults: State<'_, Faults>) {
+    faults.closing.store(false, Ordering::Relaxed);
     faults.asked.store(false, Ordering::Relaxed);
     faults.shown().clear();
 }
@@ -827,10 +1073,14 @@ fn go_on(window: tauri::Window) {
     let _ = window.hide();
 }
 
-/// The app is to quit: undo what was armed here, asking first if a request could still meet it, if others have something armed that nothing would
-/// show any more, or if an edit would be lost. Asked again while the page asks it counts as a yes, so a page that hangs can't keep the app open.
+/// The app is to quit: undo what was armed here, asking first if a request could still meet it, if others have something armed, or a phone's line bad, that
+/// nothing would show any more, or if an edit would be lost. Asked again while the page asks it counts as a yes, so a page that hangs can't keep the app open.
 fn quit(window: &tauri::Window) {
     let faults = window.state::<Faults>();
+    if faults.closing.load(Ordering::Relaxed) {
+        let _ = window.destroy(); // it was waiting for a phone
+        return;
+    }
     let editing = faults.editing.load(Ordering::Relaxed);
     let sure = faults.asked.swap(true, Ordering::Relaxed);
     let window = window.clone();
@@ -838,17 +1088,20 @@ fn quit(window: &tauri::Window) {
         let faults = window.state::<Faults>();
         let undoes = if sure || faults.nothing_to_do(&client()) { Closing::default() } else { closing_undoes(&client(), &faults, Duration::from_secs(3)).await };
         let found = if sure { Some(Vec::new()) } else { tokio::time::timeout(Duration::from_secs(3), others(&client(), &faults)).await.ok().flatten() };
+        let lines = if sure { Some(Vec::new()) } else { tokio::time::timeout(Duration::from_secs(3), bad_lines(&client())).await.ok().flatten() };
         // No answer isn't "nobody", unless zesty is gone, and its rules with it.
-        let unknown = found.is_none() && !matches!(find(&client(), Duration::from_secs(1)).await, Daemon::Missing { .. });
-        let others = found.unwrap_or_default();
-        if undoes == Closing::default() && others.is_empty() && !unknown && (sure || !editing) {
-            close(false, window.clone()).await;
+        let unknown = (found.is_none() || lines.is_none()) && !matches!(find(&client(), Duration::from_secs(1)).await, Daemon::Missing { .. });
+        let (others, lines) = (found.unwrap_or_default(), lines.unwrap_or_default());
+        let own: HashSet<u64> = faults.lines().iter().filter(|(at, ..)| *at == client().addr).map(|(.., id)| *id).collect();
+        if undoes == Closing::default() && others.is_empty() && lines.is_empty() && !unknown && (sure || !editing) {
+            close(false, false, window.clone()).await;
         } else if let Some(page) = window.webviews().first() {
             let _ = window.show().and(window.unminimize()).and(window.set_focus());
             let mut detail = json!(undoes);
             detail["editing"] = json!(editing);
             detail["unknown"] = json!(unknown);
             detail["others"] = json!(others.len());
+            detail["lines"] = lines.iter().map(|l| json!({"name": l.name, "id": l.id, "line": l.line, "left_secs": l.left_secs, "by": l.by, "own": own.contains(&l.id)})).collect();
             detail["by"] = json!(others.iter().map(|o| &o.by).collect::<std::collections::BTreeSet<_>>());
             detail["keeps"] = json!(others.iter().filter(|o| o.keeps).count());
             let _ = page.eval(format!("dispatchEvent(new CustomEvent('closing', {{ detail: {detail} }}))"));
@@ -957,9 +1210,9 @@ async fn read_in(client: &Client, session: &str, host: &str, stop: bool, rev: Op
     let targets = format!("/v1/sessions/{session}/targets");
     let guard = rev.map_or("if_safe=1".into(), |rev| format!("rev={rev}"));
     let done = if stop {
-        ask(client, "DELETE", &format!("{targets}/{host}?{guard}"), None).await?
+        alter(client, "DELETE", &format!("{targets}/{host}?{guard}"), None).await?
     } else {
-        ask(client, "POST", &format!("{targets}?{guard}"), Some(&json!({ "host": host }).to_string())).await?
+        alter(client, "POST", &format!("{targets}?{guard}"), Some(&json!({ "host": host }).to_string())).await?
     };
     match done {
         (200, s) => Ok(Read::Done { targets: texts(&s["targets"]), rev: s["targets_rev"].as_u64(), added: texts(&s["added"]) }),
@@ -1073,6 +1326,11 @@ fn main() {
         })
         .setup(|app| {
             app.manage(settings::Settings::open(app.path().app_data_dir()?));
+            let worn = worn::Worn::open(&app.path().app_data_dir()?);
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.set_theme(Some(worn.theme()));
+            }
+            app.manage(worn);
             let journal = Journal::open(&app.path().app_data_dir()?.join("armed")).unwrap_or_default();
             let earlier = journal.entries.iter().map(|e| e.id.clone()).collect();
             app.manage(Faults { earlier: Mutex::new(earlier), journal: Mutex::new(journal), ..Default::default() });
@@ -1081,7 +1339,7 @@ fn main() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![daemon, watch, armed, rules, disarm, held, check, preview, arm, undo, tidy, left, own, read_host, ended, cut_now, runs, run, earlier, close, go_on, stay, editing, about, begin::start, begin::stop, begin::check_setup, begin::use_other, settings::agents, settings::settings, settings::set, let_agents, icon::look, answer::answer, answer::compare, answer::keep, answer::change])
+        .invoke_handler(tauri::generate_handler![daemon, watch, armed, rules, disarm, held, check, preview, arm, undo, tidy, left, own, read_host, ended, cut_now, runs, run, earlier, close, go_on, stay, editing, about, begin::start, begin::stop, begin::check_setup, begin::use_other, settings::agents, settings::settings, settings::set, let_agents, make_bad, end_line, cut_short, worn::look_kept, worn::look_keep, icon::look, answer::answer, answer::compare, answer::keep, answer::change])
         .build(tauri::generate_context!())
         .expect("zesty Studio could not start")
         .run(|app, event| {
@@ -1097,7 +1355,7 @@ fn main() {
                 let app = app.clone();
                 within(Duration::from_secs(2), move || {
                     if let Ok(own) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                        own.block_on(undo_all(&client(), &app.state::<Faults>(), Duration::from_secs(2), &HashSet::new()));
+                        own.block_on(send_undos(&client(), &app.state::<Faults>(), Duration::from_millis(1900)));
                     }
                 });
                 drop(std::mem::take(&mut *faults.journal()));
@@ -1162,6 +1420,7 @@ pub(crate) mod tests {
         assert_eq!(let_them(200, json!({})).0, Err(Problem::Unsure));
         assert_eq!(answered(vec![], async |c| let_agents_in(&c, "anything", true).await).0, Err(Problem::Refused), "never sent");
         assert_eq!(agents_may(&json!({"agents_allow_writes": false})).collect::<Vec<_>>(), [("allow_writes", false)], "an older zesty has only this one, or none");
+        assert_eq!(agents_may(&json!({"agents_slow_phones": true})).collect::<Vec<_>>(), [("slow_phones", true)]);
         assert_eq!(let_them(500, json!({"detail": "not changed: the disk is full"})).0, Ok("zesty: not changed: the disk is full".into()));
         assert!(!let_them(404, json!({})).0.unwrap().is_empty(), "an older zesty has no such setting: nothing is done, and that is said");
     }
@@ -1171,17 +1430,17 @@ pub(crate) mod tests {
         let devices = json!({"devices": [
             {"id": "android:SERIAL", "kind": "android", "session": "phone", "names": ["Jo’s phone"], "port": 1, "open_connections": 0, "connected_ms_ago": 70},
             {"id": "android:emulator-5554", "kind": "android", "session": "emu", "open_connections": 1},
-            {"id": "wireguard:p", "kind": "wireguard", "session": "p", "names": ["p"], "open_connections": 0, "connected_ms_ago": 400_000, "handshake_ms_ago": 179_999},
+            {"id": "wireguard:p", "kind": "wireguard", "session": "p", "names": ["p"], "open_connections": 0, "connected_ms_ago": 400_000, "handshake_ms_ago": 179_999, "network": {"line": "slow", "id": 4, "left_secs": 9, "by": "codex"}},
             {"id": "wireguard:q", "kind": "wireguard", "names": ["q"], "open_connections": 0, "handshake_ms_ago": 180_000, "old_address": {"was": "192.0.2.1:51820", "now": "192.0.2.2:51820"}},
         ]});
         let sessions = json!({"sessions": [{"name": "phone", "armed": 2, "flows": 9, "hosts": ["h.test"], "rules_rev": 4, "started_ms": 7, "allow_writes": ["POST /a"], "client": {"source": "192.0.2.1"}}, {"name": "old", "armed": 1, "flows": 0, "allow_writes": null}]});
         let (daemon, requests) = answered(vec![(200, health(&["flow_stream"])), (200, devices), (200, sessions)], async |c| find(&c, Duration::from_secs(5)).await);
         let Daemon::Connected { devices, counts, .. } = daemon else { panic!("{daemon:?}") };
         assert_eq!(devices, [
-            json!({"session": "phone", "names": ["Jo’s phone"], "kind": "android", "on": false, "seen_ms": 70, "read_ms": null, "hung": null, "attached_earlier": false, "old_address": null}),
-            json!({"session": "emu", "names": [], "kind": "emulator", "on": true, "seen_ms": null, "read_ms": null, "hung": null, "attached_earlier": false, "old_address": null}),
-            json!({"session": "p", "names": ["p"], "kind": "wireguard", "on": true, "seen_ms": 179_999, "read_ms": null, "hung": null, "attached_earlier": false, "old_address": null}),
-            json!({"session": null, "names": ["q"], "kind": "wireguard", "on": false, "seen_ms": 180_000, "read_ms": null, "hung": null, "attached_earlier": false, "old_address": {"was": "192.0.2.1:51820", "now": "192.0.2.2:51820"}}),
+            json!({"session": "phone", "names": ["Jo’s phone"], "kind": "android", "on": false, "seen_ms": 70, "read_ms": null, "hung": null, "attached_earlier": false, "old_address": null, "network": null}),
+            json!({"session": "emu", "names": [], "kind": "emulator", "on": true, "seen_ms": null, "read_ms": null, "hung": null, "attached_earlier": false, "old_address": null, "network": null}),
+            json!({"session": "p", "names": ["p"], "kind": "wireguard", "on": true, "seen_ms": 179_999, "read_ms": null, "hung": null, "attached_earlier": false, "old_address": null, "network": {"line": "slow", "id": 4, "left_secs": 9, "by": "codex"}}),
+            json!({"session": null, "names": ["q"], "kind": "wireguard", "on": false, "seen_ms": 180_000, "read_ms": null, "hung": null, "attached_earlier": false, "old_address": {"was": "192.0.2.1:51820", "now": "192.0.2.2:51820"}, "network": null}),
         ]);
         assert_eq!(counts, [json!({"name": "phone", "armed": 2, "flows": 9, "hosts": ["h.test"], "rules_rev": 4, "started_ms": 7, "allow_writes": ["POST /a"]}), json!({"name": "old", "armed": 1, "flows": 0})], "what isn't said isn't made up");
         let whole = json!({"name": "x", "armed": 0, "flows": 0, "hosts": ["h.test"]});
@@ -1543,6 +1802,304 @@ pub(crate) mod tests {
         assert!(start.elapsed() < Duration::from_secs(3));
     }
 
+    /// A zesty in which a phone's line is bad for so many looks at its health. Then what `act` made of it, and what was asked meanwhile.
+    fn on_a_bad_line<T>(looks: usize, reply: impl Fn(&str) -> Option<(u16, Value)> + Send + 'static, act: impl AsyncFnOnce(Client) -> T) -> (T, Vec<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = Client::new(listener.local_addr().unwrap(), SECRET.into());
+        let requests = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        std::thread::spawn(move || {
+            let (mut healths, mut silent) = (0, Vec::new());
+            for sock in listener.incoming() {
+                let mut sock = sock.unwrap();
+                let mut request = [0; 4096];
+                let n = sock.read(&mut request).unwrap();
+                let asked = String::from_utf8_lossy(&request[..n]).split(" HTTP").next().unwrap().to_string();
+                seen.lock().unwrap().push(asked.clone());
+                let reply = if asked == "GET /v1/health" {
+                    healths += 1;
+                    Some((200, json!({"features": ["disarm_if_safe", "network"], "bad_lines": if healths > looks { json!([]) } else { json!(["phone"]) }})))
+                } else {
+                    reply(&asked)
+                };
+                let Some((status, body)) = reply else {
+                    silent.push(sock); // it never answers, and doesn't hang up either
+                    continue;
+                };
+                let body = body.to_string();
+                let _ = write!(sock, "HTTP/1.1 {status} x\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            }
+        });
+        let out = tauri::async_runtime::block_on(act(client));
+        let requests = requests.lock().unwrap().clone();
+        (out, requests)
+    }
+
+    fn still_under_way() -> (u16, Value) {
+        (409, json!({"detail": "nothing was changed: 1 connection of a phone on a bad line still has something under way.", "busy": 1}))
+    }
+
+    fn undos(requests: &[String]) -> Vec<&str> {
+        requests.iter().filter(|r| r.starts_with("DELETE")).map(String::as_str).collect()
+    }
+
+    #[test]
+    fn a_change_that_a_phone_holds_up_is_no_question_about_a_write() {
+        for said in [false, true] {
+            let ((undone, left), _) = on_a_bad_line(9, |_| Some(still_under_way()), async |c| {
+                let faults = holding(&c, &[("studio-1", 7)]);
+                (undo_in(&c, &faults, "studio-1", said).await, faults.at(&c).len())
+            });
+            assert_eq!((undone, left), (Err(Problem::Busy), 1), "told that a write may get out: {said}");
+        }
+        for (stop, rev) in [(false, None), (false, Some(3)), (true, Some(3))] {
+            assert_eq!(on_a_bad_line(9, |_| Some(still_under_way()), async |c| read_in(&c, "phone", "h.test", stop, rev).await).0, Err(Problem::Busy), "{stop} {rev:?}");
+        }
+        let armed = on_a_bad_line(9, |_| Some(still_under_way()), async |c| arm_in(&c, &Faults::default(), "phone", 3, wanted(json!({"kind": "no_connection"}), true)).await);
+        assert_eq!(armed.0, Err(Problem::Busy));
+    }
+
+    #[test]
+    fn a_change_may_take_longer_than_a_look() {
+        let slow = |method: &'static str| {
+            tauri::async_runtime::block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let client = Client::new(listener.local_addr().unwrap(), SECRET.into());
+                let taken = std::time::Instant::now();
+                let got = async { if method == "GET" { ask(&client, method, "/x", None).await } else { alter(&client, method, "/x", None).await } };
+                let answer = async {
+                    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let _ = sock.read(&mut [0; 4096]).await;
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    let _ = sock.write_all(b"HTTP/1.1 200 x\r\nContent-Length: 7\r\n\r\n{\"a\":1}").await;
+                };
+                (tokio::join!(got, answer).0.is_ok(), taken.elapsed())
+            })
+        };
+        let look = std::thread::spawn(move || slow("GET").0);
+        assert_eq!((slow("DELETE").0, look.join().unwrap()), (true, false), "zesty answers after 6 s");
+    }
+
+    #[test]
+    fn nothing_is_undone_unasked_while_a_line_is_bad_and_it_is_afterwards() {
+        let ((), requests) = on_a_bad_line(2, |_| Some(undone(200)), async |c| {
+            let faults = holding(&c, &[("studio-1", 7)]);
+            tidy_in(&c, &faults, "studio-1", Duration::from_millis(20)).await.unwrap();
+            assert_eq!(faults.at(&c), []);
+        });
+        assert_eq!(requests, ["GET /v1/health", "GET /v1/health", "GET /v1/health", "GET /v1/health", "DELETE /v1/sessions/phone/rules/studio-1?arm=7&if_safe=1"]);
+        // The page asks what is left each time a stream opens.
+        let spent = |r: &str| Some((200, if r.contains("/flows") { json!({"flows": [{"id": 5}]}) } else { json!({"rules": [{"id": "studio-1", "arm": 7, "says": "x", "remaining": 0, "hits": 1}]}) }));
+        let look = async |c: Client| {
+            let faults = holding(&c, &[("studio-1", 7), ("studio-9", 8)]);
+            (waiting(&c, &faults, tokio::time::Instant::now() + Duration::from_secs(5)).await.len(), faults.at(&c).iter().map(|e| e.id.clone()).collect::<Vec<_>>())
+        };
+        let (left, requests) = on_a_bad_line(9, spent, look);
+        assert_eq!((left, undos(&requests)), ((0, vec!["studio-1".into()]), vec![]), "one that zesty doesn't have any more is forgotten without a word to it");
+    }
+
+    #[test]
+    fn a_line_is_ended_by_its_number_and_no_other() {
+        let end = |status: u16, now: Value| answered(vec![(status, now)], async |c| end_line_in(&c, "phone", 4).await);
+        for (status, now, said) in [
+            (200, json!({"line": "off"}), Ok(true)),
+            (200, json!({"line": "slow", "id": 5, "left_secs": 9}), Ok(true)), // somebody has made it bad again
+            (200, json!({"line": "ending", "id": 4}), Ok(false)),
+            (404, json!({"detail": "no session phone"}), Ok(true)),
+            (400, json!({}), Err(Problem::Refused)),
+            (200, json!({"ok": true}), Err(Problem::Unsure)),
+            (500, json!({}), Err(Problem::Unsure)),
+        ] {
+            let (got, requests) = end(status, now.clone());
+            assert_eq!((got, asked(&requests)), (said, vec!["DELETE /v1/sessions/phone/network?id=4"]), "{status} {now}");
+        }
+        assert_eq!(answered(vec![], async |c| end_line_in(&c, "a/b", 4).await).0, Err(Problem::Refused), "never sent");
+    }
+
+    #[test]
+    fn the_bad_lines_are_known_without_naming_a_session() {
+        let devices = json!({"devices": [
+            {"id": "wireguard:p", "kind": "wireguard", "session": "p", "names": ["my-iphone"], "network": {"line": "slow", "id": 4, "left_secs": 90, "by": "codex"}},
+            {"id": "wireguard:q", "kind": "wireguard", "session": "q", "network": {"line": "lift", "id": 5, "left_secs": 9}},
+            {"id": "wireguard:r", "kind": "wireguard", "session": "r", "names": ["r"], "network": {"line": "ending", "id": 3}},
+            {"id": "wireguard:s", "kind": "wireguard", "session": "s", "names": ["s"]},
+        ]});
+        let line = |name: &str, session: &str, id, line: &str, left, by: Option<&str>| BadLine { name: name.into(), session: session.into(), id, line: line.into(), left_secs: Some(left), by: by.map(str::to_string) };
+        let look = |status| answered(vec![(status, devices.clone())], async |c| bad_lines(&c).await);
+        let (found, requests) = look(200);
+        assert_eq!(found, Some(vec![line("my-iphone", "p", 4, "slow", 90, Some("codex")), line("q", "q", 5, "lift", 9, None)]));
+        assert_eq!(asked(&requests), ["GET /v1/devices"], "a session that is named doesn't expire");
+        assert_eq!((look(404).0, look(500).0), (Some(vec![]), None));
+    }
+
+    #[test]
+    fn a_line_is_made_bad_and_its_number_kept() {
+        let make = |reply: (u16, Value), secs, said| {
+            let ((done, kept), requests) = answered(vec![reply], async |c| {
+                let faults = Faults::default();
+                (make_bad_in(&c, &faults, "phone", secs, said).await, faults.lines().iter().map(|(at, session, id)| (*at == c.addr, session.clone(), *id)).collect::<Vec<_>>())
+            });
+            (done, kept, asked(&requests).join(""), requests[0].split("\r\n\r\n").nth(1).unwrap().to_string())
+        };
+        let (done, kept, asked, body) = make((201, json!({"line": "slow", "id": 4, "left_secs": 300})), Some(300), true);
+        assert_eq!((done, kept, asked.as_str(), body.as_str()), (Ok(()), vec![(true, "phone".into(), 4)], "POST /v1/sessions/phone/network", r#"{"line":"slow","for_secs":300}"#));
+        let (.., asked, body) = make((201, json!({"line": "lift", "id": 4, "left_secs": 10})), None, false);
+        assert_eq!((asked.as_str(), body.as_str()), ("POST /v1/sessions/phone/network?if_safe=1", r#"{"line":"lift"}"#), "nobody was told of the writes that it lets through");
+        let not = |why, says: &str| Err(NotBad { why, says: says.into() });
+        for (reply, says) in [
+            ((409, json!({"detail": "session phone has a bad line already"})), not(Problem::Refused, "session phone has a bad line already")),
+            (still_under_way(), not(Problem::Busy, "")),
+            ((201, json!({"line": "slow"})), not(Problem::Unsure, "")),
+            ((500, json!({})), not(Problem::Unsure, "")),
+        ] {
+            let (done, kept, ..) = make(reply, Some(60), true);
+            assert_eq!((done, kept), (says, vec![]));
+        }
+        let quitting = answered(vec![], async |c| {
+            let faults = Faults::default();
+            faults.closing.store(true, Ordering::Relaxed);
+            make_bad_in(&c, &faults, "phone", None, true).await
+        });
+        assert_eq!(quitting.0, not(Problem::Refused, ""), "never sent");
+    }
+
+    /// The faults of `holding`, and a line that this copy made bad.
+    fn with_a_line(client: &Client, held: &[(&str, u64)], id: u64) -> Faults {
+        let faults = holding(client, held);
+        faults.lines().push((client.addr, "a".into(), id));
+        faults
+    }
+
+    #[test]
+    fn quitting_ends_its_own_line_first_and_says_if_it_could_not() {
+        let quit = |all, id, off: fn() -> Option<(u16, Value)>| {
+            let reply = move |r: &str| match r {
+                "GET /v1/devices" => Some((200, json!({"devices": [{"session": "a", "names": ["a"], "network": {"line": "slow", "id": 4}}, {"session": "b", "names": ["b"], "network": {"line": "slow", "id": 6}}]}))),
+                "GET /v1/sessions" => Some((200, json!({"sessions": []}))),
+                r if r.contains("/network") => off(),
+                _ => Some(undone(200)),
+            };
+            let (left, requests) = on_a_bad_line(99, reply, async |c| undo_to_quit(&c, &with_a_line(&c, &[("studio-1", 7)], id), all, true).await);
+            (left.lines, undos(&requests).into_iter().map(|r| r.trim_start_matches("DELETE /v1/sessions/").to_string()).collect::<Vec<_>>())
+        };
+        let (own, undo) = ("a/network?id=4", "phone/rules/studio-1?arm=7&if_safe=1");
+        let off = || Some((200, json!({"line": "off"})));
+        assert_eq!(quit(false, 4, off), (vec![], vec![own.into(), undo.into()]), "somebody else's stays");
+        assert_eq!(quit(false, 3, off), (vec![], vec![undo.into()]), "its time was over long ago");
+        assert_eq!(quit(true, 4, off), (vec![], vec![own.into(), "b/network?id=6".into(), undo.into()]), "each once");
+        assert_eq!(quit(false, 4, || Some((500, json!({})))).0, ["a"], "it may still be bad");
+    }
+
+    #[test]
+    fn from_the_dock_its_own_line_is_off_before_any_undo_comes() {
+        // As zesty does it: an undo that overtakes "off" is refused. `after`: so many looks later the line reads `ending`.
+        // `hears`: whether it answers what is asked of the devices.
+        let dock = |after: usize, hears: bool| {
+            let (off, looks) = (AtomicBool::new(false), std::sync::atomic::AtomicUsize::new(0));
+            let reply = move |r: &str| match r {
+                "GET /v1/devices" if !hears => None,
+                "GET /v1/devices" => {
+                    let ending = off.load(Ordering::Relaxed) && looks.fetch_add(1, Ordering::Relaxed) >= after;
+                    Some((200, json!({"devices": [{"session": "a", "names": ["a"], "network": {"line": if ending { "ending" } else { "slow" }, "id": 4}}]})))
+                }
+                r if r.contains("/network") => {
+                    off.store(true, Ordering::Relaxed);
+                    None // the phone sleeps
+                }
+                r if r.starts_with("DELETE") => Some(if looks.load(Ordering::Relaxed) > after { undone(200) } else { still_under_way() }),
+                _ => None,
+            };
+            on_a_bad_line(99, reply, async |c| {
+                let faults = with_a_line(&c, &[("studio-1", 7), ("studio-2", 8)], 4);
+                let begun = std::time::Instant::now();
+                send_undos(&c, &faults, Duration::from_millis(1000)).await;
+                assert!(begun.elapsed() < Duration::from_millis(1100), "the main thread waits no longer than 2 s");
+                faults.at(&c).len()
+            })
+        };
+        let (left, requests) = dock(2, true);
+        assert_eq!((left, undos(&requests).first().copied()), (0, Some("DELETE /v1/sessions/a/network?id=4")));
+        let (left, requests) = dock(999, true);
+        assert_eq!((left, undos(&requests).len()), (2, 3), "a zesty that never says so gets the undos all the same");
+        let (_, requests) = dock(0, false);
+        assert_eq!((undos(&requests).first().copied(), undos(&requests).len()), (Some("DELETE /v1/sessions/a/network?id=4"), 3), "no answer in time isn't: no line is bad");
+    }
+
+    #[test]
+    fn undoing_all_ends_the_bad_lines_first() {
+        let reply = |r: &str| Some(match r {
+            "GET /v1/devices" => (200, json!({"devices": [{"session": "a", "names": ["a"], "network": {"line": "slow", "id": 4}}, {"session": "b", "names": ["b"], "network": {"line": "slow", "id": 6}}]})),
+            "GET /v1/sessions" => (200, json!({"sessions": [{"name": "b", "armed": 1}]})),
+            "GET /v1/sessions/b" => (200, json!({"rules": [{"id": "x", "arm": 1, "says": "x"}]})),
+            r if r.contains("/network") => (200, json!({"line": "off"})),
+            _ => undone(200),
+        });
+        let quit = |all| undos(&on_a_bad_line(99, reply, async |c| undo_to_quit(&c, &holding(&c, &[("studio-1", 7)]), all, true).await).1).into_iter().map(str::to_string).collect::<Vec<_>>();
+        let own = "DELETE /v1/sessions/phone/rules/studio-1?arm=7&if_safe=1";
+        assert_eq!(quit(true), ["DELETE /v1/sessions/a/network?id=4", "DELETE /v1/sessions/b/network?id=6", "DELETE /v1/sessions/b/rules/x?arm=1&if_safe=1", own]);
+        assert_eq!(quit(false), [own], "somebody else's stay");
+    }
+
+    #[test]
+    fn quitting_waits_for_a_phone_stops_at_the_first_that_it_holds_up_and_names_what_is_left() {
+        let three = [("studio-1", 7), ("studio-2", 8), ("studio-3", 9)];
+        let quit = |reply: fn(&str) -> Option<(u16, Value)>| {
+            on_a_bad_line(99, reply, async move |c| {
+                let faults = holding(&c, &three);
+                undo_to_quit(&c, &faults, false, true).await.own.into_iter().map(|e| e.id).collect::<Vec<_>>()
+            })
+        };
+        let (left, requests) = quit(|r| Some(if r.contains("studio-1") { undone(200) } else { still_under_way() }));
+        assert_eq!((left, undos(&requests).len()), (vec!["studio-2".to_string(), "studio-3".into()], 2), "{requests:?}");
+        // Slower than quitting may take without a bad line.
+        let (left, _) = quit(|_| {
+            std::thread::sleep(Duration::from_millis(1200));
+            Some(undone(200))
+        });
+        assert_eq!(left, Vec::<String>::new());
+        // Those of others, only if they were to go too.
+        let others = |r: &str| Some(match r { "GET /v1/sessions" => (200, json!({"sessions": [{"name": "b", "armed": 2}]})), "GET /v1/sessions/b" => (200, json!({"rules": [{"id": "x", "arm": 1, "says": "x"}, {"id": "y", "arm": 2, "says": "x"}]})), _ => still_under_way() });
+        for (all, left, sent) in [(false, 0, 0), (true, 2, 1)] {
+            let (got, requests) = on_a_bad_line(99, others, async |c| undo_to_quit(&c, &Faults::default(), all, true).await);
+            assert_eq!((got, undos(&requests).len()), (Left { others: Some(left), ..Left::default() }, sent), "{all}");
+        }
+    }
+
+    #[test]
+    fn quitting_says_that_it_waits_only_once_it_does() {
+        for (ms, times) in [(100, 0), (1300, 1)] {
+            let mut said = 0;
+            let done = tauri::async_runtime::block_on(or_say(async { tokio::time::sleep(Duration::from_millis(ms)).await; 7 }, || said += 1));
+            assert_eq!((done, said), (7, times), "it takes {ms} ms");
+        }
+    }
+
+    #[test]
+    fn an_app_that_can_wait_no_longer_sends_every_undo_all_the_same() {
+        let (left, requests) = on_a_bad_line(99, |_| None, async |c| {
+            let faults = holding(&c, &[("studio-1", 7), ("studio-2", 8), ("studio-3", 9)]);
+            let begun = std::time::Instant::now();
+            send_undos(&c, &faults, Duration::from_millis(1000)).await;
+            assert!(begun.elapsed() < Duration::from_millis(1100), "the main thread waits no longer than 2 s");
+            faults.at(&c).len()
+        });
+        let mut sent = undos(&requests);
+        sent.sort_unstable();
+        assert_eq!((left, sent), (3, vec!["DELETE /v1/sessions/phone/rules/studio-1?arm=7&if_safe=1", "DELETE /v1/sessions/phone/rules/studio-2?arm=8&if_safe=1", "DELETE /v1/sessions/phone/rules/studio-3?arm=9&if_safe=1"]), "without an answer they stay in the journal");
+        let (left, _) = on_a_bad_line(0, |_| Some(undone(200)), async |c| {
+            let faults = holding(&c, &[("studio-1", 7), ("studio-2", 8)]);
+            send_undos(&c, &faults, Duration::from_millis(1000)).await;
+            faults.at(&c).len()
+        });
+        assert_eq!(left, 0);
+        // Two that keep a write in only together: zesty takes them one by one, and the last stays.
+        let (client, left) = two_name_a_host(true);
+        let faults = holding(&client, &[("studio-1", 7), ("studio-2", 8)]);
+        tauri::async_runtime::block_on(send_undos(&client, &faults, Duration::from_millis(1000)));
+        assert_eq!((left.lock().unwrap().len(), faults.at(&client).len()), (1, 1));
+    }
+
     #[test]
     fn closing_waits_for_an_arm_that_is_on_its_way() {
         // The daemon takes 200 ms to arm. An undo that didn't wait would know of nothing to undo.
@@ -1614,9 +2171,9 @@ pub(crate) mod tests {
             (vec![session(json!([{"id": "studio-1", "arm": 7, "says": "x", "remaining": 1}])), none(), none()], 1, 1),
             (vec![session(json!([{"id": "studio-1", "arm": 7, "says": "x", "remaining": null}])), none(), none()], 1, 1),
             (vec![session(json!([{"id": "studio-1", "arm": 7, "says": "x", "remaining": 0, "hits": 1}])), none(), none(), undone(200)], 0, 1), // held
-            (vec![session(json!([{"id": "studio-1", "arm": 7, "says": "x", "remaining": 0, "hits": 1}])), (200, json!({"flows": [{"id": 5}]})), can(), undone(200)], 0, 0),
+            (vec![session(json!([{"id": "studio-1", "arm": 7, "says": "x", "remaining": 0, "hits": 1}])), (200, json!({"flows": [{"id": 5}]})), can(), can(), undone(200)], 0, 0),
             // By now it is the last that names its host: the daemon refuses, and the next start asks.
-            (vec![session(json!([{"id": "studio-1", "arm": 7, "says": "x", "remaining": 0, "hits": 1}])), (200, json!({"flows": [{"id": 5}]})), can(), (409, json!({"detail": GONE}))], 0, 1),
+            (vec![session(json!([{"id": "studio-1", "arm": 7, "says": "x", "remaining": 0, "hits": 1}])), (200, json!({"flows": [{"id": 5}]})), can(), can(), (409, json!({"detail": GONE}))], 0, 1),
             // Used up, but the last that names its host: undone, writes there would be real. It stays, and closing asks.
             (vec![session(json!([{"id": "studio-1", "arm": 7, "says": "x", "remaining": 0, "hits": 1, "if_undone": GONE}])), (200, json!({"flows": [{"id": 5}]})), none(), none()], 1, 1),
             (vec![session(json!([])), can(), none()], 0, 0),
@@ -1670,13 +2227,12 @@ pub(crate) mod tests {
     #[test]
     fn another_arming_of_the_same_id_is_not_this_copys() {
         let theirs = || (200, json!({"rules": [{"id": "studio-1", "arm": 8, "remaining": 1, "says": "x", "if_undone": GONE}]}));
-        let can = (200, json!({"features": ["disarm_if_safe"]}));
-        let ((closing, left), requests) = answered(vec![theirs(), can, (404, json!({}))], async |c| {
+        let ((closing, left), requests) = answered(vec![theirs(), (404, json!({}))], async |c| {
             let faults = holding(&c, &[("studio-1", 7)]);
             (closing_undoes(&c, &faults, Duration::from_secs(5)).await, faults.at(&c).len())
         });
         assert_eq!((closing, left), (Closing::default(), 0), "nothing of its own is left, so nothing is asked");
-        assert_eq!(asked(&requests)[2], "DELETE /v1/sessions/phone/rules/studio-1?arm=7&if_safe=1");
+        assert_eq!(asked(&requests), ["GET /v1/sessions/phone"], "and nothing is sent about theirs");
         for (arm, there) in [(8, true), (7, false)] {
             let (check, _) = answered(vec![listed(1), theirs(), (404, json!({})), (404, json!({}))], async |c| check_in(&c, &Heard::default(), "phone", 3, Some(("studio-1", arm))).await);
             assert_eq!(check.unwrap().rule.is_some(), there, "{arm:?}");
@@ -1689,9 +2245,9 @@ pub(crate) mod tests {
         let faults = holding(&client, &[("studio-1", 7), ("studio-2", 8)]);
         tauri::async_runtime::block_on(async {
             let hold = faults.tidying.lock().await;
-            assert!(tokio::time::timeout(Duration::from_millis(100), tidy_in(&client, &faults, "studio-1")).await.is_err(), "it waits for the one before");
+            assert!(tokio::time::timeout(Duration::from_millis(100), tidy_in(&client, &faults, "studio-1", Duration::ZERO)).await.is_err(), "it waits for the one before");
             drop(hold);
-            let (one, two) = tokio::join!(tidy_in(&client, &faults, "studio-1"), tidy_in(&client, &faults, "studio-2"));
+            let (one, two) = tokio::join!(tidy_in(&client, &faults, "studio-1", Duration::ZERO), tidy_in(&client, &faults, "studio-2", Duration::ZERO));
             assert_eq!((one, two), (Ok(()), Ok(())));
         });
         assert_eq!(*left.lock().unwrap(), ["studio-2"]);

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { forThisMac, line, readsLine } from "../src/now.ts";
 
-const ways = (proxy = "127.0.0.1:8899", wireguard = false) => ({ proxy, wireguard, upstream: null });
+const ways = (proxy = "127.0.0.1:8899", wireguard = false) => ({ proxy, wireguard, upstream: null, slows: true, bad_lines: [] });
 const phone = (name: string, more = {}) => ({ session: "s", names: [name], kind: "wireguard", on: true, seen_ms: 1, read_ms: null, hung: null, attached_earlier: false, ...more }) as never;
 
 const calm = { shows: "calm", words: "Nothing is armed" } as const;

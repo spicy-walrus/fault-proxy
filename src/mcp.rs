@@ -22,6 +22,9 @@ pub struct FaultProxyMcp {
     at: String,
     /// What this agent made itself, and may take away again without a question: that leaves everything as it was before.
     mine: Arc<Mutex<Mine>>,
+    /// The zesty that runs is from before 0.7 and doesn't know what agents made: it is asked to add, and to take away only what this agent knows
+    /// by its number.
+    old: bool,
 }
 
 #[derive(Default)]
@@ -30,6 +33,8 @@ struct Mine {
     rules: std::collections::HashMap<(String, String), u64>,
     /// By name, the number that zesty gave it: one of that name made since is another's.
     sessions: std::collections::HashMap<String, String>,
+    /// By session, the number of the bad line that it switched on last.
+    lines: std::collections::HashMap<String, u64>,
 }
 
 /// Stage a new evidence file (an existing one is refused): see `client::Staged`.
@@ -41,6 +46,24 @@ fn stage_new(path: &str) -> Result<crate::client::Staged, McpError> {
 pub struct FlowId {
     /// A flow id from flows_list.
     pub flow: u64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+#[schemars(inline)]
+pub enum Line {
+    Slow,
+    Lift,
+    Off,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Network {
+    /// To change it. Left out: how it is now.
+    pub line: Option<Line>,
+    /// For `slow`: 1 to 600, 60 without it.
+    pub for_secs: Option<u64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -279,6 +302,10 @@ expect:                               # checks, as for expect_add; `verify` look
 const WRITES: &str = "agents_allow_writes";
 const ANSWERS: &str = "agents_read_answers";
 const SWITCH_WRITES: &str = "\"Agents may let writes through\" in zesty Studio, under Running";
+const SLOW: &str = "agents_slow_phones"; // `status` says it; whether one goes on zesty decides
+const SWITCH_SLOW: &str = "\"Agents may make a phone's line bad\" in zesty Studio, under Running";
+/// How long a phone stays slow for an agent that doesn't say. One that breaks off leaves none behind for ten minutes.
+const AGENT_SECS: u64 = 60;
 const TELL: &str = "Tell them what it is and why you need it; don't run or switch anything for them.";
 const NO_VALUES: &str = "agents may not read the values in the app's answers here, as they would leave this computer. That is for the person to decide, who has two ways: to look for themselves, in zesty Studio (`show` brings it up beside you) or with `zesty-fault-proxy fixture from-flow FLOW --out FILE`; or to turn on \"Agents may read whole answers\" in zesty Studio, under Running. Don't run or switch anything for them.";
 
@@ -300,9 +327,18 @@ fn without_leave(v: &mut Value) -> bool {
     }
 }
 
+/// Whether the zesty that runs knows nothing of what agents made. One that can't be read is neither.
+async fn older(client: &Client) -> Result<bool, McpError> {
+    let health = client.ok("GET", "/v1/health", None).await.map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
+    if !health["version"].is_string() {
+        return Err(unclear("which zesty runs"));
+    }
+    Ok(!health["features"].as_array().is_some_and(|f| f.iter().any(|f| f == "agents_own")))
+}
+
 /// What an older daemon can't refuse beforehand isn't done.
 fn restart() -> CallToolResult {
-    CallToolResult::structured_error(json!({"detail": "nothing was done: the zesty that runs is older than these tools, and can't tell beforehand whether a write would get out by it. It has to be started again: ended where it was started (Control and C in its window, or `zesty-fault-proxy stop` if `zesty-fault-proxy start` had started it), then `zesty-fault-proxy start`. That ends everybody's sessions, so it is for the person: tell them, and don't do it for them"}))
+    CallToolResult::structured_error(json!({"detail": "nothing was done: the zesty that runs is older than these tools, and can't tell beforehand whose that is, or whether a write would get out by it. It has to be started again: ended where it was started (Control and C in its window, or `zesty-fault-proxy stop` if `zesty-fault-proxy start` had started it), then `zesty-fault-proxy start`. That ends everybody's sessions, so it is for the person: tell them, and don't do it for them"}))
 }
 
 /// What an answer is made of, without a value from it. A name may be one, `{"by_account": {"12-3456": {}}}`: those are counted, with what the first
@@ -440,7 +476,7 @@ fn lean(schema: &mut Value) {
 #[tool_router]
 impl FaultProxyMcp {
     pub fn new(client: Client, session: &str) -> Self {
-        Self { client, folder: None, session: Arc::new(Mutex::new(session.to_string())), at: session.to_string(), mine: Default::default() }
+        Self { client, folder: None, session: Arc::new(Mutex::new(session.to_string())), at: session.to_string(), mine: Default::default(), old: false }
     }
 
     /// For an agent's program, which starts it once: also while zesty isn't running.
@@ -703,7 +739,7 @@ impl FaultProxyMcp {
         Ok(result)
     }
 
-    #[tool(description = "End a session: returns its final summary and expectation results, and frees its device for `default`. A `note`: a real write can follow. This connection falls back to `default` if it was using it.", annotations(destructive_hint = true, open_world_hint = false))]
+    #[tool(description = "End a session that an agent made: returns its final summary and expectation results, and frees its device for `default`. A `note`: a real write can follow. This connection falls back to `default` if it was using it.", annotations(destructive_hint = true, open_world_hint = false))]
     async fn session_end(&self, Parameters(p): Parameters<SessionEnd>) -> Result<CallToolResult, McpError> {
         let name = Self::named(&p.name)?;
         if p.har_share == Some(true) && p.har_path.is_none() {
@@ -718,9 +754,17 @@ impl FaultProxyMcp {
         }
         // Its own, by the number: no question. If that one is gone, nothing is ended, and the next call is about another's.
         let made = self.mine().sessions.remove(name);
+        if self.old && made.is_none() {
+            return Ok(restart());
+        }
         let safe = if made.is_some() { None } else { self.if_safe(false).await? };
         // Staged before ending, so a bad path fails while the session still exists; dropped (removed) on any failure.
         let staged = p.har_path.as_deref().map(stage_new).transpose()?;
+        // Ending only waits for what a phone on a bad line had begun, and is refused if that never comes. Switching off closes it.
+        let line = self.mine().lines.remove(name).filter(|_| made.is_some());
+        if let Some(id) = line {
+            let _ = self.client.read("DELETE", &format!("/v1/sessions/{name}/network?id={id}"), None).await; // if that fails, ending says why
+        }
         let query = crate::client::query(&[
             ("har", staged.is_some().then(|| "1".into())),
             ("share", (p.har_share == Some(true)).then(|| "1".into())),
@@ -836,9 +880,71 @@ impl FaultProxyMcp {
         self.api("POST", &format!("{}/flows/{}/cut", self.s(), p.flow), None).await
     }
 
+    #[tool(description = "Make the phone of a session that you made slow, or cut it off for 10 s (`lift`); it ends by itself. The whole phone, over WireGuard only. Arm first. `off` ends an agent's. Without `line`: how it is now. Refused until the person lets agents do that. For one request use `fail`.", annotations(open_world_hint = false))]
+    async fn network(&self, Parameters(p): Parameters<Network>) -> Result<CallToolResult, McpError> {
+        if self.said(SLOW).await?.is_none() {
+            return Ok(restart());
+        }
+        let (here, path) = (self.current(), format!("{}/network", self.s()));
+        let answered = |result: CallToolResult| {
+            let known = result.is_error == Some(true) || result.structured_content.as_ref().is_some_and(|v| v["line"].is_string());
+            known.then_some(result).ok_or_else(|| unclear("how the phone's line is"))
+        };
+        let refused = |detail: String| Ok(CallToolResult::structured_error(json!({"detail": detail})));
+        let by_hand = |words: &str| format!("`zesty-fault-proxy --session {here} network {words}`");
+        let (kind, words) = match p.line {
+            None => return answered(self.api("GET", &path, None).await?),
+            Some(Line::Off) => {
+                // Without a number of its own: whether what is on is an agent's, zesty knows.
+                let id = self.mine().lines.get(&here).copied();
+                let result = answered(self.api("DELETE", &id.map_or(path.clone(), |id| format!("{path}?id={id}")), None).await?)?;
+                if id.is_some_and(|id| result.structured_content.as_ref().is_some_and(|v| v["id"] != id)) {
+                    self.mine().lines.remove(&here); // over: what is on now, if anything, is another's
+                }
+                return Ok(result);
+            }
+            Some(Line::Slow) => ("slow", format!("slow --for {}", p.for_secs.unwrap_or(AGENT_SECS))),
+            Some(Line::Lift) => ("lift", "lift".into()),
+        };
+        if p.for_secs.is_some() && kind == "lift" {
+            return Err(McpError::invalid_params("a lift lasts 10 seconds: leave `for_secs` out", None));
+        }
+        let Some(made) = self.mine().sessions.get(&here).cloned() else {
+            return refused(format!("nothing was changed: session {here} isn't one that you made, and what others use is theirs. Make one for the phone that you test with: session_create with `wireguard_peer`"));
+        };
+        let query = crate::client::query(&[("if_safe", self.if_safe(false).await?), ("instance", Some(made))]);
+        let for_secs = (kind == "slow").then(|| p.for_secs.unwrap_or(AGENT_SECS));
+        let mut result = answered(self.api("POST", &format!("{path}?{query}"), Some(json!({"line": kind, "for_secs": for_secs}).to_string())).await?)?;
+        let Some(v) = &mut result.structured_content else { return Ok(result) };
+        if result.is_error == Some(true) {
+            // zesty decides, and what no permission would mend it has refused before these two.
+            let said = v["detail"].as_str().unwrap_or_default().to_string();
+            let switches: Vec<&str> = [(crate::network::NOT_ALLOWED, SWITCH_SLOW), (crate::network::LEAVE, SWITCH_WRITES)].into_iter().filter(|(why, _)| said.contains(why)).map(|(_, switch)| switch).collect();
+            if !switches.is_empty() {
+                v["detail"] = json!(format!(
+                    "nothing was changed. {said} The whole phone has such a line, and what its other apps send again can arrive twice, such as a payment. That is for the person to decide, who has two ways: to run {} themselves, or to turn on {}. {TELL}",
+                    by_hand(&words), switches.join(", and ")
+                ));
+            }
+            return Ok(result);
+        }
+        self.mine().lines.extend(v["id"].as_u64().map(|id| (here.clone(), id)));
+        v["tell_the_person_now"] = json!(crate::network::HEED.join(" "));
+        if kind == "lift" {
+            v["in_flows"] = json!(crate::network::LIFT_IN_FLOWS);
+        }
+        Ok(result)
+    }
+
     #[tool(description = "Keep this session's JSON answers from now on (sensitive keys masked, the last 50), or stop and drop them. Turning it on returns a `turn`: give it back when you turn it off, so that it stays on for others who asked.", annotations(destructive_hint = true, open_world_hint = false))]
     async fn capture_set(&self, Parameters(p): Parameters<CaptureSet>) -> Result<CallToolResult, McpError> {
+        if self.old && !p.on && p.turn.is_none() {
+            return Ok(restart());
+        }
         let mut result = self.api("POST", &format!("{}/capture", self.s()), Some(json!({"on": p.on, "turn": p.turn}).to_string())).await?;
+        if !p.on && let Some(v) = result.structured_content.as_mut().filter(|v| v["capture_bodies"] == true) {
+            v["note"] = json!("answers are still kept: somebody else asked for it too");
+        }
         if p.on && result.is_error != Some(true) && !self.may(ANSWERS).await?
             && let Some(v) = &mut result.structured_content
         {
@@ -966,6 +1072,9 @@ impl FaultProxyMcp {
         out["summary"] = summary.structured_content.unwrap_or_default();
         out["agents_may_let_writes_through"] = json!(health[WRITES].as_bool());
         out["agents_may_read_answers"] = json!(health[ANSWERS].as_bool());
+        if let Some(may) = health[SLOW].as_bool() {
+            out["agents_may_slow_phones"] = json!(may); // left out by a zesty that knows no bad line
+        }
         if !health[WRITES].is_boolean() || !health[ANSWERS].is_boolean() {
             unknown.insert("agents".into(), json!("This zesty didn't say whether agents may let writes through or read whole answers. One before 0.6 has no switch for it, and tools for agents of that age ask nobody. This server does neither"));
         }
@@ -1011,7 +1120,7 @@ impl FaultProxyMcp {
         Ok(result)
     }
 
-    #[tool(description = "Undo one rule by its id and `arm`, or take back the checks of a name. Refused where a write could reach the real API then, unless the person lets agents do that.", annotations(idempotent_hint = true, open_world_hint = false))]
+    #[tool(description = "Undo one rule by its id and `arm`, or take back the checks of a name: only what an agent made. Refused where a write could reach the real API then, unless the person lets agents do that.", annotations(idempotent_hint = true, open_world_hint = false))]
     async fn rule_disarm(&self, Parameters(p): Parameters<Undo>) -> Result<CallToolResult, McpError> {
         let mut command = String::new();
         let rule = p.id.is_some();
@@ -1029,11 +1138,15 @@ impl FaultProxyMcp {
                     }
                     return told_what_gets_out(gone);
                 }
+                if self.old {
+                    return Ok(restart());
+                }
                 command = format!("zesty-fault-proxy --session {} disarm {id} --anyway", self.current());
                 let safe = self.if_safe(true).await?;
                 format!("rules/{id}?{}", crate::client::query(&[("arm", p.arm.map(|n| n.to_string())), ("if_safe", safe)]))
             }
             (Some(id), None) => return Err(McpError::invalid_params(format!("no armed rule has the id {id:?}"), None)),
+            (None, Some(_)) if self.old => return Ok(restart()),
             (None, Some(name)) => format!("expect?{}", crate::client::query(&[("name", Some(name))])),
             _ => return Err(McpError::invalid_params("give either a rule's `id` or a `check`'s name", None)),
         };
@@ -1044,14 +1157,17 @@ impl FaultProxyMcp {
         Ok(self.guarded(result, "undone", &self.current(), &command).await)
     }
 
-    #[tool(description = "Undo every rule in the session, other people's too: for your own, `rule_disarm` each. Checks stay, unless `checks`. Refused where a write could reach the real API then, unless the person lets agents do that.", annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
+    #[tool(description = "Undo every rule that agents armed in the session, other agents' too: for your own, `rule_disarm` each. `stay`: a person's. Checks stay, unless `checks`. Refused where a write could reach the real API then, unless the person lets agents do that.", annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     async fn rule_disarm_all(&self, Parameters(p): Parameters<UndoAll>) -> Result<CallToolResult, McpError> {
-        if self.older_lets_go().await? {
+        if self.old || self.older_lets_go().await? {
             return Ok(restart());
         }
         let safe = self.if_safe(false).await?;
         let result = told_what_gets_out(self.api("DELETE", &format!("{}/rules?{}", self.s(), crate::client::query(&[("if_safe", safe), ("checks", (p.checks == Some(true)).then(|| "1".into()))])), None).await?)?;
-        let result = self.guarded(result, "undone", &self.current(), &format!("zesty-fault-proxy --session {} disarm --all --anyway", self.current())).await;
+        // Never `--all`: that takes the person's own rules too, and one of those may hold a payment back.
+        let ids: Vec<&str> = result.structured_content.iter().flat_map(|v| v["rules"].as_array()).flatten().filter_map(Value::as_str).collect();
+        let commands = ids.iter().map(|id| format!("zesty-fault-proxy --session {} disarm {id} --anyway", self.current())).collect::<Vec<_>>().join("` and `");
+        let result = self.guarded(result, "undone", &self.current(), &commands).await;
         if result.is_error != Some(true) {
             let here = self.current();
             self.mine().rules.retain(|(session, _), _| *session != here);
@@ -1074,8 +1190,11 @@ impl FaultProxyMcp {
         Ok(result)
     }
 
-    #[tool(description = "Clear recorded flows and counters; keep the rules.", annotations(idempotent_hint = true, open_world_hint = false))]
+    #[tool(description = "Clear recorded flows and counters of a session that an agent made; keep the rules. In any other: `flow_mark`.", annotations(idempotent_hint = true, open_world_hint = false))]
     async fn session_reset(&self) -> Result<CallToolResult, McpError> {
+        if self.old {
+            return Ok(restart());
+        }
         self.api("POST", &format!("{}/reset", self.s()), None).await
     }
 
@@ -1174,7 +1293,7 @@ impl FaultProxyMcp {
         Ok(result)
     }
 
-    #[tool(description = "Look at every check now. `passed` is null without any. With `requests` 0 nothing came that a check could count, so a check for none proves nothing. `unchecked` names what no check sees: tell the person.", annotations(read_only_hint = true, open_world_hint = false))]
+    #[tool(description = "Look at every check now. `passed` is null without any. With `requests` 0 nothing came that a check could count, so a check for none proves nothing. `unchecked` names what no check sees, or that the phone's line was bad on purpose meanwhile: tell the person.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn verify(&self) -> Result<CallToolResult, McpError> {
         let mut result = self.api("POST", &format!("{}/verify", self.s()), None).await?;
         if result.is_error != Some(true)
@@ -1373,10 +1492,16 @@ impl ServerHandler for FaultProxyMcp {
         // Rules it arms stand beside its name.
         let name = context.peer.peer_info().map(|i| i.client_info.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "an agent".into());
         let client = self.folder.as_ref().and_then(|dir| Client::from_env(dir).ok()).unwrap_or_else(|| self.client.clone());
-        let named = Self { client: client.named(name), folder: None, session: self.session.clone(), at: self.session.lock().map(|s| s.clone()).unwrap_or_else(|_| crate::sessions::DEFAULT.into()), mine: self.mine.clone() };
-        let reply = match request.arguments.as_ref().and_then(|a| unknown_argument(tool, a)) {
-            Some(why) => Err(McpError::invalid_params(why, None)),
-            None => router.call(rmcp::handler::server::tool::ToolCallContext::new(&named, request, context)).await,
+        // Whoever only looks takes nothing away: no mark, and no question.
+        let changes = tool.annotations.as_ref().and_then(|a| a.read_only_hint) != Some(true);
+        let old = if changes { older(&client).await } else { Ok(false) };
+        let mut client = client.named(name);
+        client.agent = changes && matches!(old, Ok(false));
+        let named = Self { old: matches!(old, Ok(true)), client, folder: None, session: self.session.clone(), at: self.session.lock().map(|s| s.clone()).unwrap_or_else(|_| crate::sessions::DEFAULT.into()), mine: self.mine.clone() };
+        let reply = match (request.arguments.as_ref().and_then(|a| unknown_argument(tool, a)), old) {
+            (Some(why), _) => Err(McpError::invalid_params(why, None)),
+            (_, Err(e)) => Err(e),
+            _ => router.call(rmcp::handler::server::tool::ToolCallContext::new(&named, request, context)).await,
         };
         Ok(match reply {
             Ok(CallToolResponse::Complete(mut result)) => {
@@ -1520,6 +1645,46 @@ mod tests {
             assert_eq!(seen.lock().unwrap().iter().any(|l| l.starts_with("POST")), sent, "{health}");
             assert!(sent || made.is_error == Some(true) && made.structured_content.unwrap()["detail"].as_str().unwrap().contains("rules[0]"), "{health}");
         }
+    }
+
+    /// Ending alone is refused while a phone that fell asleep has something under way.
+    #[tokio::test]
+    async fn a_session_ends_after_the_line_that_the_agent_made_bad_in_it() {
+        let (addr, seen) = daemon(r#"{"agents_allow_writes":true,"line":"off","ended":"lane","flows":{"total":0},"expectations":[]}"#).await;
+        let mcp = FaultProxyMcp::new(Client::new(addr, "x".into()), "lane");
+        mcp.mine().sessions.insert("lane".into(), "1-1".into());
+        mcp.mine().lines.insert("lane".into(), 7);
+        mcp.session_end(Parameters(serde_json::from_value(json!({"name": "lane"})).unwrap())).await.unwrap();
+        let deletes: Vec<String> = seen.lock().unwrap().iter().filter(|l| l.starts_with("DELETE")).cloned().collect();
+        assert!(deletes.len() == 2 && deletes[0].starts_with("DELETE /v1/sessions/lane/network?id=7 ") && deletes[1].starts_with("DELETE /v1/sessions/lane?"), "{deletes:?}");
+    }
+
+    /// What others use is theirs, whatever a person lets agents do: no request to change it leaves.
+    #[tokio::test]
+    async fn an_agent_only_looks_at_a_phone_that_is_somebody_elses() {
+        let (addr, seen) = daemon(r#"{"agents_allow_writes":true,"agents_read_answers":true,"agents_slow_phones":true,"line":"slow","by":"cli"}"#).await;
+        let mcp = FaultProxyMcp::new(Client::new(addr, "x".into()), "lane");
+        let network = async |args: Value| mcp.network(Parameters(serde_json::from_value(args).unwrap())).await;
+        for args in [json!({"line": "slow"}), json!({"line": "slow", "for_secs": 9}), json!({"line": "lift"})] {
+            let no = network(args).await.unwrap();
+            assert!(no.is_error == Some(true) && no.structured_content.as_ref().unwrap()["detail"].as_str().unwrap().contains("you made"), "{no:?}");
+        }
+        assert!(network(json!({"line": "lift", "for_secs": 9})).await.is_err());
+        assert_eq!(network(json!({})).await.unwrap().structured_content.unwrap()["by"], "cli");
+        assert!(seen.lock().unwrap().iter().all(|l| l.starts_with("GET ")), "{:?}", seen.lock().unwrap());
+    }
+
+    /// After an update the old one runs on until a person restarts it, and refuses with words that help nobody.
+    #[tokio::test]
+    async fn an_agent_hears_that_a_restart_helps_where_the_daemon_knows_no_bad_line() {
+        let (addr, seen) = daemon(r#"{"agents_allow_writes":true,"line":"slow"}"#).await;
+        let mcp = FaultProxyMcp::new(Client::new(addr, "x".into()), "lane");
+        mcp.mine().sessions.insert("lane".into(), "1-1".into());
+        for args in [json!({"line": "slow"}), json!({"line": "lift"}), json!({"line": "off"}), json!({})] {
+            let no = mcp.network(Parameters(serde_json::from_value(args).unwrap())).await.unwrap();
+            assert!(no.is_error == Some(true) && no.structured_content.as_ref().unwrap()["detail"].as_str().unwrap().contains("older than these tools"), "{no:?}");
+        }
+        assert!(seen.lock().unwrap().iter().all(|l| l.starts_with("GET /v1/health ")), "{:?}", seen.lock().unwrap());
     }
 
     #[tokio::test]

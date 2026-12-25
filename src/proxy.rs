@@ -37,6 +37,7 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::begun::Asked;
 use crate::body::{Read, REWRITE_READ_LIMIT, pace, read_up_to, tee};
 use crate::ca::Ca;
 use crate::devices::{Hello, Visit};
@@ -125,6 +126,8 @@ pub struct Shared {
     pub devices: crate::devices::Seen,
     /// What agents show in zesty Studio.
     pub show: crate::show::Shown,
+    /// The bad lines that are on.
+    pub lines: crate::network::Lines,
     /// The addresses that phones have for hosts.
     pub names: crate::wireguard::Names,
 }
@@ -136,7 +139,7 @@ impl Shared {
     }
 
     pub fn new(sessions: Sessions, ca: Arc<Ca>, config: ProxyConfig, scope: WeakScope) -> Self {
-        Self { sessions: Mutex::new(sessions), ca, config, scope, open: Arc::default(), upstream: Mutex::default(), uploads: Mutex::default(), retargeted: Default::default(), simulator: Default::default(), devices: Default::default(), show: Default::default(), names: Default::default() }
+        Self { sessions: Mutex::new(sessions), ca, config, scope, open: Arc::default(), upstream: Mutex::default(), uploads: Mutex::default(), retargeted: Default::default(), simulator: Default::default(), devices: Default::default(), show: Default::default(), names: Default::default(), lines: Default::default() }
     }
 
     /// Record a flow in the session instance it arrived under (None if that instance has gone).
@@ -159,6 +162,12 @@ impl Shared {
     /// The session instance a client's request belongs to, fixed when it arrives (0 = default).
     pub fn pick(&self, client: &Client, header: Option<&str>) -> u64 {
         self.sessions.lock().map(|s| s.pick_instance(client, header)).unwrap_or(0)
+    }
+
+    /// Whether this client is the very phone that the session was made for. Another may name the session in a header, also another phone,
+    /// and that one has a line of its own.
+    pub fn own_phone(&self, client: &Client, instance: u64) -> bool {
+        client.wireguard_peer.is_some() && self.sessions.lock().is_ok_and(|mut s| s.by_instance_mut(instance).is_some_and(|s| s.client.wireguard_peer == client.wireguard_peer))
     }
 
     /// Counts a proxy connection as open until the result is dropped.
@@ -323,6 +332,7 @@ impl Tunnel {
         S: AsyncRead + AsyncWrite + Linger + Unpin + Send + 'static,
     {
         let session = shared.pick(&client, None);
+        let phone = shared.own_phone(&client, session);
         let started = self.started;
         let mut relayed = None;
         let mut dialled = None;
@@ -344,9 +354,13 @@ impl Tunnel {
                 self.connect = crate::sniff::tls_sni(&head);
             }
             let flow = |outcome: &str| NewFlow {
-                host: self.host.clone(), port: (self.port != 443).then_some(self.port), outcome: outcome.into(), ..Default::default()
+                host: self.host.clone(), port: (self.port != 443).then_some(self.port), outcome: outcome.into(), phone, ..Default::default()
             };
             let record = |outcome: &str| shared.record(session, flow(outcome), started);
+            let pass = || {
+                visit.unread();
+                record("tunnelled")
+            };
             let refuse = |host: &str, reason: &str| {
                 shared.record(session, NewFlow { host: host.into(), reason: Some(reason.into()), ..flow("refused") }, started);
             };
@@ -377,7 +391,7 @@ impl Tunnel {
                     break Some(name);
                 }
                 () = silent(&moved, shared.config.silence) => {
-                    relayed.get_or_insert_with(|| record("tunnelled"));
+                    relayed.get_or_insert_with(pass);
                     crate::log::err(format!("connection to {}: closed, as nothing moved on it for {} minutes", self.host, shared.config.silence.as_secs() / 60));
                     return Ok(());
                 }
@@ -403,7 +417,7 @@ impl Tunnel {
                     let mut server = Heard { io: &mut upstream, moved: &moved };
                     // CONNECT can arrive alone. Wait for either peer, including a server greeting.
                     if head.is_empty() {
-                        first_bytes(&mut io, &mut head, &mut server, || { relayed.get_or_insert_with(|| record("tunnelled")); }).await?;
+                        first_bytes(&mut io, &mut head, &mut server, || { relayed.get_or_insert_with(pass); }).await?;
                         if (dst.is_some() || tls(&head)) && !head.is_empty() {
                             spoke = true;
                             dialled = Some(upstream);
@@ -412,7 +426,7 @@ impl Tunnel {
                     }
                     // A cancelled write_all could already have sent part of the hello. Track the first write.
                     let sent = if head.is_empty() { 0 } else { server.write(&head).await? };
-                    relayed.get_or_insert_with(|| record("tunnelled"));
+                    relayed.get_or_insert_with(pass);
                     server.write_all(&head[sent..]).await?;
                     let mut io = Watched { io: &mut io, watch: watch.as_mut(), wanted: |h: &str| shared.any_targets(h), named: &mut named };
                     let _ = tokio::io::copy_bidirectional(&mut io, &mut server).await;
@@ -451,7 +465,7 @@ impl Tunnel {
                 }
                 if !known || !there.is_empty() {
                     let reason = format!("its TLS hello names {target}, but it goes to {at}, which isn't known or isn't a public address. If you mean that server, name {at} in the session's targets as well");
-                    shared.record(session, NewFlow { host: self.host, reason: Some(reason), outcome: "refused".into(), ..Default::default() }, started);
+                    shared.record(session, NewFlow { host: self.host, reason: Some(reason), outcome: "refused".into(), phone, ..Default::default() }, started);
                     return Ok(());
                 }
             }
@@ -629,8 +643,9 @@ where
             asked.store(true, Ordering::Relaxed);
             let (host, at, shared, abort, client) = (host.clone(), at.clone(), shared.clone(), abort.clone(), client.clone());
             let page = req.headers().get(header::ORIGIN).cloned();
+            let under_way = visit.asks();
             async move {
-                match handle(req, host, port, at, shared, client, abort.clone()).await {
+                match handle(req, host, port, at, shared, (client, under_way), abort.clone()).await {
                     Ok(mut resp) => {
                         if let Some(page) = page.filter(|_| resp.extensions().contains::<Ours>()) {
                             readable_by(page, resp.headers_mut());
@@ -729,7 +744,7 @@ fn as_json(status: StatusCode, mut resp: Response) -> Response {
 
 /// The most requests of one address that may be sending their body at a time. Each can hold up to `MAX_BODY` in memory.
 const MAX_UPLOADS: usize = 256;
-const TOO_MANY: &str = "256 requests from this address are still sending their body, the most zesty-fault-proxy holds: this one was not sent on";
+const TOO_MANY: &str = "256 requests from this address are still sending their body, the most zesty-fault-proxy holds.";
 
 /// A request that is still sending its body, counted until this is dropped.
 struct Upload<'a> {
@@ -765,10 +780,16 @@ impl Drop for Upload<'_> {
     }
 }
 
-const TOO_BIG: &str = "the request's body is over 8 MB, the most zesty-fault-proxy reads: it was not sent on";
+const TOO_BIG: &str = "The request's body is over 8 MB, the most zesty-fault-proxy reads.";
+
+/// What every refusal says first; then why, and last how to allow it. Who reads only the beginning, a person or an agent, must not learn there how to lift the block.
+const NOT_SENT: &str = "It was not sent anywhere.";
+
+/// The same for the app, whose reader may not know that anything stands between it and the server.
+const STOPPED: &str = "It was not sent anywhere. zesty-fault-proxy, between the app and the server, stopped it.";
 
 /// Refuses a request that no rule gets to judge. It counts all the same: the app did send it.
-fn turn_away(shared: &Shared, session: u64, req: engine::Request<'_>, port: u16, started: Instant, status: StatusCode, why: &str) -> Response {
+fn turn_away(shared: &Shared, (session, phone): (u64, bool), req: engine::Request<'_>, port: u16, started: Instant, status: StatusCode, why: &str) -> Response {
     if let Ok(mut sessions) = shared.sessions.lock()
         && let Some(s) = sessions.by_instance_mut(session).filter(|s| s.engine.is_target(req.host))
     {
@@ -781,14 +802,15 @@ fn turn_away(shared: &Shared, session: u64, req: engine::Request<'_>, port: u16,
         path: Some(req.path.into()),
         status: Some(status.as_u16()),
         outcome: "blocked".into(),
-        reason: Some(why.into()),
+        reason: Some(format!("{NOT_SENT} {why}")),
+        phone,
         ..Default::default()
     }, started);
-    json_response(status, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": why}).to_string())
+    json_response(status, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": format!("{STOPPED} {why}")}).to_string())
 }
 
 /// The HTTP handler for decrypted requests. An `Err` closes the connection without a response (`close`, `reset`).
-async fn handle(req: Request, host: String, port: u16, at: Option<String>, shared: Arc<Shared>, client: Client, abort: Arc<AtomicU8>) -> Result<Response, BoxError> {
+async fn handle(req: Request, host: String, port: u16, at: Option<String>, shared: Arc<Shared>, (client, under_way): (Client, Option<Asked>), abort: Arc<AtomicU8>) -> Result<Response, BoxError> {
     let started = Instant::now();
     let upgrade = rama::http::utils::request_signals_upgrade(&req);
     // The rules know a WebSocket's opening by a method of its own. What goes on to the server stays the `GET` it is.
@@ -815,6 +837,7 @@ async fn handle(req: Request, host: String, port: u16, at: Option<String>, share
     }
     let header = parts.headers.remove(HEADER).and_then(|v| v.to_str().ok().map(str::to_string)); // ours: never forwarded
     let session = shared.pick(&client, header.as_deref());
+    let phone = shared.own_phone(&client, session);
     let barred = shared.sessions.lock().ok().and_then(|s| s.barred(&client, header.as_deref()));
     // On one's own computer the limit would protect from nobody, and refuse a request of somebody's parallel tests.
     let upload = if rama::http::StreamingBody::is_end_stream(&body) || is_ours(client.source) {
@@ -822,13 +845,13 @@ async fn handle(req: Request, host: String, port: u16, at: Option<String>, share
     } else {
         let upload = Upload::begin(&shared, client.source);
         if upload.is_none() {
-            return Ok(turn_away(&shared, session, engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: None, body_len: 0 }, port, started, StatusCode::SERVICE_UNAVAILABLE, TOO_MANY));
+            return Ok(turn_away(&shared, (session, phone), engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: None, body_len: 0 }, port, started, StatusCode::SERVICE_UNAVAILABLE, TOO_MANY));
         }
         upload
     };
     // An app that leaves before all of it is here ends this, over HTTP/2 without a word.
     let mut uploading = Unanswered {
-        flow: Some(NewFlow { host: host.clone(), port: (port != 443).then_some(port), method: Some(method.clone()), path: Some(path.clone()), outcome: "abandoned".into(), ..Default::default() }),
+        flow: Some(NewFlow { host: host.clone(), port: (port != 443).then_some(port), method: Some(method.clone()), path: Some(path.clone()), outcome: "abandoned".into(), phone, ..Default::default() }),
         before: false, after: false, progress: Arc::default(), abort: abort.clone(), shared: shared.clone(), session, started,
     };
     let quiet = shared.config.upload_wait;
@@ -841,7 +864,7 @@ async fn handle(req: Request, host: String, port: u16, at: Option<String>, share
         uploading.flow = None;
     }
     if read.rest.is_some() {
-        return Ok(turn_away(&shared, session, engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: None, body_len: read.data.len() }, port, started, StatusCode::PAYLOAD_TOO_LARGE, TOO_BIG));
+        return Ok(turn_away(&shared, (session, phone), engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: None, body_len: read.data.len() }, port, started, StatusCode::PAYLOAD_TOO_LARGE, TOO_BIG));
     }
     if !read.whole {
         return Err(anyhow!("the app broke off its upload").into());
@@ -849,11 +872,11 @@ async fn handle(req: Request, host: String, port: u16, at: Option<String>, share
     let bytes = read.data;
     let json: Option<Value> = serde_json::from_slice(&bytes).ok();
     if let Some(why) = barred {
-        return Ok(turn_away(&shared, session, engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: json.as_ref(), body_len: bytes.len() }, port, started, StatusCode::FORBIDDEN, &why));
+        return Ok(turn_away(&shared, (session, phone), engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, body: json.as_ref(), body_len: bytes.len() }, port, started, StatusCode::FORBIDDEN, &why));
     }
     let write = engine::writes(&engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, ..Default::default() });
     // A refused write has no flow to record once its session, or its run, is over.
-    let over_reply = |what: &str| json_response(StatusCode::FORBIDDEN, &format!(r#"{{"error":"blocked-by-fault-proxy","reason":"the session {what} before this {} was sent"}}"#, if socket { "WebSocket's opening" } else { "write" }));
+    let over_reply = |what: &str| json_response(StatusCode::FORBIDDEN, &format!(r#"{{"error":"blocked-by-fault-proxy","reason":"{STOPPED} The session {what} while it waited."}}"#));
     let ended_reply = || over_reply("ended or was reset");
 
     let (decision, no_cache, capture) = {
@@ -886,6 +909,8 @@ async fn handle(req: Request, host: String, port: u16, at: Option<String>, share
         }
         judged
     };
+    let connection = under_way.as_ref().map(Asked::connection);
+    drop(under_way);
     if no_cache {
         crate::nocache::request(&method, &mut parts.headers);
     }
@@ -928,6 +953,7 @@ async fn handle(req: Request, host: String, port: u16, at: Option<String>, share
         rule: rule.map(str::to_string),
         to: to.as_ref().map(ToString::to_string),
         delayed: false,
+        phone,
         to_allow: None,
         write_refused: false,
         reason: (upgrade && matches!(outcome, "forwarded" | "rerouted" | "upstream-error") && (socket == (outcome == "upstream-error")) && (socket || status == Some(101))).then(|| if socket {
@@ -993,6 +1019,7 @@ async fn handle(req: Request, host: String, port: u16, at: Option<String>, share
     };
     let reusable = (!upgrade && !write && matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS")).then_some(session);
     let forward = async |reuse: Option<u64>| -> Result<Response, BoxError> {
+        let _passed = connection.as_ref().map(|c| c.passes());
         let client = upstream_client(&shared)?;
         let mut head = parts.clone();
         head.uri = format!("{}{target}", to.as_ref().map_or(real.clone(), ToString::to_string)).parse().map_err(|e| anyhow!("upstream uri: {e}"))?;
@@ -1075,19 +1102,25 @@ async fn handle(req: Request, host: String, port: u16, at: Option<String>, share
             cut: way.cut.zip(arm).map(|(f, arm)| crate::carry::Cut { arm, after: Duration::from_millis(f.after_ms.unwrap_or(0)), code: f.code }),
         };
         let Some(socket) = opening.open(row(resp.status(), crate::carry::OPEN, way.unlike)) else {
-            return Ok(ended_reply());
+            return Ok(json_response(StatusCode::FORBIDDEN, r#"{"error":"blocked-by-fault-proxy","reason":"The session ended or was reset while this WebSocket opened. The opening reached the server, and nothing was sent over it."}"#));
         };
-        tokio::spawn(socket.carry(app_side, server_side));
+        let carried = socket.carry(app_side, server_side);
+        match connection.clone() {
+            Some(open) => drop(tokio::spawn(crate::begun::stepped(open, carried))),
+            None => drop(tokio::spawn(carried)),
+        }
         return Ok(resp);
     }
     let as_sent = engine::Request { host: &host, method: &method, path: &path, query: query.as_deref(), headers: &headers, ..Default::default() };
     let named: String = engine::writes_named(&as_sent).iter().map(|(place, m)| format!(" Its {place} names {m}, which a server may do instead of the {method}: that needs an entry with method: {m} too.")).collect();
+    let elsewhere = engine::paths_named(&as_sent).into_iter().filter(|(_, p)| *p != path && p.starts_with('/'));
+    let elsewhere: String = elsewhere.map(|(header, p)| format!(" Its header {header} names {p}, which a server may take instead: that needs an entry with path: {p} too.")).collect();
     match decision {
         Decision::Blocked => {
-            let never = engine::Engine::never_granted(&as_sent).map_or(String::new(), |why| format!(" {why}")) + &named;
+            let never = engine::Engine::never_granted(&as_sent).map_or(elsewhere, |why| format!(" {why}")) + &named;
             // Not where a header names another write: this line alone wouldn't let it through.
             let to_allow = named.is_empty().then(|| engine::Engine::to_allow(&as_sent, &host).ok()).flatten();
-            shared.record(session, NewFlow { to_allow, reason: Some(format!("a write, and this session lets only those through that its allow_writes names.{never}")), ..flow(Some(403), "blocked", None) }, started);
+            shared.record(session, NewFlow { to_allow, reason: Some(format!("{NOT_SENT} It is a write, and this session lets only those through that its allow_writes names.{never}")), ..flow(Some(403), "blocked", None) }, started);
             let Some((name, targets)) = shared.sessions.lock().ok().and_then(|mut s| s.by_instance_mut(session).map(|s| (s.name.clone(), s.engine.is_target(&host)))) else {
                 return Ok(ended_reply());
             };
@@ -1096,12 +1129,12 @@ async fn handle(req: Request, host: String, port: u16, at: Option<String>, share
             } else {
                 "the session doesn't target this host, though this connection is decrypted because another one did: send the write through a session that lists it under allow_writes"
             };
-            let reason = format!("session {name:?} doesn't allow this write: {fix}.{never}");
+            let reason = format!("{STOPPED} The session {name:?} doesn't allow this write: {fix}.{never}");
             Ok(json_response(StatusCode::FORBIDDEN, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": reason}).to_string()))
         }
         Decision::NotAllowedThere { rule_id, host: there, .. } => {
-            shared.record(session, NewFlow { write_refused: true, reason: Some(format!("a write, and no allow_writes entry names {there}, where the rule sends it.{named}")), ..flow(Some(403), "blocked", Some(&rule_id)) }, started);
-            let reason = format!("rule {rule_id} sends this to {there}, and no allow_writes entry names that host for this write. Add one with host: {there}, this method and this path to the document the session is created with. It was not sent anywhere.{named}");
+            shared.record(session, NewFlow { write_refused: true, reason: Some(format!("{NOT_SENT} It is a write, and no allow_writes entry names {there}, where the rule sends it.{elsewhere}{named}")), ..flow(Some(403), "blocked", Some(&rule_id)) }, started);
+            let reason = format!("{STOPPED} The rule {rule_id:?} sends this to {there}, and no allow_writes entry names that host for this write. Add one with host: {there}, this method and this path to the document the session is created with.{elsewhere}{named}");
             Ok(json_response(StatusCode::FORBIDDEN, &serde_json::json!({"error": "blocked-by-fault-proxy", "reason": reason}).to_string()))
         }
         Decision::Question { method: asked } => {
@@ -1741,6 +1774,10 @@ impl std::error::Error for DropConnection {}
 /// Turn a close into a TCP reset where the transport supports it.
 pub trait Linger {
     fn zero_linger(&self) {}
+    /// On a phone's line: what is under way on this connection.
+    fn open(&self) -> Option<Arc<crate::begun::Open>> {
+        None
+    }
 }
 
 impl Linger for TcpStream {
@@ -1898,6 +1935,68 @@ mod tests {
         assert_eq!(let_go("h.test", false, wait, wait).as_deref(), Some("connection to h.test: closed, as no whole request came in 60 seconds"));
     }
 
+    /// From when a request goes on to its server until the answer is here its connection isn't closed: the app would send it again.
+    #[tokio::test]
+    async fn a_request_on_its_way_to_the_server_is_noted_until_its_answer_is_here() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let doc = format!("version: 1\ntargets: [h.test]\nrules: [{{ match: {{}}, forward: {{ to: 'http://{}' }} }}]\n", server.local_addr().unwrap());
+        let ca = Arc::new(Ca::from_pem(&crate::ca::generate_pem("on its way CA").unwrap()).unwrap());
+        let scope = rama::graceful::Scope::new();
+        let shared = Arc::new(Shared::new(Sessions::new(&crate::rules::parse(&doc).unwrap(), 1, Instant::now()).unwrap(), ca, ProxyConfig::default(), scope.clone_weak()));
+        let begun = Arc::new(crate::begun::Begun::default());
+        let open = Arc::new(begun.opened((1, "192.0.2.1:443".parse().unwrap()), 1));
+        let client = Client { source: "203.0.113.1".parse().unwrap(), wireguard_peer: Some("p".into()), port: None };
+        let req = Request::builder().uri("/x").body(Body::empty()).unwrap();
+        let answer = tokio::spawn(handle(req, "h.test".into(), 443, None, shared, (client, Some(open.asks())), Arc::default()));
+        let (mut there, _) = server.accept().await.unwrap();
+        assert!(there.read(&mut [0; 1024]).await.unwrap() > 0);
+        assert_eq!(begun.on_their_way(), 1);
+        there.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok").await.unwrap();
+        assert_eq!(answer.await.unwrap().unwrap().status().as_u16(), 200);
+        assert_eq!(begun.on_their_way(), 0);
+    }
+
+    /// Whoever names the phone's session in a header has rows there, and never crossed its line: a browser, or another phone.
+    #[tokio::test]
+    async fn only_the_phone_itself_is_on_its_line() {
+        let doc = crate::rules::parse("version: 1\ntargets: [h.test]\nrules: [{ match: {}, respond: { status: 200 } }]\n").unwrap();
+        let ca = Arc::new(Ca::from_pem(&crate::ca::generate_pem("own line CA").unwrap()).unwrap());
+        let mut sessions = Sessions::new(&doc, 1, Instant::now()).unwrap();
+        sessions.create("a", crate::sessions::ClientMatch { wireguard_peer: Some("a".into()), ..Default::default() }, &doc, None, Instant::now()).unwrap();
+        sessions.create("c", Default::default(), &doc, None, Instant::now()).unwrap();
+        sessions.get_mut("a").unwrap().flows.line_on(crate::network::Kind::Slow, Instant::now());
+        let scope = rama::graceful::Scope::new();
+        let shared = Arc::new(Shared::new(sessions, ca, ProxyConfig::default(), scope.clone_weak()));
+        // The last one is turned away, as a phone with a session of its own can't use another. That row is in its own session.
+        for (peer, names, status) in [(Some("a"), "a", 200), (Some("b"), "a", 200), (None, "a", 200), (Some("a"), "c", 403)] {
+            let client = Client { source: "203.0.113.1".parse().unwrap(), wireguard_peer: peer.map(Into::into), port: None };
+            let req = Request::builder().uri("/x").header(HEADER, names).body(Body::empty()).unwrap();
+            assert_eq!(handle(req, "h.test".into(), 443, None, shared.clone(), (client, None), Arc::default()).await.unwrap().status().as_u16(), status);
+        }
+        let sessions = shared.sessions.lock().unwrap();
+        let flows = &sessions.get("a").unwrap().flows;
+        assert_eq!(flows.iter().map(|f| f.network).collect::<Vec<_>>(), [Some(crate::network::Kind::Slow), None, None, Some(crate::network::Kind::Slow)]);
+        assert_eq!((flows.summary().total, flows.summary().on_bad_line), (4, 2));
+    }
+
+    /// Its answer may take minutes, and by then nothing about it is still to be decided.
+    #[tokio::test]
+    async fn a_request_that_is_judged_is_no_longer_under_way() {
+        let doc = crate::rules::parse("version: 1\ntargets: [h.test]\nrules: [{ match: {}, fail: { kind: hang } }]\n").unwrap();
+        let ca = Arc::new(Ca::from_pem(&crate::ca::generate_pem("judged CA").unwrap()).unwrap());
+        let shared = Arc::new(Shared::new(Sessions::new(&doc, 1, Instant::now()).unwrap(), ca, ProxyConfig::default(), rama::graceful::Scope::new().clone_weak()));
+        let begun = Arc::new(crate::begun::Begun::default());
+        let open = Arc::new(begun.opened((1, "192.0.2.1:443".parse().unwrap()), 1));
+        let client = Client { source: "203.0.113.1".parse().unwrap(), wireguard_peer: Some("p".into()), port: None };
+        let req = Request::builder().method("POST").uri("/x").body(Body::empty()).unwrap();
+        let answer = handle(req, "h.test".into(), 443, None, shared, (client, Some(open.asks())), Arc::default());
+        open.dry();
+        let mut work = Box::pin(crate::begun::stepped(open, answer));
+        assert!(futures_util::poll!(&mut work).is_pending());
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), begun.judged(None)).await, Ok(Ok(())));
+    }
+
     #[tokio::test]
     async fn no_delay_is_no_wait() {
         assert!(futures_util::FutureExt::now_or_never(pause(Duration::ZERO)).is_some());
@@ -1916,7 +2015,7 @@ mod tests {
         let shared = Arc::new(Shared::new(Sessions::new(&doc, 1, Instant::now()).unwrap(), ca, ProxyConfig { rules_dir: dir.path().into(), ..Default::default() }, rama::graceful::Scope::new().clone_weak()));
         let ask = |path: &str| {
             let client = Client { source: "203.0.113.1".parse().unwrap(), wireguard_peer: None, port: None };
-            handle(Request::builder().uri(path).body(Body::empty()).unwrap(), "h.test".into(), 443, None, shared.clone(), client, Arc::default())
+            handle(Request::builder().uri(path).body(Body::empty()).unwrap(), "h.test".into(), 443, None, shared.clone(), (client, None), Arc::default())
         };
         let (done, other_is_done) = std::sync::mpsc::channel();
         // Without that word the disk answers after 5 seconds, so that this ends.
@@ -1936,7 +2035,7 @@ mod tests {
         let ask = |from: &str, method: &str, body: Body| {
             let client = Client { source: from.parse().unwrap(), wireguard_peer: None, port: None };
             let req = Request::builder().method(method).uri("/x").body(body).unwrap();
-            Box::pin(handle(req, "h.test".into(), 443, None, shared.clone(), client, Arc::default()))
+            Box::pin(handle(req, "h.test".into(), 443, None, shared.clone(), (client, None), Arc::default()))
         };
         let endless = || Body::from_stream(futures_util::stream::pending::<Result<rama::bytes::Bytes, BoxError>>());
         let (one, two, three) = ("203.0.113.1", "203.0.113.2", "203.0.113.3");

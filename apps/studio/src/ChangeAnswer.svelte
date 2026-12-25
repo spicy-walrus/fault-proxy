@@ -5,6 +5,7 @@
   import type { Armed, Check, Problem } from "./fault.ts";
   import Icon from "./Icon.svelte";
   import { STATUSES } from "./flows.ts";
+  import { alter } from "./waits.svelte.ts";
 
   interface Props {
     /** One that can be changed. It gives way to a newer one while there is nothing to edit. */
@@ -117,7 +118,7 @@
     trouble = "";
     try {
       const [flow, change] = [target.id, $state.snapshot(wanted)];
-      const arm = () => invoke<Armed>("change", { session, flow, change });
+      const arm = () => alter<Armed>("change", { session, flow, change });
       onarmed(await arm(), arm);
     } catch (why) {
       trouble = refusal((why as NotChanged)?.why ? (why as NotChanged) : { why: "refused" });
@@ -234,7 +235,7 @@
     min-height: 110px;
     box-sizing: border-box;
     width: 100%;
-    border: 1px solid var(--line);
+    border: 1px solid var(--muted);
     border-radius: 8px;
     padding: 8px 12px;
     resize: none;
@@ -246,7 +247,7 @@
   .will {
     display: grid;
     gap: 8px;
-    border-left: 3px solid var(--brand);
+    border-left: 3px solid var(--edge);
     padding-left: 12px;
     overflow-wrap: anywhere;
   }

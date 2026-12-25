@@ -279,6 +279,8 @@ export type Reached = "not_sent" | "sent" | "answered";
  * Who closed it, or broke it off.
  */
 export type WebSocketClosedBy = "app" | "server" | "rule" | "hand" | "block" | "session" | "silence" | "daemon";
+export type BadLine = "slow" | "lift";
+export type Now = ("off" | "slow" | "lift") | "ending";
 /**
  * One event of `flows/stream`: `event` is the SSE event name and `data` its JSON.
  */
@@ -334,6 +336,7 @@ export interface ControlReplies {
   ChangeReply?: ChangeReply;
   CaptureReply?: CaptureReply;
   FailReply?: FailReply;
+  NetworkReply?: NetworkReply;
   SessionsReply?: SessionsReply;
   SessionReply?: SessionReply;
   RulesReply?: RulesReply;
@@ -408,6 +411,10 @@ export interface Flow {
    * For a write or a WebSocket that was blocked: the line of a rules file that lets the app send there, for a new session. Absent when none can.
    */
   to_allow?: string;
+  /**
+   * The phone's line was bad on purpose, or ending, at some moment while this went on. Not that it was slowed by it: nobody can tell that.
+   */
+  network?: BadLine | null;
   /**
    * For a streamed body: the milliseconds spent sending it, after the headers (the rest of `duration_ms`).
    */
@@ -521,6 +528,23 @@ export interface FailMatching {
   count: number;
   of: number;
 }
+export interface NetworkReply {
+  line: Now;
+  /**
+   * The number of the line that is on or ending: with it, whoever switched it on ends no other (`DELETE ...?id=`).
+   */
+  id?: number;
+  left_secs?: number;
+  /**
+   * Who switched it on, as they call themselves: a label, no proof. Absent: nobody said, or it is off.
+   */
+  by?: string;
+  /**
+   * The last `lift`, or a line that an agent had made bad, was over before its time: after how long, and by whom.
+   */
+  ended_early?: string;
+  warnings?: string[];
+}
 export interface SessionsReply {
   sessions: SessionInfo[];
 }
@@ -557,6 +581,10 @@ export interface SessionInfo {
    * Who made a session that lets writes through, as they call themselves: a label, no proof. Absent: nobody said.
    */
   allowed_by?: string;
+  /**
+   * An agent made it, over MCP. Agents reset and end only such.
+   */
+  agent?: boolean;
   /**
    * Another number than before: its rules or their counts have changed. Not for one whose `window_ms` runs out.
    */
@@ -616,6 +644,10 @@ export interface RuleStatus {
    */
   by?: string;
   /**
+   * An agent armed it, over MCP. Agents undo only such.
+   */
+  agent?: boolean;
+  /**
    * It does nothing any more: its `times` are used up, or its `window_ms` is over.
    */
   spent?: boolean;
@@ -641,6 +673,10 @@ export interface ExpectationResult {
         max: number | null;
       };
   passed: boolean;
+  /**
+   * An agent added it, over MCP.
+   */
+  agent?: boolean;
 }
 export interface RulesReply {
   rules: ArmedRule[];
@@ -659,6 +695,10 @@ export interface ArmedRule {
    * Who armed it, as they call themselves: only a label. Absent when unknown.
    */
   by?: string;
+  /**
+   * An agent armed it, over MCP. Agents undo only such.
+   */
+  agent?: boolean;
   /**
    * It does nothing any more: its `times` are used up, or its `window_ms` is over.
    */
@@ -722,6 +762,10 @@ export interface Problem {
   title: string;
   status: number;
   detail: string;
+  /**
+   * With a 409: nothing was changed, as so many connections of a phone on a bad line still have something under way.
+   */
+  busy?: number;
 }
 export interface HealthReply {
   version: string;
@@ -751,6 +795,10 @@ export interface HealthReply {
    */
   agents_read_answers: boolean;
   /**
+   * Whether agents may make the line of a phone bad: the same way.
+   */
+  agents_slow_phones: boolean;
+  /**
    * The label `serve --started-by` was given; `cli` without one, `start` for one that `zesty-fault-proxy start` started.
    */
   started_by: string;
@@ -775,6 +823,10 @@ export interface HealthReply {
    * isn't only a read. Empty doesn't mean nobody needs the daemon.
    */
   active_sessions: string[];
+  /**
+   * The sessions whose phone has a bad line now, on purpose: `/v1/sessions/{id}/network`.
+   */
+  bad_lines: string[];
 }
 /**
  * What the rules armed now would do with a flow's request (`flows/{flow}/explain`).
@@ -846,6 +898,10 @@ export interface Summary {
   by_rule: {
     [k: string]: number;
   };
+  /**
+   * The requests of `total` that have a `network`: the phone's line was bad on purpose meanwhile.
+   */
+  on_bad_line: number;
 }
 export interface RunReceipt {
   id: string;
@@ -865,7 +921,8 @@ export interface VerifyReply {
    */
   requests: number;
   /**
-   * What the verdict says nothing of: messages that the app sent over WebSockets it was allowed.
+   * What to know beside the verdict: messages that the app sent over WebSockets it was allowed, which no expectation checks, and for how
+   * long the phone's line was bad on purpose in this run.
    */
   unchecked?: string;
 }
@@ -894,6 +951,14 @@ export interface RunHeader {
    * WebSockets over which the app sent something it was allowed to. No check sees that, so a `pass` says nothing of it.
    */
   talked?: number;
+  /**
+   * The requests during which the phone's line was bad on purpose. Runs from before 0.7 don't say.
+   */
+  on_bad_line?: number;
+  /**
+   * For how many seconds of the run the phone's line was bad on purpose. Absent: never, or a run from before 0.7.
+   */
+  bad_line_secs?: number;
 }
 export interface SavedRun {
   header: RunHeader;
@@ -933,6 +998,10 @@ export interface SavedCheck {
   within_ms: number | null;
   count: number;
   passed: boolean;
+  /**
+   * An agent added it, over MCP. Runs from before 0.7 don't say.
+   */
+  agent?: boolean;
 }
 export interface SavedFlow {
   id: number;
@@ -952,6 +1021,10 @@ export interface SavedFlow {
    */
   rule: number | null;
   duration_ms: number;
+  /**
+   * The phone's line was bad on purpose meanwhile. Runs from before 0.7 don't say.
+   */
+  network?: BadLine | null;
   /**
    * For a WebSocket that is over. No check sees its messages, so this alone shows that the app sent any.
    */
@@ -1015,6 +1088,10 @@ export interface Device {
    * This phone has not connected since the daemon started, and its settings as saved here lead to an address this machine doesn't have.
    */
   old_address?: OldAddress | null;
+  /**
+   * This phone's line is bad on purpose, or ending. Absent: it isn't, or the daemon is older and doesn't say.
+   */
+  network?: NetworkReply | null;
 }
 /**
  * A request that was read inside TLS: the app that sent it accepted our certificate for this host.

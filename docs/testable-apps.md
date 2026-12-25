@@ -63,6 +63,7 @@ For a real phone that should send everything (even apps that ignore the Wi-Fi pr
 1. `zesty-fault-proxy wg peer add pixel --endpoint <this Mac's LAN IP>` prints a QR code and writes a `.conf`.
    One peer per phone: two phones on one config can't be told apart. A phone added or removed while the daemon runs is let in or put out within a second.
 2. Import it into the phone's WireGuard app (scan the QR), and run `zesty-fault-proxy start --wireguard --target api.example.com`, with your own hosts.
+   Does it run already? Then `zesty-fault-proxy stop` first: a running one takes no new options, and `start` only says so. Its hosts, sessions and rules are forgotten, so name all your hosts again.
    Named there, they are read from the first moment: after a restart the phone is back before its session is, and its writes would be real until then.
 3. `zesty-fault-proxy session new pixel --peer pixel --rules app.yaml`: the session follows the peer, not a port.
 4. Turn the tunnel on, open `http://10.66.0.1/ca.crt` to get the CA, and trust it (Android above, iOS below).
@@ -84,6 +85,7 @@ What is different for the phone while the tunnel is on:
 - **Each host has an address of its own,** such as `198.18.4.7`, which only zesty-fault-proxy knows. So an app that sends requests for several hosts on one connection, if they share an address, keeps yours apart.
   After zesty-fault-proxy has restarted, an app may still try the old one. It is `refused` then, until the app looks the host up again: 10 and 16 seconds on two phones.
   An app that looks names up over HTTPS by itself, or connects to an IP address, isn't kept apart: with such an app, name all hosts of the company, `--target '*.example.com'`.
+- **After zesty-fault-proxy has restarted, the phone has no network until about 15 seconds after it next sends something.** Only then does WireGuard ask for a new connection. A phone that lay still seems to need longer.
 - **A target's plain `http://` is closed.** Use `https`. So is another host's connection once a request on it names a target.
 - **No `HTTPS` DNS records,** so apps don't use Encrypted Client Hello, which hides the host's name. An app that looks names up over HTTPS
   by itself can still use it. If `flows` shows `cloudflare-ech.com` and not your host, that is why: turn off secure DNS in that app.

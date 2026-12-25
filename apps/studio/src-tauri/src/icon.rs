@@ -19,7 +19,8 @@ use crate::last::{Last, hung_up, say};
 use crate::lines::{Fault, Line, Now, Press, Zesty, is_agent, lines};
 use crate::picture::{Happens, Picture};
 use crate::settings::{PLAIN, Settings};
-use crate::{Faults, Problem, Read, begin};
+use crate::worn::Worn;
+use crate::{BadLine, Faults, Problem, Read, begin};
 
 /// Managed once the icon is there: without it an app with no window could not be reached.
 pub struct There;
@@ -126,7 +127,7 @@ pub fn pressed(app: &tauri::AppHandle, id: &str) -> bool {
             }
             app.state::<Icon>().stale.store(true, Ordering::Relaxed);
         }
-        Press::Start | Press::Again | Press::Undo { .. } | Press::AgentsOff(_) => {
+        Press::Start | Press::Again | Press::Undo { .. } | Press::EndLine { .. } | Press::AgentsOff(_) => {
             let (app, id) = (app.clone(), id.to_string());
             tauri::async_runtime::spawn(async move {
                 // Whatever isn't plainly done is asked, or told, in the window.
@@ -170,6 +171,8 @@ async fn act(app: &tauri::AppHandle, press: Press<'_>) -> Option<String> {
             let stays = if own { crate::undo_in(&client, &faults, rule, false).await } else { crate::disarm_in(&client, session, rule, arm, false).await };
             sheet(matches!(stays, Ok(None) | Err(Problem::Ended)))
         }
+        // One that isn't over yet stands in the menu as ending.
+        Press::EndLine { session, id } => sheet(crate::end_line_in(&client, session, id).await.is_ok()),
         Press::AgentsOff(id) => {
             let why = crate::let_agents_in(&client, id, false).await.unwrap_or_else(|_| "zesty didn’t answer, so agents may still be allowed what you switched off. Look under “Running”.".into());
             // macOS has taken the check mark away by itself: the menu is made anew, as zesty says it is.
@@ -183,9 +186,9 @@ async fn act(app: &tauri::AppHandle, press: Press<'_>) -> Option<String> {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Shows {
     Calm,
-    /// How many faults, in every session, whoever armed them.
+    /// How many faults and bad lines, in every session, whoever they are from.
     Armed(u64),
-    /// Anybody on the network can use it. So many faults are armed.
+    /// Anybody on the network can use it. So many faults and bad lines there are.
     Open(u64),
     /// Nothing listens at zesty's address.
     Off,
@@ -263,13 +266,18 @@ impl Seen {
             return (Shows::Unknown, format!("{}zesty reads nothing yet: what gets through is real", if open { "Anybody on this network can use it, and " } else { "" }));
         }
         let Some(armed) = sessions.iter().map(|s| s["armed"].as_u64()).sum::<Option<u64>>() else { return (Shows::Unknown, "zesty didn’t say what is armed".into()) };
-        let words = match armed {
-            0 => "Nothing is armed".into(),
-            1 => "1 fault is armed".into(),
-            n => format!("{n} faults are armed"),
+        let lines = got.as_ref().ok().and_then(|v| v["bad_lines"].as_array()).map_or(0, |all| all.len() as u64);
+        let faults = if armed == 1 { "1 fault is armed".into() } else { format!("{armed} faults are armed") };
+        let phones = if lines == 1 { "a phone’s line is bad on purpose".into() } else { format!("the lines of {lines} phones are bad on purpose") };
+        let words = match (armed, lines) {
+            (0, 0) => "Nothing is armed".into(),
+            (_, 0) => faults,
+            (0, _) => format!("Nothing is armed, but {phones}"),
+            _ => format!("{faults}, and {phones}"),
         };
-        match armed {
-            _ if open => (Shows::Open(armed), format!("Anybody on this network can use zesty. {words}")),
+        // Both are something wrong on purpose, so they look the same. The words and the menu say which it is.
+        match armed + lines {
+            _ if open => (Shows::Open(armed + lines), format!("Anybody on this network can use zesty. {words}")),
             0 => (Shows::Calm, words),
             n => (Shows::Armed(n), words),
         }
@@ -284,7 +292,7 @@ async fn ask(client: &Client, limit: Duration) -> Result<Value, Shows> {
         _ => Err(Shows::Unknown),
     };
     let (health, list) = (get("/v1/health").await?, get("/v1/sessions").await?);
-    Ok(json!({"version": health["version"], "proxy": health["proxy"], "agents": crate::agents_may(&health).filter(|(_, on)| *on).map(|(id, _)| id).collect::<Vec<_>>(), "sessions": list["sessions"]}))
+    Ok(json!({"version": health["version"], "proxy": health["proxy"], "bad_lines": health["bad_lines"], "agents": crate::agents_may(&health).filter(|(_, on)| *on).map(|(id, _)| id).collect::<Vec<_>>(), "sessions": list["sessions"]}))
 }
 
 /// For each question of a look: a session that hangs hides nothing that is known of another.
@@ -344,29 +352,47 @@ fn let_through(sessions: &[Value]) -> (Vec<(String, String)>, bool) {
 
 /// What agents have armed and let through, as they call themselves.
 fn by_agents(faults: &[Fault], sessions: &[Value]) -> BTreeSet<String> {
-    let through = sessions.iter().filter(|s| s["allowed_by"].as_str().is_some_and(is_agent)).map(|s| format!("through {} {}", s["name"], s["started_ms"]));
+    let through = sessions.iter().filter(|s| s["allowed_by"].as_str().is_some_and(|by| s["agent"] == true || is_agent(by))).map(|s| format!("through {} {}", s["name"], s["started_ms"]));
     faults.iter().filter_map(Fault::by_agent).chain(through).collect()
 }
 
-/// Whether the menu bar is dark: it goes by the picture behind it, not by the system's setting.
-/// shortcut: one answer for all screens, so the wires may be hard to see where bars differ; draw in an NSImage's own handler if somebody meets it.
+/// The picture for every menu bar. Each screen has one of its own, light or dark by what lies behind it and not by the system's setting, and macOS draws
+/// the icon for each: so which of the two it needs is asked only then.
 #[cfg(target_os = "macos")]
-fn dark(tray: &TrayIcon) -> Option<bool> {
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::NSAppearanceCustomization as _;
-    let asked = tray.with_inner_tray_icon(|tray| Some(tray.ns_status_item()?.button(MainThreadMarker::new()?)?.effectiveAppearance().name().to_string().contains("Dark")));
-    asked.ok().flatten()
+fn for_each_bar(picture: Picture) -> Option<objc2::rc::Retained<objc2_app_kit::NSImage>> {
+    use objc2::{AnyThread as _, runtime::Bool};
+    use objc2_app_kit::{NSAppearance, NSImage};
+    use objc2_foundation::{NSData, NSRect, NSSize};
+    let on = |dark| NSImage::initWithData(NSImage::alloc(), &NSData::from_vec(Picture { dark: Some(dark), ..picture }.png()?));
+    let (light, dark) = (on(false)?, on(true)?);
+    let draw = block2::RcBlock::new(move |place: NSRect| {
+        let bar = NSAppearance::currentDrawingAppearance().name().to_string();
+        if bar.contains("Dark") { dark.drawInRect(place) } else { light.drawInRect(place) }
+        Bool::YES
+    });
+    let image = NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(22.0, 22.0), false, &draw);
+    image.setTemplate(picture.templated());
+    Some(image)
+}
+
+#[cfg(target_os = "macos")]
+fn hang(tray: &TrayIcon, picture: Picture) -> bool {
+    let hung = tray.with_inner_tray_icon(move |tray| {
+        let button = tray.ns_status_item()?.button(objc2::MainThreadMarker::new()?)?;
+        button.setImage(Some(&*for_each_bar(picture)?));
+        Some(())
+    });
+    matches!(hung, Ok(Some(())))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn dark(_: &TrayIcon) -> Option<bool> {
-    None
+fn hang(tray: &TrayIcon, picture: Picture) -> bool {
+    tray.set_icon(Some(picture.drawn())).is_ok()
 }
 
 /// Whether the menu bar has taken it.
 fn paint(tray: &TrayIcon, picture: Picture, words: &str) -> bool {
-    let icon = Some(picture.drawn());
-    let icon = if picture.templated() { tray.set_icon_templated(icon) } else { tray.set_icon(icon) };
+    let hung = hang(tray, picture);
     let title = tray.set_title(match picture.shows {
         Shows::Armed(n) | Shows::Open(n @ 1..) => Some(n.to_string()),
         Shows::Unknown => Some("?".into()),
@@ -374,7 +400,7 @@ fn paint(tray: &TrayIcon, picture: Picture, words: &str) -> bool {
     });
     let news = picture.news();
     let words = if news.is_empty() { words.into() } else { format!("{words}. {news}") };
-    icon.and(title).and(tray.set_tooltip(Some(words))).is_ok()
+    hung && title.and(tray.set_tooltip(Some(words))).is_ok()
 }
 
 async fn devices(client: &Client) -> Vec<Value> {
@@ -435,7 +461,7 @@ fn millis() -> u64 {
 /// It asks by itself, once a second: the page's clock runs slowly while its window is hidden.
 pub fn show(app: &tauri::AppHandle) -> tauri::Result<()> {
     app.manage(Icon::default());
-    let tray = TrayIconBuilder::with_id("zesty").icon_templated(Picture { shows: Shows::Unknown, event: None, agent: false, dark: None, plain: false }.drawn())
+    let tray = TrayIconBuilder::with_id("zesty").icon_templated(Picture { shows: Shows::Unknown, event: None, agent: false, dark: None, plain: false, brand: [0; 3] }.drawn())
         // Any press on it opens the menu.
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click { button_state: MouseButtonState::Down, .. } = event {
@@ -466,13 +492,13 @@ pub fn show(app: &tauri::AppHandle) -> tauri::Result<()> {
             let now = Some((shows, words.clone()));
             app.state::<Icon>().now().clone_from(&now);
             let plain = app.state::<Settings>().list().iter().any(|s| s.id == PLAIN && s.on == Some(true));
-            let dark = dark(&tray);
+            let brand = app.state::<Worn>().brand();
             let mut draw = |event| {
                 let icon = app.state::<Icon>();
                 if icon.front.load(Ordering::Relaxed) {
                     icon.agent.store(false, Ordering::Relaxed);
                 }
-                let picture = Picture { shows, event, agent: icon.agent.load(Ordering::Relaxed), dark, plain };
+                let picture = Picture { shows, event, agent: icon.agent.load(Ordering::Relaxed), dark: None, plain, brand };
                 if drawn_as.as_ref() != Some(&(picture, words.clone())) {
                     drawn_as = paint(&tray, picture, &words).then(|| (picture, words.clone()));
                 }
@@ -483,13 +509,15 @@ pub fn show(app: &tauri::AppHandle) -> tauri::Result<()> {
             let sessions = got.as_ref().ok().and_then(|v| v["sessions"].as_array()).cloned().unwrap_or_default();
             let (faults, silent) = known.armed.look(&client, &sessions, LIMIT).await;
             let did = known.last.look(&client, &sessions, LIMIT).await;
-            // Who is called what, and who hung up: every fifth time is enough.
+            // Who is called what, and who hung up: every fifth time is enough. How long a line stays bad, each time.
             let time = millis();
-            if zesty == Zesty::Runs && known.turn == 0 {
+            let line = got.as_ref().is_ok_and(|v| v["bad_lines"].as_array().is_some_and(|all| !all.is_empty()));
+            if zesty == Zesty::Runs && (known.turn == 0 || line) {
                 (known.places, known.placed) = (tokio::time::timeout(LIMIT, devices(&client)).await.unwrap_or_default(), time);
             }
             known.turn = (known.turn + 1) % 5;
             let hung = hung_up(&known.places, known.placed);
+            let bad: Vec<BadLine> = known.places.iter().filter(|_| line).filter_map(BadLine::of).collect();
             event = known.happens.event(known.last.newest(), time);
             if zesty == Zesty::Runs && known.happens.agent(by_agents(&faults, &sessions), silent.is_empty()) {
                 app.state::<Icon>().agent.store(true, Ordering::Relaxed);
@@ -501,7 +529,7 @@ pub fn show(app: &tauri::AppHandle) -> tauri::Result<()> {
             let agents: Vec<&str> = may["agents"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             let version = got.ok().and_then(|v| v["version"].as_str().map(|v| format!("{v}{} ", if v.starts_with("0.") { " beta" } else { "" }))).unwrap_or_default();
             let which = format!("zesty {version}at {}", client.addr);
-            let menu = lines(&Now { zesty, which: &which, words: &words, news: &news, read: &read, lost: &lost, armed: &faults, last: &did, silent: &silent, settings: &app.state::<Settings>().list(), through: &through, all_said, agents: &agents });
+            let menu = lines(&Now { zesty, which: &which, words: &words, news: &news, read: &read, lost: &lost, armed: &faults, bad: &bad, last: &did, silent: &silent, settings: &app.state::<Settings>().list(), through: &through, all_said, agents: &agents });
             let icon = app.state::<Icon>();
             if icon.stale.swap(false, Ordering::Relaxed) {
                 was = None;
@@ -576,11 +604,45 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    #[allow(deprecated)] // `lockFocus`: a canvas in memory, without anything on a screen
+    fn each_menu_bar_gets_the_picture_that_is_seen_on_it() {
+        use objc2::AnyThread as _;
+        use objc2_app_kit::{NSAppearance, NSImage};
+        use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+        let picture = Picture { shows: Shows::Open(0), event: None, agent: false, dark: None, plain: false, brand: [139, 209, 47] };
+        let image = for_each_bar(picture).unwrap();
+        // What macOS does for a bar: the one image, drawn under that bar's look.
+        let drawn = |look: &str| {
+            let look = NSAppearance::appearanceNamed(&NSString::from_str(look)).unwrap();
+            let got = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let (image, into) = (image.clone(), got.clone());
+            look.performAsCurrentDrawingAppearance(&block2::RcBlock::new(move || {
+                let (all, canvas) = (NSSize::new(22.0, 22.0), NSImage::initWithSize(NSImage::alloc(), NSSize::new(22.0, 22.0)));
+                canvas.lockFocus();
+                image.drawInRect(NSRect::new(NSPoint::new(0.0, 0.0), all));
+                canvas.unlockFocus();
+                *into.borrow_mut() = canvas.TIFFRepresentation().unwrap().to_vec();
+            }));
+            got.take()
+        };
+        let (light, dark) = (drawn("NSAppearanceNameAqua"), drawn("NSAppearanceNameDarkAqua"));
+        assert!(light != dark, "one image, two bars");
+        assert_eq!((drawn("NSAppearanceNameVibrantLight"), drawn("NSAppearanceNameVibrantDark")), (light.clone(), dark.clone()), "the names that a bar has");
+        assert_eq!(drawn("NSAppearanceNameAqua"), light, "asked anew each time");
+        assert!(!image.isTemplate() && for_each_bar(Picture { shows: Shows::Unknown, ..picture }).unwrap().isTemplate(), "what macOS colours by itself");
+    }
+
+    #[test]
     fn it_knows_what_agents_did_from_what_people_and_scripts_did() {
         let rule = |arm: u64, by: Value| Fault::of("default", &json!({"id": "r", "arm": arm, "by": by})).unwrap();
         let faults = [rule(1, json!("claude-code")), rule(2, json!("command line")), rule(3, json!(crate::NAME)), rule(4, json!("npm")), rule(5, json!("rules file")), rule(6, Value::Null)];
         let sessions = [json!({"name": "lane", "started_ms": 7, "allowed_by": "codex"}), json!({"name": "mine", "started_ms": 8, "allowed_by": "command line"}), json!({"name": "default"})];
         assert_eq!(by_agents(&faults, &sessions).into_iter().collect::<Vec<_>>(), ["armed 1", "through \"lane\" 7"]);
+        // zesty's own mark counts whatever the agent calls itself. Without it the name still does: tools from before 0.7 send none.
+        let marked = |arm: u64, by: Value| Fault::of("default", &json!({"id": "r", "arm": arm, "by": by, "agent": true})).unwrap();
+        let sessions = [json!({"name": "lane", "started_ms": 7, "allowed_by": "npm", "agent": true}), json!({"name": "calm", "started_ms": 9, "agent": true})];
+        assert_eq!(by_agents(&[marked(1, json!("command line")), marked(2, Value::Null)], &sessions).into_iter().collect::<Vec<_>>(), ["armed 1", "armed 2", "through \"lane\" 7"]);
     }
 
     #[test]
@@ -588,6 +650,21 @@ mod tests {
         let mut seen = Seen::default();
         assert_eq!(seen.look(&lives(1, &[("default", &["a.test"], 0)]), false), (Shows::Calm, "Nothing is armed".into()));
         assert_eq!(seen.look(&lives(1, &[("default", &["a.test"], 1), ("phone", &["a.test"], 2)]), false), (Shows::Armed(3), "3 faults are armed".into()));
+    }
+
+    #[test]
+    fn a_bad_line_looks_like_an_armed_fault_and_is_told_in_words() {
+        let look = |armed: u64, bad: &[&str], proxy: &str| {
+            let mut got = lives(1, &[("default", &["a.test"], armed)]).unwrap();
+            (got["bad_lines"], got["proxy"]) = (json!(bad), json!(proxy));
+            Seen::default().look(&Ok(got), false)
+        };
+        let here = "127.0.0.1:8899";
+        assert_eq!(look(0, &["p"], here), (Shows::Armed(1), "Nothing is armed, but a phone’s line is bad on purpose".into()));
+        assert_eq!(look(1, &["p"], here), (Shows::Armed(2), "1 fault is armed, and a phone’s line is bad on purpose".into()));
+        assert_eq!(look(2, &["p", "q"], here), (Shows::Armed(4), "2 faults are armed, and the lines of 2 phones are bad on purpose".into()));
+        assert_eq!(look(0, &["p"], "0.0.0.0:8899").0, Shows::Open(1));
+        assert_eq!(look(0, &[], here), (Shows::Calm, "Nothing is armed".into()));
     }
 
     #[test]
@@ -704,13 +781,13 @@ mod tests {
                 let (mut sock, _) = listener.accept().unwrap();
                 let n = sock.read(&mut [0; 1024]).unwrap();
                 assert!(n > 0);
-                let body = r#"{"version": "9.9.9", "proxy": "127.0.0.1:1", "sessions": []}"#;
+                let body = r#"{"version": "9.9.9", "proxy": "127.0.0.1:1", "bad_lines": ["p"], "sessions": []}"#;
                 sock.write_all(format!("HTTP/1.1 {reply}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
             }
         });
         assert_eq!(asked(5000), Err(Shows::Unknown), "it hangs up");
         assert_eq!(asked(5000), Err(Shows::Unknown), "another zesty");
-        assert_eq!(asked(5000), Ok(json!({"version": "9.9.9", "proxy": "127.0.0.1:1", "agents": [], "sessions": []})));
+        assert_eq!(asked(5000), Ok(json!({"version": "9.9.9", "proxy": "127.0.0.1:1", "bad_lines": ["p"], "agents": [], "sessions": []})));
         server.join().unwrap();
         assert_eq!(asked(5000), Err(Shows::Off));
     }

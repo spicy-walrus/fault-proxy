@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 
 use crate::agents::May;
+use crate::network;
 use crate::proxy::{PrefixedIo, Shared};
 use crate::rules::{self, Expectation, Match, Rule};
 use crate::sessions::{ClientMatch, Session};
@@ -56,7 +57,12 @@ pub async fn serve(listener: TcpListener, control: Arc<Control>) -> Result<()> {
             let scope = control.shared.scope.clone();
             let svc = service_fn(move |req: Request| {
                 let control = control.clone();
-                async move { Ok::<_, Infallible>(answer(req, control).await) }
+                async move {
+                    // Not what arms: a fault that goes on after whoever wanted it has left is the opposite.
+                    let undoes = req.method() == Method::DELETE && network::undoes(&req.uri().path_or_root().split('/').skip(1).collect::<Vec<_>>());
+                    let resp = if undoes { whole(answer(req, control)).await } else { Some(answer(req, control).await) };
+                    Ok::<_, Infallible>(resp.unwrap_or_else(|| problem(StatusCode::INTERNAL_SERVER_ERROR, "undoing it stopped part way: look at what is armed")))
+                }
             });
             let _ = HttpServer::auto(scope).service(svc).serve(PrefixedIo::new(sock, Vec::new())).await;
         });
@@ -89,6 +95,8 @@ pub struct HealthReply {
     agents_allow_writes: bool,
     /// Whether agents may read the values in the app's answers: the same way.
     agents_read_answers: bool,
+    /// Whether agents may make the line of a phone bad: the same way.
+    agents_slow_phones: bool,
     /// The label `serve --started-by` was given; `cli` without one, `start` for one that `zesty-fault-proxy start` started.
     started_by: String,
     /// The daemon's process id, on the machine or in the container it runs in.
@@ -104,6 +112,8 @@ pub struct HealthReply {
     /// The sessions used within their ttl (30 minutes for `default`), by anyone: proxied traffic, or an API call that
     /// isn't only a read. Empty doesn't mean nobody needs the daemon.
     active_sessions: Vec<String>,
+    /// The sessions whose phone has a bad line now, on purpose: `/v1/sessions/{id}/network`.
+    bad_lines: Vec<String>,
 }
 
 /// What agents may do, for `POST /v1/agents` and in its answer.
@@ -114,6 +124,8 @@ pub struct Agents {
     allow_writes: Option<bool>,
     #[serde(default)]
     read_answers: Option<bool>,
+    #[serde(default)]
+    slow_phones: Option<bool>,
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
@@ -141,7 +153,8 @@ pub struct VerifyReply {
     /// may never have reached the proxy. A WebSocket's opening counts only for an expectation that names `WEBSOCKET`; with several
     /// expectations, this is the number for the one that has the fewest.
     requests: u64,
-    /// What the verdict says nothing of: messages that the app sent over WebSockets it was allowed.
+    /// What to know beside the verdict: messages that the app sent over WebSockets it was allowed, which no expectation checks, and for how
+    /// long the phone's line was bad on purpose in this run.
     #[serde(skip_serializing_if = "Option::is_none")]
     unchecked: Option<String>,
 }
@@ -331,14 +344,27 @@ pub struct Problem {
     title: String,
     status: u16,
     detail: String,
+    /// With a 409: nothing was changed, as so many connections of a phone on a bad line still have something under way.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    busy: Option<usize>,
 }
 
 /// RFC 9457 problem details.
+/// What a verdict on this session says nothing of.
+fn unchecked(s: &Session) -> Option<String> {
+    s.engine.unchecked().into_iter().chain(s.flows.bad_line()).reduce(|a, b| format!("{a} {b}"))
+}
+
 fn problem(status: StatusCode, detail: impl Into<String>) -> Response {
+    problem_with(status, detail, None)
+}
+
+fn problem_with(status: StatusCode, detail: impl Into<String>, busy: Option<usize>) -> Response {
     let mut resp = reply(status, json!(Problem {
         title: status.canonical_reason().unwrap_or("error").into(),
         status: status.as_u16(),
         detail: detail.into(),
+        busy,
     }));
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/problem+json"));
     resp
@@ -402,7 +428,8 @@ async fn answer(req: Request, c: Arc<Control>) -> Response {
         return resp;
     }
     let looks = req.method() == Method::GET;
-    let resp = route(req, &c).await;
+    let mut ended = Vec::new();
+    let resp = told(route(req, &c, &mut ended).await, ended).await;
     if !looks {
         // This call may have ended the attached session, or changed its targets.
         whole(async move { simulator::sync(&c.shared).await }).await;
@@ -410,12 +437,27 @@ async fn answer(req: Request, c: Arc<Control>) -> Response {
     resp
 }
 
-/// Runs to the end even if the client gives up waiting: the Mac's settings must not be left half changed.
+/// Runs to the end even if the client gives up waiting: the Mac's settings must not be left half changed, nor a rule armed that somebody took back.
 async fn whole<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> Option<T> {
     tokio::spawn(work).await.ok()
 }
 
-async fn route(req: Request, c: &Control) -> Response {
+/// A reply with what the change did beside what was asked for, in its `warnings`.
+async fn told(resp: Response, more: Vec<String>) -> Response {
+    if more.is_empty() || !resp.status().is_success() {
+        return resp;
+    }
+    let status = resp.status();
+    let body = resp.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
+    let mut v: Value = serde_json::from_slice(&body).unwrap_or_default();
+    match v.get_mut("warnings").and_then(Value::as_array_mut) {
+        Some(w) => w.extend(more.into_iter().map(Value::from)),
+        None => v["warnings"] = json!(more),
+    }
+    reply(status, v)
+}
+
+async fn route(req: Request, c: &Control, ended: &mut Vec<String>) -> Response {
     let authorised = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -430,6 +472,7 @@ async fn route(req: Request, c: &Control) -> Response {
     let query = req.uri().request_target().split_once('?').map(|(_, q)| q.to_string()).unwrap_or_default();
     // Who arms, for showing only: nothing is allowed or refused by it.
     let by = req.headers().get("armed-by").and_then(|v| std::str::from_utf8(v.as_bytes()).ok()).map(str::trim).filter(|b| (1..=crate::client::BY_MAX).contains(&b.chars().count()) && !b.chars().any(char::is_control)).map(str::to_string);
+    let agent = query_param(&query, "agent").is_some();
     let last_event_id = req.headers().get("last-event-id").map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).filter(|v| !v.is_empty());
     let body = match req.into_body().collect().await {
         Ok(b) => b.to_bytes(),
@@ -445,8 +488,20 @@ async fn route(req: Request, c: &Control) -> Response {
     if let Err(e) = check_query(&method, &segments, &query) {
         return problem(StatusCode::BAD_REQUEST, e);
     }
-    let now = Instant::now();
     let shared = &c.shared;
+    // The door: before a lock is taken or anything is looked at, so that what a caller asks to be checked is checked after the wait.
+    let _settled = if network::changes(&method, &segments, &body) {
+        match network::settled(shared, &method, &segments, by.as_deref()).await {
+            Ok(s) => {
+                ended.extend(s.ended.iter().map(|session| network::cut_short(shared, *session)));
+                Some(s)
+            }
+            Err(left) => return problem_with(StatusCode::CONFLICT, network::busy(left), Some(left)),
+        }
+    } else {
+        None
+    };
+    let now = Instant::now();
 
     macro_rules! sessions {
         () => {
@@ -507,10 +562,11 @@ async fn route(req: Request, c: &Control) -> Response {
             reply(StatusCode::ACCEPTED, json!({ "stopping": true }))
         }
         (&Method::GET, ["v1", "health"]) => {
-            let (sessions, orphaned_flows, active_sessions, open_connections) = {
+            let bad = network::bad(shared);
+            let (sessions, orphaned_flows, active_sessions, open_connections, bad_lines) = {
                 let g = sessions!();
                 // Counted under the lock: a request is recorded before its connection closes, so it shows as one or both.
-                (g.iter().map(|s| s.name.clone()).collect(), g.orphaned, g.active(now), shared.open_connections())
+                (g.iter().map(|s| s.name.clone()).collect(), g.orphaned, g.active(now), shared.open_connections(), g.iter().filter(|s| bad.contains(&s.instance)).map(|s| s.name.clone()).collect())
             };
             reply(StatusCode::OK, json!(HealthReply {
                 version: env!("CARGO_PKG_VERSION").into(),
@@ -518,29 +574,32 @@ async fn route(req: Request, c: &Control) -> Response {
                 ca_sha256: fingerprint(shared.ca.cert_der()),
                 sessions,
                 orphaned_flows,
-                features: vec!["har_share".into(), "flow_stream".into(), "saved_runs_v1".into(), "devices".into(), "change_answer".into(), "fail".into(), "show".into(), "disarm_if_safe".into(), "targets_change".into(), "websockets".into()],
+                features: vec!["har_share".into(), "flow_stream".into(), "saved_runs_v1".into(), "devices".into(), "change_answer".into(), "fail".into(), "show".into(), "disarm_if_safe".into(), "targets_change".into(), "websockets".into(), "network".into(), "agents_own".into()],
                 agents_allow_writes: May::AllowWrites.is_on(&shared.config.config_dir).unwrap_or(false),
                 agents_read_answers: May::ReadAnswers.is_on(&shared.config.config_dir).unwrap_or(false),
+                agents_slow_phones: May::SlowPhones.is_on(&shared.config.config_dir).unwrap_or(false),
                 started_by: shared.config.started_by.clone(),
                 pid: std::process::id(),
                 wireguard_port: shared.config.wireguard_port,
                 upstream_proxy: shared.config.upstream_proxy.clone(),
                 open_connections,
                 active_sessions,
+                bad_lines,
             }))
         }
         (&Method::POST, ["v1", "agents"]) => {
             // One at a time: of two, the first might be kept and the second not.
             let (may, on) = match serde_json::from_slice::<Agents>(&body) {
-                Ok(Agents { allow_writes: Some(on), read_answers: None }) => (May::AllowWrites, on),
-                Ok(Agents { allow_writes: None, read_answers: Some(on) }) => (May::ReadAnswers, on),
-                _ => return problem(StatusCode::BAD_REQUEST, "expected one of the two, {\"allow_writes\": true} or {\"read_answers\": true}, or false"),
+                Ok(Agents { allow_writes: Some(on), read_answers: None, slow_phones: None }) => (May::AllowWrites, on),
+                Ok(Agents { allow_writes: None, read_answers: Some(on), slow_phones: None }) => (May::ReadAnswers, on),
+                Ok(Agents { allow_writes: None, read_answers: None, slow_phones: Some(on) }) => (May::SlowPhones, on),
+                _ => return problem(StatusCode::BAD_REQUEST, "expected one of the three, {\"allow_writes\": true}, {\"read_answers\": true} or {\"slow_phones\": true}, or false"),
             };
             let dir = &shared.config.config_dir;
             // As `health` says it: one that can't be read is off, and doesn't make a failure of the other.
             let now = |may: May| Some(may.is_on(dir).unwrap_or(false));
             match may.set(dir, on) {
-                Ok(()) => reply(StatusCode::OK, json!(Agents { allow_writes: now(May::AllowWrites), read_answers: now(May::ReadAnswers) })),
+                Ok(()) => reply(StatusCode::OK, json!(Agents { allow_writes: now(May::AllowWrites), read_answers: now(May::ReadAnswers), slow_phones: now(May::SlowPhones) })),
                 Err(e) => problem(StatusCode::INTERNAL_SERVER_ERROR, format!("not changed: {e:#}")),
             }
         }
@@ -656,13 +715,13 @@ async fn route(req: Request, c: &Control) -> Response {
             let mut instance = String::new();
             if let Some(s) = g.get_mut(&req.name) {
                 instance = s.number();
-                s.by = by.clone();
+                (s.by, s.agent) = (by.clone(), agent);
                 // By the ids they got.
                 let armed: Vec<Rule> = s.engine.armed_rules().into_iter().map(|(at, rule)| Rule { id: Some(at.id), ..rule }).collect();
                 warnings = s.engine.rule_warnings(&armed);
-                s.engine.armed_by(&armed.iter().filter_map(|r| r.id.clone()).collect::<Vec<_>>(), by.as_deref());
+                s.engine.armed_by(&armed.iter().filter_map(|r| r.id.clone()).collect::<Vec<_>>(), usize::MAX, by.as_deref(), agent);
                 s.engine.recording = recording;
-                capture_turn = (req.capture_bodies == Some(true)).then(|| s.capture_on());
+                capture_turn = (req.capture_bodies == Some(true)).then(|| s.capture_on(agent));
                 crate::capture::add_keys(&mut s.redact, req.redact.unwrap_or_default());
                 if let Some(ttl) = req.ttl_secs {
                     s.ttl = (ttl > 0).then(|| Duration::from_secs(ttl));
@@ -683,6 +742,12 @@ async fn route(req: Request, c: &Control) -> Response {
                     return problem(StatusCode::CONFLICT, format!("session {name} isn't that one any more: it was ended, and another of that name was made since. Nothing was ended"));
                 }
                 let requested = query_param(&query, "run_id");
+                let risk = g.if_ended(name);
+                let s = session!(g, name);
+                if agent && !s.agent {
+                    let run = s.engine.recording.as_ref().map(|r| format!(" --run-id {}", r.id)).unwrap_or_default();
+                    return problem(StatusCode::CONFLICT, not_an_agents(&format!("session {name}"), s.by.as_deref(), &format!("session end {name}{run}"), risk.as_deref()));
+                }
                 let recording = session!(g, name).engine.recording.as_ref().map(|r| &r.id);
                 if recording != requested.as_ref() {
                     return problem(StatusCode::CONFLICT, match recording {
@@ -700,7 +765,7 @@ async fn route(req: Request, c: &Control) -> Response {
             Ok(mut s) => {
                 let expectations = s.engine.verify();
                 let mut out = SessionEnded {
-                    ended: name.to_string(), passed: crate::engine::passed(&expectations), requests: s.engine.requests(), unchecked: s.engine.unchecked(),
+                    ended: name.to_string(), passed: crate::engine::passed(&expectations), requests: s.engine.requests(), unchecked: unchecked(&s),
                     flows: s.flows.summary(), rules: s.engine.rules(), expectations,
                     note, har: None, run: None,
                 };
@@ -736,6 +801,39 @@ async fn route(req: Request, c: &Control) -> Response {
                 capture_bodies: s.capturing(),
                 run_id: s.engine.recording.as_ref().map(|r| r.id.clone()),
             }))
+        }
+        (&Method::POST, ["v1", "sessions", name, "network"]) => {
+            let switch: network::Switch = match serde_json::from_slice(&body) {
+                Ok(s) => s,
+                Err(e) => return problem(StatusCode::BAD_REQUEST, format!("expected {{line: \"slow\" or \"lift\", for_secs?}}: {e}")),
+            };
+            {
+                let mut g = sessions!();
+                session!(g, name);
+            }
+            let asked = network::Beforehand { agent, if_safe: query_param(&query, "if_safe").is_some(), instance: query_param(&query, "instance") };
+            match network::switch_on(shared, name, switch, by.as_deref(), asked).await {
+                Ok(on) => reply(StatusCode::CREATED, json!(on)),
+                Err(network::No::Never(why)) => problem(StatusCode::UNPROCESSABLE_ENTITY, why),
+                Err(network::No::NotNow(why)) => problem(StatusCode::CONFLICT, why),
+            }
+        }
+        (&Method::GET | &Method::DELETE, ["v1", "sessions", name, "network"]) => {
+            let session = {
+                let mut g = sessions!();
+                session!(g, name).instance
+            };
+            let id = match query_param(&query, "id").map(|id| id.parse::<u64>().map_err(|_| id)) {
+                Some(Err(id)) => return problem(StatusCode::BAD_REQUEST, format!("id is the number that switching the line on gave, got {id}")),
+                id => id.and_then(Result::ok),
+            };
+            if method == Method::GET {
+                return reply(StatusCode::OK, json!(network::look(shared, session, None)));
+            }
+            if agent && let Some(by) = network::not_an_agents(shared, session, id) {
+                return problem(StatusCode::CONFLICT, not_an_agents("the line that is on", by.as_deref(), &format!("--session {name} network off"), None));
+            }
+            reply(StatusCode::OK, json!(network::switch_off(shared, session, id, agent).await))
         }
         (&Method::POST | &Method::DELETE, ["v1", "sessions", name, "targets", which @ ..]) if which.len() == usize::from(method == Method::DELETE) => {
             let host = match which {
@@ -811,7 +909,7 @@ async fn route(req: Request, c: &Control) -> Response {
             let ahead = if position.as_deref() == Some("last") { Vec::new() } else { engine.ahead(&rule.matcher, behind, now).0 };
             match engine.arm_at(rule.clone(), place, false, now) {
                 Ok(id) => {
-                    engine.armed_by(std::slice::from_ref(&id), by.as_deref());
+                    engine.armed_by(std::slice::from_ref(&id), 0, by.as_deref(), agent);
                     shared.retarget();
                     let mut warnings = engine.rule_warnings(&[Rule { id: Some(id.clone()), ..rule }]);
                     if !ahead.is_empty() {
@@ -821,6 +919,7 @@ async fn route(req: Request, c: &Control) -> Response {
                             format!("armed behind a rule that is still on: {}", ahead.join(" "))
                         });
                     }
+                    warnings.extend(engine.ahead_of_a_persons(&id, now));
                     let arm = engine.arm_of(&id);
                     reply(StatusCode::CREATED, json!({"id": id, "arm": arm, "warnings": warnings}))
                 }
@@ -830,9 +929,15 @@ async fn route(req: Request, c: &Control) -> Response {
         (&Method::DELETE, ["v1", "sessions", name, "rules"]) => {
             let mut g = sessions!();
             let engine = &mut session!(g, name).engine;
-            let count = engine.rule_count();
-            let note = engine.if_all_undone();
+            let (go, stay): (Vec<_>, Vec<_>) = engine.rules().into_iter().partition(|r| !agent || r.agent);
+            let ids = |rules: Vec<crate::engine::RuleStatus>| rules.into_iter().map(|r| r.id).collect::<Vec<_>>();
+            let (count, stay) = (go.len(), ids(stay));
+            let note = engine.if_all_undone().filter(|_| count > 0);
             if query_param(&query, "if_safe").is_some() && let Some(why) = note {
+                if agent {
+                    // Each by its id: a person who undoes all would undo their own with them.
+                    return reply(StatusCode::CONFLICT, json!({"title": "Conflict", "status": 409, "detail": why, "rules": ids(go)}));
+                }
                 return problem(StatusCode::CONFLICT, why);
             }
             // The checks too, in the same step, or neither.
@@ -840,10 +945,13 @@ async fn route(req: Request, c: &Control) -> Response {
                 if engine.recording.is_some() {
                     return problem(StatusCode::CONFLICT, "nothing was undone: a saved run keeps its expectations, as its verdict rests on them. Without `checks` only its rules go");
                 }
-                engine.drop_all_expectations();
+                engine.drop_expectations(None, agent);
             }
-            engine.disarm_all();
-            let all = json!({"disarmed": "all", "count": count, "checks": engine.verify().len()});
+            engine.disarm_all(agent);
+            let mut all = json!({"disarmed": "all", "count": count, "checks": engine.verify().len()});
+            if !stay.is_empty() {
+                (all["disarmed"], all["stay"]) = (json!("all that agents armed"), json!(stay));
+            }
             reply(StatusCode::OK, if count > 0 { noted(all, note) } else { all })
         }
         (&Method::DELETE, ["v1", "sessions", name, "rules", id]) => {
@@ -855,6 +963,9 @@ async fn route(req: Request, c: &Control) -> Response {
                 None => None,
             };
             let engine = &mut session!(g, name).engine;
+            if agent && engine.arm_of(id).is_some_and(|a| arm.is_none_or(|n| n == a)) && let Some((false, by)) = engine.whose(id) {
+                return problem(StatusCode::CONFLICT, not_an_agents(&format!("rule {id}"), by, &format!("--session {name} disarm {id}"), engine.if_undone()));
+            }
             let note = engine.if_undone();
             // Looked at and removed under one lock: two that each saw the other's rule can't both undo theirs.
             if query_param(&query, "if_safe").is_some() && engine.arm_of(id).is_some_and(|a| arm.is_none_or(|n| n == a)) && let Some(why) = note {
@@ -876,9 +987,10 @@ async fn route(req: Request, c: &Control) -> Response {
                 let s = session!(g, name);
                 let mut warnings = s.engine.arm_warnings(&doc, name);
                 warnings.extend(std::str::from_utf8(&body).map(crate::yaml::warnings).unwrap_or_default());
+                let checks = doc.expect.len();
                 match s.engine.arm_all(doc.rules, doc.expect, now) {
                     Ok(ids) => {
-                        s.engine.armed_by(&ids, by.as_deref());
+                        s.engine.armed_by(&ids, checks, by.as_deref(), agent);
                         shared.retarget();
                         crate::capture::add_keys(&mut s.redact, doc.redact);
                         let arms: Vec<Option<u64>> = ids.iter().map(|id| s.engine.arm_of(id)).collect();
@@ -900,8 +1012,12 @@ async fn route(req: Request, c: &Control) -> Response {
             }
             let mut g = sessions!();
             let s = session!(g, name);
+            let checks = list.len();
             match s.engine.arm_all(Vec::new(), list, now) {
-                Ok(_) => reply(StatusCode::OK, json!({"expectations": s.engine.verify()})),
+                Ok(_) => {
+                    s.engine.armed_by(&[], checks, by.as_deref(), agent);
+                    reply(StatusCode::OK, json!({"expectations": s.engine.verify()}))
+                }
                 Err(err) => problem(StatusCode::UNPROCESSABLE_ENTITY, err),
             }
         }
@@ -916,8 +1032,11 @@ async fn route(req: Request, c: &Control) -> Response {
             if engine.recording.is_some() {
                 return problem(StatusCode::CONFLICT, "a saved run keeps its expectations: its verdict rests on them");
             }
-            let count = engine.drop_expectations(&wanted);
+            let count = engine.drop_expectations(Some(&wanted), agent);
             if count == 0 {
+                if engine.verify().iter().any(|e| e.name == wanted) {
+                    return problem(StatusCode::CONFLICT, not_an_agents(&format!("the check {wanted:?}"), None, &format!("--session {name} disarm --check {}", crate::flows::for_shell(&wanted)), None));
+                }
                 let there: Vec<String> = engine.verify().iter().map(|e| format!("{:?}", e.name)).collect();
                 return problem(StatusCode::NOT_FOUND, format!("no expectation {wanted:?}: there {}", if there.is_empty() { "is none".into() } else { format!("are {}", there.join(", ")) }));
             }
@@ -925,15 +1044,18 @@ async fn route(req: Request, c: &Control) -> Response {
         }
         (&Method::POST, ["v1", "sessions", name, "verify"]) => {
             let mut g = sessions!();
-            let engine = &session!(g, name).engine;
-            let expectations = engine.verify();
-            reply(StatusCode::OK, json!(VerifyReply { passed: crate::engine::passed(&expectations), expectations, requests: engine.requests(), unchecked: engine.unchecked() }))
+            let s = session!(g, name);
+            let (engine, expectations) = (&s.engine, s.engine.verify());
+            reply(StatusCode::OK, json!(VerifyReply { passed: crate::engine::passed(&expectations), expectations, requests: engine.requests(), unchecked: unchecked(s) }))
         }
         (&Method::POST, ["v1", "sessions", name, "reset"]) => {
             let mut g = sessions!();
             let s = session!(g, name);
             if s.engine.recording.is_some() {
                 return problem(StatusCode::CONFLICT, "end the saved run before starting a new one");
+            }
+            if agent && !s.agent {
+                return problem(StatusCode::CONFLICT, format!("nothing was cleared: session {name} isn't an agent's, and others may count on what it has seen. To count from now on, take a flow_mark and give it to wait_for_flow as `after`"));
             }
             // Not `now`: a request may have come while this waited for the lock, and is cleared with the rest.
             s.engine.reset(Instant::now());
@@ -1054,14 +1176,22 @@ async fn route(req: Request, c: &Control) -> Response {
             let Some(s) = g.by_instance_mut(instance) else {
                 return problem(StatusCode::CONFLICT, format!("session {name} ended meanwhile"));
             };
+            // First, as no leave of a person's for writes would help.
+            if agent && let Some(id) = s.engine.replaces_no_agents(&rule, Instant::now()) {
+                let by = s.engine.whose(id).and_then(|(_, by)| by);
+                return problem(StatusCode::CONFLICT, not_an_agents(&format!("the changed answer {id}, which waits for this request,"), by, &format!("--session {name} disarm {id}"), s.engine.if_undone()));
+            }
             if query_param(&query, "if_safe").is_some() && let Some(id) = s.engine.held_by(&rule, Instant::now()) {
                 return reply(StatusCode::CONFLICT, json!({"title": "Conflict", "status": 409, "detail": crate::engine::UNDONE, "rule": id}));
+            }
+            if agent && let Some(id) = s.engine.clears_no_agents(&rule, Instant::now()) {
+                out.note += &format!(". The change {id}, which no agent made and which is used up, is gone with it");
             }
             // Not `now`: comparing took a while, and waits count from the last arming.
             match s.engine.arm_from_flow(rule, Instant::now()) {
                 Ok(replaced) => {
                     out.id = out.rule.id.clone();
-                    s.engine.armed_by(out.id.as_slice(), by.as_deref());
+                    s.engine.armed_by(out.id.as_slice(), 0, by.as_deref(), agent);
                     out.arm = out.id.as_deref().and_then(|id| s.engine.arm_of(id));
                     out.replaced = replaced;
                     shared.retarget();
@@ -1096,7 +1226,8 @@ async fn route(req: Request, c: &Control) -> Response {
             out.rule.id = Some(id.clone());
             match s.engine.arm_at(out.rule.clone(), out.place, true, now) {
                 Ok(id) => {
-                    s.engine.armed_by(std::slice::from_ref(&id), by.as_deref());
+                    s.engine.armed_by(std::slice::from_ref(&id), 0, by.as_deref(), agent);
+                    out.warnings.extend(s.engine.ahead_of_a_persons(&id, now));
                     out.arm = s.engine.arm_of(&id);
                     out.id = Some(id);
                     shared.retarget();
@@ -1115,7 +1246,7 @@ async fn route(req: Request, c: &Control) -> Response {
             }
             let mut g = sessions!();
             let s = session!(g, name);
-            let turn = if on { Some(s.capture_on()) } else { s.capture_off(turn); None };
+            let turn = if on { Some(s.capture_on(agent)) } else { s.capture_off(turn, agent); None };
             reply(StatusCode::OK, json!(CaptureReply { capture_bodies: s.capturing(), turn }))
         }
         (&Method::POST, ["v1", "sessions", name, "flows", id, "cut"]) => {
@@ -1165,7 +1296,7 @@ async fn route(req: Request, c: &Control) -> Response {
             let mut g = sessions!();
             let s = session!(g, name);
             let mut out = json!({"session": name, "flows": s.flows.summary(), "rules": s.engine.rules(), "expectations": s.engine.verify()});
-            s.engine.unchecked().into_iter().for_each(|said| out["unchecked"] = said.into());
+            unchecked(s).into_iter().for_each(|said| out["unchecked"] = said.into());
             reply(StatusCode::OK, out)
         }
         (&Method::POST, ["v1", "sessions", name, "mark"]) => {
@@ -1267,7 +1398,8 @@ fn instead(s: &Session, meant: impl Fn(Instant) -> bool, other: impl Fn(&crate::
     });
     let waiting = s.flows.waiting_since(&meant).into_iter().rev().take(SHOWN).map(|w| format!("{} {} has no answer yet{}", w.method, w.path, w.rule.map_or(String::new(), |r| format!(" (rule {r})"))));
     let all: Vec<String> = waiting.chain(came).collect();
-    if all.is_empty() { "No request was read since the last arm or reset, or the mark given".into() } else { format!("What came instead, newest first: {}", all.join("; ")) }
+    let came = if all.is_empty() { "No request was read since the last arm or reset, or the mark given".into() } else { format!("What came instead, newest first: {}", all.join("; ")) };
+    s.flows.bad_line().map_or(came.clone(), |line| format!("{came}. {line}"))
 }
 
 /// Ask `look` every 50 ms until it has an answer; past `deadline`, what it saw instead is a 408. Both only of `run`: this
@@ -1420,6 +1552,8 @@ fn check_query(method: &Method, segments: &[&str], query: &str) -> Result<(), St
         (&Method::DELETE, ["v1", "sessions", _, "rules"]) => &["if_safe", "checks"],
         (&Method::POST, ["v1", "sessions", _, "targets"]) | (&Method::DELETE, ["v1", "sessions", _, "targets", _]) => &["if_safe", "rev"],
         (&Method::DELETE, ["v1", "sessions", _, "expect"]) => &["name"],
+        (&Method::POST, ["v1", "sessions", _, "network"]) => &["if_safe", "instance"],
+        (&Method::DELETE, ["v1", "sessions", _, "network"]) => &["id"],
         (&Method::POST, ["v1", "sessions", _, "flows", _, "change"]) => &["if_safe"],
         _ => &[],
     };
@@ -1428,13 +1562,17 @@ fn check_query(method: &Method, segments: &[&str], query: &str) -> Result<(), St
         let Some((key, value)) = pair.split_once('=') else { return Err(format!("query key {pair:?} needs a value")) };
         // Switches take 1 only: `share=true` read as "not 1" would hand over a full HAR, `har=true` end a session
         // without its export.
-        if matches!(key, "har" | "share" | "if_safe" | "behind_answers" | "checks") && value != "1" {
+        if matches!(key, "har" | "share" | "agent" | "if_safe" | "behind_answers" | "checks") && value != "1" {
             return Err(format!("{key} is a switch: {key}=1 (got {value:?})"));
         }
         if key == "position" && !matches!(value, "first" | "last") {
             return Err(format!("position is first or last (got {value:?})"));
         }
-        if !allowed.contains(&key) {
+        if key == "agent" {
+            if !for_agents(method, segments) {
+                return Err("agent=1: an agent's tools may not do that".into());
+            }
+        } else if !allowed.contains(&key) {
             return Err(if allowed.is_empty() { format!("this route takes no query (got {key:?})") } else { format!("unknown query key {key:?} (this route takes: {})", allowed.join(", ")) });
         }
         if seen.contains(&key) {
@@ -1446,6 +1584,26 @@ fn check_query(method: &Method, segments: &[&str], query: &str) -> Result<(), St
         return Err("share=1 needs har=1 (it says how the HAR is made)".into());
     }
     Ok(())
+}
+
+/// Whether an agent's tools (`agent=1`) may call it at all. What isn't named here is refused, a new route too: first somebody has to have thought about
+/// what it takes away, and from whom.
+fn for_agents(method: &Method, segments: &[&str]) -> bool {
+    let ["v1", rest @ ..] = segments else { return false };
+    // These only add. What only looks doesn't say who asks.
+    let adds = *method == Method::POST && matches!(rest, ["sessions" | "show"] | ["sessions", _, "rules" | "scenarios" | "fail" | "expect"] | ["sessions", _, "flows", _, "cut"]);
+    // These take away or replace. Each looks itself whether it was an agent's, under the lock under which it does it.
+    let takes = if *method == Method::POST { matches!(rest, ["sessions", _, "reset" | "capture" | "network"] | ["sessions", _, "flows", _, "change"]) } else { matches!(rest, ["sessions", _] | ["sessions", _, "rules" | "expect" | "network"] | ["sessions", _, "rules", _]) };
+    adds || takes
+}
+
+/// Why an agent is refused what would take away somebody else's: `what` it is, who made it as far as they said, and the command for the person.
+/// `risk`: what that command lets out. The agent passes on what it reads here, and `session end` doesn't ask by itself.
+fn not_an_agents(what: &str, by: Option<&str>, command: &str, risk: Option<&str>) -> String {
+    let by = by.map(|b| format!(" ({b})")).unwrap_or_default();
+    let app = if command.contains(" disarm ") && !command.contains(" --check ") { ", or with Undo in zesty Studio" } else { "" };
+    let risk = risk.map(|r| format!(". Tell them beforehand what follows: {r}")).unwrap_or_default();
+    format!("nothing was changed: {what} isn't an agent's{by}, and agents undo and end only what agents made. If it is in your way, tell the person, who can do it with `zesty-fault-proxy {command}`{app}{risk}")
 }
 
 fn query_param(query: &str, name: &str) -> Option<String> {

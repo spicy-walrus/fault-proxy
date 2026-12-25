@@ -47,6 +47,7 @@
     </li>
   {/each}
 </ol>
+{#if story.line}<p class="note">{story.line}</p>{/if}
 <p class="note">{story.note}</p>
 <div class="buttons">
   {#if trouble}<p class="problem" role="alert">{trouble}</p>{/if}
@@ -91,7 +92,7 @@
   }
   .note {
     margin-bottom: 14px;
-    border-left: 3px solid var(--brand);
+    border-left: 3px solid var(--edge);
     padding-left: 12px;
   }
 </style>

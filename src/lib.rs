@@ -3,6 +3,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)] // the daemon runs this: a print waits for its reader, `log` doesn't
 
 pub mod agents;
+pub mod begun;
 pub mod body;
 pub mod ca;
 pub mod carry;
@@ -19,8 +20,10 @@ pub mod fail;
 pub mod flows;
 pub mod follow;
 pub mod har;
+pub mod line;
 pub mod log;
 pub mod mcp;
+pub mod network;
 pub mod nocache;
 pub mod private;
 pub mod proxy;

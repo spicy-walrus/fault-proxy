@@ -6,6 +6,7 @@
   import { served, type Problem } from "./fault.ts";
   import { host, means, spent, took } from "./flows.ts";
   import Icon from "./Icon.svelte";
+  import { meanwhile } from "./line.ts";
   import { clock } from "./list.ts";
   import Outcome from "./Outcome.svelte";
   import Panel from "./Panel.svelte";
@@ -52,6 +53,7 @@
   <p><Outcome name={flow.outcome} times={tries(flow)} /></p>
   {#if said}<p>{said}</p>{/if}
   {#if talk(flow)}<p>{talk(flow)}</p>{/if}
+  {#if flow.network}<p>{meanwhile(flow.network)}</p>{/if}
   {#if told}<p role="status">{told}</p>{/if}
   {#if instead && !entry}
     <p>{instead.where}</p>

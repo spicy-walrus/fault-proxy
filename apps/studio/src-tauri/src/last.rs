@@ -176,23 +176,24 @@ mod tests {
     fn a_session_is_asked_only_when_its_requests_have_moved() {
         // The older row has the newer time: an app that was blocked and came back stays one row.
         let a = vec![flow(3, 15, "served", Some(503)), flow(2, 30, "forwarded", Some(200)), flow(1, 20, "blocked", Some(403))];
-        let replies = vec![(200, json!({"flows": a})), (200, json!({"flows": [flow(9, 5, "blocked", Some(403))]})), (500, json!({}))];
+        let replies = vec![(200, json!({"flows": a})), (200, json!({"flows": [flow(3, 40, "served", Some(503)), flow(2, 30, "forwarded", Some(200)), flow(1, 20, "blocked", Some(403))]})), (200, json!({"flows": [flow(9, 5, "blocked", Some(403))]})), (500, json!({}))];
         let ((), requests) = answered(replies, async |client| {
             let (mut last, mut newest) = (Last::default(), Vec::new());
-            let mut look = async |sessions: &[(&str, u64, u64)]| {
-                let list: Vec<Value> = sessions.iter().map(|(name, started, flows)| json!({"name": name, "started_ms": started, "flows": flows, "flows_rev": flows})).collect();
+            let mut look = async |sessions: &[(&str, u64, u64, u64)]| {
+                let list: Vec<Value> = sessions.iter().map(|(name, started, flows, rev)| json!({"name": name, "started_ms": started, "flows": flows, "flows_rev": rev})).collect();
                 let got = last.look(&client, &list, Duration::from_secs(5)).await.map(|(did, n)| (did.map(|d| (d.session, d.at, d.flow)), n));
                 newest.push(last.newest());
                 got
             };
             let first = Some((Some(("a".into(), 120, 1)), 3));
-            assert_eq!(look(&[("a", 100, 3), ("idle", 100, 0)]).await, first, "the newest that zesty did, by the clock of the day and not by its row");
-            assert_eq!(look(&[("a", 100, 3)]).await, first, "not asked again");
-            assert_eq!(look(&[("a", 100, 3), ("b", 200, 1)]).await, Some((Some(("b".into(), 205, 9)), 4)), "the newest of all sessions");
-            assert_eq!(look(&[("a", 100, 4), ("b", 200, 1)]).await, None, "one didn't answer: nobody can say which is the last");
-            assert_eq!(newest, [[115, 120], [115, 120], [115, 205], [0, 205]], "when it last served, and last blocked");
+            assert_eq!(look(&[("a", 100, 3, 1), ("idle", 100, 0, 1)]).await, first, "the newest that zesty did, by the clock of the day and not by its row");
+            assert_eq!(look(&[("a", 100, 3, 1)]).await, first, "not asked again");
+            assert_eq!(look(&[("a", 100, 3, 2)]).await, Some((Some(("a".into(), 140, 3)), 3)), "no request more, but one of them is newer");
+            assert_eq!(look(&[("a", 100, 3, 2), ("b", 200, 1, 1)]).await, Some((Some(("b".into(), 205, 9)), 4)), "the newest of all sessions");
+            assert_eq!(look(&[("a", 100, 4, 3), ("b", 200, 1, 1)]).await, None, "one didn't answer: nobody can say which is the last");
+            assert_eq!(newest, [[115, 120], [115, 120], [140, 120], [140, 205], [0, 205]], "when it last served, and last blocked");
         });
-        assert_eq!(asked(&requests), ["a", "b", "a"].map(|s| format!("GET /v1/sessions/{s}/flows?limit=100")));
+        assert_eq!(asked(&requests), ["a", "a", "b", "a"].map(|s| format!("GET /v1/sessions/{s}/flows?limit=100")));
     }
 
     #[test]

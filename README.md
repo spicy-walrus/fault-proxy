@@ -17,10 +17,10 @@ Make the first HTTPS request fail and the retry succeed: `zesty-fault-proxy` sho
 
 ```sh
 brew install spicy-walrus/tap/zesty-fault-proxy                   # Apple silicon Mac, or x86_64 Linux
-docker pull ghcr.io/spicy-walrus/zesty-fault-proxy:0.6.0    # or in containers and CI
+docker pull ghcr.io/spicy-walrus/zesty-fault-proxy:0.7.0    # or in containers and CI
 ```
 
-[By hand, from source, or from an older version](docs/install.md) · [The Docker guide](docs/containers.md)
+[By hand, from source, or from an older version](docs/install.md) · [The Docker guide](docs/containers.md) · [On Windows, through WSL 2](docs/windows.md)
 
 ## Try it
 
@@ -103,7 +103,7 @@ Its requests must be in `zesty-fault-proxy --session demo flows`. In a test, wai
 - Android, iPhone, the iOS Simulator and browsers, [with small changes to some apps](docs/testable-apps.md). Each device or test has its own rules and its own list of requests.
 
 **See what happened**
-- Watch requests as they happen: `zesty-fault-proxy flows --follow`. Ask why a rule did or didn't fire: `zesty-fault-proxy rules explain --flow 1`.
+- Watch requests as they happen: `zesty-fault-proxy flows --follow`. `zesty-fault-proxy flow 1` names the rule that answered one, and `zesty-fault-proxy rules explain --flow 1` says what the rules armed **now** would do with it, and why.
 - See what is armed, who armed it, and whether a write could be real once it is undone: `zesty-fault-proxy rules armed`.
 - Keep [a private record of a run](docs/spec/02-control-api.md#saved-runs), or export a HAR file with ids and bodies left out.
 
@@ -114,7 +114,7 @@ Its requests must be in `zesty-fault-proxy --session demo flows`. In a test, wai
 - `zesty-fault-proxy mcp` gives it [the tools](docs/spec/03-mcp.md), and [the skill](skills/zesty-fault-proxy/SKILL.md) tells it how to go about a test.
 
 **Click instead of type**
-- [A desktop app for macOS](docs/design/desktop-app.md) lists requests, makes the next one fail, changes a real answer, shows saved runs, and lets an agent show you something. It needs macOS 14 or later, and is not released: for now you build it from source.
+- [A desktop app for macOS](docs/design/desktop-app.md) lists requests, makes the next one fail or a phone's line bad, changes a real answer, shows saved runs, and lets an agent show you something. It needs macOS 14 or later, and is not released: for now you build it from source.
 
 ## What's to come
 

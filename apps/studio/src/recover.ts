@@ -1,6 +1,7 @@
 import type { Flow } from "../../../adapters/npm/src/contract.ts";
 import { fromStudio, isWrite, plan, served, standing, template, worked, type Armed, type Fault } from "./fault.ts";
 import { took, unreachable } from "./flows.ts";
+import { meanwhile } from "./line.ts";
 import { clock } from "./list.ts";
 import { ended, isSocket } from "./socket.ts";
 
@@ -13,6 +14,8 @@ export interface Step {
 export interface Story {
   title: string;
   steps: Step[];
+  /** What may have slowed them besides. "": nothing that zesty knows of. */
+  line: string;
   /** What to look at, or what happens next. */
   note: string;
 }
@@ -48,6 +51,7 @@ export function story(a: Armed, now: number, names = true): Story | undefined {
   return {
     title: socket ? "Did your app come back?" : error ? "Did your app recover?" : "What did your app do next?",
     steps,
+    line: meanwhile(first.network, next?.network),
     note: again
       ? socket ? (next && next.status !== 101 ? `It isn’t back yet, as far as zesty sees.${a.problem === "ended" ? "" : " A later try shows here once it opens."}` : "zesty sees the connections, not the screen. Check that it shows what is new again.") : error ? "zesty sees the requests, not the screen. Check that the error showed, and that it went away." : "zesty sees the requests, not the screen. Check what it showed."
       : isWrite(wanted.method) ? "Nothing of yours is armed any more. Whether the next one reaches the real API is up to the session." : "Nothing of yours is armed any more, so the next one gets what it usually gets.",
@@ -81,5 +85,6 @@ export function ticket(a: Armed, now: number): string | undefined {
     `Armed: ${plan(a, template(a.wanted.path), null)}`,
     `Request: ${told.steps[0]!.flow!.method} ${template(told.steps[0]!.flow!.path ?? "")}`,
     ...told.steps.map(s => `- ${s.title}. ${s.detail}`),
+    ...(told.line ? [told.line] : []),
   ].join("\n");
 }

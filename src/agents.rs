@@ -11,6 +11,8 @@ pub enum May {
     AllowWrites,
     /// Read the values in the app's answers. They leave this computer with it, for whoever runs the agent.
     ReadAnswers,
+    /// Make a phone's line bad. What the phone's other apps send again can arrive twice then, such as a payment, on hosts that nobody reads.
+    SlowPhones,
 }
 
 impl May {
@@ -18,6 +20,7 @@ impl May {
         match self {
             Self::AllowWrites => "agents-may-let-writes-through",
             Self::ReadAnswers => "agents-may-read-answers",
+            Self::SlowPhones => "agents-may-slow-phones",
         }
     }
 
@@ -53,14 +56,15 @@ mod tests {
 
     #[test]
     fn each_is_off_until_it_is_turned_on_and_whenever_it_cant_be_read() {
-        for (may, other) in [(May::AllowWrites, May::ReadAnswers), (May::ReadAnswers, May::AllowWrites)] {
+        const ALL: [May; 3] = [May::AllowWrites, May::ReadAnswers, May::SlowPhones];
+        for may in ALL {
             let tmp = tempfile::tempdir().unwrap();
             let dir = tmp.path().join("not there yet");
             assert!(!may.is_on(&dir).unwrap());
             may.set(&dir, false).unwrap();
             for _ in 0..2 {
                 may.set(&dir, true).unwrap();
-                assert!(may.is_on(&dir).unwrap() && !other.is_on(&dir).unwrap(), "one says nothing of the other");
+                assert_eq!(ALL.map(|m| m.is_on(&dir).unwrap()), ALL.map(|m| m == may), "one says nothing of the others");
             }
             may.set(&dir, false).unwrap();
             assert!(!may.is_on(&dir).unwrap());

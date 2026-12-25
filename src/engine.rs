@@ -126,6 +126,8 @@ struct Armed {
     by_fail: bool,
     /// Who armed it, as they say.
     by: Option<String>,
+    /// An agent's tools did: other agents may undo it, and none may undo what has no such mark.
+    agent: bool,
     compiled: Compiled,
     armed_at: Instant,
     matches: u64,
@@ -211,6 +213,8 @@ struct ArmedExpectation {
     compiled: Compiled,
     since: Instant,
     count: u64,
+    /// As for a rule.
+    agent: bool,
 }
 
 struct Seen {
@@ -348,6 +352,9 @@ pub struct ExpectationResult {
     /// The `count` the expectation asks for.
     pub wanted: crate::rules::Count,
     pub passed: bool,
+    /// An agent added it, over MCP.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub agent: bool,
 }
 
 /// Whether these results are a pass. `None` without any: nothing was checked, which is no pass.
@@ -367,6 +374,9 @@ pub struct RuleStatus {
     /// Who armed it, as they call themselves: only a label. Absent when unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
+    /// An agent armed it, over MCP. Agents undo only such.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub agent: bool,
     /// It does nothing any more: its `times` are used up, or its `window_ms` is over.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub spent: bool,
@@ -464,6 +474,12 @@ fn widest(mut hosts: Vec<&str>) -> Vec<&str> {
     kept
 }
 
+/// Whether one changed answer takes the place of another for the same request: it has its id, or neither has one of its own.
+fn same_change(a: &str, b: &str) -> bool {
+    let unnamed = |id: &str| id.starts_with(crate::change::UNNAMED);
+    a == b || unnamed(a) && unnamed(b)
+}
+
 /// Whether two rules made from flows are for the same request. A trailing dot or capitals name the same host.
 fn same_request(a: &Match, b: &Match) -> bool {
     let rest = |m: &Match| Match { host: None, ..m.clone() };
@@ -494,6 +510,24 @@ pub fn writes_named(req: &Request<'_>) -> Vec<(String, String)> {
     let query = req.query.unwrap_or_default().split(['&', ';']).filter_map(|p| p.split_once('=')).filter(|(k, _)| text(k).eq_ignore_ascii_case("_method"));
     let query = query.map(|(_, m)| ("query (_method)".to_string(), text(m).trim().to_string()));
     headers.chain(query).filter(|(_, m)| !m.is_empty() && !SAFE_METHODS.iter().any(|safe| safe.eq_ignore_ascii_case(m))).collect()
+}
+
+/// Headers whose path some servers take in place of the request's own, some also with `_` for `-`. Only these two: of no other such header is a server
+/// known that picks its route by it.
+const PATH_HEADERS: [&str; 2] = ["x-original-url", "x-rewrite-url"];
+
+/// Every path that `req` names in such a header, with its name, as it is sent: of a whole URL its path, and nothing from `?` or `#` on. What doesn't
+/// begin with `/` is no path, and no entry covers it.
+pub fn paths_named(req: &Request<'_>) -> Vec<(String, String)> {
+    let headers = req.headers.iter().filter(|(k, _)| PATH_HEADERS.contains(&k.replace('_', "-").as_str()));
+    let path = |v: &str| {
+        let v = v.trim().split(['?', '#']).next().unwrap_or_default();
+        match v.split_once("://") {
+            Some((scheme, rest)) if !scheme.starts_with('/') => rest.find('/').map_or("/", |at| &rest[at..]).to_string(),
+            _ => v.to_string(),
+        }
+    };
+    headers.map(|(k, v)| (k.clone(), path(v))).collect()
 }
 
 /// Whether a server may take `req` for a write.
@@ -610,19 +644,29 @@ impl Engine {
         self.rules.iter().find(holds).map(|r| r.id.as_str())
     }
 
+    /// The change of an answer that waits and would make way for `rule`, if no agent armed it.
+    pub fn replaces_no_agents(&self, rule: &Rule, now: Instant) -> Option<&str> {
+        let id = rule.id.as_deref().unwrap_or_default();
+        self.rules.iter().find(|r| r.from_flow && !r.agent && r.skip(now).is_none() && same_request(&r.rule.matcher, &rule.matcher) && same_change(&r.id, id)).map(|r| r.id.as_str())
+    }
+
+    /// The used-up one that goes when `rule` comes, if no agent armed it.
+    pub fn clears_no_agents(&self, rule: &Rule, now: Instant) -> Option<&str> {
+        self.rules.iter().find(|r| r.from_flow && !r.agent && r.skip(now).is_some() && (same_request(&r.rule.matcher, &rule.matcher) || Some(&r.id) == rule.id.as_ref())).map(|r| r.id.as_str())
+    }
+
     /// Arm `rule`, made from a flow, ahead of everything. It takes the place of an earlier one for the same request that has
     /// its id, or if neither has an id of its own. Any other that still waits holds the request: an error, and nothing
     /// changes. One that is used up holds neither its request nor its id, and goes, or a reset would bring it back.
     /// Returns the id of one it replaced that still waited.
     pub fn arm_from_flow(&mut self, rule: Rule, now: Instant) -> Result<Option<String>, String> {
         let id = rule.id.clone().unwrap_or_default();
-        let unnamed = |id: &str| id.starts_with(crate::change::UNNAMED);
         let (mut gone, mut replaced) = (Vec::new(), None);
         for r in &self.rules {
             let same_request = r.from_flow && same_request(&r.rule.matcher, &rule.matcher);
             if r.from_flow && r.skip(now).is_some() && (same_request || r.id == id) {
                 gone.push(r.id.clone());
-            } else if same_request && (r.id == id || unnamed(&r.id) && unnamed(&id)) {
+            } else if same_request && same_change(&r.id, &id) {
                 replaced = Some(r.id.clone());
             } else if same_request {
                 return Err(format!("the next answer to this request is already changed by {}: undo that one first or, if it is yours, send its id to replace it", r.id));
@@ -649,7 +693,7 @@ impl Engine {
             }
             let compiled = Compiled::new(&rule.matcher)?;
             let id = match &rule.id {
-                Some(id) if ids.contains(id) => return Err(format!("a rule with id {id} is already armed: disarm it first")),
+                Some(id) if ids.contains(id) => return Err(format!("a rule with id {id} is already armed: disarm it first, or choose another id")),
                 Some(id) => id.clone(),
                 None => {
                     // The next free `rN`: numbers are never reused, even after a disarm, and skip ids a user chose. One of
@@ -660,9 +704,9 @@ impl Engine {
                 }
             };
             ids.push(id.clone());
-            armed.push(Armed { id, arm: next_arm(), rule, from_flow: false, by_fail: false, by: None, compiled, armed_at: now, matches: 0, hits: 0, waiting: 0 });
+            armed.push(Armed { id, arm: next_arm(), rule, from_flow: false, by_fail: false, by: None, agent: false, compiled, armed_at: now, matches: 0, hits: 0, waiting: 0 });
         }
-        let expect = expect.into_iter().map(|e| Compiled::new(&e.matcher).map(|compiled| ArmedExpectation { e, compiled, since: now, count: 0 })).collect::<Result<Vec<_>, _>>()?;
+        let expect = expect.into_iter().map(|e| Compiled::new(&e.matcher).map(|compiled| ArmedExpectation { e, compiled, since: now, count: 0, agent: false })).collect::<Result<Vec<_>, _>>()?;
         // Everything checked: now change the engine.
         let new_ids = armed.iter().map(|a| a.id.clone()).collect();
         self.next_id = next;
@@ -732,7 +776,12 @@ impl Engine {
         self.rules.iter().find(|r| r.id == id).map(|r| r.arm)
     }
 
-    pub fn disarm_all(&mut self) {
+    /// For an `agent` only what agents armed.
+    pub fn disarm_all(&mut self, agent: bool) {
+        if agent {
+            let theirs: Vec<String> = self.rules.iter().filter(|r| r.agent).map(|r| r.id.clone()).collect();
+            return theirs.iter().for_each(|id| { self.disarm(id); });
+        }
         self.snapshot_rules(true, None);
         if !self.rules.is_empty() {
             self.list_changed();
@@ -749,7 +798,7 @@ impl Engine {
                 Some(Skip::Expired) if r.waiting == 0 => Some(Spent::Expired),
                 _ => None,
             };
-            let before = if spent.is_some() { Vec::new() } else { self.rules[..i].iter().filter(|o| o.may_share(&r.rule.matcher, now)).map(|o| o.id.as_str()).collect() };
+            let before = if spent.is_some() { Vec::new() } else { self.rules[..i].iter().filter(|o| o.may_share(&r.rule.matcher, now)).map(|o| if o.agent && !r.agent { format!("{} (an agent's)", o.id) } else { o.id.clone() }).collect() };
             RuleStatus {
                 id: r.id.clone(),
                 arm: r.arm,
@@ -758,6 +807,7 @@ impl Engine {
                 remaining,
                 says: says(&r.rule, Now { left: remaining, hits: r.hits, spent, waiting: r.waiting, writes: self.writes(&r.rule), matches: r.matches, hosts: self.acts_on(&r.rule.matcher), before, unseen: self.unseen(&r.rule.matcher) }),
                 by: r.by.clone(),
+                agent: r.agent,
                 spent: spent.is_some(),
                 real_after: if_undone.is_some(),
                 if_undone: if_undone.map(str::to_string),
@@ -829,11 +879,24 @@ impl Engine {
         self.allow_writes.iter().map(|(a, _)| allowance(a)).collect()
     }
 
-    /// Say who armed these.
-    pub fn armed_by(&mut self, ids: &[String], by: Option<&str>) {
+    /// Say who armed these, and the last `checks` expectations. `agent`: an agent's tools did.
+    pub fn armed_by(&mut self, ids: &[String], checks: usize, by: Option<&str>, agent: bool) {
         for r in self.rules.iter_mut().filter(|r| ids.contains(&r.id)) {
-            r.by = by.map(str::to_string);
+            (r.by, r.agent) = (by.map(str::to_string), agent);
         }
+        self.expectations.iter_mut().rev().take(checks).for_each(|x| x.agent = agent);
+    }
+
+    /// For the agent that has just armed `id`: which rules of a person's wait behind it now.
+    pub fn ahead_of_a_persons(&self, id: &str, now: Instant) -> Option<String> {
+        let at = self.rules.iter().position(|r| r.id == id).filter(|at| self.rules[*at].agent)?;
+        let wait: Vec<&str> = self.rules[at + 1..].iter().filter(|r| !r.agent && r.skip(now).is_none() && self.rules[at].may_share(&r.rule.matcher, now)).map(|r| r.id.as_str()).collect();
+        (!wait.is_empty()).then(|| format!("It goes ahead of {}, which no agent armed and which may not fire until this one is used up or undone: tell the person.", wait.join(", ")))
+    }
+
+    /// Whether an agent armed rule `id`, and who, as they say. None: there is none.
+    pub fn whose(&self, id: &str) -> Option<(bool, Option<&str>)> {
+        self.rules.iter().find(|r| r.id == id).map(|r| (r.agent, r.by.as_deref()))
     }
 
     /// The rules as armed, with where each stands.
@@ -1030,22 +1093,29 @@ impl Engine {
     pub fn never_granted(req: &Request<'_>) -> Option<&'static str> {
         if climbs(req.path) {
             Some("No entry covers a path with a . or .. segment, or one encoded several times.")
+        } else if paths_named(req).iter().any(|(_, p)| !p.starts_with('/') || climbs(p)) {
+            Some("No entry covers what its header x-original-url or x-rewrite-url names, which a server may take for the path.")
         } else {
             names_another_host(req).then_some("No entry covers a request whose Host header names another host.")
         }
     }
 
-    /// The line of a rules file that lets `req` go to `host`, and nothing to another path. `Err`: why there is none.
+    /// The line of a rules file that lets `req` go to `host`, and nothing to a path that it doesn't name. `Err`: why there is none.
     pub fn to_allow(req: &Request<'_>, host: &str) -> Result<String, &'static str> {
         if let Some(why) = Self::never_granted(req) {
             return Err(why);
         }
-        if req.path.contains(['*', '{', '}']) {
+        let mut paths = vec![req.path.to_string()];
+        paths.extend(paths_named(req).into_iter().map(|(_, p)| p));
+        let mut seen = std::collections::BTreeSet::new();
+        paths.retain(|p| seen.insert(p.clone()));
+        if paths.iter().any(|p| p.contains(['*', '{', '}'])) {
             return Err("No entry can name this path alone, as it holds a sign that stands for other paths there.");
         }
         let quoted = |text: &str| serde_json::Value::from(text).to_string(); // as YAML reads it too, whatever is in it
         let method = if req.method.bytes().all(|b| b.is_ascii_uppercase()) { req.method.into() } else { quoted(req.method) };
-        Ok(format!("allow_writes: [{{ host: {}, method: {method}, path: {} }}]", quoted(host), quoted(req.path)))
+        let entries: Vec<String> = paths.iter().map(|p| format!("{{ host: {}, method: {method}, path: {} }}", quoted(host), quoted(p))).collect();
+        Ok(format!("allow_writes: [{}]", entries.join(", ")))
     }
 
     /// Whether a rule may send `req` to `to` instead: a write needs an entry with that host written out. One for the real
@@ -1073,7 +1143,8 @@ impl Engine {
 
     fn granted(&self, req: &Request<'_>, host: impl Fn(Option<&str>) -> bool) -> bool {
         // A path that climbs (`/pay/../admin`) could match an entry here and be another path to the server.
-        self.allow_writes.iter().any(|(a, pattern)| host(a.host.as_deref()) && a.method.contains(req.method) && pattern.matches(req.path)) && !climbs(req.path)
+        let covers = |path: &str| !climbs(path) && self.allow_writes.iter().any(|(a, pattern)| host(a.host.as_deref()) && a.method.contains(req.method) && pattern.matches(path));
+        covers(req.path) && paths_named(req).iter().all(|(_, p)| p.starts_with('/') && covers(p))
     }
 
     /// Is this host one we decrypt? With no targets listed, any host a rule names counts.
@@ -1346,31 +1417,27 @@ impl Engine {
     }
 
     /// Every expectation, with its count since it was armed (or the last reset).
-    pub(crate) fn checks(&self) -> impl Iterator<Item = (&Expectation, u64)> {
-        self.expectations.iter().map(|x| (&x.e, x.count))
+    pub(crate) fn checks(&self) -> impl Iterator<Item = (&Expectation, u64, bool)> {
+        self.expectations.iter().map(|x| (&x.e, x.count, x.agent))
     }
 
-    /// Take back the expectations with this name: how many there were.
-    pub fn drop_expectations(&mut self, name: &str) -> usize {
+    /// Take back the expectations with this name, or all: how many there were. An `agent` takes back only what agents added.
+    pub fn drop_expectations(&mut self, name: Option<&str>, agent: bool) -> usize {
         let before = self.expectations.len();
-        self.expectations.retain(|x| x.e.name != name);
+        self.expectations.retain(|x| name.is_some_and(|n| x.e.name != n) || agent && !x.agent);
         before - self.expectations.len()
-    }
-
-    pub fn drop_all_expectations(&mut self) {
-        self.expectations.clear();
     }
 
     /// Every expectation's count, and whether it passes.
     pub fn verify(&self) -> Vec<ExpectationResult> {
-        self.checks().map(|(e, count)| ExpectationResult { name: e.name.clone(), count, wanted: e.count, passed: e.count.accepts(count) }).collect()
+        self.checks().map(|(e, count, agent)| ExpectationResult { name: e.name.clone(), count, wanted: e.count, passed: e.count.accepts(count), agent }).collect()
     }
 
     /// What the verdict rests on: how many requests came since the session began or was last reset. A WebSocket's opening counts only
     /// for an expectation that names one. With several expectations, the number for the one that has the fewest.
     pub fn requests(&self) -> u64 {
         let [requests, openings] = self.came;
-        let could_count = |(e, _): (&Expectation, _)| match &e.matcher.method {
+        let could_count = |(e, ..): (&Expectation, _, _)| match &e.matcher.method {
             Some(ms) if ms.contains(WEBSOCKET) => openings + if methods(ms).len() > 1 { requests } else { 0 },
             _ => requests,
         };

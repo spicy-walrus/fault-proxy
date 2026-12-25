@@ -301,6 +301,17 @@ enum Command {
         /// The flow's id, from `flows`.
         id: u64,
     },
+    /// A bad line for the session's phone, over WireGuard: `slow`, or `lift` (nothing passes for 10 seconds). `off` ends it. Without a word: how
+    /// it is now.
+    #[command(after_help = fault_proxy::network::HEED.join("\n"))]
+    Network {
+        /// `slow` is 1.6 Mbit/s down, 0.75 up, and 150 ms there and back.
+        #[arg(value_parser = ["slow", "lift", "off"])]
+        line: Option<String>,
+        /// How long it stays slow. It ends by itself then, also when this command has long returned.
+        #[arg(long = "for", value_name = "SECONDS", requires = "line", value_parser = clap::value_parser!(u64).range(1..=600))]
+        for_secs: Option<u64>,
+    },
     /// Change a flow's answer, for the app's next request: edit the copy `fixture from-flow` wrote and give it here.
     /// Hidden values you leave alone stay real. A write is answered with the edited copy and not sent; changed to an error,
     /// it stays so until you undo it.
@@ -700,6 +711,13 @@ enum AgentsAction {
         #[arg(value_parser = ["on", "off"])]
         to: Option<String>,
     },
+    /// Whether agents may make the line of a phone bad, in a session that they made for it. The whole phone has that line: what its other apps
+    /// send again can arrive twice, such as a payment. Off until you turn it on; turned off, a line that an agent made bad is over.
+    SlowPhones {
+        /// Without it: how it stands.
+        #[arg(value_parser = ["on", "off"])]
+        to: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -749,7 +767,7 @@ fn disarmed(r: &Value) {
 
 /// A rule as `rules armed` shows it. What others wrote (an id, a path, a name) can't move the cursor.
 fn armed_line(r: &Value) -> String {
-    let by = r["by"].as_str().map(|b| format!(", by {b}")).unwrap_or_default();
+    let by = r["by"].as_str().map(|b| format!(", by {b}")).unwrap_or_default() + if r["agent"] == true { ", an agent" } else { "" };
     let used = match r["hits"].as_u64().unwrap_or_default() {
         0 => "not used yet".into(),
         1 => "used once".into(),
@@ -1297,11 +1315,16 @@ async fn run(cli: Cli) -> Result<()> {
             let (may, to, what) = match action {
                 AgentsAction::AllowWrites { to } => (May::AllowWrites, to, "let writes through to the real API"),
                 AgentsAction::ReadAnswers { to } => (May::ReadAnswers, to, "read the values in the app's answers"),
+                AgentsAction::SlowPhones { to } => (May::SlowPhones, to, "make a phone's line bad"),
             };
             if let Some(to) = to {
                 may.set(&dir, to == "on")?;
             }
             println!("Agents may {}{what}.", if may.is_on(&dir)? { "" } else { "not " });
+            if may == May::SlowPhones && may.is_on(&dir)? {
+                println!("When one does:"); // nobody is asked again then, so it is said here
+                fault_proxy::network::HEED.iter().for_each(|h| println!("{h}"));
+            }
             Ok(())
         }
         Command::Ca { action } => {
@@ -1486,6 +1509,33 @@ async fn run(cli: Cli) -> Result<()> {
                     }
                 }
                 Command::Cut { id } => print(&c.ok("POST", &format!("{session}/flows/{id}/cut"), None).await?),
+                Command::Network { line, for_secs } => {
+                    anyhow::ensure!(for_secs.is_none() || line.as_deref() == Some("slow"), Usage("--for goes with `slow` alone: a lift lasts 10 seconds".into()));
+                    anyhow::ensure!(client::supports(&c, "network").await?, "the daemon is older than this command and knows no bad line: restart it");
+                    let path = format!("{session}/network");
+                    let goes_on = matches!(line.as_deref(), Some("slow" | "lift"));
+                    if goes_on {
+                        fault_proxy::network::HEED.iter().for_each(|h| eprintln!("{h}")); // before the line: the phone is in somebody's hand
+                    }
+                    let v = match line.as_deref() {
+                        None => c.ok("GET", &path, None).await?,
+                        Some("off") => c.ok("DELETE", &path, None).await?,
+                        Some(kind) => c.ok("POST", &path, Some(&json!({"line": kind, "for_secs": for_secs}).to_string())).await?,
+                    };
+                    anyhow::ensure!(v["line"].is_string() && (!goes_on || v["left_secs"].is_u64()), "how the line is now isn't known: the daemon doesn't say. Look again: zesty-fault-proxy --session {} network", cli.session);
+                    print(&v);
+                    match line.as_deref() {
+                        Some("off") if v["line"] != "off" => eprintln!("Not over yet: something that the phone had begun still waits for its server. Until then a change may be refused. Look again: zesty-fault-proxy --session {} network", cli.session),
+                        None | Some("off") => {}
+                        Some(kind) => {
+                            v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).for_each(|w| eprintln!("WARNING: {w}"));
+                            if kind == "lift" {
+                                eprintln!("{}", fault_proxy::network::LIFT_SHOWS);
+                            }
+                            eprintln!("It ends by itself after {} s. To end it now: zesty-fault-proxy --session {} network off", v["left_secs"], cli.session);
+                        }
+                    }
+                }
                 Command::Summary => print(&c.ok("GET", &format!("{session}/summary"), None).await?),
                 Command::Verify => {
                     let v = c.ok("POST", &format!("{session}/verify"), None).await?;
@@ -1588,7 +1638,7 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, (port, control_port): (
     let mut sessions = Sessions::new(&doc, seed, Instant::now()).map_err(anyhow::Error::msg)?;
     if let (Some(f), Some(s)) = (&rules_file, sessions.get_mut("default")) {
         let ids: Vec<String> = s.engine.rules().into_iter().map(|r| r.id).collect();
-        s.engine.armed_by(&ids, Some("rules file"));
+        s.engine.armed_by(&ids, 0, Some("rules file"), false);
         s.by = Some("rules file".into());
         for w in s.engine.rule_warnings(&doc.rules) {
             log::err(format!("WARNING: {}: {w}", f.display()));
@@ -1614,7 +1664,10 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, (port, control_port): (
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
             loop {
                 tick.tick().await;
-                let ended = shared.sessions.lock().map(|mut s| s.expire(Instant::now())).unwrap_or_default();
+                // Like every change, it waits for what a phone on a bad line had begun, and if that takes too long for the next turn.
+                let due = shared.sessions.lock().is_ok_and(|mut s| !s.due(Instant::now()).is_empty());
+                let settled = if due { fault_proxy::network::settled_for(&shared, || "a session that ran out".into(), || false).await.ok() } else { None };
+                let ended = settled.and_then(|_settled| Some(shared.sessions.lock().ok()?.expire(Instant::now()))).unwrap_or_default();
                 for (name, note) in ended {
                     log::err(format!("session {name} ended: idle past its ttl{}", note.map_or(String::new(), |n| format!(". {n}"))));
                 }
@@ -1640,6 +1693,10 @@ async fn serve(dir: &std::path::Path, base: ProxyConfig, (port, control_port): (
     let control = Arc::new(Control { shared: shared.clone(), secret, proxy_addr, control_addr: control_listener.local_addr()?, stop: stop.clone() });
     #[cfg(windows)]
     let _running = fault_proxy::start::keep_running_lock(dir, control.control_addr).await.context("hold running.lock")?.context("another zesty-fault-proxy with this folder and control port is still ending")?;
+    // `start` waits for the lines below, and counts on it that every warning stands above them.
+    if !log::warned() {
+        log::out("WARNING: not all that zesty-fault-proxy warned of at this start is written yet. Look in its log again".into());
+    }
     log::out(format!(
         "zesty-fault-proxy {}\n  proxy    {}\n  control  {} (bearer secret in {})\n  CA       {} (sha256 {})\n  rules    {}",
         env!("CARGO_PKG_VERSION"),

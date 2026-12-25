@@ -20,10 +20,16 @@ export interface Check {
   /** When its session began, in Unix ms: a flow's `at_ms` counts from it. */
   started_ms: number;
 }
-export type Problem = "ended" | "refused" | "unsure";
+export type Problem = "ended" | "refused" | "busy" | "unsure";
 
 /** Arming got no answer. The rule can't be told from another with its id, so it isn't this window's. */
 export const MAYBE = "zesty didn’t answer, so this may be armed or not. Look under “armed” at the top before you try again: it stands there as armed in zesty Studio, and you can undo it.";
+
+/** zesty changed nothing, and it wasn't about what was asked for. */
+export const BUSY = "Nothing was changed: a phone whose line is bad on purpose still has something under way. Try again in a moment, or end that line first.";
+
+/** Why an undo did nothing. */
+export const notUndone = (why: Problem) => (why === "busy" ? BUSY : "zesty didn’t answer, so this may still be armed. Try again.");
 
 /** A fault this copy of the app armed (`Entry` in journal.rs), and what was last heard of it. */
 export interface Armed {
@@ -37,8 +43,8 @@ export interface Armed {
   check?: Check;
   problem?: Problem;
   undone?: boolean;
-  /** Undoing it got no answer. */
-  stuck?: boolean;
+  /** Why undoing it did nothing. */
+  stuck?: Problem | undefined;
   /** Armed before this page was opened. */
   left?: boolean;
 }
@@ -110,6 +116,9 @@ export function promise(w: Wanted, picked: FlowExplained | null, edited = false)
     write: now ? "This changes something on the server, and the real API will be called: it really happens there." : "This changes something on the server. If this session doesn’t let it through, zesty blocks it instead of slowing it.",
   };
 }
+
+/** `plan` as a sentence. */
+export const inWords = (fault: Armed) => plan(fault).replace(/^./, first => first.toUpperCase()) + ".";
 
 /** What is armed, for the sheet, the strip and a ticket: "the next GET /bills gets a 503, once". */
 export function plan(a: Pick<Armed, "wanted">, path = a.wanted.path, host: string | null = a.wanted.host): string {

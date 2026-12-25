@@ -919,6 +919,10 @@ impl Tcb {
         self.max_unacked_bytes.min(self.get_send_window()).saturating_sub(in_flight)
     }
 
+    pub(super) fn set_max_unacked_bytes(&mut self, bytes: u32) {
+        self.max_unacked_bytes = bytes;
+    }
+
     pub fn is_send_buffer_full(&self) -> bool {
         self.get_usable_send_window() == 0
     }

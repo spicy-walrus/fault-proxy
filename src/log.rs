@@ -32,6 +32,11 @@ pub fn err(line: String) {
     ERR.say(line);
 }
 
+/// Gives what stderr was told so far a moment to be written. Whether it is.
+pub fn warned() -> bool {
+    ERR.written(LAST_WAIT)
+}
+
 /// The daemon's panic hook: Rust's own waits for the reader.
 pub fn panicked(info: &PanicHookInfo<'_>) {
     let trace = Backtrace::capture();
@@ -93,9 +98,12 @@ impl Queue {
 
     /// Wait until the last lines are written, for `limit` at most.
     fn finish(&self, limit: Duration) {
-        let mut s = lock(&self.0.0);
-        s.cut(KEPT_AT_THE_END);
-        let _ = self.0.1.wait_timeout_while(s, limit, |s| s.writing || !s.lines.is_empty());
+        lock(&self.0.0).cut(KEPT_AT_THE_END);
+        self.written(limit);
+    }
+
+    fn written(&self, limit: Duration) -> bool {
+        self.0.1.wait_timeout_while(lock(&self.0.0), limit, |s| s.writing || !s.lines.is_empty()).is_ok_and(|(_, waited)| !waited.timed_out())
     }
 }
 
@@ -115,6 +123,7 @@ fn write((state, changed): &(Mutex<State>, Condvar), mut to: impl Write) {
         s.writing = true;
         let dropped = std::mem::take(&mut s.dropped);
         drop(s); // never held while writing
+        std::thread::sleep(crate::device::wait(Duration::ZERO, "FAULT_PROXY_TEST_LOG_MS"));
         let mut text = if half { "\n".to_string() } else { String::new() };
         if dropped > 0 {
             text += &format!("({dropped} line(s) dropped: not read in time, or not writable)\n");
@@ -286,8 +295,7 @@ mod tests {
         q.say("last".into());
         next(&reads);
         let t = std::time::Instant::now();
-        q.finish(Duration::from_millis(200));
-        assert!(t.elapsed() >= Duration::from_millis(200), "still being written");
+        assert!(!q.written(Duration::from_millis(200)) && t.elapsed() >= Duration::from_millis(200), "still being written");
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
             works.send(ALL).unwrap();
@@ -295,6 +303,6 @@ mod tests {
         });
         q.finish(Duration::from_secs(60));
         assert!(t.elapsed() < Duration::from_secs(30), "no longer than it takes");
-        assert!(!lock(&q.0.0).writing);
+        assert!(!lock(&q.0.0).writing && q.written(Duration::ZERO));
     }
 }

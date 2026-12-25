@@ -165,6 +165,8 @@ pub enum NotChanged {
     /// Rows with hidden values were moved or copied.
     Rows,
     Refused,
+    /// A phone on a bad line still has something under way.
+    Busy,
     /// No clear answer: it may be armed.
     Unsure,
 }
@@ -218,7 +220,11 @@ async fn change_in(client: &Client, faults: &Faults, session: &str, flow: u64, c
     // The list on disk gets the path with `{id}` in place of what looks like one: it only has to be recognised.
     let wanted = Wanted { host: change.host, method: change.method, path: fault_proxy::har::share_path(&change.path), fault, once };
     let armed = |arm| Entry { control: client.addr, session: session.into(), id, arm, flow, wanted };
-    send(client, faults, armed, &format!("/v1/sessions/{session}/flows/{flow}/change"), &body.to_string()).await.map(|e| Entry { wanted: Wanted { path: change.path, ..e.wanted }, ..e }).map_err(|refused| refused.map_or(NotChanged::Unsure, |(status, detail)| why(status, &detail)))
+    send(client, faults, armed, &format!("/v1/sessions/{session}/flows/{flow}/change"), &body.to_string()).await.map(|e| Entry { wanted: Wanted { path: change.path, ..e.wanted }, ..e }).map_err(|refused| match refused {
+        Ok((status, detail)) => why(status, &detail),
+        Err(Problem::Busy) => NotChanged::Busy,
+        Err(_) => NotChanged::Unsure,
+    })
 }
 
 /// Give the app this answer to its next request like `flow`.
@@ -406,6 +412,8 @@ mod tests {
         let kept = || (200, json!({"body": {}}));
         let (made, _) = answered(vec![flow("GET", "/v1/bills"), kept(), (500, json!({}))], async |c| change_in(&c, &faults, "phone", 3, wanted(json!({"status": 500}))).await);
         assert_eq!((made, faults.journal().entries.len()), (Err(NotChanged::Unsure), 0));
+        let (made, _) = answered(vec![flow("GET", "/v1/bills"), kept(), (409, json!({"detail": "nothing was changed", "busy": 1}))], async |c| change_in(&c, &faults, "phone", 3, wanted(json!({"status": 500}))).await);
+        assert_eq!(made, Err(NotChanged::Busy), "a phone on a bad line holds it up");
         let (made, requests) = answered(vec![flow("GET", "/v1/bills"), kept(), (422, json!({"detail": SECRET}))], async |c| change_in(&c, &faults, "phone", 3, wanted(json!({"status": 500}))).await);
         assert!(requests[2].contains(SECRET), "the stand-in never saw it, so this proves nothing");
         assert_eq!((made, faults.journal().entries.len()), (Err(NotChanged::Refused), 0));

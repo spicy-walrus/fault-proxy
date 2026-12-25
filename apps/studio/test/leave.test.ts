@@ -24,7 +24,7 @@ test("a zesty that can't say it isn't taken for one that lets nothing through", 
 });
 
 test("the line says that writes are let through, also when it is open to the network", () => {
-  const ways = { proxy: "127.0.0.1:8899", wireguard: false, upstream: null };
+  const ways = { proxy: "127.0.0.1:8899", wireguard: false, upstream: null, slows: true, bad_lines: [] };
   const word = (shows: "calm" | "open", through: boolean) => line("connected", { shows, words: "" }, ways, [], through).word;
   assert.deepEqual([word("calm", false), word("calm", true), word("open", true)], ["Running", "Running, writes let through", "Open to the network, writes let through"]);
   assert.equal(line("missing", null, ways, [], true).word, "Stopped");
@@ -33,5 +33,5 @@ test("the line says that writes are let through, also when it is open to the net
 test("a switch that zesty didn't mention is neither on nor off", () => {
   assert.equal(unsaid([]), "This zesty didn’t say whether agents may let writes through or read whole answers. One before 0.6 has no switch for it, and tools for agents of that age ask nobody.");
   assert.equal(unsaid([{ id: "allow_writes", on: false }]), "This zesty didn’t say whether agents may read whole answers. One before 0.6 has no switch for it, and tools for agents of that age ask nobody.");
-  assert.equal(unsaid([{ id: "allow_writes", on: false }, { id: "read_answers", on: true }]), "");
+  assert.equal(unsaid([{ id: "allow_writes", on: false }, { id: "read_answers", on: true }]), "", "one before 0.7 can't make a line bad for anybody, so there is nothing to say");
 });

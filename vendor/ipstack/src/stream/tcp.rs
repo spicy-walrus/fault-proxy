@@ -173,6 +173,7 @@ pub struct IpStackTcpStream {
     exit_notifier: Option<tokio::sync::mpsc::Sender<()>>,
     temp_read_buffer: Vec<u8>,
     config: Arc<TcpConfig>,
+    first_byte: u32,
 }
 
 impl IpStackTcpStream {
@@ -262,6 +263,7 @@ impl IpStackTcpStream {
             exit_notifier: None,
             temp_read_buffer: Vec::new(),
             config,
+            first_byte: tcp.sequence_number.wrapping_add(1),
         };
 
         let sessions = SESSION_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst).saturating_add(1);
@@ -314,6 +316,18 @@ impl IpStackTcpStream {
 
     pub fn stream_sender(&self) -> PacketSender {
         self.stream_sender.clone()
+    }
+
+    /// The sequence number of the first byte that the peer sends.
+    pub fn first_byte(&self) -> u32 {
+        self.first_byte
+    }
+
+    /// Changes `TcpConfig::max_unacked_bytes` for this connection alone, open as it is. With less, what is already in flight
+    /// stays, and nothing new goes out before enough of it is acknowledged.
+    pub fn set_max_unacked_bytes(&self, bytes: u32) {
+        self.tcb.lock().unwrap().set_max_unacked_bytes(bytes);
+        self.write_notify.wake();
     }
 }
 
@@ -1626,6 +1640,45 @@ mod tests {
             }),
         )
         .await
+    }
+
+    /// How much may be in flight changes while a connection is open, for that one alone. A writer that waits hears of more.
+    #[tokio::test(start_paused = true)]
+    async fn an_open_connection_can_be_allowed_more_or_less_in_flight() {
+        const KB: usize = 1024;
+        let config = || TcpConfig {
+            max_unacked_bytes: 8 * KB as u32,
+            ..TcpConfig::default()
+        };
+        let (mut stream, _up_rx, first) = established_with(None, config()).await;
+        let (mut other, _other_rx, _) = established_with(None, config()).await;
+        assert_eq!(stream.first_byte(), 1001);
+        let (woken, waker) = recording_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut fill = |stream: &mut IpStackTcpStream| {
+            let mut written = 0;
+            while let Poll::Ready(n) = Pin::new(&mut *stream).poll_write(&mut cx, &[7; KB]) {
+                written += n.unwrap();
+            }
+            written
+        };
+        assert_eq!((fill(&mut stream), fill(&mut other)), (8 * KB, 8 * KB));
+
+        woken.store(false, Ordering::SeqCst);
+        stream.set_max_unacked_bytes(32 * KB as u32);
+        assert!(woken.load(Ordering::SeqCst));
+        assert_eq!((fill(&mut stream), fill(&mut other)), (24 * KB, 0));
+
+        // Less than is in flight: nothing new until the peer has acknowledged enough.
+        stream.set_max_unacked_bytes(8 * KB as u32);
+        let acked = async |stream: &IpStackTcpStream, bytes: usize| {
+            stream.stream_sender().send(peer_ack(1001, first + bytes as u32)).unwrap();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        };
+        acked(&stream, 24 * KB).await;
+        assert_eq!(fill(&mut stream), 0);
+        acked(&stream, 30 * KB).await;
+        assert_eq!(fill(&mut stream), 6 * KB);
     }
 
     /// Opens a connection with a SYN advertising `window` and `syn_options`, returning the stream

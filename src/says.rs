@@ -38,7 +38,7 @@ pub struct Now<'a> {
     /// The hosts it acts on: what its session reads of those it could mean. Empty: as the rule has it.
     pub hosts: Vec<&'a str>,
     /// The rules before it that may take a request it matches.
-    pub before: Vec<&'a str>,
+    pub before: Vec<String>,
     /// Why it never sees a request.
     pub unseen: Option<String>,
 }
@@ -78,7 +78,7 @@ pub fn says(rule: &Rule, now: Now) -> String {
         1 => Some("After one more".into()),
         n => Some(format!("After {n} more")),
     };
-    let unless = (!now.before.is_empty()).then(|| format!("Unless {} takes it first", or(&now.before)));
+    let unless = (!now.before.is_empty()).then(|| format!("Unless {} takes it first", or(&now.before.iter().map(String::as_str).collect::<Vec<_>>())));
     let what = format!("{} {does}{}.", subject(m, noun, now.left, &now.hosts), when(rule));
     let waiting = match now.waiting {
         0 => String::new(),
@@ -264,6 +264,7 @@ mod tests {
             ("match: { path: /a }, fail: { kind: slow_body, bytes_per_sec: 5 }", None, "Every request for /a gets the real answer at 5 bytes a second."),
             ("match: { path: /a }, fail: { kind: malformed }", None, "Every request for /a gets a broken answer from zesty-fault-proxy."),
             ("match: { path: /a, method: WEBSOCKET }, fail: { kind: cut }", None, "Every WEBSOCKET /a is cut off as soon as it is open."),
+            ("match: { path: /a, method: WEBSOCKET }, fail: { kind: cut, after_ms: 0 }", None, "Every WEBSOCKET /a is cut off as soon as it is open."),
             ("match: { path: /a, method: WEBSOCKET }, fail: { kind: cut, after_ms: 1500, code: 1011 }", Some(1), "The next WEBSOCKET /a is closed with code 1011 1.5 s after it opens."),
             ("match: { path: /a }, throttle: { latency_ms: 300, up_kbps: 8, down_kbps: 64 }", None, "Every request for /a gets its real answer 0.3 s late, sent at 8 kbit/s and received at 64 kbit/s."),
             ("match: { path: /a }, block: {}", None, "Every request for /a gets a 403 from zesty-fault-proxy."),

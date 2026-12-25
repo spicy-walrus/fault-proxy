@@ -121,6 +121,14 @@ const INSTEAD: [(&str, &[&str]); 9] = [("WEBSOCKET", &["WEBSOCKET"]), ("\u{fffd}
 const QUERIES: [(Option<&str>, &[&str]); 6] =
     [(Some("a=1&_method=DELETE"), &["DELETE"]), (Some("%5Fmethod=p%75t"), &["put"]), (Some("_method=GET&_method=POST"), &["POST"]), (Some("_method=get"), &["get"]), (Some("_method=&method=PUT"), &[]), (Some("_methods=PUT"), &[])];
 
+/// What a header names in place of the path, and the path a server would read in it. None: it is none, and no entry can cover it.
+const ELSEWHERE: [(&str, Option<&str>); 15] = [
+    ("/pay", Some("/pay")), ("/pay", Some("/pay")), ("/live", Some("/live")), ("/pay/7?x=/live", Some("/pay/7")), ("https://a.test/pay?x=1", Some("/pay")), ("HTTPS://evil.test:8/live#a", Some("/live")), ("https://a.test", Some("/")),
+    ("/", Some("/")), ("/live/../pay", Some("/live/../pay")), ("/%2e%2e/pay", Some("/%2e%2e/pay")), ("pay", None), ("", None), ("?/pay", None),
+    // No whole URL, as it begins with `/`.
+    ("/live/x://y/pay", Some("/live/x://y/pay")), ("/://y/pay/7", Some("/://y/pay/7")),
+];
+
 struct Asked {
     method: &'static str,
     host: &'static str,
@@ -130,16 +138,22 @@ struct Asked {
     query: Option<&'static str>,
     /// What a header or the query names in place of the method.
     instead: Vec<&'static str>,
+    elsewhere: Vec<Option<&'static str>>,
 }
 
 impl Asked {
+    /// Whether an entry covers `method` on each path that a server may take it for.
+    fn leave(&self, entries: &[Value], method: &str, to: Option<&str>) -> bool {
+        let one = |path: &str| leave(entries, method, self.host, path, self.host_header, to);
+        one(&self.path) && self.elsewhere.iter().all(|p| p.is_some_and(one))
+    }
     /// Only these three are known to read: any other name in a header is a write.
     fn named_writes(&self) -> impl Iterator<Item = &'static str> {
         self.instead.iter().copied().filter(|m| !["GET", "HEAD", "OPTIONS"].iter().any(|safe| safe.eq_ignore_ascii_case(m)))
     }
     /// Whether an entry covers each method that a server may take it for.
     fn has_leave(&self, entries: &[Value], to: Option<&str>) -> bool {
-        self.named_writes().chain([self.method].into_iter().filter(|m| !harmless(m))).all(|m| leave(entries, m, self.host, &self.path, self.host_header, to))
+        self.named_writes().chain([self.method].into_iter().filter(|m| !harmless(m))).all(|m| self.leave(entries, m, to))
     }
     fn request(&self) -> Request<'_> {
         Request { host: self.host, method: self.method, path: &self.path, query: self.query, headers: &self.headers, ..Default::default() }
@@ -181,9 +195,17 @@ fn asked(d: &mut Dice, entries: &[Value]) -> Asked {
             instead.extend(names);
         }
     }
+    let mut elsewhere = Vec::new();
+    if d.one_in(4) {
+        // The same one twice, or both.
+        for (value, path) in d.some(2, |d| d.of(&ELSEWHERE)) {
+            headers.push((d.of(&["x-original-url", "x-rewrite-url", "x_original_url"]).into(), value.into()));
+            elsewhere.push(path);
+        }
+    }
     let (query, names): (Option<&'static str>, &[&'static str]) = if d.one_in(6) { d.of(&QUERIES) } else { (None, &[]) };
     instead.extend(names);
-    Asked { method, host, path, headers, host_header, query, instead }
+    Asked { method, host, path, headers, host_header, query, instead, elsewhere }
 }
 
 // ---- The second judge ----
@@ -308,13 +330,13 @@ fn whatever_comes_no_write_leaves_without_leave() {
                 let opening = Request { method: "WEBSOCKET", ..req.clone() };
                 let server = to.as_deref().map(|to| rules::destination(to).unwrap());
                 let talks = engine.may_talk(&opening, server.as_ref());
-                assert!(!talks || leave(&entries, method, host, path, a.host_header, to.as_deref()), "a message left without leave: {}", told());
+                assert!(!talks || a.leave(&entries, method, to.as_deref()), "a message left without leave: {}", told());
                 seen[3 + usize::from(talks)] += 1;
             }
             match d.roll(12) {
                 0 => engine.reset(now),
                 1 => {
-                    engine.disarm_all();
+                    engine.disarm_all(false);
                     rules.clear();
                 }
                 _ => {}
@@ -386,7 +408,7 @@ fn what_an_end_or_an_undo_lets_out_is_said_before() {
         } else {
             let engine = &mut sessions.get_mut(all[which].name).unwrap().engine;
             let why = engine.if_all_undone().map(str::to_string);
-            engine.disarm_all();
+            engine.disarm_all(false);
             all[which].rules.clear();
             why
         };

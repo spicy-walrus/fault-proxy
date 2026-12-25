@@ -22,13 +22,14 @@ One binary, `zesty-fault-proxy`. Every command that talks to a running daemon us
 | `zesty-fault-proxy flows [--path P] [--method M] [--status N] [--rule R] [--outcome O] [--since ID] [--limit N] [--json]` / `flow ID [--curl]` | Flows, newest first (redacted), a line each as [below](#flows---follow), or JSON with `--json`; stderr says when the limit was reached, and which requests have no answer yet; with `--since`, the oldest page after that id, so polling skips nothing still kept (the newest 10,000 per session; a paced flow changes in place, re-read it by id) |
 | `zesty-fault-proxy flows --follow [filters] [--since ID] [--json]` | A line per request as it happens, after those still kept: see [Following](#flows---follow) |
 | `zesty-fault-proxy wait --path P [--method M] [--count n] [--timeout-ms 30000]` | Until requests matching arrive (from the last arm or reset) |
-| `zesty-fault-proxy reset` | Start a new run in the session: its [requests and counts](02-control-api.md#sessions) go, its rules stay |
+| `zesty-fault-proxy reset` | Start a new run in the session: its [requests and counts](02-control-api.md#sessions) go, its rules stay, and one that was used up is armed again |
 | `zesty-fault-proxy mark` | A mark in the session's time, to take right before an action |
 | `zesty-fault-proxy wait-flow [--rule R] [--host H] [--status N] [--outcome O] [--path P] [--method M] [--since ID] [--after MARK] [--count n] [--timeout-ms 30000]` | Until flows with a final outcome match: the fault was served by that rule, the retry forwarded. `--after MARK`: only requests started after the mark (its number, or all that `mark` printed: `--after "$(zesty-fault-proxy mark)"`) |
 | `zesty-fault-proxy summary` / `verify` | Counts per outcome and rule, expectation results; `verify` exits 1 if one fails or there is none, and warns when the session saw no request |
 | `zesty-fault-proxy har [--out run.har] [--share]` | The session's flows as HAR 1.2: method, URL, status, timing, outcome and rule; captured (redacted) bodies only; no header values. `--share`: id-like path segments as `{id}`, no bodies |
 | `zesty-fault-proxy capture on \| off [--turn N]` | Keep the session's JSON answers from now on (redacted), or stop and drop them. `on` prints a `turn`; with it, `off` leaves it on while somebody else still wants them |
 | `zesty-fault-proxy cut ID` | Cut an open WebSocket now, without a word, as when a network is lost. `flows --outcome websocket-open` lists them |
+| `zesty-fault-proxy network slow [--for SECONDS]` / `network lift` / `network off` / `network` | [A bad line](02-control-api.md#a-bad-line) for the `--session`'s phone, over WireGuard only. `slow` lasts 600 seconds without `--for`, `lift` 10. It returns at once, and the line ends by itself. Before the line goes on stderr says what to heed, and so does `network --help`: WireGuard stays on, mobile data off, and nothing is paid or sent with the phone's other apps, as it can arrive twice. `off` takes up to 15 seconds; without a word it says how the line is now |
 | `zesty-fault-proxy change ID [--body edited.json] [--status N] [--id NAME] [--print]` | [Change that flow's answer](02-control-api.md#changing-an-answer) for the app's next request: edit the file `fixture from-flow` wrote. A write changed to an error stays so until `disarm change-flow-ID`. `--id` gives it a name of your own, which no other change replaces. `--print` prints a rules document to keep instead |
 | `zesty-fault-proxy fixture from-flow ID --out f.json` | A captured (redacted) response as a new fixture file (one already there is refused), and a rules document that serves it, to save beside it. The rule's match holds the real host and path: put `{id}` in place of an id before arming it in a session you save |
 | `zesty-fault-proxy ca show \| export [--pem] FILE` | CA fingerprint; the certificate as DER (phones) or PEM (curl, Node, Python), never the key |
@@ -37,7 +38,7 @@ One binary, `zesty-fault-proxy`. Every command that talks to a running daemon us
 | `zesty-fault-proxy restore` | Undo every journaled change: devices, and this Mac's PAC (through the daemon while it runs) |
 | `zesty-fault-proxy wg peer add NAME --endpoint IP / config NAME --endpoint IP / list / rm NAME` | WireGuard peers (the endpoint is checked before anything is written). A running daemon takes in what was added or removed within a second; a removed phone's open connections end, `rm` names a session that stays for the next phone of that name, and its tunnel address goes to nobody else until all the others have had their turn |
 | `zesty-fault-proxy doctor [--json]` | Pre-flight checks |
-| `zesty-fault-proxy agents allow-writes [on\|off]`, `agents read-answers [on\|off]` | [What agents may do](03-mcp.md#what-only-a-person-can-allow) over MCP. Yours to decide; without a word it says how it stands |
+| `zesty-fault-proxy agents allow-writes [on\|off]`, `agents read-answers [on\|off]`, `agents slow-phones [on\|off]` | [What agents may do](03-mcp.md#what-only-a-person-can-allow) over MCP. Yours to decide; without a word it says how it stands |
 
 The global `--session S` (or `FAULT_PROXY_SESSION`) picks the session commands act on; `default` otherwise. An empty `flows` names that session on stderr.
 
@@ -95,7 +96,7 @@ Undo: zesty-fault-proxy --session app disarm fail-1
    12  served               GET     503      12 ms  api.example.com/v1/bills
 ```
 
-Id, outcome, method, status, time taken, address. A slowed reply and a tunnel are shown when they start and get a second line, with the
+Id, outcome, method, status, time taken, address. `(slow line)` or `(line stopped, as in a lift)` behind it: the phone's line was [bad on purpose](02-control-api.md#a-bad-line) meanwhile. A slowed reply and a tunnel are shown when they start and get a second line, with the
 same id, when they end. The filters are those of `flows`; `--limit` is refused.
 
 - Missed requests, a reset, a lost connection and the session's end are said on stderr. The command connects again by itself and goes on where it was.
@@ -121,6 +122,7 @@ go by that, not by the exit code. stdout has what went well, stderr what a perso
   is real,** unless the daemon reads its host from the first moment: `zesty-fault-proxy start --target api.example.com`.
 - A daemon that died with the iOS Simulator attached left the Mac's route behind. The next start undoes it, also when it fails afterwards, and says so. It
   doesn't set it again: the Simulator goes straight to the real API until `simulator attach`.
+- What the daemon warns of at its start, such as writes that a rules file lets through, `start` says on stderr. If it can't read that in time, it says so, and where the log is.
 - Without a rules file, a `body_file` is looked up in `files` in the config folder.
 - In a script that has opened other descriptors, close them for `start`: `zesty-fault-proxy start 3>&-`. The daemon keeps what it is given, so a reader of the other end
   waits for as long as it runs.

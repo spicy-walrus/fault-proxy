@@ -1,8 +1,12 @@
-# Mutation testing (cargo-mutants) scoped to the pure logic, where a missed bug means a false green:
-# rule matching and limits, sessions, redaction, and the parsers behind doctor/CLI/device.
+# Mutation testing (cargo-mutants) scoped to the logic with tests of its own, where a missed bug means a false green:
+# rule matching and limits, sessions, redaction, a phone's bad line and what is judged before it ends, what agents may do,
+# and the parsers behind doctor/CLI/device. A NEW FILE IS LOOKED AT ONLY ONCE IT STANDS HERE, and nothing says that it is missing.
 # proxy.rs, wireguard.rs, main.rs and mcp.rs are I/O-heavy: covered by the integration tests, not mutated here. The
 # body streaming they use (pacing, capture copy, bounded reads) lives in body.rs, tested with paused time, and is.
 examine_globs = [
+  "src/agents.rs",
+  "src/begun.rs",
+  "src/carry.rs",
   "src/engine.rs",
   "src/fail.rs",
   "src/rules.rs",
@@ -21,7 +25,9 @@ examine_globs = [
   "src/devices.rs",
   "src/flows.rs",
   "src/follow.rs",
+  "src/line.rs",
   "src/log.rs",
+  "src/network.rs",
   "src/har.rs",
   "src/ca_page.rs",
   "src/nocache.rs",
@@ -48,6 +54,14 @@ exclude_re = [
   "src/device.rs:\\d+:\\d+: (delete ! in attach_locked|replace == with != in attach_locked)",
   # Only a clock that reads exactly the limit, to the nanosecond, would show it.
   "src/start.rs:\\d+:\\d+: replace < with <= in came_up",
+  # The same, each the only one of its kind in its function: the two minutes after which a phone gives up; a line that ended in the very
+  # moment in which the run began; and a piece that is through in this very moment, where the sleep that follows is over at once.
+  "src/begun.rs:\\d+:\\d+: replace < with <= in Begun::settle",
+  "src/flows.rs:\\d+:\\d+: replace > with >= in FlowLog::bad_line_secs",
+  "src/line.rs:\\d+:\\d+: replace > with >= in Narrowed<S>::drive",
+  # `at + 1` or `at * 1`: whether the rules behind this one begin with itself. It is only asked for a rule that an agent armed, and those are
+  # passed over there. If it is ever asked for a person's rule, take this line out.
+  "src/engine.rs:\\d+:\\d+: replace \\+ with \\* in Engine::ahead_of_a_persons",
   # It only puts in the usual address, where no test may sit: another_now, which it calls, is tested.
   "src/client.rs:\\d+:\\d+: replace another -> .* with None",
 ]

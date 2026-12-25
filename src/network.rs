@@ -614,6 +614,7 @@ mod tests {
 
     /// Ending a session that is recorded goes on for a while after the session is gone, here as another holds the saved runs. All that
     /// time no line may be on again: whoever let go of the door at once would hold the next write under rules that are being changed.
+    #[cfg(not(windows))] // no saved runs there yet
     #[tokio::test(flavor = "multi_thread")]
     async fn the_door_stays_shut_until_the_call_is_done() {
         let home = tempfile::tempdir().unwrap();

@@ -40,6 +40,9 @@ examine_globs = [
 # test a fake. They were proved on real emulators and phones; their pure parts (previous_setting, attach's
 # refusals, ca_expiry, wireguard_endpoints, android_proxy) are mutated.
 exclude_re = [
+  # For Windows alone, and this runs on Linux, which doesn't build them: each mutant in them would count as missed. For the same reason
+  # win/src/lib.rs isn't in the list above.
+  "src/start.rs:\\d+:\\d+: .*\\b(running_lock|keep_running_lock)\\b",
   "src/device.rs:\\d+:\\d+: .*\\b(adb|flush|undo|restore|restore_locked|devices_dir|ca_user_store_path|install_ca|ensure_root|read_slot)\\b",
   "src/upstream.rs:\\d+:\\d+: .*\\bdial\\b",
   "src/doctor.rs:\\d+:\\d+: .*\\b(run|android|firewall|lan_ip|run_cmd)\\b",
